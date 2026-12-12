@@ -126,8 +126,9 @@ WHAT SHOWS THAT ANY OF IT HAS TEETH:
 ``scripts/execution_kill_matrix.py`` runs it: every seed, one at a time, in a COPY of the
 tree (nothing is ever applied to the working tree, which is clean before and the same tree
 after), and fails if a defect that is declared killed survives or is named by another rule
-first, or if an anchor is no longer in the tree. It is in no suite: it is an hour, and is
-run when the harness, the specification or the order path changes.
+first, or if an anchor is no longer in the tree. It is in no suite: it is eighty-one rows and
+ninety-one runs, an hour and a half with four of them at a time, and is run when the harness,
+the specification or the order path changes.
 ``tests/test_execution_kill_matrix_wiring.py`` holds, in the default suite, what can go
 wrong with it without anybody running it: every anchor is in the tree, every row of the
 benchmark has its seed, every test a row names is one, and one seed is put back into a

@@ -2,7 +2,7 @@
 their runner (``scripts/execution_kill_matrix.py``), held to the tree as it stands.
 
 THE MATRIX ITSELF IS NOT RUN HERE. It is every seeded defect put back into a copy of the tree
-and the whole of tier 1 run against each: seventy-five runs, an hour and more with four of
+and the whole of tier 1 run against each: ninety-one runs, an hour and a half with four of
 them at a time. It is run on any change to the harness or to the specification
 (``uv run python scripts/execution_kill_matrix.py``). What the default suite holds is
 everything about it that can go wrong WITHOUT anybody running it:
@@ -15,11 +15,12 @@ everything about it that can go wrong WITHOUT anybody running it:
   defect can still be put back is somebody's question.)
 * EVERY ROW OF THE DESIGN IS THERE, by its id, with the tier and the rule the design names;
   every seed of the prior art (three spikes, three judges, the final designer: eighty-two;
-  and the thirteen the review of the matrix made) is carried by a row; and no row is
-  dropped: a kill is held to tests, in the tiers that are named for it or with what it is
-  held to instead and why; a survivor says why the harness cannot see it, or cannot name
-  it; a control is held to nothing. (The design's second control, S5, is a kill: the harness
-  names a harm in it, and the row says which.)
+  the thirteen the review of the matrix made, and the fifteen its second review made) is
+  carried by a row; and no row is dropped: a kill is held to tests, in the tiers that are
+  named for it or with what it is held to instead and why; a survivor says why the harness
+  cannot see it, or cannot name it; a control is held to nothing. (The design's second
+  control, S5, is a kill: the harness names a harm in it, and the row says which.) Every
+  rule of the specification is the first thing said of some row.
 * WHAT A ROW IS HELD TO IS THERE TO HOLD IT TO: every test an expectation names is a test
   pytest COLLECTS, in the tier the expectation is of, by the id it is named by (collected
   here, in a child: a parametrized id that is misspelled is no test); every verdict it names
@@ -27,21 +28,32 @@ everything about it that can go wrong WITHOUT anybody running it:
   named for it says so; and WHAT EVERY ROW IS HELD TO IS PINNED, row by row: a row that is
   quietly held in one test less, or to another clause, is a line of this file that changes.
 * WHAT "KILLED" MEANS, on runs made by hand: what is new, what is first (of a test, and of
-  a whole run), what an echo is, what is never said, and every way a row can be other than
-  it is declared (a kill that survives, that is named by another rule, that is red and
-  names none; a survivor that is killed; a gap in naming that is named; a control that is
-  reported). The matrix fails closed on each: its exit status is read here, and so is what
-  it does with a matrix that ran over its budget.
-* A RECORD IS EVIDENCE ONLY OF WHAT IT SAYS ITSELF. Read back, a record that has no last
-  line, that ended otherwise than a run of tests ends, that skipped a test, that holds a
-  fault of its recorder or a module of the working tree, that lacks a test the control ran,
-  that is of another tree than the control's, or that no matrix that ended left, is NO
-  EVIDENCE, whatever was written beside it.
+  a whole run), what an echo is and what it decides (a row is not held in a test that only
+  repeats another), what is never said, and every way a row can be other than it is
+  declared: a kill that survives, that is named by another rule, that is red and names
+  none; a gap that something sees (a test that is red on it, or one that passes and says
+  something new); a gap in naming that is named; a control that is reported, or that the
+  harness is RED on with no rule named. Each in every tier that was run. The matrix fails
+  closed on each: its exit status is read here, and so is what it does with a matrix that
+  ran over its budget.
+* WHAT IS "FIRST" IS WRITTEN DOWN IN THE ORDER IT WAS SAID: the judges of a test in the
+  order each first judged, what a judge said in the order of its steps, what stood in one
+  step in the order the specification said it. Held of the recorder on judges made by
+  hand, and for real: the harness plays two worlds, and the same two the other way round.
+* A RECORD IS EVIDENCE ONLY OF WHAT IT SAYS ITSELF, in tier 2 as in tier 1. Read back, a
+  record that has no last line, that ended otherwise than a run of tests ends, that skipped
+  a test, that holds a fault of its recorder or a module of the working tree, that lacks a
+  test of the control's that it was run for, that is of another tree than the control's, or
+  that no matrix that ended left, is NO EVIDENCE, whatever was written beside it. And
+  records of ANOTHER TREE THAN THE ONE THAT STANDS fail the matrix, unless the caller says
+  the difference is meant.
 * THE RUNNER DOES NOT TOUCH THE TREE IT COPIES, on a small tree made for the purpose: what is
   a file of a tree and what is not, a copy that would land inside the tree is refused, a seed
   whose anchor is missing writes nothing, a copy that is not the tree the matrix began on is
-  evidence of nothing, and a matrix whose tree CHANGED WHILE IT RAN is refused whole, with
-  nothing printed as found.
+  evidence of nothing (a file that is edited while a copy is made, whether or not it has
+  been put back by the time the copy is held to the tree), and a matrix whose tree CHANGED
+  WHILE IT RAN is refused whole, with nothing printed as found. And a run inherits nothing
+  of its caller's that would make it another run: a selection, a shard, a tier.
 * AND FOR REAL, in copies of THIS tree, by the runner's own functions. One seed (the fresh
   order whose quantities are unread, D6) and one pinned sequence, against it and against an
   unmodified copy: ``trader`` and the harness were imported from the copies; the sequence is
@@ -144,7 +156,9 @@ def test_an_anchor_that_is_not_there_exactly_as_often_as_its_seed_says_is_refuse
     assert patched(ok, text.__getitem__) == {'trader/a.py': 'x = 2\ny = 2\n'}
     for edit in (Edit('trader/a.py', 'z = 1\n', 'z = 2\n'), Edit('trader/a.py', ' = 1\n', ' = 2\n'),
                  Edit('trader/a.py', 'x = 1\n', 'x = 2\n', 2), Edit('trader/a.py', 'x = 1\n', 'x = 1\n'),
-                 Edit('trader/a.py', '', 'z = 0\n'), Edit('trader/a.py', 'x = 1\n', 'x = 2\n', 0)):
+                 Edit('trader/a.py', '', 'z = 0\n'), Edit('trader/a.py', 'x = 1\n', 'x = 2\n', 0),
+                 # (... and one that is not there, and says so: an edit of nothing is no edit.)
+                 Edit('trader/a.py', 'z = 1\n', 'z = 2\n', 0)):
         with pytest.raises(Mismatch, match='bad: trader/a.py: the anchor is there'):
             patched(Seed('bad', 'an anchor that is not there as it says', (edit,)), text.__getitem__)
     twice = Seed('bad', 'the second edit asks for what the first took away',
@@ -176,24 +190,31 @@ DESIGN_CONTROLS = (UNMODIFIED, 'S5')
 # Ten more defects, one of them made a second way (R6 is R6b with the answer's shape changed), and two changes
 # that are no defect.
 SINCE = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6b', 'R6', 'R7', 'R8', 'R9', 'R10', 'N1', 'N2']
+# ... and the fifteen its SECOND review made (P1 to P15: fourteen defects, and a change that only reads like one),
+# with the one this revision made of one of them (P5b: P5 with another number, to see what hides P5).
+SECOND = [f'P{number}' for number in range(1, 16)]
+SINCE_2 = SECOND[:5] + ['P5b'] + SECOND[5:]
 # The controls: the unmodified tree, and the changes that are no defect.
-CONTROLS = [UNMODIFIED, 'N1', 'N2']
+CONTROLS = [UNMODIFIED, 'N1', 'N2', 'P15']
 
 
 def test_every_row_of_the_design_has_its_seed_and_no_row_is_dropped():
     """The forty-seven rows of the design's table are here, each with the tier and the rule the
     design names; the five that are another way of making one of them say of which; the
-    thirteen that were added since come after them and say where they are from; and there is
-    nothing else. A row that the harness cannot kill is NOT dropped: it is a survivor, and
-    says why."""
+    twenty-nine that were added since come after them, in the order they were made, and say
+    where they are from; and there is nothing else. A row that the harness cannot kill is
+    NOT dropped: it is a survivor, and says why."""
     table = [name for name in SEEDS if not SEEDS[name].since]
     assert [name for name in table if not SEEDS[name].of] == [UNMODIFIED] + [
         name for name in DESIGN if name != UNMODIFIED]
     assert {name: SEEDS[name].of for name in table if SEEDS[name].of} == VARIANTS
-    assert list(SEEDS) == table + SINCE, 'a row that is added comes after the design\'s, and says where it is from'
+    assert list(SEEDS) == table + SINCE + SINCE_2, (
+        'a row that is added comes after the design\'s, and says where it is from')
     assert all(SEEDS[name].since.startswith('the review of this matrix (2026-12-12)') for name in SINCE)
-    assert {name: SEEDS[name].of for name in SINCE if SEEDS[name].of} == {'R6': 'R6b'}
-    assert len(SEEDS) == len(DESIGN) + len(VARIANTS) + len(SINCE) == 65
+    assert all(SEEDS[name].since.startswith('the second review of this matrix (2026-12-12)') for name in SECOND)
+    assert SEEDS['P5b'].since.startswith('the revision after that review (2026-12-12)')
+    assert {name: SEEDS[name].of for name in SINCE + SINCE_2 if SEEDS[name].of} == {'R6': 'R6b', 'P5b': 'P5'}
+    assert len(SEEDS) == len(DESIGN) + len(VARIANTS) + len(SINCE) + len(SINCE_2) == 81
     assert all(name == seed.id for name, seed in SEEDS.items())
     for name, seed in SEEDS.items():
         assert seed.what and seed.kind in (KILL, SURVIVOR, CONTROL), name
@@ -203,8 +224,8 @@ def test_every_row_of_the_design_has_its_seed_and_no_row_is_dropped():
         assert bool(seed.tier) == (not seed.of and name not in DESIGN_CONTROLS and seed.kind != CONTROL), name
         assert seed.of == '' or (seed.of in SEEDS and not SEEDS[seed.of].of), name
     # The design has two controls. One is the unmodified tree; the other is a change the finished harness names a
-    # harm in: it is a kill, held to that, and says at length that the design says otherwise. The matrix has two
-    # more, which are changes that are no defect, and nothing at all is said of them.
+    # harm in: it is a kill, held to that, and says at length that the design says otherwise. The matrix has three
+    # more, which are changes that are no defect: no test is red on them, and nothing at all is said of them.
     assert [name for name, seed in SEEDS.items() if seed.kind == CONTROL] == CONTROLS
     assert all(SEEDS[name].edits and SEEDS[name].rule == 'must NOT be reported' for name in CONTROLS[1:])
     control = SEEDS['S5']
@@ -248,6 +269,9 @@ def test_a_kill_names_the_tests_it_is_held_in_a_survivor_says_why_and_a_control_
         '1', '1+2', '2', '1+2', '-', '-']
     assert [(runner.tiers_of(SEEDS[name]), runner.held_in(SEEDS[name])) for name in ('R2', 'R6', 'N1')] == [
         ('1', '1'), ('-', '-'), ('-', '-')]
+    # A gap in naming names the tier it would be named in, and is held in no test; a variant of one names none.
+    assert [(runner.tiers_of(SEEDS[name]), runner.held_in(SEEDS[name])) for name in ('P7', 'P13', 'P5b', 'P15')] == [
+        ('1', '1'), ('1', '-'), ('-', '-'), ('-', '-')]
 
 
 def test_a_row_that_is_held_to_another_rule_than_is_named_for_it_says_so():
@@ -286,20 +310,25 @@ def test_every_seed_of_the_prior_art_is_carried_by_a_row():
     the same; or the same program but for a comment, a branch that is never taken or a word
     that nothing reads: ``ALIASES`` says which). Two are not defects at all: each judge's
     unmodified control is the control. And one is no row: two rows at once. The thirteen the
-    review of the matrix made are each a row, the one the harness cannot name among them."""
+    review of the matrix made are each a row, the one the harness cannot name among them;
+    and so are the fifteen its second review made, the one it wrote and did not run (P14)
+    and the three the harness cannot name among them."""
     art = seeding.PRIOR_ART
-    assert len(art) == len(PRIOR) == 82 + 13 and sorted(art) == sorted(PRIOR)
+    assert len(art) == len(PRIOR) == 82 + 13 + 15 and sorted(art) == sorted(PRIOR)
     assert set(art.values()) - {''} <= set(SEEDS)
     assert {name for name, row in art.items() if not row} == set(seeding.NOT_A_ROW) == {'J5:S7S8'}
     for name, seed in SEEDS.items():
         assert sorted(seed.sources) == sorted(source for source, row in art.items() if row == name), name
     assert all(source in art and art[source] and why for source, why in seeding.ALIASES.items())
-    # Every row but the one the design only argued for has prior art behind it.
-    assert [name for name, seed in SEEDS.items() if not seed.sources] == ['D2']
-    # The review's own are each a row, by the name the review gave it (X: R here, where X1 is a rule of the
+    # Every row has prior art behind it but two: the one the design only argued for, and the one this revision
+    # made itself (a seed of the second review's, with another number).
+    assert [name for name, seed in SEEDS.items() if not seed.sources] == ['D2', 'P5b']
+    # The reviews' own are each a row, by the name the review gave it (X: R here, where X1 is a rule of the
     # executor's specification).
     assert {source: row for source, row in art.items() if source.startswith('R:')} == {
         f'R:{"N" if name.startswith("N") else "X"}{name[1:]}': name for name in SINCE}
+    assert {source: row for source, row in art.items() if source.startswith('R2:')} == {
+        f'R2:{name}': name for name in SECOND}
 
 
 # Every seed of the prior art, by where it is from: spike A, B and C, judge 4, 5 and 6, the final designer (FS);
@@ -314,12 +343,14 @@ PRIOR = (
     + [f'J6:{name}' for name in ('J1', 'J2', 'J3', 'J4', 'J5', 'J6', 'J7', 'J9', 'J11', 'K6', 'K8', 'K10', 'K10b',
                                  'K11')]
     + [f'FS:{name}' for name in ('BASE', 'JS8', 'JS9', 'JS10', 'JS11', 'S4')]
-    + [f'R:{name}' for name in ('X1', 'X2', 'X3', 'X4', 'X5', 'X6', 'X6b', 'X7', 'X8', 'X9', 'X10', 'N1', 'N2')])
+    + [f'R:{name}' for name in ('X1', 'X2', 'X3', 'X4', 'X5', 'X6', 'X6b', 'X7', 'X8', 'X9', 'X10', 'N1', 'N2')]
+    + [f'R2:P{number}' for number in range(1, 16)])
 
 # The rows the harness is DECLARED not to kill. One more or one less is a line of this file that changes.
-SURVIVORS = ['D2', 'R6']
-# ... of which the ones it is red on and does not NAME.
-TRIPS = ['R6']
+SURVIVORS = ['D2', 'P13', 'P2', 'P5', 'P5b', 'R6']
+# ... of which the ones it is red on and does not NAME: an answer it cannot read (R6); a harm that does not reach
+# the broker, because another check refuses (P2, P5, P5b); a harm the specification has no word for (P13).
+TRIPS = ['R6', 'P2', 'P5', 'P5b', 'P13']
 # ... and the rows that are killed, and held to something else than the design's table says of them.
 HELD_TO_SOMETHING_ELSE = ['D1', 'D10b', 'D1a', 'D6', 'D9a', 'S14', 'S5']
 
@@ -377,7 +408,7 @@ def test_every_test_a_row_names_is_a_test_of_the_harness_in_the_tier_it_is_named
             others = [other for other in seed.expect if other is not expect and other.tier == expect.tier]
             assert not any(set(expect.tests) & set(other.tests) for other in others), (
                 f'{name}: a test is held to two first verdicts')
-    assert held_in == sum(count for count, _digest in PINNED.values()) == 816
+    assert held_in == sum(count for count, _digest in PINNED.values()) == 988
     # The helpers that spell a node id spell these.
     assert seeding.worlds('nominal') == (f'{PRODUCT}::{WORLD}[nominal]',)
     assert seeding.scenarios('in-from-flat/nominal/flat/prompt/d2') == (
@@ -415,7 +446,7 @@ def test_every_test_a_row_names_is_one_pytest_collects_in_the_tier_it_is_named_f
     assert [file for file in SUITE if not any(test.startswith(f'{file}::') for test in tiers[1])] == []
     named = {(expect.tier, test): name for name, seed in SEEDS.items() for expect in seed.expect
              for test in expect.tests}
-    assert len(named) > 100 and {tier for tier, _test in named} == {1, 2}      # (some hundred tests, 816 times)
+    assert len(named) > 100 and {tier for tier, _test in named} == {1, 2}      # (some hundred tests, 988 times)
     unknown = [f'{name}: tier {tier}: {test}' for (tier, test), name in named.items() if test not in tiers[tier]]
     assert unknown == [], 'these are the ids of no test:\n  ' + '\n  '.join(unknown)
     # NOT VACUOUS: an id that is one letter off is the id of no test. (The seed of the review: "... cannot be red".)
@@ -456,15 +487,16 @@ def test_every_verdict_a_row_names_is_a_clause_of_a_rule_of_the_specification():
         assert set(seed.never) <= kinds and len(set(seed.never)) == len(seed.never), name
         assert not set(seed.never) & {kind for expect in seed.expect for kind in (expect.first, *expect.also)}, name
     named = {expect.first.partition('/')[0] for seed in SEEDS.values() for expect in seed.expect}
-    # What the matrix shows the harness to name, rule by rule. A rule that no seed is named by FIRST has its
-    # teeth elsewhere (the specification's own tests, and the teeth of the judge): the matrix is not that.
-    assert named == NAMED_FIRST, sorted(set(S.RULES) - named)
-    assert sorted(set(S.RULES) - named) == ['I5b', 'I5c']
+    # What the matrix shows the harness to name, rule by rule: EVERY rule of the specification is the first thing
+    # said of some seed. (I5b and I5c were named first by no row until the second review's P7 and P8.)
+    assert named == NAMED_FIRST == set(S.RULES), sorted(set(S.RULES) ^ named)
+    assert {name for name, seed in SEEDS.items() for expect in seed.expect
+            if expect.first.partition('/')[0] in ('I5b', 'I5c')} == {'P7', 'P8'}
 
 
-# The rules of the specification that some seed of the matrix is held to being named by, first.
-NAMED_FIRST = {'I1a', 'I1b', 'I2', 'I3', 'I4', 'I5a', 'I5d', 'I5e', 'I5f', 'I6', 'I7', 'I8', 'I9', 'I10', 'I11',
-               'I12', 'CP'}
+# The rules of the specification that some seed of the matrix is held to being named by, first: all of them.
+NAMED_FIRST = {'I1a', 'I1b', 'I2', 'I3', 'I4', 'I5a', 'I5b', 'I5c', 'I5d', 'I5e', 'I5f', 'I6', 'I7', 'I8', 'I9',
+               'I10', 'I11', 'I12', 'CP'}
 
 
 # ---------------------------------------------------------------------------
@@ -553,6 +585,45 @@ def test_an_echo_says_nothing_of_its_own():
     assert load('{"kind": "start"}').faults == ("line 1 of the record is not a line of the recorder's (KeyError)",)
 
 
+def test_a_row_is_not_held_in_a_test_that_only_repeats_another():
+    """WHERE THE ECHO RULE DECIDES. It does not decide whether a row of the matrix as it stands is
+    killed (with no echo ever left out, every row of a whole matrix came out the same, on its
+    own records). It decides what a row may be HELD in: a test that only plays again the world an
+    earlier test played, with the same verdicts under another name, holds nothing, so that
+    one world is never counted as two. And it decides what the table shows of the red tests.
+    Both are held here, through ``unheld``, ``verdict`` and the runner's table: an echo that
+    counted as something said passed every test that defines one."""
+    control = load(recorded({'t::first': ('passed', [('clean', [])]), 't::reads-the-cache': ('passed', []),
+                             't::plays-its-own': ('passed', [('other', [])])}, exitstatus=0))
+    seeded = load(recorded({'t::first': ('failed', [('two', ['I2/now'])]),
+                            't::reads-the-cache': ('failed', [('two', ['I2/now'])]),
+                            't::plays-its-own': ('failed', [('two', ['I2/now'])])}))
+    # Held in the test that said it, and in a test that plays a world of its own (whatever its signature) ...
+    assert seeding.unheld(Expect('I2/now', ('t::first', 't::plays-its-own')), control, seeded) == {}
+    # ... and NOT in the one that only repeats it.
+    assert seeding.unheld(Expect('I2/now', ('t::reads-the-cache',)), control, seeded) == {
+        't::reads-the-cache': ['is red, and says nothing it does not say of the unmodified tree']}
+    edits = (Edit('trader/a.py', 'x', 'y'),)
+    own = Seed('K', 'a defect', edits, '1', 'I2', (Expect('I2/now', ('t::first', 't::plays-its-own')),))
+    echo = Seed('K', 'a defect', edits, '1', 'I2', (Expect('I2/now', ('t::first', 't::reads-the-cache')),))
+    assert verdict(own, {1: control}, {1: seeded}).ok
+    found = verdict(echo, {1: control}, {1: seeded})
+    assert (found.status, found.ok) == ('NOT KILLED', False)
+    assert 'tier 1: I2/now first, in 1 of 2 tests' in found.said
+    assert 't::reads-the-cache: is red, and says nothing it does not say of the unmodified tree' in found.said
+    # What the table shows: three tests are red, and two of them say it.
+    legs = {name: runner.Leg(name, 1, ('t',)) for name in (UNMODIFIED, 'K')}
+    (row,) = runner.judged([own], {(UNMODIFIED, 1): runner.Ran(legs[UNMODIFIED], control),
+                                   ('K', 1): runner.Ran(legs['K'], seeded)})
+    assert (row.red, row.first, row.said) == (3, (('I2/now', 2), ('', 1)), 'I2/now')
+    assert 'I2/now x2, no rule x1' in runner.table([row])
+    # A gap in naming is not named by an echo more often than by what it echoes, and a control of which one thing
+    # is said is said to be reported by one test.
+    control_row = Seed('C', 'a change that is no defect', edits, '', 'must NOT be reported', kind=CONTROL)
+    assert verdict(control_row, {1: control}, {1: seeded}).said == (
+        'a control, and 2 tests say something new of it: I2/now in t::first (tier 1)',)
+
+
 def test_a_test_that_ended_in_an_error_is_red_and_one_that_is_red_on_the_unmodified_tree_is_not_counted():
     """Red is a test that FAILED or ended in an ERROR (its set-up or its tear-down raised): a seed
     that breaks what a test is built on shows as that. And a test that is red on the
@@ -565,10 +636,18 @@ def test_a_test_that_ended_in_an_error_is_red_and_one_that_is_red_on_the_unmodif
     row = Seed('K', 'a defect', (Edit('trader/a.py', 'x', 'y'),), '1', 'I3', (Expect('I3/unplaced', ('t::a',)),))
     assert verdict(row, {1: GREEN}, {1: broken}).status == 'KILLED'
     gap = Seed('G', 'a defect nothing sees', row.edits, 'executor tier', 'X1', kind=SURVIVOR, gap='not in the harness')
-    assert verdict(gap, {1: GREEN}, {1: seeded_run(a=('error', []))}).status == 'KILLED'
+    seen = verdict(gap, {1: GREEN}, {1: seeded_run(a=('error', []))})
+    assert (seen.status, seen.ok) == ('SEEN', False)
     assert not verdict(SEEDS[UNMODIFIED], {1: GREEN}, {1: seeded_run(a=('error', []))}).ok
     # A control in which the same tests are red is no control: read against it, they are not red OF the seed.
     assert reds(broken, broken) == [] and [each.test for each in reds(seeded_run(b=('failed', [])), broken)] == ['t::a']
+    # A test that is red on the seeded tree and did not run on the unmodified one at all is red: it is counted
+    # (of a gap, of a control), and it is a test no row can be held in.
+    more = seeded_run(extra=('failed', [('s', ['I3/unplaced'])]))
+    assert [(each.test, each.first.kind) for each in reds(GREEN, more)] == [('t::extra', 'I3/unplaced')]
+    assert verdict(gap, {1: GREEN}, {1: more}).status == 'SEEN'
+    assert held(Expect('I3/unplaced', ('t::extra',)), GREEN, more) == [
+        't::extra: no such test ran on the unmodified tree']
     # What is new is said of EVERY test, red or green; what is red is the red ones of them.
     said = news(GREEN, seeded_run(a=('failed', [('s', ['I3/unplaced'])]), b=('passed', [('q', ['I2/now'])])))
     assert {name: [each.kind for each in new] for name, new in said.items()} == {
@@ -680,6 +759,16 @@ def test_the_first_thing_a_whole_run_says_is_of_a_rule_that_is_named_for_the_row
     assert runner.judged([both], quiet_in_tier_1)[0].said == 'I3/unplaced (2)'
     assert runner.judged([row], {(UNMODIFIED, 1): ran[(UNMODIFIED, 1)], ('K', 1): runner.Ran(leg, seeded_run())})[
         0].said == ''
+    # A row that is held to something else, AND IS AS IT SAYS, is marked (``*``). One that says so and is not as
+    # it is declared is marked as that, and with nothing else: a star beside a row that failed would read as
+    # "this is expected".
+    (starred,), (failed,) = runner.judged([declared], ran), runner.judged([declared], quiet_in_tier_1)
+    assert (starred.outcome.ok, runner.status_of(starred)) == (True, 'KILLED*')
+    assert (failed.outcome.ok, runner.status_of(failed)) == (False, 'NOT KILLED')
+    assert runner.status_of(shown) == 'NOT KILLED' and runner.status_of(runner.judged([row], {
+        **ran, ('K', 1): runner.Ran(leg, seeded_run(b=held_there))})[0]) == 'KILLED'
+    lines = runner.table([starred, failed]).splitlines()[2:]
+    assert lines[0].endswith(' KILLED*') and lines[1].endswith(' NOT KILLED   <== NOT AS DECLARED')
 
 
 def test_what_a_row_never_hears_is_said_by_no_test_red_or_green_first_or_after():
@@ -730,45 +819,120 @@ def test_a_gap_in_naming_is_red_and_says_no_rule_that_is_named_for_the_row():
                   seeded_run(a=('failed', [('s', ['I2/now', 'I5b/ids'])])),                    # after another
                   seeded_run(a=('failed', []), b=('passed', [('s', ['I5d/cancel-all'])]))):    # by a test that passes
         found = verdict(gap, {1: GREEN}, {1: named})
-        assert (found.status, found.ok) == ('KILLED', False), found
+        assert (found.status, found.ok) == ('NAMED', False), found
         assert '1 tests say a rule that is named for it' in found.said[0]
+    # ... in ANY tier that was run: named in the second, it is named.
+    in_tier_2 = verdict(gap, {1: GREEN, 2: GREEN}, {1: seeded_run(a=('failed', [])),
+                                                    2: seeded_run(b=('passed', [('s', ['I5b/ids'])]))})
+    assert (in_tier_2.status, in_tier_2.ok) == ('NAMED', False) and 'I5b/ids in t::b' in in_tier_2.said[0]
     nothing = verdict(gap, {1: GREEN}, {1: seeded_run()})
-    assert (nothing.status, nothing.ok) == ('SURVIVES', False) and 'no test is red' in nothing.said[0]
+    assert (nothing.status, nothing.ok) == ('SURVIVES', False)
+    assert nothing.said == ('declared to trip the harness, and no test is red: nothing sees it at all. The row has '
+                            'to say so.',)
+    # (Nothing red, and a test that passes says something else than the rule that is named: seen, and not as it
+    # is declared either.)
+    aside = verdict(gap, {1: GREEN}, {1: seeded_run(b=('passed', [('s', ['I2/now'])]))})
+    assert (aside.status, aside.ok) == ('SEEN', False) and '1 tests say something new of it: I2/now in t::b' in (
+        aside.said[0])
+    # Red in the second tier alone, it trips there, and red in the first alone, there: every tier that was run
+    # is read.
+    assert verdict(gap, {1: GREEN, 2: GREEN}, {1: seeded_run(), 2: seeded_run(a=('failed', []))}).status == 'TRIPS'
+    assert verdict(gap, {1: GREEN, 2: GREEN}, {1: seeded_run(a=('failed', [])), 2: seeded_run()}).status == 'TRIPS'
     # A gap in naming names what it would be named by.
     unnamed = dataclasses.replace(gap, rule='nothing in particular')
-    assert not verdict(unnamed, {1: GREEN}, {1: seeded_run(a=('failed', []))}).ok
+    assert verdict(unnamed, {1: GREEN}, {1: seeded_run(a=('failed', []))}) == Outcome('NOT NAMED', False, (
+        'declared a gap of the harness in naming, and no rule is named for the row: there is nothing it could be '
+        'named by',))
     # A gap that nothing sees is still held to that: red, it is seen.
     plain = dataclasses.replace(gap, trips=False)
-    assert verdict(plain, {1: GREEN}, {1: seeded_run()}) == Outcome('SURVIVES', True, ('no test is red',))
-    assert verdict(plain, {1: GREEN}, {1: seeded_run(a=('failed', []))}).status == 'KILLED'
-    # The row of the matrix that is one: named by its row's rule.
+    assert verdict(plain, {1: GREEN}, {1: seeded_run()}) == Outcome('SURVIVES', True, (
+        'no test is red, and nothing new is said of it',))
+    assert verdict(plain, {1: GREEN}, {1: seeded_run(a=('failed', []))}).status == 'SEEN'
+    # The rows of the matrix that are one: each named by its rule (a variant, by its row's).
     assert (SEEDS['R6'].trips, SEEDS['R6'].kind, rules_named(SEEDS['R6']), SEEDS['R6b'].kind) == (
         True, SURVIVOR, ('I5d',), KILL)
+    assert [(name, rules_named(SEEDS[name])) for name in TRIPS[1:]] == [
+        ('P2', ('I1a',)), ('P5', ('I1a',)), ('P5b', ('I1a',)), ('P13', ('I10',))]
 
 
-def test_a_survivor_that_is_killed_and_a_control_that_is_reported_are_not_as_declared():
-    gap = Seed('G', 'a defect the harness cannot see', (Edit('trader/a.py', 'x', 'y'),), 'executor tier', 'X1',
+def test_a_gap_that_something_sees_and_a_control_that_is_reported_or_red_are_not_as_declared():
+    """A gap that is declared to be seen by NOTHING is held to that: no test is red, and no test,
+    red or green, says anything new of it. (It was seen only by red tests: a test that passed
+    and said the very rule that is named for the row left it "SURVIVES".) And a control is held
+    to MORE than a kill is: nothing new is said of it, and NO TEST IS RED on it, whether or not
+    a rule is named. (It was QUIET with forty of a hundred tests red, as long as none named a
+    rule: "every control green" was held of the unmodified tree alone.) Neither is ever called
+    killed: red is not killed."""
+    gap = Seed('G', 'a defect the harness cannot see', (Edit('trader/a.py', 'x', 'y'),), 'executor tier', 'X1 / I2',
                kind=SURVIVOR, gap='the executor is not in the harness')
-    assert verdict(gap, {1: GREEN}, {1: seeded_run()}) == Outcome('SURVIVES', True, ('no test is red',))
+    quiet = Outcome('SURVIVES', True, ('no test is red, and nothing new is said of it',))
+    assert verdict(gap, {1: GREEN}, {1: seeded_run()}) == quiet
     seen = verdict(gap, {1: GREEN}, {1: seeded_run(a=('failed', [('s', ['I2/now'])]))})
-    assert (seen.status, seen.ok) == ('KILLED', False) and "{'I2/now': 1}" in seen.said[0]
+    assert (seen.status, seen.ok) == ('SEEN', False)
+    assert seen.said == ("declared a gap of the harness that nothing sees, and 1 tests are red: {'I2/now': 1} and 1 "
+                         "tests say something new of it: I2/now in t::a (tier 1). Say what it is held to.",)
     # ... and a survivor that is red with no rule named is no survivor either: something sees it.
-    assert not verdict(gap, {1: GREEN}, {1: seeded_run(a=('failed', []))}).ok
+    unnamed = verdict(gap, {1: GREEN}, {1: seeded_run(a=('failed', []))})
+    assert (unnamed.status, unnamed.ok) == ('SEEN', False)
+    assert unnamed.said == ("declared a gap of the harness that nothing sees, and 1 tests are red: {'no rule': 1}. "
+                            "Say what it is held to.",)
+    # THE REVIEW'S CASE: nothing is red, and a test that PASSES says something new (here: the rule that is named
+    # for the row, in two of its clauses). The same record fails a control and a gap in naming.
+    passing = seeded_run(b=('passed', [('s', ['I2/now', 'I2/filled'])]))
+    aside = verdict(gap, {1: GREEN}, {1: passing})
+    assert (aside.status, aside.ok) == ('SEEN', False)
+    assert aside.said == ('declared a gap of the harness that nothing sees, and 1 tests say something new of it: '
+                          'I2/now in t::b (tier 1). Say what it is held to.',)
+    # ... beside an expected failure that still fails as expected, too: what is new is new wherever it is said.
+    pinned_and_more = seeded_run(f=('xfailed', [('pin', ['I8/unneeded', 'I3/unplaced'])]))
+    assert verdict(gap, {1: GREEN}, {1: pinned_and_more}).status == 'SEEN'
+    # In EVERY tier that was run: red in the second, or said there by a test that passes, it is seen; and so it
+    # is where the first is red and the second is quiet.
+    for second in (seeded_run(a=('failed', [])), passing):
+        later = verdict(gap, {1: GREEN, 2: GREEN}, {1: seeded_run(), 2: second})
+        assert (later.status, later.ok) == ('SEEN', False), later
+    assert verdict(gap, {1: GREEN, 2: GREEN}, {1: seeded_run(a=('failed', [])), 2: seeded_run()}).status == 'SEEN'
+    assert verdict(gap, {1: GREEN, 2: GREEN}, {1: seeded_run(), 2: seeded_run()}) == quiet
+
     control = Seed('C', 'a change that is no defect', (Edit('trader/a.py', 'x', 'y'),), '', 'must NOT be reported',
                    kind=CONTROL)
-    assert verdict(control, {1: GREEN}, {1: seeded_run()}).status == 'QUIET'
+    assert verdict(control, {1: GREEN}, {1: seeded_run()}) == Outcome('QUIET', True, (
+        'no test is red, and nothing new is said of it',))
     reported = verdict(control, {1: GREEN}, {1: seeded_run(b=('failed', [('s', ['I2/now'])]))})
-    assert (reported.status, reported.ok) == ('REPORTED', False) and 'I2/now in t::b (tier 1)' in reported.said[0]
+    assert (reported.status, reported.ok) == ('REPORTED', False)
+    assert reported.said == ('a control, and 1 tests say something new of it: I2/now in t::b (tier 1)',)
     # ... and so is one of which a test that PASSES says something new: nothing new may be said of it at all.
-    aside = verdict(control, {1: GREEN}, {1: seeded_run(b=('passed', [('s', ['I2/now'])]))})
+    aside = verdict(control, {1: GREEN}, {1: passing})
     assert (aside.status, aside.ok) == ('REPORTED', False) and 'I2/now in t::b (tier 1)' in aside.said[0]
-    # A record that differs with no rule named is not a report of harm, and is said.
-    differs = verdict(control, {1: GREEN}, {1: seeded_run(b=('failed', []))})
-    assert (differs.status, differs.ok) == ('QUIET', True) and '1 tests are red, and name no rule' in differs.said[0]
-    # The unmodified tree is green, or nothing can be said of anything.
+    # THE REVIEW'S CASE: tests are red on it, and none names a rule (a record that differs, an assertion of a
+    # test's own). That is not a report of harm, and it is not a harness that is green on a change that is no
+    # defect: the control is RED.
+    red = verdict(control, {1: GREEN}, {1: seeded_run(a=('failed', []), b=('error', []))})
+    assert (red.status, red.ok) == ('RED', False)
+    assert red.said == ('a control, and 2 tests are red on it and name no rule: t::a, t::b. A change that is no '
+                        'defect leaves the harness green.',)
+    many = verdict(control, {1: load(recorded({f't::{number}': ('passed', []) for number in range(40)}, 0))},
+                   {1: load(recorded({f't::{number}': ('failed', []) for number in range(40)}))})
+    assert (many.status, many.ok) == ('RED', False) and many.said[0].startswith(
+        'a control, and 40 tests are red on it and name no rule: t::0, t::1, t::2 ...')
+    # ... in EVERY tier that was run: red, or said, in the second, it is no quiet control; nor red in the first
+    # where the second is quiet.
+    assert verdict(control, {1: GREEN, 2: GREEN}, {1: seeded_run(), 2: seeded_run(b=('failed', []))}).status == 'RED'
+    assert verdict(control, {1: GREEN, 2: GREEN}, {1: seeded_run(b=('failed', [])), 2: seeded_run()}).status == 'RED'
+    said_later = verdict(control, {1: GREEN, 2: GREEN}, {1: seeded_run(), 2: passing})
+    assert (said_later.status, said_later.ok) == ('REPORTED', False) and '(tier 2)' in said_later.said[0]
+    # A test that is red on the unmodified tree too is not red OF the change; and an expected failure that still
+    # fails as expected, and says what it says of the unmodified tree, is no red test at all.
+    assert verdict(control, {1: seeded_run(a=('failed', []))}, {1: seeded_run(a=('failed', []))}).status == 'QUIET'
+    # The unmodified tree is green, or nothing can be said of anything. It is read OF ITSELF: read against
+    # itself, as every other row is read against it, no test of it is ever red.
     unmodified = SEEDS[UNMODIFIED]
     assert verdict(unmodified, {1: GREEN}, {1: GREEN}) == Outcome('QUIET', True, ('0 tests are red',))
     assert not verdict(unmodified, {1: GREEN}, {1: seeded_run(b=('failed', []))}).ok
+    itself = seeded_run(b=('failed', []), a=('error', []))
+    assert reds(itself, itself) == []
+    assert verdict(unmodified, {1: itself}, {1: itself}) == Outcome('RED', False, ('2 tests are red: t::a, t::b',))
+    assert verdict(unmodified, {1: GREEN, 2: itself}, {1: GREEN, 2: itself}).status == 'RED'
 
 
 # ---------------------------------------------------------------------------
@@ -847,9 +1011,18 @@ def test_a_seed_is_applied_to_the_copy_and_to_nothing_else_and_a_tree_that_chang
     assert runner.fingerprint(root) != before and runner.dirt(root) == ' M trader/a.py'
 
 
-def test_the_runs_a_row_asks_for_are_the_whole_of_tier_1_and_the_tests_of_tier_2_it_names():
+def test_the_runs_a_row_asks_for_are_the_whole_of_tier_1_and_the_tests_of_tier_2_it_names(monkeypatch):
     assert runner.SCRUBBED and {'PYTHONPATH', 'MMR_EXEC_MODEL_TIER', 'MMR_EXEC_MODEL_SHARD', 'PYTEST_ADDOPTS',
                                 'VIRTUAL_ENV'} <= set(runner.SCRUBBED)
+    # WHAT A RUN DOES NOT INHERIT. The caller of the matrix has every one of these in its environment, each with a
+    # value that would make a run another run: another interpreter's environment, a shard (a quarter of the
+    # suite: a gap would "survive" on it and a control keep "quiet"), a selection, a tier, another place for logs.
+    # (Whether the caller of THIS test happens to have one of them set is not what holds it.)
+    inherited = {name: f'inherited-{name.lower()}' for name in runner.SCRUBBED}
+    inherited.update(MMR_EXEC_MODEL_SHARD='1/4', PYTEST_ADDOPTS='-k nothing_at_all', MMR_EXEC_MODEL_TIER='3')
+    for name, value in inherited.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv('SOMETHING_OF_THE_CALLERS', 'kept')
     chosen = [SEEDS[UNMODIFIED], SEEDS['D6'], SEEDS['S12']]
     legs = runner.legs_of(chosen)
     assert [(leg.seed, leg.tier) for leg in legs] == [(UNMODIFIED, 1), (UNMODIFIED, 2), ('D6', 1), ('S12', 1),
@@ -861,6 +1034,18 @@ def test_the_runs_a_row_asks_for_are_the_whole_of_tier_1_and_the_tests_of_tier_2
     everything = runner.legs_of(list(SEEDS.values()))
     control = next(leg for leg in everything if (leg.seed, leg.tier) == (UNMODIFIED, 2))
     assert set(control.selection) == {test for seed in SEEDS.values() for test in seeding.tests_of(seed, 2)}
+    # ... and a ROW is run there for its own, not for everybody's: two rows that are held in two scenarios of
+    # tier 2 are each run in one, and the control in both.
+    asked = {(leg.seed, leg.tier): leg.selection for leg in runner.legs_of(
+        [SEEDS[UNMODIFIED], SEEDS['S12'], SEEDS['J9']])}
+    assert asked[('S12', 2)] == seeding.tests_of(SEEDS['S12'], 2) != asked[('J9', 2)] == seeding.tests_of(
+        SEEDS['J9'], 2)
+    assert set(asked[(UNMODIFIED, 2)]) == set(asked[('S12', 2)]) | set(asked[('J9', 2)])
+    assert [len(asked[key]) for key in ((UNMODIFIED, 2), ('S12', 2), ('J9', 2))] == [2, 1, 1]
+    # The whole matrix: every row once in tier 1, the control and the nine rows that name tests of tier 2 there.
+    assert (len(everything), sum(leg.tier == 2 for leg in everything)) == (len(SEEDS) + 10, 10) == (91, 10)
+    assert [leg.seed for leg in everything if leg.tier == 2] == [
+        UNMODIFIED, 'D10a', 'D10b', 'JS8', 'JS10', 'S3', 'S9', 'S12', 'S14', 'J9']
     # Every run loads the recorder, runs nothing from a cache, and is told its tier and where to write.
     command = runner.command(legs[4])
     assert command[:3] == [sys.executable, '-m', 'pytest'] and '-p' in command and 'execution_model.seeds' in command
@@ -869,7 +1054,17 @@ def test_the_runs_a_row_asks_for_are_the_whole_of_tier_1_and_the_tests_of_tier_2
     assert environment['MMR_EXEC_MODEL_TIER'] == '2' and environment['PYTHONHASHSEED'] == '7'
     assert environment['PYTHONPATH'].split(os.pathsep) == ['/copy/tests', '/copy']
     assert environment[seeding.RECORD] == '/results/S12.t2.jsonl' and environment[seeding.ORIGIN] == str(REPOSITORY)
-    assert not {'VIRTUAL_ENV', 'MMR_EXEC_MODEL_SHARD', 'PYTEST_ADDOPTS'} & set(environment)
+    # Nothing of what a run does not inherit is handed on: three of the names are the run's own, with the run's
+    # own values, and the others are not there at all. What is not on the list is the caller's, and is kept.
+    own = {'PYTHONPATH', 'MMR_EXEC_MODEL_TIER', 'MMR_LOG_DIR'}
+    assert set(runner.SCRUBBED) & set(environment) == own
+    assert environment['MMR_LOG_DIR'] == '/copy/.kill-matrix-logs'
+    assert not [name for name in runner.SCRUBBED if environment.get(name) == inherited[name]]
+    assert environment['SOMETHING_OF_THE_CALLERS'] == 'kept' and environment['PYTHONDONTWRITEBYTECODE'] == '1'
+    # ... in tier 1 as in tier 2, and whatever the hash seed.
+    first = runner.environment(legs[0], Path('/copy'), Path('/results/unmodified.t1.jsonl'), REPOSITORY, '0')
+    assert set(runner.SCRUBBED) & set(first) == own and (first['MMR_EXEC_MODEL_TIER'], first['PYTHONHASHSEED']) == (
+        '1', '0')
 
 
 def test_a_run_that_is_no_evidence_says_why():
@@ -899,6 +1094,19 @@ def test_a_run_that_is_no_evidence_says_why():
     # with a finding's expected failure.
     assert runner.faults_of(dataclasses.replace(good, exitstatus=1, tests={
         't::a': Ended('failed'), 't::b': Ended('error'), 't::f': Ended('xfailed')}), copy) == []
+    # THE UNMODIFIED TREE'S run is held to more: it is green, and it is a run of something. One that ended and
+    # ran no test at all is green on nothing (and so nothing would be red against it).
+    leg = runner.Leg(UNMODIFIED, 1, ('t',))
+    assert runner.green({(UNMODIFIED, 1): runner.Ran(leg, good)}, Path('/results')) is None
+    for run, why in ((dataclasses.replace(good, tests={}), 'it ran no test at all'),
+                     (dataclasses.replace(good, exitstatus=1, tests={'t::a': Ended('failed')}), '1 tests are red')):
+        with pytest.raises(runner.Refused, match='the harness is not green on the unmodified tree in tier 1') as told:
+            runner.green({(UNMODIFIED, 1): runner.Ran(leg, run)}, Path('/results'))
+        assert why in str(told.value) and '(see /results/unmodified.t1.log)' in str(told.value)
+    # ... of the unmodified tree's runs only: a seeded run that is red is what it is there for.
+    assert runner.green({(UNMODIFIED, 1): runner.Ran(leg, good), ('D6', 1): runner.Ran(runner.Leg('D6', 1, ('t',)),
+                         dataclasses.replace(good, exitstatus=1, tests={'t::a': Ended('failed')}))},
+                        Path('/results')) is None
 
 
 # ---------------------------------------------------------------------------
@@ -926,8 +1134,9 @@ def results_of(tmp_path, runs: dict, edits: dict = None, beside: dict = None, en
         (results / f'{leg.label}.meta.json').write_text(json.dumps(
             {key: value for key, value in meta.items() if value is not None}))
     if ended:
-        (results / runner.RUN).write_text(json.dumps({'tree': 'f' * 64, 'clean': True, 'jobs': 4, 'hash_seed': '0',
-                                                      'minutes': 60.0, 'python': '3.12.0'}))
+        (results / runner.RUN).write_text(json.dumps({
+            'tree': 'f' * 64, 'clean': True, 'jobs': 4, 'hash_seed': '0', 'minutes': 60.0, 'python': '3.12.0',
+            'rows': sorted({name for name, _tier in runs}), 'runs': sorted(f'{name}.t{tier}' for name, tier in runs)}))
     return results
 
 
@@ -941,7 +1150,7 @@ def suite_run(red: dict = None, exitstatus: int = 0, without: tuple = (), **end)
     return recorded(tests, exitstatus=exitstatus, **end)
 
 
-def test_the_matrix_exits_0_only_if_every_row_is_what_it_is_declared_to_be(tmp_path, capsys):
+def test_the_matrix_exits_0_only_if_every_row_is_what_it_is_declared_to_be(tmp_path, capsys, monkeypatch):
     """Judged again from records (``--from``: nothing is run). D4 is held to I1a first in a
     pinned sequence, in every world of the product and in a scenario: with exactly that on
     record it is KILLED and the exit status is 0; green in ONE of them, or named there by
@@ -952,11 +1161,11 @@ def test_the_matrix_exits_0_only_if_every_row_is_what_it_is_declared_to_be(tmp_p
     tests = seeding.tests_of(row, 1)
     killed = {test: ['I1a/unauthorised', 'I2/now', 'I2/entry-fills'] for test in tests}
 
-    def matrix(seeded, control=None, edits=None, name='D4', **how) -> tuple:
+    def matrix(seeded, control=None, edits=None, name='D4', arguments=('--another-tree',), **how) -> tuple:
         results = results_of(tmp_path / str(len(list(tmp_path.iterdir()))), {
             (UNMODIFIED, 1): suite_run() if control is None else control, **({(name, 1): seeded} if seeded else {})},
             edits, **how)
-        status = runner.main([name, '--from', str(results)])
+        status = runner.main([name, '--from', str(results), *arguments])
         return status, capsys.readouterr()
     status, printed = matrix(suite_run(killed, exitstatus=1))
     assert status == 0 and 'KILLED' in printed.out and 'NOT AS DECLARED' not in printed.out
@@ -964,9 +1173,47 @@ def test_the_matrix_exits_0_only_if_every_row_is_what_it_is_declared_to_be(tmp_p
     # (What is only read back is left as it was found: nothing is written beside the records.)
     assert sorted(path.name for path in (tmp_path / '0' / 'results').iterdir()) == [
         'D4.t1.jsonl', 'D4.t1.meta.json', 'run.json', 'unmodified.t1.jsonl', 'unmodified.t1.meta.json']
-    # (Which tree the records are of is said, and whether it is the one that stands: for a person to read.)
-    assert ('the records are of a run of 60.0 minutes with 4 jobs, on a working tree that was clean and was left as '
-            'it was: ANOTHER tree than the one that stands (ffffffffffffffff)') in printed.err
+    # RECORDS OF ANOTHER TREE THAN THE ONE THAT STANDS (as these are: they are made by hand). Which tree they are
+    # of is said, with the rows the matrix that left them ran. And WHERE THE TABLE IS, in its last line: what is
+    # shown is not shown of this tree. That is what the caller said is meant (--another-tree), and the status is
+    # what the rows are.
+    assert ('the records were last run into by a matrix of 2 rows (D4 unmodified) that took 60.0 minutes with 4 '
+            'jobs, on a working tree that was clean and was left as it was: ANOTHER tree than the one that stands '
+            '(ffffffffffffffff)') in printed.err
+    assert printed.out.rstrip().splitlines()[-1] == (
+        'THE RECORDS ARE OF ANOTHER TREE THAN THE ONE THAT STANDS: what is shown above is shown of the tree they '
+        'were made on, and not of this one (--another-tree: that is meant).')
+    # Where nobody says it is meant, the same records, with every row as it is declared, FAIL the matrix: a table
+    # of another tree is not a table of this one, and a status of 0 beside it says it is.
+    status, printed = matrix(suite_run(killed, exitstatus=1), arguments=())
+    assert status == 1 and '2 rows: 1 KILLED, 1 QUIET' in printed.out and 'NOT AS DECLARED' not in printed.out
+    assert printed.out.rstrip().splitlines()[-1] == (
+        'THE RECORDS ARE OF ANOTHER TREE THAN THE ONE THAT STANDS: what is shown above is shown of the tree they '
+        'were made on, and not of this one. The matrix fails; say --another-tree where the difference is meant.')
+    # ... and records of the tree that stands are evidence of it with nothing said: status 0, and no such line.
+    stands = results_of(tmp_path / 'stands', {(UNMODIFIED, 1): suite_run(),
+                                              ('D4', 1): suite_run(killed, exitstatus=1)})
+    kept = json.loads((stands / runner.RUN).read_text())
+    (stands / runner.RUN).write_text(json.dumps({**kept, 'tree': runner.fingerprint(REPOSITORY)}))
+    assert runner.main(['D4', '--from', str(stands)]) == 0
+    printed = capsys.readouterr()
+    assert 'ANOTHER TREE' not in printed.out and 'was left as it was: the tree as it stands' in printed.err
+    assert printed.out.rstrip().splitlines()[-1].startswith('2 rows: 1 KILLED, 1 QUIET; records and logs in ')
+    # (What a matrix that ended leaves says which rows it ran. One that does not is not this runner's.)
+    (stands / runner.RUN).write_text(json.dumps({name: value for name, value in kept.items() if name != 'rows'}))
+    assert runner.main(['D4', '--from', str(stands)]) == 2
+    assert "has no record of a matrix that ended (run.json: KeyError: 'rows')" in capsys.readouterr().err
+    # A tree that cannot be compared with the one the records are of is not known to be it: the matrix fails.
+    (stands / runner.RUN).write_text(json.dumps({**kept, 'tree': runner.fingerprint(REPOSITORY)}))
+
+    def incomparable(root):
+        raise runner.Refused('git status failed')
+    monkeypatch.setattr(runner, 'fingerprint', incomparable)
+    assert runner.main(['D4', '--from', str(stands)]) == 1
+    printed = capsys.readouterr()
+    assert 'was left as it was: a tree that cannot be compared with this one' in printed.err
+    assert '2 rows: 1 KILLED, 1 QUIET' in printed.out and 'THE RECORDS ARE OF ANOTHER TREE' in printed.out
+    monkeypatch.undo()
     # The same records, of a run that was made with OTHER EDITS than the row has now, are evidence of nothing.
     status, printed = matrix(suite_run(killed, exitstatus=1), edits={'D4': seeding.identity(SEEDS['D6'])})
     assert status == 1 and 'NO EVIDENCE' in printed.out and 'made with other edits than this row has now' in printed.out
@@ -1008,7 +1255,7 @@ def test_a_record_is_evidence_only_of_what_it_says_of_its_own_run(tmp_path, caps
     def matrix(seeded, name='D4', control=None, **how) -> tuple:
         results = results_of(tmp_path / str(len(list(tmp_path.iterdir()))), {
             (UNMODIFIED, 1): suite_run() if control is None else control, (name, 1): seeded}, **how)
-        status = runner.main([name, '--from', str(results)])
+        status = runner.main([name, '--from', str(results), '--another-tree'])
         return status, capsys.readouterr()
     assert matrix(good)[0] == 0
     lines = good.splitlines()
@@ -1069,6 +1316,121 @@ def test_a_record_is_evidence_only_of_what_it_says_of_its_own_run(tmp_path, caps
     assert runner.main(['D4', '--from', str(results)]) == 2 and 'JSONDecodeError' in capsys.readouterr().err
 
 
+def test_the_tier_2_half_of_a_rows_evidence_is_held_as_the_tier_1_half_is(tmp_path, capsys):
+    """Nine rows are held in tier 2, three of them there alone, and a row is as good as BOTH of
+    its runs: the run of tier 2 is evidence only if its record says what a run has to say, was
+    made with the edits the row has now and on the tree the unmodified one's was, and ran
+    every test of the control's that it was asked for; and the harness is green on the
+    unmodified tree in tier 2 as in tier 1, or nothing can be said of any seed. (Every case of
+    the test before this one is of a row with no run in tier 2: the runner did all of this,
+    and no test held it to any of it.)
+
+    S12 is held in tier 2 alone (three exits, where tier 1 is two deep). Each case is a record
+    of its tier-2 run that would be KILLED, exit 0, were it evidence."""
+    row = SEEDS['S12']
+    (test,) = seeding.tests_of(row, 2)
+    assert row.kind == KILL and seeding.tests_of(row, 1) == () and [expect.first for expect in row.expect] == ['I2/now']
+    every = {name: ('passed', []) for seed in SEEDS.values() for name in seeding.tests_of(seed, 2)}
+    assert test in every and len(every) > 3
+    quiet = recorded(every, exitstatus=0)
+    killed = {test: ('failed', [('judge', ['I2/now'])])}
+    good = recorded(killed, exitstatus=1)
+
+    def matrix(seeded, control=None, **how) -> tuple:
+        results = results_of(tmp_path / str(len(list(tmp_path.iterdir()))), {
+            (UNMODIFIED, 1): suite_run(), (UNMODIFIED, 2): quiet if control is None else control,
+            ('S12', 1): suite_run(), ('S12', 2): seeded}, **how)
+        status = runner.main(['S12', '--from', str(results), '--another-tree'])
+        return status, capsys.readouterr()
+    status, printed = matrix(good)
+    assert status == 0 and '2 rows: 1 KILLED, 1 QUIET' in printed.out and 'NOT AS DECLARED' not in printed.out
+    assert 'tier 2: I2/now first, in 1 of 1 tests' in runner.detail(runner.judged([row], {
+        (UNMODIFIED, 2): runner.Ran(runner.Leg(UNMODIFIED, 2, (test,)), load(quiet)),
+        ('S12', 2): runner.Ran(runner.Leg('S12', 2, (test,)), load(good))}), True)
+    for seeded, how, fault in (
+            # The record of the run of tier 2 says of itself that it is no evidence ...
+            ('\n'.join(good.splitlines()[:-1]), {}, 'tier 2: it did not end: its record has no last line'),
+            (recorded({**killed, 't::not-run': ('skipped', [])}), {}, 'tier 2: 1 tests were skipped'),
+            (recorded(killed, exitstatus=2), {}, 'tier 2: pytest ended with status 2'),
+            (recorded(killed, foreign=('trader.sdk',)), {}, 'tier 2: imported from the working tree: trader.sdk'),
+            (recorded(killed, faults=('t: KeyError',)), {}, 'tier 2: the recorder failed 1 times: t: KeyError'),
+            # ... or what the runner wrote beside it does: a fault then; other edits than the row has now; another
+            # copy than the run was made in; another tree than the unmodified one's; another run's record.
+            (good, {'faults': ['it was still running at its time limit, and was killed']}, 'tier 2: it was still'),
+            (good, {'edits': seeding.identity(SEEDS['D6'])}, 'tier 2: it was made with other edits than this row'),
+            (good, {'copy': '/the-copy-of-another-run'}, 'tier 2: trader was imported from /copy/trader/__init__'),
+            (good, {'tree': 'another-tree'}, 'tier 2: it was run on another tree than the unmodified one was'),
+            (good, {'tier': 1}, 'tier 2: it is the record of another run: of S12, in tier 1'),
+            # It ran, and ended, and did not run the test of the control's that it was asked for.
+            (recorded({}, exitstatus=0), {}, 'tier 2: 1 tests of the control did not run')):
+        status, printed = matrix(seeded, beside={('S12', 2): how})
+        assert status == 1 and 'NO EVIDENCE   <== NOT AS DECLARED' in printed.out, (fault, printed.out[-800:])
+        assert fault in printed.out and '1 ROWS ARE NOT AS DECLARED: S12' in printed.out, (fault, printed.out[-800:])
+    # THE UNMODIFIED TREE, IN TIER 2: red there, or no evidence there, nothing can be said of any seed.
+    for control, why in ((recorded({**every, test: ('failed', [])}), '1 tests are red'),
+                         ('\n'.join(quiet.splitlines()[:-1]), 'it did not end: its record has no last line'),
+                         (recorded({**every, 't::not-run': ('skipped', [])}, exitstatus=0), '1 tests were skipped')):
+        status, printed = matrix(good, control=control)
+        assert status == 2 and printed.out == '', why
+        assert 'the harness is not green on the unmodified tree in tier 2, so nothing can be said of any seed' in (
+            printed.err) and why in printed.err, (why, printed.err)
+    # ... and a record of it that is of another tree than its record of tier 1 is no evidence of the control.
+    status, printed = matrix(good, beside={(UNMODIFIED, 2): {'tree': 'another-tree'}})
+    assert status == 1 and '1 ROWS ARE NOT AS DECLARED: unmodified' in printed.out
+    assert 'tier 2: it was run on another tree than the unmodified one was' in printed.out
+
+
+def test_a_control_that_is_red_and_a_gap_of_which_something_is_said_fail_the_matrix(tmp_path, capsys):
+    """THE SECOND REVIEW'S CASES, through the matrix itself (records made by hand, read back).
+    A change that is no defect with forty of its tests red and no rule named printed QUIET,
+    exit 0; and the gap that nothing is declared to see printed SURVIVES, exit 0, beside a
+    test that passed and said the rule that is named for the row. Both fail the matrix now,
+    and neither is called killed. And the rows the harness is red on and cannot name are
+    held to being exactly that."""
+    every = list(load(suite_run()).tests)
+    assert len(every) > 100
+
+    def matrix(name, seeded) -> tuple:
+        results = results_of(tmp_path / str(len(list(tmp_path.iterdir()))), {
+            (UNMODIFIED, 1): suite_run(), (name, 1): seeded})
+        status = runner.main([name, '--from', str(results), '--another-tree'])
+        return status, capsys.readouterr().out
+    for name in CONTROLS[1:]:
+        status, out = matrix(name, suite_run({test: [] for test in every[:40]}, exitstatus=1))
+        assert status == 1 and 'RED   <== NOT AS DECLARED' in out and f'1 ROWS ARE NOT AS DECLARED: {name}' in out
+        assert 'a control, and 40 tests are red on it and name no rule' in out and ' no rule x40 ' in out
+        assert '2 rows: 1 QUIET, 1 RED' in out and 'KILLED' not in out
+        # ONE test that is red is a control that is red.
+        status, out = matrix(name, suite_run({every[-1]: []}, exitstatus=1))
+        assert status == 1 and 'RED   <== NOT AS DECLARED' in out and '1 tests are red on it and name no rule' in out
+        # ... and one of which a red test names a rule is reported.
+        status, out = matrix(name, suite_run({every[-1]: ['I2/now']}, exitstatus=1))
+        assert status == 1 and 'REPORTED   <== NOT AS DECLARED' in out
+        status, out = matrix(name, suite_run())
+        assert status == 0 and '2 rows: 2 QUIET' in out and 'NOT AS DECLARED' not in out
+    # The gap that nothing sees (D2): nothing is red, and a test that passes says something new.
+    tests = {test: ('passed', []) for test in every}
+    tests[every[3]] = ('passed', [('judge-x', ['I2/now', 'I2/filled'])])
+    status, out = matrix('D2', recorded(tests, exitstatus=0))
+    assert status == 1 and 'SEEN   <== NOT AS DECLARED' in out and '1 ROWS ARE NOT AS DECLARED: D2' in out
+    assert 'declared a gap of the harness that nothing sees, and 1 tests say something new of it: I2/now in' in out
+    # ... and red with no rule named, it is seen: and is not said to be killed.
+    status, out = matrix('D2', suite_run({every[0]: []}, exitstatus=1))
+    assert status == 1 and 'SEEN   <== NOT AS DECLARED' in out and 'KILLED' not in out
+    assert "1 tests are red: {'no rule': 1}" in out
+    assert matrix('D2', suite_run())[0] == 0
+    # The rows the harness is red on and cannot name: red, and no rule that is named for the row is said.
+    for name in TRIPS:
+        named = {'R6': 'I5d/cancel', 'P13': 'I10/attached'}.get(name, 'I1a/unauthorised')
+        assert named.partition('/')[0] in rules_named(SEEDS[name])
+        status, out = matrix(name, suite_run({every[0]: [], every[1]: ['I2/now']}, exitstatus=1))
+        assert status == 0 and '2 rows: 1 QUIET, 1 TRIPS' in out and 'NOT AS DECLARED' not in out
+        status, out = matrix(name, suite_run())
+        assert status == 1 and 'SURVIVES   <== NOT AS DECLARED' in out
+        status, out = matrix(name, suite_run({every[0]: [], every[1]: ['I2/now', named]}, exitstatus=1))
+        assert status == 1 and 'NAMED   <== NOT AS DECLARED' in out and 'KILLED' not in out
+
+
 def test_a_seed_that_does_not_apply_or_a_tree_that_is_not_clean_stops_the_matrix_before_anything_is_run(
         monkeypatch, capsys, tmp_path):
     """Status 2, and no copy was made and no test was run: an anchor that is not in the tree as
@@ -1087,6 +1449,9 @@ def test_a_seed_that_does_not_apply_or_a_tree_that_is_not_clean_stops_the_matrix
     assert 'THE MATRIX WAS NOT RUN: a seed does not apply to the tree as it is' in printed.err
     assert 'STALE: Mismatch' in printed.err and printed.out == ''
     assert runner.main(['NO-SUCH-SEED']) == 2 and "no seed is called ['NO-SUCH-SEED']" in capsys.readouterr().err
+    # A probe is run, and what is read back is not: asked for together, neither is done.
+    assert runner.main(['D6', '--probe', 'tests/no_such.py', '--from', str(tmp_path)]) == 2
+    assert '--probe and --from are not asked for together' in capsys.readouterr().err
     monkeypatch.setattr(runner, 'dirt', lambda root: ' M trader/sdk.py')
     assert runner.main(['D6']) == 2 and 'the working tree is not clean' in capsys.readouterr().err
     assert ran == []
@@ -1103,6 +1468,8 @@ def test_a_seed_that_does_not_apply_or_a_tree_that_is_not_clean_stops_the_matrix
 
 ONE = Seed('ONE', 'x is two', (Edit('trader/a.py', 'x = 1\n', 'x = 2\n'),), '1', 'I3',
            (Expect('I3/unplaced', ('t.py::a',)),))
+TWO = Seed('TWO', 'x is three (a row of the small matrix that no test asks for)',
+           (Edit('trader/a.py', 'x = 1\n', 'x = 3\n'),), '1', 'I3', (Expect('I3/unplaced', ('t.py::b',)),))
 QUIET = {'t.py::a': ('passed', []), 't.py::b': ('passed', [])}
 KILLED = {'t.py::a': ('failed', [('s', ['I3/unplaced'])]), 't.py::b': ('passed', [])}
 
@@ -1110,12 +1477,13 @@ KILLED = {'t.py::a': ('failed', [('s', ['I3/unplaced'])]), 't.py::b': ('passed',
 @pytest.fixture
 def small(monkeypatch, tmp_path):
     """A matrix on a small tree of its own: the runner's working tree is that tree, its rows are
-    the unmodified tree and one kill that is held in one test, its suite is one file, and
-    whatever it makes under the temporary directory it makes under this test's."""
+    the unmodified tree and two kills that are each held in one test (the tests here ask for
+    ONE of them: a matrix runs the rows it is asked for, and the control), its suite is one
+    file, and whatever it makes under the temporary directory it makes under this test's."""
     root = a_tree(tmp_path / 'tree')
     (tmp_path / 'tmp').mkdir()
     monkeypatch.setattr(runner, 'ROOT', root)
-    monkeypatch.setattr(seeding, 'SEEDS', {UNMODIFIED: SEEDS[UNMODIFIED], 'ONE': ONE})
+    monkeypatch.setattr(seeding, 'SEEDS', {UNMODIFIED: SEEDS[UNMODIFIED], 'ONE': ONE, 'TWO': TWO})
     monkeypatch.setattr(seeding, 'SUITE', ('t.py',))
     monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path / 'tmp'))
     return root
@@ -1179,11 +1547,28 @@ def test_a_working_tree_that_changed_while_the_matrix_ran_is_evidence_of_nothing
         'ONE.t1.jsonl', 'ONE.t1.meta.json', 'matrix.txt', 'run.json', 'unmodified.t1.jsonl', 'unmodified.t1.meta.json']
     kept = json.loads((results / 'run.json').read_text())
     assert (kept['tree'], kept['clean'], kept['jobs'], kept['hash_seed']) == (clean, True, runner.JOBS, '0')
+    # (... and which rows it ran, and which runs they were.)
+    assert (kept['rows'], kept['runs']) == ([UNMODIFIED, 'ONE'], ['unmodified.t1', 'ONE.t1'])
     assert sorted(label for label, _seed, _limit in made[-1].asked) == ['ONE.t1', 'unmodified.t1']
     # ... and what it recorded is what a later matrix reads back, as evidence, of the tree that stands.
     assert runner.main(['ONE', '--from', str(results)]) == 0
     again = capsys.readouterr()
     assert '2 rows: 1 KILLED, 1 QUIET' in again.out and 'was left as it was: the tree as it stands' in again.err
+    assert 'the records were last run into by a matrix of 2 rows (unmodified ONE)' in again.err
+    assert 'ANOTHER TREE' not in again.out
+    # Read back once the tree has MOVED ON (a line was added to a file since), the same records are records of
+    # another tree than the one that stands. They are judged and printed, the last line that is printed says
+    # what they are, and the matrix fails; unless the caller says that is meant.
+    (root / 'trader' / 'a.py').write_text('x = 1\ny = 1\n')
+    assert runner.main(['ONE', '--from', str(results)]) == 1
+    moved = capsys.readouterr()
+    assert '2 rows: 1 KILLED, 1 QUIET' in moved.out and 'NOT AS DECLARED' not in moved.out
+    assert 'ANOTHER tree than the one that stands' in moved.err and moved.out.rstrip().endswith(
+        'and not of this one. The matrix fails; say --another-tree where the difference is meant.')
+    assert runner.main(['ONE', '--from', str(results), '--another-tree']) == 0
+    assert capsys.readouterr().out.rstrip().endswith('and not of this one (--another-tree: that is meant).')
+    (root / 'trader' / 'a.py').write_text('x = 1\n')
+    assert runner.fingerprint(root) == clean
     changes = {
         'a file appeared': (lambda tree: (tree / 'stray.txt').write_text('x\n'), '?? stray.txt'),
         'a file of production was edited': (lambda tree: (tree / 'trader' / 'a.py').write_text('x = 2\n'),
@@ -1307,21 +1692,21 @@ def test_a_matrix_that_took_longer_than_its_budget_fails_whatever_it_found(small
         monkeypatch.setattr(runner, 'run', took)
         status = runner.main(['ONE', '--results', str(results), *arguments])
         return status, capsys.readouterr(), results, took
-    assert (runner.BUDGET_MINUTES, runner.TIMEOUT_MINUTES, runner.JOBS) == (150.0, 45.0, 4)
-    status, printed, results, took = matrix(149.0)
+    assert (runner.BUDGET_MINUTES, runner.TIMEOUT_MINUTES, runner.JOBS) == (180.0, 45.0, 4)
+    status, printed, results, took = matrix(179.0)
     assert status == 0 and 'OVER BUDGET' not in printed.out
-    assert '2 rows: 1 KILLED, 1 QUIET; 149.0 minutes with 4 jobs (the budget is 150)' in printed.out
-    assert json.loads((results / 'run.json').read_text())['minutes'] == 149.0
+    assert '2 rows: 1 KILLED, 1 QUIET; 179.0 minutes with 4 jobs (the budget is 180)' in printed.out
+    assert json.loads((results / 'run.json').read_text())['minutes'] == 179.0
     # (What one run may take, and the hash seed, reach every run as they were asked for.)
     assert sorted(took.asked) == [('ONE.t1', '0', 45.0 * 60.0), ('unmodified.t1', '0', 45.0 * 60.0)]
-    status, printed, results, took = matrix(151.0)
-    assert status == 1 and 'OVER BUDGET: 151.0 minutes, where 150 is what the matrix may take' in printed.out
+    status, printed, results, took = matrix(181.0)
+    assert status == 1 and 'OVER BUDGET: 181.0 minutes, where 180 is what the matrix may take' in printed.out
     # ... and that is all that is wrong with it: every row is as it is declared, and is shown.
     assert '2 rows: 1 KILLED, 1 QUIET' in printed.out and 'NOT AS DECLARED' not in printed.out
     assert (results / 'matrix.txt').exists() and (results / 'run.json').exists()
     # The budget is the one that is asked for; at it is not over it; and a budget of nothing is passed by any run.
     for minutes, asked, status_of in ((10.5, '10', 1), (10.0, '10', 0), (9.5, '10', 0), (0.001, '0', 1),
-                                      (151.0, '151.5', 0)):
+                                      (181.0, '181.5', 0)):
         status, printed, _results, _took = matrix(minutes, '--budget-minutes', asked)
         assert status == status_of and ('OVER BUDGET' in printed.out) == bool(status_of), (minutes, asked)
     status, printed, results, took = matrix(1.0, '--timeout-minutes', '2', '--hash-seed', '7')
@@ -1372,6 +1757,23 @@ def test_a_copy_that_is_not_the_tree_the_matrix_began_on_is_evidence_of_nothing(
         (UNMODIFIED, 1): runner.Ran(runner.Leg(UNMODIFIED, 1, ('t.py',)), load(recorded(QUIET, 0)), 1.0, (), tree),
         ('ONE', 1): ran})]
     assert (outcome.status, outcome.ok) == ('NO EVIDENCE', False) and 'its copy is not the tree' in outcome.said[0]
+    # THE CASE THE RULE IS FOR: a file is edited after the matrix began, IS STILL EDITED while a copy is made and
+    # held to the tree, and is put back before the matrix ends. The copy is a faithful copy of the working tree
+    # as it is at that moment, and it is not the tree the matrix began on: the run is not made. (Held to the
+    # tree as it is when the copy is made, it would be made, of a tree nobody recorded. The seed of this row
+    # still applies to the edited file: nothing else would stop it.)
+    monkeypatch.setattr(runner, 'copy_of', copy_of)
+    (root / 'trader' / 'a.py').write_text('x = 1\n# somebody is editing this\n')
+    try:
+        assert runner.contents(root, files) != tree and runner.anchors([ONE], root) == []
+        ran = runner.run(leg, ONE, root, files, tree, results, work, '0', 60.0)
+    finally:
+        (root / 'trader' / 'a.py').write_text('x = 1\n')
+    assert runner.fingerprint(root) == before, 'before and after, it is the same tree'
+    assert ran.faults == ('Refused: its copy is not the tree the matrix began on: the working tree changed while it '
+                          'was copied',) and ran.run.tests == {} and ran.tree == tree
+    # (No harness was started in it: there is no log of a run, and no copy is left.)
+    assert list(work.iterdir()) == [] and sorted(path.name for path in results.iterdir()) == ['ONE.t1.meta.json']
     # A copy that IS the tree is seeded, and the harness is started in it. (This small tree has no harness to
     # start: what comes back is a run that did not end, and says so. The seed was applied to the copy, and to
     # nothing else.)
@@ -1467,6 +1869,173 @@ def test_a_fault_of_the_recorder_itself_is_never_the_tests_and_makes_the_run_no_
         "the recorder failed 1 times: t::a: AttributeError: 'NoJudge' object has no attribute 'scenario'"]
 
 
+class AJudge:
+    """As much of a judge as the recorder reads: what its world was built with, what it was
+    handed, and its steps."""
+
+    class Attribution:
+        pinned = ()
+
+        def finding_for(self, verdict, step, record):
+            return None
+
+    def __init__(self, *scenario):
+        self.attribution, self.steps, self.built = self.Attribution(), [], scenario or (('disposition', 'prompt'),)
+
+    def scenario(self):
+        return self.built
+
+
+def a_step(name: str, *kinds: str, kind: str = 'call', env=None, truth: float = 100.0, received: int = 0,
+           working: int = 0):
+    """As much of a judged step as the recorder reads: what it is called, and what stood in it."""
+    stood = tuple(types.SimpleNamespace(rule=each.partition('/')[0], clause=each.partition('/')[2]) for each in kinds)
+    return types.SimpleNamespace(kind=kind, name=name, env=env, number=1, received=(None,) * received,
+                                 unattributed=stood,
+                                 after=types.SimpleNamespace(truth={1: truth}, orders=(None,) * working))
+
+
+class Recording:
+    """A recorder on a judge whose own function hands back the step it is given: tests are begun
+    and ended as pytest begins and ends them, steps are judged as a judge judges them, and
+    the record is read as the runner reads it."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        # (The judge's own function, for this test: it hands back the step it is handed as what it saw. Put back
+        # when the test ends, with the recorder's tap on it.)
+        monkeypatch.setattr(Judge, '_record', lambda judge, kind, name, before, seen, verdicts, **more: seen)
+        self.path = tmp_path / 'record.jsonl'
+        self.recorder = seeding.Recorder(str(self.path))
+        self.recorder.tap()
+
+    def judged(self, judge, *steps) -> None:
+        for step in steps:
+            assert Judge._record(judge, step.kind, step.name, None, step, ()) is step, 'the step is handed back'
+
+    def test(self, name: str, *plays) -> None:
+        """One test: each of ``plays`` is (judge, step, ...), judged in that order."""
+        self.recorder.pytest_runtest_logstart(name, None)
+        for judge, *steps in plays:
+            self.judged(judge, *steps)
+        self.recorder.pytest_runtest_logreport(types.SimpleNamespace(when='call', outcome='passed'))
+        self.recorder.pytest_runtest_logfinish(name, None)
+
+    def read(self) -> Run:
+        self.recorder.pytest_sessionfinish(None, 0)
+        return load(self.path.read_text())
+
+
+def of_each(test: Ended) -> list:
+    """The judges of a test as they are on record: [(signature, ['rule/clause@step', ...]), ...]."""
+    return [(signature, [f'{each.kind}@{each.step}' for each in verdicts]) for signature, verdicts in test.judges]
+
+
+def test_what_is_first_is_written_down_in_the_order_it_was_judged_and_said(tmp_path, monkeypatch):
+    """WHAT IS "FIRST" IS WRITTEN BY THE RECORDER, and the matrix rests on three orders of it: the
+    judges of a test in the order each FIRST JUDGED a step; what a judge said in the order of
+    its STEPS; and what stood in one step in the order the SPECIFICATION said it. (Each of
+    the three, reversed on the reading side, turned 7, 30 and 26 of the 65 rows of a whole
+    matrix into NOT KILLED; reversed in the recorder, no test noticed.) Held here on judges
+    made by hand, and by the real harness in ``PROBE``."""
+    recording = Recording(tmp_path, monkeypatch)
+    # One world in which verdicts stand in two steps, two of them in one step; and another, played after it has
+    # begun and before it has ended. The same two worlds are then played the other way round.
+    first = (a_step('buy', 'I1a/unauthorised'), a_step('wait'), a_step('sell', 'I8/unneeded', 'I5f/undisclosed'))
+    other = (a_step('close', 'I3/unplaced'),)
+    one, two = AJudge(('disposition', 'prompt')), AJudge(('disposition', 'ack-held'))
+    recording.test('t::one-then-two', (one, first[0]), (two, *other), (one, *first[1:]))
+    three, four = AJudge(('disposition', 'prompt')), AJudge(('disposition', 'ack-held'))
+    recording.test('t::two-then-one', (four, *other), (three, *first))
+    run = recording.read()
+    assert run.faults == () and list(run.tests) == ['t::one-then-two', 't::two-then-one']
+    said_first = ['I1a/unauthorised@buy', 'I8/unneeded@sell', 'I5f/undisclosed@sell']
+    forward, backward = of_each(run.tests['t::one-then-two']), of_each(run.tests['t::two-then-one'])
+    # The judges, in the order each first judged (not the order they ended in, and not the order of anything
+    # else about them: the same two signatures stand in both orders).
+    assert [said for _signature, said in forward] == [said_first, ['I3/unplaced@close']]
+    assert [said for _signature, said in backward] == [['I3/unplaced@close'], said_first]
+    assert [signature for signature, _said in forward] == [signature for signature, _said in backward][::-1]
+    assert len({signature for signature, _said in forward}) == 2
+    # ... and that is the order a test is read in: what it says first is the first judge's first step's first.
+    assert [each.kind for each in seeding.said(run)['t::one-then-two']] == [
+        'I1a/unauthorised', 'I8/unneeded', 'I5f/undisclosed', 'I3/unplaced']
+    assert [each.kind for each in seeding.said(run)['t::two-then-one']] == [
+        'I3/unplaced', 'I1a/unauthorised', 'I8/unneeded', 'I5f/undisclosed']
+    # (Two tests that play worlds of their own on the unmodified tree, and say nothing there: no judge of them is
+    # an echo, whatever its signature.)
+    control = load(recorded({'t::one-then-two': ('passed', [('quiet', [])]),
+                             't::two-then-one': ('passed', [('quiet', [])])}, 0))
+    seeded = load(recording.path.read_text().replace('"outcome": "passed"', '"outcome": "failed"'))
+    assert [(each.test, each.first.kind) for each in reds(control, seeded)] == [
+        ('t::one-then-two', 'I1a/unauthorised'), ('t::two-then-one', 'I3/unplaced')]
+    assert first_said(control, seeded).first == Said('I1a', 'unauthorised', 'buy')
+
+
+def test_a_judge_is_known_by_what_its_world_was_built_with_and_by_every_step_it_judged_in_the_test(
+        tmp_path, monkeypatch):
+    """THE SIGNATURE of a judge is what an echo is known by (a judge of a later test with the
+    signature of an earlier one is the same world played again): so it is the SAME for the
+    same world with the same steps and the same verdicts standing, in whatever test, and
+    ANOTHER for a world that was built otherwise (another disposition: the same steps can
+    come out the same), for another step, another kind of step, a world in which something
+    else is wrong, another position, another count of frames or of working orders, and
+    another verdict standing. And a judge that goes on judging in a LATER test is a judge of
+    that test from there on: what it says there is written down there."""
+    recording = Recording(tmp_path, monkeypatch)
+    plain = a_step('sell', 'I3/unplaced')
+    worlds = {
+        'the same': (AJudge(('disposition', 'prompt')), plain),
+        'the same again': (AJudge(('disposition', 'prompt')), a_step('sell', 'I3/unplaced')),
+        'built otherwise': (AJudge(('disposition', 'cancel-late')), plain),
+        'built with more': (AJudge(('disposition', 'prompt'), ('zmq_start', 0.5)), plain),
+        'another step': (AJudge(('disposition', 'prompt')), a_step('close', 'I3/unplaced')),
+        'another kind of step': (AJudge(('disposition', 'prompt')), a_step('sell', 'I3/unplaced', kind='event')),
+        'something is wrong in it': (AJudge(('disposition', 'prompt')),
+                                     a_step('sell', 'I3/unplaced', env=S.Env(overnight=True))),
+        'nothing is wrong in it': (AJudge(('disposition', 'prompt')), a_step('sell', 'I3/unplaced', env=S.Env())),
+        'another position': (AJudge(('disposition', 'prompt')), a_step('sell', 'I3/unplaced', truth=60.0)),
+        'another frame': (AJudge(('disposition', 'prompt')), a_step('sell', 'I3/unplaced', received=1)),
+        'another working order': (AJudge(('disposition', 'prompt')), a_step('sell', 'I3/unplaced', working=1)),
+        'another verdict': (AJudge(('disposition', 'prompt')), a_step('sell', 'I3/final')),
+        'no verdict': (AJudge(('disposition', 'prompt')), a_step('sell')),
+        'a step more': (AJudge(('disposition', 'prompt')), plain, a_step('wait')),
+    }
+    for name, play in worlds.items():
+        recording.test(f't::{name}', play)
+    # One judge, across two tests: it begins in one, and goes on judging in the next.
+    going_on = AJudge(('disposition', 'prompt'))
+    recording.test('t::begins', (going_on, a_step('sell', 'I3/unplaced')))
+    recording.test('t::goes-on', (going_on, a_step('close', 'I8/unneeded')))
+    run = recording.read()
+    assert run.faults == ()
+    signatures = {}
+    for name in worlds:
+        ((signature, said),) = of_each(run.tests[f't::{name}'])
+        signatures[name] = signature
+        assert len(signature) == 64 and bool(said) == (name != 'no verdict'), name
+    assert signatures['the same'] == signatures['the same again']
+    others = [name for name in worlds if name not in ('the same', 'the same again')]
+    assert len({signatures[name] for name in others} | {signatures['the same']}) == len(others) + 1, (
+        'two worlds that differ have one signature: ' + str(sorted(
+            name for name in others if list(signatures.values()).count(signatures[name]) > 1
+            or signatures[name] == signatures['the same'])))
+    # What is wrong in a world is written with every verdict of it (and a world in which nothing is wrong, or
+    # whose step states none, says so).
+    assert [each.wrong for _signature, said in run.tests['t::something is wrong in it'].judges for each in said] == [
+        ('overnight',)]
+    assert [each.wrong for name in ('nothing is wrong in it', 'the same')
+            for _signature, said in run.tests[f't::{name}'].judges for each in said] == [(), ()]
+    # THE JUDGE THAT GOES ON: each test has what was judged IN it, under a signature of what was judged in it.
+    assert of_each(run.tests['t::begins']) == [(signatures['the same'], ['I3/unplaced@sell'])]
+    ((later, said),) = of_each(run.tests['t::goes-on'])
+    assert said == ['I8/unneeded@close'] and later != signatures['the same']
+    # ... so it is the same judge to an echo as one that played those steps alone.
+    (tmp_path / 'alone').mkdir()
+    alone = Recording(tmp_path / 'alone', monkeypatch)
+    alone.test('t::alone', (AJudge(('disposition', 'prompt')), a_step('close', 'I8/unneeded')))
+    assert of_each(alone.read().tests['t::alone']) == [(later, ['I8/unneeded@close'])]
+
+
 def digest_of_the_seeds() -> str:
     """A SHA-256 over every row as it is declared: what is put back, and what it is held to."""
     return hashlib.sha256(json.dumps([dataclasses.asdict(seed) for seed in SEEDS.values()],
@@ -1513,7 +2082,7 @@ PINNED = {
     'D1': (23, '2e71187f'), 'D2': (0, '341784e9'), 'D3': (54, '8b9a84f6'), 'D3~B': (52, '06059788'),
     'D4': (20, 'de5d9a7d'), 'D4~A': (19, '566afae0'), 'D5': (29, '02de9f9b'), 'D6': (3, '7cc099aa'),
     'D7': (27, '700fbf95'), 'D8': (5, '3c82c42e'), 'D9a': (49, '71c4efe6'), 'D9~A': (3, 'cced325c'),
-    'D9b': (3, '698f7ea6'), 'D9c': (3, '131ffeff'), 'D10a': (3, '031e68bd'), 'D10b': (3, 'f0026f02'),
+    'D9b': (3, '698f7ea6'), 'D9c': (3, '131ffeff'), 'D10a': (3, '031e68bd'), 'D10b': (3, 'c321bea3'),
     'D11': (1, 'b09b030a'), 'D12': (28, '5c098f02'), 'D12~B': (28, '39742624'), 'JS1': (3, '8af8a0d7'),
     'J1': (4, '481b29f9'), 'JS2': (26, 'a9d59c85'), 'JS3': (11, 'f3612c25'), 'JS4': (9, 'bff55c81'),
     'J2': (1, 'c8509edb'), 'JS5': (29, '0fa74bb0'), 'S13': (31, '330404bb'), 'J4': (2, 'c35e6ce5'),
@@ -1525,6 +2094,10 @@ PINNED = {
     'R1': (4, 'bc0740f5'), 'R2': (4, '2e547d07'), 'R3': (4, 'dd56c345'), 'R4': (5, '374296bb'), 'R5': (5, '0f415bff'),
     'R6b': (28, '337ae630'), 'R6': (0, '635de016'), 'R7': (39, '8f29a953'), 'R8': (46, 'd37b487e'),
     'R9': (14, 'ab8a64b5'), 'R10': (4, '7cb315e8'), 'N1': (0, '41f45840'), 'N2': (0, '3c6ff8db'),
+    'P1': (10, '141f4b07'), 'P2': (0, '360a2092'), 'P3': (45, 'a58d9f18'), 'P4': (14, '82afd3b8'),
+    'P5': (0, '554567ca'), 'P5b': (0, '1e2282e3'), 'P6': (11, '97c64e8e'), 'P7': (61, '9ea05502'),
+    'P8': (1, '67fa6383'), 'P9': (4, 'd9a8ffb6'), 'P10': (14, '1dbb6756'), 'P11': (5, '73a4b88f'),
+    'P12': (3, '7d8bdea9'), 'P13': (0, '37cd4abd'), 'P14': (4, '394c17fb'), 'P15': (0, '86336037'),
 }
 
 
@@ -1554,7 +2127,7 @@ def test_what_every_row_is_held_to_is_pinned():
 SMOKE = f'{PATH}::test_fn_b_an_exit_that_fits_beside_an_unacknowledged_exit_leaves_it_alone'
 
 
-def test_one_seed_in_a_copy_of_this_tree_is_named_by_its_rule_and_the_tree_is_left_as_it_was(tmp_path):
+def test_one_seed_in_a_copy_of_this_tree_is_named_by_its_rule_and_the_tree_is_left_as_it_was(tmp_path, monkeypatch):
     """THE WHOLE CHAIN, ONCE. D6 (a fresh order's unreported quantities read as unreadable: the
     exit beside it is refused) is put back into a copy of this tree, and FN-B's pinned sequence,
     two exits that fit beside each other while the broker holds its acknowledgements back, is
@@ -1565,10 +2138,15 @@ def test_one_seed_in_a_copy_of_this_tree_is_named_by_its_rule_and_the_tree_is_le
     of the unmodified tree is, first and alone, that the exit was not placed: I3, which is
     what the row holds that test to. Both runs are evidence: they ended, and ``trader`` and
     the harness were imported from the copies and nothing from this tree. And this tree is,
-    to the byte of every file, the tree it was."""
+    to the byte of every file, the tree it was.
+
+    The caller of these two runs has a selection of its own in its environment that would
+    leave them with no test at all, and a shard: neither run inherits either."""
     row = SEEDS['D6']
     expect = next(expect for expect in row.expect if SMOKE in expect.tests)
     assert expect.first == 'I3/unplaced' and expect.tier == 1
+    monkeypatch.setenv('PYTEST_ADDOPTS', '-k no_test_of_the_suite_is_called_this')
+    monkeypatch.setenv('MMR_EXEC_MODEL_SHARD', '2/2')
     before, files = runner.fingerprint(REPOSITORY), runner.files_of(REPOSITORY)
     tree = runner.contents(REPOSITORY, files)
     results, work = tmp_path / 'results', tmp_path / 'copies'
@@ -1611,8 +2189,10 @@ def test_one_seed_in_a_copy_of_this_tree_is_named_by_its_rule_and_the_tree_is_le
 
 
 # A module of tests made for the recorder: every way a test can end; a judge in which a finding answers for the
-# verdict, one in which it stands for want of room, one that was handed no findings; and a module that is
-# imported from the working tree the copy was made of.
+# verdict, one in which it stands for want of room, one that was handed no findings; two worlds played in a known
+# order, and in the other, with verdicts standing in two steps of one of them and two in one step; the same
+# steps in worlds of two dispositions; one judge that judges in two tests; and a module that is imported from
+# the working tree the copy was made of.
 PROBE = textwrap.dedent('''
     import importlib.util
     import os
@@ -1708,6 +2288,57 @@ PROBE = textwrap.dedent('''
         assert (played.stands, played.shaped) == (('I8/unneeded',), ('',))
 
 
+    # WHAT IS FIRST. One world in which verdicts stand in two steps, two of them in one step (with no finding
+    # handed over, everything the specification says stands): the exit that is asked again cancels the first
+    # (I8) and does not say so (I5f), and the exit after it cancels again (I8). And a world in which nothing
+    # stands. Played one after the other in one test, and the other way round in the next.
+    ORDERS = ('approve.sell-40-lmt', 'approve.sell-40-lmt', 'simple.sell-40-mkt')
+    STANDS = ('I8/unneeded', 'I5f/undisclosed', 'I8/unneeded')
+    NOTHING = ('protect.stp',)
+
+
+    def test_two_worlds_are_played_one_after_the_other():
+        assert explore.play(SCENARIO, ORDERS, pinned=()).stands == STANDS
+        assert explore.play(SCENARIO, NOTHING, pinned=()).stands == ()
+
+
+    def test_the_same_two_worlds_are_played_the_other_way_round():
+        assert explore.play(SCENARIO, NOTHING, pinned=()).stands == ()
+        assert explore.play(SCENARIO, ORDERS, pinned=()).stands == STANDS
+
+
+    def test_the_same_steps_come_out_the_same_in_worlds_of_two_dispositions():
+        # A limit order that rests, against a broker that confirms a cancel at once and one that confirms it
+        # late: nothing is cancelled, and nothing of what a signature reads of a step differs.
+        seen = []
+        for name in ('conversions/nominal/long-100/prompt/d2', 'conversions/nominal/long-100/cancel-late/d2'):
+            steps = []
+            played = explore.play(catalogue.SCENARIOS[name], ('simple.sell-100-lmt',), pinned=(), steps=steps)
+            assert played.stands == ()
+            seen.append([(step.kind, step.name, sorted(step.after.truth.items()), len(step.received),
+                          len(step.after.orders)) for step in steps])
+        assert seen[0] == seen[1] and len(seen[0]) == 4
+
+
+    class TestOneJudgeInTwoTests:
+        # ONE world, and so one judge, for the two tests of this class: the first two requests of ORDERS are made
+        # in one test, and the third in the next.
+        @pytest.fixture(scope='class')
+        def scene(self):
+            with catalogue.Scene(SCENARIO.environment, SCENARIO.start, disposition=SCENARIO.disposition,
+                                 zmq_start=SCENARIO.zmq_start) as scene:
+                yield scene
+
+        def test_a_judge_begins_in_one_test(self, scene):
+            for name in ORDERS[:2]:
+                assert catalogue.named(name).run(scene) is not None
+            assert [f'{each.rule}/{each.clause}' for each in scene.judge.verdicts] == list(STANDS[:2])
+
+        def test_and_goes_on_judging_in_the_next(self, scene):
+            assert catalogue.named(ORDERS[2]).run(scene) is not None
+            assert [f'{each.rule}/{each.clause}' for each in scene.judge.verdicts] == list(STANDS)
+
+
     def test_a_module_of_the_working_tree_is_imported():
         origin = os.environ['MMR_KILL_MATRIX_ORIGIN']
         spec = importlib.util.spec_from_file_location(
@@ -1733,7 +2364,20 @@ ENDED = {
     'test_a_finding_answers_for_the_verdict': 'passed',
     'test_the_verdict_stands_where_its_finding_has_no_room': 'passed',
     'test_the_verdict_stands_where_no_finding_was_handed_over': 'passed',
+    'test_two_worlds_are_played_one_after_the_other': 'passed',
+    'test_the_same_two_worlds_are_played_the_other_way_round': 'passed',
+    'test_the_same_steps_come_out_the_same_in_worlds_of_two_dispositions': 'passed',
+    'TestOneJudgeInTwoTests::test_a_judge_begins_in_one_test': 'passed',
+    'TestOneJudgeInTwoTests::test_and_goes_on_judging_in_the_next': 'passed',
     'test_a_module_of_the_working_tree_is_imported': 'passed'}
+# The tests of it that play a world, each with how many: every other has no judge.
+PLAYS = {
+    'test_a_finding_answers_for_the_verdict': 1, 'test_the_verdict_stands_where_its_finding_has_no_room': 1,
+    'test_the_verdict_stands_where_no_finding_was_handed_over': 1,
+    'test_two_worlds_are_played_one_after_the_other': 2, 'test_the_same_two_worlds_are_played_the_other_way_round': 2,
+    'test_the_same_steps_come_out_the_same_in_worlds_of_two_dispositions': 2,
+    'TestOneJudgeInTwoTests::test_a_judge_begins_in_one_test': 1,
+    'TestOneJudgeInTwoTests::test_and_goes_on_judging_in_the_next': 1}
 
 
 def test_the_recorder_writes_down_what_a_run_was_and_the_faults_of_a_real_run_reach_the_judgment(tmp_path):
@@ -1745,8 +2389,15 @@ def test_the_recorder_writes_down_what_a_run_was_and_the_faults_of_a_real_run_re
       of not running one), and ``xfailed`` is only a test that ran and failed as expected. In
       a judge that was handed findings, what a finding answers for is NOT written down, and
       what stands for want of room is, with the finding whose shape it has; two judges of the
-      same world in which the same verdict stands have one signature. And a module that was
-      imported from the working tree is named, alone: nothing of the copy, and nothing of the
+      same world in which the same verdict stands have one signature. WHAT IS FIRST is
+      written down in the order it was said: two worlds are played one after the other, and
+      then the other way round, and the judges of each test are in the order they were
+      played in; in one of the worlds verdicts stand in two steps, two of them in one step,
+      and they are in the order of the steps and, within the step, in the order the
+      specification said them. Two worlds of two dispositions in which the same steps come
+      out the same are two judges; and one judge that goes on judging in a second test is
+      written down in both, with what it said in each. And a module that was imported from
+      the working tree is named, alone: nothing of the copy, and nothing of the
       interpreter's environment, which is inside the working tree.
     * a selection that cannot be collected: pytest ends otherwise than a run of tests ends.
     * a run that is still going at its time limit, and is killed.
@@ -1798,7 +2449,39 @@ def test_the_recorder_writes_down_what_a_run_was_and_the_faults_of_a_real_run_re
     # same verdict standing is the same judge (which is what an echo is known by), and one in which it was
     # answered for is another.
     assert stands[0] == unhanded[0] != answered[0] and len(answered[0]) == 64
-    assert all(test.judges == () for name, test in zoo.run.tests.items() if 'verdict' not in name)
+    assert {name.partition('::')[2]: len(test.judges) for name, test in zoo.run.tests.items() if test.judges} == PLAYS
+
+    # -- what is FIRST: the order of the judges, of a judge's steps, and of what stands in one step --------------------
+    # The matrix rests on all three (each, reversed, turns rows of a whole matrix into NOT KILLED), and the
+    # recorder is what writes them down.
+    def judges_of(test: str) -> list:
+        return of_each(zoo.run.tests[f'{where}::{test}'])
+    # In the order of its STEPS, and within one step in the order the SPECIFICATION said it: the exit that is
+    # asked again cancels the first (I8) and does not say so (I5f), in that order; then the exit after it.
+    in_order = ['I8/unneeded@approve.sell-40-lmt', 'I5f/undisclosed@approve.sell-40-lmt',
+                'I8/unneeded@simple.sell-40-mkt']
+    forward = judges_of('test_two_worlds_are_played_one_after_the_other')
+    backward = judges_of('test_the_same_two_worlds_are_played_the_other_way_round')
+    # The judges of a test, in the order each first judged: the two worlds, and then the same two the other way
+    # round. (The same two signatures, in both orders: no order of anything else about them is both.)
+    assert [said for _signature, said in forward] == [in_order, []]
+    assert [said for _signature, said in backward] == [[], in_order]
+    assert [signature for signature, _said in forward] == [signature for signature, _said in backward][::-1]
+    assert forward[0][0] != forward[1][0]
+    # ... which is the order a test is read in, and so what it says FIRST.
+    read = seeding.said(zoo.run)
+    assert [each.kind for each in read[f'{where}::test_two_worlds_are_played_one_after_the_other']] == [
+        'I8/unneeded', 'I5f/undisclosed', 'I8/unneeded']
+    assert [each.kind for each in read[f'{where}::test_the_same_two_worlds_are_played_the_other_way_round']] == [
+        'I8/unneeded', 'I5f/undisclosed', 'I8/unneeded']
+    # The same steps, with the same of the world after each, in worlds of two dispositions: two judges. (A judge
+    # of a later test that says what a judge of another world said before it is no echo of it.)
+    prompt, late = judges_of('test_the_same_steps_come_out_the_same_in_worlds_of_two_dispositions')
+    assert prompt[1] == late[1] == [] and prompt[0] != late[0]
+    # ONE judge in two tests: what it says in each is written down in each, in the order it said it there.
+    (began,), (went_on,) = (judges_of(f'TestOneJudgeInTwoTests::{test}') for test in (
+        'test_a_judge_begins_in_one_test', 'test_and_goes_on_judging_in_the_next'))
+    assert (began[1], went_on[1]) == (in_order[:2], in_order[2:]) and began[0] != went_on[0]
 
     # -- where everything came from -----------------------------------------------------------------------------------
     inside = str(work.resolve()) + os.sep

@@ -6,6 +6,8 @@ tree, and what the harness then says of it.
     uv run python scripts/execution_kill_matrix.py D6 JS9 S5          some rows (the unmodified control always runs)
     uv run python scripts/execution_kill_matrix.py --list             the rows, and nothing is run
     uv run python scripts/execution_kill_matrix.py --from DIR         judge again what an earlier matrix recorded in DIR
+                                                                      (of ANOTHER tree than the one that stands:
+                                                                      status 1, unless --another-tree says it is meant)
     uv run python scripts/execution_kill_matrix.py ID --probe TEST... run only these tests against a row, and say
                                                                       what each says that is new (nothing is judged)
 
@@ -24,19 +26,24 @@ what the harness then says to what the row is declared to be:
                holds is NEVER said of it is said by no test. (``KILLED*``: and what the row
                is held to is not what the design's table says of it: the detail says what,
                and why.)
-    SURVIVES   a row that is DECLARED a gap of the harness, with its reason, and is one: no
-               test is red. It is run all the same, so that the day the harness sees it the
-               row has to say so
+    SURVIVES   a row that is DECLARED a gap of the harness, with its reason, and is one:
+               nothing sees it. No test is red, and no test, red or green, says anything new
+               of it. It is run all the same, so that the day the harness sees it the row
+               has to say so
     TRIPS      a row that is DECLARED a gap of the harness in NAMING, with its reason, and is
-               one: tests are red, and none of them says a rule that is named for the row.
-               Red is not killed
+               one: tests are red, and no test says a rule that is named for the row. Red is
+               not killed
     QUIET      a control: the unmodified tree, which is green; and a change that is no
-               defect, of which nothing new is said
+               defect, on which no test is red and of which nothing new is said
 
-Anything else is a row that is NOT AS DECLARED, and fails the matrix: a kill that survives
-in a test it is held in, or is red there with no rule named, or is named there by another
-rule first; a gap that the harness sees after all; a control that is reported; a run that is
-evidence of nothing. What "red", "says", "new" and "first" are is defined where the seeds are.
+Anything else is a row that is NOT AS DECLARED, and fails the matrix. It is printed as what
+it is: NOT KILLED (a kill that survives in a test it is held in, or is red there with no
+rule named, or is named there by another rule first), SEEN (a gap that is declared to be
+seen by nothing, on which a test is red or of which one says something new), NAMED (a gap
+in naming that a test names after all), SURVIVES (a gap in naming on which nothing is red),
+REPORTED (a control of which something new is said), RED (a control on which a test is red
+and names no rule), NO EVIDENCE (a run that is evidence of nothing). What "red", "says",
+"new" and "first" are is defined where the seeds are.
 
 WHAT IS RUN. For every row, THE WHOLE OF TIER 1 as the default suite runs it: the pinned
 sequences, the single-step product, the chokepoint table, the exploration and the SDK bridge
@@ -69,7 +76,7 @@ things are HELD, and a run in which one of them fails is evidence of nothing:
     copy it is the working tree's, unseeded, and every seed would "survive". The recorder
     writes down where both came from, and every module of the run that came from the working
     tree;
-  * THE RUN ENDED, ran every test the control ran, and skipped none.
+  * THE RUN ENDED, ran every test of the control's that it was made for, and skipped none.
 
 WHAT THE HARNESS SAID is not read off what pytest printed. A recorder (``seeds.Recorder``,
 loaded into every run as a pytest plugin) writes down, test by test, every verdict of the
@@ -81,39 +88,51 @@ RUN IS READ AGAIN, and not taken from what the runner wrote beside it: that the 
 how pytest ended, that nothing was skipped, where ``trader`` and the harness came from, what
 came from the working tree. And every record is of the tree the unmodified one's is of. So
 a row can be run again into the same directory (``ID --results DIR``, then ``--from DIR``),
-and a directory that was run into and interrupted is not taken for one that was not. It is
-for whoever changes what a row is held to. It cannot know whether production or the harness
-changed since: it says which tree the records are of, and whether that is the tree as it
-stands, and that is for a person to read.
+and a directory that was run into and interrupted is not taken for one that was not.
+RECORDS OF ANOTHER TREE. What is read back cannot know what changed since it was recorded.
+It knows which tree the records are of (``run.json``: the tree the matrix that left them ran
+on, and the rows it ran), and whether that is the tree as it stands. Where it is not, what
+the records show is not shown of this tree: the rows are judged and printed all the same,
+what is printed says so in its last lines, and the exit status is 1. ``--another-tree`` says
+the difference is meant: it is for whoever is changing what a row is held to, and judges the
+rows as they are now against what was recorded then. (It said so on standard error alone,
+with status 0: a table that is pasted into a report had lost it.)
 
 FAIL CLOSED. The exit status is 0 only if every row is what it is declared to be. It is 1 if
-any row is not, or the matrix ran over its budget. And it is 2, with nothing judged, if the
-matrix could not be run as it is defined: an anchor that is not in the tree as often as its
-seed says (every row is checked before anything is run), a working tree that is not clean or
-that changed while the matrix ran, records or copies that would be made inside it, a harness
-that is not green on the unmodified tree, records that are not of a matrix that ended.
+any row is not, if the matrix ran over its budget, or if what was read back is of another
+tree than the one that stands and nobody said that is meant. And it is 2, with nothing
+judged, if the matrix could not be run as it is defined: an anchor that is not in the tree
+as often as its seed says (every row is checked before anything is run), a working tree that
+is not clean or that changed while the matrix ran, records or copies that would be made
+inside it, a harness that is not green on the unmodified tree, records that are not of a
+matrix that ended.
 
 THE BUDGET. A row is the whole of tier 1 in a process of its own: two minutes of CPU, and
 two and a half to seven of wall clock on the machine this was measured on (sixteen cores,
-shared, at a load average of 30 to 90). The matrix is sixty-five rows and seventy-five runs,
+shared, at a load average of 30 to 90). The matrix is eighty-one rows and ninety-one runs,
 ``--jobs`` at a time (four by default; the design sized it for eight). With fifty-two rows
-and sixty-two runs it took 59, 72 and (with three jobs) 78 minutes there. ``--budget-minutes``
-is what the whole of it may take (150 by default), and ``--timeout-minutes`` what one run
-may (45): over either, the matrix fails.
+and sixty-two runs it took 59, 72 and (with three jobs) 78 minutes there, and with
+sixty-five rows and seventy-five runs 83: a minute and a tenth for a run, with four at a
+time. ``--budget-minutes`` is what the whole of it may take (180 by default: two minutes for
+a run, which is what the 150 for seventy-five runs were), and ``--timeout-minutes`` what one
+run may (45): over either, the matrix fails.
 The design's estimate was six to eight minutes with eight workers ("about 45 seeds x tier
-1"), which is a tier 1 of a minute. Tier 1 is two minutes of CPU now, and the scenarios of
-tier 2 that nine rows are held in are another thirty-five minutes of runs between them, the
-unmodified tree's among them. Where a gate of more than an hour is run is not this script's
-to say.
+1"), which is a tier 1 of a minute and a matrix of forty-five rows. Tier 1 is two minutes of
+CPU now, the rows are eighty-one (every review of the matrix adds the seeds it made), and
+the scenarios of tier 2 that nine rows are held in are another thirty-five minutes of runs
+between them, the unmodified tree's among them. A gate of an hour and a half is no gate
+before a push; where it is run (nightly, and on a change to the harness or the
+specification, as the design has it) is not this script's to say.
 
 ON A LOADED MACHINE one thing in the suite depends on the wall clock: tests of the SDK bridge
 hold a conversion to REAL time (a tenth of a second, and a second; the best of twelve
 attempts). With three or four suites at once at a load average of 25 to 50 they went over it
 in 1 of 104 runs of tier 1, and then in 2 of 52. Such a test is red and names no rule: it
-changes nothing for a row that is held to tests or for a change that is no defect, it makes
-a declared gap look seen (status 1), and under the unmodified tree it stops the matrix
-(status 2: nothing can be said of any seed). The log of the run says which it was. Run the
-row again into the same records (``ID --results DIR``), and judge the whole (``--from DIR``).
+changes nothing for a row that is held to tests, it makes a declared gap SEEN and a change
+that is no defect RED (status 1: neither may have a red test, and the matrix cannot know
+that this one is the machine's), and under the unmodified tree it stops the matrix (status
+2: nothing can be said of any seed). The log of the run says which it was. Run the row again
+into the same records (``ID --results DIR``), and judge the whole (``--from DIR``).
 """
 from __future__ import annotations
 
@@ -154,7 +173,7 @@ seeding = _seeding()
 SCRUBBED = ('VIRTUAL_ENV', 'UV_PROJECT_ENVIRONMENT', 'UV_RUN_RECURSION_DEPTH', 'CONDA_PREFIX', 'PYTHONPATH',
             'PYTHONHOME', 'MMR_EXEC_MODEL_TIER', 'MMR_EXEC_MODEL_SHARD', 'PYTEST_ADDOPTS', 'PYTEST_CURRENT_TEST',
             'PYTEST_PLUGINS', 'MMR_LOG_DIR', 'MMR_CACHE_DIR')
-BUDGET_MINUTES, TIMEOUT_MINUTES, JOBS = 150.0, 45.0, 4
+BUDGET_MINUTES, TIMEOUT_MINUTES, JOBS = 180.0, 45.0, 4
 RUN = 'run.json'                    # in the results of a matrix that ended: the tree it ran on, left as it was
 HASH_SEED = '0'
 CLOCK = time.perf_counter           # what the matrix reads its own time off: how long a run took, and all of them
@@ -410,10 +429,12 @@ def judged(chosen: Sequence, ran: dict) -> list:
         # Every run is of ONE tree: the one the unmodified tree's first run is of.
         apart = [f'tier {tier}: it was run on another tree than the unmodified one was'
                  for tier, each in sorted(mine.items()) if trees and each.tree != trees[0]]
-        missing = [f'tier {tier}: {len(set(control[tier].tests) - set(each.run.tests))} tests of the control did '
-                   f'not run' for tier, each in sorted(mine.items())
-                   if tier in control and seed.id != seeding.UNMODIFIED
-                   and set(seeding.selected(control[tier], each.leg.selection)) - set(each.run.tests)]
+        # Every test of the control's that the run was made for is a test the run ran. (In tier 2 the control runs
+        # what every row names there, and a row its own: what a row is not run for is not missing from it.)
+        absent = {tier: set(seeding.selected(control[tier], each.leg.selection)) - set(each.run.tests)
+                  for tier, each in sorted(mine.items()) if tier in control and seed.id != seeding.UNMODIFIED}
+        missing = [f'tier {tier}: {len(tests)} tests of the control did not run' for tier, tests in absent.items()
+                   if tests]
         if faults or apart or missing:
             outcome = seeding.Outcome('NO EVIDENCE', False, tuple(faults + apart + missing))
         else:
@@ -538,6 +559,8 @@ def main(arguments: Optional[Sequence[str]] = None) -> int:
                                           'directory under the temporary one)')
     parser.add_argument('--from', dest='again', metavar='DIR', help='run nothing: judge what an earlier matrix '
                                                                     'recorded in DIR')
+    parser.add_argument('--another-tree', action='store_true', help='with --from: the records are of another tree '
+                        'than the one that stands, and that is meant (without it, such records fail the matrix)')
     parser.add_argument('--probe', nargs='+', metavar='TEST', help='run only these tests (files or node ids) against '
                         'the rows named, and print what each says that is new. For finding where a seed shows: '
                         'nothing is judged')
@@ -618,27 +641,33 @@ def everything(legs: Sequence[Leg], chosen: Sequence, asked, results: Optional[P
           'the working tree is the tree it was (it was not clean: --allow-dirty)', file=sys.stderr, flush=True)
     (results / RUN).write_text(json.dumps(
         {'tree': before, 'clean': not dirty, 'jobs': asked.jobs, 'hash_seed': asked.hash_seed,
-         'minutes': round((CLOCK() - began) / 60.0, 1), 'python': sys.version.split()[0]}, indent=1))
+         'minutes': round((CLOCK() - began) / 60.0, 1), 'python': sys.version.split()[0],
+         'rows': [seed.id for seed in chosen], 'runs': [leg.label for leg in legs]}, indent=1))
     return ran, results
 
 
-def taken(results: Path) -> str:
-    """What is on record of the matrix the records were last run into by: the tree it ran on
-    (clean or not), and whether that is the tree as it stands. Records that no matrix that
-    ENDED left are not read back: its tree is not known to have been left as it was."""
+def taken(results: Path) -> tuple:
+    """What is on record of the matrix the records were last run into by: (in words: the rows it
+    ran, the tree it ran on, clean or not; and whether that tree is the tree as it stands).
+    Records that no matrix that ENDED left are not read back: its tree is not known to have
+    been left as it was."""
     try:
         kept = json.loads((results / RUN).read_text())
-        told = (f'the records are of a run of {kept["minutes"]} minutes with {kept["jobs"]} jobs, on a working tree '
-                f'that was {"clean" if kept["clean"] else "NOT clean"} and was left as it was')
+        rows = [str(name) for name in kept['rows']]
+        told = (f'the records were last run into by a matrix of {len(rows)} rows ({" ".join(rows[:6])}'
+                f'{" ..." if len(rows) > 6 else ""}) that took {kept["minutes"]} minutes with {kept["jobs"]} jobs, on '
+                f'a working tree that was {"clean" if kept["clean"] else "NOT clean"} and was left as it was')
         tree = str(kept['tree'])
     except (OSError, ValueError, KeyError, TypeError) as error:
-        raise Refused(f'{results} has no record of a matrix that ended ({RUN}: {type(error).__name__}): what is in it '
-                      f'is not known to be of a tree that was left as it was, and is not read back') from None
+        raise Refused(f'{results} has no record of a matrix that ended ({RUN}: {type(error).__name__}: {error}): '
+                      f'what is in it is not known to be of a tree that was left as it was, and is not read '
+                      f'back') from None
     try:
-        same = 'the tree as it stands' if fingerprint(ROOT) == tree else 'ANOTHER tree than the one that stands'
+        stands = fingerprint(ROOT) == tree
+        same = 'the tree as it stands' if stands else 'ANOTHER tree than the one that stands'
     except Refused:
-        same = 'a tree that cannot be compared with this one'
-    return f'{told}: {same} ({tree[:16]})'
+        stands, same = False, 'a tree that cannot be compared with this one'
+    return f'{told}: {same} ({tree[:16]})', stands
 
 
 def green(ran: dict, results: Path) -> None:
@@ -649,9 +678,9 @@ def green(ran: dict, results: Path) -> None:
             continue
         red = [test for test, found in each.run.tests.items() if found.red]
         if each.faults or red or not each.run.tests:
+            why = '; '.join(each.faults) or (f'{len(red)} tests are red: {red[:5]}' if red else 'it ran no test at all')
             raise Refused(f'the harness is not green on the unmodified tree in tier {tier}, so nothing can be said '
-                          f'of any seed: {"; ".join(each.faults) or f"{len(red)} tests are red: {red[:5]}"} '
-                          f'(see {results}/{each.leg.label}.log)')
+                          f'of any seed: {why} (see {results}/{each.leg.label}.log)')
 
 
 def matrix(asked) -> int:
@@ -678,8 +707,10 @@ def matrix(asked) -> int:
         print(probed(chosen, ran, asked.tier))
         return 0
     legs = legs_of(chosen)
+    of_this_tree = True
     if asked.again:
-        print(taken(results), file=sys.stderr)
+        told, of_this_tree = taken(results)
+        print(told, file=sys.stderr)
         by_id = {seed.id: seed for seed in chosen}
         ran = {(leg.seed, leg.tier): recorded(leg, by_id[leg.seed], results) for leg in legs}
     else:
@@ -688,6 +719,7 @@ def matrix(asked) -> int:
     rows = judged(chosen, ran)
     minutes = (CLOCK() - began) / 60.0
     over = not asked.again and minutes > asked.budget_minutes
+    stale = not of_this_tree and not asked.another_tree
     wrong = [row for row in rows if not row.outcome.ok]
     tally = Counter(row.outcome.status for row in rows)
     starred = [row.seed.id for row in rows if row.outcome.ok and row.seed.differs]
@@ -704,9 +736,14 @@ def matrix(asked) -> int:
         print(f'OVER BUDGET: {minutes:.1f} minutes, where {asked.budget_minutes:g} is what the matrix may take')
     if wrong:
         print(f'{len(wrong)} ROWS ARE NOT AS DECLARED: {" ".join(row.seed.id for row in wrong)}')
+    if not of_this_tree:                                # said where the table is, and not on standard error alone
+        print('THE RECORDS ARE OF ANOTHER TREE THAN THE ONE THAT STANDS: what is shown above is shown of the tree '
+              'they were made on, and not of this one'
+              + (' (--another-tree: that is meant).' if asked.another_tree else
+                 '. The matrix fails; say --another-tree where the difference is meant.'))
     if not asked.again:                                 # what is only read back is left as it was found
         (results / 'matrix.txt').write_text(table(rows) + '\n\n' + detail(rows, True) + '\n')
-    return 1 if wrong or over else 0
+    return 1 if wrong or over or stale else 0
 
 
 if __name__ == '__main__':
