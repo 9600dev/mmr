@@ -1713,11 +1713,62 @@ async def test_a_direct_order_is_refused_when_what_it_would_open_cannot_be_told(
         _close(trader)
 
 
+# -- ... whatever the order is FOR ---------------------------------------------------------------
+# Every direct order above is for one instrument: the stock the harness can hold. The gate asks one
+# question of any contract - how much of this opens - and a keyed order for anything else was sent
+# by no test: an option (the SDK's `options buy` reaches this door), a currency pair, another stock.
+
+_OTHER_INSTRUMENTS: Dict[str, Callable[[], Contract]] = {
+    'another stock': lambda: Contract(secType='STK', symbol='AMD', exchange='SMART', currency='USD', conId=4391,
+                                      primaryExchange='NASDAQ'),
+    'an option on the stock': lambda: Option('AUDIT', '20270115', 12.0, 'C', 'SMART', multiplier='100',
+                                             currency='USD', conId=777),
+    'a currency pair': lambda: Forex('EURUSD', conId=12087792),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key', ['', *sorted(_KEYS.values())], ids=['no key', *sorted(_KEYS)])
+@pytest.mark.parametrize('order', ['7 shares at a limit of 10.50', '3,300 USD at the market'])
+@pytest.mark.parametrize('instrument', sorted(_OTHER_INSTRUMENTS))
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+async def test_a_key_does_not_let_a_direct_order_for_another_instrument_open(tmp_path, action, instrument, order, key):
+    """The account is long 100 of the stock and flat in everything else: a direct order for
+    another instrument opens, on either side. Refused by this gate, with a key as without."""
+    trader = _keyed(_approval_trader(tmp_path, held=100), TIER_OFF)
+    try:
+        result = await TraderServiceApi(trader).place_order_simple(
+            _OTHER_INSTRUMENTS[instrument](), action, approver_key=key, **_DIRECT_ORDERS[order])
+        assert not result.is_success(), (action, instrument, order, key, _sent(trader))
+        assert _nothing_reached_the_broker(trader), (action, instrument, order, key, _sent(trader))
+        assert str(result.error).startswith(_DIRECT_REFUSAL), result.error
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('instrument', sorted(_OTHER_INSTRUMENTS))
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+async def test_without_the_requirement_a_direct_order_for_another_instrument_is_placed(tmp_path, action, instrument):
+    """The control: the same harness places such an order when nothing holds it back."""
+    trader = _keyed(_approval_trader(tmp_path, held=100), TIER_OFF)
+    trader.require_proposal_approval = False
+    contract = _OTHER_INSTRUMENTS[instrument]()
+    try:
+        result = await TraderServiceApi(trader).place_order_simple(
+            contract, action, approver_key=APPROVER_KEY, **_DIRECT_ORDERS['7 shares at a limit of 10.50'])
+        assert result.is_success(), result.error
+        assert _sent(trader) == [(contract.conId, action, 7.0, 'LMT')]
+    finally:
+        _close(trader)
+
+
 # -- ... and for ALL of it at once --------------------------------------------------------------
-# Any book, any direct order, any key, any of the other arguments. What reaches the broker is what
-# closes the position and nothing else. For a well-formed order that is said exactly - the shares
-# that close, or nothing - so that the property is satisfied neither by a door that opens nor by
-# one that sends nothing; for anything else a peer can send, that whatever is sent reduces.
+# Any book, any instrument, any direct order, any key, any of the other arguments. What reaches the
+# broker is what closes the position and nothing else. For a well-formed order that is said exactly
+# - the shares that close, or nothing - so that the property is satisfied neither by a door that
+# opens nor by one that sends nothing; for anything else a peer can send, that whatever is sent
+# reduces.
 
 # The shares an amount buys on each account, at the side the order trades at (ask 10.05, bid 9.95):
 #   (amount, the account's base currency, the side) -> shares.   3,300 CAD at 1.40 is 2,357.14 USD.
@@ -1785,12 +1836,14 @@ _ANY_DIRECT_ORDER = st.tuples(
 
 @st.composite
 def _books_and_direct_orders(draw):
-    """(position, base currency, tier, arguments, exactly what must be sent - or None where only "it reduces" is claimed).
+    """(position in the stock, base currency, tier, the instrument, arguments, exactly what must be sent -
+    or None where only "it reduces" is claimed).
 
-    The kind of order is drawn first, so that each is a fixed share of the examples: two in five
-    close or flip a held position, two in five open (on a flat book, or on the side that adds),
-    one in five is anything a peer can send."""
-    kind = draw(st.sampled_from(['closes', 'closes', 'opens', 'opens', 'anything']))
+    The kind of order is drawn first, so that each is a fixed share of the examples: two in six
+    close or flip a held position, two in six open in the stock (on a flat book, or on the side
+    that adds), one in six is for another instrument - where the account holds nothing, so that
+    every order opens - and one in six is anything a peer can send."""
+    kind = draw(st.sampled_from(['closes', 'closes', 'opens', 'opens', 'another instrument', 'anything']))
     base = draw(st.sampled_from(sorted(_BOOKS)))
     tier = draw(_ANY_TIER)
     if kind == 'closes':
@@ -1798,35 +1851,43 @@ def _books_and_direct_orders(draw):
     else:
         held = draw(st.sampled_from([0.0, 0.0, 100.0, -100.0, 37.0, -37.0]))
     if kind == 'anything':
-        return held, base, tier, draw(_ANY_DIRECT_ORDER), None
+        instrument = draw(st.sampled_from(['the stock', 'the stock', *sorted(_OTHER_INSTRUMENTS)]))
+        return held, base, tier, instrument, draw(_ANY_DIRECT_ORDER), None
+    if kind == 'another instrument':
+        arguments, _ = draw(_a_well_formed_direct_order(held, base, closing=draw(st.booleans()) and held != 0))
+        return held, base, tier, draw(st.sampled_from(sorted(_OTHER_INSTRUMENTS))), arguments, []
     arguments, expected = draw(_a_well_formed_direct_order(held, base, closing=kind == 'closes'))
-    return held, base, tier, arguments, expected
+    return held, base, tier, 'the stock', arguments, expected
 
 
 @given(case=_books_and_direct_orders())
 @settings(max_examples=120, deadline=None,
           suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
 def test_where_approvals_are_required_a_direct_order_places_what_closes_and_nothing_else_whatever_it_carries(case):
-    """For ALL books (flat, long, short; a USD account and a CAD one), ALL direct orders and ALL
-    of what a direct order can carry - a key, an intent id, the overnight flag, a strategy's
-    name - with the notional tier off, under the order or over it.
+    """For ALL books (flat, long, short in the stock; a USD account and a CAD one), ALL direct
+    orders - for the stock, another stock, an option, a currency pair - and ALL of what a direct
+    order can carry - a key, an intent id, the overnight flag, a strategy's name - with the
+    notional tier off, under the order or over it.
 
     Two kinds of order. A well-formed one, on either side, sized by a quantity or by an amount:
     what reaches the broker is EXACTLY the shares that close the position - all of a close, the
-    closing part of a flip, nothing of an order on a flat account or on the side that adds. And
-    anything a peer can send: whatever is sent is on the reducing side and no more than is held.
+    closing part of a flip, nothing of an order on a flat account, on the side that adds or for
+    an instrument the account does not hold. And anything a peer can send: whatever is sent is
+    for the instrument held, on the reducing side, and no more than is held.
 
     The position stands still here and no request carries a zero quantity beside an amount: those
     two are ``tests/invariants/test_direct_gate_moving_position.py`` (BUG-03, BUG-02), which
     sends no key. This is the same door for everything that file holds fixed.
     """
-    held, base, tier, arguments, expected = case
+    held_in_the_stock, base, tier, instrument, arguments, expected = case
+    contract = _audit() if instrument == 'the stock' else _OTHER_INSTRUMENTS[instrument]()
+    held = held_in_the_stock if instrument == 'the stock' else 0.0      # in the instrument the order is for
     with tempfile.TemporaryDirectory(prefix='wp04-direct-') as directory:
-        trader = _keyed(_approval_trader(directory, held=held, **_BOOKS[base]), tier)
+        trader = _keyed(_approval_trader(directory, held=held_in_the_stock, **_BOOKS[base]), tier)
         try:
             async def run():
                 try:
-                    await TraderServiceApi(trader).place_order_simple(_audit(), **arguments)
+                    await TraderServiceApi(trader).place_order_simple(contract, **arguments)
                 except Exception:
                     pass            # a refusal by exception is still a refusal; what was SENT is the property
 
@@ -1835,17 +1896,18 @@ def test_where_approvals_are_required_a_direct_order_places_what_closes_and_noth
             event('a well-formed order' if expected is not None else 'anything a peer can send')
             event('sent an order' if sent else 'sent nothing')
             event('carries a key' if arguments['approver_key'] else 'carries no key')
-            if expected is not None:
+            event(f'for {instrument}')
+            if expected is not None and instrument == 'the stock':
                 event(f'well-formed: {"closes" if expected else "opens"}, sized by '
                       f'{"a quantity" if arguments["quantity"] is not None else "an amount"}, {base} account')
             if held == 0:
-                assert sent == [], (arguments, sent)
+                assert sent == [], (instrument, arguments, sent)
             reducing = 'SELL' if held > 0 else 'BUY'
-            assert all(side == reducing for _, side, _, _ in sent), (held, arguments, sent)
+            assert all(conid == 100 and side == reducing for conid, side, _, _ in sent), (held, arguments, sent)
             assert all(math.isfinite(shares) and shares > 0 for _, _, shares, _ in sent), (held, arguments, sent)
             assert sum(shares for _, _, shares, _ in sent) <= abs(held), (held, arguments, sent)
             if expected is not None:
-                assert sent == expected, (held, base, tier, arguments, sent)
+                assert sent == expected, (held, base, tier, instrument, arguments, sent)
         finally:
             _close(trader)
 
