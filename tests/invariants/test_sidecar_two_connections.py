@@ -2743,6 +2743,9 @@ def test_a_claim_or_a_question_after_the_other_connection_wrote_is_answered_as_o
 # From the states and against the writes of the sections above and from all
 # the ways an intent ends, for both stores; and with the writer in another
 # process.
+#
+# (And, for the server journal, from ALL its states, with the claim or a
+# question as the last step: the property that ends this file.)
 
 _WENT_OVER_WHAT_IT_FOUND, _ITS_OWN_IN_FLIGHT, _ITS_OWN_ENDED = (
     'it had gone over something else the journal held', 'it had taken on work of its own, which was still in flight',
@@ -3144,6 +3147,10 @@ def test_services_that_have_worked_since_they_were_started_on_what_an_earlier_pr
 # order carries, a stop adopted from its broker order - by a connection that
 # knew the journal had no such intent, after another has made it and has
 # recorded its fills.
+#
+# (And last, the claim from ALL states of the server journal, the one in
+# which there is no such intent among them: the property that ends this
+# file.)
 
 _READ_NONE, _READ_THEM_ALL, _TOLD_EVERYTHING_AND_NONE_LAST, _OPENED_WHEN_THERE_WAS_NONE = (
     'it had read that there was none', 'it had read every intent at once, and this one was not among them',
@@ -3339,3 +3346,167 @@ def test_an_intent_made_under_its_id_through_another_connection_is_handed_to_one
             assert [item['intent_id'] for item in store.all(
                 strategy=made['strategy'], conid=made['conid'], kind=made['kind'])] == [made['intent_id']]
 
+
+# And for ALL states of the server journal, the ones the property under "a
+# decision made on what the connection was told" leaves out: there the intent
+# is claimed before anything else happens, so the connection that makes the
+# last step never knew it as absent; and between coming to know and the last
+# step that connection does nothing. Here the intent may never have been
+# claimed. And the connection that makes the last step has a life of its own
+# before the other writes: it may have been closed and opened again; it may
+# have asked; it may have worked - a claim for an intent no other step
+# touches, then writes to that one and to the others, with broker order ids
+# of the other client, and reads of anything; and it may have asked after
+# that. Then, as there: up to three writes to the intent through the other
+# connection, and the last step, the claim of the intent or a question about
+# it. Where the writes drawn leave the answer what it would have been before
+# them, writes are added that cannot: the other connection claims the
+# intent, or discards every broker order id it can have and hands it back,
+# or claims it if nobody has and reserves an order id no other operation
+# does. And the claim's answer is then turned BACK by the other connection -
+# the intent it took is handed back with no order out, the one it handed
+# back is taken - because an answer that is right while the other has the
+# intent is not thereby right once it has given the intent back: a claim
+# that takes "the id is taken" for "already claimed" is.
+
+@st.composite
+def a_last_step_by_a_connection_with_a_life_of_its_own(draw):
+    """(the operations; the index of the last one before the other
+    connection's writes, -1 if there is none; what turns the last answer
+    round: for a claim that would have been won, for one that would have
+    been refused, for a question)."""
+    asker, intent_id, client_id = draw(side), draw(st.sampled_from(INTENTS)), draw(st.sampled_from([7, 8]))
+    other, account = 1 - asker, _ACCOUNT_OF[intent_id]
+    claim = ('claim', asker, intent_id, FINGERPRINTS[INTENTS.index(intent_id) % 2], account)
+    last = draw(st.sampled_from([claim, claim, ('read', asker, intent_id), ('reservations', asker, account),
+                                 ('highest-order-id', asker, client_id)]))
+    # The state. The intent may never have been claimed; where an operation
+    # drawn claims it, it is claimed as the last step will claim it (an id in
+    # use for another order is refused whatever a connection knows).
+    claimed = draw(st.sampled_from([[], [('claim', draw(side), *claim[2:])]]))
+    before = [('claim', op[1], *claim[2:]) if op[0] == 'claim' and op[2] == intent_id else op
+              for op in draw(st.lists(st.one_of(operation, restart), max_size=6))]
+    its_order = st.tuples(st.just(client_id), st.integers(min_value=1900, max_value=1903))
+    reserved = draw(st.lists(st.tuples(st.just('reserve'), side, st.just(intent_id), its_order, leg), max_size=1))
+    ended = draw(st.sampled_from([[], *([('finish', which, intent_id, status)] for which in (0, 1)
+                                        for status in STATUSES)]))
+    # The life of the connection that makes the last step, since then.
+    opened = draw(st.sampled_from([[], [('restart', asker)]]))
+    of_its_own = st.sampled_from(['trim-7', *(name for name in INTENTS if name != intent_id)])
+    the_other_clients_order = st.tuples(st.just(15 - client_id), st.integers(min_value=1900, max_value=1903))
+    work = st.one_of(
+        st.tuples(st.just('claim'), st.just(asker), of_its_own, st.sampled_from(FINGERPRINTS),
+                  st.sampled_from(ACCOUNTS)),
+        st.tuples(st.just('reserve'), st.just(asker), of_its_own, the_other_clients_order, leg),
+        st.tuples(st.just('finish'), st.just(asker), of_its_own, st.sampled_from(STATUSES)),
+        st.tuples(st.just('discard'), st.just(asker), of_its_own, the_other_clients_order),
+        st.tuples(st.just('read'), st.just(asker), st.sampled_from(INTENTS)),
+        st.tuples(st.just('reservations'), st.just(asker), st.sampled_from(ACCOUNTS)),
+        st.tuples(st.just('highest-order-id'), st.just(asker), st.sampled_from([7, 8])))
+    worked = draw(st.sampled_from([[], [('claim', asker, 'trim-7', 'sell-25-cba', draw(st.sampled_from(ACCOUNTS)))]]))
+    if worked:
+        worked = [*worked, *draw(st.lists(work, max_size=3))]
+    question = last if last != claim else draw(st.sampled_from([('read', asker, intent_id),
+                                                                ('reservations', asker, account)]))
+    asked_first = draw(st.sampled_from([[], [question]]))
+    asked_since = draw(st.sampled_from([[], [question]]))
+    written = draw(st.lists(st.one_of(
+        st.tuples(st.just('reserve'), st.just(other), st.just(intent_id), its_order, leg),
+        st.tuples(st.just('finish'), st.just(other), st.just(intent_id), st.sampled_from(STATUSES)),
+        st.tuples(st.just('discard'), st.just(other), st.just(intent_id), its_order),
+        st.just(('claim', other, *claim[2:]))), max_size=3))
+    known = [*claimed, *before, *reserved, *ended, *opened, *asked_first, *worked, *asked_since]
+    taken_up = [('claim', other, *claim[2:])]
+    handed_back = [*(('discard', other, intent_id, (client, order))
+                     for client in (7, 8) for order in range(1900, 1904)), ('finish', other, intent_id, 'RETRYABLE')]
+    one_more = [*taken_up, ('reserve', other, intent_id, (client_id, 1904), (4036812, 'SELL', 20.25, True))]
+    return [*known, *written, last], len(known) - 1, (taken_up, handed_back, one_more)
+
+
+def _a_last_step(known: list, written: list, last: tuple) -> tuple:
+    """A case of the strategy above, written out: what happened before the
+    other connection's writes, those writes, and the last step - the claim
+    of an intent, or a read of it. (Where the body has the other connection
+    claim the intent, it claims it for the same order as the last step.)"""
+    other, intent_id = 1 - last[1], last[2]
+    payload = last[3:] if last[0] == 'claim' else (FINGERPRINTS[INTENTS.index(intent_id) % 2], _ACCOUNT_OF[intent_id])
+    taken_up = [('claim', other, intent_id, *payload)]
+    handed_back = [*(('discard', other, intent_id, (client, order))
+                     for client in (7, 8) for order in range(1900, 1904)), ('finish', other, intent_id, 'RETRYABLE')]
+    one_more = [*taken_up, ('reserve', other, intent_id, (7, 1904), (4036812, 'SELL', 20.25, True))]
+    return [*known, *written, last], len(known) - 1, (taken_up, handed_back, one_more)
+
+
+def _told_as_one_connection_would_be(operations: list) -> list:
+    """What a single connection that was never closed is told by the
+    operations - once two connections have been told the same, and neither
+    of them a storage error."""
+    one = _told_with_restarts(operations, 1)
+    try:
+        two = _told_with_restarts(operations, 2)
+    except sqlite3.Error as error:
+        raise AssertionError(
+            f'{operations}: a connection was handed a storage error ({type(error).__name__}: {error}) where one '
+            f'connection that was never closed is told {one!r}') from error
+    for index, op in enumerate(operations):
+        assert two[index] == one[index], (
+            f'operation {index} {op} of {operations}: one connection that was never closed is told {one[index]!r}, '
+            f'two {two[index]!r}')
+    return one
+
+
+# By name: nothing at all before the other connection claims the intent; the
+# connection that asks for it had read that there was none; it had read so
+# and has taken an order of its own, and what the other does is left to the
+# body; it had ended an intent that was not there, which changes nothing and
+# tells it so; and a service that restarted on an exit handed back and has
+# an order of its own in flight reads the exit after the other took it up.
+@example(_a_last_step([], [('claim', 1, 'close-1', 'sell-40-bhp', 'U222')],
+                      ('claim', 0, 'close-1', 'sell-40-bhp', 'U222')))
+@example(_a_last_step([('read', 0, 'close-1')], [('claim', 1, 'close-1', 'sell-40-bhp', 'U222')],
+                      ('claim', 0, 'close-1', 'sell-40-bhp', 'U222')))
+@example(_a_last_step([('read', 1, 'stop-1'), ('claim', 1, 'trim-7', 'sell-25-cba', 'DU111')], [],
+                      ('claim', 1, 'stop-1', 'sell-40-bhp', 'U222')))
+@example(_a_last_step([('finish', 0, 'close-1', 'UNKNOWN')], [('claim', 1, 'close-1', 'sell-40-bhp', 'U222')],
+                      ('claim', 0, 'close-1', 'sell-40-bhp', 'U222')))
+@example(_a_last_step([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'), ('finish', 0, 'close-1', 'RETRYABLE'),
+                       ('restart', 0), ('claim', 0, 'trim-7', 'sell-25-cba', 'DU111'),
+                       ('reserve', 0, 'trim-7', (8, 1900), (3012, 'SELL', 25.75, True))],
+                      [('claim', 1, 'close-1', 'sell-40-bhp', 'U222')], ('read', 0, 'close-1')))
+@settings(max_examples=150, deadline=None, suppress_health_check=list(HealthCheck))
+@given(a_last_step_by_a_connection_with_a_life_of_its_own())
+def test_a_claim_or_a_question_by_a_connection_with_a_life_of_its_own_is_answered_as_one_connection_would(case):
+    """For ALL states of the server journal - the intent may not be there -
+    however the connection that makes the last step came to them - it may
+    have been opened again, have asked, have worked on other intents, have
+    asked after that - and ALL writes to the intent through the other
+    connection that turn the answer round: the claim of the intent, and
+    every question about it, is answered as a single connection that was
+    never closed answers it - like every other answer on the way there -
+    and no connection is handed a storage error. And so is the claim once
+    the other connection has turned its answer back."""
+    operations, knew_at, (taken_up, handed_back, one_more) = case
+    last = operations[-1]
+    then = _told_with_restarts([*operations[:knew_at + 1], last], 1)[-1]      # the last step, had it been made then
+    one = _told_with_restarts(operations, 1)
+    if one[-1] == then:
+        turned_round = one_more if last[0] != 'claim' else taken_up if then is True else handed_back
+        operations = [*operations[:-1], *turned_round, last]
+        one = _told_with_restarts(operations, 1)
+    assert one[-1] != then, f'nothing changed the answer to the last step of {operations} after operation {knew_at}'
+
+    try:
+        two = _told_with_restarts(operations, 2)
+    except sqlite3.Error as error:
+        raise AssertionError(
+            f'{operations}: a connection was handed a storage error ({type(error).__name__}: {error}) where one '
+            f'connection that was never closed is told {one!r}') from error
+    for index, op in enumerate(operations):
+        assert two[index] == one[index], (
+            f'operation {index} {op} of {operations}: one connection that was never closed is told {one[index]!r}, '
+            f'two {two[index]!r}')
+
+    if last[0] == 'claim':
+        back_again = [*operations[:-1], *(handed_back if one[-1] is False else taken_up), last]
+        assert _told_as_one_connection_would_be(back_again)[-1] != one[-1], (
+            f'nothing turned the answer to the last step of {back_again} back')
