@@ -457,23 +457,25 @@ def test_the_first_word_of_a_two_word_ticker_finds_no_row(db, beside):
     """`BRK B` is IB's spelling of the class B share and `BRK A` of the class A. `BRK` is the
     first word of both tickers and the whole of neither - and, unlike `BRKB`, it does not even
     say which class is meant. With BRK B stored - alone, and beside BRK A - `BRK` finds no row:
-    not the one class share there is, and not both. Nor does the last word (`B`; `A` is
-    Agilent, another company) or another piece of the ticker - bare, with the security type,
-    on the exchange the shares are listed on, or within the universe that holds them. Asked
-    after the whole tickers have been answered and remembered; each whole ticker still finds
-    its own row, and only that."""
+    not the one class share there is, and not both. Nor does the word with the space after it
+    (`BRK `, four of the five characters), the last word (`B`; `A` is Agilent, another
+    company) or another piece of the ticker - bare, with the security type, on the exchange
+    the shares are listed on, or within the universe that holds them. Asked after the whole
+    tickers have been answered and remembered; each whole ticker still finds its own row, and
+    only that."""
     accessor = accessor_for(db)
     class_a, class_b, sydney = definition(**BRK_A), definition(**BRK_B), definition(**BHP_ASX)
     accessor.update(Universe('watch', [class_b, sydney] if beside == 'alone' else [class_a, class_b, sydney]))
     assert accessor.resolve_symbol('BRK B') == [class_b]
     assert accessor.resolve_symbol('BRK A') == ([] if beside == 'alone' else [class_a])
-    for text in ('BRK', 'B', 'A', 'BR', 'RK B', 'K B'):
+    for text in ('BRK', 'BRK ', 'B', 'A', 'BR', 'RK B', 'K B'):
         for hints in ({}, {'sec_type': 'STK'}, {'exchange': 'NYSE'}, {'exchange': 'SMART'}, {'universe': 'watch'},
                       {'first_only': True}):
             assert accessor.resolve_symbol(text, **hints) == [], (
                 f'{text!r} {hints} was answered with the row of a class share')
     assert accessor.resolve_symbol('BRK B') == [class_b]
     assert accessor.resolve_symbol('BRK B', first_only=True) == [class_b]
+    assert accessor.resolve_symbol('BRK A') == ([] if beside == 'alone' else [class_a])
 
 
 def test_a_first_word_that_is_another_instrument_finds_that_instrument_or_nothing(db):
@@ -1076,6 +1078,24 @@ def test_today_a_universe_compares_a_ticker_as_written():
         assert universe.find_symbol(text) is None, text
 
 
+def test_a_text_that_is_another_field_of_a_row_is_not_its_ticker(db):
+    """A text names a row by its ticker and by nothing else the row carries. AMD - routed
+    through SMART, listed on NASDAQ, in USD, a stock, named `ADVANCED MICRO DEVICES` - and the
+    Sydney listing of BHP are held in `watch`. Its route, its listing venue, its currency, its
+    security type, its long name or a word of it, and the name of its universe find nothing:
+    in the universe, and in the catalogue. `AMD` finds AMD."""
+    amd, sydney = definition(**dict(AMD, long_name='ADVANCED MICRO DEVICES')), definition(**BHP_ASX)
+    universe = Universe('watch', [amd, sydney])
+    accessor = accessor_for(db)
+    accessor.update(universe)
+    assert (amd.exchange, amd.primaryExchange, amd.currency, amd.secType, amd.longName) == (
+        'SMART', 'NASDAQ', 'USD', 'STK', 'ADVANCED MICRO DEVICES')
+    for text in ('SMART', 'NASDAQ', 'USD', 'STK', 'ASX', 'AUD', 'ADVANCED MICRO DEVICES', 'ADVANCED', 'watch'):
+        assert universe.find_symbol(text) is None, f'{text!r} found {universe.find_symbol(text)}'
+        assert accessor.resolve_symbol(text) == [], f'{text!r} was answered with a row that only carries it'
+    assert universe.find_symbol('AMD') == amd and accessor.resolve_symbol('AMD') == [amd]
+
+
 def test_today_a_universe_compares_a_digit_ticker_as_written():
     """TODAY, pinned by name beside the catalogue's own pin of the same spellings: Hong Kong's
     `0700` is found as `0700`; without its zero, or with one more, nothing is found - a ticker
@@ -1462,7 +1482,7 @@ def test_nothing_near_a_ticker_or_a_conid_of_the_pool_names_its_row(db):
     it is near - `GOOG` is the GOOG row beside GOOGL, `JPM` the common stock beside JPM PRC -
     and a number typed as a text is the ticker it spells, never the row whose conId it is.
 
-    Nothing is drawn: the same questions in every run, and their number is pinned."""
+    Nothing is drawn: the same questions in every run, and a floor on how many is asserted."""
     accessor = accessor_for(db)
     pool, bystander = [definition(**spec) for spec in near_pool()], definition(**POOL_BYSTANDER)
     asked = collections.Counter()

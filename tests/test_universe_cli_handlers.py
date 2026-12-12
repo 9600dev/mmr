@@ -525,6 +525,19 @@ def test_remove_of_a_first_word_or_of_most_of_a_stored_ticker_removes_nothing(db
     assert stored(db, 'other') == [definition(**BRK_B), definition(**GOOGL)]
 
 
+@pytest.mark.parametrize('text', ['SMART', 'NASDAQ', 'USD', 'STK', 'ASX', 'AUD', 'ADVANCED MICRO DEVICES', 'watch'])
+def test_remove_of_a_text_that_is_another_field_of_a_row_removes_nothing(db, capsys, text):
+    """A row goes by its ticker and by nothing else it carries. `watch` holds AMD - routed
+    through SMART, listed on NASDAQ, in USD, a stock, named `ADVANCED MICRO DEVICES` - and the
+    Sydney listing of BHP. Typing a row's route, its listing venue, its currency, its security
+    type, its long name or the name of the universe removes nothing and says "not found"."""
+    rows = [definition(**dict(AMD, long_name='ADVANCED MICRO DEVICES')), definition(**BHP_ASX)]
+    seed(db, watch=rows)
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text)
+    assert stored(db, 'watch') == rows, f'`universe remove watch {text}` removed a row that only carries it: {out}'
+    assert out == f'Symbol "{text}" not found in watch'
+
+
 def test_remove_of_the_first_word_of_two_class_shares_removes_neither(db, capsys):
     """BRK A and BRK B are both held. `universe remove watch BRK` removes neither - not the
     first, not both - and says `BRK` was not found; `universe remove watch "BRK B"` then
