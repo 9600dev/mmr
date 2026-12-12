@@ -345,7 +345,7 @@ _NOTHING_TO_SIZE_IT_AT = [
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW-WP-24-1: an order sized from an amount that has no price to be sized at is refused as "price must be '
+    'NEW-WP-24-2: an order sized from an amount that has no price to be sized at is refused as "price must be '
     'a finite number > 0, got nan" - the sizing kernel\'s own precondition, raised through '
     'executioner.py:882. That is a quote with a last trade and no book, and an amount at a LIMIT whenever '
     'market data is dark: needs_quote (trading_runtime.py:4200) does not count that order as needing its '
