@@ -39,6 +39,11 @@ every book it can meet -
    says a refused close does not stop the others. This one says the refusal -
    or the UNKNOWN - is not tried a second time.)
 
+   "Any words" is drawn without one character, "[". Words the console reads as
+   markup end the command where they are printed: nothing is sent twice then
+   either, but the positions after that close are not sent at all, which is
+   statement 3 failing - the finding at the end of this docstring, pinned there.
+
 HOW the command words its report is not part of this: the lines it prints today
 are pinned in tests/test_helper_argv_contract.py, where rewording them is not a
 revision of the spec.
