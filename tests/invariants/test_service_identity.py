@@ -1260,9 +1260,9 @@ class TestWhatMustHoldAndDoesNotYet:
         assert not offending, f'{len(offending)} cells, e.g. {offending[:3]}'
 
     @pytest.mark.parametrize('yaml_label', ['absent', 'null'])
-    @pytest.mark.xfail(strict=True, reason='BUG-87: with no trading_mode line, or the key with no value, and no '
-                                           'TRADING_MODE in the environment, the mode defaults to live: the LIVE '
-                                           'account and port are selected')
+    @pytest.mark.xfail(strict=True, reason='BUG-87 (decision needed: 15): with no trading_mode line, or the key with '
+                                           'no value, and no TRADING_MODE in the environment, the mode defaults to '
+                                           'live: the LIVE account and port are selected')
     def test_an_absent_or_null_mode_never_selects_the_live_account(self, real, yaml_label):
         """A missing or unreadable mode never selects real money: the service refuses, or
         resolves the paper account and port."""
