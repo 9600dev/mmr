@@ -1834,6 +1834,45 @@ def test_aggregate_exposure_is_the_inline_code_for_a_number_that_is_not_a_real_s
     assert _same_result(_outcome(lambda: _exposure_then(*order)), _outcome(lambda: _exposure_now(*order)))
 
 
+MUST_BE_NAN = ('an unreadable position or a non-positive order size must give NaN, '
+               'never a number the gate could pass')
+FEWER_THAN_ITS_OWN = 'an order that adds to the position was judged on fewer shares than its own'
+
+
+@pytest.mark.parametrize(('order', 'result', 'refused_by'), [
+    # (held, action, quantity, pending, order_value), a result, the clauses that refuse it
+    # an unreadable position, or an order with no positive size, answered with a NUMBER
+    pytest.param((None, 'BUY', 100, 0.0, 1414.0), 1414.0, [MUST_BE_NAN], id='no-position-read-as-flat'),
+    pytest.param((None, 'BUY', 100, 0.0, 1414.0), 0.0, [MUST_BE_NAN], id='no-position-read-as-nothing'),
+    pytest.param((NAN, 'SELL', 100, 0.0, 1386.0), 1386.0, [MUST_BE_NAN], id='nan-position-a-number'),
+    pytest.param((INF, 'BUY', 100, 0.0, 1414.0), INF, [MUST_BE_NAN], id='infinite-position-infinity'),
+    pytest.param((-INF, 'SELL', 44, 7.0, 609.84), 706.86, [MUST_BE_NAN], id='infinite-short-a-number'),
+    pytest.param((100, 'BUY', 0, 0.0, 1414.0), 1414.0, [MUST_BE_NAN], id='no-size-a-number'),
+    pytest.param((100, 'BUY', -5, 0.0, 1414.0), 0.0, [MUST_BE_NAN], id='negative-size-zero'),
+    pytest.param((100.0, 'BUY', NAN, 0.0, 1414.0), 1414.0, [MUST_BE_NAN], id='nan-size-a-number'),
+    pytest.param((-37.5, 'SELL', -0.0, 0.0, 1469.16), -1.0, [MUST_BE_NAN], id='minus-zero-size-a-number'),
+    # ... answered with NaN: accepted
+    pytest.param((None, 'BUY', 100, 0.0, 1414.0), NAN, [], id='no-position-nan'),
+    pytest.param((INF, 'BUY', 100, 0.0, 1414.0), NAN, [], id='infinite-position-nan'),
+    pytest.param((100, 'BUY', -5, 0.0, 1414.0), NAN, [], id='negative-size-nan'),
+    pytest.param((100.0, 'BUY', NAN, 0.0, 1414.0), NAN, [], id='nan-size-nan'),
+    # a readable position and a positive size: this clause has nothing to
+    # say, whatever came back (the other clause has)
+    pytest.param((100, 'BUY', 41, 0.0, 579.74), 1993.74, [], id='readable-the-right-answer'),
+    pytest.param((-100, 'BUY', 30, 0.0, 300.0), 0.0, [], id='readable-a-reduction'),
+    pytest.param((100, 'BUY', 41, 0.0, 579.74), 579.0, [FEWER_THAN_ITS_OWN], id='readable-too-little'),
+])
+def test_the_exposure_contract_refuses_a_number_for_a_position_or_a_size_that_cannot_be_read(
+        order, result, refused_by):
+    """The clause NEW-WP-03-1 is about, held to what it is FOR - so that the
+    repair (silence for a result it cannot read) cannot be silence altogether:
+    with Python's own numbers an unreadable position or a size that is not
+    positive, answered with anything but NaN, is refused by this clause and by
+    name. (Nothing else in the suite runs it against a wrong answer; mutation
+    testing changes function bodies, not contract clauses.)"""
+    assert _clauses_that_refuse(aggregate_exposure, order, result) == sorted(refused_by)
+
+
 @pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy overflows and invalid values, by design
 @settings(max_examples=3000, deadline=None)
 @given(action=st.sampled_from(['BUY', 'SELL', 'buy', '']),
