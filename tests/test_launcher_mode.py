@@ -33,10 +33,11 @@ HOW
     the configuration file (BUG-88: it rewrote a live stack's trader.yaml to paper), and
     the file named with ``--config`` must be the file the services read (BUG-89: they were
     launched without it). The setup wizard, the other way a mode gets
-    into the file, follows, with the route by which it writes a mode that resolves live
-    (BUG-87), and a third failing statement found while putting it on the real file: on a
-    first run the stack is started in the launcher's own mode, not the one the wizard has
-    just written and reported (NEW-WP-20-1).
+    into the file, follows, with the route by which it wrote a mode that resolves live
+    (BUG-87: `~` or `null` typed at its prompt; that part is fixed too, and its test is an
+    ordinary one), and a third failing statement found while putting it on the real file:
+    on a first run the stack is started in the launcher's own mode, not the one the wizard
+    has just written and reported (NEW-WP-20-1).
 
     The shipped template is still ONE place for the mode line: line 19. So the wizard - its
     read and its rewrite - and the launcher inside the container are run once more on that
@@ -214,9 +215,10 @@ class TestTheModeEveryServiceIsGiven:
 # Every trader.yaml above has `trading_mode:` as its FIRST line, and the line says `paper` or
 # `live`. No deployment has that file. Theirs is the shipped config_defaults/trader.yaml, which
 # start_mmr.sh and the entrypoint copy into place: the key on line 19, below a comment block and
-# six other keys. And the line holds whatever the setup wizard was given - it validates nothing:
-# `Live`, `papr`, `~`, `null`, all pinned further down - or what a hand left: no value, quotes,
-# a trailing comment, a second line at the end of the file.
+# six other keys. And the line holds whatever the setup wizard was given - it writes a word as
+# typed: `Live`, `papr`, pinned further down, and until BUG-87 was fixed `~` and `null` too, which
+# a file can still hold - or what a hand left: no value, quotes, a trailing comment, a second
+# line at the end of the file.
 #
 # Four wrong launchers passed every test of the three shell files: a rewrite of line 1 only; a
 # rewrite of a line `trading_mode: <lower-case word>` only; a wizard that reads the current mode
@@ -233,7 +235,7 @@ class TestTheModeEveryServiceIsGiven:
 FLAGS_FOR = {'paper': (), 'live': ('--live',)}
 GATEWAY_PORT = {'paper': 4004, 'live': 4003}        # inside the container
 # (what the mode line says when the launcher finds it, the mode the launcher is then started in)
-LEFT_BY_THE_WIZARD = [      # it writes its answer as typed
+LEFT_BY_THE_WIZARD = [      # it writes its answer as typed (a tilde and null too, until BUG-87 was fixed)
     pytest.param('trading_mode: Live', 'paper', id='Live, started paper'),
     pytest.param('trading_mode: Live', 'live', id='Live, started live'),        # the same word, not as the launcher spells it
     pytest.param('trading_mode: papr', 'live', id='papr, started live'),
@@ -622,9 +624,11 @@ class TestTheSetupWizard:
             resolved_without_a_variable(box)
 
     @pytest.mark.parametrize('typed', ['~', 'null'])
-    @pytest.mark.xfail(strict=True, reason='BUG-87: the wizard writes `~` or `null` as typed - a YAML null - into a file '
-                                           'that said paper, and a null trading_mode resolves LIVE')
     def test_no_answer_to_the_mode_prompt_turns_a_paper_file_into_one_that_resolves_live(self, box, typed):
+        """(BUG-87, a strict xfail until its wizard part was fixed: the wizard wrote `~` or
+        `null` as typed - a YAML null - into a file that said paper, and a null trading_mode
+        resolves LIVE. It asks again now, and the Enter that follows keeps `paper`. The table
+        around this case is tests/test_launcher_wizard_null_mode.py.)"""
         wizard(box, typed, current='trading_mode: paper')
         try:
             mode = resolved_without_a_variable(box)

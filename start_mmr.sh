@@ -420,8 +420,26 @@ run_setup() {
     local current_mode
     current_mode=$(grep '^trading_mode:' "$TRADER_CONFIG" | awk '{print $2}')
     echo "Trading mode determines which IB account and port are used."
-    read -p "Trading mode (paper/live) [${current_mode:-paper}]: " mode
-    mode="${mode:-${current_mode:-paper}}"
+    # `~` and `null` are how YAML writes "no value", and a trading_mode with
+    # no value does not say which account to trade: a process started without
+    # TRADING_MODE reads it, today, as LIVE. An answer that is one of them -
+    # typed, or taken from the file's own line when Enter is pressed - is
+    # never written: the question is asked again. Anything else is written as
+    # typed, as it always was (what a mode IS is the configuration's to say
+    # when a service reads the file). When the input ends with the question
+    # still open the wizard ends here, status 1, before anything is written.
+    while true; do
+        read -p "Trading mode (paper/live) [${current_mode:-paper}]: " mode || exit 1
+        mode="${mode:-${current_mode:-paper}}"
+        case "$mode" in
+            '~'|[Nn][Uu][Ll][Ll])
+                warn "'$mode' is not a trading mode: YAML reads it as no value, and a trading_mode with no value does not say which account to trade. Nothing was written - answer paper or live."
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
     sed -i.bak "s/^trading_mode:.*/trading_mode: ${mode}/" "$TRADER_CONFIG"
 
     # ── IB Gateway Connection ──
