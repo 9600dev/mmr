@@ -25,12 +25,15 @@ import asyncio
 import datetime as dt
 import pathlib
 import threading
+from typing import Optional
+from unittest.mock import AsyncMock
 
 import pytest
 
 from broker_truth_harness import (SESSION, broker_order, broker_stack, control, shorten_startup_sync,
                                   skip_reconnect_backoff, stock, until)
 from trader.data.event_store import EventType
+from trader.listeners import ibreactive
 from trader.trading import trading_runtime
 from trader.trading.order_lifecycle import OrderLifecycleTracker
 from trader.trading.trading_runtime import Trader
@@ -555,6 +558,82 @@ async def test_the_rows_delivered_so_far_are_not_this_account_s_holdings(tmp_pat
             gateway.release('positions')
             await reconnecting
         control(holdings(trader) == before, 'the completed read says the same')
+
+
+def give_up_on_the_positions_read_after(monkeypatch, seconds: float) -> None:
+    """MMR gives its own positions read 30 s (``IBAIORx.subscribe_positions``).
+    A test about that read TIMING OUT uses a shorter bound: the request is
+    still really sent, really unanswered and really withdrawn."""
+    waits = ibreactive.single_flight
+
+    async def impatient(ib, key, call, timeout=10.0):
+        return await waits(ib, key, call, seconds if key == 'positions' else timeout)
+
+    monkeypatch.setattr(ibreactive, 'single_flight', impatient)
+
+
+async def how_it_ended(awaitable) -> Optional[Exception]:
+    try:
+        await awaitable
+    except Exception as failure:
+        return failure
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('the_read', ['is never answered', 'fails with an error'])
+async def test_a_positions_read_that_failed_is_not_a_positions_read(tmp_path, monkeypatch, the_read):
+    """"This connection has read positions" is not "this connection has tried
+    to". In the two tests above MMR's own read is only ever late: withheld,
+    then answered. Here it FAILS - the gateway never answers it and MMR's
+    bound runs out, or the request itself ends in an error - on a connection
+    whose startup fetch went unanswered too, so that ib_async's list is empty
+    because nothing was loaded. The socket stays up.
+
+    The stop filled during the outage; the account is still short 40 BBB. An
+    empty list believed now says the account is flat: the BUY that covers the
+    short is then an opening order, and is gated - or refused - as one. Until
+    a read has COMPLETED the last known holdings answer, as they do while the
+    read is still on its way.
+
+    And the failure is not swallowed: the connection attempt ends in it, which
+    is what makes the reconnect loop try again. Once a read does complete -
+    here on the next connection - the broker's answer stands."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        script_book(gateway)
+        first = await stack.connect()
+        before = {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -40.0}
+        control(holdings(trader) == before, 'both positions are known before the outage')
+
+        gateway.drop()
+        del gateway.positions[(ACCOUNT, AAA.conId)]         # the stop filled while MMR was disconnected
+        asked = gateway.count('positions')
+        gateway.hold('positions')                           # no positions request is answered on this connection
+        with monkeypatch.context() as impatient:            # the shortened bounds end with the failed attempt
+            shorten_startup_sync(impatient, 1.0)            # ib_async's startup fetch gives up after a second
+            await trader.client.connect_async()
+            fresh = stack.ib
+            control(fresh is not first and fresh.isConnected() and fresh.positions() == [],
+                    'a new connection that has been told nothing about positions')
+            if the_read == 'is never answered':
+                give_up_on_the_positions_read_after(impatient, 0.05)
+            else:
+                fresh.reqPositionsAsync = AsyncMock(side_effect=ConnectionError('positions unavailable'))
+            ended = await how_it_ended(trader.connected_event())
+        sent = gateway.count('positions') - asked
+        control(sent == (2 if the_read == 'is never answered' else 1),
+                f'ib_async\'s startup fetch and MMR\'s own read are the positions requests that were sent, not {sent}')
+        control(stack.ib is fresh and fresh.isConnected() and fresh.positions() == [],
+                'the socket is still up, and still nothing has been said about positions on it')
+
+        assert holdings(trader) == before, 'a read that failed has not said that the account is flat'
+        assert isinstance(ended, Exception), 'the attempt is reported as failed: the reconnect loop tries again'
+
+        gateway.drop()
+        gateway.release('positions')                        # from here on the gateway answers
+        await stack.connect()
+        assert holdings(trader) == {(ACCOUNT, 'BBB'): -40.0}, 'a read has completed: the broker\'s answer stands'
 
 
 # ---------------------------------------------------------------------------------------------
