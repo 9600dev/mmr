@@ -592,7 +592,9 @@ class _Endpoint:
     table and not of a list - is refused. A helper is only ever CALLED and a
     runner's module only ever READ (``asyncio.to_thread = ...`` leaves the
     name alone and changes what it stands for; ``run = asyncio`` carries it
-    off under a name nothing reads).
+    off under a name nothing reads). And ``self.<name> = ...`` is refused:
+    the API object outlives the request, and the dispatcher looks an
+    endpoint up on it.
 
     A plain alias is followed BY ITS NAME, wherever in the endpoint that name
     is read. That is only right for a name that is one: an assignment in the
@@ -843,6 +845,13 @@ class _Endpoint:
             if isinstance(parent, ast.Attribute) and parent.value is node:
                 if parent.attr == self.root:
                     pass
+                elif not isinstance(parent.ctx, ast.Load):
+                    # ``self.get_status = ...``: the API object lives as long as its server, and the
+                    # dispatcher looks an endpoint up ON it - what is stored there under an endpoint's
+                    # name is what the next request for that name runs
+                    self._refuse(self._parent.get(parent, parent),
+                                 f'`self.{parent.attr}` is written: an attribute of the API object outlives the '
+                                 f'request, and stands in for the method of that name from then on')
                 elif parent.attr in self.methods:
                     self._follow_method(parent.attr, found)
                 else:
@@ -1270,6 +1279,13 @@ _REFUSED = [
     "asyncio.__dict__.update(to_thread=somewhere_else)\nawait asyncio.to_thread(self.trader.book)",
     "runner = asyncio\nrunner.to_thread = somewhere_else\nawait asyncio.to_thread(self.trader.book)",
     "thread = asyncio.to_thread\nthread.__code__ = somewhere_else.__code__\nawait asyncio.to_thread(self.trader.book)",
+    # An attribute of the API object WRITTEN: it outlives the request, and the dispatcher looks an endpoint up
+    # on the object - under an endpoint's name it is what the next request for that name runs
+    "self.endpoint = contract",
+    "self.endpoint: object = None",
+    "del self.endpoint",
+    "def quiet():\n    return None\nquiet.__dict__.update(self.endpoint.__dict__)\nself.endpoint = quiet\n"
+    "return self.trader.cancel_all()",
 ]
 
 
@@ -1700,6 +1716,8 @@ _WRITTEN_INTO_AN_ENDPOINT = [
      "'asyncio', the module a runner is read from, is used as a value or written to"),
     (TraderServiceApi, 'get_snapshot', "_routed.__code__ = somewhere_else.__code__",
      "'_routed', a function of the API module, is used as a value"),
+    # an attribute of the API object written under an endpoint's own name
+    (TraderServiceApi, 'cancel_all', "self.cancel_all = somewhere_else", '`self.cancel_all` is written'),
 ]
 
 
