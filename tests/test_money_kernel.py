@@ -33,6 +33,13 @@ were lifted out of ``trading_runtime.py`` unchanged. Three kinds of test here:
     Where a contract is silent it is silent about the KIND of number only:
     the same wrong plan with Python's own numbers is refused, and that is
     tested here too (``deal.introspection`` hands each clause a result).
+
+    A complex number and a numpy array are numbers to arithmetic as well, and
+    a result that is one makes a clause that reads it RAISE rather than
+    answer. Four of the five functions are held to the inline code for those
+    kinds too. The fifth, ``aggregate_exposure``, is not the inline code for
+    one class of them; that is in production code, and it is pinned here as
+    strict expected failures (NEW-WP-03-1), not repaired.
 """
 
 import asyncio
@@ -1327,6 +1334,13 @@ def test_the_contracts_hold_on_generated_inputs(function):
 # review these properties took every exception that was not a contract error
 # for the arithmetic's own. A postcondition that itself RAISED - rather than
 # answered False - would have passed as that.)
+#
+# "Every kind" is every kind in the pool below. Two kinds it does not hold - a
+# complex number and a numpy array - have a section of their own after these
+# five properties, because for them the statement is true of four functions
+# and FALSE of the fifth (NEW-WP-03-1, pinned there). Put into this pool they
+# would turn the last property below red for a defect that is not this
+# file's to repair; when it is repaired the two pools can be one.
 
 _any_kind_of_number = st.one_of(
     st.floats(allow_nan=True, allow_infinity=True, allow_subnormal=True),
@@ -1492,6 +1506,359 @@ def test_no_postcondition_of_aggregate_exposure_fires_on_what_it_returns(
 
     assert _is_the_inline_code(
         now, lambda: _aggregate_inline(held, action, quantity, lambda: pending, order_value))
+
+
+# ===========================================================================
+# ... and when a number is not a real scalar at all
+# ===========================================================================
+#
+# Two more kinds of number are taken by arithmetic and cross the RPC wire
+# (checked 2026-12-12: a complex number and a numpy array each come back from
+# clientserver.pack / unpack as what they were): a COMPLEX number, and a numpy
+# ARRAY of any shape. (An array of several elements has no truth value, so a
+# comparison of one raises wherever its answer is needed - in the inline code
+# and in the function alike.) With such an argument a RESULT need not be a
+# real scalar either. The inline exposure code returned (nan+nanj) for a
+# complex order value beside a NaN quantity, and array([nan]) for a NaN
+# quantity that is an array.
+#
+# A clause that reads its result with math.isnan() does not answer False for
+# a result like that. It RAISES, TypeError, where the inline code returned -
+# which is the kind of difference the properties above exist to exclude, and
+# which they could not see: `_any_kind_of_number` held neither kind until a
+# review (2026-12-10) found exactly this in the first clause of
+# aggregate_exposure.
+#
+# Each property below draws at least one such argument beside every kind
+# above. Four of the five functions are the inline code for them, value for
+# value and exception for exception. The fifth is that review's finding. It is
+# in production code and is PINNED here, not repaired: NEW-WP-03-1. Until it
+# is repaired, "for arguments of every kind" (above) is true of every kind in
+# `_any_kind_of_number` for all five functions, and of complex numbers and
+# arrays for four of them.
+#
+# The order path does not reach that class today: both callers of
+# Trader.aggregate_position_value pass a float order value, and a quantity
+# that has been through the structural check, which refuses a NaN, a complex
+# number and an array of one dimension or more (seen on both paths,
+# 2026-12-12; an array of no dimension that holds a positive number goes
+# through as that number - and the class needs a NaN). What is held here is
+# what the extraction said of itself: it is the code it replaced.
+
+_every_float = st.floats(allow_nan=True, allow_infinity=True)
+_an_everyday_number = st.one_of(st.floats(min_value=-1e6, max_value=1e6), st.integers(-1000, 1000))
+_not_a_real_scalar = st.one_of(
+    # complex numbers - Python's and numpy's, with no imaginary part at all,
+    # with NaN in either part
+    st.sampled_from([complex(60, 0), complex(0, 1), complex(NAN, 0), complex(0, NAN), complex(1.5, -2),
+                     complex(INF, 0), 0j, np.complex128(60 + 0j), np.complex64(1.5 - 2j)]),
+    st.complex_numbers(allow_nan=True, allow_infinity=True),
+    st.builds(complex, st.floats(min_value=-1e6, max_value=1e6), st.sampled_from([0.0, -0.0, 1.0])),
+    # arrays of no dimension
+    st.one_of(_every_float, _an_everyday_number).map(np.array),
+    # ... of one element, in one dimension and in two
+    st.one_of(_every_float, _an_everyday_number).map(lambda x: np.array([x])),
+    _every_float.map(lambda x: np.array([[x]])),
+    # ... of none and of several (no truth value)
+    st.lists(_every_float, max_size=3).map(lambda xs: np.array(xs, dtype=float)),
+    # ... and of other element types: integers of a fixed width, 32-bit floats, booleans
+    st.tuples(st.sampled_from([np.int8, np.int64, np.uint8, np.float32, np.bool_]),
+              st.integers(min_value=0, max_value=127), st.booleans()).map(
+        lambda drawn: np.array(drawn[1] if drawn[2] else [drawn[1]]).astype(drawn[0])),
+)
+
+
+def _is_not_a_real_scalar(value):
+    return isinstance(value, (complex, np.ndarray))
+
+
+def _with_one_that_is_not_a_real_scalar(*ordinary):
+    """One argument per strategy in ``ordinary``: each of its own kind, or a
+    complex number or an array - and at least one of them the latter."""
+    def force(drawn):
+        arguments, position, odd = drawn
+        if not any(_is_not_a_real_scalar(argument) for argument in arguments):
+            arguments = (*arguments[:position], odd, *arguments[position + 1:])
+        return arguments
+
+    return st.tuples(
+        st.tuples(*(st.one_of(strategy, _not_a_real_scalar) for strategy in ordinary)),
+        st.integers(min_value=0, max_value=len(ordinary) - 1), _not_a_real_scalar).map(force)
+
+
+def _same_result(a, b):
+    """Equal, for results that need not be real scalars. An array equals an
+    array of the same element type and shape with the same elements; a complex
+    number equals a complex number of the same type that prints the same. NaN
+    equals NaN wherever it sits, and neither kind equals the real scalar it
+    could be read as. Everything else is compared as ``_same_number`` does."""
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return len(a) == len(b) and all(_same_result(x, y) for x, y in zip(a, b))
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        return (type(a) is type(b) and a.dtype == b.dtype and a.shape == b.shape
+                and repr(a.tolist()) == repr(b.tolist()))
+    if isinstance(a, complex) or isinstance(b, complex):
+        return type(a) is type(b) and repr(a) == repr(b)
+    return _same_number(a, b)
+
+
+@pytest.mark.parametrize(('a', 'b', 'same'), [
+    (np.array([NAN]), np.array([NAN]), True), (complex(NAN, NAN), complex(NAN, NAN), True),
+    (np.array([1993.74]), np.array([1993.74]), True), (complex(60, 0), complex(60, 0), True),
+    (('value', np.array(NAN)), ('value', np.array(NAN)), True),
+    (('raised', TypeError), ('raised', TypeError), True),
+    (np.array([NAN]), np.array(NAN), False),                         # another shape
+    (np.array([NAN]), np.array([[NAN]]), False),
+    (np.array([NAN]), NAN, False), (np.array(NAN), NAN, False),      # not the scalar it holds
+    (np.array(NAN), np.float64(NAN), False),
+    (np.array([7.0]), np.array([7]), False),                         # another element type
+    (np.array([7.0]), np.array([7.5]), False),
+    (complex(NAN, NAN), NAN, False), (complex(60, 0), 60.0, False),  # not its real part
+    (complex(NAN, 0), complex(NAN, NAN), False),
+    (complex(60, 0), np.complex128(60 + 0j), False),
+    (('value', np.array([NAN])), ('raised', TypeError), False),
+    (('raised', TypeError), ('raised', ValueError), False),
+])
+def test_how_results_that_are_not_real_scalars_are_compared(a, b, same):
+    """The comparison the properties below rest on tells these apart; one that
+    took any two NaN-like results for equal would not see a function that
+    answered array([nan]) where the inline code answered nan."""
+    assert _same_result(a, b) is same
+    assert _same_result(b, a) is same
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy overflows and invalid values, by design
+@settings(max_examples=3000, deadline=None)
+@given(pair=_with_one_that_is_not_a_real_scalar(_any_kind_of_number, _any_kind_of_number))
+@example(pair=(np.array(100.0), 60.0))
+@example(pair=(100.0, np.array([60.0])))
+@example(pair=(np.array([100.0]), np.array([60.0])))
+@example(pair=(100.0, complex(60, 0)))
+@example(pair=(np.array(NAN), np.array([NAN])))
+@example(pair=(0.0, np.array(-128, dtype=np.int8)))
+def test_resize_plan_is_the_inline_code_for_a_number_that_is_not_a_real_scalar(pair):
+    assert _postcondition_that_fired(lambda: resize_plan(*pair)) is None
+    assert _same_result(_outcome(lambda: _resize_inline(*pair)), _outcome(lambda: _resize_now(*pair)))
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy overflows and invalid values, by design
+@settings(max_examples=3000, deadline=None)
+@given(pair=_with_one_that_is_not_a_real_scalar(
+    _any_kind_of_number, st.one_of(_any_kind_of_number, st.sampled_from([None, 1.0, 1, True, 1.4, 0.73]))))
+@example(pair=(complex(1420, 0), 1.4))
+@example(pair=(1420.0, np.array([1.4])))
+@example(pair=(np.array(1420.0), np.array(1.4)))
+@example(pair=(np.array([NAN]), complex(1.4, 0)))
+def test_local_amount_is_the_inline_code_for_a_number_that_is_not_a_real_scalar(pair):
+    amount, rate = pair
+    assert _postcondition_that_fired(lambda: local_amount(amount, rate)) is None
+    assert _postcondition_that_fired(lambda: shares_for_base_amount(amount, 10.10, rate, 1.0)) is None
+
+    def now():
+        local = local_amount(amount, rate)
+        return NO_RATE if local is None else local
+
+    assert _same_result(_outcome(lambda: _amount_inline(amount, rate)), _outcome(now))
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy overflows and invalid values, by design
+@settings(max_examples=3000, deadline=None)
+@given(action=st.sampled_from(['BUY', 'SELL', 'buy', '']),
+       order_type=st.sampled_from(['MARKET', 'LIMIT', 'LMT', '']),
+       numbers=_with_one_that_is_not_a_real_scalar(
+           st.one_of(st.none(), _any_kind_of_number), st.one_of(st.none(), _any_kind_of_number),
+           _any_kind_of_number, st.one_of(st.sampled_from([1.0, 100.0, 100, 0.01]), _any_kind_of_number)))
+@example(action='SELL', order_type='MARKET', numbers=(None, complex(10.1, 0), 707.0, 1.0))
+@example(action='BUY', order_type='LIMIT', numbers=(np.array([9.0]), None, 793.0, 1.0))
+@example(action='SELL', order_type='LIMIT', numbers=(12.0, np.array(9.9), np.array([595.0]), 100.0))
+@example(action='BUY', order_type='MARKET', numbers=(None, 10.1, NAN, np.array([NAN])))
+def test_opening_valuation_is_the_inline_code_for_a_number_that_is_not_a_real_scalar(
+        action, order_type, numbers):
+    limit, live, quantity, multiplier = numbers
+    assert _postcondition_that_fired(lambda: opening_valuation(
+        action, order_type, limit, live, quantity, multiplier)) is None
+
+    def now():                                  # as Trader._place_expressive_order runs it
+        needs = opening_needs_live_price(action, order_type, limit)
+        return opening_valuation(action, order_type, limit, live if needs else None,
+                                 quantity, multiplier), needs
+
+    assert _same_result(
+        _outcome(lambda: _opening_inline(action, order_type, limit, live, quantity, multiplier)),
+        _outcome(now))
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy overflows and invalid values, by design
+@settings(max_examples=3000, deadline=None)
+@given(action=st.sampled_from(['BUY', 'SELL', ' buy ', 'HOLD']),
+       order_type=st.sampled_from(['MARKET', 'LIMIT', 'LMT', 'MKT', ' market ']),
+       numbers=_with_one_that_is_not_a_real_scalar(
+           *[st.one_of(st.none(), _any_kind_of_number)] * 5, _any_kind_of_number,
+           st.one_of(st.sampled_from([1.0, 100.0, 100, 0.01]), _any_kind_of_number)),
+       anchor=st.sampled_from(['marketable', 'last', 'x']), pushes=st.booleans())
+@example(action='BUY', order_type='MARKET', numbers=(9.9, complex(10.1, 0), 10.0, 9.5, None, 10.0, 1.0),
+         anchor='marketable', pushes=True)
+@example(action='SELL', order_type='LIMIT', numbers=(np.array(9.9), 10.1, 10.0, 9.5, np.array([12.0]), 10.0, 100.0),
+         anchor='marketable', pushes=True)
+@example(action='BUY', order_type='MARKET', numbers=(9.9, 10.1, np.array([NAN]), 9.5, None, np.array([NAN]), 1.0),
+         anchor='last', pushes=False)
+def test_tier_valuation_is_the_inline_code_for_a_number_that_is_not_a_real_scalar(
+        action, order_type, numbers, anchor, pushes):
+    bid, ask, last, close, limit, quantity, multiplier = numbers
+    assert _postcondition_that_fired(lambda: tier_valuation(
+        bid, ask, last, close, action, order_type, limit, quantity, multiplier,
+        anchor=anchor, limit_pushes_up=pushes)) is None
+    tick = SimpleNamespace(bid=bid, ask=ask, last=last, close=close)
+    order = (tick, action, order_type, limit, quantity, multiplier, anchor, pushes)
+    assert _same_result(_outcome(lambda: tuple(_tier_inline(*order))),
+                        _outcome(lambda: tuple(_tier_as_the_call_site_runs_it(*order))))
+
+
+# --- NEW-WP-03-1: the fifth function is not ---------------------------------
+
+NEW_WP_03_1 = (
+    'NEW-WP-03-1: the first postcondition of gate_valuation.aggregate_exposure reads its result with '
+    'math.isnan(), which raises TypeError for a result that is not a real scalar (a Python complex number, '
+    'a numpy array of one dimension or more) where the inline code it replaced returned that result')
+
+
+def _math_cannot_read(value):
+    """A result ``math.isnan`` raises on: a Python complex number, an array
+    that is not of no dimension. (It READS numpy's own complex scalar - by its
+    real part, with a ComplexWarning - and an array of no dimension.)"""
+    return type(value) is complex or (isinstance(value, np.ndarray) and value.ndim >= 1)
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy's ComplexWarning is one
+@pytest.mark.parametrize(('value', 'raises'), [
+    (complex(NAN, NAN), True), (complex(60, 0), True),
+    (np.array([NAN]), True), (np.array([[579.74]]), True), (np.array([], dtype=float), True),
+    (np.array([NAN, 1.0]), True),
+    (np.array(NAN), False), (np.complex128(complex(NAN, NAN)), False),
+    (NAN, False), (np.float64(NAN), False), (np.float32(1.4), False), (Decimal('NaN'), False), (7, False),
+])
+def test_which_results_math_isnan_cannot_read(value, raises):
+    """The premise of NEW-WP-03-1, checked against the libraries rather than
+    remembered: which results a clause ending in ``math.isnan(result)``
+    raises on."""
+    assert _math_cannot_read(value) is raises
+    if raises:
+        with pytest.raises(TypeError):
+            math.isnan(value)
+    else:
+        assert math.isnan(value) in (True, False)
+
+
+def _exposure_now(held, action, quantity, pending, order_value):
+    """``aggregate_exposure`` as ``Trader.aggregate_position_value`` runs it."""
+    working = pending if exposure_readable(held, quantity) else 0.0
+    return aggregate_exposure(held, action, quantity, working, order_value)
+
+
+def _exposure_then(held, action, quantity, pending, order_value):
+    return _aggregate_inline(held, action, quantity, lambda: pending, order_value)
+
+
+# (held, action, quantity, pending, order_value) and what trading_runtime.py
+# @a46ee8a returned for it. In each the position is readable and the quantity
+# is "not above zero" without being "zero or below" - a NaN - so the function
+# computes, the first half of the clause is false, and the clause goes on to
+# ask math.isnan() of a result it cannot read.
+_NOT_A_REAL_SCALAR_COMES_BACK = [
+    pytest.param((100.0, 'BUY', NAN, 0.0, complex(60, 0)), complex(NAN, NAN),
+                 id='a-complex-order-value'),                                    # the review's first input
+    pytest.param((100.0, 'BUY', np.array([NAN]), 0.0, 1414.0), np.array([NAN]),
+                 id='a-quantity-that-is-an-array'),                              # ... and its second
+    pytest.param((100.0, 'SELL', NAN, np.array([7.0]), 1414.0), np.array([NAN]),
+                 id='working-orders-that-are-an-array'),
+    pytest.param((-37.5, 'SELL', NAN, 0.0, np.array([[579.74]])), np.array([[NAN]]),
+                 id='an-order-value-that-is-an-array-of-two-dimensions'),
+    pytest.param((np.array(100.0), 'buy', np.array([NAN]), np.array(7.0), 1414.0), np.array([NAN]),
+                 id='a-position-and-working-orders-that-are-arrays-of-no-dimension'),
+]
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')
+@pytest.mark.parametrize(('order', 'returned'), _NOT_A_REAL_SCALAR_COMES_BACK)
+def test_what_the_inline_exposure_code_returned_when_the_result_is_not_a_real_scalar(order, returned):
+    """The control for the expected failures below: the inline code computed
+    these, and returned them."""
+    assert _same_result(_exposure_then(*order), returned)
+
+
+@pytest.mark.xfail(strict=True, raises=TypeError, reason=NEW_WP_03_1)
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')
+@pytest.mark.parametrize(('order', 'returned'), _NOT_A_REAL_SCALAR_COMES_BACK)
+def test_aggregate_exposure_returns_what_the_inline_code_returned_when_the_result_is_not_a_real_scalar(
+        order, returned):
+    """The function computes the same result - and then its own contract
+    raises TypeError on the way out."""
+    assert _same_result(_exposure_now(*order), returned)
+
+
+@pytest.mark.xfail(strict=True, raises=TypeError, reason=NEW_WP_03_1)
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')
+@pytest.mark.parametrize(('quantity', 'order_value', 'returned'), [
+    pytest.param(NAN, complex(60, 0), complex(NAN, NAN), id='a-complex-order-value'),
+    pytest.param(np.array([NAN]), 1414.0, np.array([NAN]), id='a-quantity-that-is-an-array'),
+])
+def test_the_real_method_returns_what_it_returned_before_the_extraction_when_the_result_is_not_a_real_scalar(
+        tmp_path, quantity, order_value, returned):
+    """``Trader.aggregate_position_value`` itself, over a real position read
+    (long 100) and an empty working-order book: where the review saw it."""
+    trader = money_trader(tmp_path, positions=[(stock(), 100)])
+    try:
+        assert _same_result(trader.aggregate_position_value(stock(), 'BUY', quantity, order_value), returned)
+    finally:
+        close_trader(trader)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_03_1)
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy overflows and invalid values, by design
+@settings(max_examples=3000, deadline=None)
+@given(action=st.sampled_from(['BUY', 'SELL', 'buy', '']),
+       numbers=_with_one_that_is_not_a_real_scalar(
+           st.one_of(st.none(), _any_kind_of_number), _any_kind_of_number,
+           st.one_of(st.just(0.0), _any_kind_of_number), _any_kind_of_number))
+@example(action='BUY', numbers=(100.0, NAN, 0.0, complex(60, 0)))
+@example(action='BUY', numbers=(100.0, np.array([NAN]), 0.0, 1414.0))
+@example(action='SELL', numbers=(100.0, NAN, np.array([7.0]), 1414.0))
+def test_aggregate_exposure_is_the_inline_code_for_a_number_that_is_not_a_real_scalar(action, numbers):
+    """The statement the four properties above make, for the fifth function.
+    False today for one class of input (the pinned examples); when the clause
+    is silent for a result it cannot read, this passes, the strict marker
+    turns that into a failure, and the marker comes off."""
+    held, quantity, pending, order_value = numbers
+    order = (held, action, quantity, pending, order_value)
+    assert _postcondition_that_fired(lambda: aggregate_exposure(*order)) is None
+    assert _same_result(_outcome(lambda: _exposure_then(*order)), _outcome(lambda: _exposure_now(*order)))
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy overflows and invalid values, by design
+@settings(max_examples=3000, deadline=None)
+@given(action=st.sampled_from(['BUY', 'SELL', 'buy', '']),
+       numbers=_with_one_that_is_not_a_real_scalar(
+           st.one_of(st.none(), _any_kind_of_number), _any_kind_of_number,
+           st.one_of(st.just(0.0), _any_kind_of_number), _any_kind_of_number))
+@example(action='BUY', numbers=(100.0, np.array([41.0]), 0.0, 579.74))
+@example(action='BUY', numbers=(100.0, 41.0, 0.0, complex(579.74, 0)))
+@example(action='SELL', numbers=(np.array(-100.0), 44.0, np.array([0.0]), 609.84))
+@example(action='BUY', numbers=(100.0, np.array([-5.0]), 0.0, complex(60, 0)))
+@example(action='BUY', numbers=(100.0, NAN, 0.0, complex(60, 0)))
+@example(action='BUY', numbers=(100.0, np.array([NAN]), 0.0, 1414.0))
+def test_that_one_clause_is_the_only_way_aggregate_exposure_differs_for_such_a_number(action, numbers):
+    """NEW-WP-03-1 is ONE class of input and no more: for a complex number or
+    an array the function still never ends in a contract error, and whenever
+    it does not do what the inline code did, the inline code RETURNED a result
+    that math.isnan() cannot read and the function raised TypeError. (Anything
+    else here would be a second finding.)"""
+    held, quantity, pending, order_value = numbers
+    order = (held, action, quantity, pending, order_value)
+    assert _postcondition_that_fired(lambda: aggregate_exposure(*order)) is None
+    then, now = _outcome(lambda: _exposure_then(*order)), _outcome(lambda: _exposure_now(*order))
+    if not _same_result(then, now):
+        assert then[0] == 'value' and _math_cannot_read(then[1]), (then, now)
+        assert now == ('raised', TypeError), (then, now)
 
 
 # ===========================================================================
