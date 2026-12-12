@@ -28,15 +28,23 @@ BUG-110). With cost equal to mark in every row - as it was - a handler that
 judged a trigger against the average cost whenever the book reports one
 passed every test, and with the cost as IB reports it that handler lets
 `protect <long call> --stop 50` through although the call trades at 5.10.
+The cases named BETWEEN have their trigger between the mark and one of those
+other prices, so each reading gives another answer than the mark does; one
+property says the same for any trigger, and the boundary - a trigger exactly
+AT the mark - is named.
 
 The register's WP-06 covers the handler for stocks; the one stock row here is
 the control that shows the harness can place a stop at all.
 """
+import contextlib
+import io
 import json
+import math
 from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
+from hypothesis import given, settings, strategies as st
 from ib_async import Contract
 
 from non_stock_harness import definition, sdk_over
@@ -218,6 +226,136 @@ def test_a_stop_on_the_wrong_side_of_a_non_stock_s_mark_is_refused_before_anythi
     assert service.stops == [] and service.asked == []
     said = _printed(capsys)
     assert said['success'] is False and 'refused' in said['message'] and 'it would trigger immediately' in said['message']
+
+
+# --------------------------------------------------------------------------
+# Which price decides: the mark, and nothing else the position's row carries
+# --------------------------------------------------------------------------
+
+REFUSED, PASSED_ON = 'refused: it would fire at once', 'passed on to the SDK'
+
+
+def _fires_at_once(side, flag, trigger, price) -> bool:
+    """The rule, written out: a stop that protects a long is a SELL stop and
+    triggers at or above the price it is judged against, one that protects a
+    short is a BUY stop and triggers at or below it; a take-profit is a limit
+    order and fills on the opposite side."""
+    if flag == '--stop':
+        return trigger >= price if side == 'SELL' else trigger <= price
+    return trigger <= price if side == 'SELL' else trigger >= price
+
+
+def _protect_and_read(service, *words):
+    """Run `mmr --json protect <words>`; return the JSON document it printed."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        _protect(service, *words)
+    return json.loads(out.getvalue().strip().splitlines()[-1])
+
+
+def _judged(which, flag, trigger):
+    """What the handler made of `protect <position> <flag> <trigger>` on the
+    side that protects the position: REFUSED as a trigger that would fire at
+    once, before anything is asked of the service - or PASSED_ON to the SDK,
+    which then places the order (the stock) or looks the contract up (for
+    everything else that ends in today's refusal, BUG-98, pinned above)."""
+    name, _contract, _position, _mark, _stop, side = POSITIONS[which]
+    service = _Service()
+    said = _protect_and_read(service, name, flag, repr(float(trigger)), '--action', side)
+    if said['success'] is False and 'refused' in said['message'] and 'immediately' in said['message']:
+        assert service.stops == [] and service.asked == [], 'refused as a wrong-side trigger, and the service was asked'
+        return REFUSED, said
+    assert service.stops or service.asked, 'neither refused as a wrong-side trigger nor handed to the SDK'
+    return PASSED_ON, said
+
+
+# position, flag, trigger, what the MARK says about it, and the other price of
+# the row the trigger was chosen against. Every trigger lies strictly between
+# the position's mark and that other price, so judged against the other price
+# the answer is the opposite one.
+BETWEEN = [
+    # On the wrong side of the mark: it fires at once. Against the cost, or the entry, it looks like protection.
+    ('long call', '--stop', 50.0, REFUSED, 'cost'),            # 5.10 < 50 < 342: the reproduced case
+    ('future', '--stop', 6000.0, REFUSED, 'cost'),             # 5001.25 < 6000 < 247,512.50
+    ('pair', '--stop', 0.87, REFUSED, 'cost'),                 # 0.86 < 0.87 < 0.8755: a long that has lost
+    ('short pair', '--stop', 1.08, REFUSED, 'cost'),           # 1.0716 < 1.08 < 1.0842: a short that has lost
+    ('long call', '--take-profit', 4.0, REFUSED, 'entry'),     # 3.42 < 4 < 5.10
+    ('short put', '--take-profit', 3.0, REFUSED, 'cost'),      # 1.20 < 3 < 310
+    ('short put', '--take-profit', 2.0, REFUSED, 'entry'),     # 1.20 < 2 < 3.10
+    ('future', '--take-profit', 4980.0, REFUSED, 'entry'),     # 4950.25 < 4980 < 5001.25
+    ('stock', '--take-profit', 230.0, REFUSED, 'cost'),        # 187.35 < 230 < 250
+    # On the protective side of the mark. Against the cost, or the entry, it looks like a trigger that fires.
+    ('short put', '--stop', 3.0, PASSED_ON, 'cost'),           # 1.20 < 3 < 310
+    ('short put', '--stop', 2.0, PASSED_ON, 'entry'),          # 1.20 < 2 < 3.10
+    ('long call', '--stop', 4.0, PASSED_ON, 'entry'),          # 3.42 < 4 < 5.10
+    ('future', '--stop', 4980.0, PASSED_ON, 'entry'),          # 4950.25 < 4980 < 5001.25
+    ('stock', '--stop', 230.0, PASSED_ON, 'cost'),             # 187.35 < 230 < 250
+    ('long call', '--take-profit', 50.0, PASSED_ON, 'cost'),   # 5.10 < 50 < 342
+    ('future', '--take-profit', 6000.0, PASSED_ON, 'cost'),    # 5001.25 < 6000 < 247,512.50
+    ('pair', '--take-profit', 0.87, PASSED_ON, 'cost'),        # 0.86 < 0.87 < 0.8755
+    ('short pair', '--take-profit', 1.08, PASSED_ON, 'cost'),  # 1.0716 < 1.08 < 1.0842
+]
+
+
+@pytest.mark.parametrize('which, flag, trigger, expected, other', BETWEEN,
+                         ids=[f'{which} {flag[2:]} {trigger:g}' for which, flag, trigger, _expected, _other in BETWEEN])
+def test_a_trigger_between_the_mark_and_what_the_position_cost_is_judged_against_the_mark(
+        which, flag, trigger, expected, other):
+    _name, _contract, _position, mark, _stop, side = POSITIONS[which]
+    other_price = {'cost': average_cost(which), 'entry': ENTRY[which]}[other]
+    # the case: the trigger is between the two prices, and they disagree about it
+    assert min(mark, other_price) < trigger < max(mark, other_price)
+    assert _fires_at_once(side, flag, trigger, mark) is (expected == REFUSED)
+    assert _fires_at_once(side, flag, trigger, other_price) is (expected != REFUSED)
+
+    judged, said = _judged(which, flag, trigger)
+
+    assert judged == expected, said['message']
+    if expected == REFUSED:
+        # the operator is shown the price the trigger was judged against, and it is the market
+        assert f'the market ({mark:g})' in said['message']
+        assert mmr_cli._exit_code == 1
+
+
+# The side of the mark on which a trigger is protection, one step away from it.
+_PROTECTS = {('SELL', '--stop'): 'below', ('BUY', '--stop'): 'above',
+             ('SELL', '--take-profit'): 'above', ('BUY', '--take-profit'): 'below'}
+
+
+@pytest.mark.parametrize('flag', ['--stop', '--take-profit'])
+@pytest.mark.parametrize('which', NON_STOCK)
+def test_a_trigger_at_the_mark_is_refused_and_the_next_price_on_the_protective_side_is_not(which, flag):
+    """The boundary. AT the market a stop triggers and a limit fills, so the
+    mark itself is on the wrong side - for a long and for a short, a stop and
+    a take-profit. The nearest price beyond it on the protective side is
+    protection; the nearest on the other side is not."""
+    _name, _contract, _position, mark, _stop, side = POSITIONS[which]
+    below, above = math.nextafter(mark, 0.0), math.nextafter(mark, math.inf)
+    protective, wrong = (below, above) if _PROTECTS[side, flag] == 'below' else (above, below)
+
+    assert _judged(which, flag, mark)[0] == REFUSED
+    assert _judged(which, flag, wrong)[0] == REFUSED
+    assert _judged(which, flag, protective)[0] == PASSED_ON
+
+
+@settings(max_examples=200, deadline=None)
+@given(which=st.sampled_from(sorted(POSITIONS)), flag=st.sampled_from(['--stop', '--take-profit']),
+       near=st.sampled_from(['mark', 'entry', 'cost', 'value of one contract']),
+       factor=st.one_of(st.just(1.0), st.floats(min_value=0.25, max_value=4.0)))
+def test_for_any_trigger_the_mark_alone_says_which_side_it_is_on(which, flag, near, factor):
+    """For every position of the book, a stop and a take-profit, and any
+    trigger around any price its row can be read as - the mark, the entry
+    price, the average cost as IB reports it, the value of one contract - the
+    handler refuses exactly the triggers that fire at once against the MARK."""
+    _name, _contract, _position, mark, _stop, side = POSITIONS[which]
+    trigger = factor * {'mark': mark, 'entry': ENTRY[which], 'cost': average_cost(which),
+                        'value of one contract': mark * multiplier(which)}[near]
+
+    judged, said = _judged(which, flag, trigger)
+
+    assert judged == (REFUSED if _fires_at_once(side, flag, trigger, mark) else PASSED_ON), (
+        f'{which} marked {mark:g} (entered at {ENTRY[which]:g}, average cost {average_cost(which):g}): '
+        f'{side} {flag[2:]} {trigger!r} was {judged} - {said["message"]}')
 
 
 def test_a_name_that_is_no_position_places_nothing(capsys):
