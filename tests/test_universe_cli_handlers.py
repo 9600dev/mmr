@@ -800,7 +800,8 @@ def test_import_of_a_header_with_no_rows_adds_nothing(db, capsys, tmp_path):
     assert stored(db, 'imported') == [definition(**AMD)]
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-91: `universe import` builds every field from csv text, so the '
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what `universe import` may store; the rest of '
+                                       'BUG-91) - `universe import` builds every field from csv text, so the '
                                        'stored conId is the str "4391" and no integer lookup finds the row')
 def test_an_imported_row_has_an_integer_conid(db, capsys, tmp_path):
     """After the import the conId of each stored row is an int (or the import stored nothing):
@@ -810,7 +811,8 @@ def test_an_imported_row_has_an_integer_conid(db, capsys, tmp_path):
     assert [type(row.conId) for row in stored(db, 'imported')] in ([int, int], [])
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-91: `universe import` stores a row with no conId, security type '
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what `universe import` may store; the rest of '
+                                       'BUG-91) - `universe import` stores a row with no conId, security type '
                                        'or currency when the file has no such column')
 def test_an_import_never_stores_a_row_without_an_identity(db, capsys, tmp_path):
     """A CSV with only a `symbol` column: nothing without a positive integer conId and a
@@ -822,8 +824,6 @@ def test_an_import_never_stores_a_row_without_an_identity(db, capsys, tmp_path):
         assert row.symbol and row.secType and row.currency
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-91: a row imported without a conId is stored with conId "" and the '
-                                       'conId -> ticker map behind `mmr data summary` raises on int("")')
 def test_the_data_summary_name_map_survives_an_import_without_a_conid_column(db, capsys, tmp_path):
     (tmp_path / 'tickers.csv').write_text('symbol\nAMD\n')
     seed(db, watch=[definition(**BHP_ASX)])
@@ -831,7 +831,8 @@ def test_the_data_summary_name_map_survives_an_import_without_a_conid_column(db,
     assert mmr_cli._conid_symbol_map(UniverseAccessor(db, LIBRARY)) == {4036812: 'BHP'}
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-91: an imported row answers the ticker with a text conId that no '
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what `universe import` may store; the rest of '
+                                       'BUG-91) - an imported row answers the ticker with a text conId that no '
                                        'order accepts, and hides IB\'s answer for that ticker')
 def test_an_imported_ticker_can_be_traded(db, capsys, tmp_path):
     """`mmr universe import` then `mmr buy AMD`: the order goes out for conId 4391. Today the

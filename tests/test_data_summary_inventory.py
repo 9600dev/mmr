@@ -184,3 +184,181 @@ def test_empty_history_db_prints_empty_table(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, '_json_mode', True)
     cli._handle_data_summary()
     assert json.loads(capsys.readouterr().out)['data'] == []
+
+
+# ---------------------------------------------------------------------------
+# A catalogue row whose conId is not a number (BUG-91, the part that is fixed)
+# ---------------------------------------------------------------------------
+#
+# `mmr universe import` builds every field of a row from CSV text, so a file
+# without a conId column stores rows whose conId is '' - and ONE such row, in
+# any universe, ended `mmr data summary` with `ValueError: invalid literal for
+# int() with base 10: ''` before a single series was named. The map now leaves
+# such a row out and says so; what the import may store is the owner's
+# (decision 19) and is not changed here.
+
+def _row(con_id, symbol, sec_type='STK'):
+    """A catalogue row carrying exactly this conId, whatever it is."""
+    return SecurityDefinition.from_contract_details(ContractDetails(contract=Contract(
+        conId=con_id, exchange='SMART', primaryExchange='NYSE', secType=sec_type,
+        symbol=symbol, currency='USD')))
+
+
+# conId as stored -> is it a number int() reads? The five shapes the brief of the repair names.
+CONIDS = {
+    'an int': (4391, True),
+    'digit text': ('265598', True),
+    'blank': ('', False),
+    'None': (None, False),
+    'text that is no number': ('n/a', False),
+}
+
+
+def _said(capsys):
+    return ' '.join(capsys.readouterr().out.split())
+
+
+def test_the_name_map_holds_every_row_whose_conid_is_a_number_and_names_the_others(tmp_path, capsys):
+    """One universe holding all five shapes at once: the map is built from the two rows whose
+    conId is a number - the int, and the digit text an import stores, by the number it spells -
+    and ONE note names the other three with their universe, their ticker and the conId as it is
+    stored, and says how many there are."""
+    accessor = UniverseAccessor(str(tmp_path / 'm.duckdb'), 'Universes')
+    rows = [_row(con_id, f'T{index}') for index, (con_id, _) in enumerate(CONIDS.values())]
+    accessor.update(Universe('imported', rows))
+    capsys.readouterr()
+    assert cli._conid_symbol_map(accessor) == {4391: 'T0', 265598: 'T1'}
+    said = _said(capsys)
+    assert said.count('Note:') == 1 and said.startswith('Note: 3 catalogue row(s)'), said
+    assert "imported: 'T2' (conId '')" in said
+    assert "imported: 'T3' (conId None)" in said
+    assert "imported: 'T4' (conId 'n/a')" in said
+    assert 'T0' not in said and 'T1' not in said, 'a row that IS in the map was reported as left out'
+
+
+@pytest.mark.parametrize('shape', sorted(CONIDS))
+def test_each_shape_of_conid_alone_beside_a_row_that_is_a_number(tmp_path, capsys, shape):
+    """Each shape by itself, in a second universe beside one ordinary row: the ordinary row is
+    always in the map; the row under test is in it exactly when its conId is a number, and is
+    named in a note exactly when it is not. Nothing raises."""
+    con_id, is_a_number = CONIDS[shape]
+    accessor = UniverseAccessor(str(tmp_path / 'm.duckdb'), 'Universes')
+    accessor.update(Universe('us', [_row(1001, 'AAA')]))
+    accessor.update(Universe('other', [_row(con_id, 'ZZZ')]))
+    capsys.readouterr()
+    names = cli._conid_symbol_map(accessor)
+    said = _said(capsys)
+    assert names[1001] == 'AAA'
+    if is_a_number:
+        assert names == {1001: 'AAA', int(con_id): 'ZZZ'} and said == ''
+    else:
+        assert names == {1001: 'AAA'}
+        assert said == (f"Note: 1 catalogue row(s) have a conId that is not a number and name no series here "
+                        f"- other: 'ZZZ' (conId {con_id!r})")
+
+
+def test_a_catalogue_of_numbers_only_says_nothing(history, capsys):
+    """The ordinary case, unchanged: no note, and the same map as before."""
+    _, _, _, accessor = history
+    capsys.readouterr()
+    assert cli._conid_symbol_map(accessor) == {1001: 'AAA', 1002: 'BBB'}
+    assert capsys.readouterr().out == ''
+
+
+def test_digit_text_is_ranked_with_the_int_rows_of_its_number(tmp_path):
+    """A digit-text conId stays mapped (decision 19 is what may be STORED): it joins the rows
+    of the number it spells, and the secType ranking chooses among them as it always did."""
+    accessor = UniverseAccessor(str(tmp_path / 'm.duckdb'), 'Universes')
+    accessor.update(Universe('a', [_row('7', 'SEVEN_OPT', 'OPT')]))
+    accessor.update(Universe('b', [_row(7, 'SEVEN', 'STK')]))
+    assert cli._conid_symbol_map(accessor) == {7: 'SEVEN'}
+    accessor.update(Universe('b', [_row('7', 'SEVEN_TEXT', 'STK')]))
+    assert cli._conid_symbol_map(accessor) == {7: 'SEVEN_TEXT'}
+
+
+def test_a_row_that_is_left_out_lends_its_name_to_no_other_conid(tmp_path):
+    """Left out means left out: a stock row without a conId, stored directly after an OPTION
+    row, is not filed under the option's number (where, being a stock, it would outrank the
+    option and rename its series)."""
+    accessor = UniverseAccessor(str(tmp_path / 'm.duckdb'), 'Universes')
+    accessor.update(Universe('mixed', [_row(7, 'SEVEN_OPT', 'OPT'), _row('', 'GHOST'), _row(None, 'GHOST2'),
+                                       _row(8, 'EIGHT')]))
+    assert cli._conid_symbol_map(accessor) == {7: 'SEVEN_OPT', 8: 'EIGHT'}
+
+
+@pytest.mark.parametrize('count', [10, 11, 25])
+def test_at_most_ten_rows_are_named_and_the_total_is_always_said(tmp_path, capsys, count):
+    """`count` rows without a conId over three universes: the note names the first ten in
+    catalogue order, says how many more there are, and leads with the total."""
+    accessor = UniverseAccessor(str(tmp_path / 'm.duckdb'), 'Universes')
+    for index, name in enumerate(('one', 'two', 'three')):
+        accessor.update(Universe(name, [_row('', f'{name.upper()}{n}') for n in range(index, count, 3)]))
+    capsys.readouterr()
+    assert cli._conid_symbol_map(accessor) == {}
+    said = _said(capsys)
+    assert said.startswith(f'Note: {count} catalogue row(s) have a conId that is not a number')
+    assert said.count("(conId '')") == 10
+    assert said.endswith(f', and {count - 10} more') is (count > 10), said
+    assert ('more' in said) is (count > 10)
+    in_catalogue_order = [f'{u.name}: {d.symbol!r}' for u in accessor.get_all() for d in u.security_definitions]
+    assert [name for name in in_catalogue_order if name in said] == in_catalogue_order[:10]
+
+
+def test_a_ticker_or_a_conid_text_with_brackets_is_printed_as_it_is(tmp_path, capsys):
+    """What an import stored is shown as stored: square brackets in a ticker or in the conId
+    text are not read as console markup (and do not raise)."""
+    accessor = UniverseAccessor(str(tmp_path / 'm.duckdb'), 'Universes')
+    accessor.update(Universe('imported', [_row('[red]4391[/red]', 'AMD[/]')]))
+    capsys.readouterr()
+    assert cli._conid_symbol_map(accessor) == {}
+    assert "imported: 'AMD[/]' (conId '[red]4391[/red]')" in _said(capsys)
+
+
+@pytest.fixture
+def summary_with_an_imported_row(history, monkeypatch):
+    """The `history` store, with one row an import left without a conId in the catalogue."""
+    path, main, _, accessor = history
+    accessor.update_from_csv_str('imported', 'symbol\nAMD\n')
+    from trader.container import Container
+    monkeypatch.setattr(Container, 'instance', classmethod(
+        lambda cls: SimpleNamespace(config=lambda: {
+            'duckdb_path': main, 'history_duckdb_path': path, 'universe_library': 'Universes'})))
+    # Two process globals of the CLI. dispatch() sets the first; a failing command raises the
+    # second and nothing lowers it again, so it holds whatever an earlier test of the same
+    # process left there. A command here starts with the values a new process has, and what
+    # was found is put back afterwards.
+    monkeypatch.setattr(cli, '_json_mode', False)
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    monkeypatch.setenv('COLUMNS', '240')
+    return path, main
+
+
+def test_data_summary_names_every_series_and_reports_the_row_it_could_not_read(
+        summary_with_an_imported_row, capsys):
+    """`mmr data summary` through the real parser and dispatch, with ONE catalogue row that an
+    import stored without a conId: every stored series is still listed under its name, the
+    row is reported, and the command does not fail (exit status 0)."""
+    capsys.readouterr()
+    cli.dispatch(None, cli.build_parser().parse_args(['data', 'summary']))
+    captured = capsys.readouterr()
+    said = ' '.join(captured.out.split())
+    assert "Note: 1 catalogue row(s) have a conId that is not a number and name no series here - " \
+           "imported: 'AMD' (conId '')" in said
+    for series in ('AAA', 'BBB', 'ZZZT', '999'):
+        assert series in said, f'{series} is missing from the summary'
+    assert cli._exit_code == 0 and captured.err == ''
+
+
+def test_json_data_summary_stays_one_document_and_the_note_goes_to_stderr(
+        summary_with_an_imported_row, capsys):
+    """`mmr --json data summary`: stdout is the ONE JSON document, with every series; the note
+    about the unreadable row is on stderr, where it cannot break a parser."""
+    capsys.readouterr()
+    cli.dispatch(None, cli.build_parser().parse_args(['--json', 'data', 'summary']))
+    captured = capsys.readouterr()
+    document = json.loads(captured.out)
+    assert {(row['conId'] or row['symbol'], row['symbol'], row['bar_size']) for row in document['data']} == {
+        ('1001', 'AAA', '1 day'), ('1001', 'AAA', '1 min'), ('1002', 'BBB', '1 day'),
+        ('ZZZT', 'ZZZT', '1 day'), ('999', '999', '1 day')}
+    assert "imported: 'AMD' (conId '')" in ' '.join(captured.err.split())
+    assert 'Note' not in captured.out

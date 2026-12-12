@@ -11010,16 +11010,38 @@ def _conid_symbol_map(accessor) -> Dict[int, str]:
     preference order is the one resolve_universe applies: universes in
     list_universes() order, then a stable sort on the accessor's secType
     ranking, first wins.
+
+    A row whose conId ``int()`` cannot read is left out and SAID: `universe
+    import` stores every field as text, so a file with no conId column leaves
+    rows whose conId is '' - and one of them used to end `data summary` with
+    ``ValueError: invalid literal for int()``. Such a row names no series (the
+    store keys bars by the number). A conId ``int()`` does read - an int, or
+    digit text such as '4391' - is mapped exactly as before.
     """
     candidates: Dict[int, list] = {}
+    unreadable = []     # (universe, symbol, conId as stored) of every row left out
     for universe in accessor.get_all():
         for definition in universe.security_definitions:
-            candidates.setdefault(int(definition.conId), []).append(definition)
+            try:
+                con_id = int(definition.conId)
+            except (TypeError, ValueError):
+                unreadable.append((universe.name, getattr(definition, 'symbol', ''), definition.conId))
+                continue
+            candidates.setdefault(con_id, []).append(definition)
     ranking = list(accessor.sorted_types)
 
     def _rank(definition) -> int:
         return ranking.index(definition.secType) if definition.secType in ranking else len(ranking)
 
+    if unreadable:
+        # Through `console`, not `logging`: the CLI switches logging off unless
+        # --debug is given, and under --json `console` writes to stderr, so the
+        # one JSON document on stdout stays one document.
+        named = ', '.join(f'{name}: {symbol!r} (conId {con_id!r})' for name, symbol, con_id in unreadable[:10])
+        more = f', and {len(unreadable) - 10} more' if len(unreadable) > 10 else ''
+        note = escape(f'Note: {len(unreadable)} catalogue row(s) have a conId that is not a number and name '
+                      f'no series here - {named}{more}')
+        console.print(f'[yellow]{note}[/yellow]')
     return {cid: sorted(defs, key=_rank)[0].symbol for cid, defs in candidates.items()}
 
 

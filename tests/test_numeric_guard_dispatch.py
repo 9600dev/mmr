@@ -269,7 +269,8 @@ def test_a_number_whose_conid_is_not_in_the_catalogue_is_read_as_the_ticker(tmp_
     assert [(row['conId'], row['symbol']) for row in document['data']] == [(128221987, '4391')]
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-91: a conId stored as text by `universe import` is invisible to the '
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what `universe import` may store; the rest of '
+                                       'BUG-91) - a conId stored as text by `universe import` is invisible to the '
                                        'numeric guard, so `mmr resolve 4391` prints the Tokyo listing again')
 def test_a_conid_the_catalogue_stores_in_any_form_trips_the_guard(tmp_path, monkeypatch, capsys):
     """AMD imported from a CSV (conId 4391, stored as text today): `mmr resolve 4391` is still
