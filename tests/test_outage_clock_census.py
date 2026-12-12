@@ -30,12 +30,27 @@ What is listed:
   ``importlib.import_module('datetime')``;
 * the wall clock reached through an object - ``type(since).now()``,
   ``since.__class__.now()``;
-* a clock bound when its module was imported, other than as a dataclass's
-  default factory (which the clocks do move): a default argument, an
-  attribute of a class;
-* a clock that is not Python's - ``pandas.Timestamp.now()``;
+* a clock bound when its module was imported, in any way but the two the
+  clocks do move (a name of the module's own: ``_now = dt.datetime.now`` at
+  its top; a dataclass's default factory): a default argument, an attribute
+  of a class - also wrapped, ``staticmethod(dt.datetime.now)`` - and the
+  argument of a call made at import (``functools.partial(dt.datetime.now)``,
+  an object that is built at import and handed the clock);
+* a clock an object keeps from when it was built - ``self._clock = clock or
+  time.monotonic`` in an ``__init__``, and any other place where a function
+  hands a clock on as an object instead of reading it. The clocks move it for
+  an object that is built while they are installed, which the Trader of every
+  statement about time is; never for one that is built when its module is
+  imported, and the source does not say which;
+* a clock that is not Python's - ``pandas.Timestamp.now()``, and ``'now'`` /
+  ``'today'`` handed to ``pandas`` as a string;
 * a timer that waits in a thread or in a signal - ``threading.Timer``,
   ``signal.alarm`` / ``setitimer``, ``sched.scheduler``.
+
+(The fourth review: the list said it held a clock "bound at import" and saw
+two ways of binding one. The wall clock bound to a module-level name is now
+MOVED - ``tests/test_order_lock_harness.py`` - and every other way a clock is
+handed over as an object, at import or in a constructor, is seen here.)
 
 What is NOT listed, and so still neither moved nor seen: a wait made in a
 thread in any other way (``time.sleep``, an event's or a lock's timeout, a
@@ -59,6 +74,7 @@ WHERE_THE_ORDER_PATH_LIVES = ('trader/trading', 'trader/data', 'trader/messaging
 IMPORTED_WHERE_IT_IS_USED = 'the wall clock imported where it is used'
 THROUGH_AN_OBJECT = 'the wall clock reached through an object'
 BOUND_AT_IMPORT = 'a clock bound when its module was imported'
+KEPT_BY_AN_OBJECT = 'a clock an object keeps from when it was built'
 NOT_PYTHONS = 'a clock that is not Python\'s'
 A_TIMER = 'a timer that waits in a thread or in a signal'
 
@@ -68,6 +84,9 @@ THE_LIST = {
         'the week of headlines a news request asks IB for',
     ('trader/trading/portfolio_risk.py', 'PortfolioRiskAnalyzer._compute_correlations', IMPORTED_WHERE_IT_IS_USED):
         'the 90 days of daily bars the correlation of two holdings is computed over',
+    ('trader/trading/portfolio_risk.py', 'CorrelationHistoryCache.__init__', KEPT_BY_AN_OBJECT):
+        'how long the daily closes behind a correlation are kept before they are read again - a cache the '
+        'portfolio-risk report may be handed; no order path builds one',
     ('trader/data/duckdb_store.py', 'DuckDBDataStore.quarantine', NOT_PYTHONS):
         'the quarantined_at column of a bar that was refused',
     ('trader/listeners/ib_history_worker.py', 'missing_session_days', NOT_PYTHONS):
@@ -75,17 +94,32 @@ THE_LIST = {
 }
 
 _WALL_CLOCK_READERS = {'now', 'utcnow', 'today'}
-_CLOCKS_OF_TIME = {'monotonic', 'time', 'perf_counter', 'monotonic_ns', 'time_ns', 'perf_counter_ns'}
+_CLOCKS_OF_TIME = {'monotonic', 'time', 'perf_counter', 'monotonic_ns', 'time_ns', 'perf_counter_ns',
+                   'clock_gettime', 'clock_gettime_ns'}
 
 
 class _Census(ast.NodeVisitor):
     """Every place in one file where a clock is reached in a way the list is about."""
 
-    def __init__(self, file):
+    def __init__(self, file, tree):
         self.file = file
         self.found = set()
         self._inside = []                   # the classes and functions around the node, outermost first
         self._functions = 0                 # how many of them are functions
+        #: the nodes that are a clock CALLED where it stands, and the ones handed over in a way the clocks move
+        self._read_on_the_spot, self._moved = set(), set()
+        #: what this file calls the ``time`` module, the two classes of ``datetime`` - and a clock of ``time``
+        #: that it holds under a name of its own (``from time import monotonic``)
+        self._time, self._wall_clocks, self._clocks_by_name = {'time', '_time'}, {'datetime', 'date'}, set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                self._time |= {alias.asname or alias.name for alias in node.names if alias.name == 'time'}
+            elif isinstance(node, ast.ImportFrom) and node.module == 'datetime':
+                self._wall_clocks |= {alias.asname or alias.name for alias in node.names
+                                      if alias.name in ('datetime', 'date')}
+            elif isinstance(node, ast.ImportFrom) and node.module == 'time':
+                self._clocks_by_name |= {alias.asname or alias.name for alias in node.names
+                                         if alias.name in _CLOCKS_OF_TIME}
 
     def _note(self, what):
         self.found.add((self.file, '.'.join(self._inside) or '(module)', what))
@@ -93,38 +127,69 @@ class _Census(ast.NodeVisitor):
     # -- where we are
     def visit_ClassDef(self, node):
         self._inside.append(node.name)
-        for statement in node.body:
-            # a clock kept as an attribute of the class: ``clock = time.monotonic``
-            if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None and (
-                    self._is_a_clock_handed_over(statement.value)):
-                self._note(BOUND_AT_IMPORT)
-        self.generic_visit(node)
+        self.generic_visit(node)            # an attribute of the class is bound when the module is imported
         self._inside.pop()
 
     def _function(self, node):
         self._inside.append(node.name)
-        # a clock as a default: ``def lasted(now=dt.datetime.now)``
-        for default in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
-            if self._is_a_clock_handed_over(default):
-                self._note(BOUND_AT_IMPORT)
+        # What is evaluated when the ``def`` runs - at import, for a function of a module or a method of a
+        # class: its decorators and its defaults (``def lasted(now=dt.datetime.now)``).
+        for at_definition in (list(node.decorator_list) + list(node.args.defaults)
+                              + [default for default in node.args.kw_defaults if default is not None]):
+            self.visit(at_definition)
         self._functions += 1
-        self.generic_visit(node)
+        for statement in node.body:
+            self.visit(statement)
         self._functions -= 1
         self._inside.pop()
 
     visit_FunctionDef = visit_AsyncFunctionDef = _function
 
+    def visit_Lambda(self, node):
+        for at_definition in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
+            self.visit(at_definition)
+        self._functions += 1
+        self.visit(node.body)
+        self._functions -= 1
+
     # -- what is looked for
-    @staticmethod
-    def _is_a_clock_handed_over(node):
-        """``dt.datetime.now`` / ``datetime.now`` / ``date.today`` / ``time.monotonic`` as an
-        OBJECT - not a call of it, which reads the clock when the line runs."""
-        if not isinstance(node, ast.Attribute):
+    def _is_a_clock(self, node):
+        """``dt.datetime.now`` / ``datetime.now`` / ``date.today`` / ``time.monotonic`` as an OBJECT -
+        spelled out, looked up by name (``getattr(time, 'monotonic')``) or held under a name of the
+        file's own (``from time import monotonic``)."""
+        if isinstance(node, ast.Name):
+            return node.id in self._clocks_by_name and isinstance(node.ctx, ast.Load)
+        if isinstance(node, ast.Attribute):
+            owner, name = node.value, node.attr
+        elif (isinstance(node, ast.Call) and ast.unparse(node.func) == 'getattr' and len(node.args) >= 2
+              and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)):
+            owner, name = node.args[0], node.args[1].value
+        else:
             return False
-        owner = ast.unparse(node.value)
-        if node.attr in _WALL_CLOCK_READERS:
-            return owner.split('.')[-1] in ('datetime', 'date')
-        return node.attr in _CLOCKS_OF_TIME and owner.split('.')[-1] in ('time', '_time')
+        owner = ast.unparse(owner).split('.')[-1]
+        if name in _WALL_CLOCK_READERS:
+            return owner in self._wall_clocks
+        return name in _CLOCKS_OF_TIME and owner in self._time
+
+    def _a_clock_handed_over(self, node):
+        """A clock that is not called where it stands and not handed over in one of the two ways
+        the clocks move: inside a function it is kept by whatever the function builds or returns;
+        anywhere else it was bound when the module was imported."""
+        if self._is_a_clock(node) and id(node) not in self._read_on_the_spot and id(node) not in self._moved:
+            self._note(KEPT_BY_AN_OBJECT if self._functions else BOUND_AT_IMPORT)
+
+    def _a_name_of_the_modules_own(self, targets, value):
+        """``_now = dt.datetime.now`` at the top of a module: a global, and the clocks move it."""
+        if not self._inside and value is not None and all(isinstance(target, ast.Name) for target in targets):
+            self._moved.add(id(value))
+
+    def visit_Assign(self, node):
+        self._a_name_of_the_modules_own(node.targets, node.value)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node):
+        self._a_name_of_the_modules_own([node.target], node.value)
+        self.generic_visit(node)
 
     def visit_Import(self, node):
         if self._functions and any(alias.name.split('.')[0] == 'datetime' for alias in node.names):
@@ -140,14 +205,23 @@ class _Census(ast.NodeVisitor):
                 module == 'signal' and any(alias.name in ('alarm', 'setitimer') for alias in node.names)):
             self._note(A_TIMER)
 
+    def visit_Name(self, node):
+        self._a_clock_handed_over(node)
+
     def visit_Attribute(self, node):
         if node.attr == 'Timer' or (node.attr in ('alarm', 'setitimer')
                                     and ast.unparse(node.value).split('.')[-1] == 'signal'):
             self._note(A_TIMER)
+        self._a_clock_handed_over(node)
         self.generic_visit(node)
 
     def visit_Call(self, node):
         function = node.func
+        self._read_on_the_spot.add(id(function))
+        if self._inside and not self._functions and ast.unparse(function).split('.')[-1] == 'field':
+            # the default factory of a dataclass's field: the clocks move the cell it is kept in
+            self._moved |= {id(keyword.value) for keyword in node.keywords if keyword.arg == 'default_factory'}
+        self._a_clock_handed_over(node)             # ``getattr(time, 'monotonic')``, not called on the spot
         if isinstance(function, ast.Attribute) and function.attr in _WALL_CLOCK_READERS:
             owner = function.value
             if (isinstance(owner, ast.Call) and ast.unparse(owner.func) == 'type') or (
@@ -155,6 +229,9 @@ class _Census(ast.NodeVisitor):
                 self._note(THROUGH_AN_OBJECT)
             elif ast.unparse(owner).split('.')[-1] == 'Timestamp':
                 self._note(NOT_PYTHONS)
+        if ast.unparse(function).split('.')[-1] in ('Timestamp', 'to_datetime') and node.args and (
+                isinstance(node.args[0], ast.Constant) and node.args[0].value in ('now', 'today')):
+            self._note(NOT_PYTHONS)                 # ``pd.Timestamp('now')``: the clock of pandas, by name
         if ast.unparse(function).split('.')[-1] in ('__import__', 'import_module') and node.args and (
                 isinstance(node.args[0], ast.Constant) and str(node.args[0].value).split('.')[0] == 'datetime'):
             self._note(IMPORTED_WHERE_IT_IS_USED)
@@ -162,8 +239,9 @@ class _Census(ast.NodeVisitor):
 
 
 def census_of(source, file='a_file.py'):
-    census = _Census(file)
-    census.visit(ast.parse(source))
+    tree = ast.parse(source)
+    census = _Census(file, tree)
+    census.visit(tree)
     return census.found
 
 
@@ -257,6 +335,92 @@ import pandas as pd
 def lasted(since):
     return pd.Timestamp.now(tz='UTC') - since
 ''', {('lasted', NOT_PYTHONS)}),
+    # ---- the fourth review: a clock handed over as an object, wherever that is done
+    'a clock an object keeps from its constructor on': ('''
+import time
+
+
+class Executioner:
+    def __init__(self, clock=None):
+        self._seed_clock = time.monotonic
+        self._failing_since = None
+''', {('Executioner.__init__', KEPT_BY_AN_OBJECT)}),
+    'the wall clock an object keeps, or the one it is handed': ('''
+import datetime as dt
+import time as time_
+
+
+class Outage:
+    def __init__(self, clock=None, now=None):
+        self._clock = clock or time_.perf_counter
+        self._now = now or dt.datetime.now
+''', {('Outage.__init__', KEPT_BY_AN_OBJECT)}),
+    'a clock that a function hands on': ('''
+import functools
+import time
+from datetime import datetime as wall_clock
+
+
+def how_long():
+    began = time.monotonic()
+    return lambda clock=time.monotonic: clock() - began
+
+
+def since_when():
+    return functools.partial(wall_clock.utcnow)
+''', {('how_long', KEPT_BY_AN_OBJECT), ('since_when', KEPT_BY_AN_OBJECT)}),
+    'a clock of time that the file holds under a name of its own, kept by an object': ('''
+from time import monotonic as ticks
+
+
+class Outage:
+    clock = ticks
+
+    def __init__(self):
+        self._clock = ticks
+        self.began = ticks()
+''', {('Outage', BOUND_AT_IMPORT), ('Outage.__init__', KEPT_BY_AN_OBJECT)}),
+    'a clock that is wrapped before it is bound at import': ('''
+import datetime as dt
+import functools
+
+_now = functools.partial(dt.datetime.now)
+
+
+class Outage:
+    now = staticmethod(dt.datetime.now)
+''', {('(module)', BOUND_AT_IMPORT), ('Outage', BOUND_AT_IMPORT)}),
+    'an object that is built at import and handed the clock': ('''
+import datetime as dt
+import time
+
+
+class Outage:
+    def __init__(self, now, ticks):
+        self._now, self._ticks = now, ticks
+
+
+OUTAGE = Outage(dt.datetime.now, ticks=time.monotonic)
+CLOCKS = {'wall': dt.date.today}
+''', {('(module)', BOUND_AT_IMPORT)}),
+    'a clock that is looked up by its name': ('''
+import datetime as dt
+import time
+
+
+class Outage:
+    clock = getattr(time, 'monotonic')
+
+    def lasted(self, now=getattr(dt.datetime, 'now')):
+        return getattr(time, 'time')() - getattr(self, 'began')
+''', {('Outage', BOUND_AT_IMPORT), ('Outage.lasted', BOUND_AT_IMPORT)}),
+    'the clock of pandas, asked for by name': ('''
+import pandas as pd
+
+
+def lasted(since):
+    return pd.Timestamp('now') - since, pd.to_datetime('today')
+''', {('lasted', NOT_PYTHONS)}),
 }
 
 #: ... and what it must NOT take for one: the ways the clocks do move.
@@ -267,11 +431,19 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from time import monotonic
 
+# a clock bound to a name of the module's own when it is imported: a global, moved like any other
+_now = dt.datetime.now
+_utcnow: object = datetime.utcnow
+_today = date.today
+_ticks = _clock = time.monotonic
+_by_name = monotonic
+
 
 @dataclass
 class Signal:
     source_name: str
     date_time: dt.datetime = field(default_factory=dt.datetime.now)
+    ticks: float = field(default_factory=time.monotonic)
 
 
 class Gate:
