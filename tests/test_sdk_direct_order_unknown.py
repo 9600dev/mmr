@@ -283,6 +283,24 @@ def test_a_close_that_is_not_answered_is_sent_once_and_the_caller_hears_what_the
     assert 'submitted' not in result.flat and not _says_nothing_was_sent(result.flat)
 
 
+@pytest.mark.parametrize('ending', CLOSE_NOT_ANSWERED)
+def test_closing_everything_does_not_report_an_unanswered_close_as_done_or_as_never_sent(ending):
+    """`close-all-positions --yes` on the same book, the first close (F) not
+    answered. What the liquidation SENDS then is the spec's
+    (tests/invariants/test_close_all_liquidation.py, statement 4); here, what its
+    caller reads: the transport's own words, no line that says F was submitted,
+    nothing that says nothing was sent, and a failed exit status. Whatever is done
+    about BUG-76, the one sentence that makes a caller close F again - "it did not
+    go out" - must not appear, and neither may "submitted"."""
+    error = CLOSE_NOT_ANSWERED[ending]
+    rpc = AccountRpc(BOOK, raises={9599491: error})
+    result = run_mmr(['close-all-positions', '--yes'], sdk_over(rpc))
+    assert rpc.orders.count(SentOrder(9599491, 'F', 'SELL', 100.0, True, None)) == 1
+    assert str(error) in result.flat
+    assert 'Close F: submitted' not in result.flat and not _says_nothing_was_sent(result.flat)
+    assert result.returncode == 1
+
+
 _held = st.one_of(st.integers(min_value=1, max_value=250_000).map(float),
                   st.floats(min_value=1e-4, max_value=5e4, allow_nan=False, allow_infinity=False))
 
