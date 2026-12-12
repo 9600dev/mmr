@@ -58,7 +58,9 @@ tests' commands in the live paper container. So, by construction:
   seal began - a module outside the standard library that bound the primitive
   when it was imported (``from _posixsubprocess import fork_exec``), a bound
   method of a server object somebody kept - is the interpreter's function, and
-  a call through it inside the seal starts the process. (The standard library's
+  a call through it inside the seal is not refused: the primitive forks, and
+  the request reaches a fork server that is running, which forks (measured, as
+  the two routes that led to this paragraph were). (The standard library's
   own two such bindings are names the seal stands in for:
   ``subprocess._fork_exec`` and the module-level
   ``multiprocessing.forkserver.connect_to_new_process``. And a reference to
