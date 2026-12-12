@@ -462,7 +462,9 @@ def test_a_handler_class_is_seen_however_its_base_is_spelled(source, what):
 # Anything else - an attribute taken from the class, the class or its module handed to a function,
 # a second name for either, either of them named by a string - is an OTHER use: it is in no table,
 # and fails here until somebody has looked at it. What this cannot see is said in 2c, where the
-# class is asked again once each service has built its server.
+# class is asked again once each service has built its server. (Two ways to a handler class
+# WITHOUT its name do show in a source file - the class every handler derives from, and the marker
+# - and are pinned after the table: neither is named outside the plumbing and the API modules.)
 
 _API_MODULES = {relative[:-len('.py')].replace('/', '.'): name for relative, name in _HANDLER_CLASSES.items()}
 _HANDLER_USES: Dict[str, Dict[str, List[str]]] = {
@@ -620,6 +622,35 @@ def test_every_use_of_a_handler_class_outside_its_own_module_is_a_listed_one():
     # the table itself lists no OTHER use; there are 23 uses today
     listed = [use for scopes in _HANDLER_USES.values() for uses in scopes.values() for use in uses]
     assert not any(use.startswith('OTHER') for use in listed) and len(listed) == 23
+
+
+def test_the_base_class_and_the_marker_are_named_only_where_handlers_are_written():
+    """The table above sees a handler class where it is NAMED. There are two ways to one without
+    its name that show in a source file: the class every handler derives from
+    (``RPCHandler.__subclasses__()``), and the marker, which makes an endpoint of whatever it is
+    called on. Neither name stands in a production source file outside the RPC plumbing and the
+    three API modules - not as a name, an attribute, an import or a string - and nothing in
+    production asks a class for its subclasses."""
+    watched = ('RPCHandler', 'rpcmethod', '__subclasses__')
+    named: Dict[str, Set[str]] = {}
+    for relative, tree in _PRODUCTION.items():
+        docstrings = _docstrings(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                spelled = [node.id]
+            elif isinstance(node, ast.Attribute):
+                spelled = [node.attr]
+            elif isinstance(node, ast.alias):
+                spelled = [node.name.split('.')[-1], (node.asname or node.name).split('.')[-1]]
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
+                spelled = re.findall(r'[A-Za-z_][A-Za-z0-9_]*', node.value)
+            else:
+                continue
+            named.setdefault(relative, set()).update(name for name in spelled if name in watched)
+    named = {relative: names for relative, names in named.items() if names}
+    assert set(named) == {_RPC_PLUMBING, *_HANDLER_CLASSES}, sorted(named)
+    assert all(names == {'RPCHandler', 'rpcmethod'} for relative, names in named.items() if relative in _HANDLER_CLASSES)
+    assert not any('__subclasses__' in names for names in named.values()), named
 
 
 _AS_THE_SERVICES_USE_ONE = (
