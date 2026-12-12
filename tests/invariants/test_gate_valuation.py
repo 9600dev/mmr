@@ -423,6 +423,42 @@ def _tier_case(draw):
 @example(path='proposal', case=('stock', 'SELL', 10, 30, 'limit-above', 9.9, 10.1, False, '', 1.1))
 @example(path='direct', case=('stock', 'SELL', 0, 10, 'limit-above', 9.9, 10.1, False, '', 2.0))
 @example(path='proposal', case=('stock', 'BUY', -10, 30, 'limit-above', 9.9, 10.1, False, '', 2.0))
+# An order that ADDS to a position - a BUY onto a long, a SELL onto a short.
+# Nothing in it reduces anything, so every share of it opens exposure. None of
+# the examples above holds a position on the order's own side, and `_tier_case`
+# draws that shape one time in five; with "any order in an instrument that is
+# held is an exit" in place of the exit rule this property passed under 2 of 24
+# Hypothesis seeds, and with "a BUY onto a long is an exit" under 4 of 20
+# (review, 2026-12-10). Both adds, on both paths, beside a position larger than
+# the order and one smaller:
+#   over the threshold, no key or a wrong one: nothing opens
+@example(path='direct', case=('stock', 'BUY', 100, 20, 'market', 9.9, 10.1, False, '', 0.5))
+@example(path='proposal', case=('stock', 'BUY', 100, 20, 'market', 9.9, 10.1, False, '', 0.5))
+@example(path='direct', case=('stock', 'SELL', -100, 20, 'market', 9.9, 10.1, False, 'WRONG', 0.9))
+@example(path='proposal', case=('stock', 'SELL', -100, 20, 'market', 9.9, 10.1, False, 'WRONG', 0.9))
+@example(path='direct', case=('option', 'SELL', -3, 6, 'limit-below', 4.9, 5.1, False, '', 0.9))
+@example(path='proposal', case=('option', 'BUY', 3, 6, 'limit-below', 4.9, 5.1, False, 'WRONG', 0.9))
+#   under it, or with the key: every share is placed (the add is tiered on its
+#   own notional, not on the position it leaves)
+@example(path='direct', case=('stock', 'SELL', -100, 20, 'market', 9.9, 10.1, False, '', 1.1))
+@example(path='proposal', case=('stock', 'BUY', 100, 20, 'limit-below', 9.9, 10.1, False, 'WRONG', 1.1))
+@example(path='direct', case=('stock', 'BUY', 3, 20, 'market', 9.9, 10.1, False, KEY, 0.5))
+@example(path='proposal', case=('stock', 'SELL', -3, 20, 'market', 9.9, 10.1, False, KEY, 0.5))
+#   a limit above the market is where the add can fill: held against the
+#   threshold there, as for an order from flat
+@example(path='direct', case=('stock', 'BUY', 100, 20, 'limit-above', 9.9, 10.1, False, '', 1.1))
+@example(path='proposal', case=('stock', 'SELL', -100, 20, 'limit-above', 9.9, 10.1, False, '', 1.1))
+#   and with no live price an add opens nothing, with the key too
+@example(path='direct', case=('stock', 'BUY', 100, 20, 'limit-below', 9.9, 10.1, True, KEY, 2.0))
+@example(path='proposal', case=('stock', 'SELL', -100, 20, 'limit-above', 9.9, 10.1, True, KEY, 2.0))
+#   a quote wide enough (1.00 / 3.00) that the side matters: a BUY onto a long
+#   is 60.00 at the ask, over a threshold of 54.00, and would be 20.00 at the
+#   bid; a SELL onto a short is 20.00 at the bid, under a threshold of 22.00,
+#   and would be 60.00 at the ask
+@example(path='direct', case=('stock', 'BUY', 100, 20, 'market', 1.0, 3.0, False, '', 0.9))
+@example(path='proposal', case=('stock', 'BUY', 100, 20, 'market', 1.0, 3.0, False, '', 0.9))
+@example(path='direct', case=('stock', 'SELL', -100, 20, 'market', 1.0, 3.0, False, '', 1.1))
+@example(path='proposal', case=('stock', 'SELL', -100, 20, 'market', 1.0, 3.0, False, '', 1.1))
 def test_no_opening_above_the_threshold_without_the_key_and_no_exit_refused(path, case):
     """PROPERTY 5. The threshold is ``room`` times the marketable notional of
     the shares that OPEN exposure (quantity beyond what reduces the position),
