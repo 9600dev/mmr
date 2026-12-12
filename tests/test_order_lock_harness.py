@@ -42,16 +42,22 @@ module of a package that is handed over - loaded before the clocks were
 installed or while they are, one that reads a clock in the middle of its own
 import included - and the date a dataclass gives its records by default; and
 a default that cannot be moved is SAID, with nothing left half installed.
+"Gone again afterwards" includes what a module that was loaded meanwhile was
+HANDED - a clock that read later already, as the default of a field or from
+another module - and whatever was loaded last of all; and they are whole from
+the instant the first of them can be read.
 (``tests/test_outage_clock_census.py`` lists, of the clocks they do not reach,
 the ones that can be seen in the source.)
 """
 import asyncio
+import dataclasses
 import datetime as dt
 import importlib
 import sys
 import threading
 import time
 import types
+import warnings
 
 import pytest
 
@@ -500,6 +506,42 @@ import datetime as dt               # noqa: E402  ... and this name is bound aft
 def wall_clock():
     return dt.datetime.now().timestamp()
 ''',
+    # Two modules that are HANDED their clocks, whatever those are at the moment they are loaded:
+    # a dataclass is handed ``time.monotonic`` itself as the default of a field ...
+    'dates_its_records.py': '''
+import datetime as dt
+import time
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Record:
+    quantity: float
+    written: dt.datetime = field(default_factory=dt.datetime.now)
+    noted: dt.datetime = field(default_factory=dt.datetime.utcnow)
+    ticks: float = field(default_factory=time.monotonic)
+    counted: int = field(default_factory=time.time_ns)
+''',
+    # ... and this one takes the wall clock from a module of the package that was loaded before it.
+    'is_handed_the_wall_clock.py': '''
+from dataclasses import dataclass, field
+
+from .loaded_before import date, datetime, dt
+
+
+@dataclass
+class Record:
+    quantity: float
+    written: datetime = field(default_factory=dt.datetime.now)
+    noted: datetime = field(default_factory=datetime.utcnow)
+    today: datetime = field(default_factory=datetime.today)
+    day: date = field(default_factory=date.today)
+
+
+def wall_clock():
+    return {'dt.datetime.now()': dt.datetime.now().timestamp(),
+            'datetime.now(utc), bound by name': datetime.now(dt.timezone.utc).timestamp()}
+''',
 }
 
 
@@ -584,6 +626,146 @@ def test_a_module_whose_import_reads_a_clock_is_looked_through_when_its_import_i
         assert 3_660.0 - 1e-3 <= module.wall_clock() - began < 3_660.0 + _A_MOMENT, (
             'the wall clock of a module that read a clock in the middle of its import was not moved')
     assert -1e-3 <= module.wall_clock() - began < _A_MOMENT
+
+
+_A_DAY = 86_400.0
+
+
+def _ahead_of_the_real_clocks(real, dated, handed):
+    """Seconds by which what two modules of the package were handed reads
+    ahead of the real clocks (``real``: ``time.time``, ``time.monotonic`` and
+    ``time.time_ns`` as they were before any clock was installed), read first.
+    The one that is a date is in whole days."""
+    wall_clock, ticks, counted = real
+    began, began_ticks, began_counted = wall_clock(), ticks(), counted()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', DeprecationWarning)     # the real ``utcnow`` is on its way out
+        record, other = dated.Record(7.5), handed.Record(2.5)
+
+    def utc(naive):
+        return naive.replace(tzinfo=dt.timezone.utc).timestamp()
+
+    return {
+        'time.monotonic, the default of a field': record.ticks - began_ticks,
+        'time.time_ns, the default of a field': (record.counted - began_counted) / 1e9,
+        'dt.datetime.now, the default of a field': record.written.timestamp() - began,
+        'dt.datetime.utcnow, the default of a field': utc(record.noted) - began,
+        'the dt.datetime.now of another module, the default of a field': other.written.timestamp() - began,
+        'the datetime.utcnow of another module, the default of a field': utc(other.noted) - began,
+        'the datetime.today of another module, the default of a field': other.today.timestamp() - began,
+        'the date.today of another module, the default of a field': (
+            (other.day - dt.date.fromtimestamp(began)).days * _A_DAY),
+        **{f'{clock}, taken from another module': reading - began
+           for clock, reading in handed.wall_clock().items()}}
+
+
+def _reads_later_by(seconds, reading, clock):
+    if clock.startswith('the date.today'):
+        return reading >= seconds - _A_DAY          # a date: a night, or a change of the clocks, may lie between
+    return seconds - 1e-3 <= reading < seconds + _A_MOMENT
+
+
+def _reads_the_real_clock(reading, clock):
+    return -1e-3 <= reading <= (_A_DAY if clock.startswith('the date.today') else _A_MOMENT)
+
+
+def test_what_a_module_was_handed_while_the_clocks_were_installed_is_the_real_clock_again_afterwards(a_package):
+    """A module that is loaded while the clocks are installed is HANDED
+    clocks that read later already: ``time.monotonic`` as the default of a
+    dataclass's field, the ``dt`` of a module of the package that was loaded
+    before it. Nothing is put in their place - and so nothing was put back:
+    such a module went on reading later for good, its records dated three
+    days ahead in every test that came after, and the next clocks to be
+    installed could not move it any more.
+
+    Each reads later while the clocks are installed, the real clock once they
+    are taken out, and later again - by what THOSE are moved on - under the
+    next ones."""
+    package = importlib.import_module(a_package)
+    importlib.import_module(f'{a_package}.loaded_before')
+    real = (time.time, time.monotonic, time.time_ns)
+    with LaterClocks(packages=(package,)) as clocks:
+        clocks.move_on(_A_DAY)
+        dated = importlib.import_module(f'{a_package}.dates_its_records')
+        handed = importlib.import_module(f'{a_package}.is_handed_the_wall_clock')
+        default = {field.name: field.default_factory for field in dataclasses.fields(dated.Record)}
+        assert default['ticks'] is not real[1] and default['counted'] is not real[2] and handed.dt is not dt, (
+            'these modules were handed the real clocks: this test would prove nothing')
+        clocks.move_on(2 * _A_DAY)
+        meanwhile = _ahead_of_the_real_clocks(real, dated, handed)
+    afterwards = _ahead_of_the_real_clocks(real, dated, handed)
+    with LaterClocks(packages=(package,)) as clocks:
+        clocks.move_on(5 * _A_DAY)
+        under_the_next = _ahead_of_the_real_clocks(real, dated, handed)
+    and_after_those = _ahead_of_the_real_clocks(real, dated, handed)
+    assert len(meanwhile) == 10
+    for clock in meanwhile:
+        assert _reads_later_by(3 * _A_DAY, meanwhile[clock], clock), (
+            f'{clock}: read {meanwhile[clock]:g} s ahead, three days after the clocks moved on')
+        assert _reads_the_real_clock(afterwards[clock], clock), (
+            f'{clock}: still reads {afterwards[clock]:g} s ahead after the clocks were taken out again')
+        assert _reads_later_by(5 * _A_DAY, under_the_next[clock], clock), (
+            f'{clock}: read {under_the_next[clock]:g} s ahead under the next clocks, five days after they moved on')
+        assert _reads_the_real_clock(and_after_those[clock], clock), clock
+    assert handed.dt is dt and handed.datetime is dt.datetime and handed.date is dt.date, (
+        'what another module handed over was not given back as the real thing')
+
+
+def test_a_module_that_is_loaded_last_of_all_reads_the_real_clock_when_the_clocks_are_taken_out(a_package):
+    """The look for new modules is set off by a reading of a clock, or by
+    moving the clocks on. A module that is loaded after the last of those -
+    its import is the last thing that happens under the clocks - was never
+    looked through, and the names it had bound to clocks that read later
+    (``from time import monotonic``) were its own for good. The clocks look
+    once more when they are taken out."""
+    package = importlib.import_module(a_package)
+    loaded_before = importlib.import_module(f'{a_package}.loaded_before')
+    was = loaded_before.seconds()
+    with LaterClocks(packages=(package,)) as clocks:
+        clocks.move_on(3_600.0)
+        loaded_last = importlib.import_module(f'{a_package}.loaded_meanwhile')
+    afterwards = loaded_last.seconds()
+    assert set(afterwards) == set(was)
+    for clock in was:
+        assert -1e-3 <= afterwards[clock] - was[clock] < _A_MOMENT, (
+            f'{clock} of a module that was loaded last of all still reads '
+            f'{afterwards[clock] - was[clock]:g} s later after the clocks were taken out')
+
+
+def test_a_clock_that_is_read_the_moment_it_is_put_in_place_finds_the_clocks_whole(a_package):
+    """Another thread can read a clock in the instant it is put in place. A
+    reading sets off the look for the modules of the package, and the look
+    puts the stand-in for the wall clock where each of them holds ``dt``: it
+    has to exist by then. Made after the clocks of ``time`` were in place, it
+    was ``None`` for the length of a few instructions - and a module that was
+    looked through just then was handed ``None`` for its wall clock.
+
+    "Another thread" is played by the ``time`` module itself, which for the
+    length of this test reads a clock as soon as it has been handed it."""
+    package = importlib.import_module(a_package)
+    loaded_before = importlib.import_module(f'{a_package}.loaded_before')
+    was = loaded_before.seconds()
+    real, read = time.monotonic, []
+
+    class ReadsAClockAsSoonAsItIsPut(types.ModuleType):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == 'monotonic' and value is not real:
+                read.append(value())
+
+    time.__class__ = ReadsAClockAsSoonAsItIsPut
+    try:
+        with LaterClocks(packages=(package,)) as clocks:
+            clocks.move_on(3_600.0)
+            an_hour_later = loaded_before.seconds()
+    finally:
+        time.__class__ = types.ModuleType
+    assert len(read) == 1, 'no clock was read while the clocks were being installed: nothing is shown'
+    for clock in was:
+        assert _an_hour_later(an_hour_later, was, clock), f'{clock} of a module that was looked through just then'
+    afterwards = loaded_before.seconds()
+    for clock in was:
+        assert -1e-3 <= afterwards[clock] - was[clock] < _A_MOMENT, f'{clock}: still reads later afterwards'
 
 
 #: A module whose records are dated by a clock they were HANDED when their

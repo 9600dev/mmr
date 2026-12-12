@@ -388,7 +388,12 @@ class LaterClocks:
     first imports when a read fails included; which modules happen to be
     loaded already depends on what ran before. A module that is loaded in
     the meantime is looked through the next time the clocks are moved on, or
-    any of them is read, once its import is over.
+    any of them is read, once its import is over - and at the latest when
+    they are taken out. Such a module is HANDED clocks that read later
+    already (``from time import monotonic``; ``time.monotonic`` as the default
+    of a dataclass's field; the ``dt`` of a module that was loaded before
+    it): each is given the real clock back, so that nothing of it reads later
+    once these are gone, and the next ones to be installed move it again.
 
     ``ahead`` is what ``move_on`` was told, plus - with ``following`` - what
     that clock reads: ``LaterClocks(..., following=loop.time)`` makes the
@@ -467,6 +472,11 @@ class LaterClocks:
                 self._put(module, name, wall_clock.datetime)
             elif value is dt.date:
                 self._put(module, name, wall_clock.date)
+            elif value is wall_clock or value is wall_clock.datetime or value is wall_clock.date:
+                # Handed over by a module that had been looked through already (``from
+                # <that module> import dt``, in a module that was loaded in the meantime):
+                # it reads later as it is, and needs the real one back afterwards.
+                self._replaced.append((module, name, dt if value is wall_clock else value._real))
             elif isinstance(value, type) and '__dataclass_fields__' in vars(value):
                 if value.__module__ == module.__name__:
                     self._move_the_default_factories_of(value)
@@ -494,6 +504,20 @@ class LaterClocks:
                 return self._later_clocks[clock]
         return None
 
+    def _the_real_clock_behind(self, factory) -> Optional[Callable[..., Any]]:
+        """The real clock, when ``factory`` is one of THESE clocks - handed
+        over while they were installed, so that it reads later as it is - or
+        None."""
+        for clock, later in self._later_clocks.items():
+            if factory is later:
+                return _REAL_CLOCK[clock]
+        for method in ('now', 'utcnow', 'today'):
+            if factory == getattr(self._wall_clock.datetime, method):
+                return getattr(dt.datetime, method)
+        if factory == self._wall_clock.date.today:
+            return dt.date.today
+        return None
+
     def _move_the_default_factories_of(self, dataclass) -> None:
         """``written: dt.datetime = field(default_factory=dt.datetime.now)``.
 
@@ -504,19 +528,33 @@ class LaterClocks:
         that carries the instant it was built, and "the first signal that met
         a failed read was dated half a minute before this one" needs no other
         clock. The ``__init__`` dataclasses generates keeps each default
-        factory in a cell of its own; that cell is what is moved."""
+        factory in a cell of its own; that cell is what is moved.
+
+        What a record is dated by is what the cell holds, and that is asked -
+        not the field. A class that was made WHILE clocks like these were
+        installed was handed one that read later already: nothing is put in
+        its place, the real clock is put back when they are taken out, and
+        from then on the field still names the clock of that day while the
+        cell holds the real one."""
         for field in dataclasses.fields(dataclass):
-            later = None if field.default_factory is dataclasses.MISSING else self._later_than(field.default_factory)
-            if later is None:
+            if field.default_factory is dataclasses.MISSING:
                 continue
             init = vars(dataclass).get('__init__')
             cell_name = f'__dataclass_dflt_{field.name}__'
             held = getattr(getattr(init, '__code__', None), 'co_freevars', ())
-            assert cell_name in held, (
+            cell = init.__closure__[held.index(cell_name)] if cell_name in held else None
+            factory = field.default_factory if cell is None else cell.cell_contents
+            later, real = self._later_than(factory), self._the_real_clock_behind(factory)
+            if later is None and real is None:
+                continue
+            assert cell is not None, (
                 f'{dataclass.__module__}.{dataclass.__qualname__}.{field.name} defaults to a clock, and the '
                 f'__init__ of its class does not keep that default where dataclasses puts it ({cell_name}): '
                 'these clocks cannot move it, and a statement about a later order would not be about a later one')
-            self._put(init.__closure__[held.index(cell_name)], 'cell_contents', later)
+            if later is not None:
+                self._put(cell, 'cell_contents', later)
+            else:
+                self._replaced.append((cell, 'cell_contents', real))
 
     def _look_for_modules_loaded_since(self) -> None:
         """Move the clocks of every module of the named packages that has been
@@ -554,9 +592,11 @@ class LaterClocks:
             assert getattr(time, name) is real, f'time.{name} is not the real clock: something else has replaced it'
         try:
             self._later_clocks = {name: self._later(name) for name in _CLOCKS_OF_TIME}
+            # Before any of them can be read: a reading - another thread's - sets off a look
+            # for modules, and the look puts this in the place of their ``dt``.
+            self._wall_clock = _LaterDatetimeModule(self._later_clocks['time'])
             for name, clock in self._later_clocks.items():
                 self._put(time, name, clock)
-            self._wall_clock = _LaterDatetimeModule(self._later_clocks['time'])
             for module in self._modules:
                 self._looked_through.add(module)
                 self._move_the_clocks_of(module)
@@ -578,6 +618,10 @@ class LaterClocks:
             self._modules_at_the_last_look = -1
 
     def __exit__(self, *raised) -> None:
+        # One more look. A module that was loaded since the last one - no clock was read
+        # after its import - holds what it was handed while these clocks were installed,
+        # and nothing else would ever give it the real ones back.
+        self._look_for_modules_loaded_since()
         self._take_out()
         if raised and raised[0] is None:
             self._say_what_cannot_be_moved()
