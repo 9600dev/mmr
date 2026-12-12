@@ -1,0 +1,485 @@
+"""The direct path accounts for a failed close itself - under its lock, and truthfully.
+
+`mmr close` / `sell` reach the broker through ``TraderServiceApi.place_order_simple`` ->
+``Trader.place_order_simple``. A close cancels the operator's own working exits to make
+room for itself (reduction coordination). BUG-30 was what the reply said when the close
+then failed:
+
+  * the exits were accounted for by the RPC wrapper, after ``Trader.place_order_simple``
+    had returned and released the order lock;
+  * the wrapper keyed on ``not_submitted``, which a failed direct order could never
+    carry - its refusal leaves ``Trader._run_order_intent`` as an exception, and that arm
+    never set the flag - so every failure, a clean refusal included, was told that the
+    cancelled exits "were NOT re-placed because its outcome is unknown".
+
+The part of it that has one answer is repaired here:
+
+  1. ``Trader.place_order_simple`` reads the record of what its order cancelled before it
+     releases the order lock, and hands the outcome to the wrapper: the list for a placed
+     order (the reply's warnings), an empty list for a failed one, whose error already
+     carries the sentence;
+  2. a refusal that reserved no broker order says so (``not_submitted``), on the direct
+     path as on the others - and never after a send that may have gone out;
+  3. the sentence says the outcome is unknown only when it is.
+
+What is NOT repaired, on purpose: nothing is put back. Whether a cleanly refused close
+restores the exits it cancelled is the owner's decision N1; this path names them. The
+wrapper's old branch that could re-place them is still there for a trader that hands
+nothing over (one without a durable journal) and is shown below never to be entered
+with a durable one.
+
+Real stack: tests/staged_broker.py for the book, tests/in_memory_journal_world.py for
+storage trouble.
+"""
+import asyncio
+
+import pytest
+
+from in_memory_journal_world import (
+    HEALTHY, NO_CLAIM, NO_EXIT_RESERVATION, NO_RESERVATION, UNREACHABLE, desk, stock)
+from review.test_review_order_contract import _stock, _trader
+from staged_broker import audit, names_order, other, staged_stack
+from trader.messaging.trader_service_api import TraderServiceApi
+from trader.trading.submission_outcome import KINDS, classify_submission, deferral_text
+from trader.trading.trading_runtime import _is_transient_refusal
+
+SHORT = (' were CANCELLED to make room for this placement and were NOT re-placed: check `mmr orders` '
+         'and re-protect AUDIT if it is still held.')
+UNKNOWN_OUTCOME = (' were CANCELLED to make room for this placement and were NOT re-placed because its outcome '
+                   'is unknown: check `mmr orders` and re-protect AUDIT if it is still held.')
+
+BOOKS = {
+    'one-exit': [('STP', 100, {'aux_price': 8.25})],
+    'two-exits': [('STP', 60, {'aux_price': 8.25}), ('LMT', 40, {'limit_price': 12.5})],
+}
+
+
+def _sent(stack, start=0):
+    return [(s.symbol, s.order_type, s.action, s.quantity) for s in stack.broker.sent[start:]]
+
+
+def _record(stack):
+    return [(contract.symbol, order.orderId) for contract, order, _remaining
+            in stack.trader.executioner.__dict__.get('_displaced', [])]
+
+
+def _lock_is_free(stack):
+    lock = stack.trader._order_lock
+    return stack.trader._order_lock_owner is None and (lock is None or not lock.locked())
+
+
+async def _place_book(stack, book):
+    placed = []
+    for order_type, quantity, price in BOOKS[book]:
+        result = await stack.api.place_standalone_order(audit(), 'SELL', quantity, order_type, **price)
+        assert result.is_success(), result.error
+        placed.append(result.obj.order.orderId)
+    assert stack.broker.cancels == []
+    return placed
+
+
+def _close(stack, quantity=100, intent='the-close'):
+    return stack.api.place_order_simple(audit(), 'SELL', equity_amount=None, quantity=quantity, limit_price=None,
+                                        market_order=True, client_intent_id=intent)
+
+
+def _position_gone_when_the_cancel_lands(stack):
+    """The operator's exits are cancelled for the close - and by the time the position is
+    read again it is flat (the rest was sold elsewhere in that moment). Coordination has
+    touched the book and can no longer place: an UNKNOWN verdict that reserved nothing."""
+    cancel = stack.trader.client.ib.cancelOrder.side_effect
+
+    def cancel_and_go_flat(order):
+        trade = cancel(order)
+        stack.broker.hold(audit(), 0)
+        return trade
+
+    stack.trader.client.ib.cancelOrder.side_effect = cancel_and_go_flat
+
+
+# failure -> (set it up, journal status, orders reserved, the trader states nothing was sent, the sentence)
+FAILURES = {
+    'no-order-id': (lambda stack: stack.broker.no_order_id(), 'REJECTED', 0, True, SHORT),
+    'position-gone-after-the-cancel': (_position_gone_when_the_cancel_lands, 'RETRYABLE', 0, True, SHORT),
+    'receipt-lost': (lambda stack: stack.broker.lose_receipt(lambda sent: sent.order_type == 'MKT'),
+                     'UNKNOWN', 1, False, UNKNOWN_OUTCOME),
+    'receipt-lost-order-arrived': (
+        lambda stack: stack.broker.lose_receipt(lambda sent: sent.order_type == 'MKT', reaches_broker=True),
+        'UNKNOWN', 1, False, UNKNOWN_OUTCOME),
+}
+
+
+# ---------------------------------------------------------------------------
+# 1. What a failed direct close says, and that it places nothing
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('book', list(BOOKS))
+@pytest.mark.parametrize('failure', list(FAILURES))
+async def test_a_failed_direct_close_states_what_it_knows_and_names_every_exit_it_cancelled(tmp_path, failure, book):
+    """The operator's exits are working on 100 shares; `mmr close` cancels them and fails.
+
+      refused before anything was reserved    the trader states it (not_submitted), and the
+      (no order id; the position gone at      sentence does not call the outcome unknown
+      the re-count)
+      no receipt for the send                 nothing is stated, and the sentence says the
+                                              outcome is unknown - it is
+
+    Either way ONE sentence lists every cancelled order, the reply carries the intent it
+    was filed under, and nothing is placed for the cancelled exits (N1)."""
+    arrange, status, reserved, states_not_sent, sentence = FAILURES[failure]
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        before = await _place_book(stack, book)
+        arrange(stack)
+
+        result = await _close(stack)
+
+        assert not result.is_success()
+        assert broker.cancels == before and all(broker.status(order_id) == 'Cancelled' for order_id in before)
+        assert str(result.error).count(' Working exit order(s) ') == 1
+        assert result.error.endswith(f' Working exit order(s) {before}{sentence}')
+        assert ('unknown' in result.error.split(' Working exit order(s) ')[1]) is (not states_not_sent)
+        assert all(names_order(result, order_id) for order_id in before) and not result.warnings
+        # the trader's statements
+        assert result.not_submitted is states_not_sent
+        assert result.client_intent_id == 'the-close'
+        row = stack.journal('the-close')
+        assert (row['status'], len(row['orders'])) == (status, reserved)
+        assert result.error.startswith(f'{status}: intent the-close: ')
+        # nothing is placed for the cancelled exits, whatever the trader stated
+        arrived = [('AUDIT', 'MKT', 'SELL', 100.0)] if failure == 'receipt-lost-order-arrived' else []
+        assert _sent(stack, len(before)) == arrived
+        assert [s.order_type for s in broker.working(audit())] == [order_type for _s, order_type, _a, _q in arrived]
+        assert broker.working(other()) == [] and _record(stack) == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', list(FAILURES))
+async def test_a_failed_direct_close_is_read_the_same_with_and_without_its_sentence(tmp_path, failure):
+    """The direct path's replies are not what the executor files (it goes through approve),
+    but they are read by people and by the SDK's callers the same way. The sentence about
+    cancelled exits changes no reading of the failure it is appended to: the trader's
+    RETRYABLE-or-REJECTED rule, the UNKNOWN marker, a deferral, and the executor's own
+    classification of the text for an open, a close and a stop."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        await _place_book(stack, 'two-exits')
+        FAILURES[failure][0](stack)
+        result = await _close(stack)
+        without = result.error[:result.error.index(' Working exit order(s) ')]
+
+        def readings(text):
+            return (_is_transient_refusal(text), 'UNKNOWN:' in text, deferral_text(text) is not None,
+                    tuple(classify_submission(kind, True, False, text, result.not_submitted, False)
+                          for kind in KINDS))
+
+        assert stack.journal('the-close')['error'] in without
+        assert readings(result.error) == readings(without)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('book', list(BOOKS))
+async def test_a_direct_close_that_goes_out_names_what_it_cancelled_as_warnings(tmp_path, book):
+    """The success side is what it was: one line per cancelled exit in the warnings. The
+    list now reaches the wrapper from the trader, read under the lock."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        before = await _place_book(stack, book)
+        result = await _close(stack)
+        assert result.is_success(), result.error
+        assert len(result.warnings) == len(before) and all(names_order(result, order_id) for order_id in before)
+        assert result.not_submitted is False and result.client_intent_id == 'the-close'
+        assert _sent(stack, len(before)) == [('AUDIT', 'MKT', 'SELL', 100.0)] and _record(stack) == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_direct_order_that_cancelled_nothing_says_nothing_about_exits(tmp_path):
+    """The controls: an open refused by the missing gate, a close deferred behind another
+    owner's stop, a malformed order. Each states that nothing was sent; none mentions an
+    exit, and none touches the other owner's stop."""
+    stack = staged_stack(tmp_path, held=100, other_held=0)
+    broker = stack.broker
+    try:
+        theirs = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'STP', aux_price=8.25,
+                                                        order_ref='orb_someone_else')
+        assert theirs.is_success()
+        requests = {
+            'an-open': stack.api.place_order_simple(
+                other(), 'BUY', equity_amount=None, quantity=5, limit_price=None, market_order=True,
+                client_intent_id='an-open'),
+            'a-deferred-close': _close(stack, intent='a-deferred-close'),
+            'a-malformed-order': stack.api.place_order_simple(
+                audit(), 'SELL', equity_amount=None, quantity=0, limit_price=None, market_order=True,
+                client_intent_id='a-malformed-order'),
+        }
+        for intent, request in requests.items():
+            result = await request
+            assert not result.is_success(), intent
+            assert 'Working exit' not in str(result.error) and not result.warnings, intent
+            assert result.not_submitted is True and result.client_intent_id == intent
+            assert stack.journal(intent)['orders'] == []
+        assert 'DEFERRED:' in str(stack.journal('a-deferred-close')['error'])
+        assert stack.journal('a-deferred-close')['status'] == 'RETRYABLE'
+        assert broker.cancels == [] and len(broker.sent) == 1 and _record(stack) == []
+    finally:
+        stack.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. Where the record is read: under the lock, by the trader, once
+# ---------------------------------------------------------------------------
+
+def _watch_the_accounting(stack):
+    """Record every read of the displaced record and every call of the two accounting
+    functions, with whether the calling task held the order lock at that moment."""
+    trader = stack.trader
+    seen = dict(reads=[], accounts=[], restores=[])
+
+    def holds_the_lock():
+        return trader._order_lock_owner is asyncio.current_task()
+
+    read = trader.executioner.pop_displaced
+
+    def watched_read():
+        record = read()
+        seen['reads'].append((holds_the_lock(), len(record)))
+        return record
+
+    account = trader._account_for_displaced
+
+    async def watched_account(displaced, symbol, **kwargs):
+        seen['accounts'].append((holds_the_lock(), [order.orderId for _c, order, _r in displaced], kwargs))
+        return await account(displaced, symbol, **kwargs)
+
+    async def no_restore(displaced):
+        seen['restores'].append([order.orderId for _c, order, _r in displaced])
+        raise AssertionError('a direct order re-placed a cancelled exit')
+
+    trader.executioner.pop_displaced = watched_read
+    trader._account_for_displaced = watched_account
+    trader._restore_displaced = no_restore
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', list(FAILURES) + ['placed'])
+async def test_a_direct_order_is_accounted_for_by_the_trader_while_it_holds_the_order_lock(tmp_path, failure):
+    """Every read of the record that a direct order causes happens while the placing task
+    holds the order lock: the discard at the start, the trader's own read at the end. The
+    RPC wrapper does not read the executioner's record at all - it is handed the outcome -
+    and the branch of it that could re-place a cancelled exit is never entered: the one
+    accounting call is the trader's, with restore=False, and nothing is re-placed."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        before = await _place_book(stack, 'two-exits')
+        if failure != 'placed':
+            FAILURES[failure][0](stack)
+        seen = _watch_the_accounting(stack)
+
+        result = await _close(stack)
+
+        assert result.is_success() is (failure == 'placed')
+        assert seen['reads'] == [(True, 0), (True, 2)]            # the discard found nothing; the trader its own
+        assert seen['restores'] == []
+        if failure == 'placed':
+            assert seen['accounts'] == []
+        else:
+            known = FAILURES[failure][3]
+            assert seen['accounts'] == [(True, before, dict(restore=False, **({'outcome_known': True} if known else {})))]
+        assert _record(stack) == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_request_waiting_for_the_lock_finds_nothing_of_the_failed_close_before_it(tmp_path):
+    """Two requests at once: a close of AUDIT that cancels the stop and is refused, and -
+    queued behind it on the order lock - a refused `protect` of OTHER. The second takes the
+    lock the moment the first lets go of it. It finds no record, re-places nothing, and its
+    reply names no order; the first reply carries the cancelled stop."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        (stop_id,) = await _place_book(stack, 'one-exit')
+        broker.no_order_id()
+        close, later = await asyncio.gather(
+            _close(stack),
+            stack.api.place_standalone_order(other(), 'SELL', 50, 'STP', client_intent_id='later'))   # no stop price
+
+        assert not close.is_success() and names_order(close, stop_id) and close.not_submitted is True
+        assert not later.is_success() and 'structurally malformed' in later.error
+        assert not names_order(later, stop_id) and 're-placed' not in later.error
+        assert _sent(stack, 1) == [] and broker.working(audit()) == [] and _record(stack) == []
+    finally:
+        stack.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. A trader without a durable journal: the wrapper's own reading, report only
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['placed', 'send-fails'])
+async def test_without_a_durable_journal_the_wrapper_reads_the_record_and_only_reports(outcome):
+    """The review harness's lightweight trader has no database: no intent is claimed, so
+    the trader can state nothing about what was sent and hands nothing over. The wrapper
+    reads the record itself, as it always did. A placed close names the stop in its
+    warnings; a failed one is told the stop is gone and that the outcome is unknown - and
+    nothing is re-placed (there is no statement that would allow it)."""
+    trader = _trader(held=100, gate_enabled=False)
+    try:
+        stop = await trader.place_standalone_order(_stock(), 'SELL', 100, 'STP', aux_price=8)
+        assert stop.is_success(), stop.error
+        if outcome == 'send-fails':
+            place = trader.client.subscribe_place_order.side_effect
+
+            async def fails_for_the_close(contract, order):
+                if order.orderType == 'MKT':
+                    raise ValueError('broker refused the request')
+                return await place(contract, order)
+
+            trader.client.subscribe_place_order.side_effect = fails_for_the_close
+
+        async def no_restore(displaced):
+            raise AssertionError('the wrapper re-placed a cancelled exit')
+
+        trader._restore_displaced = no_restore
+        result = await TraderServiceApi(trader).place_order_simple(
+            _stock(), 'SELL', equity_amount=None, quantity=100, limit_price=None, market_order=True)
+
+        stop_id = stop.obj.order.orderId
+        if outcome == 'placed':
+            assert result.is_success(), result.error
+            (line,) = result.warnings
+            assert f'cancelled working STP SELL 100 AUDIT stop 8 (order {stop_id})' in line
+        else:
+            assert not result.is_success() and result.not_submitted is False
+            assert result.error.endswith(f' Working exit order(s) [{stop_id}]{UNKNOWN_OUTCOME}')
+            assert [t.order.orderType for t in trader.placed if t.orderStatus.status == 'Submitted'] == []
+        assert trader.executioner.pop_displaced() == []
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+# ---------------------------------------------------------------------------
+# 4. "Nothing was sent" is never said after a send that may have gone out
+# ---------------------------------------------------------------------------
+
+STORAGE = (HEALTHY, NO_EXIT_RESERVATION, NO_RESERVATION, NO_CLAIM, UNREACHABLE)
+BROKER = ('answers', 'has-no-order-id', 'loses-the-receipt')
+# (what is asked, held): a close of part, a close of all, a cover, an order that crosses, an open
+ASKED = {
+    'close-of-part': ('SELL', 40, 100),
+    'close-of-all': ('SELL', 100, 100),
+    'cover': ('BUY', 30, -30),
+    'crossing': ('SELL', 130, 100),
+    'open': ('BUY', 5, 0),
+}
+
+
+def _arrange_the_broker(d, how):
+    """Returns the list every ATTEMPTED send of this request is appended to - attempted,
+    whether or not it came back."""
+    attempts = []
+    place = d.server.client.subscribe_place_order.side_effect
+
+    async def watched(contract, order):
+        attempts.append((order.action, float(order.totalQuantity)))
+        if how == 'loses-the-receipt':
+            raise ConnectionError('socket dropped during the send')
+        return await place(contract, order)
+
+    d.server.client.subscribe_place_order.side_effect = watched
+    if how == 'has-no-order-id':
+        d.server.client.ib.client.getReqId = lambda: -1
+    return attempts
+
+
+def _reserved_anywhere(d, intent):
+    rows = []
+    for journal in (d.server.server_order_journal(), d.memory):
+        row = journal.get(intent) if journal is not None else None
+        rows.extend(row['orders'] if row else [])
+    return rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asked', list(ASKED))
+@pytest.mark.parametrize('broker', BROKER)
+@pytest.mark.parametrize('storage', STORAGE)
+async def test_a_direct_reply_never_says_nothing_was_sent_after_a_send_was_attempted(storage, broker, asked):
+    """5 states of the journal x 3 answers of the broker x 5 orders. The safety direction
+    of the flag, for every cell: when the reply states that nothing was sent, no send was
+    attempted for the request and no order is reserved for it in EITHER journal. (Told
+    "nothing was sent", a caller is free to send the order again beside one that may be
+    working.)
+
+    The cell that needed the second clause of the rule: an exit whose durable reservation
+    cannot be written is reserved in memory instead; when its send then loses the receipt,
+    the durable journal - the one the failure branch reads - holds no order for the intent.
+    Read alone, that is a clean refusal."""
+    action, quantity, held = ASKED[asked]
+    with desk({100: held}) as d:
+        await d.books_are_read()
+        attempts = _arrange_the_broker(d, broker)
+        with d.storage(storage):
+            result = await d.simple(action, quantity, 'the-request', owner='global')
+
+        reserved = _reserved_anywhere(d, 'the-request')
+        if getattr(result, 'not_submitted', False):
+            assert not result.is_success()
+            assert attempts == [] and reserved == [], (
+                f'{storage} / broker {broker} / {asked}: the reply states nothing was sent, after '
+                f'{attempts} was attempted with {reserved} reserved: {result.error!r}')
+        if attempts:
+            assert result.is_success() or result.not_submitted is False
+        # and the direction BUG-30 was about: a refusal on a healthy journal that reserved
+        # nothing says so
+        if storage == HEALTHY and not result.is_success() and not attempts and not reserved:
+            assert result.not_submitted is True, result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asked', ['close-of-part', 'close-of-all', 'cover'])
+async def test_an_exit_reserved_in_memory_whose_receipt_is_lost_is_not_called_unsent(asked):
+    """The cell above, alone and with its figures: the attempt, the reservation in memory,
+    the durable row that reads like a refusal - and a reply that does not say "not sent"."""
+    action, quantity, held = ASKED[asked]
+    with desk({100: held}) as d:
+        await d.books_are_read()
+        attempts = _arrange_the_broker(d, 'loses-the-receipt')
+        with d.storage(NO_EXIT_RESERVATION):
+            result = await d.simple(action, quantity, 'the-exit', owner='global')
+
+        assert attempts == [(action, float(quantity))]
+        assert [(order_id, side, size) for order_id, side, size, _is_exit in d.in_memory()] == [
+            (1, action, float(quantity))]
+        durable = d.server.server_order_journal().get('the-exit')
+        assert durable['orders'] == [] and durable['status'] in ('RETRYABLE', 'REJECTED')
+        assert not result.is_success() and result.not_submitted is False
+        assert 'UNKNOWN:' in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('storage', [NO_CLAIM, UNREACHABLE])
+async def test_an_exit_claimed_in_memory_and_refused_before_any_reservation_says_so(storage):
+    """The other side of the same clause: when the journal in force IS the in-memory one
+    from the start (the durable claim could not be made) and the exit is refused before
+    anything was reserved, the reply states that nothing was sent - it is the journal that
+    was read, and it holds no order."""
+    with desk({100: 100}) as d:
+        await d.books_are_read()
+        attempts = _arrange_the_broker(d, 'has-no-order-id')
+        with d.storage(storage):
+            result = await d.simple('SELL', 40, 'the-exit', owner='global')
+        assert not result.is_success() and attempts == [] and d.in_memory() == []
+        assert result.not_submitted is True
+        assert d.memory.get('the-exit')['status'] == 'REJECTED'

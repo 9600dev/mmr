@@ -22,7 +22,11 @@ cancelled itself - and a record nobody read is thrown away, loudly, when the
 next request takes the lock (tests/test_displaced_record_one_placement.py).
 BUG-55 went with the reset of the record on every pass through the chokepoint:
 the record now lasts for the whole placement, both halves of a flip included.
-Stated here as strict xfails are what is left: BUG-30, and the cells
+BUG-30 is repaired as far as it has one answer too: the direct path accounts
+for what it cancelled under its own hold of the order lock, its refusal carries
+the trader's statement that nothing was sent, and its sentence no longer calls
+the outcome of such an order unknown (tests/test_direct_close_accounting.py).
+Stated here as strict xfails is what is left: the cells
 that ask for cancelled exits to be PUT BACK on the doors where they are only
 named, which is the owner's decision N1. What the shape gets right was pinned
 for one path and one shape; the rest - the remaining
@@ -57,15 +61,16 @@ from staged_broker import TERMINAL, audit, names_order, other, staged_stack
 OPERATOR = ''                 # `mmr protect` sends no owner name: the operator class
 STRATEGY = 'orb_audit'        # a strategy is its own owner class
 
-BUG_30 = ('BUG-30: a failed close never restores the working exits it cancelled, because the '
-          'not_submitted flag the restore keys on is lost before the RPC layer reads it')
-# BUG-05 as far as it is NOT fixed. The expressive path (approve, the executor's close, the
-# emergency close) now reads the record and NAMES what it cancelled - on success in the
-# warnings, on failure in the error - and the record no longer outlives the placement.
-N1_PUT_BACK = ('decision needed: N1 (the part of BUG-05 that is not fixed) - after a refusal that provably sent '
-               'nothing, or a broker rejection, this cell asks for the exits the close cancelled to be WORKING '
-               'again, as `protect` leaves them. The expressive path now NAMES them in the failed reply and '
-               'puts nothing back: whether a cancelled exit is put back, on which doors and under which '
+# BUG-05 and BUG-30 as far as they are NOT fixed. Every door now reads the record under its
+# own hold of the order lock and NAMES what it cancelled - on success in the warnings, on
+# failure in the error; the direct path's failure carries the trader's statement that
+# nothing was sent (not_submitted) and no longer calls a refused order's outcome unknown;
+# and the record no longer outlives the placement. What no door but `protect` does is put
+# a cancelled exit back.
+N1_PUT_BACK = ('decision needed: N1 (the part of BUG-05 / BUG-30 that is not fixed) - after a refusal that '
+               'provably sent nothing, or a broker rejection, this cell asks for the exits the close cancelled '
+               'to be WORKING again, as `protect` leaves them. On this door the failed reply now NAMES them '
+               'and nothing is put back: whether a cancelled exit is put back, on which doors and under which '
                'checks, is the owner\'s decision, not an oversight')
 
 
@@ -658,12 +663,10 @@ def _lost_silently_cells():
                 continue        # the direct path returns the receipt; it does not wait for a verdict
             for book in BOOKS:
                 marks = ()
-                if path in ('approve', 'emergency') and failure != 'lost':
+                if path != 'protect' and failure != 'lost':
                     # 'lost' asks only that what is gone is NAMED, and it is (BUG-05, fixed);
-                    # the other two ask for it back
+                    # the other two ask for it back, which only `protect` does
                     marks = (pytest.mark.xfail(strict=True, reason=N1_PUT_BACK),)
-                elif path == 'close' and failure == 'refused':
-                    marks = (pytest.mark.xfail(strict=True, reason=BUG_30),)
                 yield pytest.param(path, failure, book, marks=marks, id=f'{path}-{failure}-{book}')
 
 

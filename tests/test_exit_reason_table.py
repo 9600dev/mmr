@@ -140,7 +140,9 @@ READS = 'reads the record'
 # function that hands the chokepoint an order -> does this path read the displaced record, and where / why not
 CHOKEPOINT_CALLERS = {
     ('trader/trading/executioner.py', 'TradeExecutioner.place_order'):
-        (READS, 'in TraderServiceApi.place_order_simple, after the placement returns'),
+        (READS, 'in Trader.place_order_simple, after the placement returns and before the order lock is '
+                'released; TraderServiceApi.place_order_simple reads it only for a trader that handed '
+                'nothing over (one without a durable journal), and then only reports'),
     ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order'):
         (READS, 'in the same function, on every outcome'),
     ('trader/trading/trading_runtime.py', 'Trader._place_expressive_order._place_and_wait'):
@@ -155,7 +157,8 @@ CHOKEPOINT_CALLERS = {
 }
 RECORD_READERS = {
     ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order'): 2,     # normal path and except branch
-    ('trader/messaging/trader_service_api.py', 'TraderServiceApi.place_order_simple'): 1,
+    ('trader/trading/trading_runtime.py', 'Trader.place_order_simple'): 1,          # the direct path, under its lock
+    ('trader/messaging/trader_service_api.py', 'TraderServiceApi.place_order_simple'): 1,   # its fallback (above)
     ('trader/trading/trading_runtime.py', 'Trader._report_displaced'): 1,           # the expressive path
     ('trader/trading/trading_runtime.py', 'Trader._restore_displaced'): 1,          # what the restore itself cancelled
     # Nobody's reader: at the start of every outermost hold of the order lock, a record the

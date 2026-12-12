@@ -2592,7 +2592,24 @@ class Trader():
                 except Exception as storage_error:
                     self._journal_degraded = str(storage_error)
                     status = 'UNKNOWN'
-                return SuccessFail.fail(error=f'{status}: intent {intent_id}: {ex}')
+                failure = SuccessFail.fail(error=f'{status}: intent {intent_id}: {ex}')
+                failure.client_intent_id = intent_id
+                if status in ('REJECTED', 'RETRYABLE') and _CURRENT_JOURNAL.get() is journal:
+                    # The same statement the branch above makes for a refusal
+                    # that comes back as a result: this intent reserved no
+                    # broker order, so nothing was sent. The direct path hands
+                    # its refusals back as a throwing observable and always
+                    # ended here, where the flag was never set (BUG-30).
+                    #
+                    # Only when the journal that was just read is the one in
+                    # force. reserve_broker_order moves an exit to the
+                    # in-memory journal when its durable reservation cannot be
+                    # written; `journal` is then still the durable one, which
+                    # holds no order for this intent although one was reserved
+                    # and may have been sent. "No order here" is not "nothing
+                    # was sent" in that state, and the flag must never say so.
+                    failure.not_submitted = True
+                return failure
             finally:
                 _CURRENT_INTENT.reset(token)
                 _CURRENT_JOURNAL.reset(journal_token)
@@ -4310,7 +4327,9 @@ class Trader():
         or its own verdict - and that does not put exits back: the sentence
         then names the cancelled orders and gives no reason. "unknown" is one
         of the words a reader files a reply by, so a sentence appended to a
-        reply that does not say it must not bring it in.
+        reply that does not say it must not bring it in; and said of a direct
+        order whose intent reserved no broker order - nothing was sent - it
+        was simply false (BUG-30).
         """
         if not displaced:
             return ''
@@ -4440,12 +4459,43 @@ class Trader():
                     skip_risk_gate, approver_key, allow_open, allow_overnight)
             result = await self._run_order_intent('simple', intent_id,
                                                  self._place_order_simple, args, kwargs)
+            # The working exits reduction coordination cancelled for THIS
+            # order are accounted for here, under the lock hold that produced
+            # the record. The RPC wrapper used to read the record after this
+            # function had returned - the lock released - and, for a failure,
+            # to say the order's "outcome is unknown" whatever had happened
+            # to it (BUG-30).
+            executioner = getattr(self, 'executioner', None)
+            displaced = executioner.pop_displaced() if hasattr(executioner, 'pop_displaced') else []
+            if not isinstance(displaced, list):
+                displaced = []
             if not result.is_success():
-                return rx.throw(RuntimeError(result.error))
+                error = str(result.error)
+                not_submitted = getattr(result, 'not_submitted', False) is True
+                if displaced:
+                    # REPORT ONLY: nothing is put back on this path (whether a
+                    # cleanly refused close restores the exits it cancelled is
+                    # the owner's decision N1). When the intent reserved no
+                    # broker order the sentence does not claim an unknown
+                    # outcome: nothing was sent, and the reply says so.
+                    note = await self._displaced_note(
+                        displaced, getattr(contract, 'symbol', '?'), restore=False,
+                        outcome_known=not_submitted)
+                    error = f'{error.rstrip(".")}.{note}'
+                failure = rx.throw(RuntimeError(error))
+                setattr(failure, 'not_submitted', not_submitted)
+                setattr(failure, 'client_intent_id', getattr(result, 'client_intent_id', intent_id))
+                # Accounted for. Handed over EMPTY, so that the RPC wrapper
+                # neither reads the executioner's record for this order nor
+                # has anything it could re-place.
+                setattr(failure, 'displaced', [])
+                return failure
             observable = rx.of(cast(Trade, result.obj))
             if hasattr(result, 'execution_outcome'):
                 setattr(observable, 'execution_outcome', result.execution_outcome)
             setattr(observable, 'client_intent_id', getattr(result, 'client_intent_id', intent_id))
+            # What a placed order cancelled, for the reply's warnings.
+            setattr(observable, 'displaced', displaced)
             return observable
 
     async def _place_order_simple(

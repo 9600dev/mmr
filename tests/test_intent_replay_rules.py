@@ -498,14 +498,14 @@ async def test_an_attempt_whose_end_cannot_be_recorded_is_reported_as_unknown_ne
     assert not again.is_success() and len(server.placed) == 1
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-30: a failed direct order leaves _run_order_intent through its except branch, which files the '
-    'intent REJECTED with no reserved order but never sets not_submitted'))
 @pytest.mark.asyncio
 async def test_a_refused_direct_order_that_reserved_nothing_says_nothing_was_sent(servers):
     """The direct path (mmr buy / sell / close) hands a refusal back as a
     throwing observable. The journal agrees that nothing was reserved; the
-    result must say so as it does on the other path."""
+    result must say so as it does on the other path. (A strict xfail until
+    BUG-30 was repaired: a failed direct order leaves _run_order_intent
+    through its except branch, which filed the intent REJECTED with no
+    reserved order and never set the flag.)"""
     server = servers(held=0, gate=False)
 
     result = await server._run_order_intent(

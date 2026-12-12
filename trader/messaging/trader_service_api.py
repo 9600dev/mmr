@@ -260,11 +260,27 @@ class TraderServiceApi(RPCHandler):
                     '`mmr execution-snapshot` and `mmr reservations`'
                     + (f' (intent {client_intent_id})' if client_intent_id else '')))
         disposable.dispose()
-        displaced = []
-        executioner = getattr(self.trader, 'executioner', None)
-        if executioner is not None and hasattr(executioner, 'pop_displaced'):
-            displaced = executioner.pop_displaced()
+        # The working exits reduction coordination cancelled for this order.
+        # The trader accounts for them itself, under its own order lock, and
+        # hands the outcome over on the observable: the list for a placed
+        # order (it becomes the reply's warnings), an EMPTY list for a failed
+        # one, whose error already carries the sentence about them. Reading
+        # the executioner's record from here - after the lock has been
+        # released - is kept only for a trader that handed nothing over: one
+        # running without a durable journal, which cannot state that nothing
+        # was sent, so that branch reports and never re-places.
+        displaced = getattr(observable, 'displaced', None)
+        if not isinstance(displaced, list):
+            displaced = []
+            executioner = getattr(self.trader, 'executioner', None)
+            if executioner is not None and hasattr(executioner, 'pop_displaced'):
+                displaced = executioner.pop_displaced()
         if result is not None:
+            if not result.is_success() and getattr(observable, 'not_submitted', False) is True:
+                # The trader's own statement: this intent reserved no broker
+                # order. It used to be lost here, where the failure is rebuilt
+                # from the observable's error (BUG-30).
+                result.not_submitted = True
             if displaced and result.is_success():
                 from trader.trading.executioner import describe_displaced
                 result.warnings = describe_displaced(displaced)
@@ -274,8 +290,12 @@ class TraderServiceApi(RPCHandler):
                 # The order FAILED after coordination cancelled working exits
                 # to make room for it (a `close` displaces the operator's own
                 # stop). The failure used to say nothing about them: position
-                # still held, stop gone, operator not told (AUDIT B1.9). Put
-                # them back when nothing can have been sent; otherwise say so.
+                # still held, stop gone, operator not told (AUDIT B1.9).
+                # Reached only for a trader that handed nothing over (see
+                # above): its failures never carry not_submitted, so this
+                # reports the cancelled orders and re-places nothing. A trader
+                # with a durable journal has said it all in the error already
+                # and hands over an empty list.
                 # Accounting for them must never replace the failure itself.
                 symbol = getattr(contract, 'symbol', '?')
                 try:
