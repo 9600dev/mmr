@@ -1085,6 +1085,30 @@ class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
                         f'{how}, started by trader_service.main{" with TRADER_CONFIG naming the file" if by_trader_config else ""}: '
                         f'the service on {stage.trader.ib_account} {moment} held (gate, threshold, time-to-live) = {holding}')
 
+    # ── ... and the limits, at the same three moments (added in the second review) ────────────────
+
+    @EVERY_WAY
+    @pytest.mark.parametrize('by_trader_config', [False, True], ids=['the file at its default path', 'TRADER_CONFIG names the file'])
+    def test_started_by_its_entry_point_the_limits_written_are_still_the_limits_the_gate_judges_with(
+            self, site, tmp_path_factory, how, by_trader_config):
+        """The risk-limit statement of this class, through the entry point and at each of the
+        three MOMENTS, on a host and as the container has it. That statement reads the gate
+        once, when the first setup has finished, and only where nothing names the file: a start
+        that put the code defaults back later - when its start-up reconcile runs, on a
+        reconnect, or in ``main`` itself - or in the container alone, passed it."""
+        template, path = site
+        told_the_limits = ({**template, SECTION: STRICT_LIMITS}, path)
+        with a_place_to_start(told_the_limits, tmp_path_factory, how, {}, by_trader_config) as stage:
+            read = started_by_its_entry_point(stage, lambda trader: dataclasses.asdict(trader.risk_gate.limits))
+            assert on_the_account_it_was_told(stage.trader, how)
+            for moment, held in read:
+                judged_with_another = {name: (held[name], written) for name, written in STRICT_LIMITS.items()
+                                       if held[name] != written}
+                assert held == STRICT_LIMITS, (
+                    f'{how}, started by trader_service.main{" with TRADER_CONFIG naming the file" if by_trader_config else ""}: '
+                    f'the service on {stage.trader.ib_account} {moment} judges with a limit that is not the one written - '
+                    f'(in force, written) = {judged_with_another}')
+
 
 class TestWrittenWronglyIsRefusedOrStricterInEitherMode:
     @EVERY_WAY
