@@ -1901,6 +1901,167 @@ def test_that_one_clause_is_the_only_way_aggregate_exposure_differs_for_such_a_n
 
 
 # ===========================================================================
+# Every clause, as it is attached, refuses a wrong answer
+# ===========================================================================
+#
+# The clause tests further up call the HELPERS that five of the clauses are
+# written with. They do not show that a helper is attached to its function,
+# and the other clauses have no helper at all. Measured 2026-12-12, on the
+# tests as they stood after the third review: of the twenty ``deal.ensure``
+# clauses on the kernel's six contracted functions, SEVENTEEN could be
+# replaced by ``lambda _: True``, one at a time, and no test noticed - all
+# but the three harm clauses of resize_plan, which the introspection test
+# further up hands wrong plans. Nothing else looks, and nothing else can: a
+# clause that is true of the function is invisible to every test of the
+# function, mutation testing changes function bodies and never a contract,
+# and CrossHair checks a body against whatever its contract still says.
+#
+# So each clause is handed, through ``deal.introspection`` - the contract as
+# it is ATTACHED to the function - an answer it exists to refuse, and must
+# refuse it by name; and the function's own answer for the same arguments is
+# refused by nothing.
+
+FOUR_VERDICTS = 'a resize plan has exactly four verdicts'
+ONLY_A_TRIM = 'only a trim carries an order, and a trim always carries one'
+NAMES_ITS_REASON = 'a refusal names its reason and nothing else does'
+TARGET_NOT_REFUSED = 'a target that is not a number was not refused'
+POSITION_NOT_DEFERRED = 'a position that is not a number was not deferred'
+NOT_UNCHANGED = 'UNCHANGED for a target that is not the position'
+NOT_GUESSED = 'a non-evaluable opening value must be reported as 0.0, never guessed'
+NO_LIVE_PRICE = 'an order that can fill above its limit was valued without a live price'
+BELOW_ITS_FILL = 'an opening order was valued below what it can fill at'
+TIER_NOT_GUESSED = 'a tier notional is never negative, and a non-evaluable one is 0.0, never a guess'
+BARE_LIMIT = 'the tier valued an order with no live price: a bare client limit was trusted'
+BELOW_THE_MARKET = 'the tier valued an order below the live marketable price'
+NO_RATE_NO_SIZE = 'no usable rate must size nothing - and a usable rate must size something'
+WRONG_DIRECTION = 'the amount was converted in the wrong direction (multiplied by the rate)'
+COSTS_MORE = "the shares cost more, in the instrument's currency, than the converted amount"
+
+_CONTRACTED = (resize_plan, opening_valuation, tier_valuation, aggregate_exposure, local_amount,
+               shares_for_base_amount)
+_QUOTED = (9.90, 10.10, 10.00, 9.50)            # bid, ask, last, close
+_DARK = (NAN, NAN, None, None)
+
+# (what is wrong with it, function, arguments, the answer, the clauses that refuse it)
+_A_WRONG_ANSWER = [
+    # --- resize_plan(held, target) ----------------------------------------------------------
+    ('a-fifth-verdict', resize_plan, (100.0, 60.0), ResizePlan('MAYBE', '', 0.0, ''), [FOUR_VERDICTS]),
+    ('a-deferral-that-carries-an-order', resize_plan, (100.0, 150.0),
+     ResizePlan('DEFERRED', 'SELL', 50.0, GROWTH), [ONLY_A_TRIM]),
+    ('a-trim-of-nothing', resize_plan, (100.0, 60.0), ResizePlan('TRIM', 'SELL', 0.0, ''), [ONLY_A_TRIM]),
+    ('a-trim-with-no-side', resize_plan, (100.0, 60.0), ResizePlan('TRIM', 'HOLD', 40.0, ''),
+     [ONLY_A_TRIM, FROM_FLAT]),
+    ('a-deferral-without-a-reason', resize_plan, (100.0, 150.0), ResizePlan('DEFERRED', '', 0.0, ''),
+     [NAMES_ITS_REASON]),
+    ('a-reason-on-what-is-not-a-refusal', resize_plan, (100.0, 100.0),
+     ResizePlan('UNCHANGED', '', 0.0, 'no change'), [NAMES_ITS_REASON]),
+    ('a-trim-with-a-reason', resize_plan, (100.0, 60.0), ResizePlan('TRIM', 'SELL', 40.0, 'because'),
+     [NAMES_ITS_REASON, ONLY_A_TRIM]),
+    ('a-nan-target-deferred-not-refused', resize_plan, (100.0, NAN),
+     ResizePlan('DEFERRED', '', 0.0, GROWTH), [TARGET_NOT_REFUSED]),
+    ('an-infinite-target-traded', resize_plan, (100.0, -INF), ResizePlan('TRIM', 'SELL', INF, ''),
+     [TARGET_NOT_REFUSED, TOO_MUCH, GROWS]),
+    ('a-nan-position-refused-not-deferred', resize_plan, (NAN, 60.0),
+     ResizePlan('REFUSED', '', 0.0, resize_rule.REASON_TARGET), [POSITION_NOT_DEFERRED]),
+    ('unchanged-for-another-target', resize_plan, (100.0, 60.0), ResizePlan('UNCHANGED', '', 0.0, ''),
+     [NOT_UNCHANGED]),
+    ('unchanged-for-an-infinite-position', resize_plan, (-INF, 60.0), ResizePlan('UNCHANGED', '', 0.0, ''),
+     [NOT_UNCHANGED, POSITION_NOT_DEFERRED]),
+    ('a-trim-through-zero', resize_plan, (100.0, -50.0), ResizePlan('TRIM', 'SELL', 150.0, ''),
+     [GROWS, TOO_MUCH]),
+    ('a-trim-on-the-side-that-adds', resize_plan, (100.0, 60.0), ResizePlan('TRIM', 'BUY', 40.0, ''),
+     [FROM_FLAT]),
+    # --- opening_valuation(action, order_type, limit, live, quantity, multiplier) ------------
+    ('a-value-with-no-price-behind-it', opening_valuation, ('SELL', 'MARKET', None, None, 707.0, 1.0),
+     (6999.3, False), [NOT_GUESSED]),
+    ('a-short-valued-at-its-own-limit-with-no-quote', opening_valuation,
+     ('SELL', 'LIMIT', 1.0, None, 400.0, 1.0), (400.0, True), [NO_LIVE_PRICE]),
+    ('a-market-order-valued-at-a-stray-limit', opening_valuation,
+     ('BUY', 'MARKET', 0.01, None, 5000.0, 1.0), (50.0, True), [NO_LIVE_PRICE]),
+    ('a-short-valued-at-its-limit-below-the-market', opening_valuation,
+     ('SELL', 'LIMIT', 1.0, 50.0, 400.0, 1.0), (400.0, True), [BELOW_ITS_FILL]),
+    ('a-buy-limit-valued-without-the-multiplier', opening_valuation,
+     ('BUY', 'LIMIT', 5.0, None, 14.0, 100.0), (70.0, True), [BELOW_ITS_FILL]),
+    # --- tier_valuation(bid, ask, last, close, action, order_type, limit, quantity, multiplier)
+    ('a-negative-notional', tier_valuation, (*_QUOTED, 'BUY', 'MARKET', None, 10.0, 1.0), (-101.0, True),
+     [TIER_NOT_GUESSED, BELOW_THE_MARKET]),
+    ('a-notional-that-is-not-evaluable-and-not-zero', tier_valuation,
+     (*_DARK, 'BUY', 'MARKET', None, 10.0, 1.0), (55.0, False), [TIER_NOT_GUESSED]),
+    ('a-bare-client-limit-with-no-quote', tier_valuation, (*_DARK, 'SELL', 'LIMIT', 1.0, 20.0, 1.0),
+     (20.0, True), [BARE_LIMIT]),
+    ('a-lowball-limit-under-the-bid', tier_valuation, (*_QUOTED, 'SELL', 'LIMIT', 1.0, 20.0, 1.0),
+     (20.0, True), [BELOW_THE_MARKET]),
+    ('a-buy-valued-at-the-bid', tier_valuation, (*_QUOTED, 'BUY', 'MARKET', None, 10.0, 1.0),
+     (99.0, True), [BELOW_THE_MARKET]),
+    ('an-option-valued-without-the-multiplier', tier_valuation,
+     (4.90, 5.10, 5.00, 4.50, 'BUY', 'MARKET', None, 6.0, 100.0), (30.6, True), [BELOW_THE_MARKET]),
+    # --- aggregate_exposure(held, action, quantity, pending, order_value) --------------------
+    ('an-unreadable-position-read-as-flat', aggregate_exposure, (None, 'BUY', 100, 0.0, 1414.0), 1414.0,
+     [MUST_BE_NAN]),
+    ('an-add-judged-on-the-order-less-a-cent', aggregate_exposure, (100, 'BUY', 41, 0.0, 579.74), 579.73,
+     [FEWER_THAN_ITS_OWN]),
+    # --- local_amount(amount, rate) ----------------------------------------------------------
+    ('no-rate-read-as-a-rate-of-one', local_amount, (1420.0, None), 1420.0, [NO_RATE_NO_SIZE]),
+    ('a-zero-rate-read-as-a-rate-of-one', local_amount, (1420.0, 0.0), 1420.0, [NO_RATE_NO_SIZE]),
+    ('a-rate-and-no-amount', local_amount, (1420.0, 1.40), None, [NO_RATE_NO_SIZE]),
+    ('multiplied-by-a-rate-above-one', local_amount, (1420.0, 1.40), 1988.0, [WRONG_DIRECTION]),
+    ('multiplied-by-a-rate-below-one', local_amount, (1420.0, 0.5), 710.0, [WRONG_DIRECTION]),
+    # --- shares_for_base_amount(amount, price, rate, multiplier) -----------------------------
+    ('the-amount-not-converted', shares_for_base_amount, (1420.0, 10.10, 1.40, 1.0), 140, [COSTS_MORE]),
+    ('one-share-too-many', shares_for_base_amount, (1420.0, 10.10, 1.40, 1.0), 101, [COSTS_MORE]),
+    ('the-multiplier-forgotten', shares_for_base_amount, (2900.0, 5.10, 1.40, 100.0), 406, [COSTS_MORE]),
+    ('one-contract-too-many', shares_for_base_amount, (2900.0, 5.10, 1.40, 100.0), 5, [COSTS_MORE]),
+    ('rounded-up-to-one-share', shares_for_base_amount, (14.13, 10.10, 1.40), 1, [COSTS_MORE]),
+    ('no-shares-at-all', shares_for_base_amount, (1420.0, 10.10, 1.40), 0, [COSTS_MORE]),
+]
+
+
+def _postconditions(function):
+    """The ``deal.ensure`` clauses attached to ``function``."""
+    return [contract for contract in deal.introspection.get_contracts(function)
+            if isinstance(contract, deal.introspection.Ensure)]
+
+
+def _refused_by(function, arguments, answer):
+    """The messages of the clauses attached to ``function`` that refuse
+    ``answer`` as what it returned for ``arguments``."""
+    refused = []
+    for clause in _postconditions(function):
+        try:
+            clause.validate(*arguments, result=answer)
+        except deal.PostContractError:
+            refused.append(clause.message)
+    return sorted(refused)
+
+
+@pytest.mark.parametrize(('function', 'arguments', 'answer', 'refused_by'),
+                         [pytest.param(*row[1:], id=f'{row[1].__name__}-{row[0]}') for row in _A_WRONG_ANSWER])
+def test_each_clause_as_it_is_attached_refuses_a_wrong_answer(function, arguments, answer, refused_by):
+    assert refused_by, 'every row is an answer that has to be refused'
+    assert _refused_by(function, arguments, answer) == sorted(refused_by)
+    # ... and it is not the function's own answer, which nothing refuses
+    try:
+        own = function(*arguments)
+    except ValueError:
+        return                      # the function has no answer for these arguments at all
+    assert own != answer
+    assert _refused_by(function, arguments, own) == []
+
+
+def test_every_clause_attached_to_the_kernel_is_shown_an_answer_it_refuses():
+    """The table above is complete, and stays so: a clause that is attached
+    to one of the six functions and refuses no row of it fails here - a new
+    clause needs its row - and so does a row naming a clause that is no
+    longer attached, and a function left with no clause at all."""
+    attached = {(function.__name__, clause.message)
+                for function in _CONTRACTED for clause in _postconditions(function)}
+    shown = {(function.__name__, message)
+             for _, function, _, _, refused_by in _A_WRONG_ANSWER for message in refused_by}
+    assert shown == attached
+    assert {name for name, _ in attached} == {function.__name__ for function in _CONTRACTED}
+
+
+# ===========================================================================
 # What production composes in two steps is shares_for_base_amount
 # ===========================================================================
 #
