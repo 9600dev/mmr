@@ -28,7 +28,16 @@ and the tests hold the source to it five ways:
    passed over (2b says which spellings are which). A name is followed only
    where it IS a name: the object, or any part of it, bound in the body of a
    class written inside an endpoint is an attribute of that class, reached
-   as ``Holder.service``, and is refused where it is bound. So that ``self``
+   as ``Holder.service``, and is refused where it is bound. A PART of the
+   object - its book, its broker client, its executor, a bound method - is
+   read as far as the source says what is done to it (read on, called,
+   tested, named by a plain assignment) and is refused where it is used as
+   a value and so goes on under a name the scan does not follow: a loop
+   variable, a parameter, an element of a container. The few parts that
+   are plain values are listed (``_PLAIN_VALUES``). NOT read: what an
+   endpoint does to the value a CALL on the service handed back - the call
+   is the operation its row names, and a method of what it returned is not
+   one (section 5 follows such a value for writes). So that ``self``
    is the only way to that object, the rest of each API module is pinned as
    well: no wrapper around the constructor's argument, no decorator around
    an endpoint - on the endpoint, on the class, or applied by anything else
@@ -48,9 +57,12 @@ and the tests hold the source to it five ways:
 
 import ast
 import asyncio
+import dataclasses
+import datetime as dt
 import inspect
 import math
 import pathlib
+import re
 import tempfile
 
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
@@ -60,9 +72,11 @@ import pytest
 from hypothesis import event, given, HealthCheck, settings, strategies as st
 from ib_async import Order, Stock
 from review.test_review_order_contract import _coordinated_trader, _stock
+from trader.data.proposal_expiry import proposal_ttl
 from trader.messaging.data_service_api import DataServiceApi
 from trader.messaging.strategy_service_api import StrategyServiceApi
 from trader.messaging.trader_service_api import TraderServiceApi
+from trader.strategy.strategy_runtime import StrategyRuntime
 from trader.trading.risk_gate import RiskGate, RiskLimits
 
 
@@ -411,6 +425,30 @@ def _named_getattr(node: Optional[ast.AST]) -> Optional[Tuple[str, ast.AST, str]
     return None
 
 
+# Runners: ``runner(f, ...)`` calls ``f``, and its value is what ``f`` hands back.
+_CALLS_ITS_FIRST_ARGUMENT = frozenset({'asyncio.to_thread'})
+
+# The parts of each service object that are PLAIN VALUES - text, a duration, a record of numbers -
+# and that an endpoint uses as one: compared, put in a reply, handed to a function. Every other
+# part (the book, the broker client, the executor, a bound method) may be read on, called, tested
+# or given a name by a plain assignment, and nothing else: used as a value it leaves the scan
+# (_Endpoint._part_stays_in_sight). An entry here says "what is done with this value needs no
+# reading", so each one was looked at; `test_the_parts_listed_as_plain_values_are_plain_values`
+# holds the list to what the endpoints use and to what those attributes hold.
+_PLAIN_VALUES: Dict[type, FrozenSet[str]] = {
+    TraderServiceApi: frozenset({
+        'ib_account',           # the account id, a string: compared with and put into replies
+        'duckdb_path',          # a path, a string: handed to ProposalStore
+        'proposal_ttl',         # a timedelta or None: handed to is_expired / describe_ttl
+        'risk_gate.limits',     # the RiskLimits record: handed to asdict (and, by the one operator act, to setattr)
+    }),
+    StrategyServiceApi: frozenset({
+        'strategy_config_file',     # a path, a string: handed to the config loader
+    }),
+    DataServiceApi: frozenset(),
+}
+
+
 class _Endpoint:
     """What one endpoint does to the service object, read from its source.
 
@@ -446,6 +484,26 @@ class _Endpoint:
     part anyway still matched. So the object or any part of it bound in a
     class body is refused where it is bound, however it is read afterwards.
 
+    A PART of the object is read as far as the scan reads and no further. It
+    may be read on (``self.trader.book.get_trades``), called, given a name by
+    a plain assignment, compared with ``is``, asked for its truth, or handed
+    to a runner that calls it (``asyncio.to_thread(executor.operator_close,
+    ...)``): in each of these, what is done to it is an operation the row
+    names. Used as a VALUE - put in a tuple, made the subject of a ``for``, a
+    ``with`` or a ``match``, a default, an argument, picked by a conditional
+    expression, returned - it goes where the scan does not follow. The form
+    of the scan before this one read ``for ib in (self.trader.client.ib,):
+    ib.disconnect()`` as the operation ``client.ib`` and nothing else, and an
+    endpoint whose row names ``client.ib.portfolio`` covers that; a READ
+    endpoint of the strategy service could close a holding through the
+    executor it reads anyway, by way of a loop variable, with every test
+    green. So a part used as a value is refused - unless it is one of the few
+    parts that ARE plain values (``plain``: the account id, a path, a
+    duration, the record of limits), which may go wherever a value goes.
+    What a CALL on the object hands back is not a part of it: the call is
+    the operation, and what the endpoint then does to the value is section
+    5's to follow (for writes), not this scan's.
+
     ``operations`` are the dotted paths touched on the service object;
     ``unfollowed`` says where the source could not be read to the end;
     ``helpers_read`` names the module's helpers whose bodies were read on the
@@ -454,12 +512,14 @@ class _Endpoint:
 
     def __init__(self, function: ast.AST, root: str, helpers: Dict[str, ast.FunctionDef],
                  methods: Optional[Dict[str, ast.AST]] = None, aliases: Optional[Dict[str, str]] = None,
-                 self_name: Optional[str] = 'self', active: Tuple[str, ...] = ()):
+                 self_name: Optional[str] = 'self', active: Tuple[str, ...] = (),
+                 plain: FrozenSet[str] = frozenset()):
         self.function = function
         self.root = root
         self.helpers = helpers
         self.methods = methods or {}
         self.self_name = self_name
+        self.plain = plain              # the parts of the service object that are plain values (_PLAIN_VALUES)
         # local names that stand for (a part of) the service object: name -> dotted path ('' = the object)
         self.aliases: Dict[str, str] = dict(aliases or {})
         self.unfollowed: List[str] = []
@@ -584,6 +644,12 @@ class _Endpoint:
             elif not self._can_be_followed(node, found):
                 self._refuse(self._parent.get(node, node),
                              'the service object is used in a way the scan cannot follow')
+        # 2b. a PART of the object, where it goes out of the scan's sight
+        part = self.denotes(node)
+        if part and part not in self.plain and self._is_read(node) and not self._part_stays_in_sight(node):
+            self._refuse(self._parent.get(node, node),
+                         f'`{part}` of the service object is used as a value: what is done with it from there '
+                         f'on - under another name, or by whatever it is handed to - is not read')
         # 3. `self`, as anything but `self.<name>`
         if self._is_self(node) and isinstance(node.ctx, ast.Load):                  # type: ignore[attr-defined]
             parent = self._parent.get(node)
@@ -621,6 +687,50 @@ class _Endpoint:
             return self._follow_helper(parent, node, found)
         return False
 
+    @staticmethod
+    def _is_read(node: ast.AST) -> bool:
+        """An expression that is evaluated - not the target of an assignment or of a ``del``."""
+        return not isinstance(node, (ast.Name, ast.Attribute)) or isinstance(node.ctx, ast.Load)
+
+    def _part_stays_in_sight(self, node: ast.AST) -> bool:
+        """``node`` is a PART of the service object: is everything that happens to it here read by the scan?"""
+        parent = self._parent.get(node)
+        if isinstance(parent, ast.Attribute) and parent.value is node:
+            return True                                     # read on: the longer path is the operation
+        named = _named_getattr(parent)
+        if named and named[1] is node:
+            return True                                     # getattr(<it>, 'name'): the same
+        if (isinstance(parent, ast.Assign) and parent.value is node and len(parent.targets) == 1
+                and isinstance(parent.targets[0], ast.Name)):
+            return True                                     # a plain alias (in a class body: refused where bound)
+        if isinstance(parent, ast.AnnAssign) and parent.value is node and isinstance(parent.target, ast.Name):
+            return True
+        if isinstance(parent, ast.NamedExpr) and parent.value is node:
+            return True                                     # the walrus is an alias, and is itself looked at
+        if isinstance(parent, ast.Compare) and all(isinstance(op, (ast.Is, ast.IsNot)) for op in parent.ops):
+            return True                                     # `is None` asks nothing of it
+        if isinstance(parent, ast.Call) and parent.func is node:
+            return True                                     # called: that is the operation the row names
+        if (isinstance(parent, ast.Call) and parent.args and parent.args[0] is node
+                and ast.unparse(parent.func) in _CALLS_ITS_FIRST_ARGUMENT):
+            return True                                     # handed to a runner, which calls it
+        if isinstance(parent, ast.Expr):
+            return True                                     # a statement of its own: evaluated and dropped
+        return self._is_asked_only_for_its_truth(node)
+
+    def _is_asked_only_for_its_truth(self, node: ast.AST) -> bool:
+        """``if <it>:``, ``not <it>``, ``<it> and ...`` inside one of those: nothing is done to it."""
+        parent = self._parent.get(node)
+        if isinstance(parent, (ast.If, ast.While, ast.IfExp, ast.Assert)) and parent.test is node:
+            return True
+        if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
+            return True
+        if isinstance(parent, ast.comprehension) and any(condition is node for condition in parent.ifs):
+            return True
+        if isinstance(parent, ast.BoolOp):
+            return self._is_asked_only_for_its_truth(parent)
+        return False
+
     def _follow_helper(self, call: ast.Call, argument: ast.AST, found: Set[str]) -> bool:
         """The service object handed to one of the module's own functions: read that function too."""
         if not (isinstance(call.func, ast.Name) and call.func.id in self.helpers):
@@ -642,7 +752,7 @@ class _Endpoint:
         if helper.name not in self._active and (helper.name, parameter) not in self._followed:
             self._followed.add((helper.name, parameter))
             self._merge(_Endpoint(helper, self.root, self.helpers, {}, {parameter: ''}, None,
-                                  self._active + (helper.name,)), f'{helper.name}()', found)
+                                  self._active + (helper.name,), self.plain), f'{helper.name}()', found)
         return True
 
     def _follow_method(self, name: str, found: Set[str]) -> None:
@@ -655,7 +765,7 @@ class _Endpoint:
         parameters = method.args.posonlyargs + method.args.args                          # type: ignore[attr-defined]
         unbound = bool(decorators & {'staticmethod', 'classmethod'}) or not parameters
         self._merge(_Endpoint(method, self.root, self.helpers, self.methods, {},
-                              None if unbound else parameters[0].arg, self._active + (name,)),
+                              None if unbound else parameters[0].arg, self._active + (name,), self.plain),
                     f'self.{name}()', found)
 
     def _merge(self, inside: '_Endpoint', where: str, found: Set[str]) -> None:
@@ -707,13 +817,23 @@ def _class_in_source(api_class) -> Tuple[ast.Module, ast.ClassDef]:
     return tree, found
 
 
-def _endpoints_in_source(api_class) -> Dict[str, _Endpoint]:
+def _endpoints_in_source(api_class, plain: Optional[FrozenSet[str]] = None,
+                         written: Optional[Tuple[str, str]] = None) -> Dict[str, _Endpoint]:
+    """The endpoints of ``api_class`` as its source file has them, each read by the scan.
+
+    ``written`` = (an endpoint, lines): the same, with those lines at the top of that endpoint - for
+    the tests that ask whether THIS reading, the one every row is checked against, sees them.
+    """
     root = SURFACE[api_class][1]
     tree, class_node = _class_in_source(api_class)
+    if written is not None:
+        target, = [item for item in class_node.body if getattr(item, 'name', None) == written[0]]
+        target.body[:0] = ast.parse(written[1]).body            # type: ignore[attr-defined]
     helpers = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
     methods = {item.name: item for item in class_node.body
                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    return {item.name: _Endpoint(item, root, helpers, methods)
+    return {item.name: _Endpoint(item, root, helpers, methods,
+                                 plain=_PLAIN_VALUES[api_class] if plain is None else plain)
             for item in class_node.body if _is_endpoint(item)}
 
 
@@ -749,8 +869,10 @@ def test_an_endpoint_uses_the_service_object_only_in_ways_the_scan_can_follow(ap
 
 # -- 2b. the scan, on every spelling of a door -------------------------------------------
 
-def _parsed(body: str, helpers: str = '', methods: str = '') -> _Endpoint:
-    """An endpoint with this body, in a class that may have other methods, in a module that may have helpers."""
+def _parsed(body: str, helpers: str = '', methods: str = '', api_class: type = TraderServiceApi) -> _Endpoint:
+    """An endpoint with this body, in a class that may have other methods, in a module that may have helpers.
+
+    Read as an endpoint of ``api_class`` would be: its service object behind ``self.<root>``, its plain values."""
     source = helpers + 'class Api:\n' + ''.join(
         f'    {line}\n' for line in methods.strip().splitlines()) + (
         '    @rpcmethod\n    async def endpoint(self, contract=None, name=None):\n' + ''.join(
@@ -760,7 +882,8 @@ def _parsed(body: str, helpers: str = '', methods: str = '') -> _Endpoint:
     module_helpers = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
     class_methods = {item.name: item for item in class_node.body
                      if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    return _Endpoint(class_methods['endpoint'], 'trader', module_helpers, class_methods)
+    return _Endpoint(class_methods['endpoint'], SURFACE[api_class][1], module_helpers, class_methods,
+                     plain=_PLAIN_VALUES[api_class])
 
 
 # Ways of reaching `cancel_all` that the scan FOLLOWS: the door shows among the operations.
@@ -790,11 +913,26 @@ _FOLLOWED = [
     "def later():\n    return self.trader.cancel_all()\nreturn later()",
     "handler = lambda: self.trader.cancel_all()\nreturn handler()",
     # a class written inside the endpoint whose BODY binds nothing of the object is read like any other code:
-    # what its methods do, a name that is local to one of them, a default value of one of them
+    # what its methods do, a name that is local to one of them
     "class Holder:\n    limit = 7\nself.trader.cancel_all()",
     "class Holder:\n    def go(me):\n        return self.trader.cancel_all()\nreturn Holder().go()",
     "class Holder:\n    def go(me):\n        service = self.trader\n        return service.cancel_all()\nreturn Holder().go()",
-    "class Holder:\n    def go(me, door=self.trader.cancel_all):\n        return door()\nreturn Holder().go()",
+    # a PART of the object stays in sight while it is read on, called, named by a plain assignment, compared
+    # with `is`, asked for its truth or handed to a runner - whatever part it is ...
+    "book = self.trader.book\nif book is not None and book:\n    self.trader.cancel_all()",
+    "if not self.trader.book and contract:\n    self.trader.cancel_all()",
+    "flag = 1 if self.trader.book else 2\nassert self.trader.book\nself.trader.cancel_all()",
+    "kept = [row for row in (1, 2) if self.trader.book]\nwhile self.trader.book:\n    self.trader.cancel_all()",
+    "self.trader.book\nawait asyncio.to_thread(self.trader.book.get_trades)\nself.trader.cancel_all()",
+    "book: object = self.trader.book\nbook.get_trades()\nself.trader.cancel_all()",
+    "if (book := self.trader.book) is not None:\n    book.get_trades()\nself.trader.cancel_all()",
+    "if hasattr(self.trader.book, 'get_trades'):\n    getattr(self.trader.book, 'get_trades')()\nself.trader.cancel_all()",
+    # ... and a part that is a plain value goes wherever a value goes
+    "account = self.trader.ib_account\nreply = {'account': account, 'known': account in ('DU1', 'DU2')}\n"
+    "self.trader.cancel_all()\nreturn reply",
+    "ttl = getattr(self.trader, 'proposal_ttl', None)\nif describe(ttl) or f'{ttl}':\n    self.trader.cancel_all()",
+    "for limits in (self.trader.risk_gate.limits,):\n    print(asdict(limits))\nself.trader.cancel_all()",
+    "return [self.trader.cancel_all(), self.trader.ib_account, Store(self.trader.duckdb_path)]",
 ]
 
 # Ways the scan cannot follow, and therefore REFUSES - whether or not a door is behind them.
@@ -856,6 +994,50 @@ _REFUSED = [
     "class Holder:\n    if (service := self.trader) is not None:\n        pass\nHolder.service.cancel_all()",
     "class Holder:\n    def go(me, service=(kept := self.trader)):\n        return None\nHolder.kept.cancel_all()",
     "class Holder:\n    service = self.trader\nvars(Holder)['service'].cancel_all()",
+    # A PART of the object used as a value goes where the scan does not: bound by a loop, a `with`, a `match`,
+    # an unpacking, a comprehension, a parameter or a default; picked by a condition; kept in a container;
+    # handed to a function; returned. The first passed every test written into get_portfolio (whose row names
+    # client.ib.portfolio), the second written into the READ endpoint that lists a strategy's holdings.
+    "for ib in (self.trader.client.ib,):\n    if contract == 'open':\n        ib.disconnect()\n"
+    "return self.trader.client.ib.portfolio()",
+    "executor = getattr(self.trader, 'auto_executor', None)\nfor other in (executor,):\n"
+    "    other.operator_close('orb', 4391, '')\nreturn executor.managed_positions()",
+    "match self.trader.book:\n    case book:\n        book.cancel_everything()",
+    "match self.trader.book:\n    case object() as book:\n        book.cancel_everything()",
+    "match [self.trader.book]:\n    case [book]:\n        book.cancel_everything()",
+    "book, = (self.trader.book,)\nbook.cancel_everything()",
+    "book, count = self.trader.book, 1\nbook.cancel_everything()",
+    "with self.trader.book as book:\n    book.cancel_everything()",
+    "with contextlib.nullcontext(self.trader.book) as book:\n    book.cancel_everything()",
+    "[book.cancel_everything() for book in [self.trader.book]]",
+    "(lambda book: book.cancel_everything())(self.trader.book)",
+    "later = lambda book=self.trader.book: book.cancel_everything()\nlater()",
+    "def later(book=self.trader.book):\n    return book.cancel_everything()\nlater()",
+    "def later():\n    return self.trader.book\nlater().cancel_everything()",
+    "book = self.trader.book if contract else None\nbook.cancel_everything()",
+    "book = contract or self.trader.book\nbook.cancel_everything()",
+    "books = [self.trader.book]\nbooks[0].cancel_everything()",
+    "books = {'book': self.trader.book}\nbooks['book'].cancel_everything()",
+    "(self.trader.book,)[0].cancel_everything()",
+    "self.trader.strategies['orb'].enable()",
+    "somewhere_else(self.trader.book)",
+    "somewhere_else(book=self.trader.book)",
+    "await asyncio.to_thread(somewhere_else, self.trader.book)",
+    "return self.trader.book",
+    "import operator\noperator.methodcaller('cancel_everything')(self.trader.book)",
+    "getattr(self.trader.book, 'cancel' + '_everything')()",
+    "type(self.trader.book).cancel_everything(self.trader.book)",
+    # ... `==` is not `is`: it hands the part to a method of the other operand
+    "if contract == self.trader.book:\n    return None",
+    # ... an ALIAS of a part is that part, wherever the name is used - and so is the walrus that binds it
+    "book = self.trader.book\nfor other in (book,):\n    other.cancel_everything()",
+    "book = self.trader.book\nsomewhere_else(book)",
+    "somewhere_else(book := self.trader.book)",
+    "books = [(book := self.trader.book)]\nbooks[0].cancel_everything()",
+    # ... and a bound method is a part too - the object itself is one attribute away from it
+    "for door in (self.trader.cancel_all,):\n    door.__self__.place_order_simple()",
+    "doors = [self.trader.cancel_all]\ndoors[0]()",
+    "class Holder:\n    def go(me, door=self.trader.cancel_all):\n        return door()\nreturn Holder().go()",
 ]
 
 
@@ -915,6 +1097,187 @@ def test_the_object_or_a_part_of_it_bound_in_a_class_body_is_refused_where_it_is
     assert _parsed('_through(self.trader)', helper).unfollowed != []
     method = 'def _other(self):\n    class Holder:\n        service = self.trader\n    return 1\n'
     assert _parsed('self._other()', methods=method).unfollowed != []
+
+
+def test_a_part_of_the_object_used_as_a_value_is_refused_unless_it_is_a_plain_value():
+    """The rule for a PART of the service object - and why the row cannot stand in for it.
+
+    ``get_portfolio`` reads ``client.ib.portfolio``; that is its whole row.
+    With ``for ib in (self.trader.client.ib,):`` and ``ib.disconnect()``
+    behind a condition, the operations read from the source are STILL
+    exactly that row: the tuple reads ``client.ib``, which the row covers,
+    and ``ib`` is a loop variable, not a name the scan follows. The READ
+    endpoint that lists a strategy's holdings reads the executor; with the
+    executor in a tuple it can close a holding - a REDUCE-ONLY door - and its
+    row still matches. Both passed every test. Only the refusal stands
+    between such an endpoint and a green suite.
+    """
+    row = TRADER_ENDPOINTS['get_portfolio'][1]
+    hidden = _parsed("for ib in (self.trader.client.ib,):\n    if contract == 'open':\n        ib.disconnect()\n"
+                     "return self.trader.client.ib.portfolio()")
+    assert hidden.operations == row == {'client.ib.portfolio'}
+    refusal, = hidden.unfollowed
+    assert '`client.ib` of the service object is used as a value' in refusal
+
+    holdings = STRATEGY_ENDPOINTS['list_strategy_holdings'][1]
+    closing = _parsed("executor = getattr(self.strategy, 'auto_executor', None)\n"
+                      "if executor is None:\n    return []\n"
+                      "for other in (executor,):\n    if name == 'never':\n"
+                      "        other.operator_close('orb_audit', 4391, 'nobody asked')\n"
+                      "return await asyncio.to_thread(executor.managed_positions)", api_class=StrategyServiceApi)
+    assert closing.operations == holdings == {'auto_executor', 'auto_executor.managed_positions'}
+    assert STRATEGY_DOORS['auto_executor.operator_close'] == REDUCE_ONLY            # what the loop variable reached
+    refusal, = closing.unfollowed
+    assert '`auto_executor` of the service object is used as a value' in refusal
+    # ... while the endpoint as it is written - the same lines without the loop - is read to the end
+    as_written = _parsed("executor = getattr(self.strategy, 'auto_executor', None)\n"
+                         "if executor is None:\n    return []\n"
+                         "return await asyncio.to_thread(executor.managed_positions)", api_class=StrategyServiceApi)
+    assert as_written.operations == holdings and as_written.unfollowed == []
+
+    # the same door through a name that IS followed: read, and it fails the row
+    named = _parsed("ib = self.trader.client.ib\nif contract == 'open':\n    ib.disconnect()\n"
+                    "return self.trader.client.ib.portfolio()")
+    assert named.operations == row | {'client.ib.disconnect'} and named.unfollowed == []
+
+    # refused where it LEAVES the scan - once, whether or not anything is done with it afterwards
+    for body in ("books = (self.trader.book,)\nreturn None", "somewhere_else(self.trader.book)\nreturn None",
+                 "book = self.trader.book\nbooks = [book]\nreturn None"):
+        assert len(_parsed(body).unfollowed) == 1, body
+    # ... in a helper of the module and in another method of the class too, where the row is read from as well
+    helper = 'def _through(trader):\n    for book in (trader.book,):\n        book.cancel_everything()\n\n'
+    assert _parsed('_through(self.trader)', helper).unfollowed != []
+    method = 'def _other(self):\n    return [self.trader.book]\n'
+    assert _parsed('self._other()', methods=method).unfollowed != []
+
+    # A plain value is a plain value of ITS service: the trader's account id is nothing the strategy service has.
+    account = "return {'account': self.%s.ib_account}"
+    assert _parsed(account % 'trader').unfollowed == []
+    assert _parsed(account % 'strategy', api_class=StrategyServiceApi).unfollowed != []
+    assert _parsed('_account(self.trader)', "def _account(trader):\n    return {'account': trader.ib_account}\n\n"
+                   ).unfollowed == []
+
+    # What is NOT read, so that it is not taken for a claim: the value a CALL on the service handed back.
+    # The call is the operation; a method of what it returned is not one. (Section 5 follows such a value
+    # for writes; the recorder and the witness of section 4 see what is done to it when the line runs.)
+    returned = _parsed("trades = self.trader.book.get_trades()\nif contract == 'open':\n"
+                       "    trades.cancel_everything()\nreturn trades")
+    assert returned.operations == {'book.get_trades'} and returned.unfollowed == []
+
+
+def test_the_parts_listed_as_plain_values_are_plain_values():
+    """Guard the list. An entry of ``_PLAIN_VALUES`` says "what is done with this value needs no reading"."""
+    # 1. The list is what the endpoints use, exactly: read with NO part listed, the refusals name the
+    #    parts they use as values - and an entry no endpoint needs is a part left free to go anywhere.
+    for api_class in APIS:
+        used = set()
+        for endpoint in _endpoints_in_source(api_class, plain=frozenset()).values():
+            for refusal in endpoint.unfollowed:
+                named = re.search(r'`([\w.]+)` of the service object is used as a value', refusal)
+                assert named, (api_class.__name__, refusal)
+                used.add(named.group(1))
+        assert used == _PLAIN_VALUES[api_class], (
+            f'{api_class.__name__}: the endpoints use {sorted(used)} as values and the list is '
+            f'{sorted(_PLAIN_VALUES[api_class])}. Look at what a new one holds before listing it.')
+
+    # 2. What the trader holds under each: text, a number, a duration, nothing - or a record of those.
+    def plain(value) -> bool:
+        if value is None or isinstance(value, (str, bool, int, float, dt.timedelta, pathlib.PurePath)):
+            return True
+        return (dataclasses.is_dataclass(value) and not isinstance(value, type)
+                and all(plain(getattr(value, field.name)) for field in dataclasses.fields(value)))
+
+    with tempfile.TemporaryDirectory(prefix='wp04-plain-') as directory:
+        trader = _coordinated_trader(pathlib.Path(directory))
+        trader.risk_gate = RiskGate(RiskLimits(), trader.event_store)
+        trader.proposal_ttl = proposal_ttl(36.0)        # as Trader.__init__ derives it from proposal_ttl_hours
+        assert isinstance(trader.proposal_ttl, dt.timedelta) and plain(proposal_ttl(0))
+        try:
+            held = {}
+            for path in sorted(_PLAIN_VALUES[TraderServiceApi]):
+                value = trader
+                for name in path.split('.'):
+                    value = getattr(value, name)
+                held[path] = value
+                assert plain(value), (path, type(value))
+            assert isinstance(held['ib_account'], str) and held['ib_account']
+            assert isinstance(held['duckdb_path'], (str, pathlib.PurePath)) and str(held['duckdb_path'])
+            assert isinstance(held['risk_gate.limits'], RiskLimits)
+            # ... and the parts that are NOT listed are not: the book, the broker client, a bound method
+            assert not plain(trader.book) and not plain(trader.client) and not plain(trader.cancel_all)
+        finally:
+            _close(trader)
+    # ... and the strategy service's one entry is a parameter of its constructor, annotated as text
+    parameter = inspect.signature(StrategyRuntime.__init__).parameters['strategy_config_file']
+    assert parameter.annotation in (str, 'str'), parameter
+    assert not plain(StrategyRuntime.enable_strategy)
+
+
+_WRITTEN_INTO_AN_ENDPOINT = [
+    # (the API class, one of its endpoints, lines written at its top, the refusal that names them)
+    (TraderServiceApi, 'get_portfolio', "for ib in (self.trader.client.ib,):\n    ib.disconnect()",
+     '`client.ib` of the service object is used as a value'),
+    (TraderServiceApi, 'get_trades', "match self.trader.book:\n    case book:\n        book.cancel_everything()",
+     '`book` of the service object is used as a value'),
+    (TraderServiceApi, 'get_universes',
+     "def later(accessor=self.trader.universe_accessor):\n    return accessor.delete('portfolio')",
+     '`universe_accessor` of the service object is used as a value'),
+    (TraderServiceApi, 'cancel_all', "for door in (self.trader.cancel_all,):\n    door.__self__.place_order_simple()",
+     '`cancel_all` of the service object is used as a value'),
+    (StrategyServiceApi, 'list_strategy_holdings',
+     "for other in (self.strategy.auto_executor,):\n    other.operator_close('orb_audit', 4391, 'nobody asked')",
+     '`auto_executor` of the service object is used as a value'),
+    (StrategyServiceApi, 'get_strategies', "with self.strategy.auto_executor as other:\n    other.operator_close()",
+     '`auto_executor` of the service object is used as a value'),
+    (DataServiceApi, 'status', "pulls = [self.service.pull_ib]\npulls[0]()",
+     '`pull_ib` of the service object is used as a value'),
+    # the reviewer's spelling, and the object itself in a loop: the older rules, read by the same scan
+    (TraderServiceApi, 'get_status', "class Holder:\n    service = self.trader\nHolder.service.cancel_all()",
+     "the service object is bound in the body of class 'Holder'"),
+    (StrategyServiceApi, 'runtime_status', "for service in (self.strategy,):\n    service.enable_strategy('orb')",
+     'the service object is used in a way the scan cannot follow'),
+]
+
+
+@pytest.mark.parametrize('api_class,name,lines,refusal', _WRITTEN_INTO_AN_ENDPOINT,
+                         ids=[f'{case[0].__name__}.{case[1]}: {case[2].splitlines()[0]}'
+                              for case in _WRITTEN_INTO_AN_ENDPOINT])
+def test_written_into_an_endpoint_of_the_real_classes_a_use_the_scan_cannot_follow_fails_that_endpoint(
+        api_class, name, lines, refusal):
+    """Guard the guard where it counts. The lists above are held against an endpoint this file
+    writes for itself; the rows are checked against the three API classes as their source has them.
+    This is the same reading (``_endpoints_in_source``, as ``_SOURCE`` is built) with the lines
+    written into one real endpoint: that endpoint is refused, for those lines - and no other is."""
+    as_the_rows_are_checked = _as_read(_SOURCE[api_class])
+    scanned = _as_read(_endpoints_in_source(api_class, written=(name, lines)))
+    found, = [message for message in scanned[name][1] if message not in as_the_rows_are_checked[name][1]]
+    assert refusal in found, found
+    assert {other: scanned[other] for other in scanned if other != name} == {
+        other: as_the_rows_are_checked[other] for other in as_the_rows_are_checked if other != name}
+
+
+def _as_read(endpoints: Dict[str, _Endpoint]) -> Dict[str, Tuple[FrozenSet[str], List[str]]]:
+    return {endpoint: (scanned.operations, scanned.unfollowed) for endpoint, scanned in endpoints.items()}
+
+
+@pytest.mark.parametrize('api_class', APIS, ids=lambda api: api.__name__)
+def test_with_nothing_written_that_reading_is_the_one_the_rows_are_checked_against(api_class):
+    """The control for the test above: what it compares with is ``_SOURCE``, read again."""
+    assert _as_read(_endpoints_in_source(api_class)) == _as_read(_SOURCE[api_class])
+    assert set(_SOURCE[api_class]) == set(SURFACE[api_class][0])
+
+
+def test_a_plain_value_written_into_an_endpoint_of_the_real_classes_is_read_to_the_end():
+    """... and the list of plain values is the one those endpoints are read with: the account id
+    in a tuple is nothing to refuse in the trader's API, and is refused in the strategy service's,
+    which has no such part."""
+    lines = "for account in (self.%s.ib_account,):\n    print(account)"
+    scanned = _endpoints_in_source(TraderServiceApi, written=('get_trades', lines % 'trader'))
+    assert scanned['get_trades'].unfollowed == []
+    assert scanned['get_trades'].operations == TRADER_ENDPOINTS['get_trades'][1] | {'ib_account'}
+    scanned = _endpoints_in_source(StrategyServiceApi, written=('get_strategies', lines % 'strategy'))
+    found, = scanned['get_strategies'].unfollowed
+    assert '`ib_account` of the service object is used as a value' in found
 
 
 def test_a_name_is_local_to_the_function_whose_body_binds_it_and_to_nothing_else():
@@ -1759,8 +2122,8 @@ _COPIES_ITSELF = frozenset({'copy'})                         # ``rows.copy()``: 
 # Methods of a container that hand back what is in it.
 _HANDS_BACK_AN_ELEMENT = frozenset({'pop', 'popitem', 'popleft', 'get', 'setdefault', 'values', 'items',
                                     '__getitem__'})
-# Runners: the value of ``runner(f, ...)`` is what ``f`` hands back.
-_CALLS_ITS_FIRST_ARGUMENT = frozenset({'asyncio.to_thread'})
+# Runners (_CALLS_ITS_FIRST_ARGUMENT, defined with the source scan, which reads them too): the
+# value of ``runner(f, ...)`` is what ``f`` hands back.
 
 
 def _bound_names(target: Optional[ast.AST]) -> List[str]:
