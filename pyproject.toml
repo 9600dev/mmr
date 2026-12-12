@@ -917,4 +917,16 @@ pytest_add_cli_args_test_selection = [
     # sandbox), and not the Trader glue.
     "tests/test_gateway_recovery_cases.py",
     "tests/invariants/test_gateway_recovery.py",
+    # U26 (BUG-01, 2026-12-12): gate_valuation.direct_opening_valuation - what
+    # the direct order path hands the concentration check - with the two
+    # clauses of its contract and its walk of the quote. The table, the
+    # function against the two figures it combines (each written out in the
+    # test file, independently of the module), and every clause against the
+    # wrong answer it names. NOT tests/test_direct_path_valuation_rule.py nor
+    # tests/test_order_owner_bucket.py (BUG-26): like the five through-the-
+    # stack files of WP-03 above, their subject is the call sites in
+    # trading_runtime.py and executioner.py, outside only_mutate, and each of
+    # their several hundred placements would be re-run for every mutant of
+    # every kernel function an order touches.
+    "tests/test_direct_opening_valuation.py",
 ]

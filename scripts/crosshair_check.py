@@ -345,6 +345,25 @@ TARGETS = [
     ("trader.trading.gateway_recovery.effective_policy", 10),
     ("trader.trading.gateway_recovery.watchdog_step", 10),
     ("trader.trading.gateway_recovery.watchdog_gate", 10),
+    # U26 (BUG-01): what the direct order path hands the concentration check -
+    # the larger of its old figure and opening_valuation's, and nothing where
+    # either has none. KNOW WHAT THIS ENTRY COVERS. Thirteen wrong bodies were
+    # seeded one at a time and searched at this budget (20 s a condition).
+    # Eleven are reported NOT-CLEAN: the old figure alone (the defect), the
+    # rule alone, the smaller of the two, the close tried before the last
+    # trade, the multiplier or the abs() dropped from the old figure, an
+    # unevaluable rule taken as zero, the finiteness guard removed, the
+    # caller's limit asked of the rule in place of the built order's, a
+    # missing old figure taken as nothing to compare, a guess reported beside
+    # "not evaluable". Two are reported clean. A walk of the quote that SKIPS
+    # the last trade has a counterexample (the side unset, a last trade above
+    # the close, a usable limit below both) and it is not found in the budget.
+    # A walk that reads the marketable side ONLY has none: it is only ever too
+    # cautious ("not evaluable"), and the contract states the harm - never
+    # below either figure - not the exact value. Those two, and any body that
+    # over-values, are held by tests/test_direct_opening_valuation.py, which
+    # fails for each of the thirteen.
+    "trader.trading.gate_valuation.direct_opening_valuation",
 ]
 
 
