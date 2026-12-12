@@ -77,6 +77,9 @@ second group of each blocking type is drawn, and the pinned examples include
 the books that only this sum decides: where the exit is cut, where the
 owner's orders give way, where nothing is free, and what is counted again
 once they have given way.
+A book drawn order by order seldom holds two such groups with the exit at
+the size their sum decides, so property 1a states the same clauses over
+books that always do.
 
 Two parts of the statement do not hold today and are stated as strict
 xfails, each with its pinned counterexamples:
@@ -907,6 +910,77 @@ def test_an_exit_never_oversells_never_cancels_anothers_order_and_is_never_lost_
     else:
         assert outcome.placed == [] and outcome.cancelled == [], what
         assert outcome.refusal is not None and 'DEFERRED' in outcome.refusal and 'UNKNOWN' not in outcome.refusal, what
+
+
+# ---------------------------------------------------------------------------
+# 1a. The same clauses, where SEPARATE one-cancels-all groups hold the shares
+# ---------------------------------------------------------------------------
+# A book drawn order by order holds two separate blocking groups of ONE type
+# roughly one time in fifteen, and the exit is then seldom at the size their
+# sum decides: in seven of forty runs measured (2026-12-12, 300 books each)
+# not one book of property 1 told the sum of two such groups from the larger
+# of them. In the books below the groups are always there, and the exit is
+# where the sums decide in three books of four.
+
+# The groups a book is spread over. Its first two competing orders are legs
+# of the first two, which are two separate BLOCKING groups: two that cancel,
+# two that reduce, or one of each. The rest of the book is spread over all of
+# them: a third blocking group, a group that does not block, no group at all.
+# Where two groups are of one type their names differ by a trailing character.
+_GROUPINGS = (
+    (('exit-1', 1), ('exit-12', 1)),
+    (('exit-1', 2), ('exit-12', 2)),
+    (('exit-1', 1), ('exit-2', 2)),
+    (('exit-1', 1), ('exit-12', 1), ('exit-2', 2)),
+    (('exit-1', 2), ('exit-12', 2), ('exit-3', 3)),
+    (('exit-1', 1), ('exit-12', 1), None),
+    (('exit-2', 2), ('exit-1', 1), None),
+)
+
+
+@st.composite
+def _cases_in_separate_groups(draw):
+    """A book of two to four competing orders of which the first two are legs
+    of two SEPARATE blocking groups and the others legs of any group of that
+    book -- with the exit (and half the time the unconfirmed claim), in three
+    books of four, at a size where the sums decide."""
+    case = draw(_cases(competitors=(2, 2, 3, 3, 4)))
+    grouping = draw(st.sampled_from(_GROUPINGS))
+    book, legs = [], 0
+    for order in case.book:
+        if order.competes:
+            oca = grouping[legs] if legs < 2 else draw(st.sampled_from(grouping))
+            legs += 1
+        else:
+            # A leg of one of the same groups that is on the other side, on
+            # another instrument, in another account or ended holds nothing here.
+            oca = draw(st.sampled_from(grouping + (order.oca,)))
+        book.append(replace(order, oca=oca))
+    case = replace(case, book=tuple(book))
+    return draw(_sized_where_it_is_decided(case)) if draw(st.sampled_from((True, True, True, False))) else case
+
+
+@settings(max_examples=100, **_SETTINGS)
+@given(case=_cases_in_separate_groups())
+def test_separate_one_cancels_all_groups_hold_the_sum_of_what_each_of_them_can_execute(case):
+    """Clauses (i) to (v) of property 1, on its domain, for ALL books in which
+    the orders that compete with the exit are legs of two or more SEPARATE
+    blocking one-cancels-all groups: of one type or of both, of one owner or
+    of several, placed by this client or by another, beside a third group, a
+    group that does not block or orders in no group.
+
+    A blocking group can execute its largest leg, and separate groups the SUM
+    of those. So an exit placed beside them never, with them, exceeds the
+    position; it is cut to exactly what that sum leaves free, not to what the
+    larger group alone would leave; the owner's legs give way only when the
+    exit does not fit beside that sum; and when the sum leaves nothing free
+    the exit waits and nothing is cancelled for it.
+    """
+    groups = {order.oca for order in case.competing if order.oca and order.oca[1] in (1, 2)}
+    _require(len(groups) >= 2, f'the book was meant to hold two separate blocking groups\n{case}')
+    event('the exit\'s owner has a leg in a blocking group' if any(
+        order.oca in groups for order in case.own) else 'every leg of a blocking group is another owner\'s')
+    test_an_exit_never_oversells_never_cancels_anothers_order_and_is_never_lost_for_nothing.hypothesis.inner_test(case)
 
 
 # ---------------------------------------------------------------------------
