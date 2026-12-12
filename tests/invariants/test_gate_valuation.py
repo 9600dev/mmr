@@ -459,6 +459,31 @@ def _tier_case(draw):
 @example(path='proposal', case=('stock', 'BUY', 100, 20, 'market', 1.0, 3.0, False, '', 0.9))
 @example(path='direct', case=('stock', 'SELL', -100, 20, 'market', 1.0, 3.0, False, '', 1.1))
 @example(path='proposal', case=('stock', 'SELL', -100, 20, 'market', 1.0, 3.0, False, '', 1.1))
+# An add of exactly the position's OWN SIZE. Every add above stands beside a
+# position larger or smaller than the order (100 and 20, 3 and 20, 3 and 6),
+# and `_tier_case` draws the two sizes independently of each other. With "an
+# order of exactly the position's size is a close" - a close is the usual
+# order of that size; the direction forgotten - this property passed under 4
+# of 12 Hypothesis seeds: long 500, BUY 500, the shape of a fixed-size pyramid
+# add, went out over the threshold with no key (found by the verifier of the
+# first follow-up, 2026-12-12). Both adds on both paths:
+#   over the threshold, no key or a wrong one: nothing opens
+@example(path='direct', case=('stock', 'BUY', 20, 20, 'market', 9.9, 10.1, False, '', 0.5))
+@example(path='proposal', case=('stock', 'SELL', -20, 20, 'market', 9.9, 10.1, False, 'WRONG', 0.9))
+@example(path='proposal', case=('stock', 'BUY', 20, 20, 'market', 9.9, 10.1, False, 'WRONG', 0.9))
+@example(path='direct', case=('stock', 'SELL', -20, 20, 'market', 9.9, 10.1, False, '', 0.5))
+#   with a limit on it - what the position's own exit looks like, which is on
+#   the OTHER side - under the market and over it, each on each path
+@example(path='direct', case=('option', 'BUY', 7, 7, 'limit-below', 4.9, 5.1, False, 'WRONG', 0.9))
+@example(path='direct', case=('stock', 'SELL', -20, 20, 'limit-above', 9.9, 10.1, False, '', 1.1))
+@example(path='proposal', case=('stock', 'BUY', 20, 20, 'limit-above', 9.9, 10.1, False, '', 1.1))
+@example(path='proposal', case=('option', 'SELL', -7, 7, 'limit-below', 4.9, 5.1, False, 'WRONG', 0.9))
+#   with no live price it opens nothing, with the key too
+@example(path='proposal', case=('stock', 'BUY', 20, 20, 'limit-below', 9.9, 10.1, True, KEY, 2.0))
+@example(path='direct', case=('stock', 'SELL', -20, 20, 'limit-above', 9.9, 10.1, True, KEY, 2.0))
+#   and under the threshold, or with the key, every share of it is placed
+@example(path='direct', case=('stock', 'SELL', -20, 20, 'market', 9.9, 10.1, False, '', 1.1))
+@example(path='proposal', case=('stock', 'BUY', 20, 20, 'limit-below', 9.9, 10.1, False, KEY, 0.5))
 # A BUY THROUGH a short, over the threshold. The crossing orders pinned above
 # that are over it are all SELLs through a long; the one BUY through a short
 # is under it. The position read answers "this BUY reduces" until the short is
