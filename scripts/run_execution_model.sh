@@ -32,22 +32,32 @@
 # (tally.json in the results, and wherever --tally says), prints it for a person, and ends with:
 #
 #   0   GREEN: the run is evidence, and every test of it passed or failed as it is pinned to
-#   1   RED: the run is evidence, and a test failed, errored, was skipped, or passed where it is
-#       expected to fail. The tally names each, and the first thing the specification said in it
-#   2   EVIDENCE OF NOTHING, or refused: the tier was not collected, a process left no part or did not
-#       end, a test of the whole collection was run by nobody, the recorder had a fault, `trader` was
-#       not this tree's; or the run could not be started as it was asked for
+#   1   RED: the run is evidence, and a test failed, errored, was not run to its end (a skip of any
+#       kind, whatever pytest calls it), or passed where it is expected to fail. The tally names each,
+#       and the first verdict that stood in it
+#   2   EVIDENCE OF NOTHING, or refused: the tier was not collected, a file was skipped while it was
+#       collected, a process left no part or did not end, a test of the whole collection was run by
+#       nobody, the recorder had a fault, a process ended otherwise than pytest ended its tests,
+#       `trader` was not this tree's, no tally could be written; or the run could not be started as
+#       it was asked for
 #
 # A run of a part of a tier (--only, arguments for pytest) is held to the same, says in its first line
 # that it is a part, and is never the gate.
 #
-# WHAT IT COSTS (2026-12-12, a shared sixteen-core machine): tier 2 in four processes was 32 to 34 minutes
-# of wall clock each and 108 minutes of CPU between them; docs/EXECUTION_MODEL.md says what was measured.
-# It is no hook of a commit: it is the manual-stage hook `execution-model-tier2` of .pre-commit-config.yaml,
-# and the nightly run's.
+# WHAT IT COSTS (2026-12-12, a shared sixteen-core machine): tier 2 in four processes is 108 to 112 minutes
+# of CPU between them, and 32 to 49 minutes of wall clock each by what else the machine is doing;
+# docs/EXECUTION_MODEL.md says what was measured. It is no hook of a commit: it is the manual-stage hook
+# `execution-model-tier2` of .pre-commit-config.yaml. Nothing runs it on a schedule.
 #
 # The interpreter is this checkout's own (.venv/bin/python; MMR_PY names another). Nothing here calls `uv`,
-# docker or the `mmr` command, and nothing is read or written under ~/.config/mmr or ~/.local/share/mmr.
+# docker or the `mmr` command.
+#
+# THE OPERATOR'S FILES. Importing `trader` makes ~/.config/mmr, copies the bundled defaults into it where
+# they are missing, and reads logging.yaml there; and a service logs under ~/.local/share/mmr. That is
+# production's own import, in every test of the repository. The processes of a TIER are therefore given a
+# HOME of their own (home/ in the results) and their logs a directory there (logs/): a run of a tier
+# neither reads nor writes anything under the caller's ~/.config/mmr or ~/.local/share/mmr. `kill` hands
+# over to the kill matrix as it is, and its runs import `trader` under the caller's HOME.
 set -euo pipefail
 
 CALLER=$PWD
@@ -68,10 +78,12 @@ PY=${MMR_PY:-$ROOT/.venv/bin/python}
                             "(make this checkout's with: uv sync --all-extras; or name one with MMR_PY)"
 
 # What a run does not inherit: another environment's interpreter, another tier, another selection, another
-# recorder, the operator's logs. (The kill matrix's list, and the two recorders' own variables.)
+# recorder, the operator's logs and logging configuration. (The kill matrix's list, the two recorders' own
+# variables, and the variable production reads a logging configuration's path from.)
 for name in VIRTUAL_ENV UV_PROJECT_ENVIRONMENT UV_RUN_RECURSION_DEPTH CONDA_PREFIX PYTHONPATH PYTHONHOME \
             PYTHONHASHSEED MMR_EXEC_MODEL_TIER MMR_EXEC_MODEL_SHARD MMR_EXEC_MODEL_TALLY MMR_KILL_MATRIX_RECORD \
-            MMR_KILL_MATRIX_ORIGIN PYTEST_ADDOPTS PYTEST_CURRENT_TEST PYTEST_PLUGINS MMR_LOG_DIR MMR_CACHE_DIR; do
+            MMR_KILL_MATRIX_ORIGIN PYTEST_ADDOPTS PYTEST_CURRENT_TEST PYTEST_PLUGINS MMR_LOG_DIR MMR_CACHE_DIR \
+            LOG_CFG; do
   unset "$name"
 done
 
@@ -171,7 +183,14 @@ finish() {              # put the parts together, write the tally, print it, and
   "$PY" -m execution_model.tally merge --tier "$TIER" --shards "$SHARDS" ${ONLY[@]+--only "${ONLY[@]}"} \
       ${EXTRA[@]+--partial "pytest was handed: ${EXTRA[*]}"} \
       --results "$RESULTS" --root "$ROOT" --run "$run" --out "$RESULTS/tally.json" || status=$?
-  if [ -n "$TALLY" ] && [ -e "$RESULTS/tally.json" ]; then
+  if [ ! -e "$RESULTS/tally.json" ]; then
+    # The parts could not be put together at all (the merge itself failed, whatever it ended with): there is
+    # no tally, and a run with no tally is evidence of nothing. It is never red, and never green.
+    echo "run_execution_model: no tally was written (putting the parts together ended with status $status):" \
+         "the run is evidence of nothing" >&2
+    exit 2
+  fi
+  if [ -n "$TALLY" ]; then
     mkdir -p "$(dirname "$TALLY")"
     cp "$RESULTS/tally.json" "$TALLY"
     echo "  the tally, as well: $TALLY"
@@ -179,10 +198,15 @@ finish() {              # put the parts together, write the tally, print it, and
   exit "$status"
 }
 
+# What every process of the run is given beside its tier: a HOME of its own (see THE OPERATOR'S FILES above).
+OWN_HOME=$RESULTS/home
+mkdir -p "$OWN_HOME"
+
 # The run, collected whole: one process, no shard, nothing run.
 status=0
 # shellcheck disable=SC2086  # the files of a run are words
-MMR_EXEC_MODEL_TIER=$TIER MMR_EXEC_MODEL_TALLY="$RESULTS/whole.jsonl" MMR_LOG_DIR="$RESULTS/logs/whole" \
+HOME="$OWN_HOME" MMR_EXEC_MODEL_TIER=$TIER MMR_EXEC_MODEL_TALLY="$RESULTS/whole.jsonl" \
+  MMR_LOG_DIR="$RESULTS/logs/whole" \
   "$PY" -m pytest --collect-only -q -p no:cacheprovider -p execution_model.tally $EVERY \
   ${EXTRA[@]+"${EXTRA[@]}"} < /dev/null > "$RESULTS/whole.log" 2>&1 || status=$?
 if [ "$status" -ne 0 ]; then
@@ -200,7 +224,7 @@ while IFS=$'\t' read -r index files; do
   (
     [ "$SHARDS" -eq 1 ] || export MMR_EXEC_MODEL_SHARD="$index/$SHARDS"
     export MMR_EXEC_MODEL_TIER=$TIER MMR_EXEC_MODEL_TALLY="$RESULTS/shard-$index.jsonl"
-    export PYTHONHASHSEED=$((BASE + index)) MMR_LOG_DIR="$RESULTS/logs/shard-$index"
+    export PYTHONHASHSEED=$((BASE + index)) MMR_LOG_DIR="$RESULTS/logs/shard-$index" HOME="$OWN_HOME"
     # shellcheck disable=SC2086  # the files of a process are words
     exec "$PY" -m pytest $files -q -p no:cacheprovider -p execution_model.tally --timeout=900 -rfE --tb=short \
         ${EXTRA[@]+"${EXTRA[@]}"}
@@ -215,6 +239,9 @@ for pid in ${pids[@]+"${pids[@]}"}; do
   at=$((at + 1))
   status=0
   wait "$pid" || status=$?
+  # How the PROCESS ended, written down for the tally: it is held to what the recorder inside it was told
+  # pytest ended with, and a run in which the two differ failed in something that is no test of it.
+  echo "$status" > "$RESULTS/shard-$index.status"
   echo "  shard $index/$SHARDS ended with status $status ($((SECONDS / 60)) min $((SECONDS % 60)) s into the run):" \
        "$(tail -n 1 "$RESULTS/shard-$index.log")"
 done

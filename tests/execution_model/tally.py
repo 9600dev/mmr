@@ -35,37 +35,64 @@ while it ran,
                a cell of the chokepoint table)
     orders     order frames on the wire, margin previews left out
     answered   finding id -> the verdicts that finding answered for: what the harness
-               SUPPRESSED, each by an exact predicate and under a recorded ceiling
+               SUPPRESSED by an exact predicate, under a recorded ceiling
     over       finding id -> verdicts that have a finding's shape and are beyond its
                ceiling (the harness's own count, ``Tally.over``). They stand
-    stood      rule/clause -> the verdicts nothing answered for, and the first of them
+    stood      rule/clause -> the verdicts no predicate answered for, and the first of them
 
 It records and alters nothing, keeps no judge alive, and cannot turn a test red: what goes
 wrong in the recorder itself is caught, written into its last line, and makes the run one
 that is evidence of nothing.
 
+HOW A TEST ENDED (``ended``) is the recorder's too, and it is stricter than pytest's own
+word for it, because this is where "a test that cannot run must fail, not skip" is read off
+a run. Green is ``passed`` (its call ran to its end and nothing around it went wrong) and
+``xfailed`` (its call RAN and FAILED as a mark expects). A test that pytest did not run to
+its end is ``skipped`` whatever pytest calls it: a skip of any kind, a test marked
+``xfail(run=False)``, a test that calls ``pytest.xfail()`` itself, a test with no call. One
+that passed where a mark that is not strict expects a failure is ``xpassed``. An error in a
+setup or a teardown is ``error``, whatever the call did.
+
 WHAT STANDS IS READ BY HOW ITS TEST ENDED, and never added up across them. A verdict that
-stood in a test that PASSED was the test's own subject (the harness's teeth; a positive of a
-finding; a judge that is handed no findings on purpose). One that stood in a test that
-XFAILED is a pinned finding, shown as the failure it is. One that stood in a test that
-FAILED is what a red run is about, and the tally names the test and the first thing it said.
+stood in a test that FAILED is what a red run is about, and the tally names the test and the
+first verdict that stood in it. One that stood in a test that XFAILED is a pinned finding,
+shown as the failure it is. One that stood in a test that PASSED is one of two things, and
+the second is NOT the test's own business:
+
+  * the harness's teeth: a harm made on purpose to see it named, the positive of a finding,
+    a judge that is handed no findings;
+  * a finding that NO PREDICATE ANSWERS FOR, held by a record or by a green test of its own
+    (``PINNED_WITH_NO_PREDICATE``): the two the single-step product pins to the count and
+    the digest of its worlds, and what the chokepoint table sets aside. These are verdicts
+    of the strict specification on the unmodified code. A green run carries them exactly as
+    it carries what is under ``answered``, and they are most of what stands in tests that
+    passed. ``stood_in`` says in which files they are.
 
 WHEN A RUN IS EVIDENCE (``merge``). The parts are held to the run that was asked for, and a
 run that fails any of these is evidence of nothing (status 2), whatever its tests did:
 
   * the tier was collected whole, in a process of its own with no shard, before anything ran;
+  * nothing was skipped WHILE IT WAS COLLECTED (a file with a ``pytest.skip`` or an
+    ``importorskip`` at its top has no test for anybody to run, or to miss), and in the whole
+    of a tier every file of it comes to some test;
   * every process that was given files wrote a part, in the tier and the shard it was
     started with, and the part ends: pytest ran its tests to their end (status 0 or 1);
   * every process ran every test it collected, and the recorder had no fault;
+  * the two readings of a process agree: pytest ended with 1 exactly where the recorder
+    wrote down a test that failed or errored; and the PROCESS ended with the status pytest
+    had when its tests were over (the runner writes that down: something that fails a run
+    after its tests, as this repository's conftest does when a test reached a container
+    runtime, is no test's failure and must not be lost);
   * between them the processes ran EVERY test of the whole collection and no other: a test
     of a file that one process was given, once, in that process; a test of a file every
-    process was given, in every process or in exactly one (the catalogue's partition).
+    process was given, in every process or in exactly one (the catalogue's partition);
+  * every process imported ``trader`` and the harness from the tree the run is of;
+  * in the whole of a tier, some judge judged something.
 
-A run that is evidence is RED (status 1) if any test in any process failed, errored, was
-skipped, or passed where it is marked as an expected failure and not strict; and where the
-same test ended differently in two processes, that is said. Otherwise it is GREEN (status
-0). A run of a part of a tier (``--only``, arguments handed on to pytest) says that it is
-one: it is held to all of the above for what it ran, and is never the gate.
+A run that is evidence is RED (status 1) if any test in any process did not end green; and
+where the same test ended differently in two processes, that is said. Otherwise it is GREEN
+(status 0). A run of a part of a tier (``--only``, arguments handed on to pytest) says that
+it is one: it is held to all of the above for what it ran, and is never the gate.
 
 THE DIGEST is a SHA-256 over the tier, the number of processes, the files each was given and
 how every test ended. Two runs of one tree have the same one, under any ``PYTHONHASHSEED``
@@ -94,13 +121,14 @@ from pathlib import Path
 from typing import Callable, Mapping, Optional, Sequence
 
 if __package__:
-    from .seeds import SUITE
+    from .seeds import PRODUCT, SUITE, TABLE
 else:                                                   # run as a file: beside ``seeds.py``
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from seeds import SUITE                             # type: ignore[no-redef]
+    from seeds import PRODUCT, SUITE, TABLE             # type: ignore[no-redef]
 
-__all__ = ['Counting', 'MOST', 'NOT_OF_A_TIER', 'PART', 'Part', 'Entry', 'Refused', 'SOAK', 'TIERS', 'digest_of',
-           'files_of', 'load', 'merge', 'model_files', 'plan', 'reads_the_tier', 'render', 'shares_out', 'status_of']
+__all__ = ['Counting', 'MOST', 'NOT_OF_A_TIER', 'PART', 'PINNED_WITH_NO_PREDICATE', 'Part', 'Entry', 'Refused', 'SOAK',
+           'TIERS', 'digest_of', 'ended', 'files_of', 'load', 'merge', 'model_files', 'plan', 'reads_the_tier',
+           'render', 'shares_out', 'status_of']
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
@@ -203,11 +231,64 @@ def chosen(tier: int, only: Sequence[str] = (), root: Path = REPOSITORY) -> tupl
 # The recorder: what a process judged, written down inside the run
 # ---------------------------------------------------------------------------
 
+PHASES = ('setup', 'call', 'teardown')
+
+
+def ended(phases: Mapping, stopped=frozenset()) -> tuple:
+    """How a test ended, from pytest's report of each of its phases: (the outcome, the words
+    of its first failure, the seconds it took). ``phases``: phase -> (pytest's outcome of it,
+    whether the report is marked as an expected failure, its report as text, its seconds).
+    ``stopped``: the phases that ended in a call of ``pytest.xfail(...)``.
+
+    This is where "a test that cannot run must fail, not skip" is read off a run, so it is
+    said in full. A test is GREEN in two ways and in no other:
+
+      passed    its call ran to its end, and nothing in its setup or its teardown went wrong;
+      xfailed   its call RAN and FAILED, in the way a mark says it is expected to (pytest then
+                reports the call as skipped, and marks the report).
+
+    Everything else is one of the ways a run is red for, the worst of what its phases say:
+
+      error     its setup or its teardown failed (whatever its call did);
+      failed    its call failed: also a call that passed where a strict mark expects it to
+                fail, which pytest reports as a failure;
+      skipped   pytest did not run it to its end, whatever pytest calls that: a skip by mark,
+                by condition, from a fixture or from the test itself; a test marked
+                ``xfail(run=False)``, which is never run; a test that calls
+                ``pytest.xfail(...)`` itself, which stops there having failed nothing; a
+                test whose setup or teardown failed where a mark on the test turned THAT
+                into an expected failure (what a mark expects is the call to fail); and a
+                test of which pytest reported no call at all;
+      xpassed   its call passed where a mark that is not strict expects it to fail.
+    """
+    ways, words, seconds = [], '', 0.0
+    for when in PHASES:
+        if when not in phases:
+            continue
+        result, expected, text, took = phases[when]
+        seconds += took
+        if result == 'failed':
+            way = 'failed' if when == 'call' else 'error'
+            words = words or text
+        elif result == 'skipped':
+            way = 'xfailed' if expected and when == 'call' and when not in stopped else 'skipped'
+        elif result == 'passed':
+            way = 'xpassed' if expected else 'passed'
+        else:
+            way = str(result)                           # (a way nobody knows: the worst there is)
+        ways.append(way)
+    if 'call' not in phases:
+        ways.append('skipped')                          # (no call was reported: it was not run)
+    return _worst(ways), words, seconds
+
+
 class Counting:
     def __init__(self, path: str):
         self.out = open(path, 'w', encoding='utf-8')
         self.test: Optional[str] = None
         self.phases: dict = {}
+        self.stopped: set = set()                       # the phases of the test that ended in an ``xfail(...)`` call
+        self.passed_over: list = []                     # what pytest skipped while it COLLECTED (a file, a class)
         self.faults: list = []                          # what went wrong in the recorder itself
         self.judges = weakref.WeakKeyDictionary()       # every judge that has judged: seen once
         self.began = CLOCK()
@@ -263,38 +344,42 @@ class Counting:
 
     # -- pytest's hooks -----------------------------------------------------------------------------
 
+    def pytest_collectreport(self, report) -> None:
+        """A file (or a class) that is skipped WHILE IT IS COLLECTED, by a ``pytest.skip`` or an
+        ``importorskip`` at its top, has no test for anybody to run or to miss: pytest counts
+        one skip and ends with 0. It is written down, and such a run is evidence of nothing."""
+        if report.outcome == 'skipped':
+            self.passed_over.append(str(report.nodeid))
+
     def pytest_collection_finish(self, session) -> None:
         import execution_model
         import trader
         self.tap()
-        self.write(kind='start', tests=[item.nodeid for item in session.items],
+        self.write(kind='start', tests=[item.nodeid for item in session.items], skipped=self.passed_over,
                    tier=os.environ.get('MMR_EXEC_MODEL_TIER', '1'), shard=os.environ.get('MMR_EXEC_MODEL_SHARD', ''),
                    hash_seed=os.environ.get('PYTHONHASHSEED', ''), python='.'.join(map(str, sys.version_info[:3])),
                    trader=os.path.realpath(trader.__file__), harness=os.path.realpath(execution_model.__file__))
 
     def pytest_runtest_logstart(self, nodeid, location) -> None:
         self.flush()
-        self.test, self.phases = nodeid, {}
+        self.test, self.phases, self.stopped = nodeid, {}, set()
+
+    def pytest_runtest_makereport(self, item, call) -> None:
+        """Whether a phase of the test ended in a call of ``pytest.xfail(...)``: the test's own,
+        or pytest's (a test marked ``xfail(run=False)`` is ended with one before it is run, in
+        its setup or, where the mark was added while the test was set up, in its call). Such a
+        test did not fail as it is expected to. It was stopped. (Nothing is handed back: the
+        report is pytest's to make.)"""
+        import pytest
+        if call.excinfo is not None and call.excinfo.errisinstance(pytest.xfail.Exception):
+            self.stopped.add(call.when)
 
     def pytest_runtest_logreport(self, report) -> None:
         self.phases[report.when] = (report.outcome, hasattr(report, 'wasxfail'),
                                     getattr(report, 'longreprtext', '') or '', float(getattr(report, 'duration', 0.0)))
 
     def pytest_runtest_logfinish(self, nodeid, location) -> None:
-        """How the test ended. ``xfailed`` is a test that RAN and failed as it is expected to;
-        ``xpassed`` one that is expected to fail, is not strict about it, and passed. One that
-        pytest did not run is ``skipped``, whatever it is called."""
-        outcome, words, seconds = 'passed', '', 0.0
-        for when in ('setup', 'call', 'teardown'):
-            result, xfail, text, took = self.phases.get(when, ('passed', False, '', 0.0))
-            seconds += took
-            if result == 'failed':
-                outcome, words = ('failed' if when == 'call' else 'error'), words or text
-            elif result == 'skipped' and outcome == 'passed':
-                outcome = 'xfailed' if xfail and when == 'call' else 'skipped'
-            elif result == 'passed' and xfail and when == 'call' and outcome == 'passed':
-                outcome = 'xpassed'
-        self.flush(outcome, words, seconds)
+        self.flush(*ended(self.phases, self.stopped))
 
     def flush(self, outcome: str = BETWEEN, words: str = '', seconds: float = 0.0) -> None:
         """Write down the test that has ended (or what was judged while none was running)."""
@@ -351,6 +436,7 @@ class Entry:
 class Part:
     """What one process's recorder wrote: where it began, every test, and how it ended."""
     collected: Optional[tuple] = None       # the tests it collected; None: it never got that far
+    skipped: tuple = ()                     # what pytest skipped while it collected (a file, a class): no test of it is
     tier: str = ''
     shard: str = ''
     hash_seed: str = ''
@@ -375,7 +461,8 @@ def load(text: str) -> Part:
             kind = entry['kind']
             if kind == 'start':
                 part = dataclasses.replace(
-                    part, collected=tuple(entry['tests']), tier=str(entry['tier']), shard=str(entry['shard']),
+                    part, collected=tuple(entry['tests']), skipped=tuple(entry.get('skipped', ())),
+                    tier=str(entry['tier']), shard=str(entry['shard']),
                     hash_seed=str(entry['hash_seed']), python=str(entry['python']), trader=str(entry['trader']),
                     harness=str(entry['harness']))
             elif kind == 'test':
@@ -399,11 +486,25 @@ def load(text: str) -> Part:
 
 ABOUT = ('The tally of one run of the execution model (tests/execution_model/tally.py says what every word here '
          'means; docs/EXECUTION_MODEL.md how to read it). `green` is the verdict on the run. `faults`: why the run '
-         'is evidence of nothing. `red`: the tests that did not end green, and the first thing each said. '
-         '`answered` is what the pinned findings answered for (the verdicts the harness suppressed) and `stood` '
-         'what nothing answered for, by how the test it was said in ended: both are of everything every process '
-         'judged, so a test that every process runs is counted in each. `digest` is over what was run and how every '
-         'test ended, and is the same for two runs of one tree.')
+         'is evidence of nothing. `red`: the tests that did not end green, and the first verdict that stood in '
+         'each. `answered` is what a pinned finding answered for by a predicate: verdicts the harness suppressed, '
+         'and NOT all of them. `stood` is what no predicate answered for, by how the test it was said in ended; '
+         'under `passed` are the harness\'s own teeth and ALSO the findings that are pinned by a record or by a '
+         'green test of their own (`stood_in` says in which files): those are suppressed too. All three are of '
+         'everything every process judged, so a test that every process runs is counted in each. `digest` is over '
+         'what was run and how every test ended, and is the same for two runs of one tree.')
+
+# Findings that no predicate answers for. Their verdicts STAND, in tests that PASS: what holds them is a
+# record, or a green test of their own. In a tally they are under `stood` / `passed`, in these files, and
+# they are as much what a green run carries as what is under `answered`. (file -> what is held there so.
+# docs/EXECUTION_MODEL.md, section 10, has the figures; tests/test_execution_model_docs.py holds them to
+# the files' own records.)
+PINNED_WITH_NO_PREDICATE = {
+    PRODUCT: 'two findings pinned by the product\'s record, to the count and the digest: new exposure placed while '
+             'the broker leaves a read unanswered, and FN-F where the refusal is final',
+    TABLE: 'what the chokepoint table sets aside, each held by a green test to exactly what its finding says (FN-Y, '
+           'the chokepoint\'s FN-W, FN-AA)',
+}
 
 
 def digest_of(tier: int, planned: Sequence[Sequence[str]], outcomes: Mapping) -> str:
@@ -430,17 +531,26 @@ def _worst(ended) -> str:
     return min(ended, key=lambda outcome: OUTCOMES.index(outcome) if outcome in OUTCOMES else -1)
 
 
+FAILED = ('failed', 'error')        # the ways of ending that make pytest itself end with 1
+
+
 def merge(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part], parts: Sequence[Optional[Part]],
-          partial: Sequence[str] = (), run: Optional[Mapping] = None, root: str = '') -> dict:
+          partial: Sequence[str] = (), run: Optional[Mapping] = None, root: str = '',
+          statuses: Optional[Sequence[Optional[int]]] = None) -> dict:
     """The tally of a run. ``planned``: the files each process was given (``plan``). ``whole``:
     the part of the process that collected the run with no shard, and ran nothing. ``parts``:
     one a process, in order; None where a process left none. ``partial``: every reason the run
     is not the whole of its tier. ``run``: what the runner knows of the run that no part does
     (handed on as it is). ``root``: the tree the run is of; given, every process is held to
-    having imported ``trader`` and the harness from it."""
+    having imported ``trader`` and the harness from it. ``statuses``: the status each PROCESS
+    ended with, as whoever started it saw it (None where that was not written down); given,
+    every process that left a part is held to having ended as its recorder was told pytest
+    did."""
     shards = len(planned)
     if len(parts) != shards:
         raise Refused(f'{shards} processes were planned and there are {len(parts)} parts')
+    if statuses is not None and len(statuses) != shards:
+        raise Refused(f'{shards} processes were planned and there are {len(statuses)} statuses')
     given = Counter(name for files in planned for name in files)        # file -> the processes it was given to
     faults: list = []
 
@@ -471,6 +581,13 @@ def merge(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part], pa
         strangers = sorted({_file(test) for test in everything} - set(given))
         if strangers:
             faults.append(f'the whole collection has tests of {strangers}, which no process was given')
+        if whole.skipped:
+            faults.append(f'collecting the run whole: {sorted(whole.skipped)} were skipped while they were collected: '
+                          f'their tests are in no collection, and nobody was to run them')
+        barren = sorted(set(given) - {_file(test) for test in everything})
+        if barren and not partial:
+            faults.append(f'the whole collection has no test of {barren}: a file of a tier that comes to no test is '
+                          f'not run')
         of_the_tree('collecting the run whole', whole)
 
     # -- every process wrote a part of the run it was started as, to its end ------------------------
@@ -493,7 +610,28 @@ def merge(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part], pa
             faults.append(f'{name}: pytest ended with status {part.exitstatus}: it did not run its tests to their end')
         faults += [f'{name}: the recorder: {fault}' for fault in part.faults]
         faults += [f'{name}: its part: {fault}' for fault in part.unread]
+        if part.skipped:
+            faults.append(f'{name}: {sorted(part.skipped)} were skipped while they were collected')
         of_the_tree(name, part)
+        # The recorder is one reading of the run and pytest's own status is another. They agree, or one of
+        # them is wrong and the run is no evidence: a test that failed and was written down as anything else
+        # (or the other way round) cannot be silent. And what ends the PROCESS otherwise than pytest ended
+        # its tests (this repository's own conftest does, when a test reached a container runtime) failed
+        # the run without failing a test of it.
+        failed = [each.id for each in part.tests if each.outcome in FAILED]
+        if part.exitstatus == 0 and failed:
+            faults.append(f'{name}: pytest ended with status 0, and its recorder wrote down {len(failed)} tests that '
+                          f'failed: {failed[:3]}')
+        if part.exitstatus == 1 and not failed:
+            faults.append(f'{name}: pytest ended with status 1, and its recorder wrote down no test that failed')
+        if statuses is not None and part.exitstatus is not None:
+            status = statuses[index - 1]
+            if status is None:
+                faults.append(f'{name}: how its process ended was not written down')
+            elif status != part.exitstatus:
+                faults.append(f'{name}: its process ended with status {status}, and pytest with {part.exitstatus} '
+                              f'when its tests were over: something failed the run that is no test of it (the end '
+                              f'of its log says what)')
         seen = [each.id for each in part.tests if each.id != OUTSIDE]
         if len(set(seen)) != len(seen):
             faults.append(f'{name} ran a test twice')
@@ -528,6 +666,12 @@ def merge(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part], pa
     every = [each for by in ran.values() for _shard, each in by]
     kinds = dict.fromkeys(OUTCOMES + (BETWEEN,) + tuple(sorted({each.outcome for each in every})))
     stood = {kind: _added([each.stood for each in every if each.outcome == kind]) for kind in kinds}
+    stood_in = {kind: _added([{each.file: sum(each.stood.values())} for each in every
+                              if each.outcome == kind and each.stood]) for kind in kinds}
+    # -- a whole tier in which the recorder saw no judge judge anything was not recorded at all -------
+    if not partial and set(given) == set(files_of(tier)) and not faults and not any(each.steps for each in every):
+        faults.append('nothing was judged in the whole of the tier: the recorder saw no step of any judge, so what '
+                      'it wrote down is of no run of the model')
     by_file = {}
     for name in sorted(given):
         mine = [each for each in every if each.file == name]
@@ -554,6 +698,7 @@ def merge(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part], pa
         'answered': _added([each.answered for each in every]),
         'over': _added([each.over for each in every]),
         'stood': {kind: said for kind, said in stood.items() if said},
+        'stood_in': {kind: where for kind, where in stood_in.items() if where},
         'files': by_file,
         'planned': [list(files) for files in planned],
         'digest': digest_of(tier, planned, outcomes),
@@ -583,7 +728,9 @@ def _told(words: str) -> str:
     return (words.strip().splitlines() or [''])[-1][:300]
 
 
-WHOSE = {'passed': 'each the subject of its own test', 'xfailed': 'pinned findings, shown as what they are',
+WHOSE = {'passed': 'held by green tests: the harness\'s teeth, and the findings pinned by a record or by a test of '
+                   'their own, which are suppressed too',
+         'xfailed': 'pinned findings, shown as what they are',
          'failed': 'WHAT THE RUN IS RED FOR', 'error': 'WHAT THE RUN IS RED FOR'}
 
 
@@ -604,13 +751,18 @@ def render(tally: Mapping, where: str = '') -> str:
     lines.append(f'  tests: {tests["run"]:,} run of {tests["collected"]:,} collected ({_counts(tests["ended"])})')
     lines.append(f'  judged: {sum(judged["steps"].values()):,} steps in {judged["worlds"]:,} worlds '
                  f'({_counts(judged["steps"])}); {judged["orders"]:,} order frames on the wire')
-    lines.append(f'  answered for by a pinned finding (suppressed): {sum(tally["answered"].values()):,}')
+    lines.append(f'  answered for by a pinned finding, by a predicate (suppressed; and not all that is: see what '
+                 f'stood in tests that passed): {sum(tally["answered"].values()):,}')
     lines += [f'      {finding:<6} {count:>9,}' for finding, count in tally['answered'].items()]
     if tally['over']:
         lines.append(f'  of a finding\'s shape and beyond its ceiling (they stand): {_counts(tally["over"])}')
     for kind, said in tally['stood'].items():
         lines.append(f'  stood in tests that ended "{kind}" ({WHOSE.get(kind, "to be read")}): '
                      f'{sum(said.values()):,} ({_counts(said)})')
+        if kind == 'passed':
+            for name, count in tally.get('stood_in', {}).get(kind, {}).items():
+                held = PINNED_WITH_NO_PREDICATE.get(name)
+                lines.append(f'      {count:>9,} in {name}' + (f': among them {held}' if held else ''))
     for name, each in tally['files'].items():
         lines.append(f'  {name}: {each["tests"]:,} tests ({_counts(each["ended"])}), {each["judged"]:,} steps, '
                      f'{each["seconds"]:,.0f} s of tests, in {each["processes"]} process(es)')
@@ -620,6 +772,11 @@ def render(tally: Mapping, where: str = '') -> str:
             f'{each["shard"]}: {each["seconds"] / 60:.1f} min, {each["cpu"] / 60:.1f} min of CPU, '
             f'PYTHONHASHSEED={each["hash_seed"] or "unset"}' for each in spent))
     lines.append(f'  digest (what was run, and how every test ended): {tally["digest"]}')
+    run = tally.get('run') or {}
+    if run.get('tree'):
+        dirty = str(run.get('uncommitted', '0'))
+        lines.append(f'  of the tree {run["tree"]} at commit {str(run.get("commit", "unknown"))[:12]}' + (
+            '' if dirty == '0' else f', AS IT STOOD WITH {dirty} FILE(S) NOT COMMITTED: it is no run of that commit'))
     if where:
         lines.append(f'  the tally: {where}')
     return '\n'.join(lines)
@@ -633,6 +790,15 @@ def _read(path: Path) -> Optional[Part]:
     return load(path.read_text(encoding='utf-8')) if path.is_file() else None
 
 
+def _status(path: Path) -> Optional[int]:
+    """The status a process ended with, as the runner wrote it down when it had waited for it
+    (``shard-N.status``); None if it wrote none, or no number."""
+    try:
+        return int(path.read_text(encoding='utf-8').strip())
+    except (OSError, ValueError):
+        return None
+
+
 def main(arguments: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog='execution_model.tally', description=(__doc__ or '').splitlines()[0])
     commands = parser.add_subparsers(dest='command', required=True)
@@ -643,10 +809,13 @@ def main(arguments: Optional[Sequence[str]] = None) -> int:
         command.add_argument('--tier', type=int, required=True)
         command.add_argument('--shards', type=int, required=True)
         command.add_argument('--only', nargs='*', default=[], metavar='FILE')
-    merging.add_argument('--results', required=True, help='where the parts are: whole.jsonl, shard-N.jsonl')
+    merging.add_argument('--results', required=True, help='where the parts are: whole.jsonl, shard-N.jsonl, and '
+                                                          'how each process ended: shard-N.status')
     merging.add_argument('--partial', action='append', default=[], help='a reason the run is not the whole tier')
     merging.add_argument('--run', default='{}', help='what the runner knows of the run, as JSON')
-    merging.add_argument('--root', default='', help='the tree the run is of')
+    merging.add_argument('--root', default='', help='the tree the run is of: every process is held to having '
+                                                    'imported trader and the harness from it (a run of no tree is '
+                                                    'refused)')
     merging.add_argument('--out', required=True, help='where the tally is written, as JSON')
     showing = commands.add_parser('show', help='a tally that was written, for a person')
     showing.add_argument('file')
@@ -661,11 +830,15 @@ def main(arguments: Optional[Sequence[str]] = None) -> int:
             for index, files in enumerate(planned, 1):
                 print(f'{index}\t{" ".join(files)}')
             return 0
+        if not asked.root.strip():
+            raise Refused('a run is of a tree, and the tree is named (--root): unnamed, a run of any other tree\'s '
+                          'code would be taken for this one\'s')
         results = Path(asked.results)
         partial = ([f'only {" ".join(asked.only)}'] if asked.only else []) + list(asked.partial)
         parts = [_read(results / f'shard-{index}.jsonl') for index in range(1, asked.shards + 1)]
+        statuses = [_status(results / f'shard-{index}.status') for index in range(1, asked.shards + 1)]
         tally = merge(asked.tier, planned, _read(results / 'whole.jsonl'), parts, partial, json.loads(asked.run),
-                      asked.root)
+                      asked.root, statuses)
     except (Refused, OSError, ValueError) as refused:
         print(f'refused: {refused}', file=sys.stderr)
         return 2

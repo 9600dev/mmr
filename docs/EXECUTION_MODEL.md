@@ -45,10 +45,17 @@ Around the exploration sit five supports. Each is a separate gate with its own c
    starting inventory: 2,086 cells in tier 1 and the full product (119 symbols x 8 starts x
    18 worlds: 15,768 cells) in tier 2.
    `tests/test_execution_model_table.py`.
+   **Two findings are pinned here by the product's record and by no predicate.** In the two
+   worlds where the broker leaves a read unanswered their verdicts *stand*, the worlds'
+   tests pass, and what holds the verdicts is the world's record, to the count and to the
+   digest.
 2. **The chokepoint table.** Every combination of token kind x gate record x order shape x
    account x contract x restored database handed to the real placement chokepoint: 9,000
    cells, of which the restated rule places 840.
    `tests/invariants/test_execution_chokepoint_table.py`.
+   **Nine things are set aside from its columns**, because the specification and the
+   chokepoint disagree about them in every cell. Each is held by a green test to exactly
+   what its finding says, and the verdicts of those cells stand in it.
 3. **The specification's own obligations**, on the specification alone: every clause of
    every rule (19 rules, 52 clauses) has a hand-made trace that produces exactly it and a
    neighbour that produces nothing, and the envelope (I2) survives every fill.
@@ -59,6 +66,12 @@ Around the exploration sit five supports. Each is a separate gate with its own c
 5. **The reach ledger.** Which branches of the ten placement functions the exploration
    takes (395 of 640), and a signed line for each one it does not.
    `scripts/execution_reach.py`.
+
+**So a green run carries verdicts of the strict specification in three ways, and a tally
+counts only the first under `answered`**: answered for by a predicate (the exploration, and
+most of the product); pinned by a record (the product's two findings); held by a green
+test of their own (what the chokepoint table sets aside). The second and the third are in a
+tally under `stood`, in tests that *passed*. Section 10 has every figure.
 
 Beneath all of it, unchanged, are the existing proofs of the pure decisions this path
 calls (`deal` contracts, CrossHair, mutation testing: see CLAUDE.md, "Verification
@@ -116,9 +129,13 @@ Read this before quoting a green run to anyone.
   replacement and what it could hide (`REPLACED`), and a test holds that list to what is
   really installed.
 * **A pinned finding is a suppressed verdict.** The harness is green *with* the findings
-  of section 10 answering for what they are pinned to. Each is a place where the unmodified
-  code leaves the specification; none has been fixed or signed off, and none has been tried
-  against the paper gateway. The tally (section 5) counts what they answered for.
+  of section 10 pinned. Each is a place where the unmodified code leaves the specification;
+  none has been fixed or signed off, and none has been tried against the paper gateway. A
+  tally (section 5) counts under `answered` what predicates answered for, **and that is not
+  all of it**: the findings that are pinned by a record or held by a green test of their
+  own are under `stood`, in tests that passed. In a whole run of tier 2 in four processes
+  there are 5,922 verdicts under `answered` and 5,583 more standing in tests that passed,
+  most of them these (section 10).
 * **Six rows of the kill matrix are declared gaps.** One defect nothing sees (D2), and five
   the harness goes red on without naming the rule (R6, P2, P5, P5b, P13). Each says why in
   `tests/execution_model/seeds.py`.
@@ -169,17 +186,26 @@ Nothing under `trader/` was changed to build any of this.
 ## 4. Running it
 
 Every command uses this checkout's own interpreter (`.venv/bin/python`, made by
-`uv sync --all-extras`). None of them touches docker, the `mmr` command, or anything under
-`~/.config/mmr` or `~/.local/share/mmr`.
+`uv sync --all-extras`). None of them calls docker or the `mmr` command.
+
+**The operator's files.** Importing `trader` makes `~/.config/mmr`, copies the bundled
+defaults into it where they are missing, and reads `logging.yaml` there. That is
+production's own import, and every process that runs a test of this repository does it
+(no World of the model touches either directory after that: a test holds it). The
+processes of a **tier** run by `scripts/run_execution_model.sh` are given a HOME of their
+own, `home/` in the run's results directory, and their logs go to `logs/` there: a run of a
+tier reads and writes nothing under your `~/.config/mmr` or `~/.local/share/mmr`. The
+other commands of the table (the default suite, the kill matrix, the reach ledger) import
+`trader` under your HOME, as any test run does.
 
 | What | Command | Cost (section 4.1) |
 |---|---|---|
 | Tier 1, and the harness's own tests | the default suite: `uv run python -m pytest tests/ --timeout=60 -q --ignore=tests/test_ibrx_async.py` | part of the suite |
-| **Tier 2, with its tally: the gate** | `scripts/run_execution_model.sh` | 108 minutes of CPU; 32 to 34 minutes in four processes |
-| The same, through pre-commit | `uv run pre-commit run execution-model-tier2 --hook-stage manual --verbose` | the same |
+| **Tier 2, with its tally: the gate** | `scripts/run_execution_model.sh` | 108 to 112 minutes of CPU; 32 to 49 minutes in four processes, by the load |
+| The same, through pre-commit | `uv run pre-commit run execution-model-tier2 --hook-stage manual --all-files --verbose` | the same |
 | Which process would run what | `scripts/run_execution_model.sh --plan` | none |
 | A part of a tier | `scripts/run_execution_model.sh tier2 --only tests/test_execution_model.py -- -k out-of-a-long` | by what is asked |
-| Tier 3 (nightly) | `scripts/run_execution_model.sh tier3` | not measured in one run: see 4.1 |
+| Tier 3 | `scripts/run_execution_model.sh tier3` | not measured in one run: see 4.1 |
 | A tally, again | `scripts/run_execution_model.sh show TALLY.json` | none |
 | **The kill matrix** | `scripts/run_execution_model.sh kill` (some rows: `scripts/run_execution_model.sh kill D6 JS9`; the rows, and nothing run: `scripts/run_execution_model.sh kill --list`) | an hour and a half, four runs at a time |
 | The reach ledger | `./.venv/bin/python scripts/execution_reach.py check` | 24 minutes, four processes |
@@ -191,12 +217,24 @@ and no more: the machine is shared), `--results DIR` and `--tally FILE` say wher
 is written, and `--hash-seed N` gives the processes other hash seeds than 1 to 4. `--help`
 lists all of it.
 
+**Through pre-commit, `--all-files` is part of the command.** Without it pre-commit first
+sets aside every unstaged change to a tracked file (a patch in its cache), runs the hook on
+what is committed and staged, and puts the patch back when the hook has ended: for the
+length of the run the tree on disk is not the one you were editing, and an edit made
+meanwhile that the patch does not apply over is discarded to put it back. With it nothing
+is set aside, and the run is of the tree as it stands, exactly as the direct command's is.
+The hook also says `always_run`: without that, pre-commit skipped it wherever no file was
+staged, which is a clean tree, the state before a push. It printed `(no files to
+check)Skipped`, ended with 0, and never called the command.
+
 **When to run what.** The default suite on every change. Tier 2 before pushing a change to
 the order path (`trader/trading/trading_runtime.py`, `executioner.py`, `trader/sdk.py`, the
-RPC handlers), to the harness, or to the specification; and nightly. The kill matrix
-nightly, and on any change to the harness or the specification: a harness that has not
-been seen to fail since it was changed has shown nothing. The reach ledger when the order
-path or a family's alphabet changes.
+RPC handlers), to the harness, or to the specification. The kill matrix on any change to
+the harness or the specification: a harness that has not been seen to fail since it was
+changed has shown nothing. The reach ledger when the order path or a family's alphabet
+changes. **Nothing runs any of them on a schedule.** Tier 2, tier 3 and the kill matrix are
+meant to run nightly as well; where that is wired is the owner's decision (below), and
+until it is made they run when somebody types the command.
 
 **Why tier 2 is a manual-stage hook and not a push hook.** It costs too much to run on a
 commit. And the push hook this repository installs is its own
@@ -226,19 +264,34 @@ seconds are the figures to compare; elapsed ones depend on who else is running.
 <!-- COST: measured -->
 | Run | Processes | Wall clock | CPU |
 |---|---|---|---|
-| Tier 2, whole, through `scripts/run_execution_model.sh` | 4 | 32 to 34 minutes each | 108 minutes between them |
+| Tier 2, whole, through `scripts/run_execution_model.sh` | 4 | 32 to 49 minutes each | 108 to 112 minutes between them |
 <!-- /COST -->
 
-That run was at a load average of 30 to 45. It was 690 tests, 221,264 judgments in 20,410
-worlds and 55,513 order frames on the wire. Of the tests' own time the exploration was 96
-minutes, the single-step product 27, the chokepoint table 8, and the pinned sequences and
-the SDK bridge 20 seconds each.
+That is four whole runs. The CPU is the same in all of them; the wall clock is what else
+the machine was doing:
+
+| Whole run of tier 2 | Load average | Wall clock, each process | CPU between them |
+|---|---|---|---|
+| the first | 30 to 45 | 32 to 34 minutes | 108 minutes |
+| the second (as its review reports it: its tally was not kept) | not recorded | 41 to 47 minutes | not recorded |
+| the review's | 40 to 60 | 41 to 44 minutes | 112 minutes |
+| the last, with the processes under a HOME of their own | 31 to 73 | 47 to 49 minutes | 112 minutes |
+
+**Plan for three quarters of an hour or more, not half an hour.** A run is 690 tests,
+221,269 judgments in 20,411 worlds and 55,515 order frames on the wire in the last two runs
+(221,264, 20,410 and 55,513 in the first: a test that measures a cost repeats itself on a
+loaded machine, so the totals move by a handful between runs and by nothing else). The
+last two runs have the same digest, under other hash seeds and another HOME. Of the tests'
+own elapsed time, added up over the four processes, the exploration is 96 to 115 minutes,
+the single-step product 27 to 61, the chokepoint table 8 to 15, and the pinned sequences
+and the SDK bridge under a minute each.
 
 The design sized tier 2 at six to ten thousand sequences and three to five minutes in four
-shards. It is sixteen thousand sequences and several times that, for reasons the files that
+shards. It is sixteen thousand sequences and ten times that, for reasons the files that
 measured them give (`tests/test_execution_model.py`, "COST"; `tests/test_execution_model_table.py`).
 That is why it is no gate of a commit. Tier 3 adds about 45 minutes of CPU of exploration
-and the soak's walks (two to five minutes); the kill matrix is 81 rows and 91 runs.
+and the soak's walks (two to five minutes); the kill matrix is 81 rows (71 kills, 6
+declared gaps and 4 controls) and 91 runs.
 
 ---
 
@@ -256,23 +309,41 @@ execution model, tier 2, in 4 process(es): GREEN
 
 * **GREEN** (status 0): the run is evidence, and every test passed or failed exactly as it
   is pinned to (`passed`, `xfailed`).
-* **RED** (status 1): the run is evidence, and at least one test failed, errored, was
-  skipped, or passed where it is marked as an expected failure and is not strict about it.
-  Each is named, with the first thing the specification said in it.
+* **RED** (status 1): the run is evidence, and at least one test did not end green. Each is
+  named, with the first verdict that stood in it.
 * **EVIDENCE OF NOTHING** (status 2): the run cannot be held to what was asked for. The
   tally says why first. Do not read anything else in it.
+
+**How a test ended is the tally's own reading, and it is stricter than pytest's**, because
+this is where "a test that cannot run must fail, not skip" is enforced for the gate. Green
+is `passed` (the call ran to its end and nothing around it went wrong) and `xfailed` (the
+call *ran* and *failed* as a mark expects). Everything else is red: `failed`; `error` (a
+setup or a teardown failed, whatever the call did); `xpassed` (a pass where a mark that is
+not strict expects a failure); and `skipped`, which is every test pytest did not run to its
+end, whatever pytest calls it: a skip by mark, by condition, from a fixture or from the
+test, a test marked `xfail(run=False)`, a test that stops itself with `pytest.xfail(...)`.
+pytest ends with status 0 on a run of those; the tally of the same run is red.
 
 What makes a run evidence (each is checked; `tests/execution_model/tally.py` is the
 definition and `tests/test_execution_model_tally.py` holds it, one case each):
 
 * the tier was collected whole, in one process with no shard, before anything ran;
+* nothing was skipped while it was collected (a file with a `pytest.skip` or an
+  `importorskip` at its top has no test for anybody to run, or to miss; pytest counts one
+  skip and ends with 0), and in the whole of a tier every file of it comes to some test;
 * every process that was given files wrote its part, in the tier and the shard it was
   started as, and the part ends: pytest ran its tests to their end;
 * every process ran every test it collected, and the recorder had no fault;
+* the readings of a process agree: pytest ended with 1 exactly where the recorder wrote
+  down a test that failed or errored, and the process itself ended with the status pytest
+  had when its tests were over (the command writes that down as `shard-N.status`).
+  Something that fails a run after its tests, as this repository's conftest does when a
+  test reached a container runtime, is no test's failure, and such a run is not green;
 * between them the processes ran every test of the whole collection and no other: a test of
   a file that one process was given, once, there; a test of a file every process was
   given, in every process or in exactly one (the catalogue's partition);
-* `trader` and the harness were imported from this tree.
+* `trader` and the harness were imported from this tree;
+* in the whole of a tier, some judge judged something.
 
 The rest of it:
 
@@ -280,18 +351,27 @@ The rest of it:
 |---|---|
 | `tests` | how many were collected and run, and how they ended |
 | `judged` | the judgments, by kind of step (a caller action, a broker event, a wait, a restart, a cell of the chokepoint table), the worlds they were made in, and the order frames on the wire |
-| `answered` | finding id -> the verdicts that pinned finding answered for. **This is what the harness suppressed.** Every one was produced by the strict specification first, matched by an exact predicate, and counted against a ceiling |
+| `answered` | finding id -> the verdicts that pinned finding answered for **by a predicate**. Suppressed by the harness: every one was produced by the strict specification first, matched by an exact predicate, and counted against a ceiling. **It is not everything a green run suppresses**: see `stood` |
 | `over` | finding id -> verdicts that have a finding's shape and are beyond its ceiling. They stand |
-| `stood` | rule/clause -> the verdicts nothing answered for, **by how the test they were said in ended** |
+| `stood` | rule/clause -> the verdicts no predicate answered for, **by how the test they were said in ended** |
+| `stood_in` | how the test ended -> file -> how many verdicts stood there: which files the verdicts under `stood` are in |
 | `red`, `differ` | the tests that did not end green (with the first verdict that stood in each, and the head of pytest's report); the tests that ended differently in two processes |
 | `files`, `processes`, `planned`, `run` | per file and per process: what ran, how long, under which `PYTHONHASHSEED`; the commit, and how many files were uncommitted |
 | `digest` | a SHA-256 over what was run and how every test ended |
 
-**Read `stood` by its heading, never as a total.** A verdict that stood in a test that
-*passed* was that test's own subject: the harness's teeth, the positive of a finding, a
-judge that is handed no findings on purpose. One that stood in a test that *xfailed* is a
-pinned finding, shown as the failure it is. One that stood in a test that *failed* is what
-the run is red for.
+**Read `stood` by its heading, never as a total, and do not read `passed` as harmless.** A
+verdict that stood in a test that *failed* is what the run is red for. One that stood in a
+test that *xfailed* is a pinned finding, shown as the failure it is. One that stood in a
+test that *passed* is one of two things:
+
+* the harness's own teeth: a harm made on purpose to see it named, the positive of a
+  finding, a judge that is handed no findings;
+* **a finding that no predicate answers for**, held by a record or by a green test of its
+  own: the two findings the single-step product pins by its record, and what the chokepoint
+  table sets aside. These are verdicts of the strict specification on the unmodified code,
+  exactly as the ones under `answered` are, and they are most of what stands in tests that
+  passed. The tally lists the files they are in under that line and says which two files
+  hold findings so; section 10 has the figures.
 
 **The counts are of everything every process judged.** A test that every process runs is
 counted in each, so the totals belong to a tier *and* a number of processes. That every
@@ -426,8 +506,12 @@ not the code: the `faults` say what was missing (a process that did not end, a t
 ran). The log of each process is `shard-N.log` in the results directory.
 
 **2. Which test is red, and what did it say first?** The tally lists each red test with the
-first verdict that stood in it and the head of pytest's report. Run that one test alone, in
-the tier it failed in:
+first verdict that stood in it ("says first") and the head of pytest's report. "Says first"
+is the first verdict that *stood* in the test, and that is not always the new one: a test
+that reproduces a pinned finding on purpose has that finding's verdict standing in it on
+the unmodified tree, and it is listed first whatever else was said after it. Where the two
+disagree, the report is the one to read: it is what the test failed for. Run that one test
+alone, in the tier it failed in:
 
 ```bash
 MMR_EXEC_MODEL_TIER=2 ./.venv/bin/python -m pytest \
@@ -532,7 +616,9 @@ The specification is additions only.
 6. Add its row to the table in section 6.
 
 Adding lines to the specification never needs the four-point protocol. Changing or removing
-one does (section 9).
+one does (section 9). That does not make every addition safe: one added line can switch a
+rule off, and the guard does not see it. Step 2 is what does, which is why a rule gets its
+teeth in the change that adds it.
 
 ### A seed
 
@@ -574,16 +660,38 @@ mechanical rules protect it (`scripts/invariants_guard.py`; hooks are installed 
 
 What counts as removing a property depends on the file. In a test file it is a removed
 line that holds an assertion, a test, a property decorator or a generator bound. **In a
-judge** (a module of the spec named `*_spec.py` that is not a test file:
-`execution_spec.py`) **it is every removed line of code.** A judge's rules are
-`if <condition>: verdict(...)`, the arithmetic the conditions are stated in, and literal
-tables; none of that looks like an assertion, so until this rule existed a verdict could
-be deleted, a condition loosened or a row of the policy table dropped with no evidence
-asked for. Which lines are code is read off the committed file by its tokens: a comment, a
-blank line and docstring prose are not. A changed line is a removed line, whichever way it
-was changed, because the guard cannot tell a condition that was tightened from one that was
-loosened. New lines alone never trip it. `tests/test_invariants_guard_judge_rules.py`
-holds all of this, on a small judge and on the real one.
+judge** (every Python module of the spec that is not a test file, whatever it is called:
+`execution_spec.py` is the one there is) **it is every removed line of code.** A judge's
+rules are `if <condition>: verdict(...)`, the arithmetic the conditions are stated in, and
+literal tables; none of that looks like an assertion, so until this rule existed a verdict
+could be deleted, a condition loosened or a row of the policy table dropped with no
+evidence asked for. Which lines are code is read off the committed file by its tokens: a
+comment, a blank line and docstring prose are not. A changed line is a removed line,
+whichever way it was changed, because the guard cannot tell a condition that was tightened
+from one that was loosened.
+
+A judge is read twice, and what either reading finds is a removed rule line. Once off the
+staged patch, as a test file is. And once with no patch between: the judge as the commit
+before has it is compared with what is staged under its name, and a line of its code that
+is no longer there, in order, is removed. The second reading exists because the first is of
+what git *prints*, and that was wrong twice: under `color.ui = always` no line began with
+a `-`; and where git printed the lines around a change (`GIT_DIFF_OPTS`, which takes
+precedence over `--unified`; `diff.interHunkContext`, which fuses nearby hunks) a removed
+rule line was taken for the line a few above it, and went unseen whenever that one was a
+comment or prose. The patch is now asked for with neither, without text-conversion filters
+and with every file as text; and what git is told to keep out of a patch, the comparison
+does not need. **A judge that is renamed or deleted is every line of it removed**: the
+commit that does it is asked for the argument. Under another module's name it is still a
+judge; under a test file's name, or outside `tests/invariants/`, it is not.
+`tests/test_invariants_guard_judge_rules.py` holds all of this, on a small judge and on the
+real one.
+
+**What the guard does not see is an added line.** New lines alone never trip it, by
+design: adding to the specification has to stay cheap. And one added line can switch a
+rule off: a `return` at the top of `Spec.end` passes the guard. What fails on it is the
+judge's own teeth tests (`tests/invariants/test_execution_spec.py`: every clause of every
+rule has a trace that must produce it). The guard's tests show both halves: the guard lets
+that commit through, and the judge's tests fail on that judge.
 
 The guard is review hygiene, not a security control: it does not survive
 `git commit --no-verify`, and `ALLOW_SPEC_REVISION=1` overrides it. The first line of
@@ -598,19 +706,53 @@ Every place where the unmodified code is known to leave the specification, or wh
 harness showed something the owner has to decide. **None has been fixed, none has been
 signed off, and none has been tried against the paper gateway.** Each is a strict xfail (or,
 where the specification is silent, a green test that says what happens), so a fix makes its
-test fail until the pin is removed with it.
+test fail until the pin is removed with it. Where a finding is pinned by a record or held by
+a green test (below), a fix changes the record or fails that test as well.
 
 `tests/test_execution_model_docs.py` holds this list to the tree: every finding id that
 appears in the harness is a row here, and every row is an id that appears there.
 
-**What the pins cost.** In the 15,942 sequences of tier 2 the pinned findings answer for
-4,718 verdicts, each one produced by the strict specification and then matched by an exact
-predicate, under the ceiling on record for its sequence: FN-J 2,107, FN-W 601, FN-A 534,
-FN-H 342, FN-B 320, FN-C 286, FN-K 189, FN-M 112, FN-L 88, FN-D 59, FN-I 47, FN-T 11,
-FN-AF 10, FN-AB 4, FN-G 3, FN-AC 2, FN-AD 2, FN-AE 1. That is the debt a green run carries.
-(The figures are the record's, `tests/execution_model/expected_counts.json`; the tally of a
-run counts the same verdicts as they are answered for, and more: the tests that reproduce a
-finding on purpose are counted too.)
+**What the pins cost.** A green run is green with all of the following suppressed, in three
+ways. A tally counts the first under `answered`, and the other two under `stood`, in tests
+that passed. The figures of the first two ways are the records' and those of the third the
+catalogue's: `tests/test_execution_model_docs.py` computes all of them.
+
+1. *Answered for by a predicate.* In the 15,942 sequences of tier 2 the pinned findings
+   answer for 4,718 verdicts, each one produced by the strict specification and then matched
+   by an exact predicate, under the ceiling on record for its sequence: FN-J 2,107, FN-W 601,
+   FN-A 534, FN-H 342, FN-B 320, FN-C 286, FN-K 189, FN-M 112, FN-L 88, FN-D 59, FN-I 47,
+   FN-T 11, FN-AF 10, FN-AB 4, FN-G 3, FN-AC 2, FN-AD 2, FN-AE 1. (The record is
+   `tests/execution_model/expected_counts.json`.) In the 19,072 cells of the three records
+   of the single-step product they answer for 632 more: FN-D 322, FN-F 171, FN-H 139.
+2. *Pinned by a record, with no predicate.* Two findings of the single-step product, in the
+   worlds where the broker leaves a positions or an open-orders request unanswered: new
+   exposure is placed there as where nothing is wrong (FN-W of this list; the product's
+   file calls it FN-V), and the refusal FN-F is about is final there. Their verdicts
+   *stand*, the worlds' tests pass, and what holds them is each world's record, to the
+   count and to the digest: 2,332 verdicts in the three records (256 in the tier-1 product,
+   1,948 in the full product's 15,768 cells, 128 where neither read is answered): I1a
+   unauthorised 1,101, I2 now 1,101, I2 entry-fills 109, I3 final 21.
+3. *Held by a green test of its own.* What the chokepoint table sets aside from its columns.
+   Six things (a route that is another US venue than the listing: the chokepoint's FN-W;
+   and FN-Y: no conId, a quantity and a limit held as binary floats, an unknown order type,
+   a trailing stop with no trail), each in the 42 of its 50 cells in which the chokepoint
+   places it: 252 verdicts CP structure and 84 CP placed. And three gate records in a state
+   nobody declared (FN-AA): 3 verdicts CP placed. That is 339 verdicts in every process
+   that runs the table's file, which is every process of a run.
+
+<!-- TALLY: measured -->
+**In a tally** of a whole run of tier 2 in four processes (measured 2026-12-12; the same in
+every whole run of that day) that is: `answered` 5,922 (the 4,718, what predicates answer
+for in the product's worlds each time one is played, and the tests that reproduce a finding
+on purpose); and under `stood`, in tests that passed, 5,583 verdicts, of which 3,528 are in
+the product's file and 1,756 in the chokepoint table's.
+<!-- /TALLY -->
+Most of those are the second and the third way: the full product's 1,948 once, the
+table's 339 in each of the four processes (1,356), and the product's other worlds as often
+as a test plays them (a test every process runs is counted in each, and several tests of
+the product play its worlds again to hold them to something else). The rest, in those two
+files and in the other three, are the harness's own teeth. **None of the three ways is
+"the debt" by itself; a green run carries all of them.**
 
 Paths are under `trader/`. "Decision" means the specification and the code disagree and it
 is not obvious which should change.
@@ -627,7 +769,7 @@ exact predicates in `tests/execution_model/findings.py`.
 | FN-C | The attached legs of an entry that has not filled are counted as working reductions: an unrelated exit cancels them and the entry later fills with no stop; another owner's resting bracket clamps a close. | I8 unneeded, I3 unplaced | `trading/executioner.py:270-271`, `:284-298`, `:331` |
 | FN-D | The direct path values a short-opening SELL limit at its limit: `SELL 20000 LMT 1` on a $10 stock passes a 10 % cap that refuses it on the approve path; with no quote it still opens. | I1b, I1a, I2 | `trading/trading_runtime.py:4249-4263`; `trading/executioner.py:726-742` |
 | FN-E | A failed replacement re-places an order whose cancellation the operator had already requested. | I6 more, I1a | `trading/executioner.py:331-342`; `trading/trading_runtime.py:4122-4154` |
-| FN-F | An exit is refused for exit legs it would have dropped (`spec.validate()` runs before classification). Where a read is unanswered the refusal is also final. | I3 unplaced, I3 final | `trading/trading_runtime.py:3334-3336`; `trading/proposal.py:279` |
+| FN-F | An exit is refused for exit legs it would have dropped (`spec.validate()` runs before classification). Where a read is unanswered the refusal is also final: no predicate answers for that form, and the single-step product pins it by its record. | I3 unplaced, I3 final | `trading/trading_runtime.py:3334-3336`; `trading/proposal.py:279` |
 | FN-G | to-market re-creates a stop leg that had ended: a stop the operator had cancelled comes back attached to the market order. | I10 legs | `sdk.py:1469-1477` |
 | FN-H | A protective leg is bound to its entry's fill, not to the position: a flip's stop can wake before the position has crossed; a stop outlives the position its entry opened. **Decision.** | I2 | `trading/trading_runtime.py:2229-2249`, `:3756-3796` |
 | FN-I | An exit attempted while the socket is down is journaled REJECTED: a retry with the link back replays the refusal. | I3 final | `trading/trading_runtime.py:2969`, `:2387`, `:2328`; `trading/executioner.py:615` |
@@ -658,10 +800,10 @@ silent. The last two are not about orders.
 |---|---|---|---|
 | FN-U | A working order that another API client placed is invisible to reduction coordination: a close goes out in full beside it. Rests on an unmeasured broker behaviour. Outside the catalogue (one client). | I2 | `tests/test_execution_model_judge.py` |
 | FN-V | A first connect whose start-up sync the broker leaves unanswered dies in a task nobody awaits: the process stays up with no pulse and no positions, never asks again, and refuses an exit for good as an open. | I11 swallowed, I3 final | `tests/invariants/test_execution_path.py`. **The same mechanism is pinned as FN-AK by the soak.** The single-step product uses the id FN-V for another finding: see FN-W |
-| FN-W | While the broker leaves positions or open-orders requests unanswered, new exposure is placed as where nothing is wrong: the order path never asks the broker, and reads the session's cache. **Decision.** | I1a, I2 | `tests/invariants/test_execution_path.py`; predicate in `tests/execution_model/explored.py`. **The single-step product (`tests/test_execution_model_table.py`) records this same finding under the id FN-V.** |
-| FN-W (the chokepoint's) | A US stock whose contract names one US venue as its route and another as its listing is sent to the first directly, not through SMART. **Decision.** **A second finding under the same id.** | I4 route | `tests/invariants/test_execution_chokepoint_table.py`, `tests/test_execution_model_table.py` (`catalogue.SET_ASIDE`) |
-| FN-Y | The chokepoint sends on what the specification's rule for a frame refuses: a contract with no conId, a number held as a binary float, an unknown order type, a trailing stop that states no trail. A caller can reach the last through `place_standalone_order`. | I4, CP structure | `tests/invariants/test_execution_chokepoint_table.py`, `tests/test_execution_model_table.py` |
-| FN-AA | The chokepoint's check of an opening token's gate record is a denylist of two words; the specification's rule is an allowlist. A check in a state nobody declared would be taken for one that passed. No path writes one today. **Decision.** | CP | `tests/invariants/test_execution_chokepoint_table.py` |
+| FN-W | While the broker leaves positions or open-orders requests unanswered, new exposure is placed as where nothing is wrong: the order path never asks the broker, and reads the session's cache. **Decision.** | I1a, I2 | `tests/invariants/test_execution_path.py`; predicate in `tests/execution_model/explored.py`. **The single-step product (`tests/test_execution_model_table.py`) records this same finding under the id FN-V.** No predicate answers for it there: the product pins it by its record, and its verdicts stand in tests that pass |
+| FN-W (the chokepoint's) | A US stock whose contract names one US venue as its route and another as its listing is sent to the first directly, not through SMART. **Decision.** **A second finding under the same id.** | I4 route | `tests/invariants/test_execution_chokepoint_table.py`, `tests/test_execution_model_table.py` (`catalogue.SET_ASIDE`). Set aside from the table's columns and held by a green test: its verdicts stand in it |
+| FN-Y | The chokepoint sends on what the specification's rule for a frame refuses: a contract with no conId, a number held as a binary float, an unknown order type, a trailing stop that states no trail. A caller can reach the last through `place_standalone_order`. | I4, CP structure | `tests/invariants/test_execution_chokepoint_table.py`, `tests/test_execution_model_table.py`. Set aside from the table's columns and held by a green test: its verdicts stand in it |
+| FN-AA | The chokepoint's check of an opening token's gate record is a denylist of two words; the specification's rule is an allowlist. A check in a state nobody declared would be taken for one that passed. No path writes one today. **Decision.** | CP | `tests/invariants/test_execution_chokepoint_table.py`. Set aside from the table's columns and held by a green test: its verdict stands in it |
 | FN-AB | Before the execution report of a fill has arrived, a request is read against the position as it was before the fill. Rests on an unmeasured broker behaviour. **Decision.** | I1b, I3 final | `tests/test_execution_model.py`; `explored.py` |
 | FN-AC | Two working orders that a rejected protective order displaced together are put back one at a time: where they were alternatives, putting the second back cancels the first again, and the answer reports both as re-placed. | I5f | `tests/test_execution_model.py`; `explored.py` |
 | FN-AD | A cancel asked while the socket is down is not answered: the caller is handed an exception where every other request made then is handed a refusal. **Decision.** | I11 unanswered | `tests/test_execution_model.py`; `explored.py` |
