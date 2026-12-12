@@ -118,6 +118,22 @@ while true; do command sleep 0.05; done
 '''
 
 
+# The harness is started through a trampoline that puts SIGINT back to its default first.
+#
+# A signal that is ignored when a non-interactive bash starts cannot be trapped by it ("signals ignored
+# upon entry to the shell cannot be trapped or reset"), and pytest is started with SIGINT ignored more
+# often than it seems: as a background job of a script, by `nohup ... &`, by some CI runners - a shell
+# without job control gives every asynchronous command SIG_IGN for SIGINT, and a child inherits it. There
+# the launcher's `trap cleanup SIGINT` did nothing, the harness's `kill -INT` was ignored, and the two
+# SIGINT cases below waited out their 120 seconds: on 2026-12-12 both failed in a full run of the suite
+# that had been started in the background, and passed alone. What these tests state is what the launcher
+# does when it is asked to stop; how the test process itself was started is not part of it.
+# (The same holds for the launcher: started with SIGINT ignored it cannot trap SIGINT either - `docker
+# stop` sends SIGTERM, which it does trap.)
+TRAMPOLINE = ("import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); "
+              "os.execvp('bash', ['bash'] + sys.argv[1:])")
+
+
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -147,7 +163,8 @@ class Stop:
                     others.append(process)
                     (self.run_dir / f'{name}.pid').write_text(f'{process.pid}\n')
             process = subprocess.Popen(
-                ['bash', str(harness), str(START_MMR), str(self.home), sys.executable, str(service), mode, send,
+                [sys.executable, '-c', TRAMPOLINE,
+                 str(harness), str(START_MMR), str(self.home), sys.executable, str(service), mode, send,
                  str(exit_code), data, trader, strategy],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
             try:
@@ -233,3 +250,16 @@ class TestCliMode:
         for name in TRADING + SIDE:
             assert stop.record(name) == ['started'], (name, stop.record(name))
         assert stop.flag is False and stop.force_killed == 0 and stop.ticks == 0
+
+
+class TestHowPytestWasStartedDoesNotMatter:
+    def test_the_sigint_cases_pass_in_a_pytest_that_was_started_with_sigint_ignored(self):
+        """The SIGINT cases, in a pytest process that ignores SIGINT from its first instruction - what a
+        background job of a script gets. Before the trampoline both waited out their 120 seconds there."""
+        cases = [f'{__file__}::TestAnOrderlyStop::test_the_trading_services_are_asked_with_sigint_and_leave_by_themselves',
+                 f'{__file__}::TestCliMode::test_a_cli_session_that_is_interrupted_touches_no_service_of_the_running_stack']
+        child = subprocess.run(
+            ['bash', '-c', 'trap "" INT; exec "$0" -m pytest "$@" -q -p no:cacheprovider', sys.executable, *cases],
+            capture_output=True, text=True, timeout=400)
+        assert child.returncode == 0, child.stdout[-3000:] + child.stderr[-2000:]
+        assert '3 passed' in child.stdout, child.stdout[-3000:]
