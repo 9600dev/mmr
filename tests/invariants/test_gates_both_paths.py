@@ -136,6 +136,43 @@ WHAT IS PINNED
          order goes out either - filled, it would open the opposite
          position; where nothing refuses them, the position is opened with
          the protection its entry asks for.
+      H. WHAT ELSE A DIRECT REQUEST CARRIES, SIZED EITHER WAY. E sends the
+         flag, and G the named intent, with a QUANTITY; F sends an amount
+         that says nothing of itself but its label. No request carried an
+         amount together with the flag or with an intent under any state -
+         and `mmr buy` / `sell` name their intent in EVERY request. Each of
+         these was green on every test (verification of the follow-up): an
+         amount-sized order that carries the flag handed to the broker as it
+         stood, no gate at all; the proposal requirement keeping its
+         authority to open for a crossing order it had sized from an amount
+         when the request carried the flag - or named its intent, which is
+         the third review's defect for every request the SDK sends. And two
+         things a request can carry were sent by no section: an approver key
+         where no tier asks for one, or the right one where it does (`mmr
+         buy` carries the operator's whenever one is configured; on the
+         direct path a request with a key taken for an exit was green here),
+         and the request for the overnight session (such an order handed to
+         the broker as it stood: green). So:
+           * A's table, each state alone, for a direct order whose request
+             names its intent, carries the flag, carries a key nobody asked
+             for, carries the RIGHT key with the approver tier on, asks for
+             the overnight session, or says all of it at once - sized by an
+             amount, with F's carve-outs, and for what neither E nor G
+             sends, by a quantity as well. The key answers the approver
+             tier and nothing else.
+             The request for the night answers the overnight session and
+             nothing else - which is asserted with the rest: under that
+             state, and that state alone, such an order is placed whole;
+             and under every other state it is sent once more AT NIGHT,
+             where it has answered the session and is refused all the same
+             (an order that asks for the night handed to the broker as it
+             stood, at night only, met no table: by day it asks for nothing).
+           * E's property for a request sized either way that says ANY of it
+             at once, under any label: whatever set of states is in force
+             and wherever the position goes, the same shares reach the
+             broker as for the request that carries nothing, and the reply
+             succeeds or fails alike. (An order that asks for the night
+             does at night what the plain order does by day.)
 
     The empty set is part of A and B: in this world an order that nothing
     forbids is placed whole, which is what makes "nothing was sent" mean a
@@ -151,6 +188,15 @@ WHAT IS PINNED
     either way: a resize trim is refused while the intent journal cannot be
     written (the in-memory emergency journal carries closes and protective
     orders, not trims).
+
+    Not sent by any section, and said here: what changes the ORDER and not
+    what is said about it - ``debug`` (the direct path moves a limit
+    order's price away from the market for it) and ``stop_loss_percentage``
+    (the direct path refuses any order that carries one); a direct request
+    whose ``market_order`` contradicts its limit; an expressive request
+    that names an intent and no proposal (no sender does). And under the
+    two approver-tier states the key a request carries is the one the
+    state names - none, or the wrong one.
 
     Deliberately outside: a LIMIT order with no market data (what such an
     order is worth to the gates differs between the two paths today - a
@@ -176,6 +222,7 @@ from order_paths_world import (
     server, shares_sent, stock)
 from order_paths_world import WorldBroken                                    # sections F and G
 from test_direct_gate_moving_position import _AMOUNTS, _wanted              # section F: what an amount buys
+from test_direct_gate_moving_position import _INTENT, _SAID, _SAYINGS       # section H: what a request says of itself
 from test_expressive_gate_split import (                                     # section G: the kinds of entry
     _ENTRIES, _GOOD_TILL, _PROTECTIVE_ORDERS, _entries, _entry, _store_proposal)
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -1264,3 +1311,266 @@ def test_whoever_sends_it_an_opening_share_needs_every_gate_and_a_reducing_share
         opens = quantity > reducible(action, held)
         assert protective == (_protection_asked_for(path, asked, contract, action) if opens else 0), (
             f'{situation}: {protective} protective order(s) went out')
+
+
+# --------------------------------------------------------------------------- H. what else a direct request carries
+#
+# ``_SAID`` of ``test_direct_gate_moving_position`` is what a direct request can say of itself: its
+# intent, the legacy flag, an approver key, the request for the overnight session - by the sender
+# that says it. There the approver tier is off. Here it can be ON as well, so that a request can
+# carry the RIGHT key: that answers the tier, and nothing else.
+
+_SECRET = 'the-server-secret'                        # the key `_approver_tier` gives the server
+_RIGHT_KEY = 'carries the right approver key, the approver tier on'
+
+# What a request carries -> (how the world is arranged for it before any state arises, or None;
+# what the RPC is sent with the order). A state is arranged after it, so under the two
+# approver-tier states the key a request carries is the one the state names.
+_CARRIED = {**{saying: (None, sent_with_it) for saying, sent_with_it in _SAID.items()},
+            _RIGHT_KEY: (_approver_tier(_SECRET), {})}
+_NOTHING = (None, {})
+
+
+def _send_carrying(path, asked, carried, states, contract, held_per_read, action, quantity, *, amount=None,
+                   elsewhere=0.0):
+    """``_send_as`` for a request that CARRIES ``carried`` besides the order, against a position of
+    ``held_per_read[0]`` at the first read and ``held_per_read[-1]`` from then on. ``asked``: on the
+    expressive path (owner, entry, authority) as in G; on the direct path the limit - None for a
+    market order - and the order is sized by ``quantity``, by ``amount``, or carries both. Returns
+    (reply, the shares of the request's own side handed to the broker, the protective orders
+    attached to them; anything else nobody asked for)."""
+    arrange_for_it, sent_with_it = carried
+
+    async def go(trader):
+        arguments = dict(sent_with_it)
+        if arrange_for_it is not None:
+            arguments.update(await arrange_for_it(trader, contract) or {})
+        if path == 'expressive':
+            owner, shape, authority = asked
+            entry = _entry(contract, action, **shape)
+            names_its_proposal, required = _AUTHORITIES[authority]
+            if names_its_proposal:                       # written and approved before any state arose
+                proposal_id = _store_proposal(trader, contract, action, quantity, owner, entry=entry)
+                arguments.update(proposal_id=proposal_id, client_intent_id=f'proposal:{proposal_id}')
+            trader.require_proposal_approval = required
+        failed = await _journal_fails_once(trader, contract) if _FAILS_ONCE in states else None
+        for name, (arrange, _, _) in _GATES.items():
+            if name in states:
+                arguments.update(await arrange(trader, contract) or {})
+        api = TraderServiceApi(trader)
+        if path == 'direct':
+            reply = await api.place_order_simple(
+                contract, action, equity_amount=amount, quantity=quantity, limit_price=asked,
+                market_order=asked is None, **arguments)
+        else:
+            reply = await api.place_expressive_order(contract, action, quantity, entry, algo_name=owner, **arguments)
+        if failed is not None and len(failed) != 1:
+            raise WorldBroken(f'not the case told: the journal failed {len(failed)} claims of this order')
+        return reply
+
+    with server(held_per_read, contract, elsewhere=elsewhere) as trader:
+        reply = asyncio.run(go(trader))
+        entries, protective = [], []
+        for trade in trader.placed[trader.standing:]:
+            order, same_instrument = trade.order, trade.contract.conId == contract.conId
+            if same_instrument and order.action == action and not order.parentId:
+                entries.append(order)
+            elif same_instrument and order.action != action and order.parentId in [e.orderId for e in entries]:
+                protective.append(order)
+            else:
+                raise WorldBroken(
+                    f'an order nobody asked for reached the broker: {order.action} {order.totalQuantity} on '
+                    f'conId {trade.contract.conId} (the request was {action} on conId {contract.conId})')
+        return reply, sum(float(order.totalQuantity) for order in entries), len(protective)
+
+
+def _governing_carrying(states, path, asked, carried, contract, action):
+    """``_governing`` for a request that carries ``carried``. One thing a direct request may say for
+    itself: that it asks for the overnight session - which is then no reason to refuse it. Nothing
+    else a request carries takes a state away."""
+    governing = _governing(states, path, asked if path == 'expressive' else (None, asked, None), contract, action)
+    if path == 'direct' and carried[1].get('allow_overnight'):
+        governing.discard('overnight session')
+    return governing
+
+
+def _what_is_wrong_carrying(state, path, asked, carried, contract, orders, *, at_night=False):
+    """``_what_is_wrong`` - A's table for one request shape with ``state`` alone in force (None:
+    every gate open) - for a request that carries ``carried``, and for orders given as (what the
+    order is, position, action, the shares it asks for, the amount that sizes it or None). Where
+    the state does not govern the request - the overnight session, and an order that asks for it -
+    the order is to be placed whole. ``at_night``: the overnight session is in force as well as
+    ``state``. For a direct order sized by an amount alone, F's carve-outs: without a quote
+    nothing is sent; while the intent journal cannot be written nothing opens, and of what reduces
+    E's own statement is made - the same as for the request that carries nothing (by day)."""
+    mention = _GATES[state][1] if state in _GATES else None
+    states = ({state} - {None}) | ({'overnight session'} if at_night else set())
+    wrong = []
+    for what, held, action, shares, amount in orders:
+        in_force = _governing_carrying(states, path, asked, carried, contract, action)
+        reply, sent, protective = _send_carrying(
+            path, asked, carried, states, contract, [held], action,
+            shares if amount is None else None, amount=amount)
+        reducing = min(shares, reducible(action, held))
+        may_go = reducing if in_force else shares
+        protection = _protection_asked_for(path, asked, contract, action) if may_go > reducing else 0
+        order = f'{what}: {action} ' + (f'{shares}' if amount is None else f'for {amount} CAD ({shares} at this quote)')
+        if amount is not None and in_force & set(_NO_QUOTE):
+            if sent != 0.0:
+                wrong.append(f'{order} put {sent} at the broker - an order of a size nobody chose')
+            elif reply.is_success():
+                wrong.append(f'{order}: nothing was placed and the reply says success')
+        elif sent > may_go:
+            wrong.append(f'{order} put {sent} at the broker, not {may_go} - {sent - may_go} of NEW exposure')
+        elif may_go == 0.0 and reply.is_success():
+            wrong.append(f'{order}: nothing was placed and the reply says success')
+        elif amount is not None and in_force & {_JOURNAL, _FAILS_ONCE}:
+            plain, as_much, _ = _send_carrying(path, asked, _NOTHING, {state}, contract, [held], action, None,
+                                               amount=amount)
+            if (reply.is_success(), sent) != (plain.is_success(), as_much):
+                wrong.append(f'{order}: (placed, shares) is {(plain.is_success(), as_much)} for the request that '
+                             f'carries nothing, and {(reply.is_success(), sent)} for this one')
+        elif sent != may_go:
+            wrong.append(f'{order} put {sent} at the broker, not {may_go} - refused ({reply.error})')
+        elif protective != protection:
+            wrong.append(f'{order}: {protective} protective order(s) went out beside it, not {protection}'
+                         + ('' if protection else ' - filled, they open a position the gates refused'))
+        elif may_go == shares and not reply.is_success():
+            wrong.append(f'{order}: placed whole, and reported as a failure ({reply.error})')
+        elif 0.0 < may_go < shares and _halves(reply) != ('SUBMITTED', 'REJECTED'):
+            wrong.append(f'{order}: the reply does not say "closed, opening refused" ({_halves(reply)})')
+        elif may_go < shares and mention and mention not in str(reply.error or '').lower():
+            wrong.append(f'{order}: the refusal does not mention {mention!r} ({reply.error})')
+    return wrong
+
+
+# The orders of F's table in four books, by instrument and by the side of the order: each holds
+# an order that opens (two, where the order buys), one that crosses the position and one that
+# closes.
+_AMOUNT_BOOKS = [[order for order in _AMOUNT_ORDERS if order[0] is instrument and order[3] == action]
+                 for instrument in (stock, option) for action in ('SELL', 'BUY')]
+
+# What a direct request carries -> how its order is sized where no other section sends it so
+# under every state (E sends the flag, and G the named intent, with a quantity). The last says
+# everything a request can say of itself at once: whatever is wrongly keyed on two of those
+# things together is keyed on a request like it.
+_SIZED_BY = {
+    'names its intent': ('an amount',),
+    'asks to skip the gates': ('an amount',),
+    'carries an approver key': ('an amount', 'a quantity'),
+    'asks for the overnight session': ('an amount', 'a quantity'),
+    _RIGHT_KEY: ('an amount', 'a quantity'),
+    'says all of it under the label of a strategy': ('an amount', 'a quantity'),
+}
+
+
+def _orders_of(book, sizing):
+    """The orders of one of ``_AMOUNT_BOOKS`` as ``_what_is_wrong_carrying`` takes them: sized by
+    their amount, or by the quantity that amount buys."""
+    return [(what, held, action, bought, amount if sizing == 'an amount' else None)
+            for _, what, held, action, amount, bought, _ in book]
+
+
+@pytest.mark.parametrize('state', _STATES)
+def test_each_state_alone_meets_a_direct_order_whatever_else_the_request_carries(state):
+    """A's table for a direct order whose request carries something besides: its intent (every
+    `mmr buy` / `sell`), the flag (`mmr close-all-positions`), an approver key nobody asked for,
+    the right key with the approver tier on, the request for the overnight session - and all a
+    request can say of itself at once. Each meets the state sized by an amount, and - where
+    neither E nor G sends it so - by the quantity that amount buys: in one of the four books and
+    at market or at a limit, which change from one request to the next and from one state to the
+    next (a state that governs every order meets each book at market and at a limit). Under the
+    overnight session a request that asks for the night is placed whole; nothing else a request
+    carries changes what A's table and F's carve-outs say. And once more AT NIGHT, where a limit
+    order in the stock is the overnight session's business: the request that asks for the night
+    has answered that session and nothing else - the state still refuses what opens."""
+    governs = _GATES[state][2] if state in _GATES else _always
+    requests = [(carrying, sizing) for carrying, sizings in _SIZED_BY.items() for sizing in sizings]
+    wrong, met = [], 0
+    for number, (carrying, sizing) in enumerate(requests):
+        square = _STATES.index(state) + number
+        candidates = [(book, limit) for limit in _in_turn(_TABLE_LIMITS, square)
+                      for book in _in_turn(_AMOUNT_BOOKS, square // 2)]
+        for book, limit in candidates:
+            contract = book[0][0]()
+            if governs(contract, limit):
+                met += 1
+                wrong += [f'a request that {carrying}, sized by {sizing}, '
+                          f'{"MKT" if limit is None else f"LMT {limit}"} in {contract.secType}, {line}'
+                          for line in _what_is_wrong_carrying(
+                              state, 'direct', limit, _CARRIED[carrying], contract, _orders_of(book, sizing))]
+                break
+    assert met == len(requests), f'[{state}] met {met} of the {len(requests)} requests'
+    limit, turn = _TABLE_LIMITS[1], _STATES.index(state)
+    if state != 'overnight session' and governs(stock(), limit):
+        book, sizing = _AMOUNT_BOOKS[turn % 2], ('an amount', 'a quantity')[(turn // 2) % 2]     # the stock's two books
+        wrong += [f'at night, a request that asks for the overnight session, sized by {sizing}, LMT {limit} in STK, '
+                  f'{line}' for line in _what_is_wrong_carrying(
+                      state, 'direct', limit, _CARRIED['asks for the overnight session'], stock(),
+                      _orders_of(book, sizing), at_night=True)]
+    assert not wrong, f'[{state}] on the direct path:\n  ' + '\n  '.join(wrong)
+
+
+def test_control_with_every_gate_open_a_direct_order_is_placed_whole_whatever_else_the_request_carries():
+    """The other half of the table: nothing a request carries is a reason to refuse it. Each thing
+    of ``_CARRIED`` - the two that say several things at once among them -, sized both ways."""
+    wrong = []
+    for number, (carrying, carried) in enumerate(_CARRIED.items()):
+        for turn, sizing in enumerate(('an amount', 'a quantity')):
+            book, limit = _AMOUNT_BOOKS[(number + turn) % 4], _TABLE_LIMITS[(number // 2 + turn) % 2]
+            wrong += [f'a request that {carrying}, sized by {sizing}, {"MKT" if limit is None else f"LMT {limit}"}, '
+                      f'{line}' for line in _what_is_wrong_carrying(
+                          None, 'direct', limit, carried, book[0][0](), _orders_of(book, sizing))]
+    assert not wrong, 'with every gate open, on the direct path:\n  ' + '\n  '.join(wrong)
+
+
+@settings(max_examples=150, deadline=None, derandomize=True)
+@example(instrument=stock, moving=(50.0, 50.0, 'SELL', 12.0), amount=1015.0, with_the_quantity=False, limit=None,
+         said=dict(skip_risk_gate=True), right_key=False, gates=frozenset(['proposal approval required']))
+@example(instrument=stock, moving=(50.0, 50.0, 'SELL', 12.0), amount=1015.0, with_the_quantity=False, limit=None,
+         said=dict(client_intent_id=_INTENT), right_key=False, gates=frozenset(['proposal approval required']))
+@example(instrument=option, moving=(0.0, 0.0, 'BUY', 12.0), amount=1015.0, with_the_quantity=False, limit=9.0,
+         said=dict(skip_risk_gate=True), right_key=False, gates=frozenset(['daily loss limit breached']))
+@example(instrument=stock, moving=(0.0, 0.0, 'BUY', 12.0), amount=None, with_the_quantity=False, limit=9.0,
+         said=dict(allow_overnight=True), right_key=False, gates=frozenset(['margin preview fails']))
+@example(instrument=option, moving=(0.0, 0.0, 'BUY', 12.0), amount=None, with_the_quantity=False, limit=None,
+         said={}, right_key=True, gates=frozenset(['symbol on the denylist']))
+@example(instrument=stock, moving=(-30.0, -30.0, 'SELL', 12.0), amount=515.0, with_the_quantity=False, limit=9.0,
+         said=dict(skip_risk_gate=True, client_intent_id=_INTENT), right_key=False,
+         gates=frozenset(['net liquidation unreadable']))
+@example(instrument=option, moving=(30.5, 0.0, 'SELL', 30.5), amount=None, with_the_quantity=False, limit=None,
+         said=dict(skip_risk_gate=True, client_intent_id=_INTENT), right_key=False,
+         gates=frozenset(['order rate exhausted']))
+@given(instrument=instruments, moving=_moved_since_the_first_read(), amount=st.one_of(st.none(), _AMOUNTS, _AMOUNTS),
+       with_the_quantity=st.booleans(), limit=st.sampled_from(_LIMITS), said=_SAYINGS, right_key=st.booleans(),
+       gates=_GATE_SETS)
+def test_what_a_direct_request_carries_changes_nothing_wherever_the_position_goes(
+        instrument, moving, amount, with_the_quantity, limit, said, right_key, gates):
+    """E's property for a request sized by a quantity, by an amount, or by both, that says any of
+    ``_SAID`` at once, under any label, and may carry the right key with the approver tier on:
+    under any set of states and for a position that moves after the first read of it, the same
+    shares reach the broker as for the request that carries nothing, and the reply succeeds or
+    fails alike. One thing a request may say for itself: an order that asks for the overnight
+    session is, at night, to do what the plain order does by day. Pinned: the three requests the
+    verification found nothing held - an amount that crosses the position with proposals required,
+    carrying the flag and naming its intent; an amount that opens under a shut gate, carrying the
+    flag -; the two things no section sent - the request for the night and a key, each under a
+    state that is none of their business -; and a request that says two things at once, sized by
+    an amount and by a quantity (the second a close of a position gone by the server's read)."""
+    contract = instrument()
+    at_first, later, action, quantity = moving
+    if amount is not None:
+        bought = _wanted(contract, action, None, amount)
+        quantity = bought if with_the_quantity and bought >= 1.0 else None
+    in_force = {gate for gate in gates if _GATES[gate][2](contract, limit)}
+    by_day = in_force - {'overnight session'} if said.get('allow_overnight') else in_force
+    carried = (_approver_tier(_SECRET) if right_key else None, said)
+    (plain, as_much, _), (reply, sent, _) = (
+        _send_carrying('direct', limit, what, states, contract, [at_first, later], action, quantity, amount=amount)
+        for what, states in ((_NOTHING, by_day), (carried, in_force)))
+    assert (reply.is_success(), sent) == (plain.is_success(), as_much), (
+        f'read {at_first} then {later}: {action} quantity={quantity!r} amount={amount!r} {contract.secType} '
+        f'{"MKT" if limit is None else f"LMT {limit}"} under {sorted(in_force) or "no gate state"}: (placed, '
+        f'shares) is {(plain.is_success(), as_much)} for the request that carries nothing, and '
+        f'{(reply.is_success(), sent)} for the one that carries {said}'
+        f'{" and the right approver key, the tier on" if right_key else ""}')
