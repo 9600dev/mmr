@@ -441,6 +441,94 @@ async def test_a_snapshot_replays_when_the_tracker_lost_an_observation(tmp_path)
         assert again['executions_complete'] is True
 
 
+def the_stop_trades_and_nobody_is_told(stack):
+    """The stop behind the entry's 40.5 shares sells them at the broker; no
+    message of it reaches the client. The account is flat afterwards."""
+    stop, = [order for order in stack.gateway.orders if order.order.permId == 1818]
+    stack.gateway.execute(stop, '40.5', '8.97', exec_id='stop-fill', at=SESSION.at, heard=False)
+    control(not [key for key in stack.gateway.positions if key[0] == ACCOUNT], 'the account is flat at the broker')
+
+
+def the_stop(snapshot) -> tuple:
+    row, = [row for row in snapshot['orders'] if row['permId'] == 1818]
+    return row['status'], row['filled'], row['remaining']
+
+
+def give_up_on_a_history_request_after(monkeypatch, seconds: float) -> None:
+    """The replay gives each of its two requests five seconds
+    (``replay_execution_history``). A test about one of them going unanswered
+    uses a shorter bound: the request is still really sent, really unanswered
+    and - the completed-orders one - really withdrawn."""
+    patient = execution_replay.replay_execution_history
+
+    async def impatient(ib, tracker, timeout=5.0):
+        return await patient(ib, tracker, timeout=seconds)
+
+    monkeypatch.setattr(execution_replay, 'replay_execution_history', impatient)
+
+
+UNREADABLE = ['the completed-orders request is not answered', 'the executions request is not answered',
+              'the request ends in an error']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('unreadable', UNREADABLE)
+async def test_a_snapshot_whose_own_replay_failed_is_not_complete_whatever_was_read_before(
+        tmp_path, monkeypatch, unreadable):
+    """A failed replay has to take BACK that the history is read. Everywhere
+    else a replay fails, the history was unread anyway (a fresh connection,
+    or a test that cleared the flag first); here it was read on this
+    connection, the tracker came to owe a replay later, and it is the attempt
+    to read again that fails - the gateway does not answer one of the two
+    requests, or the request ends in an error.
+
+    Meanwhile the stop has traded. What the snapshot can read itself it
+    reads: the open orders (the stop is no longer among them) and the
+    positions (its shares are gone). What it shows of the stop is the
+    tracker's row, and that row is from before - working, nothing filled.
+    The one thing that keeps the executor from acting on it (retiring the
+    holding, placing the stop again) is that the snapshot does not call
+    itself complete. With "the history is read" left standing it would: a
+    complete snapshot of a stop still working and its shares gone.
+
+    Nor is it revoked for good: when the broker answers again, the next
+    snapshot replays and is complete."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        asked = await owing_stack(stack)
+        the_stop_trades_and_nobody_is_told(stack)
+        if unreadable == 'the completed-orders request is not answered':
+            gateway.hold('completedOrders')
+        elif unreadable == 'the executions request is not answered':
+            gateway.hold('executions')
+        else:
+            stack.ib.reqCompletedOrdersAsync = AsyncMock(side_effect=ConnectionError('history unavailable'))
+
+        with monkeypatch.context() as impatient:            # the short bound ends with the failed attempt
+            give_up_on_a_history_request_after(impatient, 0.05)
+            snapshot = await trader.execution_snapshot()
+        sent = gateway.count('completedOrders') - asked
+        control(sent == (0 if unreadable == 'the request ends in an error' else 1),
+                'the snapshot made one replay attempt of its own, and it reached the gateway unless it failed first')
+        control(the_stop(snapshot) == ('PreSubmitted', 0, 40.5) and snapshot['positions'] == [],
+                'the snapshot shows the stop as the tracker last knew it, and the shares it stood behind are gone')
+
+        assert snapshot['executions_complete'] is False
+        assert snapshot['complete'] is False
+        assert (snapshot['orders_complete'], snapshot['positions_complete'], snapshot['account_confirmed']) == (
+            True, True, True), 'what the snapshot read itself is still good for an exit'
+        assert stack.tracker.health['replay_required'] is True, 'the replay is still owed: the retry keeps asking'
+
+        if unreadable == 'the request ends in an error':
+            del stack.ib.reqCompletedOrdersAsync
+        else:
+            gateway.release('completedOrders' if 'completed' in unreadable else 'executions')
+        again = await trader.execution_snapshot()
+        assert (again['executions_complete'], again['complete']) == (True, True)
+        assert the_stop(again) == ('Filled', 40.5, 0)
+        assert stack.tracker.health['healthy'] is True
+
+
 @pytest.mark.asyncio
 async def test_opens_are_suspended_for_as_long_as_the_broker_s_history_is_being_read(tmp_path):
     """The socket drops and comes back with the tracker owing NOTHING: every
