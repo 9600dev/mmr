@@ -22,12 +22,15 @@ carries the same numeric order id as one of ours.
 """
 import ast
 import asyncio
+import datetime as dt
 import pathlib
+import threading
 
 import pytest
 
 from broker_truth_harness import (SESSION, broker_order, broker_stack, control, shorten_startup_sync,
                                   skip_reconnect_backoff, stock, until)
+from trader.data.event_store import EventType
 from trader.trading import trading_runtime
 from trader.trading.order_lifecycle import OrderLifecycleTracker
 from trader.trading.trading_runtime import Trader
@@ -84,6 +87,13 @@ def holdings(trader) -> dict:
 def ledger(stack, perm_id) -> list:
     return [(event.action, event.quantity, event.price, event.strategy_name, event.conid, event.order_id)
             for event in stack.fills() if event.metadata['broker_identity'].endswith(f':perm:{perm_id}')]
+
+
+def cancellations(stack, perm_id) -> list:
+    """The ledger's cancellation rows of one order."""
+    return [(event.action, event.strategy_name, event.conid, event.order_id)
+            for event in stack.trader.event_store.query_since(dt.datetime(2000, 1, 1), EventType.ORDER_CANCELLED)
+            if event.metadata['broker_identity'].endswith(f':perm:{perm_id}')]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -149,6 +159,124 @@ async def test_what_the_broker_says_the_moment_the_first_replay_is_done_is_heard
         assert ledger(stack, COVER) == [('BUY', 15, 19.02, 'vwap', BBB.conId, 32)]
         assert [event.metadata.get('execId') for event in stack.fills()][-1] == 'right-after'
         assert holdings(stack.trader) == {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -25.0}
+
+
+# What the broker can say about the cover, and which of TWS's messages carry
+# it. A fill is announced by two messages and either can be the only one a
+# client gets; a cancellation is a status and nothing else.
+SAID = {
+    'a fill, by its execution and its status': {},
+    'a fill, by its status alone': {'report_execution': False},
+    'a fill, by its execution alone': {'report_status': False},
+    'the cancellation of the order': None,
+}
+# The two instants of a replay from which nothing but a live feed can hear the
+# broker. A replay reads the broker's history and the session's orders in one
+# turn of the event loop; it then waits for what it read to be journaled - on
+# a thread, so the loop runs - and only then is it acknowledged.
+INSTANTS = ['while what the replay read is being journaled', 'at the instant the replay is acknowledged']
+
+
+def the_broker_says(stack, cover, said):
+    if SAID[said] is None:
+        cover.status = 'Cancelled'
+        stack.gateway.report(cover)             # as TWS confirms a cancellation: the order, then its status
+        return said
+    return stack.gateway.execute(cover, 15, '19.02', exec_id='right-after', at=SESSION.at, **SAID[said])
+
+
+def the_broker_speaks(stack, instant, speak) -> list:
+    """Have ``speak()`` run once, on the event loop, at ``instant`` of the
+    next replay. Returns the list in which what was said is recorded."""
+    trader, tracker, spoken = stack.trader, stack.tracker, []
+    if instant == 'while what the replay read is being journaled':
+        loop, journaled = asyncio.get_running_loop(), tracker.flush
+
+        def journaled_while_the_broker_speaks(timeout=5.0):
+            # Runs on the thread the replay hands its wait to. "History read,
+            # replay not yet acknowledged" is the state only that wait is made
+            # in; the settling of a test (the same method) never meets it.
+            if not spoken and trader._execution_history_ready and tracker.health['replay_required']:
+                delivered = threading.Event()
+
+                def on_the_loop():
+                    try:
+                        spoken.append(speak())
+                    finally:
+                        delivered.set()
+
+                loop.call_soon_threadsafe(on_the_loop)
+                control(delivered.wait(10.0), 'the event loop to deliver what the broker said')
+            return journaled(timeout)
+
+        tracker.flush = journaled_while_the_broker_speaks
+    else:
+        acknowledge = tracker.mark_replay_complete
+
+        def the_replay_is_acknowledged_and_the_broker_speaks():
+            # Whether or not the tracker grants it (a journal slower than the
+            # replay's patience is refused): the instant is the same.
+            acknowledged = acknowledge()
+            if not spoken:
+                spoken.append(speak())
+            return acknowledged
+
+        tracker.mark_replay_complete = the_replay_is_acknowledged_and_the_broker_speaks
+    return spoken
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('said', list(SAID))
+@pytest.mark.parametrize('instant', INSTANTS)
+@pytest.mark.parametrize('connection', ['the first connection', 'a reconnect'])
+async def test_whatever_the_broker_says_once_the_replay_has_read_it_is_heard_on_the_feed_that_carries_it(
+        tmp_path, connection, instant, said):
+    """The test above lets the broker say ONE thing - a fill, announced by its
+    execution and its status together - at ONE instant, and the execution
+    alone satisfies every line of it: it passes with the STATUS feed connected
+    after the replay. Each feed has to be shown carrying something alone, and
+    at both instants from which only a feed can hear the broker:
+
+    * while what the replay read is being journaled. The replay has read the
+      broker's history and the session's orders; the event loop runs while
+      that is written down. A feed connected "once the journal is ready" is
+      too late for what is said now;
+    * at the instant the replay is acknowledged.
+
+    On a first connection nothing has connected the feeds before. On a
+    reconnect IBAIORx has carried the old registrations over, and
+    setup_subscriptions takes them off before it puts its own on: a gap
+    between the two loses the same message.
+
+    Afterwards the tracker's row, the ledger and the position MMR reports are
+    the broker's - a status-only fill is in the ledger with its price, an
+    execution-only fill with its execution id, and a cancelled order is not
+    still working."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        _entry, _stop, cover, _foreign = script_book(stack.gateway)
+        if connection == 'a reconnect':
+            await stack.connect()
+            await stack.settled()
+            stack.gateway.drop()
+        spoken = the_broker_speaks(stack, instant, lambda: the_broker_says(stack, cover, said))
+        await stack.connect()
+        control(spoken, f'the broker said something {instant}')
+        await stack.settled()
+
+        row = stack.rows()[(ACCOUNT, COVER)]
+        if said == 'the cancellation of the order':
+            assert (row['status'], row['filled']) == ('Cancelled', 0)
+            assert cancellations(stack, COVER) == [('BUY', 'vwap', BBB.conId, 32)]
+            assert ledger(stack, COVER) == []
+            assert holdings(stack.trader) == {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -40.0}
+        else:
+            assert (row['status'], row['filled'], row['remaining']) == ('Submitted', 15, 25)
+            assert ledger(stack, COVER) == [('BUY', 15, 19.02, 'vwap', BBB.conId, 32)]
+            if SAID[said].get('report_execution', True):
+                assert [event.metadata.get('execId') for event in stack.fills()][-1] == 'right-after'
+            assert cancellations(stack, COVER) == []
+            assert holdings(stack.trader) == {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -25.0}
+        assert ledger(stack, ENTRY) == [('BUY', 100, 10.5, 'orb', AAA.conId, 30)], 'and what was known is known once'
 
 
 # ---------------------------------------------------------------------------------------------
