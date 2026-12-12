@@ -59,6 +59,17 @@ WHAT IS STATED
     first setup has finished, when the start-up reconcile has run and after a reconnect
     (the same class, under "what a VARIABLE had set").
 
+    THE TIER ON BESIDE A GATE THAT IS OFF. ``Trader.connect()`` has a branch of its own for
+    one state of these keys - the approver tier ACTIVE while ``require_proposal_approval`` is
+    OFF - and off is the gate's shipped default: it is the state of an operator who arms the
+    tier and writes nothing else. No statement tried in every run held a threshold that its
+    VARIABLE had set in force in that state, and a start that took the threshold from the
+    file there - the tier a variable had armed is then OFF - failed only when a generated
+    example happened to be in it. So the state is stated by itself (the same class, under
+    "the tier ON beside a gate that is OFF"), tried in every run whatever Hypothesis draws:
+    the gate off and the tier on however each comes to be so, in each of the six ways, with
+    the file at its default path and named by TRADER_CONFIG.
+
 Nothing here connects to anything; the Trader is constructed and never started.
 That one class is the exception, and says so: there the Trader's own ``connect()`` runs, on
 tests/trader_connect_harness.py. Its gateway is scripted and the four ZMQ endpoints are
@@ -894,6 +905,79 @@ def started_by_its_entry_point(stage, reading) -> list:
     return read
 
 
+# ── ... and the tier ON beside a gate that is OFF ────────────────────────────────────────────
+# (added in the third review - no line above this one was changed)
+#
+# `Trader.connect()` has a branch of its own for ONE state of these keys: the approver tier
+# ACTIVE while require_proposal_approval is OFF. (It warns there: the tier asks for a key, and
+# nothing keeps the context that proposes from supplying it.) Off is the gate's shipped default,
+# so this is the state of an operator who arms the tier and writes nothing else. Of everything
+# above that is tried in every run with a VARIABLE in the environment of a service that is up,
+# not one statement has a threshold that its variable had set in force in that state:
+#
+#     the four rows                 keep the other two keys strict in the file, so the gate is
+#                                   on - but for the row that switches it off, the one statement
+#                                   that reaches the branch, and there the threshold and the
+#                                   time-to-live are the file's
+#     every spelling of a flag      states the gate alone, over the template's threshold of 0
+#     TRIED_IN_EVERY_RUN            has the gate on in four of its five statements, and the
+#                                   fifth, EVERY_VARIABLE_LOOSENS, switches the tier off together
+#                                   with the gate
+#     the entry point               is started as EVERY_VARIABLE_TIGHTENS states, and as
+#                                   EVERY_VARIABLE_LOOSENS does
+#
+# So a `Trader.connect()` that took the threshold from the FILE in that branch - for the live
+# account alone, or in either mode - passed every one of them. It failed only where the property
+# happened to generate a threshold in its variable in that state: under four of eleven
+# Hypothesis seeds it generated none in any of the six ways (with --hypothesis-seed=4711 the
+# three Python files of this package passed whole), and with no seed at all the live-only form
+# passed one ordinary run of the property in thirty. Started for real with
+# APPROVER_REQUIRED_ABOVE_USD=2500.5 over the shipped template, the live Trader on U999 was
+# constructed holding (False, 2500.5, one day) and was UP holding (False, 0.0, one day): an
+# operator who armed the tier with its variable, trading on the live account with the tier OFF
+# - every open above the threshold goes out without a key.
+#
+# So that state is stated by itself, in the class below under "the tier ON beside a gate that is
+# OFF":
+#
+#     tried in every run            the six statements below - the gate off and the tier on,
+#                                   however each comes to be so - in each of the six ways, with
+#                                   the file at its default path and named by TRADER_CONFIG
+
+# What an operator who arms the tier and nothing else has: the tier's variable ALONE, over the
+# shipped template - whose gate is off, whose threshold is 0 and whose time-to-live is a day.
+THE_TIERS_VARIABLE_ALONE = {GATE: Stated(False, None, False), TIER: Stated(2500.5, '2500.5', 0),
+                            TTL: Stated(24, None, 24)}
+# The tier's variable and the time-to-live's, each TIGHTENING a file that has the gate off.
+THE_TIER_AND_THE_TIME_TO_LIVE_TIGHTENED = {GATE: Stated(False, None, False), TIER: Stated(2500.5, '2500.5', 9_999_999),
+                                           TTL: Stated(2.0, '2', 500)}
+# All three variables, every one LOOSENING its file - and the tier, which EVERY_VARIABLE_LOOSENS
+# switches off, still ON: looser than the file has it.
+EVERY_VARIABLE_LOOSENS_AND_THE_TIER_IS_STILL_ON = {GATE: Stated(False, 'false', True),
+                                                   TIER: Stated(9_999_999.0, '9999999', 2500.5),
+                                                   TTL: Stated(500.0, '500', 1.5)}
+# A trader.yaml that has none of the three keys: the variables are all there is, and the gate's
+# says off.
+THE_VARIABLES_ALONE_AND_THE_GATE_OFF = {GATE: Stated(False, 'no', UNSTATED), TIER: Stated(5000.0, '5000', UNSTATED),
+                                        TTL: Stated(1.5, '1.5', UNSTATED)}
+# The time-to-live's variable alone, beside a tier that the FILE has on and a gate it has off.
+THE_TIME_TO_LIVES_VARIABLE_ALONE = {GATE: Stated(False, None, False), TIER: Stated(5000, None, 5000),
+                                    TTL: Stated(2.0, '2', 500)}
+# Three variables that are set and EMPTY - no statement at all - beside a file that has the tier
+# on and the gate off: the file's word stands, for all three.
+EMPTY_VARIABLES_AND_THE_FILES_TIER_ON = {GATE: Stated(False, '', False), TIER: Stated(5000, '', 5000),
+                                         TTL: Stated(1.5, '', 1.5)}
+THE_TIER_ON_BESIDE_A_GATE_THAT_IS_OFF = {
+    'the variable of the tier alone over the shipped template': THE_TIERS_VARIABLE_ALONE,
+    'the variables of the tier and the time-to-live tightening a file that has the gate off':
+        THE_TIER_AND_THE_TIME_TO_LIVE_TIGHTENED,
+    'all three variables loosening the file and the tier still on': EVERY_VARIABLE_LOOSENS_AND_THE_TIER_IS_STILL_ON,
+    'the variables alone over a file that has none of the three keys': THE_VARIABLES_ALONE_AND_THE_GATE_OFF,
+    'the variable of the time-to-live alone beside a tier that the file has on': THE_TIME_TO_LIVES_VARIABLE_ALONE,
+    'three empty variables beside a file that has the tier on and the gate off': EMPTY_VARIABLES_AND_THE_FILES_TIER_ON,
+}
+
+
 class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
     def test_a_trader_that_was_only_constructed_has_no_gate_to_hold_a_limit(self, site):
         """Why the statements above could not be about the gate: there is none until the
@@ -1108,6 +1192,83 @@ class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
                     f'{how}, started by trader_service.main{" with TRADER_CONFIG naming the file" if by_trader_config else ""}: '
                     f'the service on {stage.trader.ib_account} {moment} judges with a limit that is not the one written - '
                     f'(in force, written) = {judged_with_another}')
+
+    # ── the tier ON beside a gate that is OFF (added in the third review: the comment above this class) ──
+
+    def test_the_statements_with_the_tier_on_beside_a_gate_that_is_off_are_in_that_state_and_mean_what_they_say(
+            self, site):
+        """(Nothing is started.) So that none of the six can drift out of the state or into
+        agreeing with its file, and the six cannot shrink to one way of being off or on."""
+        template, _ = site
+        spelt = TestWrittenCorrectlyIsInForceInEitherMode.SPELT
+        defaults = inspect.signature(Trader.__init__).parameters
+        for named, stated in THE_TIER_ON_BESIDE_A_GATE_THAT_IS_OFF.items():
+            assert set(stated) == set(POLICY_KEYS), named
+            assert stated[GATE].in_force is False and stated[TIER].in_force > 0, named      # the state
+            for key, said in stated.items():
+                if said.variable in (None, ''):
+                    assert said.in_force == said.in_the_file, (named, key)      # no variable, or an empty one: the file's word
+                elif key == GATE:
+                    assert said.variable in spelt[False], (named, key)
+                else:
+                    assert float(said.variable) == said.in_force, (named, key)
+            # A start that held to its file, or fell back to the code default, is seen: the
+            # threshold or the time-to-live has a variable - where it says something, that is not
+            # what its file comes to; where it is empty, the file's word is not the code default.
+            assert any(stated[key].variable is not None for key in (TIER, TTL)), named
+            for key in (TIER, TTL):
+                said = stated[key]
+                if said.variable == '':
+                    assert said.in_force != defaults[key].default, (named, key)
+                elif said.variable is not None:
+                    its_file_comes_to = defaults[key].default if said.in_the_file is UNSTATED else said.in_the_file
+                    assert its_file_comes_to != said.in_force, (named, key)
+        every = list(THE_TIER_ON_BESIDE_A_GATE_THAT_IS_OFF.values())
+        assert len(every) == 6
+        # Between the six, each key is stated in each of the four places.
+        assert {(key, the_place_of(said)) for stated in every for key, said in stated.items()} == {
+            (key, place) for key in POLICY_KEYS for place in PLACES}
+        # The first is the shipped template and ONE thing more - the tier's variable.
+        alone = THE_TIERS_VARIABLE_ALONE
+        assert {key: said.in_the_file for key, said in alone.items()} == {key: template[key] for key in POLICY_KEYS}
+        assert [key for key, said in alone.items() if said.variable is not None] == [TIER]
+        # Where the gate's variable switches it off over a file, the file has the gate ON.
+        assert all(stated[GATE].in_the_file is True for stated in every if the_place_of(stated[GATE]) == OVER_THE_FILE)
+        # The tier's variable arms a tier the file has OFF, tightens one the file has on, and
+        # loosens one.
+        over_a_file = [stated[TIER] for stated in every if the_place_of(stated[TIER]) == OVER_THE_FILE]
+        assert any(said.in_the_file == 0 for said in over_a_file)
+        assert any(0 < said.in_force < said.in_the_file for said in over_a_file)
+        assert any(said.in_force > said.in_the_file > 0 for said in over_a_file)
+        # `connect()` asks one thing more of a tier that is on - whether the position sizer may
+        # size a trade ABOVE the threshold: a threshold that a variable had set is on each side
+        # of the sizer's shipped cap.
+        cap = yaml.safe_load((TEMPLATE.parent / 'position_sizing.yaml').read_text())['max_position_usd']
+        set_by_a_variable = [stated[TIER].in_force for stated in every if stated[TIER].variable]
+        assert min(set_by_a_variable) < cap < max(set_by_a_variable)
+        # The time-to-live's variable is shorter than its file's, and longer.
+        lives = [stated[TTL] for stated in every if the_place_of(stated[TTL]) == OVER_THE_FILE]
+        assert any(said.in_force < said.in_the_file for said in lives)
+        assert any(said.in_force > said.in_the_file for said in lives)
+
+    @EVERY_WAY
+    @pytest.mark.parametrize('by_trader_config', [False, True], ids=['the file at its default path', 'TRADER_CONFIG names the file'])
+    @pytest.mark.parametrize('named', list(THE_TIER_ON_BESIDE_A_GATE_THAT_IS_OFF))
+    def test_a_tier_that_is_on_beside_a_gate_that_is_off_is_in_force_as_stated_once_the_service_is_up(
+            self, site, tmp_path_factory, how, by_trader_config, named):
+        """The gate OFF and the tier ON - the state ``Trader.connect()`` has a branch of its own
+        for - however the two come to be so: each of the six statements, in either mode and
+        each way of naming it, on a host and as the container has it. Every one of the three
+        keys is in force on the service that is up, as it was stated; and so the tier is on
+        and the gate is off."""
+        stated = THE_TIER_ON_BESIDE_A_GATE_THAT_IS_OFF[named]
+        with a_service_that_is_up_as_stated(site, tmp_path_factory, how, stated, by_trader_config) as (trader, constructed):
+            assert on_the_account_it_was_told(trader, how)
+            assert not_in_force(trader, stated) == [], (
+                f'{how}{", TRADER_CONFIG naming the file" if by_trader_config else ""}: {named} - the service on '
+                f'{trader.ib_account} was constructed holding (gate, threshold, time-to-live) = {constructed} and is UP '
+                f'holding {what_it_holds(trader)}')
+            assert not gate_is_on(trader) and not tier_is_off(trader)
 
 
 class TestWrittenWronglyIsRefusedOrStricterInEitherMode:
