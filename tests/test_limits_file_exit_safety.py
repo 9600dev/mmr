@@ -206,6 +206,15 @@ class TestAStartByANameThatBeginsWithATilde:
         assert got.previews == 0
         assert (got.placed, got.cancelled, got.answer) == (reference.placed, reference.cancelled, reference.answer)
 
+    @pytest.mark.parametrize('started', TILDE_STARTS)
+    def test_the_directory_called_tilde_does_not_outlive_the_service(self, tmp_path, started):
+        """Left behind in pytest's temporary tree, a directory of that name is one
+        ``rm -rf ~``, typed there, away from somebody's home directory."""
+        got = drive(tmp_path, EXITS['a plain close'].send, started, LOOSE)
+        assert got.answer['success'] is True and got.limit_in_force == LOOSE
+        assert (tmp_path / 'home' / 'cfg' / 'named.yaml').is_file()             # the start did make its files here
+        assert not (tmp_path / '~').exists()
+
 
 class TestAnOpeningOrderIsJudgedByTheFileTheServiceWasStartedWith:
     @pytest.mark.parametrize('started, in_force', CONFIGURATIONS)

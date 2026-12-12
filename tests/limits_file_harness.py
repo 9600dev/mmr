@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
@@ -296,6 +297,10 @@ def drive(tmp_path, send: Callable[[Any], Awaitable], started: str, in_force: in
                 trader_config=getattr(trader, 'trader_config', None), requests=broker.requests[before:])
         finally:
             stage.close()
+            # A start by a name that begins with `~` made a directory literally called `~`. It
+            # does not outlive the service: left in pytest's temporary tree it would be one
+            # `rm -rf ~`, typed there, away from a home directory.
+            shutil.rmtree(tmp_path / '~', ignore_errors=True)
 
 
 # ── the orders ──────────────────────────────────────────────────────────────────────────────

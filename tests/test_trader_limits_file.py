@@ -50,6 +50,7 @@ import inspect
 import logging
 import os
 import pathlib
+import shutil
 import sys
 
 import pytest
@@ -91,6 +92,9 @@ def stage(tmp_path, monkeypatch):
     stage = Stage(tmp_path, monkeypatch)
     yield stage
     stage.close()
+    # TildeFiles makes a directory literally called `~`. It does not outlive its test: left in
+    # pytest's temporary tree it would be one `rm -rf ~`, typed there, away from a home directory.
+    shutil.rmtree(tmp_path / '~', ignore_errors=True)
 
 
 class Files:
