@@ -39,6 +39,7 @@ zone other than UTC is what tells "converted" from "stripped".
 """
 import asyncio
 import datetime as dt
+import itertools
 import os
 import sqlite3
 import threading
@@ -49,6 +50,7 @@ from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 from ib_async import Contract
 from ib_async.objects import CommissionReport, Execution, Fill
 from ib_async.order import Order, OrderStatus, Trade
@@ -338,6 +340,62 @@ def test_a_fill_heard_before_the_journal_is_attached_is_dated_when_it_was_heard(
         assert (row.action, row.quantity, row.price, row.timestamp.microsecond) == ('SELL', 12.5, 20.125, 123456)
     finally:
         waiting.close(timeout=2)
+
+
+@pytest.fixture(params=['America/New_York', 'Asia/Kolkata'])
+def one_book(request, ledger):
+    """One tracker, one journal and one ledger for every example of a
+    generated test, in a process zone that is not UTC."""
+    book = ledger(request.param)
+    book.zone = request.param
+    return book
+
+
+_order_numbers = itertools.count(1000)
+_a_wait = st.lists(
+    st.tuples(st.sampled_from(DRESSES),
+              st.integers(0, 6 * 3600 * 10 ** 6),                                   # microseconds since the last one
+              st.decimals(min_value=D('0.01'), max_value=D('25000'), places=2),     # shares
+              st.decimals(min_value=D('0.5'), max_value=D('900'), places=3)),       # price
+    min_size=2, max_size=6)
+
+
+# One tracker and one ledger serve every example, deliberately (the fixture is
+# function-scoped): each example hears orders that no example before it has
+# heard of, and sets the clock itself.
+@settings(max_examples=20, deadline=None, database=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(hearings=_a_wait, written_after=st.integers(1, 3 * 86400 * 10 ** 6))
+@example(hearings=[('its order status', 0, D('12.5'), D('20.125')), ('its execution', 0, D('7.5'), D('19.875')),
+                   ('its order status', 0, D('3'), D('21.5'))], written_after=1)
+@example(hearings=[('its execution', 0, D('250'), D('0.515')),
+                   ('its order status', 5400 * 10 ** 6, D('0.75'), D('899.5')),
+                   ('its execution', 1, D('13'), D('20.125'))], written_after=3 * 3600 * 10 ** 6)
+def test_however_many_fills_wait_behind_a_busy_journal_each_is_dated_at_its_own_hearing(
+        one_book, hearings, written_after):
+    """The rule of the test above, generated. Between two and six orders
+    fill, each heard in one of the two dresses and at its own instant - the
+    same microsecond as the one before, or hours after it - all while the
+    journal is busy, so that all but the first wait in the queue. The journal
+    is free a microsecond later, or three days later. Every row reads the
+    instant its OWN fill was heard: not the instant the worker reached it,
+    and not the instant of the fill heard before or after it.
+
+    (The first named example is the boundary: three fills in one microsecond,
+    written one microsecond later. A row that is one microsecond late is
+    dated wrongly.)"""
+    book, heard_at, now = one_book, {}, OBSERVED
+    with book.tracker._journal.transaction():               # held: nothing heard in here can be journaled yet
+        for dress, after, shares, price in hearings:
+            now += dt.timedelta(microseconds=after)
+            book.clock.now = now
+            order_id = next(_order_numbers)
+            a_whole_fill_is_heard(book.tracker, dress, order_id, 100000 + order_id, shares, price)
+            heard_at[order_id] = now
+        book.clock.now = now + dt.timedelta(microseconds=written_after)
+
+    assert book.tracker.flush(10.0), book.tracker.health
+    dated = {row.order_id: row.timestamp for row in book.fills() if row.order_id in heard_at}
+    assert dated == {order_id: wall(instant, book.zone) for order_id, instant in heard_at.items()}
 
 
 def test_ledger_order_is_the_order_of_hearing_whatever_order_the_executions_happened_in(ledger):
