@@ -635,6 +635,113 @@ def a_service_that_is_up(site, tmp_path_factory, how: str, changes: dict):
             shutil.rmtree(root, ignore_errors=True)         # a megabyte of stores a start, a hundred starts a run
 
 
+# ── ... and what a VARIABLE had set ──────────────────────────────────────────────────────────
+# (added in the second review - no line above this one was changed)
+#
+# "The environment variable of a policy key beats the file" is read, in the section above, from
+# a Trader that was CONSTRUCTED. The service that is up has its three values from the FILE:
+# `a_service_that_is_up` puts nothing but TRADING_MODE into its environment. So what a start
+# does to a value that a VARIABLE had set was read by no test, and a `Trader.connect()` that
+# loads the approval gate from the file - the way it loads the risk limits, and the shape a fix
+# of BUG-90 takes if it validates the policy there - passed this file whole, for the live
+# account alone or in either mode. Started for real with REQUIRE_PROPOSAL_APPROVAL=true over a
+# file that says false, the live Trader on U999 was constructed with the gate on and was UP
+# with it off: the harm this file names, on the account where it costs money.
+#
+# So the statement is made on a service that is UP, in each of the six ways - in the class
+# below, under "what a VARIABLE had set":
+#
+#     the variable of each key by itself,    the four rows of the statement above - the gate
+#     over a file that says the opposite     both ways, the threshold, the time-to-live
+
+VARIABLE_OF = {GATE: 'REQUIRE_PROPOSAL_APPROVAL', TIER: 'APPROVER_REQUIRED_ABOVE_USD', TTL: 'PROPOSAL_TTL_HOURS'}
+
+
+class _Unstated:
+    def __repr__(self):
+        return 'UNSTATED'
+
+
+UNSTATED = _Unstated()                  # what "the file says" about a key it does not have
+
+
+class Stated(NamedTuple):
+    """How one policy key is stated to a service, and what that comes to."""
+    in_force: object                    # what must be in force
+    variable: Optional[str]             # its variable: None when it is not set, '' when it is set and empty
+    in_the_file: object                 # what the file says; UNSTATED when the file does not have the key
+
+
+def what_it_holds(trader) -> tuple:
+    """(gate, threshold, time-to-live), as the Trader holds them at this moment."""
+    return trader.require_proposal_approval, trader.approver_required_above_usd, trader.proposal_ttl
+
+
+def as_it_was_stated(key: str, said: Stated) -> str:
+    file = 'a file that does not have the key' if said.in_the_file is UNSTATED else f'a file that says {said.in_the_file!r}'
+    if said.variable is None:
+        return f'{key}: {said.in_the_file!r} in the file'
+    if said.variable == '':
+        return f'{VARIABLE_OF[key]} set and empty beside {file}'
+    return f'{VARIABLE_OF[key]}={said.variable!r} over {file}'
+
+
+def not_in_force(trader, stated: dict) -> list:
+    """The statements of ``stated`` that are NOT in force on ``trader``, each read where
+    ``in_force`` reads it. Empty when every one is."""
+    return [as_it_was_stated(key, said) for key, said in stated.items() if not in_force(trader, key, said.in_force)]
+
+
+@contextlib.contextmanager
+def a_place_to_start(site, tmp_path_factory, how: str, stated: dict, trader_config_names_the_file: bool = False):
+    """All that a service told its mode ``how`` and its policy as ``stated`` starts from, and
+    nothing started: the template - with the mode and what the file says written, and the keys
+    the file is to be silent about taken out - where a service reads it by default; a gateway
+    whose login manages the account of that mode and no other; and the variables in the
+    environment, where they stay until the block ends, as a variable exported to a process
+    does. Yields the Stage."""
+    template, _ = site
+    way = WAYS[how]
+    root = tmp_path_factory.mktemp('told')
+    with pytest.MonkeyPatch.context() as patch:
+        stage = Stage(root, patch)
+        try:
+            silent = {key for key, said in stated.items() if said.in_the_file is UNSTATED}
+            document = {key: value for key, value in template.items() if key not in silent}
+            document.update(
+                trading_mode=way.in_the_file, root_directory=str(root), config_file=str(stage.config_path),
+                logfile=str(root / 'trader.log'), duckdb_path=str(root / 'mmr.duckdb'),
+                history_duckdb_path=str(root / 'history.duckdb'))
+            document.update({key: said.in_the_file for key, said in stated.items() if key not in silent})
+            stage.config_path.write_text(yaml.safe_dump(document))
+            environment = {VARIABLE_OF[key]: said.variable for key, said in stated.items() if said.variable is not None}
+            if way.variable is not None:
+                environment['TRADING_MODE'] = way.variable
+            if trader_config_names_the_file:
+                environment['TRADER_CONFIG'] = str(stage.config_path)
+            for name, value in environment.items():
+                patch.setenv(name, value)
+            stage.gateway.managed = (way.account,)
+            yield stage
+        finally:
+            stage.close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def a_service_that_is_up_as_stated(site, tmp_path_factory, how: str, stated: dict,
+                                   trader_config_names_the_file: bool = False):
+    """``a_service_that_is_up``, started from ``a_place_to_start``: the real Container, the real
+    Trader, its real ``connect()``, the first setup of the connection left to finish. Yields
+    that Trader, and what it held when it was only constructed."""
+    with a_place_to_start(site, tmp_path_factory, how, stated, trader_config_names_the_file) as stage:
+        trader = stage.build(config=str(stage.config_path), managed=(WAYS[how].account,))
+        constructed = what_it_holds(trader)
+        trader.connect()
+        assert stage.settle(lambda: trader.scheduler is not None), 'the first setup of the connection never finished'
+        yield trader, constructed
+
+
 class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
     def test_a_trader_that_was_only_constructed_has_no_gate_to_hold_a_limit(self, site):
         """Why the statements above could not be about the gate: there is none until the
@@ -684,6 +791,30 @@ class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
             assert on_the_account_it_was_told(trader, how)
             assert trader.require_proposal_approval is gate
             assert in_force(trader, GATE, gate) and in_force(trader, TIER, threshold) and in_force(trader, TTL, hours)
+
+    # ── what a VARIABLE had set (added in the second review: the comment above this class) ──────
+
+    @EVERY_WAY
+    @pytest.mark.parametrize('variable, value, key, expected', [
+        ('REQUIRE_PROPOSAL_APPROVAL', 'true', GATE, True),
+        ('REQUIRE_PROPOSAL_APPROVAL', 'false', GATE, False),
+        ('APPROVER_REQUIRED_ABOVE_USD', '2500.5', TIER, 2500.5),
+        ('PROPOSAL_TTL_HOURS', '2', TTL, 2.0),
+    ])
+    def test_the_environment_variable_of_a_policy_key_beats_the_file_once_the_service_is_up(
+            self, site, tmp_path_factory, how, variable, value, key, expected):
+        """The four rows of ``test_the_environment_variable_of_a_policy_key_beats_the_file``, read
+        AFTER the start. The other two keys are in the file, strict, and are read as well."""
+        assert VARIABLE_OF[key] == variable
+        opposite = {GATE: not expected, TIER: 9_999_999, TTL: 500}[key]
+        stated = {**{other: Stated(STRICT[other], None, STRICT[other]) for other in POLICY_KEYS},
+                  key: Stated(expected, value, opposite)}
+        with a_service_that_is_up_as_stated(site, tmp_path_factory, how, stated) as (trader, constructed):
+            assert on_the_account_it_was_told(trader, how)
+            assert in_force(trader, key, expected), (
+                f'{how}: {variable}={value} over a file that says {opposite} - the service on {trader.ib_account} was '
+                f'constructed holding (gate, threshold, time-to-live) = {constructed} and is UP holding {what_it_holds(trader)}')
+            assert not_in_force(trader, stated) == []
 
 
 class TestWrittenWronglyIsRefusedOrStricterInEitherMode:
