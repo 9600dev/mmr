@@ -724,10 +724,42 @@ class TradeExecutioner():
                 return rx.throw(ValueError(margin_result.reason))
 
             from trader.trading.strategy import Signal
+            # A label that is not text names no owner to count this opening
+            # under, and it is refused HERE, before anything is reserved - as
+            # it always was on this path: until order_owner the bucket was
+            # spelled `(orderRef or '').strip()`, which raised at this line for
+            # a number, a list or a boolean. order_owner answers str() of such
+            # a label (the audit writer, which also runs for exits, must not
+            # fail on one), so without this check the order went on to
+            # Trader.reserve_broker_order, which journals the reservation and
+            # only then fails on the label: the reply became UNKNOWN and the
+            # reservation it left behind DEFERRED a later exit on the same
+            # instrument and side until it was settled (measured: flat, BUY 5
+            # under the label 7, then short 5 and a cover of 5 - placed before,
+            # deferred with the check missing). Opens only: this is the
+            # non-exit branch, and an exit never needs an owner to be counted
+            # under. (A blank label of any type is 'manual', as before. bytes
+            # have a .strip(): they passed the old spelling and failed at the
+            # reservation; they are text no more than a number is and stop
+            # here too.)
+            order_ref = getattr(order, 'orderRef', '')
+            if order_ref and not isinstance(order_ref, str):
+                logging.warning(
+                    'order label of %s %s %s is not text (%s): an opening order is counted under '
+                    'the owner its label names; not sent',
+                    order.action, order.totalQuantity, contract.symbol, type(order_ref).__name__)
+                return rx.throw(ValueError(
+                    f'order label is not text ({type(order_ref).__name__}): an opening order is '
+                    'counted under the owner its label names, so the label must be a string; '
+                    'the order was not sent'))
             # Create a pseudo-signal for risk evaluation. Its source_name must
             # match what the ORDER_SUBMITTED event is stamped with (the owner
             # part of the order's orderRef: order_owner, the rule _log_event
-            # stamps by) so the open-rate check queries the right bucket.
+            # stamps by) so the open-rate check queries the right bucket. That
+            # includes a label that carries its own '|mmr:<intent id>': the row
+            # is stamped with what stands before it, so that is the bucket
+            # (asked for whole, as this site did before order_owner, such a
+            # label named a bucket no row carries and was never rate-limited).
             signal = Signal(
                 source_name=order_owner(getattr(order, 'orderRef', '')),
                 action=Action.BUY if str(order.action) == 'BUY' else Action.SELL,

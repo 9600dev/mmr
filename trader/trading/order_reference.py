@@ -27,9 +27,25 @@ def order_owner(order_ref) -> str:
     This is the writer's expression, moved as it stood. It cuts at the FIRST
     delimiter; ``split_order_reference`` cuts at the last, because it recovers
     the intent id ``Trader.reserve_broker_order`` appended. For a reference
-    that function builds the two cut at the same place (a label that carries
-    the delimiter itself is refused there), and they are deliberately not
-    merged.
+    that function builds the two cut at the same place, and they are
+    deliberately not merged.
+
+    A label that carries the delimiter ITSELF is not always refused there: it
+    is accepted when what follows its last delimiter is the id of the very
+    intent the order is sent under (or nothing), and its rows are stamped with
+    what stands before its first delimiter. That is the name both gate sites
+    count it under. Asked for whole - as both sites did while each spelled the
+    rule for itself - ``'strat|mmr:<its intent id>'`` named a bucket no row
+    carries and was never rate-limited, on either order path.
+
+    A label that is not text: this function answers ``str()`` of it rather
+    than raise, because the audit writer runs for exits too. That does not
+    make it an admissible owner. ``TradeExecutioner.place_order`` refuses an
+    OPENING order under one before it asks - the refusal that site's own
+    spelling of the rule produced by raising. Everything else under such a
+    label (any order on the expressive path, an exit on either) still meets
+    ``reserve_broker_order``, which fails on it only after it has journaled
+    the reservation: before this function existed, and now.
 
     What this does NOT settle: a label longer than the broker reference can
     carry is cut by ``reserve_broker_order`` after the gate has counted, so

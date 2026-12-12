@@ -28,9 +28,26 @@ gate, chokepoint writer; only the broker is fake):
   * the per-strategy turnover cap is charged to that same owner;
   * an EXIT under such a label still goes out when the budget is spent - the
     state the fix newly refuses opens in - and what "an exit" means there (an
-    order whose position cannot be read is an open, under every spelling);
+    order whose position cannot be read, or is not yet listed when the server
+    classifies the order, is an open, under every spelling);
   * the rule itself (``order_owner``), as a table and as properties;
   * that the writer and both gate sites call it, read from the source.
+
+Two more things the one rule changed, on BOTH paths, found by the review of
+the repair (2026-12-13) and stated here because the repair's own record said
+the direct path was untouched:
+
+  * a label that carries the delimiter itself and that the reservation
+    accepts - ``'strat|mmr:<the id of the intent it is sent under>'`` - is
+    stamped ``strat``. Both gate sites used to ask for it whole, a name no row
+    carries, so it was never rate-limited on EITHER path; it is counted under
+    ``strat`` on both now;
+  * a label that is not text. The direct path's own spelling of the rule
+    raised on one (``.strip()``), which refused the order before anything was
+    reserved. ``order_owner`` does not raise, so that refusal is now explicit
+    in ``TradeExecutioner.place_order`` - without it the order went on to the
+    reservation, failed there, and left a reservation that DEFERRED a later
+    exit on the same instrument.
 
 HARM: an owner places more opening orders in an hour, or more opening notional
 in a day, than the limit it was given, because of how its label is spelled.
@@ -40,6 +57,11 @@ longer than the broker reference can carry is CUT when the reference is built,
 after the gate has counted - its rows are stamped with the cut name and
 counted under the whole one, on both paths. And a caller that changes its
 label per order still has one bucket per label.
+
+NOT fixed either, found on the way and in no register (a strict xfail at the
+end of the file): on the expressive path - and for a blank label that is not
+text on either path - an order under a label that is not text still fails only
+AFTER its reservation is journaled.
 """
 
 from __future__ import annotations
@@ -52,10 +74,13 @@ import tempfile
 
 import pytest
 from hypothesis import HealthCheck, example, given, settings, strategies as st
-from ib_async import Forex
+from ib_async import Forex, Position
 
+import staged_broker
 from gate_harness import (PATHS, GateClock, audit, gate_trader, opening_submissions, place, placed,
                           shut_down, submissions)
+from staged_broker import staged_stack
+from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.risk_gate import RiskLimits
 
@@ -324,15 +349,18 @@ async def test_an_exit_goes_out_when_the_owners_turnover_cap_is_spent(path, labe
 @pytest.mark.parametrize('label', _SPELLINGS, ids=repr)
 async def test_an_order_whose_position_cannot_be_read_is_an_open_under_every_spelling(path, label):
     """What "an exit" means in the tests above: an order the server classifies
-    as one against the position the broker REPORTS. An order whose position
-    cannot be read is gated as an open, by design (unreadable is not held).
-    For a stock that ends at the concentration check. A forex order has none,
-    so it reaches the order rate - where, on the expressive path, a blank or
-    padded label used to buy it an unlimited budget. SELL 20,000 EUR.USD with
-    the positions feed down, limit 2: two go out, under every spelling.
+    as one against the position the broker REPORTS, at the moment it
+    classifies the order. An order whose position cannot be read is gated as
+    an open, by design (unreadable is not held). A forex order has no
+    concentration check, so it reaches the order rate - where, on the
+    expressive path, a blank or padded label used to buy it an unlimited
+    budget. SELL 20,000 EUR.USD with the positions feed down, limit 2: two go
+    out, under every spelling.
 
-    This is the one order that is refused now, was placed before, and MAY
-    have been reducing a position nobody could read."""
+    This is ONE of the orders that are refused now, were placed before, and
+    MAY have been reducing a position. It is not the only one, and a stock
+    does not always "end at the concentration check" in this state, as this
+    docstring used to say: see the next test."""
     pair = Forex('EURUSD', conId=900)
     trader, books = gate_trader(limits=RiskLimits(max_signals_per_hour=2))
     books.quote(pair, bid=1.0890, ask=1.0892, last=1.0891)
@@ -349,6 +377,330 @@ async def test_an_order_whose_position_cannot_be_read_is_an_open_under_every_spe
     rows = submissions(trader.event_store.events)
     assert [(row.strategy_name, bool(row.metadata.get('exit_class'))) for row in rows] == [
         (order_owner(label), False)] * 2
+
+
+# The tests from here to the long-label section run on the staged stack: the
+# production branch (every order under a durable intent in a real server order
+# journal, the real event store), a broker that records what crosses the
+# adapter, and a caller that names its own intent id, as the SDK's callers do.
+# NetLiquidation is 100,000 USD; AUDIT is quoted 9.98 / 10.02, OTHER 19.90 /
+# 20.10.
+
+def _events(trader):
+    """Every audit row on the real event store."""
+    return trader.event_store.query_since(dt.datetime(2000, 1, 1))
+
+
+async def _staged(stack, path, contract, action, quantity, *, limit, label, intent):
+    """One order through ``path`` at the RPC handler, under the caller's own
+    intent id. ``limit=None`` is a market order."""
+    if path == 'expressive':
+        spec = {'order_type': 'MARKET'} if limit is None else {'order_type': 'LIMIT', 'limit_price': limit}
+        return await stack.api.place_expressive_order(
+            contract, action, quantity, spec, algo_name=label, client_intent_id=intent)
+    return await stack.api.place_order_simple(
+        contract, action, equity_amount=None, quantity=quantity, limit_price=limit,
+        market_order=limit is None, algo_name=label, client_intent_id=intent)
+
+
+def _listed_late(stack, reads_behind=2):
+    """A new connection still receiving its positions: the first
+    ``reads_behind`` position reads list the OTHER holding and not yet this
+    one. Two is the server's classification of one order (the split, the
+    exit-class predicate); the read after that is the concentration check's."""
+    listed = stack.trader.get_positions
+    reads = []
+
+    def get_positions():
+        reads.append(1)
+        if len(reads) <= reads_behind:
+            return [Position(stack.trader.ib_account, staged_broker.other(), 50, 20.0)]
+        return listed()
+
+    stack.trader.get_positions = get_positions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('label', ['', ' strat ', 'strat'], ids=repr)
+async def test_a_stock_close_classified_before_its_holding_is_listed_meets_the_owners_spent_budget(
+        tmp_path, path, label):
+    """The other order that is refused now, was placed before, and MAY be
+    reducing a position - a STOCK, with nothing unreadable about it.
+
+    Held 1,500 AUDIT. The owner's hourly budget (2) is spent on two opens of
+    OTHER. Then SELL 1500 LIMIT 9.97 under the label, sent while the server's
+    position read does not yet list AUDIT: the server classifies the order
+    against that read - an OPEN, by design - and the read the concentration
+    check makes one step later lists the holding, so the position the order
+    leaves is zero and the concentration check passes. What is left to stop
+    it is the order rate. Under ``strat`` it always did, on both paths, and
+    under any spelling on the direct path; on the expressive path ``''`` and
+    ``' strat '`` named a bucket no row carries and the order was placed.
+
+    (The same order sent when the read lists the holding is an exit and goes
+    out whatever the budget: test_an_exit_goes_out_under_a_label_whose_
+    hourly_budget_is_spent, above.)"""
+    stack = staged_stack(tmp_path, held=1500, other_held=50, gate=True)
+    stack.trader.risk_gate.limits = RiskLimits(max_signals_per_hour=2)
+    try:
+        for index in range(2):
+            opened = await _staged(stack, path, staged_broker.other(), 'BUY', 1, limit=20.0,
+                                   label=order_owner(label), intent=f'open-{index}')
+            assert opened.is_success(), opened.error
+        before = len(stack.broker.sent)
+        _listed_late(stack)
+        close = await _staged(stack, path, staged_broker.audit(), 'SELL', 1500, limit=9.97,
+                              label=label, intent='the-close')
+        assert not close.is_success()
+        assert 'order rate limit exceeded: 2 >= 2/hour' in close.error
+        assert stack.broker.sent[before:] == [] and stack.broker.cancels == []
+        assert [(row.strategy_name, row.symbol) for row in opening_submissions(_events(stack.trader))] == [
+            (order_owner(label), 'OTHER')] * 2
+    finally:
+        stack.close()
+
+
+# --------------------------------------------------------------------------
+# A label that carries the delimiter itself
+# --------------------------------------------------------------------------
+#
+# Trader.reserve_broker_order appends '|mmr:<intent id>' to a label. A label
+# that already holds the delimiter is accepted there when what follows its
+# LAST delimiter is the id of the intent the order is sent under - or nothing -
+# and is sent as it was written; anything else after it is refused ("foreign
+# broker reference"). The audit writer stamps an accepted one with what stands
+# before its FIRST delimiter.
+#
+# Both gate sites used to ask for such a label whole: 'strat|mmr:client-0' is
+# a name no row carries, so its owner was never rate-limited, on EITHER path
+# (measured before the repair: T T T T at limit 2 for every shape below, direct
+# and expressive). The repair's own record said the direct gate site was only
+# refactored. It was not: this is what changed there.
+
+_CARRIES_THE_DELIMITER = {
+    # shape: (the label for an order sent under `intent`, the owner its rows are stamped with)
+    'its-own-intent-id': (lambda intent: f'strat|mmr:{intent}', 'strat'),
+    'its-own-intent-id/padded-owner': (lambda intent: f' strat |mmr:{intent}', 'strat'),
+    'its-own-intent-id/tabbed-owner': (lambda intent: f'\tstrat|mmr:{intent}', 'strat'),
+    'its-own-intent-id/no-owner': (lambda intent: f'|mmr:{intent}', 'manual'),
+    'nothing-after-the-delimiter': (lambda intent: 'strat|mmr:', 'strat'),
+    'two-delimiters': (lambda intent: f'a|mmr:b|mmr:{intent}', 'a'),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('shape', list(_CARRIES_THE_DELIMITER))
+async def test_a_label_that_carries_the_delimiter_is_counted_under_the_owner_its_rows_are_stamped_with(
+        tmp_path, path, shape):
+    """Limit 2, four opens, each under its own intent id and a label that
+    names that id: two at most, on both paths. The third is refused with the
+    count 2 - the rows the gate found under the owner - and nothing of it is
+    reserved or sent."""
+    label_for, owner = _CARRIES_THE_DELIMITER[shape]
+    stack = staged_stack(tmp_path, held=0, other_held=50, gate=True)
+    stack.trader.risk_gate.limits = RiskLimits(max_signals_per_hour=2)
+    try:
+        outcomes = []
+        for index in range(4):
+            intent = f'client-{index}'
+            outcomes.append(await _staged(stack, path, staged_broker.audit(), 'BUY', 1, limit=10.0,
+                                          label=label_for(intent), intent=intent))
+        assert _accepted(outcomes) == [True, True, False, False], [outcome.error for outcome in outcomes]
+        for refused in outcomes[2:]:
+            assert 'order rate limit exceeded: 2 >= 2/hour' in refused.error
+            assert refused.not_submitted is True
+        # what reached the broker carries the label as it was written ...
+        assert [sent.order_ref for sent in stack.broker.sent] == [
+            label_for('client-0'), label_for('client-1')]
+        # ... and the rows the gate counts carry its owner
+        assert [row.strategy_name for row in opening_submissions(_events(stack.trader))] == [owner] * 2
+        assert {order_owner(sent.order_ref) for sent in stack.broker.sent} == {owner}
+        assert len(stack.trader.server_order_journal().reservations(stack.trader.ib_account)) == 2
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+async def test_a_label_that_names_another_intent_is_still_refused_by_the_reservation(tmp_path, path):
+    """The other half of "the reservation accepts it": a label whose suffix
+    names an intent that is not this order's is refused before anything is
+    sent, as it was - it never reaches a second order to be counted."""
+    stack = staged_stack(tmp_path, held=0, other_held=50, gate=True)
+    stack.trader.risk_gate.limits = RiskLimits(max_signals_per_hour=2)
+    try:
+        refused = await _staged(stack, path, staged_broker.audit(), 'BUY', 1, limit=10.0,
+                                label='strat|mmr:someone-else', intent='client-0')
+        assert not refused.is_success()
+        assert stack.broker.sent == []
+        assert stack.trader.server_order_journal().reservations(stack.trader.ib_account) == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('owner', ['strat', ' strat ', ''], ids=repr)
+async def test_an_exit_under_a_label_that_carries_its_own_intent_id_goes_out_with_no_budget_at_all(
+        tmp_path, path, owner):
+    """The state such a label is newly refused OPENS in, with a position
+    behind the order. Held 1,500, ``max_signals_per_hour = 0``: an open under
+    the label is refused; SELL 500 LIMIT 0.01 and SELL 1000 MARKET under it
+    are closes and go out whole, stamped as exits under the owner."""
+    stack = staged_stack(tmp_path, held=1500, other_held=50, gate=True)
+    stack.trader.risk_gate.limits = RiskLimits(max_signals_per_hour=0)
+    try:
+        opened = await _staged(stack, path, staged_broker.other(), 'BUY', 1, limit=20.0,
+                               label=f'{owner}|mmr:an-open', intent='an-open')
+        first = await _staged(stack, path, staged_broker.audit(), 'SELL', 500, limit=0.01,
+                              label=f'{owner}|mmr:close-0', intent='close-0')
+        rest = await _staged(stack, path, staged_broker.audit(), 'SELL', 1000, limit=None,
+                             label=f'{owner}|mmr:close-1', intent='close-1')
+        assert not opened.is_success() and 'order rate limit exceeded: 0 >= 0/hour' in opened.error
+        assert first.is_success(), first.error
+        assert rest.is_success(), rest.error
+        assert [(sent.action, sent.quantity, sent.order_type, sent.limit_price) for sent in stack.broker.sent] == [
+            ('SELL', 500.0, 'LMT', 0.01), ('SELL', 1000.0, 'MKT', None)]
+        assert [(row.strategy_name, row.quantity, row.metadata.get('exit_class'))
+                for row in submissions(_events(stack.trader))] == [
+            (order_owner(owner), 500.0, True), (order_owner(owner), 1000.0, True)]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('owner', ['strat', ''], ids=repr)
+async def test_an_exit_under_such_a_label_still_replaces_its_owners_working_stop(tmp_path, path, owner):
+    """Held 1,500 with the owner's stop working on all of them, no hourly
+    budget. The two closes under ``'<owner>|mmr:<intent>'`` cancel that stop
+    to make room for themselves, as closes under the plain label do, and are
+    left working in its place."""
+    stack = staged_stack(tmp_path, held=1500, other_held=50, gate=True)
+    stack.trader.risk_gate.limits = RiskLimits(max_signals_per_hour=0)
+    try:
+        stop = await stack.api.place_standalone_order(
+            staged_broker.audit(), 'SELL', 1500, 'STP', aux_price=8.25, order_ref=owner)
+        assert stop.is_success(), stop.error
+        stop_id = stop.obj.order.orderId
+        first = await _staged(stack, path, staged_broker.audit(), 'SELL', 500, limit=0.01,
+                              label=f'{owner}|mmr:close-0', intent='close-0')
+        rest = await _staged(stack, path, staged_broker.audit(), 'SELL', 1000, limit=None,
+                             label=f'{owner}|mmr:close-1', intent='close-1')
+        assert first.is_success(), first.error
+        assert rest.is_success(), rest.error
+        assert stack.broker.cancels == [stop_id]
+        working = stack.broker.working(staged_broker.audit())
+        assert [(sent.order_type, sent.action, sent.quantity) for sent in working] == [
+            ('LMT', 'SELL', 500.0), ('MKT', 'SELL', 1000.0)]
+    finally:
+        stack.close()
+
+
+# --------------------------------------------------------------------------
+# A label that is not text
+# --------------------------------------------------------------------------
+#
+# The SDK never sends one; an RPC peer can. Before the repair the direct gate
+# site spelled the owner rule `(orderRef or '').strip() or 'manual'`, which
+# raised on a number, a list, a boolean, a mapping: the order was refused
+# before anything was reserved. order_owner answers str() of such a label, so
+# with the site merely calling it the order passed the gate, reached
+# Trader.reserve_broker_order - which journals the reservation and THEN fails
+# on a label that is not text - and ended UNKNOWN with an unsettled
+# reservation. That reservation is what the next exit on the same instrument
+# and side is measured against. The refusal is therefore kept, explicitly, in
+# TradeExecutioner.place_order. (bytes passed the old spelling - they have a
+# .strip() - and ended UNKNOWN at the reservation; they are refused here too.)
+
+_NOT_TEXT = [7, 1.5, True, ['strat'], {'strat': 1}, b'strat']
+
+
+def _kind(label):
+    return type(label).__name__
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('label', _NOT_TEXT, ids=_kind)
+async def test_a_direct_open_under_a_label_that_is_not_text_is_not_sent_and_reserves_nothing(tmp_path, label):
+    stack = staged_stack(tmp_path, held=0, other_held=50, gate=True)
+    try:
+        reply = await _staged(stack, 'direct', staged_broker.audit(), 'BUY', 5, limit=10.0,
+                              label=label, intent='the-open')
+        assert not reply.is_success()
+        assert f'order label is not text ({_kind(label)})' in reply.error
+        # a clean refusal: the reply says that nothing was sent, and nothing was
+        assert reply.not_submitted is True
+        assert stack.broker.sent == []
+        row = stack.journal('the-open')
+        assert (row['status'], row['orders']) == ('REJECTED', [])
+        assert stack.trader.server_order_journal().reservations(stack.trader.ib_account) == []
+        assert _events(stack.trader) == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('label', _NOT_TEXT, ids=_kind)
+async def test_a_cover_goes_out_whole_after_a_direct_open_under_a_label_that_is_not_text(tmp_path, label):
+    """Why the refusal has to come BEFORE the reservation. Flat; BUY 5 under
+    the label is not sent. Then the account is short 5 (a short entry that was
+    working has filled) and BUY 5 MARKET covers it: an exit. It goes out
+    whole.
+
+    With the gate site merely calling ``order_owner`` the first order left a
+    reservation for BUY 5 behind and the cover was answered ``DEFERRED: BUY 5
+    not placed: all 5 held are reserved ... by unconfirmed earlier sends``."""
+    stack = staged_stack(tmp_path, held=0, other_held=50, gate=True)
+    try:
+        await _staged(stack, 'direct', staged_broker.audit(), 'BUY', 5, limit=10.0, label=label, intent='the-open')
+        stack.broker.hold(staged_broker.audit(), -5)
+        cover = await _staged(stack, 'direct', staged_broker.audit(), 'BUY', 5, limit=None,
+                              label='global', intent='the-cover')
+        assert cover.is_success(), cover.error
+        assert [(sent.action, sent.quantity, sent.order_type) for sent in stack.broker.sent] == [('BUY', 5.0, 'MKT')]
+        row, = submissions(_events(stack.trader))
+        assert (row.quantity, row.metadata.get('exit_class')) == (5.0, True)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('label', ['', '   ', None, 0, False], ids=repr)
+async def test_a_label_that_says_nothing_is_still_the_owner_manual_on_the_direct_path(label):
+    """The refusal above is for a label that says something that is not text.
+    One that says nothing - of whatever type - is 'manual' at the gate, as it
+    always was on this path. (Without a durable intent, where the order goes
+    on to be placed; under one, a blank label that is not text meets the
+    reservation: the strict xfail at the end of this file.)"""
+    trader, _ = gate_trader(limits=RiskLimits(max_signals_per_hour=2))
+    api = TraderServiceApi(trader)
+    outcomes = [await api.place_order_simple(audit(), 'BUY', equity_amount=None, quantity=1, limit_price=10.0,
+                                             market_order=False, algo_name=label)
+                for _ in range(3)]
+    shut_down(trader)
+    assert _accepted(outcomes) == [True, True, False]
+    assert 'order rate limit exceeded: 2 >= 2/hour' in outcomes[2].error
+    assert [row.strategy_name for row in opening_submissions(trader.event_store.events)] == ['manual'] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('label', _NOT_TEXT, ids=_kind)
+async def test_the_check_for_a_text_label_is_not_in_the_way_of_an_exit(label):
+    """The check is in the branch an OPEN takes, and only there. Held 500, no
+    hourly budget: a close under a label that is not text is not asked for a
+    text label and reaches the placement as it did before. Here, without a
+    durable intent, that means it is placed. (Under one it fails at the
+    reservation, before the repair and after it: the strict xfail at the end
+    of this file.)"""
+    trader, books = gate_trader(limits=RiskLimits(max_signals_per_hour=0))
+    books.hold(audit(), 500)
+    close = await place(trader, 'direct', audit(), 'SELL', 100, limit=0.01, algo_name=label)
+    shut_down(trader)
+    assert close.is_success(), close.error
+    assert placed(trader) == [(100, 'SELL', 100.0, 'LMT', 0.01)]
 
 
 # --------------------------------------------------------------------------
@@ -464,3 +816,69 @@ def test_no_order_path_module_spells_the_owner_rule_for_itself(source):
               if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)
               and isinstance(node.values[-1], ast.Constant) and node.values[-1].value == 'manual']
     assert inline == []
+
+
+# --------------------------------------------------------------------------
+# NOT fixed, and in no register: a label that is not text meets the reservation
+# --------------------------------------------------------------------------
+#
+# Trader.reserve_broker_order journals the reservation and then asks
+# `'|mmr:' not in order.orderRef`, which raises for a label that is not text.
+# Whatever reaches it under such a label is therefore not sent, is answered
+# UNKNOWN, and leaves an unsettled reservation on its instrument and side:
+# capacity the next exit there is clamped or deferred by, until the claim is
+# retired (measured: SELL 100 of 1,500 held under the label 7 is not sent, and
+# the close of all 1,500 that follows goes out for 1,400). What reaches it:
+#
+#   * on the expressive path, any order under a label that is not text - its
+#     gate site never raised on one;
+#   * on the direct path, an OPENING order under a blank label that is not
+#     text (0, False: it says nothing, so the gate counts it under 'manual');
+#   * on both paths an EXIT under a label that is not text, which no gate
+#     looks at.
+#
+# Identically before the BUG-26 repair and after it (run on both trees). The
+# repair keeps the one refusal that existed - the direct gate site's, for an
+# opening order - and adds none: where a label that is not text should be
+# refused, and whether an exit under one should go out, is not this unit's.
+# Stated as what should hold, so that it fails loudly on the day it does.
+
+_MEETS_THE_RESERVATION = [
+    # (id, path, action, held, label)
+    ('open/expressive/int', 'expressive', 'BUY', 0, 7),
+    ('open/expressive/bytes', 'expressive', 'BUY', 0, b'strat'),
+    ('open/direct/zero', 'direct', 'BUY', 0, 0),
+    ('exit/direct/int', 'direct', 'SELL', 500, 7),
+    ('exit/expressive/int', 'expressive', 'SELL', 500, 7),
+]
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW FINDING of the U26 review (2026-12-13), in no register, decision needed (no number yet): '
+    'Trader.reserve_broker_order fails on a label that is not text AFTER it has journaled the '
+    'reservation, so the order is not sent, is answered UNKNOWN and leaves an unsettled reservation '
+    'that the next exit on the instrument is clamped or deferred by - any order on the expressive '
+    'path, an opening order under a blank non-text label on the direct path, an EXIT on both. '
+    'The same before and after the BUG-26 repair'))
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('name', 'path', 'action', 'held', 'label'), _MEETS_THE_RESERVATION,
+                         ids=[row[0] for row in _MEETS_THE_RESERVATION])
+async def test_an_order_under_a_label_that_is_not_text_is_sent_or_leaves_nothing_behind(
+        tmp_path, name, path, action, held, label):
+    """What happens instead is checked first, so that this fails for the
+    stated reason and for no other: nothing reaches the broker, the intent is
+    UNKNOWN, and exactly one reservation - this order's - is left."""
+    stack = staged_stack(tmp_path, held=held, other_held=50, gate=True)
+    try:
+        reply = await _staged(stack, path, staged_broker.audit(), action, 5, limit=10.0,
+                              label=label, intent='the-order')
+        left = [(row['action'], row['quantity'])
+                for row in stack.trader.server_order_journal().reservations(stack.trader.ib_account)]
+        if not reply.is_success():
+            status = (stack.journal('the-order') or {}).get('status')
+            if stack.broker.sent or (left and (left != [(action, 5.0)] or status != 'UNKNOWN')):
+                raise RuntimeError(f'not the pinned mechanism: sent {stack.broker.sent!r}, left {left!r}, '
+                                   f'intent {status!r}, reply {reply.error!r}')
+        assert reply.is_success() or left == []
+    finally:
+        stack.close()
