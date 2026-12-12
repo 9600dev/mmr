@@ -46,6 +46,12 @@ nothing -- whether the request fails or answers with something that is not
 a number of shares. An infinite position is the one that matters: believed,
 it has room for any exit, and after a cancel the owner's stop is already gone.
 
+That is held for every way this file sends an exit, not for a market order
+alone: at each of the four it is also run for a LIMIT exit through the
+approve and the direct door, and for a stop, a trailing stop and a
+take-profit limit through ``protect`` -- the door at which the coordinator is
+told that the order is protective.
+
 A test here scripts the broker, so each one checks that the broker did what
 was scripted. Those checks raise ``HarnessError``, never ``AssertionError``,
 and the strict xfails expect an ``AssertionError``: a cell whose event did
@@ -704,6 +710,237 @@ async def test_a_protective_order_of_any_kind_that_fits_beside_the_working_exits
     assert (theirs.orderStatus.status, mine.orderStatus.status) == ('Submitted', 'Submitted')
     assert _executable(trader) == size
     trader.client.ib.cancelOrder.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# A position that cannot be believed, whichever door the exit comes in by and
+# whatever kind of order it is
+# ---------------------------------------------------------------------------
+# The four tests under "Before the cancel" and "After the cancel" send the
+# exit as a MARKET order through the approve and the direct door. The refusal
+# they pin is the coordinator's, and the coordinator is handed more than
+# that. Through `protect` the order is a stop, a trailing stop or a
+# take-profit limit, and it comes with the word that it is protective;
+# through approve and direct an exit may be a LIMIT order.
+#
+# A refusal that held for a market order only, or for every exit but a
+# protective one, would be wrong exactly where it costs most. The operator's
+# stop for the whole position has been cancelled to make room for a
+# `protect`; the position then reads infinite; and the protective order goes
+# out in full with the stop gone. With nothing to cancel it goes out whole
+# beside another owner's stop for two fifths: 140% of the position.
+#
+# So: the same four moments, with the same scripting of the position, for
+# every other way this file sends an exit. What is asserted first is the
+# harm -- nothing was sent -- then that nothing was touched which should not
+# have been, then the refusal.
+
+# Every way this file sends an exit: the door it comes in by, and the kind
+# of order that door places there.
+WAYS_IN = (('approve', 'MKT'), ('direct', 'MKT'),           # the four tests at the top of the file
+           ('approve', 'LMT'), ('direct', 'LMT'),
+           ('protect', 'STP'), ('protect', 'TRAIL'), ('protect', 'LMT'))
+NOT_A_MARKET_ORDER = WAYS_IN[2:]
+OPERATOR, STRATEGY = 'the-operator', 'orb_googl'
+SENT_BLIND = 'an exit was sent against a position nobody could read'
+CANCELLED_BLIND = 'a working exit was cancelled on the strength of a position nobody could read'
+
+
+async def _send(trader, door, kind, quantity, sender=OPERATOR):
+    """One exit of ``quantity`` shares for ``sender``, through ``door``, as
+    an order of ``kind``. The operator's order is signed as the tests above
+    sign it ('global' on an approved or a direct order, nothing on a
+    protective one); a strategy's carries the strategy's name at every door."""
+    if door == 'protect':
+        return await _protect_as(trader, kind, quantity, owner='' if sender == OPERATOR else sender)
+    owner = 'global' if sender == OPERATOR else sender
+    if kind == 'MKT':
+        return await _exit(trader, door, quantity, owner=owner)
+    _require(kind == 'LMT', f'the {door} door places a market or a limit order, not {kind}')
+    action, _ = _side(trader.inventory)
+    limit = 12.5 if action == 'SELL' else 7.5       # where an exit of that side rests, the market near 10
+    if door == 'approve':
+        return await trader.place_expressive_order(
+            _stock(), action, quantity, {'order_type': 'LIMIT', 'limit_price': limit}, algo_name=owner,
+            client_intent_id='the-exit')
+    _require(door == 'direct', f'no such door: {door}')
+    return await TraderServiceApi(trader).place_order_simple(
+        _stock(), action, equity_amount=None, quantity=quantity, limit_price=limit, market_order=False,
+        algo_name=owner, client_intent_id='the-exit')
+
+
+def _said(result):
+    """What the caller of a failed placement is told. Some failures carry no
+    message, only the exception: a refusal that is not there must fail the
+    assertion that asks for it, not the test's own reading of the answer."""
+    return str(result.error or result.exception)
+
+
+def _other_words(result):
+    return f'the exit was refused in other words: {_said(result)}'
+
+
+def _dark_from_the_count(trader, broken, nth=1):
+    """From the moment the reservations have been counted for the ``nth``
+    time, the position request answers ``broken``. Returns the counts as
+    they are made: a test requires ``nth`` of them, or the position never
+    went dark."""
+    count = trader.unobserved_reduction_quantity
+    counted = []
+
+    async def then_the_position_goes_dark(contract, action):
+        value = await count(contract, action)
+        counted.append(value)
+        if len(counted) == nth:
+            trader.get_positions = broken
+        return value
+
+    trader.unobserved_reduction_quantity = then_the_position_goes_dark
+    return counted
+
+
+def _dark_from_the_cancel(trader, broken):
+    """From the moment the broker has confirmed a cancel, the position
+    request answers ``broken``."""
+    confirm = trader.client.ib.cancelOrder.side_effect
+
+    def cancel_then_dark(order):
+        confirm(order)
+        trader.get_positions = broken
+
+    trader.client.ib.cancelOrder.side_effect = cancel_then_dark
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sender', [OPERATOR, STRATEGY])
+@pytest.mark.parametrize('door,kind', WAYS_IN)
+@pytest.mark.parametrize('held', [100, -60])
+async def test_control_with_the_position_readable_every_way_in_sends_one_order_of_its_own_kind(
+        make, held, door, kind, sender):
+    """The complement of everything below, and what lets it say something.
+    The sender's stop holds the whole position and the position can be read:
+    through each door the stop gives way and ONE order goes out for the whole
+    position -- of the kind that way in places, a LIMIT exit through approve
+    or direct included. So where nothing is sent below, it is the position
+    that stops it, and nothing about the door, the order or the sender."""
+    trader = make(held)
+    stop = await _protect(trader, abs(held), owner='' if sender == OPERATOR else sender)
+    bystander = await _protect(trader, OTHER_HELD, contract=OTHER)
+
+    result = await _send(trader, door, kind, abs(held), sender)
+
+    assert result.is_success(), result.error
+    assert _sent_after(trader, 2) == [(kind, _side(held)[0], abs(held))], _book(trader)
+    assert (stop.orderStatus.status, bystander.orderStatus.status) == ('Cancelled', 'Submitted')
+    assert trader.client.ib.cancelOrder.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door,kind', NOT_A_MARKET_ORDER)
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('how', UNBELIEVABLE)
+async def test_position_unreadable_before_the_cancel_refuses_an_exit_of_any_kind_through_any_door(
+        make, how, held, door, kind):
+    """The first read, with an order working. The operator's stop holds the
+    whole position; the new exit -- a limit order, or through `protect` a
+    stop, a trailing stop or a take-profit -- must be sized against the
+    position, and the position has just become unbelievable. Nothing has
+    been sent or cancelled yet, and it stays that way.
+
+    Believed, an infinite position has room for the new order BESIDE the
+    stop: twice the position. Believed, one that is no number at all gets
+    the stop cancelled for an order that is then not sent."""
+    trader = make(held)
+    stop = await _protect(trader, abs(held))
+    bystander = await _protect(trader, OTHER_HELD, contract=OTHER)
+    counted = _dark_from_the_count(trader, _position_that_cannot_be_believed(trader, held, how))
+
+    result = await _send(trader, door, kind, abs(held))
+
+    _require(len(counted) >= 1, 'the reservations were never counted: the position never went dark')
+    assert _sent_after(trader, 2) == [], SENT_BLIND
+    assert trader.client.ib.cancelOrder.call_count == 0, CANCELLED_BLIND
+    assert (stop.orderStatus.status, bystander.orderStatus.status) == ('Submitted', 'Submitted')
+    assert not result.is_success()
+    assert 'UNKNOWN: cannot coordinate reductions without broker inventory' in _said(result), _other_words(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door,kind', NOT_A_MARKET_ORDER)
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('how', UNBELIEVABLE)
+async def test_position_unreadable_beside_an_unconfirmed_send_alone_refuses_an_exit_of_any_kind_through_any_door(
+        make, how, held, door, kind):
+    """The first read, with no order working at all: two fifths of the
+    position are claimed by an earlier send of unknown outcome, and the
+    position becomes unbelievable. Taken for a number, an infinite position
+    has room for the whole new order AND the claim: 140% of what is held."""
+    trader = make(held)
+    size = abs(held)
+    await _lost_send(trader, size * 2 // 5)
+    bystander = await _protect(trader, OTHER_HELD, contract=OTHER)
+    counted = _dark_from_the_count(trader, _position_that_cannot_be_believed(trader, held, how))
+
+    result = await _send(trader, door, kind, size)
+
+    _require(len(counted) >= 1, 'the reservations were never counted: the position never went dark')
+    assert _sent_after(trader, 1) == [], SENT_BLIND
+    assert trader.client.ib.cancelOrder.call_count == 0, CANCELLED_BLIND
+    assert bystander.orderStatus.status == 'Submitted'
+    assert not result.is_success()
+    assert 'UNKNOWN: cannot coordinate reductions without broker inventory' in _said(result), _other_words(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door,kind', NOT_A_MARKET_ORDER)
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('how', UNBELIEVABLE)
+async def test_position_unreadable_after_the_cancel_sends_nothing_of_any_kind_through_any_door(
+        make, how, held, door, kind):
+    """The second read, after the cancel. The operator's stop has been
+    cancelled to make room for the new exit; the position then cannot be
+    believed. The stop is already gone, so whatever gets past this refusal
+    is an order with nothing beside it, at the size asked, against a
+    position nobody read -- a protective order as much as a close."""
+    trader = make(held)
+    stop = await _protect(trader, abs(held))
+    bystander = await _protect(trader, OTHER_HELD, contract=OTHER)
+    _dark_from_the_cancel(trader, _position_that_cannot_be_believed(trader, held, how))
+
+    result = await _send(trader, door, kind, abs(held))
+
+    assert _sent_after(trader, 2) == [], SENT_BLIND
+    assert stop.orderStatus.status == 'Cancelled' and bystander.orderStatus.status == 'Submitted'
+    assert not result.is_success()
+    assert 'UNKNOWN: broker inventory unreadable after cancellation' in _said(result), _other_words(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door,kind', NOT_A_MARKET_ORDER)
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('how', UNBELIEVABLE)
+async def test_position_unreadable_at_the_second_count_sends_nothing_of_any_kind_through_any_door(
+        make, how, held, door, kind):
+    """The second read, with nothing to cancel. Another owner's stop holds
+    two fifths; the operator's new exit asks for everything and is to be cut
+    to the three fifths that are free. While the reservations are counted
+    again the position becomes unbelievable. Sized against an infinite
+    position the new order would go out whole beside the other owner's stop:
+    140% of what is held."""
+    trader = make(held)
+    size = abs(held)
+    theirs = await _protect(trader, size * 2 // 5, owner='orb_other')
+    bystander = await _protect(trader, OTHER_HELD, contract=OTHER)
+    counted = _dark_from_the_count(trader, _position_that_cannot_be_believed(trader, held, how), nth=2)
+
+    result = await _send(trader, door, kind, size)
+
+    _require(len(counted) >= 2, f'the reservations were counted {len(counted)} time(s): the position never went dark')
+    assert _sent_after(trader, 2) == [], SENT_BLIND
+    assert trader.client.ib.cancelOrder.call_count == 0, CANCELLED_BLIND
+    assert (theirs.orderStatus.status, bystander.orderStatus.status) == ('Submitted', 'Submitted')
+    assert not result.is_success()
+    assert 'UNKNOWN: broker inventory unreadable after cancellation' in _said(result), _other_words(result)
 
 
 # ---------------------------------------------------------------------------
