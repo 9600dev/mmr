@@ -659,6 +659,37 @@ async def test_a_position_list_that_cannot_be_read_is_not_flat(tmp_path):
         assert holdings(stack.trader) == before, 'and readable again, it says the same'
 
 
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP-07-1: the position cache is never cleared - as soon as the socket drops get_positions answers with '
+    'every position the cache ever held, including one the connection that has just ended had read as closed'))
+async def test_a_position_the_last_read_no_longer_listed_is_not_held_again_when_the_socket_drops(tmp_path):
+    """"The last known holdings" are what the last COMPLETED read said. The
+    stop filled during a first outage, and the reconnect read the account:
+    short 40 BBB, no AAA. Then the socket drops a second time. Nothing has
+    happened at the broker, and what MMR last knew is still: no AAA.
+
+    The cache that answers for a dead socket - and for a new connection until
+    its own read has completed - is only ever added to. It still holds the
+    100 AAA of two connections ago, so the long that was read as closed is
+    held again: a SELL of AAA is then an exit (ungated) of shares that do not
+    exist, and opens a short."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        script_book(gateway)
+        await stack.connect()
+        control(holdings(trader) == {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -40.0},
+                'both positions are known before the first outage')
+
+        gateway.drop()
+        del gateway.positions[(ACCOUNT, AAA.conId)]         # the stop filled while MMR was disconnected
+        await stack.connect()
+        control(holdings(trader) == {(ACCOUNT, 'BBB'): -40.0}, 'the reconnect read the account: the long is gone')
+
+        gateway.drop()                                      # a second outage; nothing happens at the broker
+        assert holdings(trader) == {(ACCOUNT, 'BBB'): -40.0}
+
+
 # ---------------------------------------------------------------------------------------------
 # Every sequence of three: a fill heard by status, a fill heard by execution, a fill nobody heard.
 # ---------------------------------------------------------------------------------------------
