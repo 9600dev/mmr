@@ -19,7 +19,8 @@ and the tests hold the source to it five ways:
    fails the suite - and the three classes walked are every handler there
    is: nothing else derives from ``RPCHandler``, the marker is applied
    nowhere else, and each RPC server that is built is handed one of the
-   three (1b);
+   three (1b) - and the rest of the code does nothing with a handler class
+   but import it, name it as a type and build it on its service (1c);
 2. the operations an endpoint performs, read from its source, are exactly its
    row. Every spelling of the service object that can be followed is followed
    - ``self.trader``, an alias of it, ``getattr(self, 'trader')``, the object
@@ -424,6 +425,258 @@ def test_a_handler_class_is_seen_however_its_base_is_spelled(source, what):
     known = {'RPCHandler', 'TraderServiceApi'}
     node, = ast.parse(source).body
     assert any(_last_name(base) in known for base in node.bases), what                  # type: ignore[attr-defined]
+
+
+# -- 1c. what the rest of the code does with a handler class ---------------------------------
+# 1b pins which classes are handlers and what each server is handed. Section 2c pins what a handler
+# class holds once it has been imported. Between the two there was room: the module that BUILDS a
+# server names the class, and can put another function under an endpoint's name before it hands
+# the class over. Written just before the server is built in trading_runtime.py -
+#
+#     _status = bus.TraderServiceApi.get_status
+#     def _timed_status(api): ...                       # may call api.trader.cancel_all()
+#     vars(_timed_status).update(vars(_status))         # the marker travels, and is never spelled
+#     bus.TraderServiceApi.get_status = _timed_status
+#
+# - that passed every test of this file: 1b read what `instance=` is handed, 2c had asked the class
+# when the test session imported it, and nothing ran the line.
+#
+# So every reference to a handler class or to the module it is written in, in every production
+# source file but the three API modules themselves, is listed here with what it is used for. There
+# are five uses, and none of them can change the class:
+#
+#     imports ...                     an import binds the class, or its module under a name
+#     named as a type                 the argument of RPCClient[...] / RPCServer[...], in an annotation
+#     a client built / a server built RPCClient[...](...) / RPCServer[...](...)
+#     the handler a server is built with      <the class>(self), handed to an RPCServer as `instance=` -
+#                                     where it is built, or through one name bound once and read once
+#
+# Anything else - an attribute taken from the class, the class or its module handed to a function,
+# a second name for either, either of them named by a string - is an OTHER use: it is in no table,
+# and fails here until somebody has looked at it.
+
+_API_MODULES = {relative[:-len('.py')].replace('/', '.'): name for relative, name in _HANDLER_CLASSES.items()}
+_HANDLER_USES: Dict[str, Dict[str, List[str]]] = {
+    'trader/sdk.py': {
+        '<module>': ['imports DataServiceApi', 'imports TraderServiceApi'],
+        'MMR.__init__': ['named as a type: RPCClient[DataServiceApi]', 'named as a type: RPCClient[TraderServiceApi]'],
+        'MMR.connect': ['a client built: RPCClient[TraderServiceApi]'],
+        'MMR._connect_data_service': ['a client built: RPCClient[DataServiceApi]'],
+        'MMR._data_rpc': ['named as a type: RPCClient[DataServiceApi]'],
+        'MMR._rpc': ['named as a type: RPCClient[TraderServiceApi]'],
+    },
+    'trader/data_service.py': {
+        '<module>': ['imports DataServiceApi'],
+        'DataService.start_server': ["the handler a server is built with: DataServiceApi(self), through the name 'api'"],
+    },
+    'trader/trading/trading_runtime.py': {
+        '<module>': ['imports the module of StrategyServiceApi as strategy_bus',
+                     'imports the module of TraderServiceApi as bus'],
+        'Trader.__init__': ['named as a type: RPCClient[StrategyServiceApi]',
+                            'named as a type: RPCServer[TraderServiceApi]'],
+        'Trader.connect': ['a client built: RPCClient[StrategyServiceApi]', 'a server built: RPCServer[TraderServiceApi]',
+                           'the handler a server is built with: TraderServiceApi(self)'],
+    },
+    'trader/strategy/strategy_runtime.py': {
+        '<module>': ['imports the module of StrategyServiceApi as bus'],
+        'StrategyRuntime.__init__': ['named as a type: RPCServer[StrategyServiceApi]'],
+        'StrategyRuntime.connect': ['a client built: RPCClient[TraderServiceApi]',
+                                    'a server built: RPCServer[StrategyServiceApi]', 'imports TraderServiceApi',
+                                    'the handler a server is built with: StrategyServiceApi(self)'],
+    },
+}
+
+
+def _scope_of_each(tree: ast.AST) -> Dict[ast.AST, str]:
+    """Every node -> the qualified name of the def / class it is written in."""
+    scopes: Dict[ast.AST, str] = {}
+
+    def walk(node: ast.AST, stack: Tuple[str, ...]) -> None:
+        for child in ast.iter_child_nodes(node):
+            scopes[child] = '.'.join(stack) or '<module>'
+            inside = stack + (child.name,) if isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else stack
+            walk(child, inside)
+
+    walk(tree, ())
+    return scopes
+
+
+def _docstrings(tree: ast.AST) -> Set[int]:
+    """The string that opens a module, a class or a function: prose about the code, never a value in it."""
+    return {id(node.body[0].value) for node in ast.walk(tree)
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.body and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant) and isinstance(node.body[0].value.value, str)}
+
+
+def _use_of_a_handler_class(reference: ast.AST, parent: Dict[ast.AST, ast.AST]) -> str:
+    """What is done with ``reference``, a Name or an Attribute that names a handler class."""
+    name = _last_name(reference)
+    above = parent.get(reference)
+    if isinstance(above, ast.Subscript) and above.slice is reference and _last_name(above.value) in ('RPCClient', 'RPCServer'):
+        typed, kind = above, _last_name(above.value)
+        use = parent.get(typed)
+        if isinstance(use, ast.Call) and use.func is typed:
+            return f'a {"client" if kind == "RPCClient" else "server"} built: {kind}[{name}]'
+        inner = typed
+        while isinstance(use, ast.Subscript) and use.slice is inner:        # Optional[RPCClient[...]]
+            inner, use = use, parent.get(use)
+        annotated = ((isinstance(use, (ast.AnnAssign, ast.arg)) and use.annotation is inner)
+                     or (isinstance(use, (ast.FunctionDef, ast.AsyncFunctionDef)) and use.returns is inner))
+        if annotated:
+            return f'named as a type: {kind}[{name}]'
+    elif (isinstance(above, ast.Call) and above.func is reference and not above.keywords
+          and [ast.unparse(argument) for argument in above.args] == ['self']):
+        built, use = above, parent.get(above)
+        if _is_the_instance_of_a_server(use, built, parent):
+            return f'the handler a server is built with: {name}(self)'
+        if (isinstance(use, ast.Assign) and use.value is built and len(use.targets) == 1
+                and isinstance(use.targets[0], ast.Name)):
+            # named before it is handed over: bound once, read once, and that once as `instance=`
+            local, function = use.targets[0].id, use
+            while not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+                function = parent[function]
+            named = [node for node in ast.walk(function) if isinstance(node, ast.Name) and node.id == local]
+            read = [node for node in named if isinstance(node.ctx, ast.Load)]
+            if len(named) == 2 and len(read) == 1 and _is_the_instance_of_a_server(parent.get(read[0]), read[0], parent):
+                return f'the handler a server is built with: {name}(self), through the name {local!r}'
+    return f'OTHER: `{ast.unparse(above)[:100] if above is not None else ast.unparse(reference)}`'
+
+
+def _is_the_instance_of_a_server(keyword: Optional[ast.AST], value: ast.AST, parent: Dict[ast.AST, ast.AST]) -> bool:
+    """``value`` is what an ``RPCServer(...)`` call is given as ``instance=``."""
+    call = parent.get(keyword) if keyword is not None else None
+    return (isinstance(keyword, ast.keyword) and keyword.arg == 'instance' and keyword.value is value
+            and isinstance(call, ast.Call) and _last_name(call.func) == 'RPCServer')
+
+
+def _handler_uses_in(tree: ast.Module) -> Dict[str, List[str]]:
+    """scope -> every use, in one source file, of a handler class or of the module it is written in."""
+    parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    scopes, docstrings = _scope_of_each(tree), _docstrings(tree)
+    classes, uses = set(_API_MODULES.values()), []
+    modules: Dict[str, str] = {}                 # a local name for an API module -> the handler class written in it
+    for node in ast.walk(tree):                  # 1. what the imports bind
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if node.module in _API_MODULES and alias.name == _API_MODULES[node.module] and alias.asname is None:
+                    uses.append((node, f'imports {alias.name}'))
+                elif node.module in _API_MODULES:        # the class under another name, a helper, the marker, `*`
+                    uses.append((node, f'OTHER: `{ast.unparse(node)}`'))
+                elif f'{node.module}.{alias.name}' in _API_MODULES:
+                    modules[alias.asname or alias.name] = _API_MODULES[f'{node.module}.{alias.name}']
+                    uses.append((node, f'imports the module of {modules[alias.asname or alias.name]} '
+                                       f'as {alias.asname or alias.name}'))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _API_MODULES and alias.asname:
+                    modules[alias.asname] = _API_MODULES[alias.name]
+                    uses.append((node, f'imports the module of {modules[alias.asname]} as {alias.asname}'))
+                elif alias.name in _API_MODULES:         # under its dotted name: reached as `trader.messaging...`
+                    uses.append((node, f'OTHER: `{ast.unparse(node)}`'))
+    for node in ast.walk(tree):                  # 2. every reference
+        if isinstance(node, ast.Name) and node.id in classes or isinstance(node, ast.Attribute) and node.attr in classes:
+            uses.append((node, _use_of_a_handler_class(node, parent)))
+        elif isinstance(node, ast.Name) and node.id in modules:
+            above = parent.get(node)
+            if not (isinstance(above, ast.Attribute) and above.value is node and above.attr == modules[node.id]
+                    and isinstance(node.ctx, ast.Load)):
+                uses.append((node, f'OTHER: the module, as `{ast.unparse(above)[:100] if above is not None else node.id}`'))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
+            named = [name for name in sorted(classes | {module.split('.')[-1] for module in _API_MODULES})
+                     if re.search(rf'(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])', node.value)]
+            if named:
+                uses.append((node, f'OTHER: {named} named by the string {node.value[:60]!r}'))
+    found: Dict[str, List[str]] = {}
+    for node, use in uses:
+        found.setdefault(scopes.get(node, '<module>'), []).append(use)
+    return {scope: sorted(found[scope]) for scope in found}
+
+
+def test_every_use_of_a_handler_class_outside_its_own_module_is_a_listed_one():
+    """Walked over every production source file. A reference that is not in the table - a new one,
+    or one of the listed ones used for something else - fails until it has been looked at."""
+    found = {relative: uses for relative, tree in _PRODUCTION.items() if relative not in _HANDLER_CLASSES
+             for uses in [_handler_uses_in(tree)] if uses}
+    other = {(relative, scope): [use for use in uses if use.startswith('OTHER')]
+             for relative, scopes in found.items() for scope, uses in scopes.items()}
+    assert {where: uses for where, uses in other.items() if uses} == {}, (
+        'a handler class, or the module it is written in, is used for something that is neither an import, a '
+        'type, the construction of a client or a server, nor the handler a server is built with. What is done '
+        'with the class there can put another function under an endpoint\'s name before the server is built.')
+    assert found == _HANDLER_USES, (
+        f'the uses of the handler classes outside their own modules changed: '
+        f'{ {key: found.get(key) for key in sorted(set(found) | set(_HANDLER_USES)) if found.get(key) != _HANDLER_USES.get(key)} }')
+    # the table itself lists no OTHER use; there are 23 uses today
+    listed = [use for scopes in _HANDLER_USES.values() for uses in scopes.values() for use in uses]
+    assert not any(use.startswith('OTHER') for use in listed) and len(listed) == 23
+
+
+_AS_THE_SERVICES_USE_ONE = (
+    "import trader.messaging.trader_service_api as bus\n"
+    "from trader.messaging.data_service_api import DataServiceApi\n"
+    "class Service:\n"
+    "    def __init__(self):\n"
+    "        self.server: RPCServer[bus.TraderServiceApi]\n"
+    "        self.client: Optional[RPCClient[DataServiceApi]] = None\n"
+    "    def client_of(self) -> RPCClient[DataServiceApi]:\n"
+    "        return RPCClient[DataServiceApi](address)\n"
+    "    def connect(self):\n"
+    "        self.server = RPCServer[bus.TraderServiceApi](instance=bus.TraderServiceApi(self), port=1)\n"
+    "    def start(self):\n"
+    "        api = DataServiceApi(self)\n"
+    "        return RPCServer(instance=api, port=2)\n")
+_USED_FOR_SOMETHING_ELSE = {
+    # the counterexample of record, line by line
+    'an attribute taken from the class': "        _status = bus.TraderServiceApi.get_status\n",
+    'an attribute of the class written': "        bus.TraderServiceApi.get_status = _timed_status\n",
+    'the class handed to a function': "        instrument(bus.TraderServiceApi)\n",
+    'the class handed to setattr': "        setattr(bus.TraderServiceApi, 'get_status', _timed_status)\n",
+    'the class given a second name': "        Api = bus.TraderServiceApi\n",
+    'the class read through vars()': "        vars(DataServiceApi)['status'] = _timed_status\n",
+    'the class in a tuple': "        for api in (DataServiceApi,):\n            api.status = _timed_status\n",
+    'the class as a default': "        def later(api=DataServiceApi):\n            api.status = _timed_status\n",
+    'the class subscripted by something else': "        Wrapped[DataServiceApi].status = _timed_status\n",
+    'the class as the argument of another generic, built': "        return Wrapped[DataServiceApi](self)\n",
+    'the class as the argument of another generic, in an annotation': "        wrapped: Wrapped[DataServiceApi] = None\n",
+    'the class called with something else': "        api = DataServiceApi(wrapped(self))\n",
+    'a handler built on something else, and served': "        return RPCServer(instance=DataServiceApi(wrapped(self)), port=2)\n",
+    'a handler built with an argument more, and served': "        return RPCServer(instance=DataServiceApi(self, wrap=True), port=2)\n",
+    'a handler handed to a server, but not as what it serves':
+        "        return RPCServer(instance=other, fallback=DataServiceApi(self), port=2)\n",
+    'the module given a second name': "        module = bus\n",
+    'the module handed to a function': "        setattr(bus, 'getattr', _timed_getattr)\n",
+    'another attribute of the module': "        bus._routed = _timed_routed\n",
+    'an attribute of the module written': "        bus.TraderServiceApi = Wrapped\n",
+    'the class named by a string': "        getattr(bus, 'TraderServiceApi').get_status = _timed_status\n",
+    'the module named by a string': "        sys.modules['trader.messaging.trader_service_api'].getattr = _timed_getattr\n",
+    'a helper imported from the API module': "        from trader.messaging.trader_service_api import _routed\n",
+    'the class imported under another name': "        from trader.messaging.trader_service_api import TraderServiceApi as Api\n",
+    'everything imported from the API module': "        from trader.messaging.trader_service_api import *\n",
+    'the module imported under its dotted name': "        import trader.messaging.trader_service_api\n",
+    'the handler built, named, and written to': "        api = DataServiceApi(self)\n        api.status = _timed_status\n"
+                                                "        return RPCServer(instance=api, port=2)\n",
+    'the handler built and handed to something else': "        return Wrapped(instance=DataServiceApi(self))\n",
+    'the handler built and kept': "        self.api = DataServiceApi(self)\n",
+}
+
+
+def test_the_scan_of_handler_uses_reads_the_five_uses_and_nothing_else_as_one():
+    """Guard the guard: the five uses, as the services write them - and everything else is OTHER."""
+    assert _handler_uses_in(ast.parse(_AS_THE_SERVICES_USE_ONE)) == {
+        '<module>': ['imports DataServiceApi', 'imports the module of TraderServiceApi as bus'],
+        'Service.__init__': ['named as a type: RPCClient[DataServiceApi]', 'named as a type: RPCServer[TraderServiceApi]'],
+        'Service.client_of': ['a client built: RPCClient[DataServiceApi]', 'named as a type: RPCClient[DataServiceApi]'],
+        'Service.connect': ['a server built: RPCServer[TraderServiceApi]',
+                            'the handler a server is built with: TraderServiceApi(self)'],
+        'Service.start': ["the handler a server is built with: DataServiceApi(self), through the name 'api'"],
+    }
+    for what, lines in _USED_FOR_SOMETHING_ELSE.items():
+        source = _AS_THE_SERVICES_USE_ONE + "    def somewhere(self):\n" + lines
+        uses = [use for scope, found in _handler_uses_in(ast.parse(source)).items()
+                if scope.startswith('Service.somewhere') for use in found]
+        assert any(use.startswith('OTHER') for use in uses), (what, uses)
 
 
 # ----------------------------------------------------------------------------- 2. the source
