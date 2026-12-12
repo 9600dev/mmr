@@ -48,6 +48,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
+import dataclasses
 import datetime as dt
 import functools
 import os
@@ -373,7 +374,21 @@ class LaterClocks:
       (``from time import monotonic``);
     * ``datetime.now`` / ``utcnow`` / ``today`` and ``date.today`` as the named
       modules see them, whether they hold the ``datetime`` module (``dt``) or
-      the two classes.
+      the two classes;
+    * the same clocks where a dataclass that one of the named modules defines
+      was HANDED one as the default of a field
+      (``field(default_factory=dt.datetime.now)``): a record that is built
+      later is dated later.
+
+    A module is "named" when it is handed over, or when its PACKAGE is
+    (``packages=``): then it is every module of that package - the ones that
+    are loaded when the clocks are installed and the ones that are loaded
+    while they are. A cure can keep "since when has the store been down"
+    in any module of the code under test, one it adds for the purpose and
+    first imports when a read fails included; which modules happen to be
+    loaded already depends on what ran before. A module that is loaded in
+    the meantime is looked through the next time the clocks are moved on, or
+    any of them is read, once its import is over.
 
     ``ahead`` is what ``move_on`` was told, plus - with ``following`` - what
     that clock reads: ``LaterClocks(..., following=loop.time)`` makes the
@@ -385,18 +400,34 @@ class LaterClocks:
     stretch it (backwards, when this is taken out again): move the clocks
     BETWEEN operations, not during one.
 
-    Not reached: a clock read in C (a lock's timeout, ``threading`` waits,
-    SQLite's and DuckDB's own busy waits), ``time.sleep``, and ``datetime.now``
-    in a module that was not named - or in a named one that imports
-    ``datetime`` for itself inside a function (``date.today`` and
-    ``datetime.today`` call ``time.time`` and so read later everywhere).
+    Not reached: a clock read in C (a lock's timeout, ``threading`` waits and
+    with them a ``threading.Timer``, SQLite's and DuckDB's own busy waits),
+    ``time.sleep``, and ``datetime.now`` in a module that was not named - or
+    in a named one that gets hold of it in any way but a global of its own:
+    ``datetime`` imported inside a function, the class reached through an
+    object (``type(a_datetime).now()``), a ``now`` that was bound when the
+    module was imported in any way but as a dataclass's default factory (a
+    default argument, an attribute of a class).
+    (``date.today`` and ``datetime.today`` call ``time.time`` and so read
+    later everywhere.)
     """
 
-    def __init__(self, *modules, following: Optional[Callable[[], float]] = None) -> None:
+    def __init__(self, *modules, packages=(), following: Optional[Callable[[], float]] = None) -> None:
         self._modules = modules
+        self._packages = tuple(package.__name__ for package in packages)
         self._following = following
         self._moved_on = 0.0
         self._replaced: list[tuple[Any, str, Any]] = []
+        #: While installed: ``time.<name>`` read later, and what stands in for the ``datetime`` module.
+        self._later_clocks: dict[str, Callable[..., Any]] = {}
+        self._wall_clock: Any = None
+        #: The modules whose globals have been looked through, and how many modules the
+        #: process held at the last look for new ones of the named packages.
+        self._looked_through: set = set()
+        self._modules_at_the_last_look = -1
+        self._looking = threading.RLock()
+        #: What a module that was loaded meanwhile holds and these clocks cannot move.
+        self._cannot_be_moved: list[AssertionError] = []
 
     @property
     def ahead(self) -> float:
@@ -405,11 +436,15 @@ class LaterClocks:
     def move_on(self, seconds: float) -> None:
         assert seconds >= 0, 'time does not run backwards in an outage'
         self._moved_on += seconds
+        self._look_for_modules_loaded_since()
+        self._say_what_cannot_be_moved()
 
     def _later(self, name: str) -> Callable[..., Any]:
         real, per_second = _REAL_CLOCK[name], _CLOCKS_OF_TIME[name]
 
         def ahead() -> Any:
+            if self._packages and len(sys.modules) != self._modules_at_the_last_look:
+                self._look_for_modules_loaded_since()
             return self.ahead if per_second == 1 else int(self.ahead * per_second)
 
         if name in _TOLD_WHICH_CLOCK:
@@ -420,32 +455,133 @@ class LaterClocks:
         self._replaced.append((owner, name, getattr(owner, name)))
         setattr(owner, name, value)
 
+    def _move_the_clocks_of(self, module) -> None:
+        """Every global of ``module`` that is a clock: the ``datetime`` module,
+        its two classes, a function of ``time`` bound by name - and, for a
+        dataclass the module defines, a field that defaults to "now"."""
+        later, wall_clock = self._later_clocks, self._wall_clock
+        for name, value in list(vars(module).items()):
+            if value is dt:
+                self._put(module, name, wall_clock)
+            elif value is dt.datetime:
+                self._put(module, name, wall_clock.datetime)
+            elif value is dt.date:
+                self._put(module, name, wall_clock.date)
+            elif isinstance(value, type) and '__dataclass_fields__' in vars(value):
+                if value.__module__ == module.__name__:
+                    self._move_the_default_factories_of(value)
+            else:
+                for clock, real in _REAL_CLOCK.items():
+                    if value is real:
+                        self._put(module, name, later[clock])
+                    elif value is later[clock]:
+                        # Bound while these clocks were installed (``from time import
+                        # monotonic`` in a module that was loaded in the meantime): it
+                        # reads later already. What it needs is the real clock back when
+                        # they are taken out - or it would go on reading later for good.
+                        self._replaced.append((module, name, real))
+
+    def _later_than(self, factory) -> Optional[Callable[..., Any]]:
+        """What reads later in place of ``factory`` - a clock that was handed
+        over as an object, not looked up when it is read - or None."""
+        for method in ('now', 'utcnow', 'today'):
+            if factory == getattr(dt.datetime, method):
+                return getattr(self._wall_clock.datetime, method)
+        if factory == dt.date.today:
+            return self._wall_clock.date.today
+        for clock, real in _REAL_CLOCK.items():
+            if factory is real:
+                return self._later_clocks[clock]
+        return None
+
+    def _move_the_default_factories_of(self, dataclass) -> None:
+        """``written: dt.datetime = field(default_factory=dt.datetime.now)``.
+
+        Such a field was handed the clock itself when its class was made: no
+        global is looked up when a record is dated, so moving the module's
+        ``dt`` does not move it. And the record may be the very thing a
+        decision is handed - every order reaches the risk gate as a ``Signal``
+        that carries the instant it was built, and "the first signal that met
+        a failed read was dated half a minute before this one" needs no other
+        clock. The ``__init__`` dataclasses generates keeps each default
+        factory in a cell of its own; that cell is what is moved."""
+        for field in dataclasses.fields(dataclass):
+            later = None if field.default_factory is dataclasses.MISSING else self._later_than(field.default_factory)
+            if later is None:
+                continue
+            init = vars(dataclass).get('__init__')
+            cell_name = f'__dataclass_dflt_{field.name}__'
+            held = getattr(getattr(init, '__code__', None), 'co_freevars', ())
+            assert cell_name in held, (
+                f'{dataclass.__module__}.{dataclass.__qualname__}.{field.name} defaults to a clock, and the '
+                f'__init__ of its class does not keep that default where dataclasses puts it ({cell_name}): '
+                'these clocks cannot move it, and a statement about a later order would not be about a later one')
+            self._put(init.__closure__[held.index(cell_name)], 'cell_contents', later)
+
+    def _look_for_modules_loaded_since(self) -> None:
+        """Move the clocks of every module of the named packages that has been
+        loaded since the last look, or was still in the middle of its import then."""
+        if not self._packages or not self._later_clocks:
+            return
+        with self._looking:
+            self._modules_at_the_last_look = len(sys.modules)
+            for name, module in list(sys.modules.items()):
+                if not any(name == package or name.startswith(package + '.') for package in self._packages):
+                    continue
+                if module is None or module in self._looked_through:
+                    continue
+                if getattr(getattr(module, '__spec__', None), '_initializing', False):
+                    # In the middle of its import. Looked through now, the names it has not
+                    # bound yet would be missed for good: it is left for the next look.
+                    self._modules_at_the_last_look = -1
+                    continue
+                self._looked_through.add(module)
+                try:
+                    self._move_the_clocks_of(module)
+                except AssertionError as cannot_be_moved:
+                    # Said where the test can hear it - when the clocks are next moved on,
+                    # or taken out - and not from inside whatever happened to read a clock.
+                    self._cannot_be_moved.append(cannot_be_moved)
+
+    def _say_what_cannot_be_moved(self) -> None:
+        if self._cannot_be_moved:
+            first, self._cannot_be_moved = self._cannot_be_moved[0], []
+            raise first
+
     def __enter__(self) -> 'LaterClocks':
         assert not self._replaced, 'these clocks are installed already'
         for name, real in _REAL_CLOCK.items():
             assert getattr(time, name) is real, f'time.{name} is not the real clock: something else has replaced it'
-        later = {name: self._later(name) for name in _CLOCKS_OF_TIME}
-        for name, clock in later.items():
-            self._put(time, name, clock)
-        wall_clock = _LaterDatetimeModule(later['time'])
-        for module in self._modules:
-            for name, value in list(vars(module).items()):
-                if value is dt:
-                    self._put(module, name, wall_clock)
-                elif value is dt.datetime:
-                    self._put(module, name, wall_clock.datetime)
-                elif value is dt.date:
-                    self._put(module, name, wall_clock.date)
-                else:
-                    for clock, real in _REAL_CLOCK.items():
-                        if value is real:
-                            self._put(module, name, later[clock])
+        try:
+            self._later_clocks = {name: self._later(name) for name in _CLOCKS_OF_TIME}
+            for name, clock in self._later_clocks.items():
+                self._put(time, name, clock)
+            self._wall_clock = _LaterDatetimeModule(self._later_clocks['time'])
+            for module in self._modules:
+                self._looked_through.add(module)
+                self._move_the_clocks_of(module)
+            self._look_for_modules_loaded_since()
+            self._say_what_cannot_be_moved()
+        except BaseException:
+            self._take_out()                    # nothing half-installed is left behind
+            raise
         return self
 
-    def __exit__(self, *_raised) -> None:
-        while self._replaced:
-            owner, name, value = self._replaced.pop()
-            setattr(owner, name, value)
+    def _take_out(self) -> None:
+        with self._looking:
+            self._later_clocks = {}             # from here on no module is looked through
+            while self._replaced:
+                owner, name, value = self._replaced.pop()
+                setattr(owner, name, value)
+            self._looked_through.clear()
+            self._wall_clock = None
+            self._modules_at_the_last_look = -1
+
+    def __exit__(self, *raised) -> None:
+        self._take_out()
+        if raised and raised[0] is None:
+            self._say_what_cannot_be_moved()
+        self._cannot_be_moved = []
 
 
 async def heartbeat(gaps: list, period: float = 0.01) -> None:
