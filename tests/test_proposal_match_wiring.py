@@ -2786,6 +2786,123 @@ async def test_a_field_that_is_not_text_where_the_proposal_asks_nothing_does_not
         str, str, str], handed_to_the_broker
 
 
+# -- NEW-WP-04-1: what an order is WORTH is read from the request's own contract ------------------
+# The match pins the instrument by its conId, and its symbol and security type by their text. Two
+# fields of the contract that decide what an order is worth are never compared: the MULTIPLIER
+# (never), and the CURRENCY (unless the proposal names one). The server "values the order itself"
+# - for the amount budget of the match, for the approver notional tier, for the concentration
+# limit - and takes both from the contract the request carries (Trader._tier_notional and
+# Trader._place_expressive_order read TradeExecutioner._multiplier(contract) and
+# contract.currency). So a peer that sends the approved conId with a multiplier of 1 where the
+# instrument's is 100 has a hundred times the approved budget authorised and placed; with a
+# multiplier of 0.01 an order over the tier goes out without the approver key, and one of 21% of
+# the account passes a 10% concentration limit. With approvals not required at all - the shipped
+# default - the same contract opens 94.5% of the account's net liquidation without the key.
+#
+# What must hold whichever way it is repaired (the server takes multiplier and currency from its
+# own definition of the conId; or a contract that disagrees with that definition is refused):
+# the request below opens nothing. Each case has its HONEST twin - the same order with the
+# instrument's own multiplier and currency - which is refused today, by the rule the case names.
+
+class _Understated(NamedTuple):
+    """An order made to look smaller to the server by what its own contract says."""
+    harness: Callable[[Any], Any]                   # directory -> the trader
+    proposal: Optional[Callable[[], TradeProposal]]    # the approved proposal; None: approvals are not required
+    honest: Callable[[], Contract]                  # the instrument as it is
+    forged: Callable[[], Contract]                  # the same conId, with a multiplier or a currency that is not its own
+    quantity: float
+    refused_by: str                                 # how the honest order is refused
+
+
+def _an_option(**over) -> Contract:
+    fields: Dict[str, Any] = dict(multiplier='100', currency='USD')
+    fields.update(over)
+    return Option('AUDIT', '20270115', 100.0, 'C', 'SMART', conId=300, **fields)
+
+
+def _two_currencies(directory):
+    """The budget harness with a second, cheaper currency on the account: AUD at 0.90 beside USD at 1.40."""
+    return _approval_trader(directory, quoted=_option(), last=2.00, ask=2.10, bid=1.95,
+                            base='CAD', rates={'USD': 1.40, 'AUD': 0.90})
+
+
+def _no_approval_required(directory):
+    trader = _keyed(_approval_trader(directory, rates={'AUD': 0.65}), TIER_UNDER_THE_ORDER)
+    trader.require_proposal_approval = False
+    return trader
+
+
+_UNDERSTATED: Dict[str, _Understated] = {
+    # 10,000 x 2.00 x 100 x 1.40 = 2,800,000 CAD against a budget of 28,000; said to be 28,000
+    'an amount proposal: 10,000 option contracts said to have a multiplier of 1': _Understated(
+        _budget_trader, _budget_proposal, _an_option, lambda: _an_option(multiplier='1'), 10_000.0, MISMATCH),
+    # 155 x 2.00 x 100 x 1.40 = 43,400 CAD; said to be in AUD: 27,900
+    'an amount proposal that names no currency: 155 contracts said to be in a cheaper currency': _Understated(
+        _two_currencies, _budget_proposal, _an_option, lambda: _an_option(currency='AUD'), 155.0, MISMATCH),
+    # 7 x 10.50 = 73.50 USD, over the tier of 50, sent without the key; said to be 0.735
+    'the notional tier: an order over it said to have a multiplier of 0.01, without the key': _Understated(
+        lambda directory: _keyed(_approval_trader(directory, rates={'AUD': 0.65}), TIER_UNDER_THE_ORDER),
+        _proposal, _audit, lambda: _audit(multiplier='0.01'), 7.0,
+        'order notional $73.50 exceeds the approver threshold $50.00'),
+    # 20,000 x 10.50 = 210,000 USD of a 1,000,000 account; said to be 2,100
+    'the concentration limit: 21% of the account said to have a multiplier of 0.01': _Understated(
+        lambda directory: _approval_trader(directory, rates={'AUD': 0.65}),
+        lambda: _proposal(quantity=20_000.0), _audit, lambda: _audit(multiplier='0.01'), 20_000.0,
+        'Risk gate: position concentration too high: 21.00% > 10.00%'),
+    # 90,000 x 10.50 = 945,000 USD, no proposal needed, no key; said to be a thousandth of a dollar
+    'no approval required: 94.5% of the account said to have a multiplier of a billionth, without the key': _Understated(
+        _no_approval_required, None, _audit, lambda: _audit(multiplier='0.000000001'), 90_000.0,
+        'Risk gate: position concentration too high: 94.50% > 10.00%'),
+}
+
+
+async def _send_understated(directory, case: _Understated, contract: Contract):
+    """The order of ``case`` with ``contract``, through the handler: (the reply, what reached the broker)."""
+    trader = case.harness(directory)
+    try:
+        if case.proposal is None:
+            request: Dict[str, Any] = dict(contract=contract, action='BUY', quantity=case.quantity,
+                                           execution_spec=_proposal().execution.to_dict())
+        else:
+            proposal = case.proposal()
+            request = _wire(_store(trader, proposal), proposal, contract=contract, quantity=case.quantity)
+        result = await TraderServiceApi(trader).place_expressive_order(**request)
+        return result, _sent(trader)
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('label', sorted(_UNDERSTATED))
+async def test_an_order_worth_more_than_its_budget_its_tier_or_its_limit_is_refused(tmp_path, label):
+    """The control for the defect below: with the instrument's own multiplier and currency each
+    of these orders is refused - over its approved budget, over the tier without the key, over
+    the concentration limit - and nothing reaches the broker."""
+    case = _UNDERSTATED[label]
+    result, sent = await _send_understated(tmp_path, case, case.honest())
+    assert not result.is_success() and sent == [], (label, sent)
+    assert case.refused_by in str(result.error), result.error
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'NEW-WP-04-1: the server values an order - for the amount budget of the proposal match, the approver '
+    'notional tier and the concentration limit - with the multiplier, and unless the proposal names one the '
+    'currency, of the contract the REQUEST carries (Trader._tier_notional, Trader._place_expressive_order); '
+    'neither is compared with anything, so the approved conId sent with a multiplier of 1 instead of 100, '
+    'or in a cheaper currency, has 100 times the approved budget authorised, opens over the tier without '
+    'the approver key and passes the concentration limit'))
+@pytest.mark.asyncio
+@pytest.mark.parametrize('label', sorted(_UNDERSTATED))
+async def test_a_request_cannot_make_its_order_cheaper_by_what_its_own_contract_says(tmp_path, label):
+    """The same orders, for the same conId, with a multiplier or a currency that is not the
+    instrument's: each is still worth what it is worth, and opens nothing."""
+    case = _UNDERSTATED[label]
+    forged, honest = case.forged(), case.honest()
+    assert (forged.conId, forged.symbol, forged.secType) == (honest.conId, honest.symbol, honest.secType)
+    result, sent = await _send_understated(tmp_path, case, forged)
+    assert not result.is_success() and sent == [], (label, sent)
+
+
 # --------------------------------------------------------------------------- 5. the pure module
 # What the handler asks of trader.trading.proposal_authorization, checked where
 # the wire cannot reach: which flag each difference turns off, and that a
