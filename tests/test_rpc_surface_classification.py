@@ -16,7 +16,10 @@ The table below is that enumeration. For every endpoint it states
 and the tests hold the source to it five ways:
 
 1. the walked ``@rpcmethod`` set equals the table - an unclassified endpoint
-   fails the suite;
+   fails the suite - and the three classes walked are every handler there
+   is: nothing else derives from ``RPCHandler``, the marker is applied
+   nowhere else, and each RPC server that is built is handed one of the
+   three (1b);
 2. the operations an endpoint performs, read from its source, are exactly its
    row. Every spelling of the service object that can be followed is followed
    - ``self.trader``, an alias of it, ``getattr(self, 'trader')``, the object
@@ -254,6 +257,144 @@ def test_the_surface_is_the_size_it_was_counted_at():
 def test_exactly_two_endpoints_may_open_exposure():
     opening = sorted(f'{api.__name__}.{name}' for api, name in ROWS if SURFACE[api][0][name][0] == GATED_OPEN)
     assert opening == ['TraderServiceApi.place_expressive_order', 'TraderServiceApi.place_order_simple']
+
+
+# -- 1b. the three classes are every handler there is ---------------------------------------
+# The walk enumerates the endpoints of three classes. That is the surface only if nothing else
+# answers an RPC. An RPC server dispatches on whatever object it is handed, and asks one thing of
+# a method: that it carries the marker. So an endpoint can be added on none of the three classes -
+# a subclass of one with a method more, a fourth handler class, an object whose method was marked
+# by hand - and handed to a server, and every test above still reads the three classes it knows.
+# Pinned here, over every production source file: which classes are handlers, where the marker
+# is applied or even named, and what each RPC server that is built is given to serve.
+
+_PRODUCTION_ROOTS = ('trader', 'web', 'pycron', 'scripts', 'strategies', 'skills', 'research')
+_RPC_PLUMBING = 'trader/messaging/clientserver.py'
+# the classified classes, by the module each is written in
+_HANDLER_CLASSES = {
+    'trader/messaging/data_service_api.py': 'DataServiceApi',
+    'trader/messaging/strategy_service_api.py': 'StrategyServiceApi',
+    'trader/messaging/trader_service_api.py': 'TraderServiceApi',
+}
+# every place an RPC server is built -> (what it is handed to serve, as written; where that name comes from)
+_SERVERS: Dict[str, Tuple[str, str]] = {
+    'trader/trading/trading_runtime.py': ('bus.TraderServiceApi(self)', 'trader.messaging.trader_service_api'),
+    'trader/strategy/strategy_runtime.py': ('bus.StrategyServiceApi(self)', 'trader.messaging.strategy_service_api'),
+    'trader/data_service.py': ('DataServiceApi(self)', 'trader.messaging.data_service_api.DataServiceApi'),
+}
+
+
+def _production_trees() -> Dict[str, ast.Module]:
+    files = sorted(REPO.glob('*.py'))
+    for root in _PRODUCTION_ROOTS:
+        files.extend(sorted((REPO / root).rglob('*.py')))
+    return {str(path.relative_to(REPO)): ast.parse(path.read_text(), filename=str(path)) for path in files}
+
+
+_PRODUCTION = _production_trees()
+
+
+def _last_name(node: ast.AST) -> str:
+    """``bus.TraderServiceApi`` / ``RPCServer[bus.TraderServiceApi]`` -> the name it ends in."""
+    if isinstance(node, ast.Subscript):
+        node = node.value
+    return ast.unparse(node).split('.')[-1]
+
+
+def _imported_as(tree: ast.Module, name: str) -> List[str]:
+    """What module-level imports bind ``name`` to, in a file."""
+    bound = []
+    for statement in tree.body:
+        if isinstance(statement, ast.ImportFrom):
+            bound += [f'{statement.module}.{alias.name}' for alias in statement.names
+                      if (alias.asname or alias.name) == name]
+        elif isinstance(statement, ast.Import):
+            bound += [alias.name for alias in statement.names if alias.asname == name]
+    return bound
+
+
+def test_the_classified_classes_are_the_only_rpc_handlers_there_are():
+    """A class that derives from ``RPCHandler`` - or from a class that does - is one of the three."""
+    handlers: Set[Tuple[str, str]] = set()
+    known = {'RPCHandler'}
+    grew = True
+    while grew:                                     # to a fixed point: a subclass of a subclass
+        grew = False
+        for relative, tree in _PRODUCTION.items():
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.ClassDef) and (relative, node.name) not in handlers
+                        and any(_last_name(base) in known for base in node.bases)):
+                    handlers.add((relative, node.name))
+                    known.add(node.name)
+                    grew = True
+    assert handlers == set(_HANDLER_CLASSES.items()), (
+        f'RPC handler classes in the source: {sorted(handlers)}. A handler that is not one of the three '
+        f'classified classes has endpoints this file never walked.')
+    # ... and in the running interpreter: no class of the PRODUCT derives from them but these.
+    # (Test files define handlers of their own; those are not the product's.)
+    from trader.messaging import clientserver
+
+    def of_the_product(classes) -> set:
+        return {cls for cls in classes if cls.__module__.split('.')[0] == 'trader'}
+
+    assert of_the_product(clientserver.RPCHandler.__subclasses__()) == set(APIS)
+    assert all(of_the_product(api.__subclasses__()) == set() for api in APIS)
+
+
+def test_an_endpoint_is_marked_in_an_api_module_and_nowhere_else():
+    """The marker is applied in the three API modules, and its attribute is written once: by the
+    marker itself. ``method._is_rpc_method = True`` anywhere else makes an endpoint of a method
+    of any object, with no decorator to find."""
+    decorated, named = set(), {}
+    for relative, tree in _PRODUCTION.items():
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                    _last_name(decorator) == 'rpcmethod' for decorator in node.decorator_list):
+                decorated.add(relative)
+            spelled = ((isinstance(node, ast.Attribute) and node.attr == '_is_rpc_method')
+                       or (isinstance(node, ast.Constant) and node.value == '_is_rpc_method'))
+            if spelled:
+                named[relative] = named.get(relative, 0) + 1
+    assert decorated == set(_HANDLER_CLASSES)
+    # in the plumbing: the marker sets it, the dispatcher reads it
+    assert named == {_RPC_PLUMBING: 2}, named
+
+
+def test_every_rpc_server_serves_a_classified_class_built_on_its_own_service():
+    """Three servers are built, each handed ``<its classified class>(self)`` - not a subclass of
+    it, not another handler, not an object from somewhere else."""
+    built: Dict[str, List[str]] = {}
+    for relative, tree in _PRODUCTION.items():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _last_name(node.func) == 'RPCServer':
+                served = [keyword.value for keyword in node.keywords if keyword.arg == 'instance'] or node.args[:1]
+                built.setdefault(relative, []).append(ast.unparse(served[0]) if served else '<nothing>')
+    # the data service names its handler before it hands it over: read through that one name
+    data_service = _PRODUCTION['trader/data_service.py']
+    assert built.pop('trader/data_service.py') == ['api']
+    bound_to_api = [ast.unparse(node.value) for node in ast.walk(data_service)
+                    if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
+                    and any(isinstance(target, ast.Name) and target.id == 'api'
+                            for target in (node.targets if isinstance(node, ast.Assign) else [node.target]))]
+    built['trader/data_service.py'] = bound_to_api
+    assert built == {relative: [served] for relative, (served, _) in _SERVERS.items()}, built
+    for relative, (served, origin) in _SERVERS.items():
+        name = served.split('(')[0].split('.')[0]               # `bus`, or the class itself
+        assert _imported_as(_PRODUCTION[relative], name) == [origin], (relative, name)
+
+
+@pytest.mark.parametrize('source,what', [
+    ("class Everything(TraderServiceApi):\n    pass\n", 'a subclass of a classified class'),
+    ("class Everything(bus.TraderServiceApi):\n    pass\n", 'the same, through the module'),
+    ("class Admin(RPCHandler):\n    pass\n", 'a fourth handler'),
+    ("class Admin(clientserver.RPCHandler):\n    pass\n", 'the same, through the module'),
+    ("class Typed(RPCHandler[int]):\n    pass\n", 'a subscripted base'),
+])
+def test_a_handler_class_is_seen_however_its_base_is_spelled(source, what):
+    """Guard the guard for the scan of handler classes."""
+    known = {'RPCHandler', 'TraderServiceApi'}
+    node, = ast.parse(source).body
+    assert any(_last_name(base) in known for base in node.bases), what                  # type: ignore[attr-defined]
 
 
 # ----------------------------------------------------------------------------- 2. the source
