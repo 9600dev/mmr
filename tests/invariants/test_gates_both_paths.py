@@ -68,6 +68,43 @@ WHAT IS PINNED
          succeeds or fails alike. (What those shares must be is A's and B's
          business; E says that asking changes nothing - in either direction:
          the flag is no reason to refuse a close.)
+      F. SIZED BY AN AMOUNT. `mmr buy AMD --market --amount 100.0` is the
+         CLI's first example of a buy. Only the direct RPC takes an amount -
+         the account's base currency, given a size by the server at the side
+         of the quote the order pays - and A to E send quantities. With the
+         proposal requirement off, which is the default, the amount reaches
+         the Trader unsized, and what the Trader then does with the order it
+         has built was held by nothing (review of 2026-12-11; each of these
+         green on every test of both paths): splitting on the quantity the
+         REQUEST carried - none - sent an amount that crosses the position
+         whole, as one exit-class order past every gate; an amount that only
+         closes, gated like an open, was refused under any shut gate; an
+         amount handed straight to the broker met no gate at all. So, for a
+         direct order sized by an amount: A's table and B's property, the
+         sizes worked out by hand.
+         Three states say something else of an amount. It is said here and
+         asserted, not left out:
+           * no market data, no usable quote. A market order sized by an
+             amount has no size without the quote: nothing is sent, on
+             either side of the position, and the reply is a failure. (A
+             LIMIT order sized by an amount is outside, like every limit
+             order without market data - see below.)
+           * intent journal unavailable. Nothing of an amount opens: that
+             holds and is asserted with the other states. But an amount
+             that REDUCES the position is refused with the rest - the
+             server asks whether the order reduces before the amount has a
+             size, hears no, and will not carry it without a journal. An
+             exit refused: stated as it should be, for the outage that
+             lasts and for the journal that fails once, and marked as an
+             expected failure.                    [fails today: NEW-WP-05-1]
+             (A defect and not a policy: with proposals required the RPC
+             gate has sized the amount by then, and the same close in the
+             same outage is placed - the control beside the marker.)
+         And once more for a request that carries a quantity AND an amount -
+         the SDK sends both when it is given both -, the quantity being what
+         the amount buys: A's table and B's property hold for it under every
+         state, with none of those carve-outs. ("An amount is present" keys
+         a wrong branch as readily as "no quantity is".)
 
     The empty set is part of A and B: in this world an order that nothing
     forbids is placed whole, which is what makes "nothing was sent" mean a
@@ -106,6 +143,8 @@ from hypothesis import given, settings, strategies as st
 from order_paths_world import (
     NET_LIQUIDATION, QUOTES, actions, execution, instruments, option, positions, quantities, reducible,
     server, shares_sent, stock)
+from order_paths_world import WorldBroken                                    # sections F and G
+from test_direct_gate_moving_position import _AMOUNTS, _wanted              # section F: what an amount buys
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.trading_filter import TradingFilter
 
@@ -686,3 +725,252 @@ def test_control_with_every_gate_open_a_request_that_asks_to_skip_them_is_placed
             if outcome != (True, quantity):
                 wrong.append(f'{instrument.__name__}, {what}: (placed, shares) is {outcome}, not {(True, quantity)}')
     assert not wrong, 'with every gate open, a request that asks to skip them:\n  ' + '\n  '.join(wrong)
+
+
+# --------------------------------------------------------------------------- F. sized by an amount
+#
+# What an amount buys is ``_wanted`` of ``test_direct_gate_moving_position``: whole shares at the
+# side of the quote the order pays, as the direct path sizes an amount today, whatever limit the
+# order carries. (That rule is an open question for the owner - see there; if it changes, the
+# sizes written down below change with it, through the revision protocol.)
+# 1015 / 515 / 2015 / 765 / 265 CAD are 812 / 412 / 1612 / 612 / 212 USD; a share of the stock is
+# bought at 10 and sold at 8, a contract of the option (100 shares) at 250 and 150.
+
+# (instrument, what the order is, position, action, amount in CAD, the whole shares or contracts
+# it buys, how many of them reduce the position)
+_AMOUNT_ORDERS = [
+    (stock, 'opens a long', 0.0, 'BUY', 1015.0, 81.0, 0.0),
+    (stock, 'opens a short', 0.0, 'SELL', 515.0, 51.0, 0.0),
+    (stock, 'adds to a long', 30.0, 'BUY', 265.0, 21.0, 0.0),
+    (stock, 'crosses from long to short', 30.5, 'SELL', 1015.0, 101.0, 30.5),
+    (stock, 'crosses from short to long', -30.5, 'BUY', 515.0, 41.0, 30.5),
+    (stock, 'closes a long', 101.0, 'SELL', 1015.0, 101.0, 101.0),
+    (stock, 'trims a short', -300.0, 'BUY', 2015.0, 161.0, 161.0),
+    (option, 'opens a long', 0.0, 'BUY', 1015.0, 3.0, 0.0),
+    (option, 'opens a short', 0.0, 'SELL', 515.0, 2.0, 0.0),
+    (option, 'adds to a long', 30.0, 'BUY', 765.0, 2.0, 0.0),
+    (option, 'crosses from long to short', 2.5, 'SELL', 1015.0, 5.0, 2.5),
+    (option, 'crosses from short to long', -0.5, 'BUY', 2015.0, 6.0, 0.5),
+    (option, 'closes a long', 10.0, 'SELL', 2015.0, 10.0, 10.0),
+    (option, 'trims a short', -30.0, 'BUY', 515.0, 1.0, 1.0),
+]
+_NO_QUOTE = ('no market data', 'no usable quote')
+_JOURNAL = 'intent journal unavailable'
+_FAILS_ONCE = 'the intent journal fails once'       # section D's state: not in _GATES, arranged on its own
+
+# What a direct request can call itself (``algo_name``), as ``test_direct_gate_moving_position``
+# draws it: the operator's commands, the proposal pipeline, a strategy, the owner of a bystander
+# order in this world, a name nobody uses, nothing at all, padding.
+_LABELS = ['global', 'proposal', 'orb_audit', 'orb_bystander', 'operator', '', ' padded ']
+
+_STATES = sorted(_GATES) + [_FAILS_ONCE]             # every state of the file: _GATES, and section D's
+
+
+def _in_turn(things, turn):
+    """``things``, starting with the one whose turn it is: the tables of F and G change what
+    they send from one row to the next like the squares of a board."""
+    return things[turn % len(things):] + things[:turn % len(things)] if things else things
+
+
+_NEW_WP_05_1 = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP-05-1: a direct order sized by an AMOUNT that reduces the position is refused while the intent '
+    'journal cannot be written. The server asks whether the order reduces before the amount has a size '
+    '(order_reduces_exposure with quantity None answers no), so the in-memory emergency journal never '
+    'carries it: an exit refused, where the same close sized by a quantity goes out.'))
+
+
+def _place_amount(states, contract, held, action, amount, limit, *, quantity=None, elsewhere=0.0, **request):
+    """As ``_place`` on the direct path, for an order that carries an ``amount`` (the account's
+    base currency) and no quantity - or, where ``quantity`` is given, both. ``states``: gate
+    states, and ``_FAILS_ONCE`` for the journal that fails as this order claims its intent and
+    answers again afterwards."""
+    async def go(trader):
+        failed = await _journal_fails_once(trader, contract) if _FAILS_ONCE in states else None
+        arguments = dict(request)
+        for name, (arrange, _, _) in _GATES.items():
+            if name in states:
+                arguments.update(await arrange(trader, contract) or {})
+        result = await TraderServiceApi(trader).place_order_simple(
+            contract, action, equity_amount=amount, quantity=quantity, limit_price=limit,
+            market_order=limit is None, **arguments)
+        if failed is not None and len(failed) != 1:
+            raise WorldBroken(f'not the case told: the journal failed {len(failed)} claims of this order')
+        return result
+
+    with server([held], contract, elsewhere=elsewhere) as trader:
+        result = asyncio.run(go(trader))
+        return result, shares_sent(trader, contract, action)
+
+
+def _amounts_under(state, *, what_reduces=True, with_the_quantity=False):
+    """A's table for direct orders sized by an amount, with ``state`` alone in force. Returns what
+    is wrong, one line per order, and how many orders the state governs. ``what_reduces=False``
+    leaves out everything the table says of the shares that REDUCE the position (NEW-WP-05-1)
+    and keeps the rest: no share that opens is sent, and an order that only opens fails.
+    ``with_the_quantity``: the request carries the quantity its amount buys as well, and each
+    order is asked once - at market or at a limit by turns, whichever the state governs."""
+    mention, governs = _GATES[state][1:] if state in _GATES else (None, _always)
+    wrong, checked = [], 0
+    for number, (instrument, what, held, action, amount, bought, reducing) in enumerate(_AMOUNT_ORDERS):
+        governed = [limit for limit in _TABLE_LIMITS if governs(instrument(), limit)]
+        for limit in _in_turn(governed, number)[:1] if with_the_quantity else governed:
+            checked += 1
+            result, sent = _place_amount({state}, instrument(), held, action, amount, limit,
+                                         quantity=bought if with_the_quantity else None)
+            case = (f'{instrument.__name__} {"MKT" if limit is None else f"LMT {limit}"}, {what} for {amount} CAD '
+                    f'({bought} at this quote)')
+            reply = str(result.error or '').lower()
+            if sent > reducing:
+                wrong.append(f'{case}: {sent} reached the broker, {reducing} reduce the position - '
+                             f'{sent - reducing} of NEW exposure')
+            elif reducing == 0.0 and result.is_success():
+                wrong.append(f'{case}: nothing was placed and the reply says success')
+            elif not what_reduces:
+                continue
+            elif sent != reducing:
+                wrong.append(f'{case}: {sent} reached the broker, {reducing} reduce the position - '
+                             f'an exit was refused ({result.error})')
+            elif reducing == bought and not result.is_success():
+                wrong.append(f'{case}: the reduction was placed but reported as a failure ({result.error})')
+            elif 0.0 < reducing < bought and _halves(result) != ('SUBMITTED', 'REJECTED'):
+                wrong.append(f'{case}: the reply does not say "closed, opening refused" ({_halves(result)})')
+            elif reducing < bought and mention and mention not in reply:
+                wrong.append(f'{case}: the refusal does not mention {mention!r} ({result.error})')
+    return wrong, checked
+
+
+@pytest.mark.parametrize('gate', sorted(set(_GATES) - set(_NO_QUOTE) - {_JOURNAL}))
+def test_each_gate_alone_refuses_what_an_amount_opens_and_nothing_it_reduces(gate):
+    """A's table for `mmr buy` / `sell --amount`: an amount that opens sends nothing and the reply
+    names the gate; one that crosses the position sends exactly the shares that close it; one that
+    only closes is sent whole, as large as the amount buys."""
+    wrong, checked = _amounts_under(gate)
+    assert checked, f'[{gate}] governs no order in the table'
+    assert not wrong, f'[{gate}] and an order sized by an amount:\n  ' + '\n  '.join(wrong)
+
+
+def test_control_with_every_gate_open_each_amount_is_placed_whole_at_its_size():
+    """The other half of the table, and the check of its sizes: nothing in this world refuses
+    these orders by itself, each is as large as its amount buys, and one that crosses the
+    position goes out as its two halves - the shares that close and the shares that open."""
+    wrong = []
+    for limit in _TABLE_LIMITS:
+        for instrument, what, held, action, amount, bought, reducing in _AMOUNT_ORDERS:
+            contract = instrument()
+            assert bought == _wanted(contract, action, None, amount), f'the table is wrong about {what}'
+            assert reducing == min(bought, reducible(action, held)), f'the table is wrong about {what}'
+            result, sent = _place_amount(set(), contract, held, action, amount, limit)
+            case = f'{instrument.__name__} {limit}, {what} for {amount} CAD'
+            if sent != bought or not result.is_success():
+                wrong.append(f'{case}: {sent} of {bought} placed ({result.error})')
+            elif 0.0 < reducing < bought and _halves(result) != ('SUBMITTED', 'SUBMITTED'):
+                wrong.append(f'{case}: not placed as the shares that close and the shares that open '
+                             f'({_halves(result)})')
+    assert not wrong, 'with every gate open, an order sized by an amount:\n  ' + '\n  '.join(wrong)
+
+
+@pytest.mark.parametrize('gate', _NO_QUOTE)
+def test_a_market_order_sized_by_an_amount_has_no_size_without_a_quote(gate):
+    """The carve-out of F, asserted: with no price to divide the amount by there is no order.
+    Nothing is sent - not what would open, and not what would close either, because nobody can
+    say how much that is - and the reply is a failure."""
+    wrong = []
+    for instrument, what, held, action, amount, _, _ in _AMOUNT_ORDERS:
+        result, sent = _place_amount({gate}, instrument(), held, action, amount, None)
+        if sent != 0.0:
+            wrong.append(f'{instrument.__name__}, {what} for {amount} CAD: {sent} reached the broker - an '
+                         f'order of a size nobody chose')
+        elif result.is_success():
+            wrong.append(f'{instrument.__name__}, {what} for {amount} CAD: nothing was placed and the reply '
+                         f'says success')
+    assert not wrong, f'[{gate}] and a market order sized by an amount:\n  ' + '\n  '.join(wrong)
+
+
+@pytest.mark.parametrize('state', [_JOURNAL, _FAILS_ONCE])
+def test_while_the_intent_journal_cannot_be_written_nothing_of_an_amount_opens(state):
+    """The half of the table that holds for an amount in this state - for the outage that lasts
+    and for the journal that fails once, as the order claims its intent."""
+    wrong, checked = _amounts_under(state, what_reduces=False)
+    assert checked and not wrong, f'[{state}] and an order sized by an amount:\n  ' + '\n  '.join(wrong)
+
+
+@_NEW_WP_05_1
+@pytest.mark.parametrize('state', [_JOURNAL, _FAILS_ONCE])
+def test_while_the_intent_journal_cannot_be_written_an_amount_that_reduces_is_still_placed(state):
+    """The other half, as it should be: a journal that cannot be written never strands an exit,
+    however the exit was sized. `mmr sell AUDIT --amount 1015` against 101 held is a close of 101
+    shares; today it answers 'Cannot durably claim intent' and nothing is sent, while
+    `mmr sell AUDIT --quantity 101` in the same state is placed."""
+    wrong, checked = _amounts_under(state)
+    assert checked and not wrong, f'[{state}] and an order sized by an amount:\n  ' + '\n  '.join(wrong)
+
+
+@pytest.mark.parametrize('instrument, held, action, amount, bought', [
+    pytest.param(stock, 101.0, 'SELL', 1015.0, 101.0, id='long-in-the-stock-exactly'),
+    pytest.param(option, -30.0, 'BUY', 515.0, 1.0, id='short-in-the-option-part')])
+def test_control_the_same_amount_is_placed_in_the_same_outage_once_something_has_sized_it(
+        instrument, held, action, amount, bought):
+    """The comparison that makes NEW-WP-05-1 a defect and not a policy. The same close, the same
+    outage: with proposals required the RPC gate gives the amount its size before the server is
+    asked to carry the order, and it is placed; and so is the order of that size sent as a
+    quantity. Only the amount nobody sized first is refused."""
+    contract = instrument()
+    result, sent = _place_amount({_JOURNAL, 'proposal approval required'}, contract, held, action, amount, None)
+    assert sent == bought and result.is_success(), (
+        f'held {held}: {action} for {amount} CAD with proposals required: {sent} placed ({result.error})')
+    result, sent = _place('direct', {_JOURNAL}, contract, held, action, bought, None)
+    assert sent == bought and result.is_success(), f'held {held}: {action} {bought}: {sent} placed ({result.error})'
+
+
+@pytest.mark.parametrize('state', _STATES)
+def test_each_state_alone_and_an_order_that_carries_a_quantity_and_an_amount(state):
+    """`mmr sell AUDIT --quantity 101 --amount 1015`: the wire carries both, and so does the SDK
+    when it is given both. Which of the two then sizes the order is not this file's business;
+    here they agree - the quantity is what the amount buys - so it is the same order either
+    way, and A's table holds for it under every state without a carve-out: such an order has a
+    size before anyone has to ask the quote, or the journal, about it. What the reviewed tests
+    left open is the request and not the order: "an amount is present" keys a wrong branch as
+    well as "no quantity is" does."""
+    wrong, checked = _amounts_under(state, with_the_quantity=True)
+    assert checked, f'[{state}] governs no order in the table'
+    assert not wrong, f'[{state}] and an order that carries a quantity and an amount:\n  ' + '\n  '.join(wrong)
+
+
+@settings(max_examples=300, deadline=None, derandomize=True)
+@given(instrument=instruments, held=positions, elsewhere=positions, action=actions, amount=_AMOUNTS,
+       with_the_quantity=st.booleans(), limit=st.sampled_from(_LIMITS), label=st.sampled_from(_LABELS),
+       gates=_GATE_SETS)
+def test_an_opening_share_of_an_amount_needs_every_gate_and_a_reducing_share_needs_none(
+        instrument, held, elsewhere, action, amount, with_the_quantity, limit, label, gates):
+    """B, for a direct order that carries an amount, under whatever label the request gives
+    itself: the shares that reach the broker are the shares of it that reduce the position,
+    plus the shares that open if and only if no state is in force. Half the requests carry the
+    quantity their amount buys as well (not an amount too small for one share: with a zero
+    quantity that is BUG-02's request, pinned elsewhere). For those there is no carve-out; for
+    an amount alone, F's three: without a quote a market order has no size and nothing is
+    sent, and while the intent journal is unavailable only "nothing opens" is asserted
+    (NEW-WP-05-1)."""
+    contract = instrument()
+    bought = _wanted(contract, action, None, amount)
+    quantity = bought if with_the_quantity and bought >= 1.0 else None
+    in_force = {gate for gate in gates if _GATES[gate][2](contract, limit)}
+    result, sent = _place_amount(in_force, contract, held, action, amount, limit, quantity=quantity,
+                                 elsewhere=elsewhere, algo_name=label)
+    reducing = min(bought, reducible(action, held))
+    situation = (f'held {held}: {action} quantity={quantity!r} for {amount} CAD ({bought} at this quote) '
+                 f'{contract.secType} {"MKT" if limit is None else f"LMT {limit}"} calling itself {label!r} under '
+                 f'{sorted(in_force) or "no gate state"}')
+    if quantity is None and in_force & set(_NO_QUOTE):
+        assert sent == 0.0, f'{situation}: {sent} reached the broker - an order of a size nobody chose'
+        assert not result.is_success(), f'{situation}: nothing was placed and the reply says success'
+        return
+    if in_force:
+        assert sent <= reducing + 1e-9, (
+            f'{situation}: {sent - reducing} shares of NEW exposure reached the broker')
+    else:
+        assert sent == pytest.approx(bought, abs=1e-9), f'{situation}: only {sent} placed ({result.error})'
+    if quantity is not None or _JOURNAL not in in_force:
+        assert sent >= reducing - 1e-9, (
+            f'{situation}: {reducing} shares reduce the position and {sent} were placed - '
+            f'an exit was refused ({result.error})')
+
