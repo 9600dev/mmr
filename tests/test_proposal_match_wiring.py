@@ -1440,6 +1440,24 @@ async def test_an_exit_is_placed_whatever_key_it_carries(tmp_path, key):
 _DIRECT_ORDERS = {
     '7 shares at a limit of 10.50': dict(equity_amount=None, quantity=7.0, limit_price=10.5),
     '7 shares at the market': dict(equity_amount=None, quantity=7.0, limit_price=None, market_order=True),
+    # Sized by an AMOUNT - what `mmr buy SYMBOL --amount N` sends: an amount and no quantity. The gate
+    # cannot ask what such an order opens before it has sized it, so it goes through a branch of its
+    # own (a quote, the FX rate, the order builder), and no keyed test entered that branch: "a direct
+    # order that carries a key and is sized by an amount is not held behind a proposal" passed the ten
+    # files of this package and ten more that drive this door, and placed BUY 328 / SELL 331 on a flat
+    # account (3,300 USD at an ask of 10.05, at a bid of 9.95).
+    '3,300 USD at the market': dict(equity_amount=3_300.0, quantity=None, limit_price=None, market_order=True),
+    '3,300 USD at a limit of 10.50': dict(equity_amount=3_300.0, quantity=None, limit_price=10.5),
+    # ... and both at once: the quantity is what the gate judges, and what would be placed
+    '7 shares at a limit of 10.50, an amount beside them': dict(equity_amount=3_300.0, quantity=7.0, limit_price=10.5),
+}
+# What each of them is placed as when nothing holds it back: (shares of a BUY, shares of a SELL, order type).
+_DIRECT_ORDERS_AS_PLACED = {
+    '7 shares at a limit of 10.50': (7.0, 7.0, 'LMT'),
+    '7 shares at the market': (7.0, 7.0, 'MKT'),
+    '3,300 USD at the market': (328.0, 331.0, 'MKT'),
+    '3,300 USD at a limit of 10.50': (328.0, 331.0, 'LMT'),
+    '7 shares at a limit of 10.50, an amount beside them': (7.0, 7.0, 'LMT'),
 }
 _DIRECT_REFUSAL = 'Direct order rejected: require_proposal_approval is true. '
 
@@ -1489,6 +1507,83 @@ async def test_a_direct_exit_is_placed_where_approvals_are_required_with_a_key_o
             _stock(), 'SELL', None, 60.0, None, market_order=True, approver_key=key)
         assert result.is_success(), result.error
         assert _sent(trader) == [(100, 'SELL', 60.0, 'MKT')]
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key', ['', APPROVER_KEY], ids=['no key', "the server's own key"])
+@pytest.mark.parametrize('order', sorted(_DIRECT_ORDERS))
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+async def test_without_the_requirement_each_direct_order_is_placed_for_what_it_asks(tmp_path, action, order, key):
+    """The control for every refusal of a direct order, above and below: the same door, the same
+    harness, the same request - and approvals not required. Each shape reaches the broker, and an
+    amount is sized at the side the order trades at: a BUY at the ask, a SELL at the bid."""
+    trader = _keyed(_approval_trader(tmp_path), TIER_OFF)
+    trader.require_proposal_approval = False
+    bought, sold, order_type = _DIRECT_ORDERS_AS_PLACED[order]
+    try:
+        result = await TraderServiceApi(trader).place_order_simple(
+            _audit(), action, approver_key=key, **_DIRECT_ORDERS[order])
+        assert result.is_success(), result.error
+        assert _sent(trader) == [(100, action, bought if action == 'BUY' else sold, order_type)]
+    finally:
+        _close(trader)
+
+
+# A position-crossing order sized by an amount. The gate sizes it before it asks what opens - at the
+# account's own FX rate, which on the second book is not one: 3,300 CAD at 1.40 is 2,357.14 USD.
+#   label -> (the book, the side, the order, what closes the position, the shares that would open)
+_DIRECT_FLIPS_BY_AMOUNT = {
+    'long 100, SELL 3,300 USD at the market': (
+        dict(held=100), 'SELL',
+        dict(equity_amount=3_300.0, quantity=None, limit_price=None, market_order=True),
+        (100, 'SELL', 100.0, 'MKT'), 231.0),                # 331 shares at the bid of 9.95
+    'short 100 on a CAD account, BUY 3,300 CAD at a limit of 10.50': (
+        dict(held=-100, base='CAD', rates={'USD': 1.40}), 'BUY',
+        dict(equity_amount=3_300.0, quantity=None, limit_price=10.5),
+        (100, 'BUY', 100.0, 'LMT'), 134.0),                 # 234 shares at the ask of 10.05
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tier', sorted(_TIERS))
+@pytest.mark.parametrize('key', ['', *sorted(_KEYS.values())], ids=['no key', *sorted(_KEYS)])
+@pytest.mark.parametrize('flip', sorted(_DIRECT_FLIPS_BY_AMOUNT))
+async def test_a_key_does_not_let_the_opening_half_of_a_direct_flip_sized_by_an_amount_ride_on_its_reduction(
+        tmp_path, flip, key, tier):
+    """The direct flip above, sized by an amount: the 100 shares that close the position go out
+    and the rest - which the answer names, to the share - does not, with a key as without one."""
+    book, action, order, closing, opening = _DIRECT_FLIPS_BY_AMOUNT[flip]
+    trader = _keyed(_approval_trader(tmp_path, **book), _TIERS[tier])
+    try:
+        result = await TraderServiceApi(trader).place_order_simple(_stock(), action, approver_key=key, **order)
+        assert _sent(trader) == [closing], (flip, key, tier, result.error)
+        assert str(result.error).startswith('PARTIAL: reduction SUBMITTED; opening REJECTED'), result.error
+        assert result.execution_outcome['opening'] == dict(
+            status='REJECTED', quantity=opening, error='opening exposure requires an approved proposal')
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key', ['', APPROVER_KEY], ids=['no key', "the server's own key"])
+@pytest.mark.parametrize('book,action,order,placed', [
+    (dict(held=100), 'SELL', dict(equity_amount=500.0, quantity=None, limit_price=None, market_order=True),
+     (100, 'SELL', 50.0, 'MKT')),                           # 500 USD at the bid of 9.95
+    (dict(held=-100, base='CAD', rates={'USD': 1.40}), 'BUY',
+     dict(equity_amount=500.0, quantity=None, limit_price=10.5),
+     (100, 'BUY', 35.0, 'LMT')),                            # 500 CAD is 357.14 USD: 35 shares at the ask of 10.05
+], ids=['long 100, SELL 500 USD at the market', 'short 100 on a CAD account, BUY 500 CAD at a limit of 10.50'])
+async def test_a_direct_exit_sized_by_an_amount_is_placed_where_approvals_are_required_with_a_key_or_without(
+        tmp_path, book, action, order, placed, key):
+    """The control for the amount-sized refusals: sized by the same branch of the gate, a close
+    goes out - and for the shares the amount buys at the account's own rate."""
+    trader = _keyed(_approval_trader(tmp_path, **book), TIER_UNDER_THE_ORDER)
+    try:
+        result = await TraderServiceApi(trader).place_order_simple(_stock(), action, approver_key=key, **order)
+        assert result.is_success(), result.error
+        assert _sent(trader) == [placed]
     finally:
         _close(trader)
 
