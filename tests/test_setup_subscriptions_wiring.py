@@ -636,6 +636,29 @@ async def test_a_positions_read_that_failed_is_not_a_positions_read(tmp_path, mo
         assert holdings(trader) == {(ACCOUNT, 'BBB'): -40.0}, 'a read has completed: the broker\'s answer stands'
 
 
+@pytest.mark.asyncio
+async def test_a_position_list_that_cannot_be_read_is_not_flat(tmp_path):
+    """The read of ib_async's position table itself raises. That is not an
+    answer either: the last known holdings stand in for it. Read as flat, a
+    held position's exit would be classified - and gated - as an opening
+    order for as long as the table cannot be read."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        await stack.connect()
+        before = {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -40.0}
+        control(holdings(stack.trader) == before, 'both positions are known')
+
+        def unreadable(account=''):
+            raise RuntimeError('the position table cannot be read')
+
+        stack.ib.positions = unreadable
+        try:
+            assert holdings(stack.trader) == before
+        finally:
+            del stack.ib.positions
+        assert holdings(stack.trader) == before, 'and readable again, it says the same'
+
+
 # ---------------------------------------------------------------------------------------------
 # Every sequence of three: a fill heard by status, a fill heard by execution, a fill nobody heard.
 # ---------------------------------------------------------------------------------------------
