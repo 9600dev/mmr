@@ -682,6 +682,103 @@ def test_the_direct_path_never_sizes_an_amount_on_anything_else_its_ticker_holds
     _in_one_world_an_order_by_amount_is_within_its_amount(instrument, order_type, side, kinds, beside)
 
 
+# ... and whatever its sizes say. The worlds that hold the sizes hold them as IBKR sends them WITH the quote. A
+# live Ticker does not always hold them so. IBKR sends a size alone when only the size has changed, and ib_async
+# writes it beside whatever price is there: after a size of 0 has emptied a side, the next size stands beside -1;
+# a last-trade size of 0 stands beside a real last trade (tests/test_snapshot_wire.py has both on the wire); and
+# after hours many a small cap has a volume of 0 beside its last trade (CLAUDE.md, the semantics learned live on
+# 2026-11-06). So a size says nothing about the price next to it, and the statement does not lean on its doing
+# so. Drawn here: for each size the Ticker has room for beside its quote - the three it holds, the three it held
+# before - and for the volume, one of the five ways of saying nothing, or a real size; and with them each other
+# price and the tick, as in the property before this one. One thing is not drawn: a bid or an ask that is a real
+# price has its real size beside it. ib_async never leaves it otherwise - a size of 0 turns that side into -1 -
+# and whether a price with no size behind it should be traded on is a question about liquidity, which this
+# statement does not ask.
+EVERY_SIZE_FIELD = SIZES_AND_VOLUME[:3] + ('prevBidSize', 'prevAskSize', 'prevLastSize') + SIZES_AND_VOLUME[3:]
+A_SIZE_SAYS = {**NOT_A_PRICE, 'a size': 400.0}
+EVERY_SIZE = st.fixed_dictionaries({field: st.sampled_from(sorted(A_SIZE_SAYS)) for field in EVERY_SIZE_FIELD})
+NO_OTHER_PRICE = dict.fromkeys(OTHER_PRICES, 'NaN')
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(instrument=st.sampled_from(sorted(INSTRUMENTS) + [PAIR]), order_type=st.sampled_from(['MARKET', 'LIMIT']),
+       side=st.sampled_from(['BUY', 'SELL']), kinds=QUOTES, sizes=EVERY_SIZE, others=EVERY_OTHER_PRICE,
+       tick=st.booleans())
+# A live Ticker after the close, on a name that has a bid and nothing else, once "no quote" has been said twice: a
+# size of 0 beside each -1 and behind it, -1 as the previous quote, no volume, and the tick. "This side has no
+# size" and then the previous quote without its sign makes 1,000 shares of an amount of 1,000.
+@example(instrument='a stock', order_type='LIMIT', side='BUY',
+         kinds=dict(bid='low', ask='-1', last='-1', close='-1'),
+         sizes=dict(bidSize='a size', askSize='0', lastSize='0', prevBidSize='a size', prevAskSize='0',
+                    prevLastSize='0', volume='0'),
+         others={**NO_OTHER_PRICE, 'prevAsk': '-1', 'prevLast': '-1'}, tick=True)
+# ... and the pair at the weekend, where no cap stands behind the amount.
+@example(instrument=PAIR, order_type='MARKET', side='SELL',
+         kinds=dict(bid='-1', ask='-1', last='NaN', close='low'),
+         sizes=dict(bidSize='0', askSize='0', lastSize='NaN', prevBidSize='0', prevAskSize='0', prevLastSize='NaN',
+                    volume='NaN'),
+         others={**NO_OTHER_PRICE, 'prevBid': '-1', 'prevAsk': '-1'}, tick=True)
+# A size that came alone, after the side was emptied: -1 with a real size beside it. "There is size on this side,
+# so there is a quote" reads that -1 as 1.00.
+@example(instrument='a stock', order_type='LIMIT', side='SELL',
+         kinds=dict(bid='-1', ask='low', last='low', close='low'),
+         sizes=dict(bidSize='a size', askSize='a size', lastSize='a size', prevBidSize='0', prevAskSize='NaN',
+                    prevLastSize='NaN', volume='a size'), others=NO_OTHER_PRICE, tick=False)
+@example(instrument=PAIR, order_type='MARKET', side='BUY',
+         kinds=dict(bid='high', ask='-1', last='NaN', close='high'),
+         sizes=dict(bidSize='a size', askSize='a size', lastSize='NaN', prevBidSize='NaN', prevAskSize='0',
+                    prevLastSize='NaN', volume='NaN'), others=NO_OTHER_PRICE, tick=True)
+# A volume on a name with no last trade, and no size on the side the order pays: "it has traded today" is no
+# reason to size on a last trade of -1.
+@example(instrument='a yen stock', order_type='LIMIT', side='BUY',
+         kinds=dict(bid='high', ask='-1', last='-1', close='high'),
+         sizes=dict(bidSize='a size', askSize='0', lastSize='0', prevBidSize='NaN', prevAskSize='NaN',
+                    prevLastSize='NaN', volume='a size'), others=NO_OTHER_PRICE, tick=False)
+# A zero on the side the order pays, with a real size beside it, on a Ticker that carries its tick: a bid of 0.00
+# for 400 is not a bid of one tick.
+@example(instrument='an option x100', order_type='LIMIT', side='SELL',
+         kinds=dict(bid='0', ask='low', last='low', close='low'),
+         sizes=dict(bidSize='a size', askSize='a size', lastSize='a size', prevBidSize='NaN', prevAskSize='NaN',
+                    prevLastSize='NaN', volume='a size'), others=NO_OTHER_PRICE, tick=True)
+# A Ticker that MMR did not build has None where no size was written. And a zero in every size: IBKR also words
+# "no data" as a price of 0 with a size of 0 (trader/sdk.py, normalize_ib_quote). ib_async 3 shows that pair as -1
+# on a side of the book; a Ticker it did not fill can hold it as it came - beside zeros, and beside IBKR's -1.
+@example(instrument='a stock', order_type='LIMIT', side='BUY',
+         kinds=dict(bid='None', ask='-1', last='None', close='-1'),
+         sizes=dict.fromkeys(EVERY_SIZE_FIELD, 'None'), others=dict.fromkeys(OTHER_PRICES, 'None'), tick=False)
+@example(instrument='an option x100', order_type='LIMIT', side='SELL',
+         kinds=dict(bid='0', ask='0', last='0', close='0'),
+         sizes=dict.fromkeys(EVERY_SIZE_FIELD, '0'), others=dict.fromkeys(OTHER_PRICES, '0'), tick=True)
+@example(instrument='a stock', order_type='LIMIT', side='SELL',
+         kinds=dict(bid='0', ask='-1', last='-1', close='-1'),
+         sizes=dict.fromkeys(EVERY_SIZE_FIELD, '0'), others=dict.fromkeys(OTHER_PRICES, '-1'), tick=True)
+# ... and a real price on the side the order pays: sized and sent, whatever the other sizes say - after hours,
+# with a volume of 0 and a size of 0 beside the last trade, and with every way of saying nothing at once.
+@example(instrument='a stock', order_type='MARKET', side='BUY',
+         kinds=dict(bid='low', ask='low', last='low', close='low'),
+         sizes=dict(bidSize='a size', askSize='a size', lastSize='0', prevBidSize='NaN', prevAskSize='NaN',
+                    prevLastSize='NaN', volume='0'), others=NO_OTHER_PRICE, tick=True)
+@example(instrument=PAIR, order_type='LIMIT', side='SELL',
+         kinds=dict(bid='high', ask='-1', last='0', close='NaN'),
+         sizes=dict(bidSize='a size', askSize='-1', lastSize='unset', prevBidSize='None', prevAskSize='a size',
+                    prevLastSize='0', volume='-1'),
+         others=dict(prevBid='-1', prevAsk='0', prevLast='None', open='unset', high='NaN', low='-1', vwap='0',
+                     markPrice='None'), tick=False)
+def test_the_direct_path_never_sizes_an_amount_on_what_the_sizes_or_the_volume_of_its_ticker_say(
+        instrument, order_type, side, kinds, sizes, others, tick):
+    """The statement of this section whatever each size of the order's
+    Ticker and its volume say - beside whatever each other price says, with
+    and without the tick."""
+    beside = {field: NOT_A_PRICE[kind] for field, kind in others.items()}
+    beside.update({field: A_SIZE_SAYS[said] for field, said in sizes.items()})
+    # ... but a bid or an ask that is a real price has its real size (the comment above says why)
+    beside.update({field: size for book_side, (field, size) in SIZE_OF.items()
+                   if book_side != 'last' and kinds[book_side] in ('low', 'high')})
+    if tick:
+        beside['minTick'] = MIN_TICK[instrument]
+    _in_one_world_an_order_by_amount_is_within_its_amount(instrument, order_type, side, kinds, beside)
+
+
 # IBKR's -1 on the side the order pays - after the close, on both. The fields that are left are the stock at LOW:
 # 39.90 x 40.10, last 40.00, close 39.50.
 NO_BOOK = [
