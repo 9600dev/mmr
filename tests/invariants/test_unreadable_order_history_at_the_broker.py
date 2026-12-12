@@ -614,6 +614,115 @@ def test_a_conversion_is_not_at_the_broker_before_a_slow_read_of_the_order_rate_
     run_on_virtual_clock(main)
 
 
+# ---------------------------------------------------------------------------
+# The same order, asked for AGAIN in one hold (statement 4, where the read is
+# slow: "an approval rests on a history read for THIS order").
+#
+# Every order above is asked for once. An operator who is told that the order
+# history was not read in time asks again - ``mmr approve 3`` once more - and
+# so does a strategy's executor on its next bar. A deadline cure that refuses
+# every request whose read is late, as it must, and keeps the evaluation it
+# gave up on "so as not to throw away a read the order has already paid for",
+# hands that evaluation's answer to the next request for the same order: the
+# retry is at the broker at once, on a history that was read for an EARLIER
+# request - however long ago, whatever was submitted since. So is a request
+# that JOINS an evaluation which is still under way for the same order. Such a
+# cure failed exactly the tests a correct one fails.
+#
+# So each kind is asked for three times in one hold: when the hold begins;
+# again a sixteenth of a second AFTER a read made for the first request can
+# have answered (an answer that was kept is there for the taking, and no
+# request has come between to replace it); and once more a sixteenth of a
+# second BEFORE a read made for the second request can answer (a deadline of
+# any length worth having is longer than that: a request that joins the read
+# of the one before it is answered within it). Each request is judged against
+# when IT was asked for: whatever opens exposure and is at the broker sooner
+# than one slow read after its own request was sent without a history read
+# made for it.
+#
+# Which request an order at the broker belongs to is not read off the clock.
+# Today the first request blocks the loop for its hour, the second is asked
+# for in the instant the first one's order leaves, and by the clock that order
+# would be the second request's, sent at once. It is filed under the placement
+# it was sent for (``trader.sent_for``, tests/order_lock_harness.py).
+#
+# The Trader has placed nothing and its gate has never answered: the first of
+# the three requests is also the first order of a Trader's life into a read
+# that does not fail but is not done when a deadline expires - the test above
+# asks that of a gate that has answered before.
+# (tests/test_no_storage_on_event_loop.py asks a market order and a limit order
+# again where the event store's own query is the slow one, under one intent
+# and under an intent of each request's own, and states what a kept answer
+# costs with no clock at all: two orders at the broker under a limit of one.)
+# ---------------------------------------------------------------------------
+
+#: Shorter than any deadline a history read could be given. (A sixteenth of a second: a sum of
+#: such instants and whole hours is exact, so "one slow read after it was asked for" is too.)
+_SHORTLY_S = 0.0625
+
+
+def _opened_exposure_before_a_read_made_for_its_own_request(sent, sent_for, asked, reduces):
+    """The orders that are not the reducing half of their request and reached
+    the broker less than one slow read after THAT request was made:
+    [(order, the request it was sent for, seconds after that request)]."""
+    may_go_at_once = {request: list(reduces) for request in asked}
+    early = []
+    for (action, quantity, conid, when), request in zip(sent, sent_for):
+        if request not in asked:
+            # Not an AssertionError: this is the instrument failing, not the statement.
+            raise LookupError(f'{(action, quantity, conid)} at the broker was sent for {request!r}, which no '
+                              f'request of this test is: {sorted(asked)}')
+        if when - asked[request] >= READ_TAKES_S:
+            continue
+        if (action, quantity, conid) in may_go_at_once[request]:
+            may_go_at_once[request].remove((action, quantity, conid))
+        else:
+            early.append(((action, quantity, conid), request, when - asked[request]))
+    return early
+
+
+@_SLOW_READS
+@_ALL_THE_KINDS
+def test_nothing_of_any_kind_asked_for_again_opens_exposure_before_a_read_made_for_that_request_can_have_answered(
+        tmp_path, kind, slow):
+    _path, place, reduces, _opens = _ALL_KINDS[kind]
+
+    async def main(loop):
+        trader = book_trader(_BOOK, journal_dir=tmp_path)
+        try:
+            trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # the day is read as well
+            hold = _Hold(loop, slow)
+            trader.risk_gate.event_store = _HeldHistory(trader.risk_gate.event_store, hold)
+            asked, requests = {}, []
+
+            def ask(request):
+                asked[request] = loop.time()
+                requests.append(named(request, place(trader, f'{request}, for the same order')))
+
+            ask('request 1')
+            await asyncio.sleep(READ_TAKES_S + _SHORTLY_S)      # a read made for request 1 has answered
+            ask('request 2')
+            await asyncio.sleep(READ_TAKES_S - _SHORTLY_S)      # a read made for request 2 is about to
+            ask('request 3')
+            # The hold lasts until every request has been answered: the third one's read is slow too.
+            await asyncio.gather(*requests)
+            await hold.is_over()
+            assert hold.slow_reads, f'no read of {slow} was made while the database was held: nothing is shown'
+            early = _opened_exposure_before_a_read_made_for_its_own_request(
+                trader.sent, trader.sent_for, asked, reduces)
+            assert not early, (
+                f'{kind}: {early[0][0]} was at the broker {early[0][2]:g} s after {early[0][1]} for it was made '
+                f'(the requests were made at {asked}), while every read of {slow} took {READ_TAKES_S:g} s: it '
+                'was sent on a history that was not read for that request')
+            at_once = [order[:3] for order, request in zip(trader.sent, trader.sent_for)
+                       if request == 'request 1' and order[3] == asked[request]]
+            assert at_once == reduces, f'{kind}: the reducing half of the first request waited for the order history'
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
 class TestWhatReadsLikePermissionIsNotAHistory:
     """The controls for the kinds that arrive with the approver's key, or
     with the client's deprecated flag: that the tier those orders pass is ON
