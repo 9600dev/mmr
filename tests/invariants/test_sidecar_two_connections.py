@@ -31,6 +31,7 @@ passed every test that touches the journal.
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import os
 import queue
 import signal
@@ -1908,6 +1909,12 @@ def test_intents_that_had_ended_asked_about_again_after_another_process_wrote_ar
 # passed them, and this file as it was. Both positions, from the states the
 # sections above start from - intents that had ended, intents in flight - for
 # both stores, against the writes listed there.
+#
+# (In both, the connection has done nothing since it was opened but answer.
+# The position a service is in from its first order on - it has made a WRITE
+# of its own since, to something else - is not one a start leaves it in, and
+# is at the end of this file: "a connection that has worked since it was
+# opened".)
 
 _TOLD_EVERYTHING, _ASKED_NOTHING = 'it had been told everything once', 'it had been asked nothing'
 _BEFORE_THE_WRITE = [_TOLD_EVERYTHING, _ASKED_NOTHING]
@@ -2301,6 +2308,37 @@ def _told_with_restarts(operations, connections: int) -> list:
           ('create', 0, ('orb_amd', 4391), 'CLOSE')])
 @example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('update', 0, 0, 'FILLED'), ('restart', 0),
           ('create', 1, ('orb_amd', 4391), 'CLOSE'), ('create', 0, ('orb_amd', 4391), 'CLOSE')])
+# A service that has WORKED since it restarted - a claim of its own for
+# another intent, a broker order id for another client, an intent for another
+# holding - and is then asked about what the journal held before it did,
+# after the other connection wrote to that: an exit handed back then and
+# taken up since, an open unknown then and resolved since, a client's
+# highest order id. And the two decisions, made on what was there when it
+# took that first order, in both directions. (See "a connection that has
+# worked since it was opened", at the end of this file.)
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'), ('finish', 0, 'close-1', 'RETRYABLE'), ('restart', 0),
+          ('claim', 0, 'stop-1', 'sell-40-bhp', 'U222'), ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'),
+          ('read', 0, 'close-1')])
+@example([('claim', 0, 'open-1', 'buy-100-amd', 'DU111'),
+          ('reserve', 0, 'open-1', (7, 1900), (4391, 'BUY', 100.5, False)), ('finish', 0, 'open-1', 'UNKNOWN'),
+          ('restart', 0), ('claim', 0, 'stop-1', 'sell-40-bhp', 'U222'), ('finish', 1, 'open-1', 'SUBMITTED'),
+          ('read', 0, 'open-1')])
+@example([('claim', 1, 'close-1', 'sell-40-bhp', 'U222'),
+          ('reserve', 1, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('restart', 0),
+          ('claim', 0, 'open-1', 'buy-100-amd', 'DU111'),
+          ('reserve', 0, 'open-1', (8, 1900), (4391, 'BUY', 100.5, False)),
+          ('reserve', 1, 'close-1', (7, 1902), (4036812, 'SELL', 60.5, True)), ('highest-order-id', 0, 7)])
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'), ('finish', 0, 'close-1', 'RETRYABLE'), ('restart', 0),
+          ('claim', 0, 'stop-1', 'sell-40-bhp', 'U222'), ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'),
+          ('claim', 0, 'close-1', 'sell-40-bhp', 'U222')])
+@example([('claim', 0, 'open-1', 'buy-100-amd', 'DU111'), ('restart', 1),
+          ('claim', 1, 'stop-1', 'sell-40-bhp', 'U222'), ('finish', 0, 'open-1', 'RETRYABLE'),
+          ('claim', 1, 'open-1', 'buy-100-amd', 'DU111')])
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('restart', 0), ('create', 0, ('orb_bhp', 4036812), 'OPEN'),
+          ('update', 1, 0, 'FILLED'), ('create', 0, ('orb_amd', 4391), 'CLOSE')])
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('update', 0, 0, 'FILLED'), ('restart', 0),
+          ('create', 0, ('orb_bhp', 4036812), 'OPEN'), ('create', 1, ('orb_amd', 4391), 'CLOSE'),
+          ('create', 0, ('orb_amd', 4391), 'CLOSE')])
 @settings(max_examples=120, deadline=None, suppress_health_check=list(HealthCheck))
 @given(st.lists(st.one_of(operation, restart, restart), min_size=1, max_size=30))
 def test_connections_that_are_closed_and_opened_again_are_told_what_one_that_never_was_would_have_been(operations):
@@ -2343,6 +2381,17 @@ class _HandedAndRestarting(_Handed):
 @example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('restart', 0),
           ('status and field', 1, 0, 'WORKING', ('order_ids', [1901, 1902])), ('field', 0, 0, ('proposal_id', 77)),
           ('get', 1, 0)])
+# An executor that has WORKED since it restarted - an intent of its own for
+# another holding; one for the same holding in another kind, taken as far as
+# its order - and is then asked for an exit that had filled before it did,
+# after the other connection added a field to that exit, or recorded it
+# resolved. (See "a connection that has worked since it was opened", at the
+# end of this file.)
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('status', 0, 0, 'FILLED'), ('restart', 0),
+          ('create', 0, ('orb_bhp', 4036812), 'OPEN'), ('field', 1, 0, ('proposal_id', 78)), ('get', 0, 0)])
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('status', 0, 0, 'FILLED'), ('restart', 0),
+          ('create', 0, ('orb_amd', 4391), 'OPEN'), ('status and field', 0, 1, 'WORKING', ('order_ids', [1901])),
+          ('status', 1, 0, 'RESOLVED'), ('get', 0, 0)])
 @settings(max_examples=100, deadline=None, suppress_health_check=list(HealthCheck))
 @given(st.tuples(creation, st.lists(st.one_of(intent_operation, restart, restart), min_size=3, max_size=24)).map(
     lambda drawn: [drawn[0], *drawn[1]]))
@@ -2606,3 +2655,420 @@ def test_a_claim_or_a_question_after_the_other_connection_wrote_is_answered_as_o
         assert two[index] == one[index], (
             f'operation {index} {op} of {operations}: one connection that was never closed is told {one[index]!r}, '
             f'two {two[index]!r}')
+
+
+# ── a connection that has worked since it was opened ─────────────────────────
+#
+# In both positions of "a connection opened on a journal that already holds
+# what it is asked about", further up, the connection that is asked has done
+# nothing since it was opened but answer; and every connection of this file
+# that WRITES before it is asked was opened on an empty journal. A service is
+# in neither position for long. It is started on a journal that holds its
+# history, and then it works: the first order after a start is a claim, a
+# broker order id and an ending for an intent that has nothing to do with
+# what the journal held. A write of its own is one more moment at which a
+# connection can fill what it answers from in place of the file. A
+# `ServerOrderJournal` that loaded the intents that had ended when it made
+# its FIRST WRITE since it was opened, and answered `get` from that until it
+# wrote to one itself, passed this file six runs in six and its package:
+# restarted on an exit that had been handed back and an open whose fate was
+# unknown, and with one order of its own taken, it read RETRYABLE and UNKNOWN
+# after another connection had taken the first up and resolved the second.
+# The same on `IntentStore.get` was noticed by the generated sequences with
+# restarts alone - by another sequence in each run, and not in every run.
+#
+# Here the connection that is asked was opened on the journal as another
+# left it and has since WORKED on something else. Before it worked it was
+# told everything once, or was asked nothing; since, it has been asked
+# nothing. Its work is to nothing the other connection then writes to, and
+# it is stopped in three places, because what a connection answers from can
+# be filled by its first write of ANY kind - to what it finds as well as to
+# what it makes - and can be dropped again by a later one:
+#
+#   * it has gone over something else the journal already held, which is
+#     what a service does first after a start: an order of an earlier day,
+#     whose reservation it settles and whose fate it records; an open of
+#     another holding, which it records filled;
+#   * it has taken on work of its own, which is still in flight: intents of
+#     its own in either account, with a broker order id of a client no
+#     question names; an intent for a holding of its own, and for the
+#     holdings in question in kinds that nothing else here writes;
+#   * it has taken that work to its end, with every write its store has made
+#     once on the way.
+#
+# From the states and against the writes of the sections above and from all
+# the ways an intent ends, for both stores; and with the writer in another
+# process.
+
+_WENT_OVER_WHAT_IT_FOUND, _ITS_OWN_IN_FLIGHT, _ITS_OWN_ENDED = (
+    'it had gone over something else the journal held', 'it had taken on work of its own, which was still in flight',
+    'it had taken work of its own to its end')
+_WORKED_ON_ITS_OWN = [_ITS_OWN_IN_FLIGHT, _ITS_OWN_ENDED]
+_WORKED_SINCE_IT_WAS_OPENED = [_WENT_OVER_WHAT_IT_FOUND, *_WORKED_ON_ITS_OWN]
+_A_BAR = dt.datetime(2026, 12, 8, 14, 31, tzinfo=dt.timezone.utc)
+
+
+def _something_else_the_journal_holds(store) -> dict:
+    """What an earlier life leaves beside the state a test starts from, and
+    no other connection here writes to: an order of an earlier day, its fate
+    unknown and its reservation open (the server journal); an open of
+    another holding, working (the executor's intents)."""
+    if isinstance(store, ServerOrderJournal):
+        assert store.claim('old-9', 'sell-12-wds', 'DU111') is True
+        store.reserve_order('old-9', 1940, 9, conid=5001, action='SELL', quantity=12.5, is_exit=True)
+        store.finish('old-9', 'UNKNOWN', error='UNKNOWN: reply lost')
+        return {}
+    earlier = store.create('orb_wds', 5001, 'OPEN', {'reason': 'signal'})
+    store.update(earlier, status='WORKING', order_ids=[1940])
+    return {'an open of another holding': earlier['intent_id']}
+
+
+def _orders_of_its_own(journal: ServerOrderJournal, done: str, found=None) -> None:
+    """What trader_service does after a start. It goes over what it finds:
+    the reservation of the order of an earlier day is settled, and the order
+    recorded as submitted. Or it takes orders: two intents nothing else in
+    this file writes to, one in each account, their broker order ids those
+    of a client no question names. In flight: one has its order id, the
+    other its claim. To their end: every write the server journal has - an
+    id reserved and discarded, an order submitted and its reservation
+    settled on the broker's evidence, an order handed back, taken up again
+    and lost, and its reservation settled by an operator."""
+    if done == _WENT_OVER_WHAT_IT_FOUND:
+        journal.record_settlement('old-9', 9, 1940, account='DU111', reason='filled while the service was down',
+                                  actor='reconcile')
+        journal.finish('old-9', 'SUBMITTED', outcome={'reduction': {'status': 'SUBMITTED', 'order_ids': [1940]}})
+        return
+    assert journal.claim('trim-7', 'sell-25-cba', 'U222') is True
+    journal.reserve_order('trim-7', 1950, 9, conid=3012, action='SELL', quantity=25.75, is_exit=True)
+    assert journal.claim('add-3', 'buy-15-cba', 'DU111') is True
+    if done == _ITS_OWN_IN_FLIGHT:
+        return
+    journal.reserve_order('trim-7', 1951, 9, conid=3012, action='SELL', quantity=10.25, is_exit=True)
+    journal.discard_order('trim-7', 1951, 9)
+    journal.finish('trim-7', 'SUBMITTED', outcome={'reduction': {'status': 'SUBMITTED', 'order_ids': [1950]}})
+    journal.settle_reservations([('trim-7', 9, 1950)])
+    journal.finish('add-3', 'RETRYABLE', error='RETRYABLE: no price to value the order')
+    assert journal.claim('add-3', 'buy-15-cba', 'DU111') is True
+    journal.reserve_order('add-3', 1952, 9, conid=3012, action='BUY', quantity=15.5, is_exit=False)
+    journal.finish('add-3', 'UNKNOWN', error='UNKNOWN: reply lost',
+                   outcome={'opening': {'status': 'UNKNOWN', 'order_ids': [1952]}})
+    journal.record_settlement('add-3', 9, 1952, account='DU111', reason='never reached the broker', actor='operator')
+
+
+def _intents_of_its_own(store: IntentStore, done: str, found=None) -> None:
+    """What strategy_service does after a start. It goes over what it
+    finds: the open of another holding is recorded filled. Or its strategies
+    signal: an open for a holding nothing else in this file writes to; and
+    for each of the two holdings the questions are about, an intent of a
+    kind nothing else here makes. In flight: the three are outstanding. To
+    their end: every write the store has, on the first holding - its open
+    sent and filled, a bar of it counted, its stop adopted from the broker
+    order, its exit with authority and a newer request retained and
+    consumed, and an exit recovered from the reference its broker order
+    carries."""
+    if done == _WENT_OVER_WHAT_IT_FOUND:
+        store.update({'intent_id': found['an open of another holding']}, status='FILLED', cumulative_filled=12.5)
+        return
+    opened = store.create('orb_cba', 3012, 'OPEN', {'reason': 'signal'})
+    store.create('orb_amd', 4391, 'OPEN', {'reason': 'signal'})
+    store.create('orb_bhp', 4036812, 'PROTECTIVE', {'reason': 'stop'})
+    if done == _ITS_OWN_IN_FLIGHT:
+        return
+    store.update(opened, status='WORKING', order_ids=[1950], submitted_at=time.time())
+    store.update(opened, status='FILLED', cumulative_filled=25.75)
+    assert store.observe_bar_count('orb_cba', 3012, _A_BAR, [_A_BAR + dt.timedelta(minutes=1)]) == 1
+    store.adopt_protective('orb_cba', 3012, {'orderId': 1951, 'totalQuantity': 25.75, 'account': 'DU111',
+                                             'clientId': 9, 'permId': 770019}, _A_BAR,
+                           broker_intent_id='the-stop-of-its-own', ownership_epoch=5,
+                           ownership_started_at=_A_BAR.isoformat())
+    closing = store.create('orb_cba', 3012, 'CLOSE', {'reason': 'time exit'})
+    store.retain_exit_scope(closing, _SCOPES[0])
+    store.retain_exit_successor(closing, _REQUESTS[0])
+    assert store.finish_exit_request(closing, _REQUESTS[0]['request_id']) is True
+    store.update(closing, status='FILLED', cumulative_filled=25.75)
+    store.restore_exit('emergency-close-9', 'orb_cba', 3012,
+                       {'reason': 'recovered from the broker order', 'order_ids': [1952], 'quantity': 10.25})
+
+
+_WORKS = {ServerOrderJournal: _orders_of_its_own, IntentStore: _intents_of_its_own}
+
+# Every public name of the two stores, written out: what asks the journal a
+# question, what writes to it, and what answers from the connection's own
+# memory by design or touches nothing at all.
+_EVERY_NAME_OF = {
+    ServerOrderJournal: (
+        {'get', 'get_many', 'max_order_id', 'reservations', 'list_reservations', 'settlements'},
+        {'claim', 'reserve_order', 'finish', 'discard_order', 'settle_reservations', 'record_settlement'},
+        set()),
+    IntentStore: (
+        {'get', 'all', 'submitted_recently'},
+        {'create', 'update', 'observe_bar_count', 'adopt_protective', 'retain_exit_scope', 'retain_exit_successor',
+         'finish_exit_request', 'restore_exit'},
+        {'cached', 'has_pending_open', 'preview_bar_progress', 'preview_bar_count', 'protective_identity'}),
+}
+
+
+@pytest.mark.parametrize('kind', [ServerOrderJournal, IntentStore],
+                         ids=['the server journal', "the executor's intents"])
+def test_work_taken_to_its_end_is_every_write_its_store_has(kind):
+    """What "every write its store has" above rests on: the store has no
+    public name that is not listed here as a question, a write or neither,
+    and the work, taken to its end, changes the journal through each of the
+    writes - so no write is a moment this section leaves out."""
+    asks, writes, neither = _EVERY_NAME_OF[kind]
+    public = {name for name in vars(kind) if not name.startswith('_') and callable(getattr(kind, name))}
+    assert public == asks | writes | neither, (
+        f'{kind.__name__} has names this section does not know as a question or a write: '
+        f'{sorted(public ^ (asks | writes | neither))}')
+
+    with _a_journal_of_its_own() as connect:
+        store, statements, wrote = connect(kind), [], set()
+        store.journal._connection.set_trace_callback(statements.append)
+
+        def watched(name, call):
+            def made(*args, **kwargs):
+                before = len(statements)
+                try:
+                    return call(*args, **kwargs)
+                finally:
+                    if any(statement.lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE', 'REPLACE'))
+                           for statement in statements[before:]):
+                        wrote.add(name)
+            return made
+
+        for name in public:
+            setattr(store, name, watched(name, getattr(store, name)))
+        _WORKS[kind](store, _ITS_OWN_ENDED)
+        store.journal._connection.set_trace_callback(None)
+    assert wrote == writes, (
+        f'the work of its own, taken to its end, wrote through {sorted(wrote)}; the writes of {kind.__name__} are '
+        f'{sorted(writes)}')
+
+
+def _asked_by_a_connection_that_has_worked_since_it_was_opened(kind, prepare, questions_about, change,
+                                                                described: str, done: str) -> None:
+    """`_asked_by_a_connection_opened_on_it` in the positions it leaves out.
+    Opened on the journal as another connection left it, and there told
+    everything once or asked nothing - both - the one that is asked has then
+    WORKED on something else (`done`: on what, and how far it took it), and
+    has been asked nothing since. What the journal held before the write is
+    asked of yet another connection, once that work is done."""
+    changed = _answers_it_changes(kind, prepare, questions_about, change)
+    assert changed, f'{described}, and every answer is what it was: these steps would show nothing'
+    for question, what in changed:
+        for before in _BEFORE_THE_WRITE:
+            with _a_journal_of_its_own() as connect:
+                earlier_life = connect(kind)
+                about, found = prepare(earlier_life), _something_else_the_journal_holds(earlier_life)
+                earlier_life.journal.close()                      # the process that wrote it is gone,
+                asking, other = connect(kind), connect(kind)      # these are opened on the journal as it left it,
+                questions = questions_about(about)
+                if before == _TOLD_EVERYTHING:
+                    for ask in questions.values():
+                        ask(asking)
+                    questions[question, what](asking)
+                _WORKS[kind](asking, done, found)                 # and the one that will be asked works
+                held_then = questions[question, what](connect(kind))
+                change(other, about)
+                told = questions[question, what](asking)
+                on_file = questions[question, what](connect(kind))
+                assert questions[question, what](other) == on_file, (
+                    'the connection that wrote does not read what it wrote')
+                assert on_file != held_then, f'{described} did not change {question}({what!r}) on this journal'
+                assert told == on_file, (
+                    f'{question}({what!r}), asked after {described}: the connection that was opened on a journal '
+                    f'which already held it ({before}, and {done} since) is told {told!r}, and the journal holds '
+                    f'{on_file!r}')
+
+
+@pytest.mark.parametrize('done', _WORKED_SINCE_IT_WAS_OPENED)
+@pytest.mark.parametrize('write', sorted(_AFTER_IT_HAD_ENDED))
+def test_a_server_journal_that_has_worked_since_it_was_opened_on_intents_that_had_ended_reads_them_from_the_file(
+        write, done):
+    """An answer from what the connection found when it made its first
+    write after a restart is, here: an exit read as handed back when another
+    connection has taken it up, an open read as unknown when it has been
+    resolved, an intent read without the broker order id reserved for it
+    since - from that write on, for as long as the service runs."""
+    _asked_by_a_connection_that_has_worked_since_it_was_opened(
+        ServerOrderJournal, _an_exit_handed_back_and_an_open_whose_fate_is_unknown, _every_read_of_the_server_journal,
+        _AFTER_IT_HAD_ENDED[write], f'another connection {write}', done)
+
+
+@pytest.mark.parametrize('done', _WORKED_SINCE_IT_WAS_OPENED)
+@pytest.mark.parametrize('write', sorted(_ANOTHER_CONNECTION))
+def test_a_server_journal_that_has_worked_since_it_was_opened_on_orders_in_flight_answers_from_the_file(write, done):
+    """The other half of what the journal held: an open claimed, an exit
+    with its order out, a client's highest order id, an intent that is not
+    there yet. Kept from the service's first write, an order whose sender is
+    gone is read as in flight after another connection has finished it, an
+    exit is sized without the order another connection has out, and new
+    broker order ids are floored below one that has been reserved since."""
+    _asked_by_a_connection_that_has_worked_since_it_was_opened(
+        ServerOrderJournal, _an_open_claimed_and_an_exit_with_an_order_out, _every_read_of_the_server_journal,
+        _ANOTHER_CONNECTION[write], f'another connection {write}', done)
+
+
+@pytest.mark.parametrize('done', _WORKED_SINCE_IT_WAS_OPENED)
+@pytest.mark.parametrize('ended', _AN_EXECUTOR_INTENT_ENDS)
+@pytest.mark.parametrize('write', ['added a field to it, and no status', 'recorded it in another final status'])
+def test_an_intent_store_that_has_worked_since_it_was_opened_on_an_exit_that_had_ended_reads_it_from_the_file(
+        write, ended, done):
+    """Kept from the executor's first write after a restart, an exit that
+    had ended is read without what another connection has recorded of it
+    since - the proposal it belongs to, that an operator resolved it."""
+    _asked_by_a_connection_that_has_worked_since_it_was_opened(
+        IntentStore, _an_exit_that_has_ended(ended), _every_read_of_the_executors_intents,
+        _written_to_an_exit_that_had_ended(write, ended),
+        f'another connection {write} (an exit that had ended {ended})', done)
+
+
+@pytest.mark.parametrize('done', _WORKED_SINCE_IT_WAS_OPENED)
+@pytest.mark.parametrize('write', sorted(_ANOTHER_EXECUTOR))
+def test_an_intent_store_that_has_worked_since_it_was_opened_on_intents_outstanding_reads_them_from_the_file(
+        write, done):
+    """Kept from the executor's first write after a restart, an exit that
+    has since filled is handed out as outstanding, or one that is working is
+    read as not yet sent."""
+    _asked_by_a_connection_that_has_worked_since_it_was_opened(
+        IntentStore, _an_exit_and_an_open_outstanding, _every_read_of_the_executors_intents,
+        _ANOTHER_EXECUTOR[write], f'another connection {write}', done)
+
+
+@pytest.mark.parametrize('done', _WORKED_SINCE_IT_WAS_OPENED)
+def test_an_intent_store_that_has_worked_since_it_was_opened_reads_an_exit_another_connection_has_recovered_since(
+        done):
+    """What was NOT there when the executor made its first write: "no such
+    intent", kept from then, for an exit that is working at the broker and
+    that the journal now holds."""
+    _asked_by_a_connection_that_has_worked_since_it_was_opened(
+        IntentStore, _an_exit_ended_and_one_known_only_to_the_broker, _every_read_of_the_executors_intents,
+        _recovered_from_its_broker_order,
+        'another connection recovered an exit from the reference its broker order carries', done)
+
+
+@pytest.mark.parametrize('done', _WORKED_SINCE_IT_WAS_OPENED)
+@pytest.mark.parametrize('case', sorted(_THE_COOLDOWN))
+def test_the_cooldown_of_a_store_that_has_worked_since_it_was_opened_is_answered_from_the_file(case, done):
+    """The cooldown's history, kept from the executor's first write after
+    a restart: no cooldown for a holding whose open another connection has
+    recorded sent since - it is opened a second time; or one still held for
+    an open that was proven never to have been sent."""
+    prepare, change, _ = _THE_COOLDOWN[case]
+    _asked_by_a_connection_that_has_worked_since_it_was_opened(
+        IntentStore, prepare, _every_read_of_the_executors_intents, change, f'another connection: {case}', done)
+
+
+# From ALL the ways an intent ends, as in the properties of these strategies
+# further up: what the named states do not hold - an order that went out, one
+# half submitted, a refusal - is a memory of its own.
+
+@pytest.mark.parametrize('done', _WORKED_SINCE_IT_WAS_OPENED)
+@example(('close-1', ('RETRYABLE', [], _NOT_SETTLED, None), ('taken up again',)))
+@example(('open-1', ('UNKNOWN', [(7, 1900)], _NOT_SETTLED, _OUTCOMES[1]), ('ended again', 'SUBMITTED', _OUTCOMES[2])))
+@example(('open-1', ('SUBMITTED', [(7, 1900)], _SETTLED, _OUTCOMES[2]), ('one more broker order id', 8, 1905)))
+@example(('stop-1', ('PARTIAL', [(8, 1901)], _NOT_SETTLED, _OUTCOMES[3]), ('ended again', 'PARTIAL', None)))
+@example(('stop-1', ('REJECTED', [], _NOT_SETTLED, None), ('ended again', 'RETRYABLE', None)))
+@settings(max_examples=25, deadline=None, suppress_health_check=list(HealthCheck))
+@given(an_intent_that_had_ended_and_a_write_to_it())
+def test_a_server_journal_that_has_worked_since_it_was_opened_on_any_intent_that_had_ended_reads_it_from_the_file(
+        done, case):
+    """For ALL the ways an order intent ends and ALL writes to it through
+    another connection that change what is read of it: every question the
+    server journal answers, asked of a connection that was opened when the
+    intent had ended and has worked on something else since - an order the
+    journal held besides; orders of its own, still in flight or taken to
+    their end - is answered as the journal holds it."""
+    ended, change, described = _an_order_intent_that_had_ended_and_the_write_to_it(case)
+    _asked_by_a_connection_that_has_worked_since_it_was_opened(
+        ServerOrderJournal, ended, _every_read_of_the_server_journal, change, described, done)
+
+
+@pytest.mark.parametrize('done', _WORKED_SINCE_IT_WAS_OPENED)
+@example((('orb_amd', 4391), 'CLOSE', ('FILLED', [('cumulative_filled', 40.5)]),
+          ('a field and no status', ('proposal_id', 79))))
+@example((('orb_bhp', 4036812), 'OPEN', ('RESOLVED', [('never_submitted', True)]),
+          ('a field and no status', ('operator_resolved', True))))
+@example((('orb_amd', 4391), 'PROTECTIVE', ('CANCELLED', []), ('another final status', 'RESOLVED')))
+@example((('orb_bhp', 4036812), 'OPEN', ('REJECTED', [('proposal_id', 77), ('order_ids', [1901])]),
+          ('another final status and a field', 'RESOLVED', ('reconciled_at', '2026-12-08T16:10:00+00:00'))))
+@settings(max_examples=25, deadline=None, suppress_health_check=list(HealthCheck))
+@given(an_executor_intent_that_had_ended_and_a_write_to_it())
+def test_an_intent_store_that_has_worked_since_it_was_opened_on_any_intent_that_had_ended_reads_it_from_the_file(
+        done, case):
+    """For ALL holdings and kinds, ALL four final statuses, whatever was
+    recorded with the ending, and ALL writes through another connection that
+    change what is read of the intent: every read the store has, asked of a
+    connection that was opened when the intent had ended and has worked on
+    something else since - an intent the journal held besides; intents of
+    its own, outstanding or taken to their end - is answered as the journal
+    holds it."""
+    ended, change, described = _an_executor_intent_that_had_ended_and_the_write_to_it(case)
+    _asked_by_a_connection_that_has_worked_since_it_was_opened(
+        IntentStore, ended, _every_read_of_the_executors_intents, change, described, done)
+
+
+# And where the other writer is what it is in production: another PROCESS. As
+# in the process tests further up, a memory shared by the connections of one
+# process and dropped by every write made in that process answers all of the
+# above - filled at a connection's first write as well as when it is opened.
+# What the journal holds is, for the three intents written to, what the
+# WRITING process read back.
+
+def _what_both_services_read(server: ServerOrderJournal, store: IntentStore, intents: dict) -> dict:
+    return {**{('server journal', *key): ask(server) for key, ask in _every_read_of_the_server_journal().items()},
+            **{('intent store', *key): ask(store)
+               for key, ask in _every_read_of_the_executors_intents(intents).items()}}
+
+
+def _of_the_three_written_to(told: dict) -> list:
+    opened = told['server journal', 'get', 'open-1']
+    return [told['server journal', 'get', 'close-1']['status'], opened['status'],
+            (opened['outcome'] or {}).get('opening', {}).get('status'),
+            told['intent store', 'get', 'the exit']['payload'].get('proposal_id')]
+
+
+@pytest.mark.parametrize('before', _BEFORE_THE_WRITE)
+@pytest.mark.parametrize('done', _WORKED_ON_ITS_OWN)
+def test_services_that_have_worked_since_they_were_started_on_what_an_earlier_process_left_read_it_from_the_file(
+        shared, tmp_path, done, before):
+    """The services where they are for most of their lives: started on what
+    an earlier process left - an exit handed back, an open whose fate is
+    unknown, an exit that has filled - and with orders and intents of their
+    own taken since. Another process takes the first up, resolves the second
+    and adds the proposal it belongs to to the third. Asked then, the
+    services are told what that process read back."""
+    database, root = str(tmp_path / 'mmr.duckdb'), str(Path(trader.__file__).resolve().parents[1])
+    earlier = subprocess.run([sys.executable, '-c', _LEAVE_A_HISTORY_AND_GO, root, database],
+                             capture_output=True, text=True, timeout=45)
+    assert earlier.returncode == 0, f'the earlier process failed: {earlier.stderr[-2000:]}'
+    left = earlier.stdout.split()
+    assert left[2:] == ['RETRYABLE', 'UNKNOWN', 'UNKNOWN', 'None'], f'the earlier process left {left[2:]}'
+    intents = {'the exit': left[0], 'the open': left[1]}
+    journal, executor = shared(ServerOrderJournal), shared(IntentStore)       # started on what it left,
+    if before == _TOLD_EVERYTHING:
+        assert _of_the_three_written_to(_what_both_services_read(journal, executor, intents)) == [
+            'RETRYABLE', 'UNKNOWN', 'UNKNOWN', None]
+    _orders_of_its_own(journal, done)                                         # and at work since
+    _intents_of_its_own(executor, done)
+
+    writer = subprocess.run(
+        [sys.executable, '-c', _WRITE_TO_WHAT_HAD_ENDED_AND_LEAVE, root, database, intents['the exit']],
+        capture_output=True, text=True, timeout=45)
+    assert writer.returncode == 0, f'the writing process failed: {writer.stderr[-2000:]}'
+    assert writer.stdout.split() == ['CLAIMED', 'SUBMITTED', 'SUBMITTED', '78'], (
+        'the writing process does not read what it wrote')
+
+    told = _what_both_services_read(journal, executor, intents)
+    assert _of_the_three_written_to(told) == ['CLAIMED', 'SUBMITTED', 'SUBMITTED', 78], (
+        f'services that were started on a journal an earlier process had left ({before}, and {done} since), asked '
+        f'after another PROCESS took up the exit that was handed back, resolved the open whose fate was unknown '
+        f'and added a proposal to the exit that had filled, are told {_of_the_three_written_to(told)}; the process '
+        f'that wrote reads {writer.stdout.split()}')
+    on_file = _what_both_services_read(shared(ServerOrderJournal), shared(IntentStore), intents)
+    for (store, question, what), answer in on_file.items():
+        assert told[store, question, what] == answer, (
+            f'{store}: {question}({what!r}), asked after another PROCESS wrote to an intent that had ended before '
+            f'this service was started and took work of its own: it is told {told[store, question, what]!r}, and a '
+            f'connection opened afterwards {answer!r}')
+
