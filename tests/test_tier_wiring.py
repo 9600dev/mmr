@@ -877,6 +877,68 @@ async def test_an_add_under_the_threshold_needs_no_key(desk, path, held, action,
     assert sent(trader) == [(action, float(under))]
 
 
+# The adds above are MARKET orders. An order of exactly the position's size
+# with a LIMIT on it is what the position's own exit usually looks like - a
+# take-profit, a stop-limit - and that exit is on the OTHER side. On the
+# position's side it is an add like any other, tiered where it can fill: at
+# the live price when its limit is under that, at its limit when it is over.
+# With
+#
+#     a LIMIT order of exactly the position's size is "its exit"   (the direction forgotten)
+#
+# every MARKET example passes, the own-size rows of ADDS included.
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'action', 'limit', 'figure'), [
+    pytest.param(10, 'BUY', 9.00, '101.00', id='buy-limit-under-the-ask'),           # 10 x 10.10, the ask
+    pytest.param(10, 'BUY', 10.50, '105.00', id='buy-limit-over-the-ask'),           # 10 x 10.50, its limit
+    pytest.param(-11, 'SELL', 9.00, '108.90', id='sell-limit-under-the-bid'),        # 11 x  9.90, the bid
+    pytest.param(-11, 'SELL', 10.50, '115.50', id='sell-limit-over-the-bid'),        # 11 x 10.50, its limit
+])
+async def test_a_limit_order_of_the_positions_own_size_on_the_positions_side_is_an_add_and_needs_the_key(
+        desk, path, held, action, limit, figure):
+    """Threshold 100 USD, no key: ten more onto a long of ten, eleven more
+    onto a short of eleven, at a limit. Nothing goes out. With the key the
+    same order is placed, as an opening."""
+    quantity = abs(held)
+    trader = _desk_holding(desk, held)
+    refused = await ORDER_PATHS[path](trader, stock(), action, quantity, limit)
+    assert not refused.is_success()
+    assert NEEDS_KEY in refused.error and figure in refused.error and '100.00' in refused.error
+    assert trader.placed == [] and submissions(trader) == []
+
+    keyed = _desk_holding(desk, held)
+    result = await ORDER_PATHS[path](keyed, stock(), action, quantity, limit, approver_key=KEY)
+    assert result.is_success(), result.error
+    assert sent(keyed) == [(action, float(quantity))]
+    record, = submissions(keyed)
+    assert record.metadata.get('exit_class') is None        # it went through the gates as an opening
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'action', 'limit'), [
+    pytest.param(9, 'BUY', None, id='buy-nine-onto-a-long-of-nine'),                 #  9 x 10.10 = 90.90
+    pytest.param(-10, 'SELL', None, id='sell-ten-onto-a-short-of-ten'),              # 10 x  9.90 = 99.00
+    pytest.param(9, 'BUY', 10.50, id='buy-nine-onto-a-long-of-nine-at-a-limit'),     #  9 x 10.50 = 94.50
+    pytest.param(-10, 'SELL', 9.95, id='sell-ten-onto-a-short-of-ten-at-a-limit'),   # 10 x  9.95 = 99.50
+])
+async def test_an_add_of_the_positions_own_size_under_the_threshold_needs_no_key(
+        desk, path, held, action, limit):
+    """The other half, so that "an order of the position's own size on its
+    side never goes out" is not an answer either: under the threshold of 100
+    USD it is placed with no key, every share of it, and recorded as the
+    opening it is. (It doubles the position; what is tiered is the order.)"""
+    quantity = abs(held)
+    trader = _desk_holding(desk, held)
+    result = await ORDER_PATHS[path](trader, stock(), action, quantity, limit)
+    assert result.is_success(), result.error
+    assert sent(trader) == [(action, float(quantity))]
+    record, = submissions(trader)
+    assert record.metadata.get('exit_class') is None
+
+
 @BOTH_PATHS
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('held', 'action', 'under', 'over', 'figure'), [
