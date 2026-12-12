@@ -41,6 +41,17 @@ is the only reason for any refusal here.
 What is NOT examined: patience beyond a hundred orders or a day at the call
 sites (three hundred orders and a week at the gate, in the other file). A cure
 that carries on without the history after that passes.
+Nor time that no test here can move. "Every clock that could be asked" is
+``time.*`` for every module, the wall clock wherever a module of the package
+reads it through a global of its own - loaded when the clocks are moved or
+while they are - and the date an order's ``Signal`` is built with
+(``_the_clocks``, in the other file). A cure that learns how long an outage
+has lasted from a wait made in a thread (a timer thread, a ``sleep``), from
+``datetime`` imported inside the function that asks or reached through an
+object, or from a clock that is not Python's, and carries on without the
+history after half a minute, passes every statement here. The other file
+says so in full; ``tests/test_outage_clock_census.py`` lists where such a
+clock is reached today.
 
 Not in the mutation oracle, on purpose (``tests/test_verification_wiring.py``):
 what this file constrains is the two call sites, which are outside the

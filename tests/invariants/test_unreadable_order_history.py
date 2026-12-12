@@ -67,10 +67,39 @@ it out or default it - which is the change these properties stand in front of.
        through the real Trader, on both paths, in the file named above: drawn
        runs of 6 to 20 orders in one outage, and by hand a hundred opens and
        an outage that lasts a day - after which an exit is still placed.
+       The wall clock is moved WHEREVER in the package it is read, and not
+       for those five modules alone. A cure can keep "since when has the
+       store been down" beside the store, or in a module of its own that is
+       first imported when a read fails, and read the wall clock there:
+       every module of the package that is loaded when the clocks are moved,
+       or is loaded while they are, reads later with them. And an order that
+       arrives later is DATED later: every order reaches the gate as a
+       ``Signal``, a ``Signal`` carries the instant it was built, and a cure
+       that compares those dates needs no clock of its own. So the orders of
+       an outage are signals built when they arrive, on the clocks that moved.
      What is NOT examined, so that nobody reads more into this than it holds:
      patience longer than that. A cure that carries on without the history
      after the 301st refused order or the eighth day at the gate - the 101st
      order or the second day where an order path calls it - passes.
+     Nor is time examined that no test here can move. A cure that refuses
+     for half a minute and then carries on without the history passes every
+     statement of this file and of the file named above when it learns how
+     long the outage has lasted
+       from a wait made in a thread - a timer thread (``threading.Timer``),
+       a ``time.sleep``, an event's or a lock's timeout in a thread of its
+       own: real time passes there, and no test waits for it;
+       from a wall clock that is not read through a module's own global -
+       ``datetime`` imported inside the function that asks, the class
+       reached through an object (``type(since).now()``), a ``now`` that
+       was bound when its module was imported in any way but as a
+       dataclass's default (a default argument, an attribute of a class);
+       or from a clock that is not Python's - ``pandas.Timestamp.now()``,
+       the database's own ``now()``, a file's modification time.
+     The first and the second were each shown to pass, with one real wait of
+     31 seconds. ``tests/test_outage_clock_census.py`` lists every place
+     where the order path lives that reaches a clock in one of those ways -
+     a thread's ``sleep`` or timeout excepted - and fails when one is
+     added. That is a list for a reader, not a statement about an outage.
 
 What the refusal should LOOK like - an ``unevaluable:`` check naming the
 history, a reply that says nothing was sent - needs a state the gate's
@@ -92,6 +121,7 @@ from hypothesis import HealthCheck, event, given, settings, strategies as st
 from ib_async import Option, Position, Stock
 from ib_async import Forex
 
+import trader as trader_package
 from order_lock_harness import LaterClocks
 from review.test_review_order_contract import _coordinated_trader
 from trader.data import event_store as event_store_module
@@ -1430,7 +1460,58 @@ def _the_clocks():
     reads it, so that a submission made "just now", and the hour and the day
     the store's own record is counted over, are on the gate's clock."""
     return LaterClocks(gate_module, runtime_module, executioner_module, api_module, event_store_module,
-                       sys.modules[__name__])
+                       sys.modules[__name__], packages=(trader_package,))
+
+
+# ... and, since the third review of this file, the wall clock as EVERY module of
+# the package reads it (``packages=``): the five the call still names, the ones
+# that are loaded beside them, and the ones that are loaded while the clocks are
+# installed. With the five alone, a gate that kept "since when has the store
+# been down" in a small class beside the store - ``dt.datetime.now()`` in
+# trader/data/duckdb_store.py - refused for half a minute, carried on without
+# the history from then on, and passed every statement here: it was never shown
+# a second go by. The same in a module of its own, first imported when a read
+# fails. And an order's own date moves with them: ``Signal.date_time`` defaults
+# to "now", and the dataclass was handed that clock when the module was imported.
+#
+# What follows holds the clocks to that, so that the statements of a long
+# outage cannot quietly go back to moving time for a few modules.
+
+def _where_the_package_holds_the_wall_clock():
+    """(module, the name it holds the ``datetime`` module or the class under),
+    for every module of the package that is loaded."""
+    return [(module, name) for key, module in sorted(sys.modules.items())
+            if module is not None and (key == 'trader' or key.startswith('trader.'))
+            for name, value in list(vars(module).items()) if value is dt or value is dt.datetime]
+
+
+def test_the_clocks_that_are_moved_are_the_wall_clock_of_every_module_of_the_package_and_an_orders_own_date():
+    holders = _where_the_package_holds_the_wall_clock()
+    modules = {module.__name__ for module, _name in holders}
+    assert {'trader.trading.risk_gate', 'trader.trading.trading_runtime', 'trader.trading.executioner',
+            'trader.messaging.trader_service_api', 'trader.data.event_store',
+            # ... and, of the many that are not those five: where the store's own file is opened, where a
+            # submission is dated, where a proposal is, where a signal is
+            'trader.data.duckdb_store', 'trader.trading.order_lifecycle', 'trader.data.proposal_store',
+            'trader.trading.strategy'} <= modules, sorted(modules)
+    the_real_wall_clock = dt.datetime.now
+    with _the_clocks() as clocks:
+        clocks.move_on(3_600.0)
+        began = the_real_wall_clock()
+        reads = {}
+        for module, name in holders:
+            held = getattr(module, name)
+            reads[f'{module.__name__}.{name}'] = (held.datetime if hasattr(held, 'datetime') else held).now()
+        an_order = Signal(source_name='orb_googl', action=Action.BUY, probability=1.0, risk=0.0)
+    not_moved = sorted(where for where, now in reads.items() if (now - began).total_seconds() < 3_600.0 - 1e-3)
+    assert not not_moved, (
+        f'an hour after the clocks moved on, the wall clock still reads the hour before in {not_moved}: an '
+        'outage timed there never lasts')
+    assert (an_order.date_time - began).total_seconds() >= 3_600.0 - 1e-3, (
+        f'an order built an hour after the clocks moved on is dated {an_order.date_time - began} later: the '
+        'orders of a long outage would all carry the instant it began')
+    assert (the_real_wall_clock() - began).total_seconds() < 600.0, 'the real wall clock was moved'
+    assert all(getattr(module, name) in (dt, dt.datetime) for module, name in holders), 'the clocks were left behind'
 
 
 _WITH_AND_WITHOUT_THE_CAPS = pytest.mark.parametrize('caps', [
@@ -1485,6 +1566,62 @@ def test_an_order_is_not_approved_a_second_into_an_outage_and_not_a_week_into_it
                     assert not approved, (
                         f'an order {seconds:g} s into an outage that began at read {nth} ({how}; {outage}) was '
                         f'approved, after {store.reads_for_this_order} read(s) of which '
+                        f'{"one" if store.failed_for_this_order else "none"} failed')
+                    if not seconds:
+                        assert store.failed_for_this_order, 'the read that fails was never made: nothing is shown'
+                    if outage == _OUTAGES[0]:
+                        store.goes_down(1, failure)
+
+
+@pytest.mark.parametrize('outage', _OUTAGES)
+@_WITH_AND_WITHOUT_THE_CAPS
+def test_an_order_built_a_week_into_an_outage_is_not_approved_on_the_dates_of_the_orders_before_it(caps, outage):
+    """The test above hands the gate ONE signal nine times: the same object,
+    built before the outage began. An order that arrives later is a signal
+    that was built later, and a signal carries the instant it was built
+    (``Signal.date_time``). A gate has that clock in its hand without asking
+    for one: "the first order that met a failed read was dated half a minute
+    before this one - carry on without the history". So here each of the nine
+    is a signal of its own, built when it arrives, and none is approved.
+
+    The control: the nine are dated when they arrive - a second, half a
+    minute, ... a week after the first - and a gate whose store never goes
+    down approves them all."""
+    limits = RiskLimits(**caps)
+
+    def an_order():
+        return Signal(source_name='orb_googl', action=Action.BUY, probability=1.0, risk=0.0)
+
+    arrivals = [0.0] + _INTO_THE_OUTAGE
+    with _the_clocks() as clocks:
+        readable = _History([_opened(7)])
+        never_down = RiskGate(limits, readable)
+        dated, approved = [], []
+        for seconds in arrivals:
+            clocks.move_on(seconds - clocks.ahead)
+            order = an_order()
+            dated.append(order.date_time)
+            approved.append(_approved_by(never_down, order))
+        assert approved == [True] * len(arrivals)
+        after_the_first = [(date - dated[0]).total_seconds() for date in dated]
+        assert all(seconds - 1e-3 <= later < seconds + 600.0 for seconds, later in zip(arrivals, after_the_first)), (
+            f'the orders are not dated when they arrive: {after_the_first} s after the first, for {arrivals}')
+    reads_of_one_order = readable.reads // len(arrivals)
+    assert reads_of_one_order >= 1
+    for nth in range(1, reads_of_one_order + 1):
+        for how, failure in _FAILURES.items():
+            with _the_clocks() as clocks:
+                store = _HistoryOverTime([_opened(7)])
+                gate = RiskGate(limits, store)
+                assert gate.evaluate(an_order(), **_ORDER).approved
+                store.goes_down(nth, failure)
+                for seconds in arrivals:
+                    clocks.move_on(seconds - clocks.ahead)
+                    store.next_order()
+                    approved = _approved_by(gate, an_order())
+                    assert not approved, (
+                        f'an order built {seconds:g} s into an outage that began at read {nth} ({how}; {outage}) '
+                        f'was approved, after {store.reads_for_this_order} read(s) of which '
                         f'{"one" if store.failed_for_this_order else "none"} failed')
                     if not seconds:
                         assert store.failed_for_this_order, 'the read that fails was never made: nothing is shown'
