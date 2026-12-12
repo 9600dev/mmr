@@ -737,6 +737,187 @@ async def test_an_opening_half_under_the_threshold_needs_no_key(desk, path):
 
 
 # ---------------------------------------------------------------------------
+# An order that ADDS to a position
+# ---------------------------------------------------------------------------
+#
+# The tier exempts an order that REDUCES the position. An order on the
+# position's own side - a BUY onto a long, a SELL onto a short - reduces
+# nothing: every share of it is new exposure, and it is tiered exactly as the
+# same order from flat. Until a review (2026-12-10) no example on either path
+# said so: every exit above holds a position and every open holds none, so
+#
+#     any order in an instrument that is held is "an exit"
+#     a BUY onto a long is "an exit"            (and the mirror, a SELL onto a short)
+#
+# passed every example in this file, and the property in
+# tests/invariants/test_gate_valuation.py caught them only when Hypothesis
+# happened to draw an add that told (22 of 24 seeds for the first, 16 of 20
+# for the second).
+#
+#     threshold 100 USD, stock 9.90 / 10.10
+#     BUY  onto a long:    9 shares =  90.90 at the ask (under)    10 = 101.00 (over)
+#     SELL onto a short:  10 shares =  99.00 at the bid (under)    11 = 108.90 (over)
+#
+# One share either side, so that the add is tiered on ITS OWN notional at the
+# side IT trades against - not on the position it leaves (5,140.90 beside 500
+# shares: every add would need the key), not on the shares beyond the position
+# (none beside 500: no add would) - and beside a position larger than the
+# order and one smaller than it, because "an order no larger than the
+# position is an exit" is one more way to get this wrong.
+
+ADDS = pytest.mark.parametrize(('held', 'action', 'under', 'over', 'figure'), [
+    pytest.param(500, 'BUY', 9, 10, '101.00', id='buy-onto-a-larger-long'),
+    pytest.param(3, 'BUY', 9, 10, '101.00', id='buy-onto-a-smaller-long'),
+    pytest.param(-500, 'SELL', 10, 11, '108.90', id='sell-onto-a-larger-short'),
+    pytest.param(-4, 'SELL', 10, 11, '108.90', id='sell-onto-a-smaller-short'),
+])
+
+
+def _desk_holding(desk, held, **kwargs):
+    """Threshold 100 USD; an account large enough that only the tier can refuse."""
+    return desk(threshold=100.0, positions=[(stock(), held)], net_liquidation=10_000_000.0, **kwargs)
+
+
+@BOTH_PATHS
+@ADDS
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sent_key', [pytest.param('', id='no-key'), pytest.param('WRONG', id='a-wrong-key')])
+async def test_an_order_that_adds_to_a_position_needs_the_key_above_the_threshold(
+        desk, path, held, action, under, over, figure, sent_key):
+    """The position is on the order's own side, so nothing in the order is an
+    exit: the whole of it is tiered, and above the threshold it does not go
+    out without the key."""
+    trader = _desk_holding(desk, held)
+    refused = await ORDER_PATHS[path](trader, stock(), action, over, approver_key=sent_key)
+    assert not refused.is_success()
+    assert NEEDS_KEY in refused.error and figure in refused.error and '100.00' in refused.error
+    assert trader.placed == [] and submissions(trader) == []
+
+
+@BOTH_PATHS
+@ADDS
+@pytest.mark.asyncio
+async def test_with_the_key_an_add_above_the_threshold_is_placed_and_recorded_as_an_opening(
+        desk, path, held, action, under, over, figure):
+    trader = _desk_holding(desk, held)
+    result = await ORDER_PATHS[path](trader, stock(), action, over, approver_key=KEY)
+    assert result.is_success(), result.error
+    assert sent(trader) == [(action, float(over))]
+    record, = submissions(trader)
+    assert record.metadata.get('exit_class') is None        # it went through the gates as an opening
+
+
+@BOTH_PATHS
+@ADDS
+@pytest.mark.asyncio
+async def test_an_add_under_the_threshold_needs_no_key(desk, path, held, action, under, over, figure):
+    """One share fewer. The order is what is tiered - not the position it
+    leaves, which is far over the threshold beside 500 shares."""
+    trader = _desk_holding(desk, held)
+    result = await ORDER_PATHS[path](trader, stock(), action, under)
+    assert result.is_success(), result.error
+    assert sent(trader) == [(action, float(under))]
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'action', 'under', 'over', 'figure'), [
+    pytest.param(20, 'BUY', 5, 6, '3,060.00', id='buy-onto-a-long'),         # 6 x 5.10 x 100; five are 2,550
+    pytest.param(-20, 'SELL', 6, 7, '3,430.00', id='sell-onto-a-short'),     # 7 x 4.90 x 100; six are 2,940
+])
+async def test_an_add_to_an_option_position_is_tiered_at_a_hundred_shares_a_contract(
+        desk, path, held, action, under, over, figure):
+    """Threshold 3,000 USD, twenty contracts already held on the order's side."""
+    def holding():
+        return desk(positions=[(option(), held)], net_liquidation=10_000_000.0)
+
+    refused_desk = holding()
+    refused = await ORDER_PATHS[path](refused_desk, option(), action, over)
+    assert not refused.is_success()
+    assert NEEDS_KEY in refused.error and figure in refused.error and '3,000.00' in refused.error
+    assert refused_desk.placed == []
+
+    keyed = holding()
+    assert (await ORDER_PATHS[path](keyed, option(), action, over, approver_key=KEY)).is_success()
+    assert sent(keyed) == [(action, float(over))]
+
+    under_desk = holding()
+    assert (await ORDER_PATHS[path](under_desk, option(), action, under)).is_success()
+    assert sent(under_desk) == [(action, float(under))]
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'add', 'reduce'), [(500, 'BUY', 'SELL'), (-500, 'SELL', 'BUY')])
+async def test_which_side_of_the_position_the_order_is_on_decides_and_nothing_else_does(
+        desk, path, held, add, reduce):
+    """The same desk, the same position, the same eleven shares, no key: the
+    order on the position's side is refused and the order against it goes
+    out. (An exemption that looked at the instrument being held, and not at
+    the direction, would treat the two alike.)"""
+    trader = _desk_holding(desk, held)
+    refused = await ORDER_PATHS[path](trader, stock(), add, 11)
+    assert not refused.is_success() and NEEDS_KEY in refused.error
+    assert trader.placed == []
+
+    result = await ORDER_PATHS[path](trader, stock(), reduce, 11)
+    assert result.is_success(), result.error
+    assert sent(trader) == [(reduce, 11.0)]
+    record, = submissions(trader)
+    assert record.metadata['exit_class'] is True
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('stock_held', 'action', 'contracts', 'figure'), [
+    pytest.param(-500, 'BUY', 6, '3,060.00', id='short-the-stock-buying-its-option'),      # 6 x 5.10 x 100
+    pytest.param(500, 'SELL', 7, '3,430.00', id='long-the-stock-selling-its-option'),      # 7 x 4.90 x 100
+])
+async def test_a_position_in_the_stock_makes_no_order_in_its_option_an_exit(
+        desk, path, stock_held, action, contracts, figure):
+    """The option carries the stock's ticker and is another instrument. The
+    order runs against the direction of what is held in the STOCK and against
+    nothing held in the option, so every contract of it is new exposure:
+    threshold 3,000 USD, no key, refused. (Read by ticker, the position would
+    make it "an exit".)"""
+    trader = desk(positions=[(stock(), stock_held)], net_liquidation=10_000_000.0)
+    refused = await ORDER_PATHS[path](trader, option(), action, contracts)
+    assert not refused.is_success()
+    assert NEEDS_KEY in refused.error and figure in refused.error and '3,000.00' in refused.error
+    assert trader.placed == [] and submissions(trader) == []
+
+    keyed = desk(positions=[(stock(), stock_held)], net_liquidation=10_000_000.0)
+    assert (await ORDER_PATHS[path](keyed, option(), action, contracts, approver_key=KEY)).is_success()
+    assert sent(keyed) == [(action, float(contracts))]
+    record, = submissions(keyed)
+    assert record.metadata.get('exit_class') is None
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'add', 'reduce'), [(500, 'BUY', 'SELL'), (-500, 'SELL', 'BUY')])
+async def test_with_no_quote_an_add_is_refused_whatever_key_came_with_it_and_a_reduction_is_not(
+        desk, path, held, add, reduce):
+    """Market data dark, twenty shares at a limit of 12.00, the RIGHT key. A
+    key is not a price: the add cannot be valued and opens nothing. The same
+    twenty shares against the position need neither a price nor a key.
+
+    (For a BUY it is the tier that says so: the cap takes a buy limit at its
+    limit. For a SELL it is the tier or, on a path whose cap does not value a
+    short at the seller's own limit, the cap before it.)"""
+    trader = _desk_holding(desk, held, quotes={100: dark(stock())})
+    refused = await ORDER_PATHS[path](trader, stock(), add, 20, 12.00, approver_key=KEY)
+    assert not refused.is_success()
+    cannot_be_valued = (NOT_VALUED,) if add == 'BUY' else (NOT_VALUED, 'no price available to value the position')
+    assert any(reason in refused.error for reason in cannot_be_valued), refused.error
+    assert trader.placed == [] and submissions(trader) == []
+
+    result = await ORDER_PATHS[path](trader, stock(), reduce, 20, 12.00)
+    assert result.is_success(), result.error
+    assert sent(trader) == [(reduce, 20.0)]
+
+
+# ---------------------------------------------------------------------------
 # BUG-28
 # ---------------------------------------------------------------------------
 
