@@ -1121,6 +1121,94 @@ def test_a_writer_that_opened_the_database_before_the_swap_is_not_given_the_lock
         f'{", and what it writes goes into the file kept as " + Path(summary["old_file"]).name if keep_old else ""}')
 
 
+# The other thing the stream of writes meets now and then - 4 times in 350
+# such streams - and a second finding (NEW-WP-25-3, no BUG id yet): a rebuild
+# that gives up with "mmr.duckdb.wal is still present after a checkpoint; not
+# compacting". The log it found was not left by a crashed writer, which is
+# what that check is for and what its refusal tells the operator to go and
+# look at. It was the log of a writer AT WORK, which had connected in the
+# moment between the rebuild's checkpoint and its look for a leftover log.
+# Nothing is lost by it - the source is untouched, the writer's row is in it
+# - but nobody has anything to look at either, and the stream test above
+# fails on it (the refusal is an error there).
+
+_A_WRITER_AT_WORK = r'''
+import sys, time
+import duckdb
+print('ready', flush=True)
+sys.stdin.readline()
+connection = duckdb.connect(sys.argv[1])
+connection.execute("INSERT INTO acknowledged VALUES ('a writer at work')")
+print('at work', flush=True)                        # its row is committed to its log, and it is still connected
+time.sleep(0.5)
+connection.close()
+print('written', flush=True)
+'''
+
+_A_LIVE_WRITERS_LOG_IS_TAKEN_FOR_A_LEFTOVER = (
+    'NEW-WP-25-3: a rebuild that meets a writer at work between its checkpoint and its look for a leftover '
+    'write-ahead log gives up - "mmr.duckdb.wal is still present after a checkpoint; not compacting" - as if a '
+    'crashed writer had left that log (trader/data/db_compact.py: the look comes before the source is attached, '
+    'with no lock held); the source is untouched and nothing is lost')
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_A_LIVE_WRITERS_LOG_IS_TAKEN_FOR_A_LEFTOVER)
+def test_a_rebuild_that_meets_a_writer_at_work_waits_for_it_and_does_not_take_its_log_for_a_leftover(
+        database, monkeypatch):
+    """A writer connects and commits a row the moment the rebuild has made
+    its checkpoint and let go of the file - before it looks for a log beside
+    the source - and stays connected for half a second. The log is that
+    writer's. The rebuild waits for the writer as it waits for anybody who
+    holds the file, and the row is in the rebuilt file."""
+    writer = subprocess.Popen([sys.executable, '-c', _A_WRITER_AT_WORK, str(database)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    real_connect, got_in = duckdb.connect, []
+
+    class TheCheckpoint:
+        """The rebuild's first connection to the file. The moment it is
+        closed, and the file is nobody's, the writer gets in."""
+
+        def __init__(self, connection):
+            self._connection = connection
+
+        def close(self):
+            self._connection.close()
+            if not got_in:
+                writer.stdin.write('now\n')
+                writer.stdin.flush()
+                got_in.append(writer.stdout.readline().strip())
+
+        def __getattr__(self, name):
+            return getattr(self._connection, name)
+
+    def connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        return TheCheckpoint(connection) if args and not got_in else connection
+
+    monkeypatch.setattr(duckdb, 'connect', connect)
+    gave_up = None
+    try:
+        if writer.stdout.readline().strip() != 'ready':
+            pytest.fail('the writer did not start')         # not the finding: a failure
+        try:
+            compact_database(database, keep_old=False, max_attempts=40)
+        except CompactionError as error:
+            gave_up = error
+        acknowledged = writer.stdout.readline().strip()
+    finally:
+        if writer.poll() is None:
+            writer.kill()
+        writer.wait()
+        writer.stdout.close()
+        writer.stdin.close()
+
+    if got_in != ['at work'] or acknowledged != 'written':
+        pytest.fail(f'the writer was not at work beside the rebuild: {got_in}, {acknowledged!r}')
+    assert gave_up is None, f'the rebuild gave up beside a writer that was at work, and that has since left: {gave_up}'
+    assert _rows(database, 'acknowledged') == [('a writer at work',)]
+    assert database_usage(database)['dead_fraction'] == 0.0, 'the file at the path is not the rebuilt one'
+
+
 # ── what the verification of a rebuild compares ──────────────────────────────
 
 rows = st.lists(st.tuples(st.one_of(st.none(), st.integers(min_value=-5, max_value=5)),
