@@ -2702,6 +2702,11 @@ class _Flow:
         self.endpoint = endpoint
         self.names: Set[str] = set()
         self.holders: Set[str] = set()
+        # The names among ``names`` that a BINDING or a call gave to a value - as opposed to the name
+        # of a function written here that hands one back, or of a class that carries one. A name can
+        # be both (``def go(): ...`` and later ``go = trades.cancel_everything``): called, it is then
+        # the value that is called.
+        self.values: Set[str] = set()
         # The functions and classes written INSIDE the endpoint, by name. A value handed to such a
         # function goes on under the name of its parameter, and what the function hands back is read.
         self.written_here: Dict[str, List[ast.AST]] = {}
@@ -2729,6 +2734,8 @@ class _Flow:
                         known = self.holders
                     else:
                         continue
+                    if known is self.names:
+                        self.values.add(parameter)
                     if parameter not in known:
                         known.add(parameter)
                         grew = True
@@ -2738,6 +2745,7 @@ class _Flow:
                     if self.from_the_service(value) or (self.holds(value) and not whole):
                         # the value itself; or the elements of a container of them, bound one by one
                         # (``for p in rows``, ``first, *rest = rows``)
+                        self.values |= bound
                         fresh = bound - self.names
                         scope = endpoint.scope_of(node)
                         if isinstance(scope, ast.ClassDef):
@@ -3052,8 +3060,7 @@ class _Flow:
                     if self.from_the_service(named[1]):
                         found.add(named[2])
                 elif isinstance(callee, ast.Name):
-                    if (callee.id in self.names and callee.id not in self.written_here
-                            and callee.id not in self.classes_here):
+                    if callee.id in self.values:
                         found.add(f'{callee.id}()')             # a value that is itself called: a method bound earlier
                 elif not isinstance(callee, ast.Lambda) and self.from_the_service(callee):
                     # ... or reached by an expression that names no method: ``getattr(strategy, verb)()``,
@@ -3458,6 +3465,14 @@ _CALLED = [
     # ... or applied as a decorator: a call with no call in the source
     ("rows = self.trader.get_strategies()\n@rows[0].enable\ndef later():\n    return None", {'enable'}),
     ("strategy = self.trader.get_strategy('orb')\n@strategy.enable\nclass Later:\n    pass", {'enable'}),
+    # ... under a name that is ALSO a function or a class written in the endpoint. Such a name is skipped
+    # where it only names the function (calling `get` above is no call on a value); bound to a value as
+    # well, it was skipped all the same.
+    ("def go():\n    return None\ngo = self.trader.book.get_trades().cancel_everything\ngo()", {'go()'}),
+    ("go = lambda: None\nfor trades in [self.trader.book.get_trades()]:\n    go = trades.cancel_everything\ngo()",
+     {'go()'}),
+    ("class Go:\n    pass\nGo = self.trader.get_strategy('orb').enable\nGo()", {'Go()'}),
+    ("def go(door):\n    return door()\ngo(self.trader.book.get_trades().cancel_everything)", {'door()'}),
     # ... and a value CALLED through an expression that names no method: said as it is written
     ("getattr(self.trader.get_strategies()[0], verb)()", {"(getattr(self.trader.get_strategies()[0], verb))()"}),
     ("strategy = self.trader.get_strategy('orb')\n(strategy.enable if contract else strategy.disable)()",
