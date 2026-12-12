@@ -148,10 +148,24 @@ def listings(*rows: dict) -> Callable[[Contract], List[ContractDetails]]:
 # ASXCEN and ARCAEDGE are venues beside SEHK, IBIS, ASX and ARCA; the security
 # types IOPT and CONTFUT end in OPT and FUT. The conIds begin with one another
 # as text, and three of them are also the number a ticker above spells.
+#
+# Three shapes are in the ticker pool on purpose, and a test pins that they
+# stay (tests/test_catalogue_row_identity.py, "the near pool holds ..."):
+#   - a ticker of two words whose FIRST WORD is no ticker of the pool: `BRK`
+#     beside BRK A / BRK B says nothing about which class is meant;
+#   - one whose first word IS another instrument: JPM PRC is a preferred share
+#     of the company whose common stock is JPM;
+#   - a proper prefix of FOUR or more characters: GOOG is a listing of its own
+#     and four of GOOGL's five characters (a warrant or a unit beside its
+#     common stock has the same shape), and JPM P / JPM PR are five and six
+#     characters of JPM PRC and no ticker at all.
+# Without them the longest proper prefix any test could ask was three
+# characters, and a lookup that reads a text of four or more characters as
+# "starts with", or a first word as the ticker, passed everything.
 # ---------------------------------------------------------------------------
 
 NEAR_TICKERS = ('A', 'AA', 'AAP', 'AAPL', 'PL', 'BH', 'BHP', 'HP', 'BRK A', 'BRK B',
-                '1', '11', '113', '1113', '13', '439', '4391')
+                '1', '11', '113', '1113', '13', '439', '4391', 'GOOG', 'GOOGL', 'JPM', 'JPM PRC')
 NEAR_VENUES = ('TSE', 'TSEJ', 'SEHK', 'SEHKNTL', 'IBIS', 'IBIS2', 'ASX', 'ASXCEN', 'ARCA', 'ARCAEDGE', 'SMART')
 NEAR_TYPES = ('STK', 'OPT', 'IOPT', 'FUT', 'CONTFUT')
 NEAR_CONIDS = (439, 4391, 43910, 1113, 11130, 403681, 4036812, 12822198, 128221987)
@@ -189,6 +203,63 @@ def as_numbers(texts: Iterable[str]) -> List[int]:
     """The texts that spell a positive number as IB writes a conId (digits, no leading zero),
     as ints: ``as_numbers(near_parts('4391'))`` are the conIds whose digits are part of 4391's."""
     return sorted({int(text) for text in texts if text.isdigit() and not text.startswith('0')})
+
+
+def proper_prefixes(text: str, at_least: int = 1) -> List[str]:
+    """The proper prefixes of ``text`` that have ``at_least`` that many characters, shortest
+    first - some of its ``near_parts``, so none with space at its end: `GOOG` of GOOGL from
+    four characters on, `JPM P` and `JPM PR` of JPM PRC from five."""
+    return [text[:size] for size in range(at_least, len(text)) if text[:size] == text[:size].strip()]
+
+
+def first_word(text: str) -> Optional[str]:
+    """The first word of a ticker of several words (`BRK` of BRK B, `JPM` of JPM PRC); None for
+    a ticker of one word."""
+    return text.split(' ')[0] if ' ' in text else None
+
+
+def every_part(name) -> list:
+    """Every proper part of a ticker, as texts, or of a conId, as ints."""
+    return near_parts(name) if type(name) is str else as_numbers(near_parts(str(name)))
+
+
+# Which near miss a generated question is, is a draw - and one draw among a ticker's parts asked
+# for the first word of `BRK B` in fewer than half the runs. So besides its drawn questions a
+# generated property asks EVERY proper part of every name it stores (the shape EVERY_PART), and
+# reports as Hypothesis events the two kinds of part a lookup can get wrong at any length:
+EVERY_PART = 'every proper part of a stored ticker or conId'
+FIRST_WORD = 'the first word of a stored ticker of two words, itself not stored'
+LONG_PREFIX = 'four or more characters that a stored ticker starts with, themselves not stored'
+
+
+def kinds_of_part(text: str, tickers: Iterable[str]) -> List[str]:
+    """Which of the two counted kinds ``text`` is among the ``tickers`` stored: FIRST_WORD
+    (`BRK` beside BRK B), LONG_PREFIX (`GOOG` beside GOOGL, `JPM P` beside JPM PRC), both or
+    neither - and neither when the text is itself one of the tickers stored: a whole ticker
+    is not a part of another."""
+    tickers = set(tickers)
+    if text in tickers:
+        return []
+    return ([FIRST_WORD] if any(first_word(ticker) == text for ticker in tickers) else []) + (
+        [LONG_PREFIX] if any(text in proper_prefixes(ticker, at_least=4) for ticker in tickers) else [])
+
+
+def near_pool() -> List[dict]:
+    """The WHOLE ticker pool as stocks - one instrument per ticker of ``NEAR_TICKERS``, as row
+    specs - for sweeps that draw nothing: every text near every ticker of the pool, the same
+    in every run, so that what such a sweep catches does not depend on a draw.
+
+    The first nine rows carry the conIds of ``NEAR_CONIDS``: three numbers that are tickers
+    of the pool (439, 4391, 1113) are the conIds of OTHER rows of it, and those conIds begin
+    with one another. The listings are of four kinds (two US venues behind SMART, Hong Kong
+    direct, Tokyo)."""
+    venues = (dict(exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE'),
+              dict(exchange='SMART', primary='NASDAQ', currency='USD', valid='SMART,NASDAQ'),
+              dict(exchange='SEHK', primary='SEHK', currency='HKD', valid='SEHK'),
+              dict(exchange='TSEJ', primary='TSEJ', currency='JPY', valid='TSEJ,SMART'))
+    con_ids = NEAR_CONIDS + tuple(53000017 + 7919 * index for index in range(len(NEAR_TICKERS) - len(NEAR_CONIDS)))
+    return [dict(con_id=con_id, symbol=symbol, **venues[index % len(venues)])
+            for index, (con_id, symbol) in enumerate(zip(con_ids, NEAR_TICKERS))]
 
 
 @st.composite
@@ -332,7 +403,7 @@ def catalogue_config(monkeypatch, db_path: str, **extra) -> dict:
     return config
 
 
-def run_cli(sdk, capsys, *argv) -> str:
+def run_cli(sdk, capsys, *argv, parser=None) -> str:
     """Run one command as ``mmr <argv>`` dispatches it (the real parser, the real dispatch) and
     return what the COMMAND printed on stdout, whitespace-normalised.
 
@@ -341,10 +412,14 @@ def run_cli(sdk, capsys, *argv) -> str:
     in a DEBUG line. The width is fixed so a table cell is never cut. The CLI's two process
     globals (JSON mode, the exit code a one-shot process would return) are put back, so a test
     that runs later in the same process does not inherit this command's.
+
+    ``parser``: a parser ``mmr_cli.build_parser()`` built earlier, for a test that runs some
+    hundred commands - building the real parser is most of what one command costs here. By
+    default a new one is built for the command, as a one-shot process does.
     """
     from trader import mmr_cli
     capsys.readouterr()
-    args = mmr_cli.build_parser().parse_args(list(argv))
+    args = (parser or mmr_cli.build_parser()).parse_args(list(argv))
     columns = os.environ.get('COLUMNS')
     os.environ['COLUMNS'] = '240'
     was_disabled = logging.root.manager.disable
