@@ -29,6 +29,8 @@ WHAT IS PINNED
      An entry opens unless it reduces the position of its OWN instrument: one
      that adds to it (a BUY while long, a SELL while short) opens, at the server
      as at propose.
+     Where a MARKET entry is judged against a quote (at propose), every leg it
+     has is: both legs of a bracket as the one of a lone stop.
 
 Until 2026-12-10 section A had eight examples (every ``>=`` could be made
 strict, and the SELL inverted-bracket and trailing-amount rules deleted),
@@ -1279,6 +1281,275 @@ def test_propose_judges_a_market_entry_against_the_last_trade_else_the_midpoint(
             with pytest.raises(ValueError):
                 sdk.propose(side, spec)
             assert sdk.stored() == [], why
+    finally:
+        stack.close()
+
+
+# ---- a MARKET entry with a BRACKET, at propose -------------------------------------------
+#
+# `propose X BUY --market --bracket TARGET STOP` is the documented form, and propose is the
+# one place where the legs of a MARKET entry are judged against the market at all today (the
+# server does not: BUG-44, at the end). Every MARKET proposal above this line that meets a
+# quote carries a LONE STOP; the one MARKET bracket is inverted and meets no quote. So the
+# quote could reach the judgement for a lone stop only - `reference_price=_reference if
+# spec.exit_type == 'STOP_LOSS' else None` - and a bracket with its stop above the market, or
+# its target below it, was stored with every test green (review of 2026-12-12).
+
+_MARKET_BRACKET = {'order_type': 'MARKET', 'exit_type': 'BRACKET'}
+
+_BRACKET_AGAINST_THE_QUOTE = [
+    # (id, quote, side, target, stop, is it stored?, why).  QUOTE is 9.98 / 10.02, last 10.00.
+    # One leg through the market and the other where it belongs; never inverted, so that it is
+    # the QUOTE that refuses each of them - and the same bracket around the market is stored.
+    ('buy-stop-through-the-market', QUOTE, 'BUY', 60.0, 50.0, False, 'a stop above the market fires on fill'),
+    ('buy-target-through-the-market', QUOTE, 'BUY', 9.0, 8.0, False, 'a target below the market fills at once'),
+    ('sell-stop-through-the-market', QUOTE, 'SELL', 5.0, 6.0, False, 'a stop below the market fires on fill'),
+    ('sell-target-through-the-market', QUOTE, 'SELL', 12.0, 13.0, False, 'a target above the market fills at once'),
+    ('buy-around-the-market', QUOTE, 'BUY', 12.5, 8.25, True, 'each leg on its own side'),
+    ('sell-around-the-market', QUOTE, 'SELL', 7.5, 11.75, True, 'each leg on its own side'),
+    # AT the market is through it
+    ('buy-stop-at-the-last', QUOTE, 'BUY', 12.5, 10.0, False, 'the stop is AT the last trade'),
+    ('buy-target-at-the-last', QUOTE, 'BUY', 10.0, 8.25, False, 'the target is AT the last trade'),
+    ('sell-stop-at-the-last', QUOTE, 'SELL', 7.5, 10.0, False, 'the stop is AT the last trade'),
+    ('sell-target-at-the-last', QUOTE, 'SELL', 10.0, 11.75, False, 'the target is AT the last trade'),
+    # Which price "the market" is, for a bracket as for a lone stop: the last trade, whatever
+    # the bid and the ask say.  SKEWED is 9.96 / 10.02, last 10.00, midpoint 9.99.
+    ('buy-stop-between-midpoint-and-last', SKEWED, 'BUY', 12.5, 9.995, True,
+     'below the last trade: not reached, although it is above the bid and above the midpoint'),
+    ('buy-stop-between-last-and-ask', SKEWED, 'BUY', 12.5, 10.01, False,
+     'the last trade is through the stop, although it is below the ask'),
+    ('buy-target-between-last-and-ask', SKEWED, 'BUY', 10.01, 8.25, True,
+     'above the last trade: not reached, although it is below the ask'),
+    ('buy-target-between-midpoint-and-last', SKEWED, 'BUY', 9.995, 8.25, False,
+     'the last trade is through the target, although it is above the bid and above the midpoint'),
+    ('sell-stop-between-last-and-ask', SKEWED, 'SELL', 7.5, 10.01, True,
+     'above the last trade: not reached, although it is below the ask'),
+    ('sell-stop-between-midpoint-and-last', SKEWED, 'SELL', 7.5, 9.995, False,
+     'the last trade is through the stop, although it is above the bid and above the midpoint'),
+    ('sell-target-between-midpoint-and-last', SKEWED, 'SELL', 9.995, 11.75, True,
+     'below the last trade: not reached, although it is above the bid and above the midpoint'),
+    ('sell-target-between-last-and-ask', SKEWED, 'SELL', 10.01, 11.75, False,
+     'the last trade is through the target, although it is below the ask'),
+    # no last trade: the midpoint (9.99) of a two-sided quote stands in
+    ('no-last-buy-stop-below-the-midpoint', NO_LAST, 'BUY', 12.5, 9.98, True,
+     'below the midpoint, although above the bid'),
+    ('no-last-buy-stop-through-the-midpoint', NO_LAST, 'BUY', 12.5, 10.0, False,
+     'through the midpoint, although below the ask'),
+    ('no-last-sell-target-below-the-midpoint', NO_LAST, 'SELL', 9.98, 11.75, True,
+     'below the midpoint, although above the bid'),
+    ('no-last-sell-target-through-the-midpoint', NO_LAST, 'SELL', 10.0, 11.75, False,
+     'through the midpoint, although below the ask'),
+    # nothing to judge against: unknown is never treated as wrong (the first four rows again)
+    ('no-quote-buy-stop', {}, 'BUY', 60.0, 50.0, True, 'no quote: nothing to judge against'),
+    ('bid-only-buy-target', {'bid': 9.96}, 'BUY', 9.0, 8.0, True, 'one side of the book is not a price'),
+    ('ask-only-sell-stop', {'ask': 10.02}, 'SELL', 5.0, 6.0, True, 'one side of the book is not a price'),
+    ('minus-one-is-none-sell-target', {'last': -1, 'bid': -1, 'ask': 10.02}, 'SELL', 12.0, 13.0, True,
+     "the broker's -1 is 'none', not a price"),
+]
+
+
+def _refusal(propose):
+    """Why a proposal was refused (the ``ValueError`` propose raises), or None: it was stored."""
+    try:
+        propose()
+    except ValueError as refusal:
+        return refusal
+    return None
+
+
+def _brackets(proposals):
+    return [(p.action, p.execution.take_profit_price, p.execution.stop_loss_price) for p in proposals]
+
+
+@pytest.mark.parametrize('quote, side, target, stop, stored, why', [case[1:] for case in _BRACKET_AGAINST_THE_QUOTE],
+                         ids=[case[0] for case in _BRACKET_AGAINST_THE_QUOTE])
+def test_propose_judges_both_legs_of_a_market_bracket_against_the_quote(
+        tmp_path, quote, side, target, stop, stored, why):
+    stack = staged_stack(tmp_path)                 # flat: every entry opens
+    try:
+        sdk = _Sdk(stack, tmp_path, quote)
+        spec = {**_MARKET_BRACKET, 'take_profit_price': target, 'stop_loss_price': stop}
+        refusal = _refusal(lambda: sdk.propose(side, spec))
+        assert (refusal is None) == stored, (why, refusal)
+        assert _brackets(sdk.stored()) == ([(side, target, stop)] if stored else []), why
+    finally:
+        stack.close()
+
+
+def _the_market(quote):
+    """The spec's own statement of the price a MARKET entry is judged against at propose: the
+    last trade when the quote has one, else the midpoint of a two-sided quote, else nothing."""
+    def a_price(value):
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value) and value > 0)
+
+    if a_price(quote.get('last')):
+        return float(quote['last'])
+    if a_price(quote.get('bid')) and a_price(quote.get('ask')):
+        return (quote['bid'] + quote['ask']) / 2.0
+    return None
+
+
+_NEAR_TEN = st.integers(min_value=980, max_value=1020).map(lambda cents: cents / 100.0)     # 9.80 .. 10.20, in cents
+_NOT_A_PRICE = st.sampled_from([None, 0, -1, float('nan'), float('inf'), True, '10'])
+_BOOKS = ['a-last-trade', 'no-last-trade', 'nothing-to-judge-against']
+
+
+@st.composite
+def _a_quote(draw, book):
+    """A quote of the given kind, as a snapshot answers: fields absent, 'none' or prices."""
+    quote = {}
+
+    def maybe(field, values):
+        if draw(st.booleans()):
+            quote[field] = draw(values)
+
+    if book == 'a-last-trade':
+        quote['last'] = draw(_NEAR_TEN)                     # anywhere, also outside the bid and the ask
+        maybe('bid', st.one_of(_NEAR_TEN, _NOT_A_PRICE))
+        maybe('ask', st.one_of(_NEAR_TEN, _NOT_A_PRICE))
+    elif book == 'no-last-trade':
+        maybe('last', _NOT_A_PRICE)
+        quote['bid'], quote['ask'] = sorted([draw(_NEAR_TEN), draw(_NEAR_TEN)])
+    else:
+        maybe('last', _NOT_A_PRICE)
+        one_side = draw(st.sampled_from(['bid', 'ask', 'neither']))
+        maybe('bid', _NEAR_TEN if one_side == 'bid' else _NOT_A_PRICE)
+        maybe('ask', _NEAR_TEN if one_side == 'ask' else _NOT_A_PRICE)
+    return quote
+
+
+@pytest.mark.parametrize('side', ['BUY', 'SELL'])
+@pytest.mark.parametrize('book', _BOOKS)
+def test_propose_stores_a_market_bracket_exactly_when_the_market_is_strictly_between_its_legs(tmp_path, book, side):
+    """For ALL quotes of each kind and all pairs of legs, on both sides: a MARKET bracket is
+    stored exactly when its stop is strictly on the losing side of the market and its target
+    strictly on the winning side - the market being the last trade, else the midpoint - and,
+    when there is no market to judge against, exactly when it is not inverted. The side and
+    the kind of quote are the test's parameters and not draws: a kind that is drawn is
+    sometimes not drawn at all (sixty examples of the request strategy in
+    tests/test_leg_construction.py never chose a given one of its five times in force in
+    about one run in twenty-five, measured 2026-12-13)."""
+    stack = staged_stack(tmp_path)                 # flat: every entry opens
+    try:
+        sdk = _Sdk(stack, tmp_path, {})
+        store = sdk.mmr._proposal_store()
+        long_entry = side == 'BUY'
+        answers = {'stored': 0, 'refused': 0}
+
+        def judge(quote, target, stop):
+            market = _the_market(quote)
+            assert (market is None) == (book == 'nothing-to-judge-against')        # the generator, checked
+            low, high = (stop, target) if long_entry else (target, stop)
+            around = low < high if market is None else low < market < high
+            sdk.quote = quote
+            refusal = _refusal(lambda: sdk.propose(
+                side, {**_MARKET_BRACKET, 'take_profit_price': target, 'stop_loss_price': stop}))
+            stored = sdk.stored()
+            for proposal in stored:                             # the next example starts from an empty store,
+                store.delete(proposal.id, force=True)           # whatever this one did
+            assert (refusal is None) == around, (market, refusal)
+            assert _brackets(stored) == ([(side, target, stop)] if around else [])
+            answers['stored' if around else 'refused'] += 1
+
+        # one bracket around the market and the same two prices the other way round, so that
+        # neither answer rests on what the draws happen to be
+        quote = {'a-last-trade': SKEWED, 'no-last-trade': NO_LAST, 'nothing-to-judge-against': {}}[book]
+        winning, losing = (10.2, 9.8) if long_entry else (9.8, 10.2)
+        judge(quote, target=winning, stop=losing)
+        judge(quote, target=losing, stop=winning)
+        assert answers == {'stored': 1, 'refused': 1}
+
+        settings(max_examples=30, deadline=None, suppress_health_check=[HealthCheck.too_slow])(
+            given(quote=_a_quote(book), target=_NEAR_TEN, stop=_NEAR_TEN)(judge))()
+    finally:
+        stack.close()
+
+
+@pytest.mark.parametrize('answer', [ConnectionError('trader_service is not running'), TimeoutError('no answer'), None],
+                         ids=['the-service-does-not-answer', 'the-request-times-out', 'the-answer-is-nothing'])
+@pytest.mark.parametrize('spec', [
+    WRONG_SIDE_MARKET, {**_MARKET_BRACKET, 'take_profit_price': 60.0, 'stop_loss_price': 50.0},
+], ids=['a-lone-stop', 'a-bracket'])
+def test_propose_stores_a_market_entry_when_no_quote_can_be_had(tmp_path, spec, answer):
+    """propose needs no service. With the quote source down - no answer, a timeout, nothing -
+    there is no market to judge a MARKET entry against, and "unknown is never treated as
+    wrong": its legs are not refused over a price nobody has, and the request for the quote
+    failing is not the proposal failing. (Where such a proposal should be judged again is the
+    server, which does not do it today: BUG-44.) What needs no price is refused as ever."""
+    stack = staged_stack(tmp_path)                 # flat: every entry opens
+    try:
+        sdk = _Sdk(stack, tmp_path, QUOTE)
+
+        def no_quote(symbol, **kwargs):
+            if answer is None:
+                return None
+            raise answer
+
+        sdk.mmr.snapshot = no_quote
+        try:
+            sdk.propose('BUY', spec)
+            failure = None
+        except Exception as error:                 # whatever it was, the proposal was not made
+            failure = error
+        assert failure is None
+        assert [(p.action, p.execution.stop_loss_price) for p in sdk.stored()] == [('BUY', 50.0)]
+        inverted = {**_MARKET_BRACKET, 'take_profit_price': 8.0, 'stop_loss_price': 12.0}
+        assert _refusal(lambda: sdk.propose('BUY', inverted)) is not None
+        assert len(sdk.stored()) == 1
+    finally:
+        stack.close()
+
+
+def test_a_market_proposal_that_was_sized_for_it_is_judged_against_the_same_quote(tmp_path, monkeypatch):
+    """`propose X BUY --market --stop-loss S` with no quantity and no amount: the position
+    sizer chooses the size, and it reads the quote to do so. That quote is the one the legs
+    are judged against - a proposal is not exempt because its snapshot had already been
+    fetched. (Every proposal above this line states its quantity, so it takes the other
+    branch: the quote could be read in that branch alone with every test green.)"""
+    from trader import sdk as sdk_module
+    from trader.trading.position_sizing import PositionSizingConfig
+
+    # the two loaders that would read the operator's ~/.config/mmr
+    monkeypatch.setattr(PositionSizingConfig, 'load', staticmethod(lambda path=None: PositionSizingConfig()))
+    monkeypatch.setattr(sdk_module, '_gate_daily_loss_limit', lambda: None)
+    stack = staged_stack(tmp_path)                 # flat: every entry opens
+    try:
+        sdk = _Sdk(stack, tmp_path, QUOTE)
+
+        def propose(side, spec):
+            return sdk.mmr.propose('AUDIT', side, execution=ExecutionSpec.from_dict(dict(spec)), confidence=0.7,
+                                   metadata={'con_id': audit().conId, 'strategy': OWNER})
+
+        for side, spec in (('BUY', WRONG_SIDE_MARKET),
+                           ('BUY', {**_MARKET_BRACKET, 'take_profit_price': 9.0, 'stop_loss_price': 8.0}),
+                           ('SELL', {**_MARKET_BRACKET, 'take_profit_price': 5.0, 'stop_loss_price': 6.0})):
+            assert _refusal(lambda: propose(side, spec)) is not None, (side, spec)
+        assert sdk.stored() == []
+
+        assert _refusal(lambda: propose('BUY', RIGHT_SIDE_MARKET)) is None      # the control: only the leg was wrong
+        (stored,) = sdk.stored()
+        assert stored.execution.stop_loss_price == RIGHT_SIDE_MARKET['stop_loss_price']
+        # ... and it did go by way of the sizer: no quantity was asked for, a sizing result came back
+        assert stored.quantity is None and stored.metadata.get('sizing_result')
+    finally:
+        stack.close()
+
+
+def test_a_market_bracket_that_propose_accepts_is_placed_by_the_server_with_both_legs(tmp_path):
+    """The documented form through both doors: stored by propose, then placed by the server
+    as the entry, its take-profit and its stop."""
+    stack = staged_stack(tmp_path, gate=True)
+    try:
+        sdk = _Sdk(stack, tmp_path, QUOTE)
+        around = {**_MARKET_BRACKET, 'take_profit_price': 7.5, 'stop_loss_price': 11.75}
+        assert _refusal(lambda: sdk.propose('SELL', around)) is None
+        (stored,) = sdk.stored()
+        result = asyncio.run(stack.api.place_expressive_order(
+            audit(), stored.action, stored.quantity, stored.execution.to_dict(), algo_name=OWNER))
+        assert result.is_success(), result.error
+        assert [(s.order_type, s.action, s.limit_price, s.aux_price) for s in stack.broker.sent] == [
+            ('MKT', 'SELL', None, None), ('LMT', 'BUY', 7.5, None), ('STP', 'BUY', None, 11.75)]
     finally:
         stack.close()
 
