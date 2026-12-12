@@ -624,6 +624,12 @@ def test_a_reduction_is_placed_through_every_door_whatever_the_gates_say(door, i
 # whether the order reduces the position before the amount has been given a size, and
 # refuses it - a close among them (`mmr sell AUDIT --amount 1015` against 500 held sends
 # nothing). Reported to the owner, not pinned either way.
+#
+# That last sentence was the package's, and is no longer so. Section D still sends quantities
+# only; but the follow-up pinned the amount in section F, for the outage that lasts and for the
+# journal that fails once alike: nothing of such an amount opens (asserted), and the close that
+# is refused today is stated as it should be - placed - under the strict expected-failure marker
+# NEW-WP-05-1, with the control beside it that makes it a defect and not a policy.
 
 async def _journal_fails_once(trader, contract):
     """The durable intent journal fails when the next order claims its intent, and answers
