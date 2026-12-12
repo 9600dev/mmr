@@ -17,10 +17,12 @@ is "no time passed", not "under some number of milliseconds".
 """
 import asyncio
 import datetime as dt
+import math
 
 import pytest
 
 from snapshot_path_harness import OUT_MKT_DATA, Wire, now, run_virtual, stock
+from trader.common.ib_compat import new_ticker
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.objects import TickList
 from trader.trading.trading_runtime import Trader
@@ -329,6 +331,85 @@ def test_a_request_for_generic_ticks_is_never_answered_from_the_live_ticker_with
     assert elapsed > 0.0, 'answered from the live Ticker at once, as if the generic tick had been asked for'
     assert [message for message in sent if message[0] != 'type'] == []
     assert wire.stream_is_live(AAPL) and wire.cancels() == []
+
+
+# --------------------------------------------------------------------------- what a quote holds beside its quote
+# A Ticker carries more than bid, ask, last and close. What the rest holds is what an order path finds if it reaches
+# past the quote, and tests/invariants/test_no_quote_is_not_a_price.py sends its orders on Tickers that hold exactly
+# these things: nothing; the instrument's minimum tick; IBKR's -1 in the previous quote. Each is shown here as
+# ib_async itself leaves it, from the messages IBKR sends.
+OTHER_PRICES = ('prevBid', 'prevAsk', 'prevLast', 'open', 'high', 'low', 'vwap', 'markPrice')
+
+
+def test_a_quote_holds_the_minimum_tick_ibkr_states_for_the_request_and_no_other_price():
+    """IBKR opens its answer to a market-data request with the instrument's
+    minimum tick - a small positive number that is no price. The quote that
+    comes back carries it; and of the other prices a Ticker has room for it
+    carries none: the previous quote needs a second tick on that side, the
+    day's range was not sent, and the vwap and the mark price ride generic
+    ticks the quote path does not ask for."""
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        await asyncio.sleep(0.05)
+        req_id = wire.request_id(MSFT.conId)
+        wire.request_params(req_id, '0.01')
+        wire.quote(req_id, bid=410.10, ask=410.30, last=410.25, close=407.80, volume=5_400.0)
+        return wire, req_id, await pending
+
+    wire, req_id, ticker = run_virtual(main)
+    assert wire.sent() == [('type', 1), ('request', req_id, MSFT.conId, True, '')], 'a snapshot, and no generic tick'
+    assert (ticker.bid, ticker.ask, ticker.last, ticker.close) == (410.10, 410.30, 410.25, 407.80)
+    assert ticker.minTick == 0.01
+    assert 0 < ticker.minTick < min(ticker.bid, ticker.ask, ticker.last, ticker.close), 'positive, and below the quote'
+    unset = {name: getattr(ticker, name) for name in OTHER_PRICES}
+    assert all(math.isnan(value) for value in unset.values()), f'a price beside the quote: {unset}'
+
+
+def test_without_ibkrs_word_on_it_a_quote_has_no_minimum_tick():
+    """The other half: the tick is there because IBKR sent it. A quote that
+    was never told has none - and neither has the empty Ticker the direct
+    order path puts in place of a request that failed (``new_ticker``)."""
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        _, ticker = await _answered(wire, pending, MSFT.conId)
+        return ticker
+
+    assert math.isnan(run_virtual(main).minTick)
+    assert math.isnan(new_ticker(MSFT).minTick)
+
+
+def test_a_side_that_comes_in_after_no_quote_has_ibkrs_minus_one_as_its_previous_quote():
+    """After the close a stream's book is "no quote": a price of -1 with a
+    size of 0, on both sides. ib_async moves a side's value to its previous
+    quote when the next tick for that side arrives - whatever the value was.
+    So the previous quote is -1 once "no quote" has been said twice, and it
+    still is when the book comes back: a real bid and ask beside -1."""
+    async def main():
+        wire = Wire()
+        stream = wire.open_stream(AAPL)
+        wire.request_params(stream, '0.01')
+        live = wire.ib.ticker(AAPL)
+
+        def book():
+            return live.bid, live.ask, live.prevBid, live.prevAsk
+
+        wire.quote(stream, bid=-1, ask=-1, last=348.56, close=349.46, volume=59_854.0)
+        said_once = book()
+        wire.quote(stream, bid=-1, ask=-1)
+        said_twice = book()
+        wire.quote(stream, bid=348.43, ask=348.55)
+        back = book()
+        return live, said_once, said_twice, back, await wire.rx.get_snapshot(AAPL)
+
+    live, said_once, said_twice, back, answer = run_virtual(main)
+    assert said_once[:2] == (-1, -1) and all(math.isnan(previous) for previous in said_once[2:])
+    assert said_twice == (-1, -1, -1, -1)
+    assert back == (348.43, 348.55, -1, -1)
+    # ... and that Ticker is what a quote for the instrument hands to an order path
+    assert answer is live and (answer.prevBid, answer.prevAsk, answer.minTick) == (-1, -1, 0.01)
+    assert all(math.isnan(getattr(answer, name)) for name in ('vwap', 'markPrice')), 'nobody asked for either'
 
 
 # --------------------------------------------------------------------------- owner decision 14, as the code stands

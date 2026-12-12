@@ -8,7 +8,8 @@ wrapper, request ids and stream registry are the real ones (made API-ready by
 frame the client writes is kept and decoded, so a test reads what IBKR would
 have been sent: the protobuf ``MarketDataRequest`` with its snapshot flag and
 its regulatory-snapshot flag, the cancel, the market-data type. Inbound,
-ticks, market-data types, halts and errors are protobuf frames pushed through
+ticks, market-data types, halts, the parameters IBKR states for a request (its
+minimum tick) and errors are protobuf frames pushed through
 ``Client._onSocketHasData`` - the function the socket calls - so a Ticker is
 filled by ib_async's own code and an error reaches ``IBAIORx`` the way it does
 in production.
@@ -41,6 +42,7 @@ from trader.listeners.ibreactive import IBAIORx
 # IBKR's ids for the messages of this slice.
 OUT_MKT_DATA, OUT_CANCEL_MKT_DATA, OUT_MARKET_DATA_TYPE = 1, 2, 59
 IN_TICK_PRICE, IN_TICK_SIZE, IN_ERROR, IN_TICK_GENERIC, IN_SNAPSHOT_END, IN_MARKET_DATA_TYPE = 1, 2, 4, 45, 57, 58
+IN_TICK_REQ_PARAMS = 81
 # ... and of the account requests a connection makes when it is set up, with
 # the "that is all" message that answers each for an account with nothing in it.
 OUT_OPEN_ORDERS, OUT_EXECUTIONS, OUT_ALL_OPEN_ORDERS, OUT_POSITIONS, OUT_COMPLETED_ORDERS = 5, 7, 16, 61, 99
@@ -374,6 +376,12 @@ class Wire:
         from ib_async._pb import TickSnapshotEnd_pb2
         return proto_frame(IN_SNAPSHOT_END, TickSnapshotEnd_pb2.TickSnapshotEnd(reqId=req_id))
 
+    @staticmethod
+    def request_params_frame(req_id: int, min_tick: str, bbo_exchange: str = 'a60001', permissions: int = 3) -> bytes:
+        from ib_async._pb import TickReqParams_pb2
+        return proto_frame(IN_TICK_REQ_PARAMS, TickReqParams_pb2.TickReqParams(
+            reqId=req_id, minTick=min_tick, bboExchange=bbo_exchange, snapshotPermissions=permissions))
+
     def quote_frames(self, req_id: int, *, delayed: bool = False, **fields: float) -> list:
         """Frames for the named fields, as IBKR words them.
 
@@ -410,6 +418,12 @@ class Wire:
 
     def snapshot_end(self, req_id: int) -> None:
         self.receive(self.snapshot_end_frame(req_id))
+
+    def request_params(self, req_id: int, min_tick: str) -> None:
+        """What IBKR says about a market-data request before its ticks: the
+        instrument's minimum tick (a decimal string on the wire), with the
+        exchange map and the snapshot permissions."""
+        self.receive(self.request_params_frame(req_id, min_tick))
 
     # ------------------------------------------------------------------ streams
     def open_stream(self, contract: Contract, *, delayed: bool = False) -> int:
