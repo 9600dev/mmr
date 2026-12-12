@@ -552,6 +552,12 @@ async def test_the_approved_order_goes_out_with_the_key_the_tier_asks_for_and_wi
     if placed:
         assert result.is_success(), result.error
         assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')]
+        # ... and it is the approved order in every respect, whatever key came with it: the approved
+        # price and time in force, under the approved owner's name, claimed under the approved key
+        order = trader.placed[0].order
+        assert (float(order.lmtPrice), order.tif) == (10.5, 'GTC')
+        assert order.orderRef == f'orb_audit|mmr:proposal:{pid}'
+        assert result.client_intent_id == f'proposal:{pid}'
     else:
         assert not result.is_success() and _nothing_reached_the_broker(trader), _sent(trader)
         # refused by the tier - the order IS the approved one, and the match said so
