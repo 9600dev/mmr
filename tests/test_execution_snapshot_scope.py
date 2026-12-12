@@ -39,8 +39,14 @@ Three layers:
 * the review harness's coordinated trader, for a TABLE: every combination of
   {open-orders read answered / timed out / failed} x {positions read ...} x
   {socket up / gone} x {account managed / not} x {history read / replayed now /
-  unreadable} x {no leg asked for / leg observed / leg missing} - 324 rows, each
-  compared with the rule written out below, not with the code;
+  unreadable / read and owed again: replayed now / read and owed again:
+  unreadable} x {no leg asked for / leg observed / leg missing} - 540 rows,
+  each compared with the rule written out below, not with the code. The last
+  two history states are the ones in which a replay that fails has something
+  to REVOKE: the history was read, the tracker has come to owe a replay
+  since, and the attempt to read it again fails (the production stack shows
+  the same with a gateway that does not answer:
+  tests/test_execution_replay_session.py);
 * the same harness for the one clause the real library cannot show apart
   (the socket is gone while the account list is still there).
 """
@@ -325,7 +331,18 @@ SECOND = Stock('SECOND', 'SMART', 'USD', conId=200)
 READ = {'answered': None, 'timed out': asyncio.TimeoutError(), 'failed': ConnectionError('socket down')}
 SOCKET = {'up': True, 'gone': False}
 MANAGED = {'managed': True, 'not managed': False}
-HISTORY = ['read', 'replayed now', 'unreadable']
+# What a snapshot can know of the broker's execution history, as (it was read
+# on this connection before, the tracker has come to owe a replay since, the
+# replay the snapshot then has to make gets its answers). In the first three
+# a failed replay finds the history unread already; in the last two it was
+# read, and the failure is what has to take that back.
+HISTORY = {
+    'read': (True, False, None),
+    'replayed now': (False, False, True),
+    'unreadable': (False, False, False),
+    'read, owed again, replayed now': (True, True, True),
+    'read, owed again, unreadable': (True, True, False),
+}
 LEG = ['no leg asked for', 'leg observed', 'leg missing']
 TABLE = list(itertools.product(READ, READ, SOCKET, MANAGED, HISTORY, LEG))
 
@@ -363,11 +380,14 @@ async def test_a_snapshot_is_complete_only_when_nothing_at_all_went_wrong(
             return_value=trader.own_positions + [Position(OTHER, _stock(), D(5000), D(10))])
         broker.isConnected = lambda: SOCKET[socket]
         broker.managedAccounts = lambda: [OWN, OTHER] if MANAGED[managed] else [OTHER]
-        if history != 'read':
+        was_read, owed_again, readable_now = HISTORY[history]
+        if not was_read:
             trader._execution_history_ready = False
+        if owed_again:
+            trader.order_tracker.begin_replay()         # as a lost observation leaves it: read, and a replay owed
+        if readable_now is not None:
             broker.reqCompletedOrdersAsync = AsyncMock(
-                side_effect=ConnectionError('history unavailable') if history == 'unreadable' else None,
-                return_value=[])
+                side_effect=None if readable_now else ConnectionError('history unavailable'), return_value=[])
             broker.reqExecutionsAsync = AsyncMock(return_value=[])
             broker.trades = lambda: []
         asked = {'no leg asked for': None, 'leg observed': [77], 'leg missing': [77, 404]}[leg]
@@ -376,7 +396,9 @@ async def test_a_snapshot_is_complete_only_when_nothing_at_all_went_wrong(
 
         # The rule, written out. Nothing below is read from the implementation.
         orders_read, positions_read = orders == 'answered', positions == 'answered'
-        up, ours, history_read = SOCKET[socket], MANAGED[managed], history != 'unreadable'
+        up, ours = SOCKET[socket], MANAGED[managed]
+        # A replay that failed leaves the history unread - whatever was read before it.
+        history_read = history not in ('unreadable', 'read, owed again, unreadable')
         assert snapshot['orders_complete'] is (orders_read and up)
         assert snapshot['positions_complete'] is (positions_read and up and ours)
         assert snapshot['executions_complete'] is history_read
