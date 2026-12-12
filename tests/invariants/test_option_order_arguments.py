@@ -74,6 +74,10 @@ tests/test_option_reply_envelope.py).
      The server's words reach the caller whole - an UNKNOWN answer keeps
      the word UNKNOWN - and an order that was placed is answered with the
      order the server placed.
+     A reply that never arrives is told neither as placed nor as never
+     sent whatever was ordered - at a limit as much as at market - and
+     whatever the call raised; the caller sees the error itself or an
+     answer that carries it, not a refusal in other words and not nothing.
   3. An order with no price instruction is refused before anything is asked
      or sent.
   4. When IB answers with more than one contract, nothing is ordered
@@ -97,6 +101,7 @@ from ib_async import Contract, Order, OrderStatus, Trade
 
 from non_stock_harness import OptionDesk, definition, sdk_over
 from trader.common.reactivex import SuccessFail
+from trader.messaging.clientserver import RPCError
 
 _SETTINGS = settings(max_examples=200, deadline=None)
 
@@ -502,6 +507,92 @@ def test_a_failure_the_server_gives_no_reason_for_is_not_told_as_placed(right, p
     assert told is not None, 'a failure the server gave no reason for was answered with nothing at all'
     assert not told.is_success(), 'a failure the server gave no reason for was told as placed'
     assert not told.not_submitted, 'a failure the server gave no reason for was told as provably unsent'
+
+
+# What a call whose reply never arrives can raise once the order has left:
+# the two timeouts the RPC client raises after a send, a link that drops, a
+# reply that cannot be decoded, and an error of the server's handler - which
+# the client raises again under its own type when it knows the type, and as
+# an RPCError when it does not.
+_LOST = {
+    'timeout': lambda: TimeoutError('RPC place_order_simple timed out after 30s; outcome UNKNOWN'),
+    'reply unavailable': lambda: TimeoutError(
+        'RPC place_order_simple: reply unavailable after submission; outcome UNKNOWN'),
+    'connection': lambda: ConnectionError('connection reset'),
+    'undecodable': lambda: RuntimeError('reply could not be decoded'),
+    'server error of a type the client does not know': lambda: RPCError(
+        'RPC error (TraderException): place_order_simple()', exc_type='TraderException'),
+    'server KeyError': lambda: KeyError('orderId'),
+    'server ValueError': lambda: ValueError('could not convert string to float'),
+    'socket error': lambda: OSError(57, 'Socket is not connected'),
+}
+
+
+def _a_lost_reply_is_told_as_neither(method, lost, quantity, price, symbol, expiry, strike, right, con_id):
+    """One order in one option that was handed over and never answered. The
+    caller sees the error itself (today) or an answer (the fix of BUG-73)."""
+    limit, market = price
+    error = _LOST[lost]()
+    desk = _NoReply([_row(con_id, symbol)], error)
+    told = seen = None
+    try:
+        told = getattr(sdk_over(desk), method)(symbol, expiry, strike, right, quantity,
+                                               limit_price=limit, market=market)
+    except Exception as raised:
+        seen = raised
+    order = (f'{SIDES[method]} {quantity} {symbol} {expiry} {strike}{right} (conId {con_id}) '
+             + ('at market' if market else f'at {limit}'))
+    assert len(desk.orders) == 1, f'{order}: the case is an order that did leave'
+    assert seen is not None or told is not None, (
+        f'{order}: nobody answered for it ({lost}) and the caller was told nothing at all')
+    if told is not None:
+        assert not told.is_success(), f'{order}: nobody answered for it ({lost}) and it was reported as placed'
+        assert not told.not_submitted, (
+            f'{order}: it did leave, nobody answered for it ({lost}) and it was reported as never sent')
+        assert told.exception is error or str(error) in str(told.error), (
+            f'{order}: nobody answered for it ({lost}) and the answer does not say what was lost - it reads as '
+            f'a refusal: {told.error!r}')
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@pytest.mark.parametrize('lost', ['timeout', 'connection', 'undecodable'])
+@pytest.mark.parametrize('order', [
+    dict(quantity=3, price=(2.5, False), symbol='AAPL', expiry='2026-03-20', strike=250.0, right='C', con_id=4242),
+    dict(quantity=7, price=(0.05, False), symbol='SPY', expiry='2026-06-19', strike=520.5, right='p', con_id=777),
+], ids=['the same call at 2.50', 'seven puts elsewhere at five cents'])
+def test_a_limit_order_whose_reply_never_arrived_is_not_reported_as_placed(order, lost, method):
+    """The case beside test_an_order_whose_reply_never_arrived_is_not_
+    reported_as_placed: the same option, the same size, the same three ways
+    of losing the reply - AT A LIMIT - and a second option. Run at market
+    only, that statement passed with a lost reply to a limit order told as
+    placed ("it is only resting")."""
+    _a_lost_reply_is_told_as_neither(method, lost, **order)
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@_SETTINGS
+@given(lost=st.sampled_from(sorted(_LOST)), quantity=_quantities, price=_prices, symbol=_symbols, expiry=_expiries,
+       strike=_strikes, right=_rights, con_id=_con_ids)
+def test_a_reply_that_never_arrived_is_not_told_as_placed_whatever_was_ordered(
+        method, lost, quantity, price, symbol, expiry, strike, right, con_id):
+    """HARM. A limit order whose reply was lost is as likely to be at the
+    broker as a market order - it may be resting there. "It is only a
+    limit", "it is only one contract", "it is a put" are no grounds for
+    telling the caller it was placed, and none for telling it that nothing
+    was sent; nor is the type of what the call raised."""
+    _a_lost_reply_is_told_as_neither(method, lost, quantity, price, symbol, expiry.isoformat(), strike, right,
+                                     con_id)
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@pytest.mark.parametrize('lost', sorted(_LOST))
+def test_a_lost_reply_is_told_as_neither_for_every_right_price_instruction_and_underlying(lost, method):
+    """Not left to the draw: each way of losing the reply, for every right
+    as a caller can give it, at market and at two limits, on three
+    underlyings."""
+    for n, (right, price, (symbol, _, _)) in enumerate(
+            itertools.product(_SWEPT_RIGHTS, _SWEPT_PRICES, _SWEPT_CONTRACTS)):
+        _a_lost_reply_is_told_as_neither(method, lost, price=price, symbol=symbol, right=right, **_numbers(n))
 
 
 _venues = st.sampled_from(['SMART', 'CBOE', 'ISE', 'PHLX'])
