@@ -357,12 +357,20 @@ STARTED_BY_TRADER_CONNECT = [
 ]
 UP_FOR = [pytest.param(datetime.timedelta(0), id='started a moment ago'),
           pytest.param(datetime.timedelta(hours=26), id='up since the day before')]
+# How the start itself went: let in at once - or refused five times running, which is what a stack that
+# comes up before its gateway meets. The wrapper's synchronous connect makes five tries of its own; when
+# the fifth is refused too, ``Trader.connect()`` ITSELF starts again (its own retry: a new wrapper, the
+# same configuration) and the sixth try gets in. A trader whose start needed that is an ordinary
+# production trader, and "this one came up the hard way" is one more thing a reconnect could go by.
+HOW_THE_START_WENT = [pytest.param(0, id='let in at once'),
+                      pytest.param(5, id='refused five times: Trader.connect() itself starts again')]
 
 
+@pytest.mark.parametrize('refused_at_the_start', HOW_THE_START_WENT)
 @pytest.mark.parametrize('up_for', UP_FOR)
 @pytest.mark.parametrize('mode, account, port, managed', STARTED_BY_TRADER_CONNECT)
 def test_a_trader_that_trader_connect_itself_started_is_the_same_client_when_its_reconnect_is_turned_away(
-        tmp_path, monkeypatch, mode, account, port, managed, up_for):
+        tmp_path, monkeypatch, mode, account, port, managed, up_for, refused_at_the_start):
     """The real start: ``Trader.connect()`` from a trader.yaml, with all it
     builds and leaves - the risk gate, the stores, the executioner, the
     servers (recorded), ``last_connect_time`` - on the real ``IBAIORx``. Only
@@ -379,8 +387,14 @@ def test_a_trader_that_trader_connect_itself_started_is_the_same_client_when_its
     account, with its orders.
 
     For a paper trader and a live one, each on a login that lists its
-    account third of four; and for one that connected a moment ago and one
-    whose records say it has been up since the day before."""
+    account third of four; for one that connected a moment ago and one
+    whose records say it has been up since the day before; and for one
+    whose start was let in at once and one whose start was refused five
+    times - so that the wrapper gave up and ``Trader.connect()`` itself
+    began again - before the sixth try got in: six synchronous calls then,
+    each of them as client 905 as well."""
+    waits = []
+    monkeypatch.setattr(backoff._sync, 'time', SimpleNamespace(sleep=waits.append))     # the retries' own sleeps
     stage = Stage(tmp_path, monkeypatch)
     try:
         stage.gateway.positions = ((managed[0], 265598, 'AAPL', '9000', 171.4), (managed[1], 4391, 'AMD', '-310', 160.02),
@@ -388,12 +402,16 @@ def test_a_trader_that_trader_connect_itself_started_is_the_same_client_when_its
         stage.shorten_runtime_sleeps()                      # the backoff's waits; nothing here is about their length
         connect, connect_async = IB.connect, IB.connectAsync        # the stage's: an IB object driven to API-ready
         made, to_come = [], collections.deque()
+        starts_refused = collections.deque(['refuse'] * refused_at_the_start)
 
         def asked_for(way, asked) -> tuple:
             return (way, asked['host'], asked['port'], asked['clientId'], asked['account'], asked['readonly'])
 
         def recorded_connect(ib, **asked):
             made.append(asked_for('connect', asked))
+            if starts_refused:
+                starts_refused.popleft()
+                raise ConnectionRefusedError(61, 'Connect call failed')
             return connect(ib, **asked)
 
         async def recorded_connect_async(ib, **asked):
@@ -414,7 +432,9 @@ def test_a_trader_that_trader_connect_itself_started_is_the_same_client_when_its
         trader.connect()
         assert stage.settle(lambda: _the_first_setup_is_done(trader)), 'the first setup did not finish'
         me = ('127.0.0.1', port, 905, account, False)
-        assert made == [('connect',) + me]
+        assert made == [('connect',) + me] * (refused_at_the_start + 1)
+        # (a wrapper makes five tries, so four waits: the fifth wait is Trader.connect()'s own, before it began again)
+        assert len(waits) == refused_at_the_start and not starts_refused
         # what only a real start leaves behind is all there - a reconnect may go by any of it
         assert isinstance(trader.last_connect_time, datetime.datetime) and trader.risk_gate is not None
         assert trader.executioner.trader is trader and stage.endpoint('RPCServer') is trader.zmq_rpc_server
@@ -429,7 +449,7 @@ def test_a_trader_that_trader_connect_itself_started_is_the_same_client_when_its
                             and not trader._reconnecting and _the_first_setup_is_done(trader), timeout=10.0), (
             f'the trader did not come back: {made}')
 
-        assert made == [('connect',) + me] + [('connectAsync',) + me] * 5
+        assert made == [('connect',) + me] * (refused_at_the_start + 1) + [('connectAsync',) + me] * 5
         assert not to_come and trader.client.ib is not first
         assert (trader.client.ib_server_address, trader.client.ib_server_port, trader.client.ib_client_id,
                 trader.client.ib_account, trader.client.read_only) == me
