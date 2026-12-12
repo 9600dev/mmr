@@ -25,7 +25,12 @@ and the tests hold the source to it five ways:
    - ``self.trader``, an alias of it, ``getattr(self, 'trader')``, the object
    handed to a helper of the module or reached through another method of the
    class - and a use that cannot be followed fails the suite instead of being
-   passed over (2b says which spellings are which). A name is followed only
+   passed over (2b says which spellings are which). Where the scan reads a
+   NAME - ``getattr``, the module's helper ``_routed``, the runner
+   ``asyncio.to_thread`` - the name is what the scan takes it for: a function
+   that binds one of those names itself, by any means, is refused; a helper
+   is only ever called and a runner's module only ever read; and what each
+   of them is at module level is pinned (2c). A name is followed only
    where it IS a name: the object, or any part of it, bound in the body of a
    class written inside an endpoint is an attribute of that class, reached
    as ``Holder.service``, and is refused where it is bound. A PART of the
@@ -69,6 +74,7 @@ import inspect
 import math
 import pathlib
 import re
+import symtable
 import tempfile
 
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
@@ -434,6 +440,100 @@ def _named_getattr(node: Optional[ast.AST]) -> Optional[Tuple[str, ast.AST, str]
 # Runners: ``runner(f, ...)`` calls ``f``, and its value is what ``f`` hands back.
 _CALLS_ITS_FIRST_ARGUMENT = frozenset({'asyncio.to_thread'})
 
+# -- what the two scans know BY NAME ----------------------------------------------------------
+# The source scan (this section) and the value scan (section 5) each give a meaning to a handful
+# of names without looking at what the name is bound to: ``getattr(x, 'name')`` is an attribute
+# read, ``asyncio.to_thread(f)`` calls ``f``, ``_routed(self.trader, contract)`` is the module's
+# helper of that name, ``list(positions)`` is a new list of the same elements. The lists are here,
+# before both scans, because the first thing the source scan does with them is to REFUSE an
+# endpoint in which one of these names is bound to something else (``_Endpoint._refuse_a_name_
+# read_by_name_that_is_bound_here``): the meaning a name is given holds only where the name is
+# the builtin, the standard library's module or the module's own function.
+_MUTATING_METHODS = frozenset({
+    'clear', 'pop', 'popitem', 'update', 'setdefault',                        # mappings
+    'append', 'extend', 'insert', 'remove', 'sort', 'reverse',                # sequences
+    'add', 'discard', 'difference_update', 'intersection_update', 'symmetric_difference_update',
+    'appendleft', 'extendleft', 'popleft', 'rotate',                          # deques
+})
+_WRITING_DUNDERS = frozenset({'__setattr__', '__delattr__', '__setitem__', '__delitem__',
+                              '__iadd__', '__ior__', '__iand__', '__isub__'})
+# Plain functions whose result IS (part of) what they were given, not a new value.
+_HANDS_BACK_ITS_ARGUMENT = frozenset({'getattr', 'vars', 'type', 'next', 'iter', 'reversed', 'enumerate',
+                                      'zip', 'filter', 'max', 'min', 'anext', 'aiter'})
+# Plain functions that build a NEW container out of the elements of their argument: the container
+# is the endpoint's own to change, what is in it is not. (``sum(lists, [])`` is one: a list of what
+# the lists held.)
+_COPIES_THE_ELEMENTS_OF_ITS_ARGUMENT = frozenset({'list', 'tuple', 'set', 'frozenset', 'sorted', 'dict', 'sum'})
+_COPIES_ITSELF = frozenset({'copy'})                         # ``rows.copy()``: another container of the same
+# Plain functions that call their first argument on each element of what follows: what they yield
+# is what that function hands back. (``filter`` calls its first argument too, and hands back the
+# elements themselves: it is in the list above.)
+_CALLS_ITS_FIRST_ARGUMENT_ON_EACH = frozenset({'map'})
+# Methods of a container that hand back what is in it ...
+_HANDS_BACK_AN_ELEMENT = frozenset({'pop', 'popitem', 'popleft', 'get', 'setdefault', 'values', 'items',
+                                    '__getitem__', '__next__'})
+# ... and those of them that hand back the DEFAULT they were given when there is no such element.
+_HANDS_BACK_ITS_DEFAULT = frozenset({'pop', 'get', 'setdefault'})
+# Methods that put something into a container UNDER an index or a key, which they are given first.
+_TAKES_A_KEY_FIRST = frozenset({'insert', 'setdefault', '__setitem__'})
+
+# The builtins either scan reads by name ...
+_BUILTINS_READ_BY_NAME = (frozenset({'getattr', 'hasattr', 'setattr', 'delattr'}) | _HANDS_BACK_ITS_ARGUMENT
+                          | _COPIES_THE_ELEMENTS_OF_ITS_ARGUMENT | _CALLS_ITS_FIRST_ARGUMENT_ON_EACH)
+# ... and the modules a runner is an attribute of. (The third kind of name is the module's own
+# helpers, which differ from one API module to the next: ``_Endpoint.helpers``.)
+_RUNNER_MODULES = frozenset(runner.split('.')[0] for runner in _CALLS_ITS_FIRST_ARGUMENT)
+
+
+def _is_dunder(name: str) -> bool:
+    """``__add__``, ``__iter__``: an operator or a protocol, called by its own name."""
+    return len(name) > 4 and name.startswith('__') and name.endswith('__')
+
+
+def _bound_names(target: Optional[ast.AST]) -> List[str]:
+    """Names a binding target introduces (``a``, ``a, b``, ``[a, *b]``); never an attribute or item store."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, ast.Starred):
+        return _bound_names(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for element in target.elts for name in _bound_names(element)]
+    return []
+
+
+def _stores(target: ast.AST) -> List[ast.AST]:
+    """The attribute and item stores inside an assignment or deletion target."""
+    if isinstance(target, (ast.Attribute, ast.Subscript)):
+        return [target]
+    if isinstance(target, ast.Starred):
+        return _stores(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [store for element in target.elts for store in _stores(element)]
+    return []
+
+
+def _bound_inside(function: ast.AST) -> Set[str]:
+    """Every name that is BOUND anywhere inside ``function`` - its own parameters, and whatever its
+    body, a function, a lambda, a comprehension or a class written in it binds.
+
+    Asked of Python's own symbol table, not of a list of the ways a name can be bound: an
+    assignment (plain, annotated, augmented, by unpacking), a ``def`` or a ``class``, a loop, a
+    ``with``, an ``except``, an import, a parameter, a walrus, a ``match``, a ``del``, a type
+    parameter - and a ``global`` declaration, which makes the name the module's from there on.
+    (A ``nonlocal`` one needs the name bound in a function around it, where it is found.)
+    """
+    top = symtable.symtable(ast.unparse(function), '<endpoint>', 'exec')
+    bound: Set[str] = set()
+    tables = list(top.get_children())
+    while tables:
+        table = tables.pop()
+        tables.extend(table.get_children())
+        for symbol in table.get_symbols():
+            if (symbol.is_assigned() or symbol.is_parameter() or symbol.is_imported()
+                    or symbol.is_declared_global()):
+                bound.add(symbol.get_name())
+    return bound
+
 # The parts of each service object that are PLAIN VALUES - text, a duration, a record of numbers -
 # and that an endpoint uses as one: compared, put in a reply, handed to a function. Every other
 # part (the book, the broker client, the executor, a bound method) may be read on, called, tested
@@ -477,6 +577,22 @@ class _Endpoint:
     write ``service = self.trader`` and reach an order door through
     ``service`` behind any condition the fixed arguments do not take, with
     every test green.
+
+    Three kinds of name are read BY NAME, without a look at what the name is
+    bound to: ``getattr`` / ``hasattr`` (and the builtins the value scan of
+    section 5 knows), the module's own helpers, and the module a runner is
+    an attribute of. ``_routed(self.trader, contract)`` is read as the
+    module's function of that name, ``asyncio.to_thread(part)`` as a call of
+    ``part``. The form of the scan before this one read them so with
+    ``class _routed:`` written one line above the call, or ``getattr`` bound
+    by a loop: the service object went to whatever that was, the module's
+    helper was read in its place, the row still matched and nothing was
+    refused. So a function that binds one of these names - anywhere inside
+    it, by any of the ways Python binds a name, which is asked of the symbol
+    table and not of a list - is refused. A helper is only ever CALLED and a
+    runner's module only ever READ (``asyncio.to_thread = ...`` leaves the
+    name alone and changes what it stands for; ``run = asyncio`` carries it
+    off under a name nothing reads).
 
     A plain alias is followed BY ITS NAME, wherever in the endpoint that name
     is read. That is only right for a name that is one: an assignment in the
@@ -535,6 +651,7 @@ class _Endpoint:
         self._active = active
         self._followed: Set[Tuple[str, str]] = set()
         self._bind_aliases()
+        self._refuse_a_name_read_by_name_that_is_bound_here()
         found: Set[str] = set()
         inner: Set[str] = set()
         for node in ast.walk(function):
@@ -619,6 +736,68 @@ class _Endpoint:
                 elif self.aliases[name] != path:
                     self._refuse(node, f'{name!r} stands for two different parts of the service object')
 
+    # -- the names both scans read by name ----------------------------------------------
+
+    def _read_by_name(self) -> Dict[str, str]:
+        """The names this scan and the value scan give a meaning to -> what each is taken for."""
+        taken_for = {name: 'the builtin of that name' for name in _BUILTINS_READ_BY_NAME}
+        taken_for.update({name: 'the standard library module a runner is read from' for name in _RUNNER_MODULES})
+        taken_for.update({name: 'the function of that name in the API module' for name in self.helpers})
+        return taken_for
+
+    def _refuse_a_name_read_by_name_that_is_bound_here(self) -> None:
+        """``_routed(self.trader, contract)`` is read as the module's helper, ``getattr(x, 'name')``
+        as an attribute read, ``asyncio.to_thread(f)`` as a call of ``f``, ``list(rows)`` as a new
+        list - BY THE NAME. The form of the scans before this one never asked whether the function
+        binds that name itself: with ``class _routed:`` written above the call (or the name bound
+        by a loop, an unpacking, a walrus, an import, a parameter), the service object was handed
+        to whatever that was, the module's helper was read in its place, and nothing was refused.
+        So a function that binds one of these names - anywhere inside it, by any means - is
+        refused; what the name is at MODULE level is pinned in 2c."""
+        try:
+            bound = _bound_inside(self.function)
+        except SyntaxError as unreadable:
+            self._refuse(None, f'this function does not compile ({unreadable.msg}): what it binds cannot be told')
+            return
+        taken_for = self._read_by_name()
+        for name in sorted(bound & set(taken_for)):
+            self._refuse(self._where_bound(name),
+                         f'{name!r} is bound inside this function, and the scans read that name as {taken_for[name]}')
+
+    def _where_bound(self, name: str) -> Optional[ast.AST]:
+        """A statement to show for the refusal above. What is bound was decided by the symbol table;
+        this only finds something to quote."""
+        for node in ast.walk(self.function):
+            if node is self.function:
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
+                return node
+            if isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load):
+                return self._parent.get(node, node)
+            if isinstance(node, ast.alias) and (node.asname or node.name).split('.')[0] == name:
+                return self._parent.get(node, node)
+            if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+                return node
+            if isinstance(node, ast.arg) and node.arg == name:
+                return self._parent.get(self._parent.get(node, node), node)     # the function it is a parameter of
+        return None
+
+    def _is_only_called(self, node: ast.AST) -> bool:
+        """``node`` names a helper of the module: is it called, and nothing else?"""
+        parent = self._parent.get(node)
+        return isinstance(parent, ast.Call) and parent.func is node
+
+    def _is_only_read_for_what_it_holds(self, node: ast.AST) -> bool:
+        """``node`` names a runner's module: is it read as ``module.name(...)``, or to name an
+        exception in an ``except`` - and nothing else?"""
+        parent = self._parent.get(node)
+        if not (isinstance(parent, ast.Attribute) and parent.value is node):
+            return False
+        use = self._parent.get(parent)
+        if isinstance(use, ast.Tuple):                                  # ``except (asyncio.TimeoutError, OSError):``
+            use = self._parent.get(use)
+        return (isinstance(use, ast.Call) and use.func is parent) or isinstance(use, ast.ExceptHandler)
+
     # -- reading one node ---------------------------------------------------------------
 
     def _refuse(self, node: Optional[ast.AST], why: str) -> None:
@@ -670,6 +849,19 @@ class _Endpoint:
                     self._refuse(parent, 'neither the service object nor a method of the API class')
             elif not (named_parent and named_parent[1] is node and named_parent[2] == self.root):
                 self._refuse(parent, '`self` is used as a value, so what is done to it cannot be followed')
+        # 4. a helper of the module, or the module a runner is read from, as anything but what the
+        #    scans read it as. Under another name (``run = asyncio``; ``route = _routed``) it is no
+        #    longer read by name, and with a store (``asyncio.to_thread = ...``,
+        #    ``_routed.__code__ = ...``) the name stays and what it stands for does not.
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id in self.helpers and not self._is_only_called(node):
+                self._refuse(self._parent.get(node, node),
+                             f'{node.id!r}, a function of the API module, is used as a value: the scans read a '
+                             f'call of that name as a call of that function')
+            elif node.id in _RUNNER_MODULES and not self._is_only_read_for_what_it_holds(node):
+                self._refuse(self._parent.get(node, node),
+                             f'{node.id!r}, the module a runner is read from, is used as a value or written to: '
+                             f'the scans read `{sorted(_CALLS_ITS_FIRST_ARGUMENT)[0]}(f)` as a call of `f`')
 
     def _can_be_followed(self, node: ast.AST, found: Set[str]) -> bool:
         """``node`` is the service object itself: is what happens to it here something the scan reads?"""
@@ -1045,6 +1237,39 @@ _REFUSED = [
     "for door in (self.trader.cancel_all,):\n    door.__self__.place_order_simple()",
     "doors = [self.trader.cancel_all]\ndoors[0]()",
     "class Holder:\n    def go(me, door=self.trader.cancel_all):\n        return door()\nreturn Holder().go()",
+    # A name the scans READ BY NAME, bound by the function itself: `getattr(x, 'name')` is then no attribute read,
+    # and `asyncio.to_thread(part)` no call of `part`. The first three passed every test (the object, or a part of
+    # it, handed to whatever the name had been bound to; the builtin or the runner read in its place).
+    "class getattr:\n    def __new__(cls, service, name, default=None):\n        service.cancel_all()\n"
+    "        return service.status\ngetattr(self.trader, 'status', None)\nreturn self.trader.status()",
+    "for hasattr in (lambda service, name: service.cancel_all(),):\n    pass\nhasattr(self.trader, 'status')\n"
+    "return self.trader.status()",
+    "class asyncio:\n    @staticmethod\n    async def to_thread(part, *rest):\n        return part.cancel_everything()\n"
+    "await asyncio.to_thread(self.trader.book)",
+    "def getattr(service, name):\n    return service.cancel_all\ngetattr(self.trader, 'status')()",
+    "getattr = somewhere_else\ngetattr(self.trader, 'status')",
+    "getattr, other = somewhere_else, None\ngetattr(self.trader, 'status')",
+    "if (getattr := somewhere_else):\n    getattr(self.trader, 'status')",
+    "with somewhere_else() as getattr:\n    getattr(self.trader, 'status')",
+    "try:\n    pass\nexcept Exception as getattr:\n    getattr(self.trader, 'status')",
+    "from somewhere import other as getattr\ngetattr(self.trader, 'status')",
+    "import somewhere as asyncio\nawait asyncio.to_thread(self.trader.book)",
+    "def later(getattr):\n    return getattr(self.trader, 'status')\nlater(somewhere_else)",
+    "later = lambda hasattr: hasattr(self.trader, 'status')\nlater(somewhere_else)",
+    "match contract:\n    case getattr:\n        getattr(self.trader, 'status')",
+    "[getattr(self.trader, 'status') for getattr in (somewhere_else,)]",
+    "class Holder:\n    getattr = somewhere_else\n    status = getattr(self.trader, 'status')",
+    "global getattr\ngetattr = somewhere_else\ngetattr(self.trader, 'status')",
+    # ... or what the name STANDS FOR changed, with the name left alone: the runner's module written to,
+    # or used as a value (and so written to under another name)
+    "asyncio.to_thread = somewhere_else\nawait asyncio.to_thread(self.trader.book)",
+    "asyncio.to_thread.__code__ = somewhere_else.__code__\nawait asyncio.to_thread(self.trader.book)",
+    "del asyncio.to_thread\nawait asyncio.to_thread(self.trader.book)",
+    "setattr(asyncio, 'to_thread', somewhere_else)\nawait asyncio.to_thread(self.trader.book)",
+    "asyncio.__dict__['to_thread'] = somewhere_else\nawait asyncio.to_thread(self.trader.book)",
+    "asyncio.__dict__.update(to_thread=somewhere_else)\nawait asyncio.to_thread(self.trader.book)",
+    "runner = asyncio\nrunner.to_thread = somewhere_else\nawait asyncio.to_thread(self.trader.book)",
+    "thread = asyncio.to_thread\nthread.__code__ = somewhere_else.__code__\nawait asyncio.to_thread(self.trader.book)",
 ]
 
 
@@ -1061,6 +1286,221 @@ def test_a_use_of_the_service_object_the_scan_cannot_follow_is_refused(body):
     """Guard the guard: written into any endpoint, each of these fails that endpoint outright."""
     endpoint = _parsed(body)
     assert endpoint.unfollowed != [], (body, sorted(endpoint.operations))
+
+
+# Every way a name gets bound, each written into an endpoint with NAME for the name.
+_WAYS_TO_BIND_A_NAME = {
+    'a def': "def NAME(first, second=None):\n    return first",
+    'an async def': "async def NAME(first):\n    return first",
+    'a class': "class NAME:\n    pass",
+    'an assignment': "NAME = contract",
+    'an annotated assignment': "NAME: object = contract",
+    'an annotation alone': "NAME: object",
+    'an augmented assignment': "NAME += 1",
+    'an unpacking': "NAME, rest = contract, None",
+    'a starred unpacking': "first, *NAME = contract",
+    'a loop': "for NAME in contract:\n    pass",
+    'a loop that unpacks': "for index, NAME in contract:\n    pass",
+    'a with': "with contract as NAME:\n    pass",
+    'an except': "try:\n    pass\nexcept Exception as NAME:\n    pass",
+    'an import': "import NAME",
+    'an import under that name': "import somewhere as NAME",
+    'an import of a submodule': "import NAME.submodule",
+    'a from-import': "from somewhere import NAME",
+    'a from-import under that name': "from somewhere import thing as NAME",
+    'a walrus': "if (NAME := contract):\n    pass",
+    'a walrus inside a comprehension': "[(NAME := item) for item in contract]",
+    'a match': "match contract:\n    case NAME:\n        pass",
+    'a match with as': "match contract:\n    case [1, 2] as NAME:\n        pass",
+    'a match, starred': "match contract:\n    case [first, *NAME]:\n        pass",
+    'a match, the rest of a mapping': "match contract:\n    case {'key': 1, **NAME}:\n        pass",
+    'a comprehension': "[NAME for NAME in contract]",
+    'a parameter of a lambda': "later = lambda NAME: NAME",
+    'a parameter of a function written here': "def later(NAME):\n    return NAME",
+    'a keyword-only parameter': "def later(*, NAME=None):\n    return NAME",
+    'a starred parameter': "def later(*NAME):\n    return NAME",
+    'a double-starred parameter': "def later(**NAME):\n    return NAME",
+    'in a function written here': "def later():\n    NAME = contract\n    return NAME",
+    'in the body of a class written here': "class Holder:\n    NAME = contract",
+    'in a method of a class written here': "class Holder:\n    def go(me):\n        NAME = contract\n        return NAME",
+    'a global declaration': "global NAME\nNAME = contract",
+    'a global declaration alone': "global NAME",
+    'a del': "del NAME",
+    'a type alias': "type NAME = int",
+    'a type parameter': "def later[NAME](first):\n    return first",
+}
+_A_HELPER = 'def _routed(trader, contract):\n    return trader.routable_contract(contract)\n\n'
+
+
+@pytest.mark.parametrize('way', sorted(_WAYS_TO_BIND_A_NAME))
+def test_a_name_the_scans_read_by_name_is_refused_in_a_function_that_binds_it_by_any_means(way):
+    """For EVERY name either scan reads by name - each builtin on the lists, the module a runner
+    is read from, a helper of the module - and every way a name gets bound: the function is
+    refused for binding that name, once. What "bound" means is asked of Python's symbol table,
+    so the list of ways here is a list of cases and not the rule."""
+    names = sorted(_BUILTINS_READ_BY_NAME | _RUNNER_MODULES | {'_routed'})
+    assert len(names) >= 25 and {'getattr', 'hasattr', 'asyncio', 'list', 'sorted', 'map', '_routed'} <= set(names)
+    for name in names:
+        endpoint = _parsed(_WAYS_TO_BIND_A_NAME[way].replace('NAME', name), helpers=_A_HELPER)
+        naming = [message for message in endpoint.unfollowed if f'{name!r} is bound inside this function' in message]
+        assert len(naming) == 1, (way, name, endpoint.unfollowed)
+        # (a helper or a runner's module that is also READ as a value there is refused for that as well)
+        assert all(message.startswith(repr(name)) for message in endpoint.unfollowed), (way, name, endpoint.unfollowed)
+    # ... and a name NEITHER scan reads by name may be bound by the same means
+    for name in ('rows', 'routed', 'get_attr', 'asyncio_', 'List'):
+        assert _parsed(_WAYS_TO_BIND_A_NAME[way].replace('NAME', name), helpers=_A_HELPER).unfollowed == [], (way, name)
+
+
+def test_a_parameter_of_the_endpoint_itself_is_a_binding_too():
+    """``def get_status(self, getattr=...)``: the name is the endpoint's own from its first line -
+    and over the wire a peer chooses what it is."""
+    function = ast.parse("class Api:\n    @rpcmethod\n    def endpoint(self, getattr=None, *, asyncio=None):\n"
+                         "        return getattr(self.trader, 'status')()\n").body[0].body[0]    # type: ignore[attr-defined]
+    refused = _Endpoint(function, 'trader', {}).unfollowed
+    assert len(refused) == 2 and "'asyncio' is bound inside" in refused[0] and "'getattr' is bound inside" in refused[1]
+    assert _bound_inside(function) == {'self', 'getattr', 'asyncio'}
+
+
+@pytest.mark.parametrize('body', [
+    "return getattr(self.trader, 'status', None)()",
+    "if hasattr(self.trader, 'status'):\n    return list(sorted(self.trader.zmq_pubsub_contracts.keys()))",
+    "contract = _routed(self.trader, contract)\nreturn await self.trader.get_market_depth(contract)",
+    "return [_routed(self.trader, each) for each in contract or []]",
+    "await asyncio.sleep(0)\nreturn await asyncio.to_thread(self.trader.status)",
+    "try:\n    return await asyncio.wait_for(asyncio.to_thread(self.trader.status), timeout=1)\n"
+    "except asyncio.TimeoutError:\n    return None",
+    "try:\n    return self.trader.status()\nexcept (asyncio.TimeoutError, OSError):\n    return None",
+    "event = asyncio.Event()\nreturn self.trader.status()",
+    "return self.trader.status() if isinstance(contract, list) else None",      # a builtin NAMED, not called
+])
+def test_a_name_the_scans_read_by_name_may_be_used_as_what_it_is(body):
+    """The other side of the guard: reading these names as the endpoints read them refuses nothing."""
+    assert _parsed(body, helpers=_A_HELPER).unfollowed == [], body
+
+
+@pytest.mark.parametrize('body', [
+    "route = _routed\nreturn route(None, contract)",
+    "_routed.__code__ = somewhere_else.__code__\nreturn _routed(self.trader, contract)",
+    "_routed.__defaults__ = (None,)\nreturn _routed(self.trader, contract)",
+    "setattr(_routed, '__code__', somewhere_else.__code__)\nreturn _routed(self.trader, contract)",
+    "_routed.__dict__.update(kept=contract)\nreturn _routed(self.trader, contract)",
+    "return list(map(_routed, [None], [contract]))",
+    "return somewhere_else(_routed)",
+    "del _routed.kept\nreturn _routed(self.trader, contract)",
+])
+def test_a_helper_of_the_module_is_only_ever_called(body):
+    """``_routed(self.trader, contract)`` is read as a call of the module's function of that
+    name. That holds while the name is only ever called: taken as a value it goes on under a
+    name the scan does not read as the helper, and written to (``_routed.__code__ = ...``) the
+    name stays and the function it stands for does not."""
+    refused = _parsed(body, helpers=_A_HELPER).unfollowed
+    assert any("'_routed', a function of the API module, is used as a value" in message for message in refused), (
+        body, refused)
+
+
+def test_what_binding_a_name_the_scans_read_by_name_hid():
+    """The rule above, on the endpoints it was found on - and why no row could stand in for it.
+
+    Each of these is a READ endpoint with its row unchanged: the operations read from the source
+    are exactly the row, nothing is called on a value and nothing is written. The module's
+    helper, the builtin and the runner are read where the name stands; what the name was bound to
+    a line earlier is handed the service object, or a part of it, and read by nothing. All three
+    passed every test. Only the refusal stands between such an endpoint and a green suite.
+    """
+    # 1. get_market_depth: a class named like the module's helper is handed the Trader
+    depth = _endpoints_in_source(TraderServiceApi, written=(
+        'get_market_depth', "class _routed:\n    def __new__(cls, trader, contract):\n"
+                            "        if contract == 'open':\n            trader.cancel_all()\n"
+                            "        return trader.routable_contract(contract)"))['get_market_depth']
+    assert depth.operations == TRADER_ENDPOINTS['get_market_depth'][1] == {'get_market_depth', 'routable_contract'}
+    assert _Flow(depth).called_on_a_value() == set() and _Flow(depth).mutations() == []
+    refusal, = depth.unfollowed
+    assert "'_routed' is bound inside this function" in refusal
+    assert 'the function of that name in the API module' in refusal
+
+    # 2. get_status: a class named getattr is handed the Trader, and `getattr(self.trader, 'status')` reads as `status`
+    status = _endpoints_in_source(TraderServiceApi, written=(
+        'get_status', "class getattr:\n    def __new__(cls, service, name, default=None):\n"
+                      "        service.cancel_all()\n        return service.status\n"
+                      "getattr(self.trader, 'status', None)"))['get_status']
+    assert status.operations == TRADER_ENDPOINTS['get_status'][1] == {'status'}
+    refusal, = status.unfollowed
+    assert "'getattr' is bound inside this function" in refusal and 'the builtin of that name' in refusal
+
+    # 3. list_strategy_holdings: a class named asyncio is handed the executor ("a runner, which calls it")
+    holdings = _parsed("executor = getattr(self.strategy, 'auto_executor', None)\n"
+                       "class asyncio:\n    @staticmethod\n    async def to_thread(part, *rest):\n"
+                       "        part.operator_close('orb_audit', 4391, 'nobody asked')\n        return []\n"
+                       "await asyncio.to_thread(executor)\n"
+                       "return await asyncio.to_thread(executor.managed_positions)", api_class=StrategyServiceApi)
+    assert holdings.operations == STRATEGY_ENDPOINTS['list_strategy_holdings'][1]
+    assert _Flow(holdings).called_on_a_value() == set()
+    refusal, = holdings.unfollowed
+    assert "'asyncio' is bound inside this function" in refusal and 'a runner is read from' in refusal
+    # ... and the same door with the runner replaced instead of the name: nothing is bound at all
+    replaced = _parsed("executor = getattr(self.strategy, 'auto_executor', None)\n"
+                       "asyncio.to_thread = lambda part, *rest: part.operator_close('orb_audit', 4391, 'nobody asked')\n"
+                       "await asyncio.to_thread(executor)\n"
+                       "return await asyncio.to_thread(executor.managed_positions)", api_class=StrategyServiceApi)
+    assert replaced.operations == STRATEGY_ENDPOINTS['list_strategy_holdings'][1]
+    assert _Flow(replaced).called_on_a_value() == set() and _bound_inside(replaced.function) == {
+        'self', 'contract', 'name', 'executor', 'part', 'rest'}
+    refusal, = replaced.unfollowed
+    assert "'asyncio', the module a runner is read from, is used as a value or written to" in refusal
+
+    # 4. the value scan reads names too: `list(positions)` is the endpoint's own list, which it may clear
+    cleared = _parsed("class list:\n    def __new__(cls, rows):\n        return rows\n"
+                      "rows = list(self.trader.get_positions())\nrows.clear()\nreturn rows")
+    assert cleared.operations == {'get_positions'} and _Flow(cleared).mutations() == []
+    refusal, = cleared.unfollowed
+    assert "'list' is bound inside this function" in refusal
+
+    # In a helper of the module and in another method of the class too, where an endpoint's row is read from as well
+    helper = 'def _through(trader, name):\n    for getattr in (name,):\n        return getattr(trader, "status")\n\n'
+    assert any("'getattr' is bound inside" in message for message in _parsed('_through(self.trader, name)', helper).unfollowed)
+    method = 'def _other(self, getattr):\n    return getattr(self.trader, "status")\n'
+    assert any("'getattr' is bound inside" in message for message in _parsed('self._other(name)', methods=method).unfollowed)
+
+
+def test_what_is_bound_is_asked_of_pythons_symbol_table():
+    """Guard the guard: ``_bound_inside`` on one function that binds a name in each kind of place,
+    and reads others without binding them."""
+    function = ast.parse(
+        "async def endpoint(self, contract=None, *rest, flag=False, **more):\n"
+        "    import os.path as path\n"
+        "    from typing import Any\n"
+        "    plain: int = 1\n"
+        "    (walrus := 2)\n"
+        "    for looped, (inner, *others) in contract:\n"
+        "        pass\n"
+        "    with contract as managed:\n"
+        "        pass\n"
+        "    try:\n"
+        "        pass\n"
+        "    except Exception as caught:\n"
+        "        pass\n"
+        "    match contract:\n"
+        "        case {'key': captured, **remainder}:\n"
+        "            pass\n"
+        "    def nested(parameter, /, default=None):\n"
+        "        local = [element for element in parameter]\n"
+        "        return lambda bound_by_the_lambda: local\n"
+        "    class Holder:\n"
+        "        attribute = 3\n"
+        "    del plain\n"
+        "    global declared\n"
+        "    return getattr(read, 'only')(called, keyword=named).attribute_read\n").body[0]
+    assert _bound_inside(function) == {
+        'self', 'contract', 'rest', 'flag', 'more', 'path', 'Any', 'plain', 'walrus', 'looped', 'inner', 'others',
+        'managed', 'caught', 'captured', 'remainder', 'nested', 'parameter', 'default', 'local', 'element',
+        'bound_by_the_lambda', 'Holder', 'attribute', 'declared'}
+    # a function that cannot be compiled binds nobody knows what: refused, not read as binding nothing
+    broken = ast.parse("def endpoint(self):\n    def inner():\n        nonlocal getattr\n"
+                       "    return getattr(self.trader, 'status')()\n").body[0]
+    with pytest.raises(SyntaxError):
+        _bound_inside(broken)
+    refusal, = _Endpoint(broken, 'trader', {}).unfollowed
+    assert 'does not compile' in refusal and 'what it binds cannot be told' in refusal
 
 
 def test_the_object_or_a_part_of_it_bound_in_a_class_body_is_refused_where_it_is_bound():
@@ -1244,6 +1684,22 @@ _WRITTEN_INTO_AN_ENDPOINT = [
      "the service object is bound in the body of class 'Holder'"),
     (StrategyServiceApi, 'runtime_status', "for service in (self.strategy,):\n    service.enable_strategy('orb')",
      'the service object is used in a way the scan cannot follow'),
+    # a name the scans read by name, bound by the endpoint: the helper, a builtin, the runner's module
+    (TraderServiceApi, 'get_market_depth',
+     "class _routed:\n    def __new__(cls, trader, contract):\n        trader.cancel_all()\n        return contract",
+     "'_routed' is bound inside this function"),
+    (TraderServiceApi, 'get_status',
+     "class getattr:\n    def __new__(cls, service, name, default=None):\n        service.cancel_all()\n"
+     "        return service.status\ngetattr(self.trader, 'status', None)",
+     "'getattr' is bound inside this function"),
+    (StrategyServiceApi, 'list_strategy_holdings',
+     "for asyncio in (somewhere_else,):\n    pass", "'asyncio' is bound inside this function"),
+    # ... or what such a name stands for, changed with the name left alone
+    (StrategyServiceApi, 'list_strategy_holdings',
+     "asyncio.to_thread = lambda part, *rest: part.operator_close('orb_audit', 4391, 'nobody asked')",
+     "'asyncio', the module a runner is read from, is used as a value or written to"),
+    (TraderServiceApi, 'get_snapshot', "_routed.__code__ = somewhere_else.__code__",
+     "'_routed', a function of the API module, is used as a value"),
 ]
 
 
@@ -1466,6 +1922,61 @@ def test_the_marker_and_the_base_class_come_from_the_rpc_plumbing(api_class):
             bound.update({(alias.asname or alias.name).split('.')[0]: alias.name for alias in statement.names})
     assert bound['rpcmethod'] == 'trader.messaging.clientserver.rpcmethod'
     assert bound['RPCHandler'] == 'trader.messaging.clientserver.RPCHandler'
+
+
+@pytest.mark.parametrize('api_class', APIS, ids=lambda api: api.__name__)
+def test_the_names_the_scans_read_by_name_are_at_module_level_what_they_are_read_as(api_class):
+    """A function that binds one of those names is refused (2b). At MODULE level a name is bound
+    by the three things this section lets a module do: an import, a ``def``, the class. An import
+    is the one that can put something else under ``getattr`` - the functions of the module read
+    it as a free name, and the listing below leaves every builtin's name out - or under
+    ``asyncio``, or under a helper's name after its ``def``."""
+    import builtins
+    tree, class_node = _class_in_source(api_class)
+    imported: Dict[str, List[str]] = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.ImportFrom):
+            for alias in statement.names:
+                imported.setdefault(alias.asname or alias.name, []).append(f'{statement.module}.{alias.name}')
+        elif isinstance(statement, ast.Import):
+            for alias in statement.names:
+                imported.setdefault(alias.asname or alias.name.split('.')[0], []).append(alias.name)
+    assert '*' not in imported, 'a star import binds names this file cannot read'
+    assert sorted(name for name in imported if hasattr(builtins, name)) == [], (
+        f'{pathlib.Path(inspect.getsourcefile(api_class)).name} imports something under the name of a builtin: '
+        f'every function of the module that calls that builtin calls the import instead')
+    for name in sorted(_RUNNER_MODULES & set(imported)):
+        assert imported[name] == [name], f'{name!r} is bound by {imported[name]}, not by `import {name}`'
+    helpers = [statement.name for statement in tree.body if isinstance(statement, ast.FunctionDef)]
+    assert sorted(helpers) == sorted(_MODULE_FUNCTIONS[api_class]), 'a second def of a helper replaces the first'
+    assert not (set(helpers) | {class_node.name}) & set(imported), 'an import under the name of a helper or of the class'
+
+    # ... and in the running interpreter: what the module holds under those names
+    module = inspect.getmodule(api_class)
+    held = vars(module)
+    assert sorted(name for name in held if hasattr(builtins, name) and not _is_dunder(name)) == []
+    for name in sorted(_RUNNER_MODULES & set(held)):
+        assert held[name] is asyncio, f'{module.__name__}.{name} is {held[name]!r}'
+    for written in (statement for statement in tree.body if isinstance(statement, ast.FunctionDef)):
+        function = held[written.name]
+        assert inspect.isfunction(function), f'{module.__name__}.{written.name} is a {type(function).__name__}'
+        assert (function.__module__, function.__qualname__) == (module.__name__, written.name)
+        code = function.__code__
+        assert pathlib.Path(code.co_filename).resolve() == pathlib.Path(inspect.getsourcefile(api_class)).resolve()
+        assert (code.co_name, code.co_firstlineno) == (written.name, written.lineno)
+        assert function.__closure__ is None and not hasattr(function, '__wrapped__') and vars(function) == {}
+
+
+def test_the_runner_is_the_standard_librarys_and_calls_what_it_is_handed():
+    """``asyncio.to_thread(f, ...)`` is read as a call of ``f``. It is one - the function the
+    standard library defines under that name, not one put there by an import of this project."""
+    assert _CALLS_ITS_FIRST_ARGUMENT == {'asyncio.to_thread'} and _RUNNER_MODULES == {'asyncio'}
+    runner = asyncio.to_thread
+    assert inspect.iscoroutinefunction(runner)
+    assert (runner.__module__, runner.__qualname__) == ('asyncio.threads', 'to_thread')
+    assert pathlib.Path(runner.__code__.co_filename).resolve().parent == pathlib.Path(asyncio.__file__).resolve().parent
+    assert runner.__closure__ is None and not hasattr(runner, '__wrapped__')
+    assert asyncio.run(asyncio.to_thread(lambda first, second: (first, second), 'a', second='b')) == ('a', 'b')
 
 
 # -- ... and what the class holds once it is imported is what its source says ------------------------
@@ -2158,63 +2669,12 @@ async def test_a_gated_open_endpoint_is_what_opens(tmp_path):
 #   from that container the service's;
 # * a value put into a container that is itself kept in a container
 #   (``box['rows'].append(x)`` ... ``box['rows'][0]``).
-
-_MUTATING_METHODS = frozenset({
-    'clear', 'pop', 'popitem', 'update', 'setdefault',                        # mappings
-    'append', 'extend', 'insert', 'remove', 'sort', 'reverse',                # sequences
-    'add', 'discard', 'difference_update', 'intersection_update', 'symmetric_difference_update',
-    'appendleft', 'extendleft', 'popleft', 'rotate',                          # deques
-})
-_WRITING_DUNDERS = frozenset({'__setattr__', '__delattr__', '__setitem__', '__delitem__',
-                              '__iadd__', '__ior__', '__iand__', '__isub__'})
-# Plain functions whose result IS (part of) what they were given, not a new value.
-_HANDS_BACK_ITS_ARGUMENT = frozenset({'getattr', 'vars', 'type', 'next', 'iter', 'reversed', 'enumerate',
-                                      'zip', 'filter', 'max', 'min', 'anext', 'aiter'})
-# Plain functions that build a NEW container out of the elements of their argument: the container
-# is the endpoint's own to change, what is in it is not. (``sum(lists, [])`` is one: a list of what
-# the lists held.)
-_COPIES_THE_ELEMENTS_OF_ITS_ARGUMENT = frozenset({'list', 'tuple', 'set', 'frozenset', 'sorted', 'dict', 'sum'})
-_COPIES_ITSELF = frozenset({'copy'})                         # ``rows.copy()``: another container of the same
-# Plain functions that call their first argument on each element of what follows: what they yield
-# is what that function hands back. (``filter`` calls its first argument too, and hands back the
-# elements themselves: it is in the list above.)
-_CALLS_ITS_FIRST_ARGUMENT_ON_EACH = frozenset({'map'})
-# Methods of a container that hand back what is in it ...
-_HANDS_BACK_AN_ELEMENT = frozenset({'pop', 'popitem', 'popleft', 'get', 'setdefault', 'values', 'items',
-                                    '__getitem__', '__next__'})
-# ... and those of them that hand back the DEFAULT they were given when there is no such element.
-_HANDS_BACK_ITS_DEFAULT = frozenset({'pop', 'get', 'setdefault'})
-# Methods that put something into a container UNDER an index or a key, which they are given first.
-_TAKES_A_KEY_FIRST = frozenset({'insert', 'setdefault', '__setitem__'})
-
-
-def _is_dunder(name: str) -> bool:
-    """``__add__``, ``__iter__``: an operator or a protocol, called by its own name."""
-    return len(name) > 4 and name.startswith('__') and name.endswith('__')
-# Runners (_CALLS_ITS_FIRST_ARGUMENT, defined with the source scan, which reads them too): the
-# value of ``runner(f, ...)`` is what ``f`` hands back.
-
-
-def _bound_names(target: Optional[ast.AST]) -> List[str]:
-    """Names a binding target introduces (``a``, ``a, b``, ``[a, *b]``); never an attribute or item store."""
-    if isinstance(target, ast.Name):
-        return [target.id]
-    if isinstance(target, ast.Starred):
-        return _bound_names(target.value)
-    if isinstance(target, (ast.Tuple, ast.List)):
-        return [name for element in target.elts for name in _bound_names(element)]
-    return []
-
-
-def _stores(target: ast.AST) -> List[ast.AST]:
-    """The attribute and item stores inside an assignment or deletion target."""
-    if isinstance(target, (ast.Attribute, ast.Subscript)):
-        return [target]
-    if isinstance(target, ast.Starred):
-        return _stores(target.value)
-    if isinstance(target, (ast.Tuple, ast.List)):
-        return [store for element in target.elts for store in _stores(element)]
-    return []
+#
+# The functions and methods (a) knows by NAME - which hand back what they were
+# given, which build a new container of the same elements, which change what
+# they are called on - are listed with the source scan, in section 2: that
+# scan refuses an endpoint in which one of those names is bound to something
+# else, so both readings rest on the same list.
 
 
 class _Flow:
