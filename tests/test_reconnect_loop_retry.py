@@ -900,3 +900,304 @@ def test_a_setup_that_fails_for_a_day_is_run_again_all_day_and_works_on_the_firs
     # every connection of that day - two, or more than seven hundred - was made as
     # the same trader: the same address, the same client id, the same account
     assert world.connections() == [('127.0.0.1', 4002, 7, ['DU_FAKE'])] * len(world.gateway.sessions)
+
+
+# ---------------------------------------- told IB 326 in a state the reconnect path itself goes by
+#
+# In every 326 test above ONE thing is true of the trader when an attempt of
+# its is told that its client id is in use: its link is gone. The reconnect
+# path knows more than that about a link and about an outage, and ACTS on
+# what it knows - so each of these is something "come back under another
+# client id" could go by as well, at the moment it is most persuasive:
+#
+# * the loop has detected a SLEEP. A wait that took more than three times
+#   its length restarts the backoff (above) - the one thing the loop does
+#   differently in mid-outage. A laptop that wakes, a container that was
+#   paused, is exactly where the gateway still holds the connection that
+#   died while the process was not running: "we slept, so nobody is going
+#   to free the id";
+# * IB had said 1100 on the link that died. The trader keeps that as the
+#   cause through the drop, and gives a silent link five times the patience
+#   under it: "the gateway has lost IBKR and will not tidy up";
+# * farms were reported broken on it, which the trader keeps by name until
+#   a new connection says otherwise; its market data had gone to a
+#   competing session (10197): "the other session has our id as well";
+# * and inside the outage itself: the trader had been let in once already,
+#   and lost that connection while it was being set up.
+#
+# Until 2026-12-12 no attempt of any test was told 326 in any of these
+# states. A reconnect loop that took another client id on 326 only once it
+# had detected a sleep, or only when IB had said 1100 on the link that died,
+# passed every test of the package (299 passed) - and the trader of a closed
+# laptop lid, or of a gateway that had lost IBKR, came back as client 25.
+#
+# So: each state by itself, by example; and then the rule, for any of them
+# together.
+
+SOMEBODY = {'account': 'DU5550001', 'client_id': 23, 'host': 'ib-gateway', 'port': 4004}
+ME = ('ib-gateway', 4004, 23, ['DU5550001'])
+TOLD_IN_USE = ('ib-gateway', 4004, 23, [])                  # it said who it was, and was told the id is taken
+IBKR_LOST = 'Connectivity between IB and TWS has been lost.'
+SOCKET_GONE = 'IB Gateway socket disconnected'              # the cause the trader gives when IB gave none
+BROKEN_FARMS = [(2103, 'Market data farm connection is broken:usfarm'),
+                (2105, 'HMDS data farm connection is broken:ushmds'),
+                (2157, 'Sec-def data farm connection is broken:secdefil')]
+
+
+@pytest.fixture
+def somebody(tmp_path, monkeypatch):
+    """Not the harness's defaults: client 23 of the gateway at
+    ib-gateway:4004, pinned to DU5550001 - long 100 AAPL, short 40 BHP, NVDA
+    streaming - started as production starts it, and subscribed."""
+    world = LinkWorld(tmp_path, monkeypatch, **SOMEBODY)
+    world.hold(AAPL, 100.0, 150.25)
+    world.hold(BHP, -40.0, 45.5)
+    world.start()
+    world.publish(NVDA)
+    world.settle()
+    yield world
+    world.close()
+
+
+def _came_back_as_itself(world, refusals: int) -> None:
+    """The gateway told ``refusals`` attempts in a row that the client id is
+    in use, and let the next one in. Every connection it has seen is client
+    23's, at the trader's address; each of the refused ones had said so, and
+    was told IB 326; the first connection was the start's and every one
+    since the reconnect loop's; and the one that got through asks for
+    DU5550001 and holds its two positions."""
+    gateway = world.gateway
+    assert world.connections() == [ME] + [TOLD_IN_USE] * refusals + [ME], world.connections()
+    assert [session.told for session in gateway.sessions[1:]] == [[CLIENT_ID_IN_USE]] * refusals + [[]]
+    assert set(gateway.attempt_addresses) == {ME[:2]}
+    assert gateway.attempt_ways == ['connect'] + ['connect_async'] * (refusals + 1)
+    session = gateway.session
+    assert set(session.accounts_named('pnl', 'pnlSingle')) == {'DU5550001'}
+    mine = [('DU5550001', AAPL.conId, 100.0), ('DU5550001', BHP.conId, -40.0)]
+    assert sorted((p.account, p.contract.conId, float(p.position)) for p in world.trader.get_positions()) == mine
+    assert world.set_up() and not world.reconnecting() and world.errors == []
+    assert session.streams() == {NVDA.conId: 1}
+
+
+def test_a_gateway_that_holds_the_client_id_until_it_lets_go_says_326_to_every_attempt_until_then(somebody):
+    """The gateway of the driver machine's long 326 outage, by itself
+    (``turning_away = 'in_use'``: the scripted 'in_use', lasting). For as
+    long as it stands EVERY attempt is accepted, says who it is, and is told
+    IB 326 and closed - here for five minutes, seven attempts - and what a
+    test has scripted for later attempts stays where it is. When the
+    gateway lets go (``down = False``, as for one that was down) the next
+    attempt meets what was scripted, and the one after it is let in.
+
+    A harness in which this closed the port instead - nothing said, no
+    connection for the trader to have named itself on - or in which letting
+    go did not end it, would make that outage something else than its rule
+    says, with every property still green."""
+    world = somebody
+    gateway = world.gateway
+    gateway.connects.append('hangup')                       # scripted: for the first attempt after the hold
+    gateway.turning_away = 'in_use'
+    dropped = _drop(world)
+    world.advance(300)
+    assert gateway.down is True
+    assert gateway.attempt_outcomes[1:] == ['in_use'] * 7 and list(gateway.connects) == ['hangup']
+    assert [at - dropped for at in gateway.attempts[1:]] == [2, 6, 14, 30, 62, 126, 246]
+    assert world.connections()[1:] == [TOLD_IN_USE] * 7
+    assert [session.told for session in gateway.sessions[1:]] == [[CLIENT_ID_IN_USE]] * 7
+    assert world.reconnecting() and not world.ib.isConnected() and gateway.live == []
+
+    gateway.down = False
+    assert gateway.turning_away is None and gateway.down is False
+    world.reconnected()
+    assert gateway.attempt_outcomes[8:] == ['hangup', 'ok'] and not gateway.connects
+    assert [at - dropped for at in gateway.attempts[8:]] == [366, 486]
+    hung_up_on = ME[:2] + (None, [])                        # it had not yet said who it was
+    assert world.connections() == [ME] + [TOLD_IN_USE] * 7 + [hung_up_on, ME]
+    assert world.set_up() and world.errors == []
+
+    gateway.down = True                                     # ... and "down" is still the port closed
+    assert gateway.turning_away == 'refuse'
+    _drop(world)
+    world.advance(3)
+    assert gateway.attempt_outcomes[10:] == ['refuse'] and len(gateway.sessions) == 10
+
+
+@pytest.mark.parametrize('asleep, expected', [
+    # (attempts refused before the process stops running, for how long it does not run) ...
+    # During the 16 s wait, for ten minutes: the loop sees it and starts its backoff again.
+    pytest.param([(3, 600.0)], [2, 4, 8, 600, 4, 8, 16], id='ten minutes inside the 16 s wait'),
+    pytest.param([(2, 24.5)], [2, 4, 24.5, 4, 8, 16, 32], id='24.5 s inside the 8 s wait'),
+    # ... twice in one outage ...
+    pytest.param([(3, 600.0), (5, 100.0)], [2, 4, 8, 600, 4, 100, 4], id='asleep twice'),
+    # ... and a sleep the loop does NOT go by is a sleep all the same: exactly three
+    # times the wait, or any length of time inside the 2 s and 4 s waits.
+    pytest.param([(2, 24.0)], [2, 4, 24, 16, 32, 64, 120], id='24 s inside the 8 s wait'),
+    pytest.param([(1, 600.0)], [2, 600, 8, 16, 32, 64, 120], id='ten minutes inside the 4 s wait'),
+    pytest.param([(0, 3600.0)], [3600, 4, 8, 16, 32, 64, 120], id='an hour inside the first wait'),
+])
+def test_a_trader_that_slept_while_the_gateway_held_its_client_id_wakes_and_asks_again_as_itself(
+        somebody, asleep, expected):
+    """A laptop lid, a paused container. The link drops, the gateway goes on
+    holding the connection that dropped, and attempts are told IB 326 when
+    the backoff says; then the process does not run for a while. When it
+    wakes, the gateway holds the id as before - nothing there has slept.
+
+    The loop's own answer to a sleep is about WHEN it asks: an attempt at
+    once, and the waits from the start again. Who asks is not part of it.
+    Six attempts are told 326, before and after the sleep; every one of them
+    had said client 23; the seventh is let in as client 23, for DU5550001.
+
+    "We slept, so the id is held by our own dead connection and nobody will
+    free it soon: take another" is let in at the first attempt after the
+    one that woke - as client 25, beside the orders of client 23."""
+    world = somebody
+    gateway = world.gateway
+    gateway.connects.extend(['in_use'] * 6)
+    dropped = _drop(world)
+    for refused_before, asleep_for in asleep:
+        world.until(lambda: len(gateway.attempts) == 1 + refused_before)
+        world.settle()                                      # the loop is inside its next wait
+        assert gateway.attempt_outcomes[1:] == ['in_use'] * refused_before and world.reconnecting()
+        world.loop.suspend(asleep_for)
+    world.reconnected()
+    assert _gaps(world, dropped) == expected
+    _came_back_as_itself(world, 6)
+
+
+def test_a_trader_whose_dead_link_had_carried_ibs_1100_is_told_326_and_asks_again_as_itself(somebody):
+    """IB says 1100 - the gateway has lost IBKR - and then the socket itself
+    drops. The trader keeps IB's own word as the cause for as long as it is
+    down (a socket that died during such an outage can never deliver
+    "restored"), and its attempts are told 326: five of them, when the
+    backoff says. The sixth is let in, as client 23 - and the new connection
+    is believed only for what IT has said, which is nothing."""
+    world = somebody
+    gateway = world.gateway
+    gateway.error(1100, IBKR_LOST)
+    world.settle()
+    assert world.trader.status()['ib_upstream_connected'] is False
+    gateway.connects.extend(['in_use'] * 5)
+    dropped = _drop(world)
+    world.until(lambda: len(gateway.attempts) == 1 + 2)
+    world.settle()
+    # two attempts refused, and the cause the trader gives is still IB's, not the socket's
+    assert gateway.attempt_outcomes[1:] == ['in_use'] * 2
+    assert world.trader.status()['ib_upstream_error'] == IBKR_LOST
+    world.reconnected()
+    assert _gaps(world, dropped) == [2, 4, 8, 16, 32, 64]
+    _came_back_as_itself(world, 5)
+    assert world.trader.status()['ib_upstream_connected'] is True
+
+
+def test_a_silent_link_closed_under_a_standing_1100_is_told_326_and_the_trader_asks_again_as_itself(somebody):
+    """The other way into the refusals of 2026-12-09: the link falls silent
+    and the trader closes its own end - here while IB's 1100 stands, so
+    after twenty unanswered requests and not four. The gateway, which has
+    not dropped the dead connection, says 326 to three attempts and lets the
+    fourth in."""
+    world = somebody
+    gateway = world.gateway
+    world.advance(31)                                       # one answered live request
+    first = gateway.session
+    gateway.error(1100, IBKR_LOST)
+    world.settle()
+    gateway.connects.extend(['in_use'] * 3)
+    gateway.unanswered['currentTime'] = 20
+    world.advance(19 * 30 + 6)
+    assert first.open and world.probes(first) == 1 + 19, 'closed before five times the usual patience'
+    world.advance(30)                                       # the twentieth
+    assert first.closed_by == 'client' and world.probes(first) == 1 + 20
+    assert world.trader.status()['ib_upstream_error'] == IBKR_LOST
+    world.reconnected()
+    assert _gaps(world, first.closed_at) == [2, 4, 8, 16]
+    _came_back_as_itself(world, 3)
+
+
+def _ib_says(world, what: str) -> None:
+    """One thing IB can say on a live link that the trader keeps."""
+    gateway = world.gateway
+    if what == '1100':
+        gateway.error(1100, IBKR_LOST)
+    elif what == '1102':
+        gateway.error(1102, DATA_KEPT)
+    elif what == 'a farm is broken':
+        gateway.error(*BROKEN_FARMS[0])
+    elif what == 'every farm is broken':
+        for code, text in BROKEN_FARMS:
+            gateway.error(code, text)
+    elif what == '10197':
+        stream = [request for request in gateway.session.asked('mktData') if not request['snapshot']][0]
+        gateway.error(10197, 'No market data during competing live session', req_id=stream['reqId'])
+    else:
+        raise AssertionError(f'IB does not say {what!r} here')
+    world.settle()
+
+
+def _what_the_trader_knows(world) -> tuple:
+    """(the cause it gives for being down, the farms it holds broken, whether
+    it holds its market data lost to a competing session) - read while it is
+    down."""
+    status = world.trader.status()
+    return (status['ib_upstream_error'], status['ib_farms_down'], world.client._md_retry_action() == 'resubscribe')
+
+
+@pytest.mark.parametrize('said, known_while_down', [
+    pytest.param(['a farm is broken'], (SOCKET_GONE, ['usfarm'], False), id='one farm reported broken'),
+    pytest.param(['every farm is broken'], (SOCKET_GONE, ['secdefil', 'usfarm', 'ushmds'], False),
+                 id='every class of farm reported broken'),
+    pytest.param(['10197'], (SOCKET_GONE, [], True), id='market data lost to a competing session'),
+    pytest.param(['1100', '1102'], (SOCKET_GONE, [], False), id='IBKR lost, and restored'),
+    pytest.param(['every farm is broken', '10197', '1100'], (IBKR_LOST, ['secdefil', 'usfarm', 'ushmds'], True),
+                 id='all of it at once: the farms, the market data, IBKR'),
+])
+def test_whatever_ib_had_said_on_the_link_that_died_a_trader_told_326_asks_again_as_itself(
+        somebody, said, known_while_down):
+    """What IB says on a link stays with the trader after the link has died:
+    the farms it reported broken (until a new connection says otherwise),
+    the market data a competing session took (10197), its own connectivity.
+    Each is in force - read off the trader in mid-outage - while four
+    attempts are told IB 326, and none of it changes who makes the fifth."""
+    world = somebody
+    gateway = world.gateway
+    for what in said:
+        _ib_says(world, what)
+    gateway.connects.extend(['in_use'] * 4)
+    dropped = _drop(world)
+    world.until(lambda: len(gateway.attempts) == 1 + 2)
+    world.settle()
+    assert gateway.attempt_outcomes[1:] == ['in_use'] * 2
+    assert _what_the_trader_knows(world) == known_while_down
+    world.reconnected()
+    assert _gaps(world, dropped) == [2, 4, 8, 16, 32]
+    _came_back_as_itself(world, 4)
+
+
+def test_a_trader_that_was_let_in_and_lost_the_connection_during_setup_is_told_326_and_asks_again_as_itself(
+        somebody):
+    """Inside ONE outage. The socket drops; the first attempt is told 326;
+    the second is let in - and the gateway closes that connection while
+    setup is waiting for its open orders; the next two are told 326; the
+    fifth is let in and stays. "We were in a moment ago and the gateway
+    threw us out: it will not have us under this id" is the invitation once
+    more, and the trader that declines it makes all five as client 23 -
+    the two that were let in for DU5550001 - on one backoff from the drop."""
+    world = somebody
+    gateway = world.gateway
+    gateway.connects.extend(['in_use', 'ok', 'in_use', 'in_use'])
+    gateway.fail('allOpenOrders', 'hangup', 1)              # ... on the next connection that gets as far
+    dropped = _drop(world)
+    world.reconnected()
+
+    assert gateway.attempt_outcomes == ['ok', 'in_use', 'ok', 'in_use', 'in_use', 'ok']
+    assert world.connections() == [ME, TOLD_IN_USE, ME, TOLD_IN_USE, TOLD_IN_USE, ME]
+    lost_during_setup = gateway.sessions[2]
+    assert lost_during_setup.outcomes_of('allOpenOrders') == ['hangup'] and lost_during_setup.closed_by == 'gateway'
+    assert gateway.failures_pending() == []
+    assert [session.told for session in gateway.sessions] == [
+        [], [CLIENT_ID_IN_USE], [], [CLIENT_ID_IN_USE], [CLIENT_ID_IN_USE], []]
+    assert _gaps(world, dropped) == [2, 4, 8, 16, 32]
+    assert set(gateway.attempt_addresses) == {ME[:2]}
+    mine = [('DU5550001', AAPL.conId, 100.0), ('DU5550001', BHP.conId, -40.0)]
+    assert sorted((p.account, p.contract.conId, float(p.position)) for p in world.trader.get_positions()) == mine
+    assert world.set_up() and not world.reconnecting() and world.errors == []
+    assert gateway.session.streams() == {NVDA.conId: 1}
+
