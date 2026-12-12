@@ -176,6 +176,23 @@ def _unreadable():
     raise ConnectionError('positions unreadable')
 
 
+# How a position cannot be believed: the request fails, or it answers with
+# something that is not a number of shares.
+UNBELIEVABLE = ('raises', 'nan', 'infinite')
+
+
+def _position_that_cannot_be_believed(trader, held, how):
+    """What the position request answers from now on. 'infinite' is on the
+    position's own side -- the answer that, taken for a number, still looks
+    like a long (or a short) with room for any exit. The second instrument
+    is reported as before, and readable."""
+    if how == 'raises':
+        return _unreadable
+    account = trader.ib_account
+    reading = float('nan') if how == 'nan' else float('inf') * (1 if held > 0 else -1)
+    return lambda: [Position(account, _stock(), reading, 10), Position(account, OTHER, OTHER_HELD, 5)]
+
+
 def _during_the_reservation_read(trader, callback):
     """Run ``callback`` on the event loop while coordination is suspended in
     its (off-loop) read of the reservation journal -- once.
@@ -245,26 +262,34 @@ async def test_position_unreadable_before_the_cancel_refuses_and_touches_nothing
 @pytest.mark.asyncio
 @pytest.mark.parametrize('door', DOORS)
 @pytest.mark.parametrize('held', [100, -60])
-async def test_position_unreadable_after_the_cancel_sends_nothing(make, door, held):
+@pytest.mark.parametrize('how', UNBELIEVABLE)
+async def test_position_unreadable_after_the_cancel_sends_nothing(make, door, held, how):
     """The caller's stop has been cancelled to make room; the position then
-    cannot be read. The exit must not go out at its requested size."""
+    cannot be read. The exit must not go out at its requested size.
+
+    The owner's stop is already gone here, so what gets past this refusal is
+    an exit with nothing beside it. "Cannot be read" is the request failing,
+    and it is equally an answer that is not a number of shares: an infinite
+    position, believed, has room for any exit, and the exit goes out in full
+    against whatever is really there."""
     trader = make(held)
     stop = await _protect(trader, abs(held))
     bystander = await _protect(trader, OTHER_HELD, contract=OTHER)
     confirm = trader.client.ib.cancelOrder.side_effect
+    broken = _position_that_cannot_be_believed(trader, held, how)
 
     def cancel_then_dark(order):
         confirm(order)
-        trader.get_positions = _unreadable
+        trader.get_positions = broken
 
     trader.client.ib.cancelOrder.side_effect = cancel_then_dark
 
     result = await _exit(trader, door, abs(held))
 
+    assert _sent_after(trader, 2) == [], 'an exit was sent against a position nobody could read'
     assert not result.is_success()
     assert 'UNKNOWN: broker inventory unreadable after cancellation' in result.error, result.error
     assert stop.orderStatus.status == 'Cancelled' and bystander.orderStatus.status == 'Submitted'
-    assert _sent_after(trader, 2) == [], 'an exit was sent against a position nobody could read'
 
 
 @pytest.mark.asyncio
