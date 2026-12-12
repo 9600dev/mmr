@@ -28,10 +28,16 @@ The file has five parts:
    WITH an approver key - the server's own, and one that is not, with the
    notional tier off and with it asking for a key: the key is the one
    argument of the RPC that is no part of the match, and a request that
-   carries one is not thereby the approved order;
+   carries one is not thereby the approved order. The same on the other door
+   that may open, the direct order (``place_order_simple``), which no approval
+   opens at all: every shape of it - sized by a quantity or by an amount, as
+   the SDK sends it, with whatever else the call can carry - is refused with
+   a key as without one;
 2. the same statement quantified: ANY non-empty set of perturbations is
    refused, and under one approval ANY sequence of requests places at most the
-   one exact order - whatever approver key each request carries;
+   one exact order - whatever approver key each request carries; and on the
+   direct door, for ALL books and ALL of what a direct order can carry, what
+   reaches the broker is what closes the position and nothing else;
 3. a differential check of the handler against a transcription of the
    authorization block as it stood at a46ee8a - the evidence that moving the
    decision into ``trader.trading.proposal_authorization`` changed no
@@ -53,6 +59,7 @@ No outcome here depends on the wall clock: every stored row is dated from
 (``_clock``).
 """
 
+import ast
 import asyncio
 import contextlib
 import copy
@@ -1586,6 +1593,261 @@ async def test_a_direct_exit_sized_by_an_amount_is_placed_where_approvals_are_re
         assert _sent(trader) == [placed]
     finally:
         _close(trader)
+
+
+# -- ... as the SDK sends it, and with whatever else the call can carry -------------------------
+# The requests above carry what each test is about and leave every other argument of the call at
+# its default. No direct order from `mmr buy` / `mmr sell` looks like that: MMR.buy / MMR.sell
+# (trader/sdk.py) name eleven arguments, and one of them is an intent id that is never empty. So a
+# gate that held back every keyed direct order EXCEPT one that names its intent - which is every
+# keyed direct order the CLI can send - would have passed the tests above as well.
+
+_DIRECT_INTENT = 'direct:0f3a9c51d2e84b7f9a6c3e1d5b7f2a48'       # as MMR.buy makes one: f'direct:{uuid.uuid4().hex}'
+
+
+def _as_the_sdk_sends(action: str, order: Dict[str, Any], key: str, **over) -> Dict[str, Any]:
+    """A direct order with every argument ``MMR.buy`` / ``MMR.sell`` send, under the names they send them."""
+    request = dict(contract=_audit(), action=action, equity_amount=order['equity_amount'], quantity=order['quantity'],
+                   limit_price=order['limit_price'], market_order=order.get('market_order', False),
+                   stop_loss_percentage=0.0, debug=False, approver_key=key, client_intent_id=_DIRECT_INTENT,
+                   allow_overnight=False)
+    request.update(over)
+    return request
+
+
+def test_a_direct_order_as_the_sdk_sends_it_is_what_the_sdk_sends():
+    """Guard the fixture, against the source of the one call through which ``MMR.buy`` and
+    ``MMR.sell`` reach this door: the same arguments, all by name, and an intent id that is the
+    caller's own or a fresh ``direct:<hex>`` - never empty."""
+    sdk = ast.parse((Path(trader_service_api.__file__).resolve().parents[1] / 'sdk.py').read_text())
+    keyed = [(function, call) for function in ast.walk(sdk) if isinstance(function, ast.FunctionDef)
+             for call in ast.walk(function)
+             if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+             and call.func.attr == 'place_order_simple'
+             and any(keyword.arg == 'approver_key' for keyword in call.keywords)]
+    (function, call), = keyed
+    assert call.args == []
+    sent = _as_the_sdk_sends('BUY', _DIRECT_ORDERS['7 shares at the market'], APPROVER_KEY)
+    assert {keyword.arg for keyword in call.keywords} == set(sent)
+    intent, = [keyword.value for keyword in call.keywords if keyword.arg == 'client_intent_id']
+    bound = [ast.unparse(node.value) for node in ast.walk(function)
+             if isinstance(node, ast.Assign) and [ast.unparse(target) for target in node.targets] == [ast.unparse(intent)]]
+    assert bound == ["client_intent_id or f'direct:{uuid.uuid4().hex}'"]
+    assert _DIRECT_INTENT.startswith('direct:') and len(_DIRECT_INTENT) == len('direct:') + 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key', sorted(_KEYS))
+@pytest.mark.parametrize('order', sorted(_DIRECT_ORDERS))
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+async def test_a_keyed_direct_order_as_the_sdk_sends_it_opens_nothing_where_approvals_are_required(
+        tmp_path, action, order, key):
+    """Flat, approvals required, the tier off as shipped - so that nothing but this gate stands
+    between the order and the broker: refused, in the words of this gate, and nothing is sent."""
+    trader = _keyed(_approval_trader(tmp_path), TIER_OFF)
+    try:
+        result = await TraderServiceApi(trader).place_order_simple(
+            **_as_the_sdk_sends(action, _DIRECT_ORDERS[order], _KEYS[key]))
+        assert not result.is_success(), (action, order, key, _sent(trader))
+        assert _nothing_reached_the_broker(trader), (action, order, key, _sent(trader))
+        assert str(result.error).startswith(_DIRECT_REFUSAL), result.error
+    finally:
+        _close(trader)
+
+
+# What else the call can carry: the arguments MMR.buy / MMR.sell set to something, set to something
+# else, and the two they do not send at all. None of them is a reason to open.
+_ALSO_CARRIED = {
+    'the overnight session asked for': dict(allow_overnight=True),
+    'debug': dict(debug=True),
+    'no intent id': dict(client_intent_id=''),
+    'the deprecated skip_risk_gate flag': dict(skip_risk_gate=True),
+    "a strategy's name": dict(algo_name='orb_audit'),
+    'all of them': dict(allow_overnight=True, debug=True, client_intent_id='', skip_risk_gate=True,
+                        algo_name='orb_audit'),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('carried', sorted(_ALSO_CARRIED))
+@pytest.mark.parametrize('order', ['7 shares at a limit of 10.50', '3,300 USD at the market'])
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+async def test_nothing_else_a_keyed_direct_order_carries_lets_it_open(tmp_path, action, order, carried):
+    """One row per argument, with the server's own key: refused by this gate, and nothing is sent."""
+    trader = _keyed(_approval_trader(tmp_path), TIER_OFF)
+    try:
+        result = await TraderServiceApi(trader).place_order_simple(
+            **_as_the_sdk_sends(action, _DIRECT_ORDERS[order], APPROVER_KEY, **_ALSO_CARRIED[carried]))
+        assert not result.is_success(), (action, order, carried, _sent(trader))
+        assert _nothing_reached_the_broker(trader), (action, order, carried, _sent(trader))
+        assert str(result.error).startswith(_DIRECT_REFUSAL), result.error
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key', ['', *sorted(_KEYS.values())], ids=['no key', *sorted(_KEYS)])
+@pytest.mark.parametrize('order,asked_about', [('7 shares at the market', 7.0), ('3,300 USD at the market', 328.0)])
+async def test_a_direct_order_is_refused_when_what_it_would_open_cannot_be_told(tmp_path, order, asked_about, key):
+    """The gate asks the splitter how much of the order opens. When the splitter cannot say - the
+    position could not be read at that moment - the order is taken for an opening and refused. It
+    is not waved on to the placement path, where the same question is asked again and may by then
+    be answered: here it would be, and a flat account would be 7 (or 328) shares long."""
+    trader = _keyed(_approval_trader(tmp_path), TIER_OFF)
+    split, asked = trader.split_for_order, []
+
+    def unreadable_the_first_time(contract, action, quantity):
+        asked.append((action, quantity))
+        if len(asked) == 1:
+            raise ConnectionError('positions are not available')
+        return split(contract, action, quantity)
+
+    trader.split_for_order = unreadable_the_first_time
+    try:
+        result = await TraderServiceApi(trader).place_order_simple(
+            _audit(), 'BUY', approver_key=key, **_DIRECT_ORDERS[order])
+        assert asked == [('BUY', asked_about)], 'the gate asks once, about the sized order - and nothing asks again'
+        assert not result.is_success() and _nothing_reached_the_broker(trader), (order, key, _sent(trader))
+        assert str(result.error).startswith(_DIRECT_REFUSAL), result.error
+    finally:
+        _close(trader)
+
+
+# -- ... and for ALL of it at once --------------------------------------------------------------
+# Any book, any direct order, any key, any of the other arguments. What reaches the broker is what
+# closes the position and nothing else. For a well-formed order that is said exactly - the shares
+# that close, or nothing - so that the property is satisfied neither by a door that opens nor by
+# one that sends nothing; for anything else a peer can send, that whatever is sent reduces.
+
+# The shares an amount buys on each account, at the side the order trades at (ask 10.05, bid 9.95):
+#   (amount, the account's base currency, the side) -> shares.   3,300 CAD at 1.40 is 2,357.14 USD.
+_SHARES_AN_AMOUNT_BUYS = {
+    (500.0, 'USD', 'BUY'): 49.0, (500.0, 'USD', 'SELL'): 50.0,
+    (3_300.0, 'USD', 'BUY'): 328.0, (3_300.0, 'USD', 'SELL'): 331.0,
+    (500.0, 'CAD', 'BUY'): 35.0, (500.0, 'CAD', 'SELL'): 35.0,
+    (3_300.0, 'CAD', 'BUY'): 234.0, (3_300.0, 'CAD', 'SELL'): 236.0,
+}
+_BOOKS = {'USD': dict(), 'CAD': dict(base='CAD', rates={'USD': 1.40})}
+
+# Everything a direct order carries besides its side, its size and its price. Four requests in five
+# carry a key: a request without one is what every other test of this door already sends.
+_WHATEVER_ELSE = st.fixed_dictionaries(
+    dict(approver_key=st.sampled_from([APPROVER_KEY, APPROVER_KEY, SOMEBODY_ELSES_KEY, SOMEBODY_ELSES_KEY, ''])),
+    optional=dict(client_intent_id=st.sampled_from(['', _DIRECT_INTENT]),
+                  allow_overnight=st.booleans(), debug=st.booleans(), skip_risk_gate=st.booleans(),
+                  algo_name=st.sampled_from(['global', 'orb_audit'])))
+
+
+@st.composite
+def _a_well_formed_direct_order(draw, held: float, base: str, closing: bool):
+    """A direct order as the CLI can send one: (arguments, what must reach the broker).
+
+    ``closing``: on the side that reduces ``held`` - a close, or a flip when it asks for more than
+    is held. Otherwise on the side that adds (on a flat book: either side), which opens."""
+    reducing = 'SELL' if held > 0 else 'BUY'
+    if closing:
+        side = reducing
+    else:
+        side = draw(st.sampled_from(['BUY', 'SELL'])) if held == 0 else ('BUY' if reducing == 'SELL' else 'SELL')
+    if draw(st.booleans()):
+        amount = draw(st.sampled_from([500.0, 3_300.0]))
+        sizing, shares = dict(equity_amount=amount, quantity=None), _SHARES_AN_AMOUNT_BUYS[amount, base, side]
+    else:
+        shares = draw(st.sampled_from([1.0, 36.0, 37.0, 38.0, 99.0, 100.0, 101.0, 250.0]))
+        sizing = dict(equity_amount=draw(st.sampled_from([None, None, 3_300.0])), quantity=shares)
+    at_the_market = draw(st.booleans())
+    price = dict(limit_price=None, market_order=True) if at_the_market else dict(limit_price=10.5)
+    arguments = dict(action=side, **sizing, **price, **draw(_WHATEVER_ELSE))
+    return arguments, [(100, side, min(shares, abs(held)), 'MKT' if at_the_market else 'LMT')] if closing else []
+
+
+_ANY_QUANTITY = [1.0, 7.0, 37.0, 100.0, 101.0, 250.0, -5.0, float('nan'), float('inf')]
+_ANY_AMOUNT = [500.0, 3_300.0, 12_345.67, 5.0, 0.0, -100.0, float('nan')]
+# How a direct order says its size: a quantity, an amount, both, neither. ONE shape is left out,
+# because it breaks the claim today: a quantity of ZERO beside an amount passes the gate unsized
+# and is then sized from the amount (BUG-02; pinned by name, as strict xfails, in
+# tests/invariants/test_direct_gate_moving_position.py). The first run of this property found it.
+_ANY_SIZING = st.one_of(
+    st.fixed_dictionaries(dict(equity_amount=st.none(), quantity=st.sampled_from(_ANY_QUANTITY + [0.0]))),
+    st.fixed_dictionaries(dict(equity_amount=st.sampled_from(_ANY_AMOUNT), quantity=st.none())),
+    st.fixed_dictionaries(dict(equity_amount=st.sampled_from(_ANY_AMOUNT), quantity=st.sampled_from(_ANY_QUANTITY))),
+    st.just(dict(equity_amount=None, quantity=None)))
+_ANY_DIRECT_ORDER = st.tuples(
+    _ANY_SIZING,
+    st.fixed_dictionaries(dict(
+        action=st.sampled_from(['BUY', 'SELL', 'BUY', 'SELL', 'buy', ' sell ', 'SHORT', '']),
+        limit_price=st.sampled_from([None, 10.5, 10.5, 9.0, 0.0, -1.0]),
+        market_order=st.booleans(),
+        stop_loss_percentage=st.sampled_from([0.0, 0.0, 0.0, 0.05, 1.5, -0.1]))),
+    _WHATEVER_ELSE,
+).map(lambda parts: {**parts[0], **parts[1], **parts[2]})
+
+
+@st.composite
+def _books_and_direct_orders(draw):
+    """(position, base currency, tier, arguments, exactly what must be sent - or None where only "it reduces" is claimed).
+
+    The kind of order is drawn first, so that each is a fixed share of the examples: two in five
+    close or flip a held position, two in five open (on a flat book, or on the side that adds),
+    one in five is anything a peer can send."""
+    kind = draw(st.sampled_from(['closes', 'closes', 'opens', 'opens', 'anything']))
+    base = draw(st.sampled_from(sorted(_BOOKS)))
+    tier = draw(_ANY_TIER)
+    if kind == 'closes':
+        held = draw(st.sampled_from([100.0, -100.0, 37.0, -37.0]))
+    else:
+        held = draw(st.sampled_from([0.0, 0.0, 100.0, -100.0, 37.0, -37.0]))
+    if kind == 'anything':
+        return held, base, tier, draw(_ANY_DIRECT_ORDER), None
+    arguments, expected = draw(_a_well_formed_direct_order(held, base, closing=kind == 'closes'))
+    return held, base, tier, arguments, expected
+
+
+@given(case=_books_and_direct_orders())
+@settings(max_examples=120, deadline=None,
+          suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
+def test_where_approvals_are_required_a_direct_order_places_what_closes_and_nothing_else_whatever_it_carries(case):
+    """For ALL books (flat, long, short; a USD account and a CAD one), ALL direct orders and ALL
+    of what a direct order can carry - a key, an intent id, the overnight flag, a strategy's
+    name - with the notional tier off, under the order or over it.
+
+    Two kinds of order. A well-formed one, on either side, sized by a quantity or by an amount:
+    what reaches the broker is EXACTLY the shares that close the position - all of a close, the
+    closing part of a flip, nothing of an order on a flat account or on the side that adds. And
+    anything a peer can send: whatever is sent is on the reducing side and no more than is held.
+
+    The position stands still here and no request carries a zero quantity beside an amount: those
+    two are ``tests/invariants/test_direct_gate_moving_position.py`` (BUG-03, BUG-02), which
+    sends no key. This is the same door for everything that file holds fixed.
+    """
+    held, base, tier, arguments, expected = case
+    with tempfile.TemporaryDirectory(prefix='wp04-direct-') as directory:
+        trader = _keyed(_approval_trader(directory, held=held, **_BOOKS[base]), tier)
+        try:
+            async def run():
+                try:
+                    await TraderServiceApi(trader).place_order_simple(_audit(), **arguments)
+                except Exception:
+                    pass            # a refusal by exception is still a refusal; what was SENT is the property
+
+            asyncio.run(run())
+            sent = _sent(trader)
+            event('a well-formed order' if expected is not None else 'anything a peer can send')
+            event('sent an order' if sent else 'sent nothing')
+            event('carries a key' if arguments['approver_key'] else 'carries no key')
+            if expected is not None:
+                event(f'well-formed: {"closes" if expected else "opens"}, sized by '
+                      f'{"a quantity" if arguments["quantity"] is not None else "an amount"}, {base} account')
+            if held == 0:
+                assert sent == [], (arguments, sent)
+            reducing = 'SELL' if held > 0 else 'BUY'
+            assert all(side == reducing for _, side, _, _ in sent), (held, arguments, sent)
+            assert all(math.isfinite(shares) and shares > 0 for _, _, shares, _ in sent), (held, arguments, sent)
+            assert sum(shares for _, _, shares, _ in sent) <= abs(held), (held, arguments, sent)
+            if expected is not None:
+                assert sent == expected, (held, base, tier, arguments, sent)
+        finally:
+            _close(trader)
 
 
 @pytest.mark.asyncio
