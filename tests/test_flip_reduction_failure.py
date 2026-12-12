@@ -41,6 +41,12 @@ and beside another account's, with the stock's own stops working throughout.
 The first sections are one instrument in one account, and a guard that held
 for the stock alone - "after a failed reduction, stop, if this is a stock" -
 passed every one of them (review of 2026-12-10).
+
+And once more for a flip SIZED BY AN AMOUNT (`mmr sell AUDIT --amount 1265`
+against 100 held): no quantity on the wire, the direct path sizes the order
+itself and splits the order it built. Every flip before that section carries
+a quantity, and "after a failed reduction the opening half is sent anyway, if
+the order was sized from an amount" passed all of them (review of 2026-12-11).
 """
 import datetime as dt
 from decimal import Decimal
@@ -623,3 +629,118 @@ async def test_in_the_option_an_opening_half_the_gates_refused_is_reported_rejec
     assert _journal(trader, 'option-half-refused')['status'] == 'PARTIAL'
     assert _submissions(trader) == [(action, reduction, True)]
     _nothing_else_was_touched(trader, standing)
+
+
+# --------------------------------------------------------------------------- a flip sized by an amount
+#
+# Only the direct RPC takes an amount: the account's base currency (CAD at 1.25 per USD here),
+# given a size by the server at the side of the quote the order pays. 1265 CAD is 1012 USD,
+# which sells 126 shares of the stock at a bid of 8; 1015 CAD is 812 USD, which buys 3
+# contracts of the option at 250 each. In both books that is more than the position holds.
+
+#
+# The third flip carries the quantity as well as the amount (the SDK sends both when it is
+# given both): 812 USD buy 81 shares at an ask of 10, and 81 is the quantity. "An amount is
+# present" keys a wrong branch as readily as "no quantity is".
+
+# (the book - fixture and position -, the instrument, action, amount in CAD, the quantity sent
+# with it, reduction, opening)
+_AMOUNT_FLIPS = [
+    pytest.param('server', 100.0, _stock, 'SELL', 1265.0, None, 100.0, 26.0, id='long-in-the-stock'),
+    pytest.param('option_book', -1.5, _option, 'BUY', 1015.0, None, 1.5, 1.5, id='short-in-the-option'),
+    pytest.param('server', -37.5, _stock, 'BUY', 1015.0, 81.0, 37.5, 43.5,
+                 id='short-in-the-stock-with-the-quantity-as-well'),
+]
+_ASKED_ON_THE_DIRECT_PATH = [failure for failure, (_, paths, *_) in _FAILED_REDUCTIONS.items() if 'direct' in paths]
+
+
+async def _flip_by_amount(trader, contract, action, amount, quantity, intent):
+    return await TraderServiceApi(trader).place_order_simple(
+        contract, action, equity_amount=amount, quantity=quantity, limit_price=None,
+        market_order=True, client_intent_id=intent)
+
+
+def _fail_the_reduction(failure, contract, trader, action, reduction):
+    """``_FAILED_REDUCTIONS[failure]``, in ``contract``."""
+    if failure != 'another owner holds every contract':
+        return _FAILED_REDUCTIONS[failure][0](trader, action, reduction)
+    quarter = reduction / 4                              # two stops of different sizes, no rounding
+    _stop_on(contract, trader, 7301, action, quarter, owner='orb_other')
+    _stop_on(contract, trader, 7302, action, reduction - quarter, owner='orb_other')
+    return _broker(trader)
+
+
+def _left_alone(trader, standing):
+    """Every order that was working before the flip still is, and nobody asked to cancel one."""
+    assert [trade.orderStatus.status for trade in standing] == ['Submitted'] * len(standing)
+    asked_to_cancel = {call.args[0].orderId for call in trader.client.ib.cancelOrder.call_args_list}
+    assert not asked_to_cancel & {trade.order.orderId for trade in standing}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('book, held, contract, action, amount, quantity, reduction, opening', _AMOUNT_FLIPS)
+async def test_control_a_flip_sized_by_an_amount_goes_out_as_its_two_halves(
+        request, book, held, contract, action, amount, quantity, reduction, opening):
+    """What makes the failures below findings, and the check of the sizes above: with nothing in
+    the way the amount is split like any other flip - the shares that close go out first, as an
+    exit, and the shares that open follow as the new exposure they are."""
+    trader = request.getfixturevalue(book)(held)
+    sends = _broker(trader)
+
+    result = await _flip_by_amount(trader, contract(), action, amount, quantity, 'amount-control')
+
+    assert sends == [(action, reduction), (action, opening)], result.error
+    outcome = _outcome(result)
+    assert (outcome['reduction']['status'], outcome['reduction']['quantity']) == ('SUBMITTED', reduction)
+    assert (outcome['opening']['status'], outcome['opening']['quantity']) == ('SUBMITTED', opening)
+    # The audit trail tells the two apart: only the half that opens counts as new exposure.
+    assert _submissions(trader) == sorted([(action, reduction, True), (action, opening, False)])
+    assert _journal(trader, 'amount-control')['status'] == 'SUBMITTED'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', _ASKED_ON_THE_DIRECT_PATH)
+@pytest.mark.parametrize('book, held, contract, action, amount, quantity, reduction, opening', _AMOUNT_FLIPS)
+async def test_a_flip_sized_by_an_amount_whose_reduction_fails_sends_nothing_else(
+        request, book, held, contract, action, amount, quantity, reduction, opening, failure):
+    """Sent after a reduction that failed, the opening half is new exposure on top of a position
+    nobody closed - however the order came by its size."""
+    _, _, handed, says, journaled = _FAILED_REDUCTIONS[failure]
+    trader = request.getfixturevalue(book)(held)
+    sends = _fail_the_reduction(failure, contract(), trader, action, reduction)
+    standing = list(trader.placed)
+
+    result = await _flip_by_amount(trader, contract(), action, amount, quantity, 'amount-flip')
+
+    assert sends == [(action, reduction)] * handed, (
+        f'{failure}: the broker was handed {sends}; all it may see of this flip is its reduction of '
+        f'{reduction}, {"once" if handed else "and not even that"} - not the {opening} that open')
+    assert not result.is_success()
+    assert says in (result.error or '').lower()
+    assert not handed or not getattr(result, 'not_submitted', False)     # never "nothing was sent" after a send
+    claim = _journal(trader, 'amount-flip')
+    assert claim['status'] not in ('SUBMITTED', 'PARTIAL')
+    assert journaled is None or claim['status'] == journaled
+    _left_alone(trader, standing)
+
+    # Asked again under the same intent, with nothing changed: still nothing more.
+    again = await _flip_by_amount(trader, contract(), action, amount, quantity, 'amount-flip')
+    assert sends == [(action, reduction)] * handed and not again.is_success()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('book, held, contract, action, amount, quantity, reduction, opening', _AMOUNT_FLIPS)
+async def test_a_deferred_flip_sized_by_an_amount_goes_out_whole_once_the_other_owner_is_gone(
+        request, book, held, contract, action, amount, quantity, reduction, opening):
+    """Withheld is not lost, for an amount either."""
+    trader = request.getfixturevalue(book)(held)
+    sends = _fail_the_reduction('another owner holds every contract', contract(), trader, action, reduction)
+    assert not (await _flip_by_amount(trader, contract(), action, amount, quantity, 'amount-retried')).is_success()
+    assert sends == []
+    for stop in trader.placed[-2:]:
+        stop.orderStatus.status = 'Cancelled'            # their owner retired them
+
+    result = await _flip_by_amount(trader, contract(), action, amount, quantity, 'amount-retried')
+
+    assert sends == [(action, reduction), (action, opening)], result.error
+    assert _journal(trader, 'amount-retried')['status'] == 'SUBMITTED'
