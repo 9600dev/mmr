@@ -32,7 +32,8 @@ sequences of requests. This file holds what the repair itself could get wrong:
   2. the report on the expressive path - what a failed close says, that it
      places NOTHING (whether cancelled exits are put back there is the owner's
      decision N1), that the halves of a position-crossing order report once,
-     and that a report which fails never replaces the reply;
+     that a report which fails never replaces the reply, and what the trader's
+     log says either way;
   3. the sentence - it adds no word a reader files a reply by, checked on the
      classifiers themselves and through the real ``MMR.approve`` and
      ``AutoExecutor``;
@@ -491,6 +492,97 @@ async def test_a_successful_strategy_close_names_the_strategys_own_stop(tmp_path
             assert f'cancelled working {order_type} {side} {quantity:g} AUDIT {price}' in line
         assert _sent(stack, len(before)) == [('AUDIT', 'MKT', 'SELL', 100.0)]
         assert _record(stack) == []
+    finally:
+        stack.close()
+
+
+def _logged(caplog, level, phrase):
+    return [record.getMessage() for record in caplog.records
+            if record.levelno == level and phrase in record.getMessage()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('book', list(BOOKS))
+@pytest.mark.parametrize('door', list(EXPRESSIVE_DOORS))
+async def test_a_close_that_went_out_writes_one_warning_line_for_every_exit_it_cancelled(
+        tmp_path, caplog, door, book):
+    """The warnings of a reply reach an operator only as far as its caller passes them on -
+    the SDK's `approve`, the AutoExecutor, the emergency close. The trader's own log is
+    where the cancel can always be found: one line at WARNING for each exit the close
+    cancelled, the same words as the reply's warning, with the order id - as `protect` and
+    `close` have always written them."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        before = await _place_book(stack, book, STRATEGY)
+        caplog.set_level(logging.WARNING)
+        caplog.clear()
+
+        result = await EXPRESSIVE_DOORS[door](stack, STRATEGY)
+
+        assert result.is_success(), result.error
+        written = _logged(caplog, logging.WARNING, 'cancelled working')
+        assert len(written) == len(before) == len(result.warnings)
+        for order_id, (order_type, side, quantity, _stop, _limit) in before.items():
+            (line,) = [line for line in written if f'(order {order_id})' in line]
+            assert f'cancelled working {order_type} {side} {quantity:g} AUDIT' in line
+            (warning,) = [warning for warning in result.warnings if f'(order {order_id})' in warning]
+            assert warning in line
+        assert _logged(caplog, logging.ERROR, 'Working exit order(s)') == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_crossing_order_whose_reduction_went_out_writes_the_warning_line_too(tmp_path, caplog):
+    """SELL 130 against 100 held: the reduction of 100 cancelled the stop and is at the broker,
+    the opening 30 was refused. The reply is a failure (PARTIAL) and something WAS placed, so
+    the stop is a warning in the reply - and a WARNING line in the log, once, not one for
+    each half."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        stop_id = await _protect(stack)
+        caplog.set_level(logging.WARNING)
+        caplog.clear()
+
+        result = await stack.api.place_expressive_order(audit(), 'SELL', 130, MARKET, algo_name=OPERATOR)
+
+        assert not result.is_success() and result.error.startswith('PARTIAL: flip split')
+        (line,) = _logged(caplog, logging.WARNING, 'cancelled working')
+        (warning,) = result.warnings
+        assert f'(order {stop_id})' in line and warning in line
+        assert _logged(caplog, logging.ERROR, 'Working exit order(s)') == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', list(FAILURES))
+@pytest.mark.parametrize('door', list(EXPRESSIVE_DOORS))
+async def test_a_close_that_failed_writes_one_error_line_naming_every_exit_it_cancelled(
+        tmp_path, caplog, door, failure):
+    """The other side: nothing was placed, or it is not known. The position may be held with
+    its exits gone, so the line is an ERROR - one, with every cancelled order id and the
+    instrument, the sentence the reply carries - and there is no "cancelled working" warning,
+    which is what a close that went out writes."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        before = await _place_book(stack, 'two-exits', STRATEGY)
+        _fail_the_close(broker, failure)
+        caplog.set_level(logging.WARNING)
+        caplog.clear()
+
+        result = await EXPRESSIVE_DOORS[door](stack, STRATEGY)
+
+        assert not result.is_success()
+        cancelled = [order_id for order_id in broker.cancels if order_id in before]
+        (line,) = _logged(caplog, logging.ERROR, 'Working exit order(s)')
+        assert line.startswith(f'AUDIT Working exit order(s) {cancelled} were CANCELLED')
+        assert _logged(caplog, logging.WARNING, 'cancelled working') == []
+        # the reply: what the trader said about the attempt, a full stop, and that sentence
+        row = stack.journal('the-close')
+        said = f"UNKNOWN: intent the-close: {row['error']}" if row['status'] == 'UNKNOWN' else row['error']
+        assert result.error == f"{said}.{line.removeprefix('AUDIT')}"
     finally:
         stack.close()
 
