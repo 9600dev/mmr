@@ -20,6 +20,10 @@ The rule as the code has it today, and as these tests pin it:
    either can be late: a busy journal, a ledger held by a bulk writer, a
    process that dies in between and delivers its outbox at the next start.
    The row says when the fill was heard, however long the writing took.
+   Nor when its TURN came: before the first write an observation waits - in
+   the queue behind whatever the worker is held on, for a journal that
+   refused it, or for a journal that is not attached yet - and the instant
+   the worker reaches it is as far from the hearing as that wait was long.
 3. It is stored in the ledger's own clock: the naive wall time of the writing
    process's zone, to the microsecond. That is the clock of a row stamped
    ``datetime.now()`` - which is how the executioner stamps an ORDER_SUBMITTED
@@ -217,6 +221,70 @@ def test_a_fill_row_that_is_written_late_is_still_dated_when_the_fill_was_heard(
     row, = book.fills()
     assert row.timestamp == wall(OBSERVED, zone)
     assert (row.action, row.quantity, row.price, row.timestamp.microsecond) == ('SELL', 12.5, 20.125, 123456)
+
+
+# ---------------------------------------------------------------------------------------------
+# Before the first write: an observation that waits its turn
+# ---------------------------------------------------------------------------------------------
+DRESSES = ['its order status', 'its execution']
+
+
+def a_whole_fill_is_heard(tracker, dress, order_id, perm_id, shares, price) -> None:
+    """An order fills in one piece and the tracker hears of it on the event
+    loop, in one of the two dresses IB delivers a fill in. The execution
+    itself happened seven minutes before: no row may be dated by that."""
+    if dress == 'its order status':
+        return heard_on_the_loop(tracker, sell(order_id, perm_id, total=shares, filled=shares, average=price,
+                                               status='Filled'))
+    fill = receipt(f'exec-{perm_id}', order_id, perm_id, at=OBSERVED - dt.timedelta(minutes=7), shares=shares,
+                   cum=shares, price=price)
+
+    async def hear():
+        tracker.on_execution(sell(order_id, perm_id, total=shares), fill)
+
+    asyncio.run(hear())
+
+
+@pytest.mark.parametrize('waiting', DRESSES)
+def test_what_waits_behind_a_busy_journal_is_dated_when_it_was_heard_not_when_its_turn_came(ledger, waiting):
+    """In the case above ONE fill is heard while the journal is busy, and
+    nothing waits for anything: the worker takes the observation up at once
+    and is then held inside the write. The instant it took it up is the
+    instant it was heard, so a row dated at the first cannot be told from a
+    row dated at the second.
+
+    Here three things are heard while the journal is busy, each at its own
+    instant: 15 of an order of 40 fill at 15:00:00, another order fills two
+    seconds later, and what remains of the first is cancelled at 15:00:05.
+    The worker is held on the first; the other two wait in the queue behind
+    it. Three hours later the journal is free and the worker reaches them.
+
+    Every row reads the instant it was HEARD: the fill that waited - in
+    either dress a fill arrives in - and the cancellation alike. Dated when
+    the worker took them up, both would read 18:00: every fill of a burst
+    behind one slow write would be moved to the end of it."""
+    zone = 'America/New_York'
+    book = ledger(zone)
+    heard_second, heard_last = OBSERVED + dt.timedelta(seconds=2), OBSERVED + dt.timedelta(seconds=5)
+    with book.tracker._journal.transaction():               # held: the worker cannot journal anything
+        heard_on_the_loop(book.tracker, sell(31, 3131, total=40, filled=15, average='20.125'))
+        book.clock.now = heard_second
+        a_whole_fill_is_heard(book.tracker, waiting, 32, 3232, '7.5', '19.875')
+        book.clock.now = heard_last
+        heard_on_the_loop(book.tracker, sell(31, 3131, total=40, filled=15, average='20.125', status='Cancelled'))
+        assert book.tracker.health['pending'] == 3, 'heard and held: one in the worker\'s hands, two in the queue'
+        book.clock.now = OBSERVED + dt.timedelta(hours=3)
+
+    assert book.tracker.flush(10.0), book.tracker.health
+    assert book.clock.now == OBSERVED + dt.timedelta(hours=3)
+    fills = {row.order_id: row for row in book.fills()}
+    cancellation, = book.store.query_since(dt.datetime(2000, 1, 1), EventType.ORDER_CANCELLED)
+    assert fills[32].timestamp == wall(heard_second, zone)
+    assert cancellation.timestamp == wall(heard_last, zone)
+    assert fills[31].timestamp == wall(OBSERVED, zone)
+    assert [(row.order_id, row.action, row.quantity, row.price) for row in fills.values()] == [
+        (31, 'SELL', 15, 20.125), (32, 'SELL', 7.5, 19.875)]
+    assert cancellation.order_id == 31
 
 
 def test_ledger_order_is_the_order_of_hearing_whatever_order_the_executions_happened_in(ledger):
