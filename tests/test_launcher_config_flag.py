@@ -30,8 +30,8 @@ WHAT IS STATED
 
     And for the invocations that launch no service: ``--cli --config X`` hands the CLI that
     file and writes nothing; a ``--config`` that names no file, or has no value, starts
-    nothing. Inside the container the entrypoint's environment file still decides, whatever
-    the flag says.
+    nothing; ``--help`` says whom the flag reaches. Inside the container the entrypoint's
+    environment file still decides, whatever the flag says.
 
     Not stated here, because it does not hold: a RELATIVE TRADER_CONFIG that the invoking
     shell exported, with no ``--config``, is handed to the children as typed (the third
@@ -221,6 +221,17 @@ class TestInvocationsThatLaunchNoService:
         run = ended(box, '--live', '--config')
         assert run.returncode not in (0, None)
         assert run.calls == [] and files.changed() == []
+
+    def test_the_help_says_whom_the_flag_reaches(self, box):
+        """The flag used to name the file of this script alone. ``--help`` is where an
+        operator reads that it now names the file of every process the script launches -
+        whoever passed it by habit has been running the default file until now."""
+        files = Files(box, 'paper', 'configs')
+        run = ended(box, '--help')
+        assert run.returncode == 0 and run.calls == [] and files.changed() == []
+        said = ' '.join(run.output.split())                             # the help wraps its lines
+        assert ('--config <path> Override trader.yaml location, for this script and for every process it launches '
+                '(default: $HOME/.config/mmr/trader.yaml)') in said
 
 
 class TestInsideTheContainerTheEntrypointsFileDecides:
