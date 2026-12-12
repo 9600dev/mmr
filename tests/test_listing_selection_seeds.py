@@ -363,6 +363,23 @@ def test_a_conid_that_is_part_of_the_conid_ib_answers_with_or_holds_it_is_refuse
     assert sdk._resolve_contract(265598).conId == 265598
 
 
+def test_most_of_the_digits_of_the_conid_ib_answers_with_are_not_that_conid(db):
+    """However many of its digits a number has, it is not the conId. IB answers every conId
+    question with the Tokyo listing 128221987, and so does the catalogue, which holds it:
+    1282219 and 12822198 are the first seven and eight of its nine digits, 28221987 the last
+    eight, 2822198 seven from inside it, 1282219870 the nine and one more. For each the SDK
+    resolves nothing from the catalogue, the row IB answers with is not the instrument asked
+    for, and nothing is ordered; asked for 128221987 it is that listing."""
+    service = Service(catalogue(db, jp=[TOKYO_4391]), ib=lambda contract: [details(**TOKYO_4391)])
+    sdk = sdk_for(service)
+    for con_id in (1282219, 12822198, 28221987, 2822198, 1282219870):
+        assert sdk.resolve(con_id) == [], f'conId {con_id} was resolved from the catalogue'
+        assert 'No exact contract' in refusal(lambda: sdk._resolve_contract(con_id)), con_id
+        assert 'No exact contract' in refusal(lambda: sdk.sell(con_id, quantity=25, market=True)), con_id
+    assert service.orders == []
+    assert sdk._resolve_contract(128221987).conId == 128221987
+
+
 def test_a_security_type_that_is_part_of_a_rows_type_or_holds_it_is_not_that_type(db):
     """IB's IOPT (a structured product) ends in OPT. IB answers a question about AAPL with an
     IOPT row: asked for as an option it is refused - `OPT` is inside the row's type and is not
