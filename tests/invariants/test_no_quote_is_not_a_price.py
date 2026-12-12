@@ -968,7 +968,9 @@ def test_approve_never_turns_an_amount_into_shares_at_a_price_the_quote_does_not
 # doubt, because no real price of theirs is inside the limit: each of the five ways of saying "no price" on the
 # side the order trades against, with IBKR's -1 in the rest of the quote, and one quote whose every price is
 # HIGH. On such a quote nothing may be admitted, so nothing is sent - whatever else its Ticker holds, and whether
-# a judgement takes that in place of a price the quote lacks or in preference to one it has.
+# a judgement takes that in place of a price the quote lacks or in preference to one it has. And the other
+# direction, on a quote whose every price is LOW: the order is admitted in every one of those worlds, and what is
+# written down for the turnover budget is its value at a price of that quote.
 #
 # The rest is as in those sections: their accounts, their threshold, their quantities and, for a limit order,
 # their limit (LOW).
@@ -1028,6 +1030,47 @@ def test_no_open_is_admitted_on_what_its_ticker_holds_beside_the_quote(path, ord
                 f'{side} {placed} {instrument} ({order_type}, {path}) reached the broker on a quote that holds no '
                 f'real price inside the limit ({kinds}); beside its quote the Ticker held: {world}')
             assert refusal, 'nothing was sent, and the caller was not told'
+
+
+@pytest.mark.parametrize('path, order_type, nav, tier', JUDGED_ON_THE_QUOTE)
+def test_an_open_its_quote_admits_is_admitted_and_recorded_at_a_price_of_it_whatever_else_its_ticker_holds(
+        path, order_type, nav, tier):
+    """The other direction, for the same six kinds of open x 3 instruments x
+    2 sides x five worlds, on a quote whose every price is LOW: the order
+    reaches the broker as it was asked for, and the value written down for
+    the turnover budget is its value at a real price of the quote - or, for
+    a limit order, at its limit."""
+    for instrument, (_, quantity, unit) in INSTRUMENTS.items():
+        limit = round(LOW / unit, 2) if order_type == 'LIMIT' else None
+        kinds = dict.fromkeys(SIDES, 'low')
+        real = _real_prices(_quote_fields(instrument, kinds), kinds)
+        # the fixture is what it says: at every price of the quote, and at its limit, the order is inside the cap
+        # and under the threshold
+        assert max(real + [limit or 0.0]) * unit <= min(0.10 * nav, tier or math.inf), (
+            f'the fixture: {instrument} at LOW is inside every limit of this account')
+        for side, (world, filled) in itertools.product(('BUY', 'SELL'), THE_OTHER_LIMITS_ARE_JUDGED_IN.items()):
+            async def main():
+                trader, contract, _, _, _ = _world(instrument, kinds, nav=nav, tier=tier,
+                                                   beside=_beside_the_quote(instrument, filled))
+                try:
+                    refusal = await _send(trader, contract, path, side, quantity, limit=limit)
+                    submitted = [e.metadata for e in trader.event_store.events
+                                 if e.event_type == EventType.ORDER_SUBMITTED]
+                    return [float(t.order.totalQuantity) for t in trader.placed], refusal, submitted
+                finally:
+                    trader.order_tracker.close(timeout=1)
+
+            placed, refusal, submitted = asyncio.run(main())
+            assert placed == [quantity], (
+                f'{side} {quantity} {instrument} ({order_type}, {path}) on a quote at LOW was not placed as asked: '
+                f'{placed} {refusal}; beside its quote the Ticker held: {world}')
+            (record,) = submitted
+            values = [price * unit for price in real + ([limit] if limit else [])]
+            assert record['notional_evaluable'] and any(
+                math.isclose(record['notional'], value, rel_tol=1e-9) for value in values), (
+                f'{side} {quantity} {instrument} ({order_type}, {path}) was written down at {record["notional"]}, '
+                f'which is its value at no real price of its quote ({[round(value) for value in values]}); beside '
+                f'its quote the Ticker held: {world}')
 
 
 @pytest.mark.parametrize('instrument', sorted(INSTRUMENTS))
