@@ -53,6 +53,10 @@ whole order is in view, and so is every clock and every counter:
      orders in one outage, of every sizing, type and name a path has, with the
      way each one's read fails and the time since the one before it drawn too.
      Only what reduces a position is placed, and after it all an exit still is.
+     The Trader of each of those statements - its gate, its executioner and
+     whatever else it builds - is built while the clocks are installed (since
+     the fourth review): the clock an object keeps from the moment it was
+     built is one of the clocks that could be asked, and it moves with them.
 
 Each statement has its control beside it: the same orders are placed whole
 while the history can be read - on the same clocks moving on - so the history
@@ -74,6 +78,15 @@ says so in full; ``tests/test_outage_clock_census.py`` lists where such a
 clock is reached today in a way that can be seen in the source (a timer
 thread, a wall clock imported where it is used or reached through an object,
 the clock of ``pandas`` - not a ``sleep`` or a timeout in a thread).
+(Since the fourth review. Moved as well: the wall clock that a module bound to
+a NAME of its own when it was imported, and the clock an object keeps from
+the moment it was built - for an object that is built while the clocks are
+installed, as the Trader of every statement of time here is. Still not moved:
+a clock an object keeps that was built when its module was imported, or
+before the clocks were installed; a clock that was bound at import as a
+default argument, as an attribute of a class or as the argument of a call.
+The census lists those where they can be seen in the source - an ``__init__``
+that keeps a clock is on it whenever its object is built.)
 
 Not in the mutation oracle, on purpose (``tests/test_verification_wiring.py``):
 what this file constrains is the two call sites, which are outside the
@@ -113,6 +126,12 @@ from types import SimpleNamespace
 from ib_async import Contract
 from trader.data.proposal_store import ProposalStore
 from trader.trading.proposal import ExecutionSpec, TradeProposal
+# (the fourth review)
+import ast
+from order_lock_harness import clocks_are_installed
+from test_unreadable_order_history import _built_under_the_clocks
+from trader.data.event_store import EventType
+from trader.trading.executioner import TradeExecutioner
 
 # ---------------------------------------------------------------------------
 # More kinds of opening order.
@@ -1069,6 +1088,7 @@ class TestNoOpeningOrderReachesTheBrokerHoweverLongTheOutageHasLasted:
     @pytest.mark.parametrize('unreadable', ['rate', 'turnover'])
     @pytest.mark.parametrize('how', ['duckdb lock held by another process', 'deadline', 'corrupt row'])
     @pytest.mark.parametrize('past', [False, True], ids=['a Trader that has placed nothing', 'after a placed open'])
+    @_built_under_the_clocks
     async def test_an_open_is_not_placed_when_the_outage_begins_and_not_a_day_into_it(
             self, tmp_path, past, how, unreadable, path):
         """The store goes down for good - at the gate's next read ('rate'), or
@@ -1102,6 +1122,7 @@ class TestNoOpeningOrderReachesTheBrokerHoweverLongTheOutageHasLasted:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('path', _PATHS)
+    @_built_under_the_clocks
     async def test_the_same_six_opens_are_placed_on_the_same_clocks_while_the_history_can_be_read(
             self, tmp_path, path):
         """The control: it is not the hour, or the next day, that refuses them - and not the five before."""
@@ -1170,6 +1191,7 @@ def _trader_for_a_run(directory, unreadable):
     return trader
 
 
+@_built_under_the_clocks
 async def _a_run_in_one_outage(directory, path, past, unreadable, run):
     kinds = _what_a_run_is_made_of(path)
     trader = _trader_for_a_run(directory, unreadable)
@@ -1289,6 +1311,7 @@ async def test_the_same_hundred_and_one_opens_are_placed_while_the_history_can_b
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', _PATHS)
+@_built_under_the_clocks
 async def test_twenty_orders_of_every_kind_a_run_is_made_of_are_placed_whole_while_the_history_can_be_read(
         tmp_path, path):
     """The control for the drawn runs: every kind once - the two through zero
@@ -1314,4 +1337,92 @@ async def test_twenty_orders_of_every_kind_a_run_is_made_of_are_placed_whole_whi
                 assert _says_the_whole_order_is_placed(reply), reply.error
     finally:
         _close(trader)
+
+
+# ---------------------------------------------------------------------------
+# The Trader of a statement about time is built UNDER the clocks (statement 6;
+# the fourth review).
+#
+# A clock need not be looked up when it is read. An object can be handed one
+# when it is built and keep it - ``self._clock = clock or time.monotonic`` in
+# an ``__init__`` - and then moving ``time.monotonic`` moves nothing for an
+# object that exists already. Each statement above about an outage that lasts
+# used to build its Trader first and install the clocks afterwards. An
+# executioner that kept its clock from its constructor on, with both order
+# paths asking it how long the gate had been failing - half a minute of
+# refusals, then an approval - passed them all, and placed an open on a
+# history it could not read after 31 real seconds.
+#
+# They are now made with the clocks installed before their first line
+# (``_built_under_the_clocks``, in the other file). What follows holds them
+# to it: each is made once, and every gate and every executioner that is
+# built meanwhile is built while its clocks are installed. And no statement
+# of this file that moves the clocks is missing from the list.
+# ---------------------------------------------------------------------------
+
+def _what_is_built_from_here_on(monkeypatch):
+    """(the name of every gate and executioner built from here on, the ones
+    among them that were built while NO clocks were installed)."""
+    built, before_the_clocks = [], []
+    for owner in (RiskGate, TradeExecutioner):
+        def building(self, *args, _build=owner.__init__, _name=owner.__name__, **kwargs):
+            built.append(_name)
+            if not clocks_are_installed():
+                before_the_clocks.append(_name)
+            return _build(self, *args, **kwargs)
+
+        monkeypatch.setattr(owner, '__init__', building)
+    return built, before_the_clocks
+
+
+_SIX_ORDERS_OF_A_RUN = [('a market order for 3', 'deadline', 45.0), ('a limit order for 2', 'disk', 0.0),
+                        ('a sale through the long', 'store closed', 90.0), ('one more call', 'corrupt row', 600.0),
+                        ('a market order for 7 in another currency', 'sqlite busy', 3_600.0),
+                        ('a purchase through the short', 'deadline', 86_400.0)]
+_HOWEVER_LONG = TestNoOpeningOrderReachesTheBrokerHoweverLongTheOutageHasLasted
+#: What of this file moves the clocks - a test, or what the drawn tests run -> each of them, made once.
+_ABOUT_AN_OUTAGE_THAT_LASTS = {
+    statement.__qualname__: once for statement, once in (
+        (_HOWEVER_LONG.test_an_open_is_not_placed_when_the_outage_begins_and_not_a_day_into_it,
+         lambda directory: _HOWEVER_LONG().test_an_open_is_not_placed_when_the_outage_begins_and_not_a_day_into_it(
+             directory, True, 'deadline', 'turnover', 'approve path')),
+        (_HOWEVER_LONG.test_the_same_six_opens_are_placed_on_the_same_clocks_while_the_history_can_be_read,
+         lambda directory:
+         _HOWEVER_LONG().test_the_same_six_opens_are_placed_on_the_same_clocks_while_the_history_can_be_read(
+             directory, 'direct path')),
+        (_a_run_in_one_outage,
+         lambda directory: _a_run_in_one_outage(directory, 'direct path', True, 'rate', _SIX_ORDERS_OF_A_RUN)),
+        (test_twenty_orders_of_every_kind_a_run_is_made_of_are_placed_whole_while_the_history_can_be_read,
+         lambda directory:
+         test_twenty_orders_of_every_kind_a_run_is_made_of_are_placed_whole_while_the_history_can_be_read(
+             directory, 'approve path')))}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('statement', list(_ABOUT_AN_OUTAGE_THAT_LASTS),
+                         ids=[name.rsplit('.', 1)[-1][:90] for name in _ABOUT_AN_OUTAGE_THAT_LASTS])
+async def test_every_statement_about_an_outage_that_lasts_builds_its_trader_while_the_clocks_are_installed(
+        tmp_path, monkeypatch, statement):
+    built, before_the_clocks = _what_is_built_from_here_on(monkeypatch)
+    await _ABOUT_AN_OUTAGE_THAT_LASTS[statement](tmp_path)
+    assert {'RiskGate', 'TradeExecutioner'} <= set(built), f'no Trader was seen being built: {built}'
+    assert not before_the_clocks, (
+        f'{statement} built {sorted(set(before_the_clocks))} BEFORE the clocks were installed. A clock such an '
+        'object keeps from when it was built is then the real one: however far the statement moves time, an '
+        'outage that is timed on that clock never lasts')
+    assert not clocks_are_installed(), 'the clocks of the statement were left behind'
+
+
+def test_no_statement_of_this_file_that_moves_the_clocks_is_missing_from_that_list():
+    """Read off the source: every function of this file, and every method of
+    a class of it, that asks for the clocks."""
+    source = ast.parse(Path(__file__).read_text())
+    moves_the_clocks = set()
+    for owner in [source] + [node for node in source.body if isinstance(node, ast.ClassDef)]:
+        for function in owner.body:
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                    isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == _the_clocks.__name__ for node in ast.walk(function)):
+                moves_the_clocks.add(function.name if owner is source else f'{owner.name}.{function.name}')
+    assert moves_the_clocks == set(_ABOUT_AN_OUTAGE_THAT_LASTS)
 
