@@ -118,6 +118,16 @@ class Container():
         self.configuration['massive_delayed'] = self.mmr_config.massive.delayed
         self.configuration['twelvedata_api_key'] = self.mmr_config.twelvedata.api_key
 
+        # The file this Container read, for an object built from it that has to
+        # open the same file again (the Trader loads its risk limits from it:
+        # RiskLimits.load). Written after the load, so a `trader_config:` key
+        # in the YAML itself cannot name another file. A constructor parameter
+        # called `trader_config` is filled by resolve() from the TRADER_CONFIG
+        # variable when that is set - which is the variable that chose this
+        # file above - and from this entry otherwise: the same path either way.
+        # Not part of the identity (service_identity.resolve_identity).
+        self.configuration['trader_config'] = self.config_file
+
     @classmethod
     def create(cls, config_file: str = '') -> 'Container':
         with cls._instance_lock:

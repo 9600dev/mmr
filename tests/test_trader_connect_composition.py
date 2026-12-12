@@ -281,12 +281,13 @@ class TestWhatASuccessfulConnectLeavesBehind:
 # Which file the limits come from
 # --------------------------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-89: Trader.connect() calls RiskLimits.load() with no path, so a service started with '
-    '--config takes its account from that file and its risk limits from the default one'))
 def test_the_limits_are_those_of_the_file_the_service_was_started_with(stage):
     """Through ``trader_service.main --config chosen.yaml``, so that it does not matter where a
-    fix lands (the entry point, the Container or connect())."""
+    fix lands (the entry point, the Container or connect()).
+
+    (BUG-89, a strict xfail until it was fixed: connect() called RiskLimits.load() with no path,
+    so a service started with --config took its account from that file and its risk limits from
+    the default one. The table around this case is tests/test_trader_limits_file.py.)"""
     stage.write_config(max_open_orders=99, stores='default')              # the file at the default path
     chosen = stage.write_config(path=stage.tmp_path / 'chosen.yaml', paper=OTHER_PAPER_ACCOUNT,
                                 max_open_orders=MAX_OPEN_ORDERS, stores='chosen')
