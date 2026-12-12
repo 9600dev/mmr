@@ -13,6 +13,10 @@ Nothing here starts docker, a container, a service or a child process:
   test supplies in place of ``MMR()`` (:func:`run_mmr`, :class:`InProcessMmr`);
 * the SDK, where a test wants it real, is a real ``trader.sdk.MMR`` whose only fake
   is the RPC client under it (:func:`sdk_over`, :class:`RecordingRpc`);
+* where a call to trader_service is to go UNANSWERED, what the fake raises is
+  what the real client raises: each ending is made by one call through that
+  client over a scripted wire, on no socket (:data:`UNANSWERED`,
+  :func:`far_side`);
 * the loop engine is imported with two stub modules standing in for its runtime
   (:func:`load_loop_engine`);
 * where a command needs more than an SDK - a proposal to approve, a roster to
@@ -80,6 +84,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import errno
 import importlib.util
 import inspect
 import io
@@ -102,10 +107,12 @@ from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 import pytest
+import zmq
 
 import trader.mmr_cli as cli
 from trader import container as container_module
 from trader.common.reactivex import SuccessFail
+from trader.messaging import clientserver
 from trader.sdk import MMR
 
 REPO = Path(__file__).resolve().parents[1]
@@ -1053,7 +1060,9 @@ class AccountRpc(RecordingRpc):
 
     ``raises`` may also be a mapping, conId -> the exception the call ends in, for
     the other ways a call goes unanswered (the socket dropped, a reply that
-    cannot be read): what is raised then is that exception, as given.
+    cannot be read): what is raised then is that exception, as given. The
+    exceptions the REAL client ends a call in are made by :data:`UNANSWERED`,
+    below - ``raises={con_id: ending.of('place_order_simple')}``.
 
     :attr:`orders` are the orders that reached the DIRECT order entry
     (``place_order_simple``), which is the one the liquidation paths use. An order
@@ -1099,6 +1108,147 @@ class AccountRpc(RecordingRpc):
                           call.kwargs['action'], call.kwargs['quantity'], bool(call.kwargs['market_order']),
                           call.kwargs.get('limit_price'))
                 for call in self.made('place_order_simple')]
+
+
+# --------------------------------------------------------------------------- a call that gets no answer
+
+# How a call to trader_service ends when it is NOT answered is not a list of
+# exceptions somebody thought of. It was one, twice - `RuntimeError('RPC error
+# (ZMQError): ...')` standing for the client's own `RPCError`, six classes
+# standing for the nineteen the client rebuilds by name - and each time a
+# `close_position` that sent the order again after an ending the list had left
+# out passed every test. So the endings are MADE, by the client itself: one call
+# through ``RPCClient.rpc()`` and ``_SyncMethodCall.__call__``, as they are, over
+# a wire that is scripted (:class:`_Wire`). What comes out is what the SDK would
+# be handed: the client's own sentences for a request that never left and for
+# one that got no reply, every class it rebuilds from a failure on the far side,
+# and its wrapper for one it does not know.
+# tests/test_sdk_direct_order_unknown.py holds the list to the client's source:
+# every `raise` of that call is the ending of some entry.
+
+class _Wire:
+    """What the real RPC client finds where its ZeroMQ socket would be, for ONE
+    call. Nothing is dialled and nothing leaves the process: a request that is
+    "sent" is kept in :attr:`left`, and what "comes back" is what the script says.
+
+    ``route``: is a peer there to take the request - or the exception the socket
+    raises when it is asked; ``send``: what sending raises, if anything;
+    ``reply``: given the request that left, the frames that come back (None:
+    nothing does). Nothing arrives later, so no call waits, whatever its
+    timeout."""
+
+    def __init__(self, *, route=True, send=None, reply=None):
+        self.route, self.send_raises, self.reply = route, send, reply
+        self.left: list = []
+        self._arrived: list = []
+
+    def poll(self, timeout=None, flags=zmq.POLLIN) -> int:
+        if flags == zmq.POLLOUT:
+            if isinstance(self.route, BaseException):
+                raise self.route
+            return int(bool(self.route))
+        return int(bool(self._arrived))
+
+    def send(self, payload, flags=0) -> None:
+        if self.send_raises is not None:
+            raise self.send_raises
+        request = clientserver.unpack(payload)
+        self.left.append(request)
+        frames = self.reply(request) if self.reply is not None else None
+        if frames is not None:
+            self._arrived.append(frames)
+
+    def recv_multipart(self, flags=0) -> list:
+        return self._arrived.pop(0)
+
+
+class _HeldByAnotherCall:
+    """The client's lock, as a call finds it when another call holds it until the
+    deadline."""
+
+    def acquire(self, timeout=None) -> bool:
+        return False
+
+    def release(self) -> None:
+        pass
+
+
+@dataclass(frozen=True)
+class Unanswered:
+    """One way a call to trader_service ends in an exception instead of an answer,
+    as the REAL client ends it."""
+    how: str
+    wire: Callable[[], Optional[_Wire]]                  # a new wire for each call; None: there is no socket
+    busy: bool = False                                   # the client is in another call until the deadline
+    reads_as: Any = None                                 # the type the caller asked the reply to be read as
+
+    def _ends(self, method: str) -> tuple:
+        wire = self.wire()
+        client = clientserver.RPCClient.__new__(clientserver.RPCClient)      # no ZeroMQ context, no address
+        client.timeout, client.error_table = 30, None
+        client.socket, client.is_setup = wire, wire is not None
+        client._lock = _HeldByAnotherCall() if self.busy else threading.Lock()
+        client._reset_socket = lambda: None              # the real one opens a new socket and connects it
+        try:
+            answer = getattr(client.rpc(return_type=self.reads_as), method)()
+        except Exception as raised:
+            return raised, bool(wire is not None and wire.left)
+        raise AssertionError(f'{self.how}: the call was answered with {answer!r} - not a way to go unanswered')
+
+    def of(self, method: str = 'place_order_simple') -> Exception:
+        """What a call of ``method`` raises when it ends this way - made by the
+        client, a new exception each time."""
+        return self._ends(method)[0]
+
+    @property
+    def left(self) -> bool:
+        """Had the request left this process when the call ended? If it had, the far
+        side may have acted on it - whatever the caller was told."""
+        return self._ends('place_order_simple')[1]
+
+
+def far_side(exc_type: str, *exc_args, how: Optional[str] = None) -> Unanswered:
+    """trader_service's handler raised. Its reply carries the NAME of the exception's
+    type and the exception's arguments (``RPCServer._handle_request``); the client
+    makes of them what it can: a class it knows by that name, rebuilt from the
+    arguments, or its own ``RPCError``."""
+    def reply(request):
+        return [clientserver.pack({'req_id': request['req_id'], 'error': True, 'exc_type': exc_type,
+                                   'exc_args': exc_args})]
+    return Unanswered(how or f'the far side failed: {exc_type}', lambda: _Wire(reply=reply))
+
+
+def _not_what_was_asked_for(request):
+    """An answer - the far side HAS acted - that the client cannot read as the type
+    the caller asked for."""
+    return [clientserver.pack({'req_id': request['req_id'], 'result': [1, 2, 3, 4, 5, 6, 7], 'error': False})]
+
+
+# The names of the exception types the client rebuilds from a far-side failure
+# as a class of its own (its table: the standard ones, and the unpickler's).
+REBUILT_BY_NAME = tuple(sorted(clientserver._STDLIB_EXCEPTIONS))
+
+UNANSWERED = (
+    # The request never left this process ...
+    Unanswered('there is no socket', lambda: None),
+    Unanswered('the client was busy until the deadline', _Wire, busy=True),
+    Unanswered('no route before the deadline', lambda: _Wire(route=False)),
+    Unanswered('the request could not be sent', lambda: _Wire(send=zmq.Again())),
+    Unanswered('the socket failed before the request left', lambda: _Wire(route=zmq.ZMQError(errno.ENOTSOCK))),
+    # ... and it had left: the far side may have acted on it.
+    Unanswered('no reply before the deadline', _Wire),
+    Unanswered('a reply that cannot be read', lambda: _Wire(reply=lambda request: [b'\xc1'])),
+    Unanswered('an answer that is not what was asked for', lambda: _Wire(reply=_not_what_was_asked_for),
+               reads_as=SuccessFail),
+    *(far_side(name, 'the handler of trader_service failed') for name in REBUILT_BY_NAME),
+    # ... rebuilt as OSError(errno, words), which Python makes a SUBCLASS of: ConnectionResetError.
+    far_side('OSError', errno.ECONNRESET, 'Connection reset by peer',
+             how='the far side failed: OSError with the errno of a reset connection'),
+    far_side('IOException', 'IO Error: Could not set lock on file mmr.duckdb: Conflicting lock is held',
+             how='the far side failed: a type the client does not know (IOException)'),
+    far_side('InvalidProposalTransition', 'APPROVED -> PENDING is not a transition',
+             how='the far side failed: a type the client does not know (InvalidProposalTransition)'),
+)
 
 
 @dataclass(frozen=True)

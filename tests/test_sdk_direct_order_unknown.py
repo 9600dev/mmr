@@ -26,19 +26,36 @@ before it: the second market close, once the first has filled, opens the
 opposite position.
 
 The SDK here is the real ``trader.sdk.MMR``; the fake is the RPC client under it.
+
+"Raises" is what the client under the SDK raises, and that is not written down
+here: every way the real client ends a call without an answer is MADE by that
+client, over a scripted wire (``UNANSWERED`` in the harness) - its own verdicts
+before the request has left and after, each of the nineteen classes it rebuilds
+by name from a failure on the far side, and its ``RPCError`` for one it does not
+know. The lists this file began with were written by hand - four exceptions, six
+classes, and a ``RuntimeError`` that wore the text of an RPCError - and an order
+sent a second time after an RPCError (or an AttributeError, a TypeError ...)
+passed every test: by ``close_position``, and by ``buy`` / ``sell`` as well. The
+last test holds ``UNANSWERED`` to the client's own source.
 """
 from __future__ import annotations
 
+import ast
+import inspect
 import json
+import textwrap
 
 import pytest
+import zmq
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from ib_async import Contract
 
-from agent_surface_harness import (TRADER_READS, AccountRpc, Holding, RecordingRpc, SentOrder,  # noqa: F401
-                                   no_role_from_the_shell, nothing_leaves_the_process, run_mmr, sdk_over)
+from agent_surface_harness import (REBUILT_BY_NAME, TRADER_READS, UNANSWERED, AccountRpc, Holding,  # noqa: F401
+                                   RecordingRpc, SentOrder, far_side, no_role_from_the_shell,
+                                   nothing_leaves_the_process, run_mmr, sdk_over)
 from trader.common.reactivex import SuccessFail
+from trader.messaging import clientserver
 
 
 def _sdk(place):
@@ -69,8 +86,36 @@ TRANSPORT_FAILURES = [
     OSError(54, 'Connection reset by peer'),
 ]
 
+# Those four were written by hand. Beside them, every way the REAL client ends a
+# call without an answer - each made by that client (UNANSWERED, in the harness).
+# (In five of them the request never left, and the client's sentence says so. The
+# SDK does not tell those apart - a failure on the far side can be of the same
+# class - and answers UNKNOWN for them as for the rest: that is its contract, at
+# the top of this file, and what is asserted.)
+EVERY_WAY_THE_RPC_RAISES = [pytest.param(error, id=type(error).__name__) for error in TRANSPORT_FAILURES] + [
+    pytest.param(ending.of('place_order_simple'), id=ending.how) for ending in UNANSWERED]
 
-@pytest.mark.parametrize('error', TRANSPORT_FAILURES, ids=lambda error: type(error).__name__)
+# For the properties: what a call ends in. A class with any text in it (as these
+# tests began); any ending of the real client; and a failure of the far side
+# under ANY type name with any words - what the client makes of that is the
+# client's business (a class it rebuilds by that name, or its RPCError), and a
+# second attempt keyed on the name the wire carried is as wrong as one keyed on
+# a class. (Three kinds where there was one: the two properties that draw from
+# this run three times the examples they did, so the first kind keeps its share.)
+_TYPE_NAME = st.one_of(
+    st.sampled_from(REBUILT_BY_NAME),
+    st.sampled_from(['IOException', 'TransactionException', 'InvalidProposalTransition', 'TraderException',
+                     'ZMQError', 'BrokenPipeError', 'ConnectionResetError', 'CancelledError', 'Exception']),
+    st.from_regex(r'[A-Z][A-Za-z]{2,20}(Error|Exception)', fullmatch=True))
+_RAISED = st.one_of(
+    st.builds(lambda failure, message: failure(message),
+              st.sampled_from([TimeoutError, ConnectionError, RuntimeError, ValueError, KeyError, OSError]),
+              st.text(max_size=60)),
+    st.sampled_from(UNANSWERED).map(lambda ending: ending.of('place_order_simple')),
+    st.builds(far_side, _TYPE_NAME, st.text(max_size=60)).map(lambda ending: ending.of('place_order_simple')))
+
+
+@pytest.mark.parametrize('error', EVERY_WAY_THE_RPC_RAISES)
 @pytest.mark.parametrize('side,action', [('buy', 'BUY'), ('sell', 'SELL')])
 def test_an_order_whose_rpc_raises_is_unknown_and_names_its_intent(side, action, error):
     sdk, rpc = _sdk(_never_answers(error))
@@ -89,25 +134,26 @@ def test_an_order_whose_rpc_raises_is_unknown_and_names_its_intent(side, action,
     assert result.not_submitted is False                           # "provably sent nothing" is exactly what it is not
 
 
-@settings(max_examples=120, deadline=None)
+@settings(max_examples=360, deadline=None)
 @given(side=st.sampled_from(['buy', 'sell']),
        size=st.one_of(st.fixed_dictionaries({'quantity': st.floats(min_value=0.01, max_value=1e6)}),
                       st.fixed_dictionaries({'amount': st.floats(min_value=1.0, max_value=1e7)})),
        price=st.one_of(st.just({'market': True}),
                        st.fixed_dictionaries({'limit_price': st.floats(min_value=0.01, max_value=1e5)})),
-       failure=st.sampled_from([TimeoutError, ConnectionError, RuntimeError, ValueError, KeyError, OSError]),
-       message=st.text(max_size=60))
-def test_whatever_the_order_and_whatever_was_raised_the_verdict_is_unknown(side, size, price, failure, message):
-    """For every direct order and every exception the transport can raise, with any
-    text in it - including text that itself says the order was refused: UNKNOWN, the
-    intent that was sent, one attempt, and never the 'provably not sent' flag."""
-    sdk, rpc = _sdk(_never_answers(failure(message)))
+       error=_RAISED)
+def test_whatever_the_order_and_whatever_was_raised_the_verdict_is_unknown(side, size, price, error):
+    """For every direct order and every exception the transport can raise - each way
+    the real client ends a call, a far-side failure under any type name with any
+    words, and (as before) six classes with any text in them, including text that
+    itself says the order was refused: UNKNOWN, the intent that was sent, one
+    attempt, and never the 'provably not sent' flag."""
+    sdk, rpc = _sdk(_never_answers(error))
     result = getattr(sdk, side)('BHP', **size, **price)
     (sent,) = rpc.made('place_order_simple')
     assert not result.is_success() and result.error.startswith('UNKNOWN: direct order intent ')
     assert sent.kwargs['client_intent_id'] in result.error and result.error.endswith('reconcile before retrying')
     assert result.client_intent_id == sent.kwargs['client_intent_id']
-    assert result.not_submitted is False and isinstance(result.exception, failure)
+    assert result.not_submitted is False and result.exception is error
 
 
 def test_an_answer_from_the_server_is_passed_on_as_it_is():
@@ -234,9 +280,12 @@ CLOSES = {
     'by the alias': (['c', 'WDS', '--yes'], SentOrder(500001, 'WDS', 'SELL', 7.5, True, None)),
 }
 
-# What the order's RPC ends in when it is not answered: the client's own verdict
-# once the request has left (its two wordings), and what a broken connection or a
-# failure on the far side comes back as.
+# Six endings of an order's RPC that is not answered, WRITTEN BY HAND: the
+# client's two verdicts once the request has left, in its words, and four guesses
+# at what a broken connection or a failure on the far side comes back as. They
+# are examples, not the client's vocabulary - none is the client's RPCError, and
+# of the classes it rebuilds by name they have three. Every way the real client
+# ends a call is UNANSWERED (the harness): the tests further down walk it.
 CLOSE_NOT_ANSWERED = {
     "the client's timeout": TimeoutError('RPC place_order_simple timed out after 30s; outcome UNKNOWN'),
     'the reply was lost after the request left': TimeoutError(
@@ -266,12 +315,13 @@ def test_whatever_the_answer_a_close_is_sent_once(named, answer):
 @pytest.mark.parametrize('ending', CLOSE_NOT_ANSWERED)
 @pytest.mark.parametrize('named', CLOSES)
 def test_a_close_that_is_not_answered_is_sent_once_and_the_caller_hears_what_the_transport_said(named, ending):
-    """`close X --yes` whose order is not answered, in every way a call can end
-    without an answer. The order may be working: it went to the order entry ONCE
-    (sent again, the second market close opens the opposite position as soon as the
-    first has filled), nothing else was asked for, the command failed, it did not
-    say "submitted" or that nothing was sent - and the transport's own words, which
-    for the client's timeout are "outcome UNKNOWN", reached the caller."""
+    """`close X --yes` whose order is not answered, in each of the six ways written
+    down above (every way the real client has is the next test). The order may be
+    working: it went to the order entry ONCE (sent again, the second market close
+    opens the opposite position as soon as the first has filled), nothing else
+    was asked for, the command failed, it did not say "submitted" or that nothing
+    was sent - and the transport's own words, which for the client's timeout are
+    "outcome UNKNOWN", reached the caller."""
     argv, closing_order = CLOSES[named]
     error = CLOSE_NOT_ANSWERED[ending]
     rpc = AccountRpc(BOOK, place_order_simple=_never_answers(error))
@@ -281,6 +331,29 @@ def test_a_close_that_is_not_answered_is_sent_once_and_the_caller_hears_what_the
     assert result.returncode == 1
     assert str(error) in result.flat
     assert 'submitted' not in result.flat and not _says_nothing_was_sent(result.flat)
+
+
+@pytest.mark.parametrize('ending', UNANSWERED, ids=lambda ending: ending.how)
+@pytest.mark.parametrize('named', CLOSES)
+def test_a_close_is_sent_once_however_the_real_client_ended_the_call(named, ending):
+    """`close X --yes`, for EVERY way the real client ends a call without an answer -
+    before the request left (no socket, a busy client, no route, a send that
+    failed, a socket that broke), after it (no reply, an unreadable one, an answer
+    it cannot read), and a failure on the far side, as each class the client
+    rebuilds by name and as its RPCError. Whatever it was: ONE order reached the
+    order entry - the position's own, the reducing side, the size asked - nothing
+    else was asked of trader_service, the command failed and did not say
+    "submitted", and what the client said reached the caller. Where the request
+    had left - the order may be working - nothing says that it was not sent."""
+    argv, closing_order = CLOSES[named]
+    error = ending.of('place_order_simple')
+    rpc = AccountRpc(BOOK, place_order_simple=_never_answers(error))
+    result = run_mmr(argv, sdk_over(rpc))
+    assert rpc.orders == [closing_order]
+    assert rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 1
+    assert str(error) in result.flat and 'submitted' not in result.flat
+    assert not (ending.left and _says_nothing_was_sent(result.flat))
 
 
 @pytest.mark.parametrize('ending', CLOSE_NOT_ANSWERED)
@@ -301,31 +374,61 @@ def test_closing_everything_does_not_report_an_unanswered_close_as_done_or_as_ne
     assert result.returncode == 1
 
 
+@pytest.mark.parametrize('ending', UNANSWERED, ids=lambda ending: ending.how)
+def test_closing_everything_reports_a_close_the_real_client_gave_up_on_as_neither_done_nor_never_sent(ending):
+    """The same, for every way the real client ends a call: F's close went out once,
+    what the client said reached the caller, no line says F was submitted, and the
+    exit status says the liquidation failed. Where the request had left, nothing
+    says that it was not sent."""
+    error = ending.of('place_order_simple')
+    rpc = AccountRpc(BOOK, raises={9599491: error})
+    result = run_mmr(['close-all-positions', '--yes'], sdk_over(rpc))
+    assert rpc.orders.count(SentOrder(9599491, 'F', 'SELL', 100.0, True, None)) == 1
+    assert str(error) in result.flat and 'Close F: submitted' not in result.flat
+    assert not (ending.left and _says_nothing_was_sent(result.flat))
+    assert result.returncode == 1
+
+
 _held = st.one_of(st.integers(min_value=1, max_value=250_000).map(float),
                   st.floats(min_value=1e-4, max_value=5e4, allow_nan=False, allow_infinity=False))
 
 
-@settings(max_examples=120, deadline=None)
-@given(size=_held, short=st.booleans(),
-       failure=st.sampled_from([TimeoutError, ConnectionError, RuntimeError, ValueError, KeyError, OSError]),
-       message=st.text(max_size=60))
-def test_whatever_was_raised_the_sdk_makes_one_attempt_at_a_close(size, short, failure, message):
-    """``MMR.close_position`` itself, for a long or a short of any size and every
-    exception the transport can raise, with any text in it - text that says it
-    timed out, text that says the order was refused: ONE attempt, on the reducing
-    side, for the size held, nothing through any other entry, and never a success.
-    (Today the exception reaches the caller as it is; an SDK that answered UNKNOWN
-    instead, as it does for buy and sell, satisfies this as well.)"""
-    held = -size if short else size
+def _one_attempt_at_the_close(held: float, error) -> None:
+    """``MMR.close_position`` on a position of ``held`` (signed) whose order ends in
+    ``error``: ONE attempt, on the reducing side, for the size held, nothing
+    through any other entry of the service, and never a success."""
     rpc = AccountRpc([Holding('BHP', 4036812, held, currency='AUD', exchange='ASX', primary='ASX', price=41.6)],
-                     place_order_simple=_never_answers(failure(message)))
+                     place_order_simple=_never_answers(error))
     try:
         outcome = sdk_over(rpc).close_position('BHP', con_id=4036812)
     except Exception as raised:
         outcome = raised
-    assert rpc.orders == [SentOrder(4036812, 'BHP', 'BUY' if short else 'SELL', size, True, None)]
+    assert rpc.orders == [SentOrder(4036812, 'BHP', 'SELL' if held > 0 else 'BUY', abs(held), True, None)]
     assert rpc.more_than_reads == ['place_order_simple']
-    assert isinstance(outcome, failure) or not outcome.is_success()
+    assert isinstance(outcome, type(error)) or not outcome.is_success()
+
+
+@settings(max_examples=360, deadline=None)
+@given(size=_held, short=st.booleans(), error=_RAISED)
+def test_whatever_was_raised_the_sdk_makes_one_attempt_at_a_close(size, short, error):
+    """``MMR.close_position`` itself, for a long or a short of any size and every
+    exception the transport can raise - each way the real client ends a call, a
+    far-side failure under any type name with any words, and (as before) six
+    classes with any text in them: text that says it timed out, text that says
+    the order was refused. ONE attempt, on the reducing side, for the size held,
+    nothing through any other entry, and never a success. (Today the exception
+    reaches the caller as it is; an SDK that answered UNKNOWN instead, as it does
+    for buy and sell, satisfies this as well.)"""
+    _one_attempt_at_the_close(-size if short else size, error)
+
+
+@pytest.mark.parametrize('ending', UNANSWERED, ids=lambda ending: ending.how)
+@pytest.mark.parametrize('held', [7.5, -340.0], ids=['a fractional long', 'a short'])
+def test_however_the_real_client_ended_the_call_the_sdk_makes_one_attempt_at_a_close(held, ending):
+    """The property above draws its endings; this walks them - EVERY way the real
+    client ends a call, for a long and for a short - so that none of the classes
+    it can raise is left to the luck of a draw."""
+    _one_attempt_at_the_close(held, ending.of('place_order_simple'))
 
 
 def test_nothing_else_was_asked_for_counts_every_call_that_is_not_a_read():
@@ -358,3 +461,87 @@ def test_what_the_harness_leaves_out_as_a_read_is_a_read_of_the_real_service():
     classed = {name: TRADER_ENDPOINTS.get(name, ('not an endpoint of trader_service',))[0] for name in TRADER_READS}
     assert classed == dict.fromkeys(TRADER_READS, READ)
     assert not {'cancel_all', 'place_order_simple'} & TRADER_READS
+
+
+# --------------------------------------------------------------------------- UNANSWERED is the client's own
+
+def _raises_of(function) -> list:
+    """Every ``raise`` in the source of ``function`` as (what is raised, the words it
+    is given): the class that is named and the literal pieces of its message; or
+    ('raise', ()) for a bare re-raise; or (the function called, ()) where what is
+    raised is made by another function."""
+    sites = []
+    for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(function)))):
+        if not isinstance(node, ast.Raise):
+            continue
+        if node.exc is None:
+            sites.append(('raise', ()))
+            continue
+        made = node.exc
+        words = made.args[0] if isinstance(made, ast.Call) and made.args else None
+        pieces = ((words.value,) if isinstance(words, ast.Constant) else
+                  tuple(part.value for part in words.values if isinstance(part, ast.Constant))
+                  if isinstance(words, ast.JoinedStr) else ())
+        sites.append((ast.unparse(made.func if isinstance(made, ast.Call) else made), pieces))
+    return sites
+
+
+def test_the_ways_a_call_goes_unanswered_are_the_ways_the_real_client_ends_one():
+    """UNANSWERED is made by the client, so each of its entries IS something the
+    client raises. This is the other direction: nothing the client raises is
+    missing from it. Read from the source of a call - ``RPCClient.rpc``,
+    ``_require_socket`` and ``_SyncMethodCall.__call__`` - every ``raise`` is one
+    of three things, and each is the ending of some entry:
+
+    * a class with a sentence: some entry ends in that class with those words.
+      All but two, which refuse a call that is WRITTEN wrongly - no method name,
+      a timeout that is not a positive number - and cannot come out of a named
+      call made with the client's own timeout;
+    * a bare ``raise``, which lets out whatever the socket raised before the
+      request had left: one entry ends in the socket's own error, unchanged;
+    * what ``_reconstruct_rpc_exception`` makes of a failure on the far side:
+      every class its table rebuilds by name is the exact class of some entry,
+      and so is its fallback, RPCError.
+
+    (Reading an answer as the type the caller asked for has no ``raise`` of the
+    client's own; one entry ends there too.) A new ``raise`` in that call - a new
+    way for an order to go unanswered - fails here until an entry ends in it."""
+    endings = {ending.how: ending.of('place_order_simple') for ending in UNANSWERED}
+    assert len(endings) == len(UNANSWERED)               # each is told apart by what it is called
+    said = [(type(error).__name__, str(error)) for error in endings.values()]
+    never_from_a_named_call, made_by_another_function = [], set()
+    for function in (clientserver.RPCClient.rpc, clientserver.RPCClient._require_socket,
+                     clientserver._SyncMethodCall.__call__):
+        for raised, pieces in _raises_of(function):
+            if raised == 'raise':
+                continue
+            if not pieces:
+                made_by_another_function.add(raised)
+            elif not any(name == raised and all(piece in sentence for piece in pieces) for name, sentence in said):
+                never_from_a_named_call.append((raised, ''.join(pieces)))
+    assert sorted(never_from_a_named_call) == [('ValueError', 'RPC method name is empty'),
+                                               ('ValueError', 'RPC timeout must be finite and positive')]
+    assert made_by_another_function == {'_reconstruct_rpc_exception'}
+    assert type(endings['the socket failed before the request left']) is zmq.ZMQError         # the bare raise
+    assert type(endings['an answer that is not what was asked for']) is TypeError             # the reading
+    exact = {type(error) for error in endings.values()}
+    assert exact >= set(clientserver._STDLIB_EXCEPTIONS.values()) | {clientserver.RPCError}
+    assert len(clientserver._STDLIB_EXCEPTIONS) == 19    # "the nineteen classes", wherever this package says so
+    # ... and what the tests above take from an entry besides its exception: had the request left?
+    assert [ending.how for ending in UNANSWERED if not ending.left] == [
+        'there is no socket', 'the client was busy until the deadline', 'no route before the deadline',
+        'the request could not be sent', 'the socket failed before the request left']
+
+
+@pytest.mark.parametrize('name', REBUILT_BY_NAME)
+def test_a_far_side_failure_is_rebuilt_by_the_real_client_whatever_its_words(name):
+    """``far_side`` is the reply of a handler that raised, read by the real client:
+    for a type name the client knows, the class of that name - whatever the
+    arguments were (two of them, none) - and for a name it does not know, its
+    RPCError, which keeps the name and the arguments."""
+    known = clientserver._STDLIB_EXCEPTIONS[name]
+    assert isinstance(far_side(name, 'the event store is locked', 7).of('cancel_all'), known)
+    assert isinstance(far_side(name).of('cancel_all'), known)
+    unknown = far_side(f'Wrapped{name}', 'the event store is locked', 7).of('cancel_all')
+    assert type(unknown) is clientserver.RPCError
+    assert unknown.exc_type == f'Wrapped{name}' and unknown.exc_args == ('the event store is locked', 7)
