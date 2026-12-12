@@ -467,6 +467,26 @@ def give_up_on_a_history_request_after(monkeypatch, seconds: float) -> None:
     monkeypatch.setattr(execution_replay, 'replay_execution_history', impatient)
 
 
+@pytest.mark.asyncio
+async def test_a_snapshot_that_had_to_replay_shows_what_its_replay_learned(tmp_path):
+    """The tracker owes a replay, and while it does the stop trades without a
+    word reaching MMR. The snapshot replays before it answers, so that what
+    the replay learned is IN the answer: the stop filled, its shares gone, and
+    the fill in the ledger once. Replayed after the rows were read, the same
+    snapshot would be "complete" beside a stop it still shows working."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        await owing_stack(stack)
+        the_stop_trades_and_nobody_is_told(stack)
+        control(stack.rows()[(ACCOUNT, 1818)]['status'] == 'PreSubmitted', 'the tracker still has the stop working')
+
+        snapshot = await stack.trader.execution_snapshot()
+        assert the_stop(snapshot) == ('Filled', 40.5, 0)
+        assert snapshot['positions'] == []
+        assert (snapshot['executions_complete'], snapshot['complete']) == (True, True)
+        await stack.settled()
+        assert [(e.action, e.quantity, e.price) for e in stack.fills() if e.order_id == 18] == [('SELL', 40.5, 8.97)]
+
+
 UNREADABLE = ['the completed-orders request is not answered', 'the executions request is not answered',
               'the request ends in an error']
 
