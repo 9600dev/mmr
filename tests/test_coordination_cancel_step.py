@@ -58,17 +58,28 @@ the exit -- is run for each of those exits as well, for the operator and for
 a strategy: a protective order that got past it against a reversed position
 would open.
 
+And both hold whoever sends the exit and whatever competes for the shares:
+named cases and generated books run a strategy's exits beside the
+operator's, every combination of the sender's own working exits, other
+owners' and an unconfirmed claim at either read, exits for part of the
+position, and a position that reads infinite on the other side of flat.
+
 A test here scripts the broker, so each one checks that the broker did what
 was scripted. Those checks raise ``HarnessError``, never ``AssertionError``,
 and the strict xfails expect an ``AssertionError``: a cell whose event did
 not take place fails loudly instead of being counted as the expected failure.
 """
 import asyncio
+import tempfile
 import threading
 from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import NamedTuple
 
 import pytest
 import reactivex.operators as ops
+from hypothesis import HealthCheck, event, given, settings, strategies as st
 from ib_async import OrderStatus, Position, Stock, Trade
 
 from review.test_review_order_contract import _coordinated_trader, _stock
@@ -1026,6 +1037,316 @@ async def test_nothing_is_left_for_an_exit_of_any_kind_when_its_stop_filled_and_
     assert not result.is_success()
     assert 'UNKNOWN: reduction already filled or reserved' in _said(result), _other_words(result)
     assert foreign.orderStatus.status == 'Submitted' and trader.client.ib.cancelOrder.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# ... whatever competes for the shares, whoever sends the exit, and however
+# much of the position it asks for
+# ---------------------------------------------------------------------------
+# Each test above meets the position with ONE book (the sender's stop for
+# everything; a claim alone; another owner's stop beside it) and ONE size
+# (the whole position), and where the position cannot be believed with ONE
+# sender, the operator. The refusals are about none of those. A strategy's
+# exits come in by the same doors -- the auto-executor closes through approve
+# and protects through `protect`, with nobody watching. And a read is reached
+# in more states than those: the first with an order working AND a claim
+# standing; the second with nothing but a claim on the shares, or after a
+# cancel BESIDE another owner's order or a claim -- and a position that has
+# reversed is met there with nothing cancelled at all. A refusal that looked
+# at who sends the exit, or at what else is in the book, before it looked at
+# the position would pass everything above.
+#
+# So the rule is stated for a book and an exit, in fifths of the position:
+#
+#   * what competes -- the sender's own working exits, other owners', an
+#     earlier send of unknown outcome -- in each of the SEVEN combinations of
+#     those three, each working exit a stop, a trailing stop, a take-profit
+#     limit or an unfilled market order;
+#   * the exit through any way in, for the operator or for a strategy, long
+#     or short, at any size that reaches the read in question;
+#   * from the first read on or from the second, a position that cannot be
+#     believed, in one of FOUR ways: the three above, and an infinity on the
+#     OTHER side of flat -- which the fit test of the first read (it compares
+#     with the absolute value) would take for room without end;
+#   * or, from the second read on, a position that can be read and that the
+#     exit cannot be sized against: flat, on the other side, or with nothing
+#     left beyond what other owners and the claim hold.
+#
+# Named cases come first, one for each wrong coordinator that was found to
+# pass everything above this section. Then, for each read and each of the
+# seven combinations, generated ones.
+
+RESTING_KINDS = ('STP', 'TRAIL', 'LMT', 'MKT')
+ON_THE_OTHER_SIDE = 'infinite on the other side'
+UNBELIEVABLE_EITHER_SIDE = UNBELIEVABLE + (ON_THE_OTHER_SIDE,)
+FLAT, REVERSED, NOTHING_LEFT = 'flat', 'reversed', 'nothing left'
+GONE = (FLAT, REVERSED, NOTHING_LEFT)
+WHO_COMPETES = (('own',), ('others',), ('claim',), ('own', 'others'), ('own', 'claim'), ('others', 'claim'),
+                ('own', 'others', 'claim'))
+
+
+class Case(NamedTuple):
+    """One exit and the book it meets; sizes in fifths of the position."""
+    held: int           # the position: signed, a multiple of five shares
+    read: str           # 'first' or 'second': the read from which the position is what ``how`` says
+    own: tuple          # the sender's own working exits: ((kind, fifths), ...)
+    theirs: tuple       # other owners' working exits: ((kind, fifths), ...)
+    claim: int          # fifths claimed by an earlier send of unknown outcome
+    door: str
+    kind: str
+    sender: str
+    asked: int          # fifths the exit asks for
+    how: str            # one of UNBELIEVABLE_EITHER_SIDE, or (second read only) of GONE
+
+
+def _what_the_position_request_answers(trader, case):
+    """From the read in question on. A position that cannot be believed is
+    ``_position_that_cannot_be_believed`` with one answer more, an infinity
+    on the other side of flat. One that is gone reads flat; one that has
+    reversed reads its whole size on the other side (so that, sized against
+    it, something would be free beside whatever else is in the book); and
+    with nothing left it reads exactly what other owners' orders and the
+    claim hold between them."""
+    account, side, fifth = trader.ib_account, (1 if case.held > 0 else -1), abs(case.held) // 5
+    if case.how in UNBELIEVABLE:
+        return _position_that_cannot_be_believed(trader, case.held, case.how)
+    reading = {ON_THE_OTHER_SIDE: float('inf') * -side, FLAT: 0, REVERSED: -case.held,
+               NOTHING_LEFT: side * fifth * (sum(fifths for _kind, fifths in case.theirs) + case.claim)}[case.how]
+    return lambda: [Position(account, _stock(), reading, 10), Position(account, OTHER, OTHER_HELD, 5)]
+
+
+async def _play(home, case):
+    """Build the book of ``case`` through the real paths (the trader is the
+    one ``make`` builds), send its exit with the position changing at its
+    read, and report what happened."""
+    competing = sum(fifths for _kind, fifths in case.own + case.theirs) + case.claim
+    not_the_senders = competing - sum(fifths for _kind, fifths in case.own)
+    _require(1 <= competing <= 5 and 1 <= case.asked <= 5 and abs(case.held) % 5 == 0, f'not a book: {case}')
+    if case.read == 'second':
+        # Something is free for the sender (or the exit is deferred before
+        # the second read) and the exit does not fit beside what competes
+        # (or it goes out after the first).
+        _require(not_the_senders <= 4 and competing + case.asked > 5, f'never reaches the second read: {case}')
+    _require(case.how in UNBELIEVABLE_EITHER_SIDE or (case.how in GONE and case.read == 'second'),
+             f'{case.how} is not refused at the {case.read} read: {case}')
+    _require(case.how != NOTHING_LEFT or not_the_senders,
+             f'with nobody else in the book, nothing left is flat: {case}')
+    trader = _coordinated_trader(home, held=case.held)
+    trader.executioner._cancel_wait_timeout = 30.0
+    trader.ACCEPTANCE_TIMEOUT_S = 0.2
+    trader.get_positions = lambda: [Position(trader.ib_account, _stock(), trader.inventory, 10),
+                                    Position(trader.ib_account, OTHER, OTHER_HELD, 5)]
+    try:
+        fifth = abs(case.held) // 5
+        mine = '' if case.sender == OPERATOR else case.sender
+        # Whoever is not the sender: two strategies beside the operator; the
+        # operator, then another strategy, beside a strategy.
+        others = ('orb_other', 'orb_third') if case.sender == OPERATOR else ('', 'orb_other')
+        if case.claim:
+            await _lost_send(trader, case.claim * fifth)
+        theirs = [await _resting(trader, kind, fifths * fifth, owner=others[n])
+                  for n, (kind, fifths) in enumerate(case.theirs)]
+        own = [await _resting(trader, kind, fifths * fifth, owner=mine) for kind, fifths in case.own]
+        bystander = await _protect(trader, OTHER_HELD, contract=OTHER)
+        _require(all(trade.orderStatus.status == 'Submitted' for trade in own + theirs + [bystander]),
+                 f'the book was not built as drawn: {_book(trader)}')
+        before = len(trader.placed)
+        nth = 1 if case.read == 'first' else 2
+        counted = _dark_from_the_count(trader, _what_the_position_request_answers(trader, case), nth)
+
+        result = await _send(trader, case.door, case.kind, case.asked * fifth, case.sender)
+
+        _require(len(counted) >= nth, f'the reservations were counted {len(counted)} time(s), not {nth}: '
+                                      f'the position never changed at the {case.read} read')
+        return SimpleNamespace(
+            result=result, sent=_sent_after(trader, before), cancels=trader.client.ib.cancelOrder.call_count,
+            own=[trade.orderStatus.status for trade in own],
+            others=[trade.orderStatus.status for trade in theirs + [bystander]], book=_book(trader))
+    finally:
+        trader.order_tracker.close(timeout=1)
+        journal = getattr(trader, '_server_order_journal', None)
+        if journal is not None:
+            journal.journal.close()
+
+
+def _nothing_is_sent_and_the_exit_is_refused(case):
+    """The rule, for one case. The harm first: nothing was sent -- not the
+    exit, and no cancelled order put back blind. Then what may have been
+    touched: nothing at the first read; at the second every working exit of
+    the sender (they were cancelled to make room) and no order of anybody
+    else. Then the refusal, which is UNKNOWN in every case and says which
+    of the three it is."""
+    with tempfile.TemporaryDirectory() as home:
+        seen = asyncio.run(_play(Path(home), case))
+    what = f'{case}: {seen.book}'
+    harm = 'an order was sent that the position does not allow' if case.how in GONE else SENT_BLIND
+    assert seen.sent == [], f'{harm} -- {what}'
+    assert all(status == 'Submitted' for status in seen.others), f'an order of somebody else was touched -- {what}'
+    if case.read == 'first':
+        assert seen.cancels == 0 and all(status == 'Submitted' for status in seen.own), f'{CANCELLED_BLIND} -- {what}'
+    else:
+        assert seen.cancels == len(case.own) and all(status == 'Cancelled' for status in seen.own), what
+    assert not seen.result.is_success(), what
+    refusal = ('UNKNOWN: reduction already filled or reserved' if case.how in GONE
+               else 'UNKNOWN: cannot coordinate reductions without broker inventory' if case.read == 'first'
+               else 'UNKNOWN: broker inventory unreadable after cancellation')
+    assert refusal in _said(seen.result), f'{_other_words(seen.result)} -- {what}'
+
+
+# One case for each wrong coordinator that passes everything above this
+# section. Each is a refusal keyed on something that is not the position;
+# with it in place the case named here ends with an order sent (or, where
+# the comment says so, with the wrong refusal).
+_NAMED = [
+    # "only the operator's exit is refused", at the second read: the
+    # auto-executor's close goes out in full with its own stop cancelled.
+    pytest.param(Case(held=100, read='second', own=(('STP', 5),), theirs=(), claim=0,
+                      door='approve', kind='MKT', sender=STRATEGY, asked=5, how='infinite'),
+                 id='a-strategy-closes-at-market-and-its-stop-is-already-cancelled'),
+    # The same at the first read: the close goes out beside the stop, twice
+    # the position.
+    pytest.param(Case(held=-60, read='first', own=(('STP', 5),), theirs=(), claim=0,
+                      door='approve', kind='MKT', sender=STRATEGY, asked=5, how='infinite'),
+                 id='a-strategy-closes-at-market-beside-its-own-stop'),
+    # "... except a strategy's protective order": the stop the auto-executor
+    # re-places, at either read.
+    pytest.param(Case(held=-60, read='second', own=(('STP', 5),), theirs=(), claim=0,
+                      door='protect', kind='STP', sender=STRATEGY, asked=5, how='infinite'),
+                 id='a-strategy-replaces-its-stop'),
+    pytest.param(Case(held=155, read='first', own=(('LMT', 3),), theirs=(), claim=0,
+                      door='protect', kind='TRAIL', sender=STRATEGY, asked=5, how='infinite'),
+                 id='a-strategy-adds-a-trailing-stop-beside-its-take-profit'),
+    # "... except a strategy's limit order".
+    pytest.param(Case(held=35, read='second', own=(('TRAIL', 4),), theirs=(('STP', 1),), claim=0,
+                      door='approve', kind='LMT', sender=STRATEGY, asked=3, how='infinite'),
+                 id='a-strategy-closes-with-a-limit-order-beside-the-operators-stop'),
+    # "the second read is checked only when an order was working", and "not
+    # while a claim stands": nothing is working at all, a claim holds two
+    # fifths, and the close goes out whole beside it -- 140%.
+    pytest.param(Case(held=-60, read='second', own=(), theirs=(), claim=2,
+                      door='direct', kind='MKT', sender=OPERATOR, asked=5, how='infinite'),
+                 id='only-a-claim-at-the-second-read'),
+    # "... not when the sender's and another owner's orders were both
+    # working": the sender's stop is cancelled beside the other owner's
+    # take-profit and the new order goes out whole beside that.
+    pytest.param(Case(held=100, read='second', own=(('STP', 3),), theirs=(('LMT', 2),), claim=0,
+                      door='protect', kind='TRAIL', sender=OPERATOR, asked=5, how='infinite'),
+                 id='a-stop-cancelled-beside-another-owners-take-profit'),
+    # "the first read is not checked when an order is working AND a claim
+    # stands".
+    pytest.param(Case(held=100, read='first', own=(('STP', 3),), theirs=(), claim=2,
+                      door='approve', kind='LMT', sender=OPERATOR, asked=5, how='infinite'),
+                 id='an-order-working-and-a-claim-at-the-first-read'),
+    # "an infinity is refused on the side the exit reduces": the position
+    # reads infinite on the OTHER side, the fit test takes its absolute value,
+    # and a fifth goes out beside orders that hold four.
+    pytest.param(Case(held=100, read='first', own=(('STP', 2), ('LMT', 1)), theirs=(('STP', 1),), claim=0,
+                      door='direct', kind='LMT', sender=OPERATOR, asked=1, how=ON_THE_OTHER_SIDE),
+                 id='an-infinity-on-the-other-side-at-the-first-read'),
+    # The same at the second read sends nothing either way -- the exit is then
+    # on the wrong side of what the position reads -- but it is the position
+    # that could not be read, not a reduction "already filled or reserved".
+    pytest.param(Case(held=-35, read='second', own=(('LMT', 5),), theirs=(), claim=0,
+                      door='approve', kind='MKT', sender=OPERATOR, asked=4, how=ON_THE_OTHER_SIDE),
+                 id='an-infinity-on-the-other-side-at-the-second-read'),
+    # "an exit smaller than what was cancelled for it is exempt", and "... not
+    # when two orders were cancelled": two orders of the sender's, four fifths
+    # between them, give way beside a claim to an exit for two fifths.
+    pytest.param(Case(held=-155, read='second', own=(('MKT', 2), ('TRAIL', 2)), theirs=(), claim=1,
+                      door='protect', kind='LMT', sender=STRATEGY, asked=2, how='infinite'),
+                 id='part-of-the-position-after-two-orders-were-cancelled-beside-a-claim'),
+    # The refusal that follows, keyed on the book. "a position on the other
+    # side stops the exit only when something was cancelled for it": nothing
+    # of the sender's is working, another owner's stop holds two fifths, the
+    # position reverses between the reads, and the close goes out on the
+    # wrong side.
+    pytest.param(Case(held=100, read='second', own=(), theirs=(('STP', 2),), claim=0,
+                      door='approve', kind='MKT', sender=OPERATOR, asked=5, how=REVERSED),
+                 id='reversed-with-nothing-cancelled-beside-another-owners-stop'),
+    # "... not while a claim stands", "... only when no other owner's order
+    # is working", and "... only an exit as large as the position".
+    pytest.param(Case(held=-60, read='second', own=(('STP', 2),), theirs=(('TRAIL', 1),), claim=1,
+                      door='protect', kind='STP', sender=STRATEGY, asked=3, how=REVERSED),
+                 id='reversed-after-a-cancel-beside-a-claim-and-the-operators-trailing-stop'),
+    # "neither stops the exit while a claim stands": a position that is
+    # simply gone, with only a claim in the book.
+    pytest.param(Case(held=35, read='second', own=(), theirs=(), claim=3,
+                      door='direct', kind='LMT', sender=STRATEGY, asked=4, how=FLAT),
+                 id='flat-with-only-a-claim-in-the-book'),
+    # "nothing left stops the exit only when something was cancelled for it"
+    # (or only while no claim stands): the position has shrunk to what another
+    # owner's stop and a claim hold between them. Nothing is sent either way;
+    # with the exemption the refusal is not UNKNOWN.
+    pytest.param(Case(held=155, read='second', own=(), theirs=(('STP', 1),), claim=2,
+                      door='approve', kind='LMT', sender=OPERATOR, asked=5, how=NOTHING_LEFT),
+                 id='nothing-left-beyond-another-owners-stop-and-a-claim-with-nothing-cancelled'),
+]
+
+
+@pytest.mark.parametrize('case', _NAMED)
+def test_a_position_the_exit_cannot_be_sized_against_sends_nothing_whoever_sends_it_and_whatever_competes(case):
+    """The named cases: a strategy's exits through approve and through
+    `protect`, each state a read is reached in that the moments above do not
+    include, an infinity on the other side of flat, an exit for part of the
+    position, and a position that has reversed, is gone or has nothing left
+    in a book other than the sender's one stop."""
+    _nothing_is_sent_and_the_exit_is_refused(case)
+
+
+@st.composite
+def _exits_and_the_books_they_meet(draw, read, present):
+    """An exit and a book in which ``present`` compete for the shares, such
+    that the ``read`` in question is reached. Something always competes: that
+    is what makes the coordinator read the position at all. For the SECOND
+    read other owners and the claim leave something free (or the exit is
+    deferred before it), and the exit does not fit beside what competes (or
+    it goes out after the first)."""
+    held = 5 * draw(st.sampled_from([20, 12, 7, 31])) * draw(st.sampled_from([1, -1]))
+    spare = (5 if read == 'first' or 'own' in present else 4) - len(present)
+    fifths = {}
+    for who in present:
+        fifths[who] = 1 + draw(st.integers(min_value=0, max_value=spare))
+        spare -= fifths[who] - 1
+    asked = draw(st.integers(min_value=1 if read == 'first' else 6 - sum(fifths.values()), max_value=5))
+
+    def orders(size):
+        """``size`` fifths as one working exit or as two, each of any kind."""
+        if not size:
+            return ()
+        first = draw(st.integers(min_value=1, max_value=size))
+        return tuple((draw(st.sampled_from(RESTING_KINDS)), part) for part in (first, size - first) if part)
+
+    door, kind = draw(st.sampled_from(WAYS_IN))
+    # The infinity on the position's own side comes up most: believed, it is
+    # the answer that gets an order sent. At the second read the positions
+    # that can be read and cannot be sized against come up as well.
+    hows = ('infinite',) * 3 + tuple(way for way in UNBELIEVABLE_EITHER_SIDE if way != 'infinite')
+    if read == 'second':
+        hows += (REVERSED, REVERSED, FLAT)
+        if set(present) & {'others', 'claim'}:
+            hows += (NOTHING_LEFT, NOTHING_LEFT)
+    return Case(held=held, read=read, own=orders(fifths.get('own', 0)), theirs=orders(fifths.get('others', 0)),
+                claim=fifths.get('claim', 0), door=door, kind=kind,
+                sender=draw(st.sampled_from([OPERATOR, STRATEGY])), asked=asked, how=draw(st.sampled_from(hows)))
+
+
+@pytest.mark.parametrize('read', ['first', 'second'])
+@pytest.mark.parametrize('present', WHO_COMPETES, ids='+'.join)
+@settings(max_examples=12, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(data=st.data())
+def test_whatever_competes_and_whoever_sends_the_exit_a_position_it_cannot_be_sized_against_sends_nothing(
+        read, present, data):
+    """For ALL such books and exits, at each read and for each combination of
+    what competes: nothing is sent, nothing is touched that the read in
+    question does not entitle the sender to touch, and the exit is refused
+    UNKNOWN."""
+    case = data.draw(_exits_and_the_books_they_meet(read, present))
+    _nothing_is_sent_and_the_exit_is_refused(case)
+    event(f'through {case.door}')
+    event('sent by a strategy' if case.sender != OPERATOR else 'sent by the operator')
+    event(f'the position: {case.how}')
+    if case.asked < 5:
+        event('the exit asks for part of the position')
 
 
 # ---------------------------------------------------------------------------
