@@ -2277,10 +2277,10 @@ def test_the_runner_is_the_standard_librarys_and_calls_what_it_is_handed():
 # * when it has been imported: every method it holds is the function its source defines;
 # * again when each service has BUILT ITS SERVER, with the start run for real - the trader
 #   service's whole `main` up to the moment its loop is told to run for ever, the strategy
-#   runtime's `connect()`, the data service's `start_server()`: the class, the module it is
-#   written in and the base class hold, object for object, what they held before, and the object
-#   the server was handed is an instance of the class that holds the service object and nothing
-#   else.
+#   runtime's `connect()` and `run()` up to the moment its server is told to serve, the data
+#   service's `start_server()`: the class, the module it is written in and the base class hold,
+#   object for object, what they held before, and the object the server was handed is an
+#   instance of the class that holds the service object and nothing else.
 #
 # What neither sees: something put under an endpoint's name later than that, by code that is not
 # part of those starts and names neither the class nor its module (through the object a server
@@ -2502,12 +2502,18 @@ def test_when_the_trader_service_starts_to_serve_its_handler_is_still_what_the_s
     _still_what_the_source_defines(TraderServiceApi, before, seen['after'], seen['handed'], trader)
 
 
-def test_when_the_strategy_service_has_built_its_server_its_handler_is_still_what_the_source_defines(
+def test_when_the_strategy_service_starts_to_serve_its_handler_is_still_what_the_source_defines(
         tmp_path, monkeypatch):
-    """``StrategyRuntime``, built by its real constructor, and its real ``connect()`` - where the
-    server is built. The three ZMQ endpoint classes are recorded; nothing is bound."""
+    """``StrategyRuntime``, built by its real constructor, then its real ``connect()`` and ``run()``
+    as the strategy service drives a generation - up to the moment the server it built is told to
+    serve. That is where this asks, and where the run is ended. The three ZMQ endpoint classes
+    are stand-ins that bind nothing."""
     import trader.strategy.strategy_runtime as runtime_module
     built: Dict[str, List[Any]] = {}
+    seen: Dict[str, Any] = {}
+
+    class ToldToServe(Exception):
+        """Ends the run where a real server would start to answer."""
 
     def recording(kind: str):
         class Endpoint:
@@ -2518,6 +2524,23 @@ def test_when_the_strategy_service_has_built_its_server_its_handler_is_still_wha
                 assert not args, f'{kind} is built with keywords'
                 self.instance = kwargs.get('instance')      # where the real server keeps what it serves
                 built.setdefault(kind, []).append(self)
+
+            async def connect(self):                        # the message bus client, before the server serves
+                seen.setdefault('steps', []).append(f'{kind}.connect')
+
+            async def serve(self):
+                seen.setdefault('steps', []).append(f'{kind}.serve')
+                seen['after'] = _what_serves(StrategyServiceApi)
+                raise ToldToServe
+
+            async def aclose(self):                         # ... and what the run's own shutdown calls
+                pass
+
+            async def disconnect(self):
+                pass
+
+            def close(self):
+                pass
         return Endpoint
 
     for kind in ('RPCClient', 'RPCServer', 'MessageBusClient'):
@@ -2536,7 +2559,8 @@ def test_when_the_strategy_service_has_built_its_server_its_handler_is_still_wha
         history_duckdb_path=str(tmp_path / 'history.duckdb'), strategy_isolate_callbacks=False)
     try:
         runtime.connect()
-        after = _what_serves(StrategyServiceApi)
+        with pytest.raises(ToldToServe):
+            asyncio.run(runtime.run())
     finally:
         runtime._history_pool.shutdown(wait=False)
         journal = getattr(getattr(getattr(runtime, 'auto_executor', None), 'intents', None), 'journal', None)
@@ -2544,8 +2568,8 @@ def test_when_the_strategy_service_has_built_its_server_its_handler_is_still_wha
             journal.close()
         _put_back(StrategyServiceApi, before)
     (server,) = built['RPCServer']
-    assert runtime.zmq_strategy_rpc_server is server and server.instance is not None
-    _still_what_the_source_defines(StrategyServiceApi, before, after, server.instance, runtime)
+    assert runtime.zmq_strategy_rpc_server is server and seen['steps'] == ['MessageBusClient.connect', 'RPCServer.serve']
+    _still_what_the_source_defines(StrategyServiceApi, before, seen['after'], server.instance, runtime)
 
 
 def test_when_the_data_service_starts_its_server_its_handler_is_still_what_the_source_defines(tmp_path, monkeypatch):
