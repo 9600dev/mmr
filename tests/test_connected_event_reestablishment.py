@@ -530,6 +530,108 @@ def test_a_new_connection_does_not_inherit_the_farms_the_old_one_reported_broken
     assert len([r for r in caplog.records if r.getMessage().startswith('every class of IB data farm')]) == 1
 
 
+# ... and believed for what IT said - from its first word. IB Gateway tells a
+# new client the state of its farms as soon as the client has said who it is:
+# inside the handshake, before the client's connect has returned. It says a
+# farm's state once.
+
+def _the_gateway_says_while_a_connection_is_being_made(world, connection: int, messages) -> None:
+    """``messages`` are said on the gateway's ``connection``-th connection
+    (0: the first) the moment that connection has said who it is - before
+    the gateway's own answer to that, so before the connect returns."""
+    gateway, said = world.gateway, []
+
+    def as_soon_as_it_has_said_who_it_is() -> None:
+        if not said and len(gateway.sessions) > connection and 'startApi' in gateway.sessions[connection].names():
+            said.append(True)
+            for code, message in messages:
+                gateway.error(code, message, session=gateway.sessions[connection])
+
+    gateway.observers.append(as_soon_as_it_has_said_who_it_is)
+
+
+def _heard_by_the_trader(monkeypatch) -> list:
+    """The code of every IB message the trader's own watcher is handed, in
+    order (a tap: it alters nothing)."""
+    heard, original = [], Trader._on_ib_error
+
+    def tapped(self, error):
+        heard.append(error.errorCode)
+        return original(self, error)
+
+    monkeypatch.setattr(Trader, '_on_ib_error', tapped)
+    return heard
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP-22-5: Trader.connected_event wipes the farms a NEW connection reported broken while it was being '
+    'made. The gateway states them inside the handshake; the trader hears and records them; and the reconnect '
+    'then calls connected_event, which resets the farm list "for a new connection" (trading_runtime.py '
+    '851-860) - after that connection has spoken. IB says a farm\'s state once, so a trader that reconnects '
+    'to a gateway with every farm broken reports none, and the one alert there is for a gateway cut off from '
+    'IBKR is never raised.'))
+def test_the_farms_a_reconnect_is_told_are_broken_while_it_connects_are_known_to_the_trader(
+        world, monkeypatch, caplog):
+    """The gateway comes back from a drop cut off from IBKR, and tells the
+    new connection so in the only way it does while its own link is still
+    being counted as up: every class of farm is broken. It says it as it
+    says it to every new client - at once, inside the handshake.
+
+    The trader heard all three (its watcher has been listening since the
+    start). A minute later it reports them, and has raised the alert.
+
+    (Only the last two statements are the property. That the scenario took
+    place - a second connection, set up, told the three messages before its
+    setup began, and the trader handed each of them - is checked with an
+    error of another type.)"""
+    heard = _heard_by_the_trader(monkeypatch)
+    world.start()
+    _the_gateway_says_while_a_connection_is_being_made(world, 1, BROKEN)
+    del heard[:]
+    world.drop()
+    world.reconnected()
+    with caplog.at_level(logging.ERROR):
+        world.advance(91)                                   # three pulses on the new connection
+    session = world.gateway.session
+    if not (world.set_up() and len(world.gateway.sessions) == 2 and session.told == BROKEN
+            and heard == [code for code, _message in BROKEN]):
+        raise RuntimeError(f'the scenario did not take place: {session.told}, {heard}')
+    assert world.trader.status()['ib_farms_down'] == ['secdefil', 'usfarm', 'ushmds'], (
+        'the new connection said that every class of farm is broken, the trader heard it, and reports none')
+    assert len([r for r in caplog.records if r.getMessage().startswith('every class of IB data farm')]) == 1
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP-22-6: nothing of the trader is listening while its FIRST connection is being made. Trader.connect() '
+    'attaches the watcher of IB\'s status messages when the synchronous connect has returned '
+    '(trading_runtime.py 397, 400), and the gateway states its farms inside the handshake: a service started '
+    'against a gateway with every farm broken never hears it, reports no farm down and never raises the alert '
+    '- until a farm changes state again.'))
+def test_the_farms_the_first_connection_is_told_are_broken_while_it_connects_are_known_to_the_trader(
+        world, monkeypatch, caplog):
+    """The same at a START, which is where a stack that comes up during an
+    IBKR outage is: the gateway tells the trader's first connection, inside
+    its handshake, that every class of farm is broken.
+
+    Here the trader is not even handed the three messages (asserted, as
+    part of the scenario: that is today's sequence, and the world's start
+    is production's) - so what is pinned is the outcome an operator needs,
+    not the way to it: a minute later the trader reports the three farms,
+    and has raised the alert."""
+    heard = _heard_by_the_trader(monkeypatch)
+    _the_gateway_says_while_a_connection_is_being_made(world, 0, BROKEN)
+    world.start()
+    with caplog.at_level(logging.ERROR):
+        world.advance(91)
+    session = world.gateway.session
+    if not (world.set_up() and len(world.gateway.sessions) == 1 and session.told == BROKEN):
+        raise RuntimeError(f'the scenario did not take place: {session.told}')
+    assert world.trader.status()['ib_farms_down'] == ['secdefil', 'usfarm', 'ushmds'], (
+        f'the first connection was told that every class of farm is broken; the trader was handed {heard} '
+        'and reports none')
+    assert len([r for r in caplog.records if r.getMessage().startswith('every class of IB data farm')]) == 1
+
+
 def test_positions_are_read_from_the_new_connection_not_remembered(world):
     """The position list is the new connection's own answer: what the account
     holds can have changed while the link was down."""
