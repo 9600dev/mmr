@@ -18,6 +18,11 @@ table, not by the symbolic check.
 (3): ``deal.has()`` and ``deal.pure`` are deliberately absent. They replace
 ``sys.stdout``, ``sys.stderr`` and ``socket.socket`` process-wide while the
 function runs; these functions run inside trader_service, beside other threads.
+That is watched from where it would happen - inside the BODY, through the
+arguments the body reads (``_Watch``) - because deal has already put the three
+back by the time it evaluates a postcondition: a watcher that only the
+contracts call passed with ``@deal.has()`` on both functions (review of
+2026-12-12).
 And no postcondition reads an argument the body did not read on that call, so
 a contract cannot raise where the function did not: shown below with a price
 that fails the test the moment anything compares it.
@@ -30,6 +35,7 @@ standing pass cannot mutate (it skips a decorated class) and which was
 measured in a scratch copy - the wording of each structural refusal and the
 value that cannot be compared.
 """
+import inspect
 import socket
 import sys
 
@@ -64,6 +70,66 @@ def test_the_contracts_are_postconditions_only(function, count):
     assert all(contract.message for contract in deal.introspection.get_contracts(function))
 
 
+def _process_wide():
+    """The three process-wide objects ``deal.has()`` / ``deal.pure`` replace for as long as a
+    function that carries them runs."""
+    return sys.stdout, sys.stderr, socket.socket
+
+
+class _Watch:
+    """Arguments that report the state of the process at the moment a function READS them.
+
+    The harm is done while the BODY runs, so that is where a watcher has to stand. deal puts
+    back what ``has()`` replaced before it evaluates a postcondition (``unpatch`` in the
+    ``finally`` of ``Contracts._run_sync``, the ensures after it), so a watcher that only the
+    contracts call sees the three in place whatever the function is decorated with.
+
+    ``side(text)`` is a ``str`` whose ``upper()`` reports: the first thing both bodies do
+    with their side, on every path. ``price(number)`` is a ``float`` whose ``>`` reports:
+    what ``_price`` and ``ExecutionSpec.validate`` do with every number they are handed, so
+    the helper the bodies call is watched from the inside as well. The contracts read the
+    same arguments again afterwards, so a report is (was the watched function's own body on
+    the stack?, the three objects).
+    """
+
+    def __init__(self, function):
+        body = inspect.unwrap(function)                 # the function under the deal wrapper
+        self._name, self._home = body.__name__, body.__globals__
+        self.reports = []
+        watch = self
+
+        class Side(str):
+            def upper(self):
+                watch._report()
+                return str.upper(self)
+
+        class Price(float):
+            def __gt__(self, other):
+                watch._report()
+                return float.__gt__(self, other)
+
+        self.side, self.price = Side, Price
+
+    def _report(self):
+        frame, in_body = sys._getframe(2), False
+        while frame is not None and not in_body:
+            # The function itself: a frame of its own module that carries its name (under the
+            # mutation runner the bodies generated from it keep its name inside theirs). A
+            # contract is a `<lambda>` and deal's wrapper belongs to deal: neither counts.
+            in_body = frame.f_globals is self._home and self._name in frame.f_code.co_name
+            frame = frame.f_back
+        self.reports.append((in_body, _process_wide()))
+
+    def from_the_body(self):
+        """What the process looked like each time the BODY read a watched argument."""
+        return [state for in_body, state in self.reports if in_body]
+
+
+class _Unwatched:
+    """The same arguments as plain values."""
+    side, price = str, float
+
+
 def test_calling_them_leaves_the_process_streams_and_sockets_alone(monkeypatch):
     seen = []
     watch = lambda leg, level, upward: (  # noqa: E731
@@ -73,6 +139,158 @@ def test_calling_them_leaves_the_process_streams_and_sockets_alone(monkeypatch):
     assert exit_geometry_errors('BUY', 'LIMIT', 10.0, 'STOP_LOSS', stop_loss_price=8.25) == []
     assert protective_trigger_error('SELL', 'TRAIL', 5.5, None) is None
     assert seen and all(state == before for state in seen)
+    # That was the process as the CONTRACTS find it - and deal evaluates them only after it has
+    # put back whatever has() replaced, so it holds for any decorator (with @deal.has() on both
+    # functions everything above this line passed). The same two calls, watched from inside
+    # the BODIES, each function by a watch of its own: one of them decorated is enough to fail.
+    geometry, trigger = _Watch(exit_geometry_errors), _Watch(protective_trigger_error)
+    assert exit_geometry_errors(geometry.side('BUY'), 'LIMIT', geometry.price(10.0), 'STOP_LOSS',
+                                stop_loss_price=geometry.price(8.25)) == []
+    assert protective_trigger_error(trigger.side('SELL'), 'TRAIL', trigger.price(5.5), None) is None
+    for watched in (geometry, trigger):
+        assert watched.from_the_body(), 'the body read nothing that was watched: nothing was seen'
+        assert all(state == before for state in watched.from_the_body())
+    assert _process_wide() == before
+
+
+# One call for each way out of each body. (A decorator that patches does so for the whole call,
+# so one path would catch it; a patch written by hand around part of a body would not be on
+# every path.)
+EVERY_WAY_OUT = [
+    ('geometry: no exit legs', exit_geometry_errors,
+     lambda w: ((w.side('BUY'), 'LIMIT', w.price(10.0), 'NONE'), {})),
+    ('geometry: a side that is not BUY or SELL', exit_geometry_errors,
+     lambda w: ((w.side('HOLD'), 'LIMIT', w.price(10.0), 'BRACKET'),
+                dict(take_profit_price=w.price(12.5), stop_loss_price=w.price(8.25)))),
+    ('geometry: a stop on the right side of a limit entry', exit_geometry_errors,
+     lambda w: ((w.side('BUY'), 'LIMIT', w.price(10.0), 'STOP_LOSS'), dict(stop_loss_price=w.price(8.25)))),
+    ('geometry: a stop through a limit entry', exit_geometry_errors,
+     lambda w: ((w.side('SELL'), 'LIMIT', w.price(10.0), 'STOP_LOSS'), dict(stop_loss_price=w.price(5.0)))),
+    ('geometry: a bracket around the quote of a market entry', exit_geometry_errors,
+     lambda w: ((w.side('BUY'), 'MARKET', None, 'BRACKET'),
+                dict(take_profit_price=w.price(12.5), stop_loss_price=w.price(8.25), reference_price=w.price(10.0)))),
+    ('geometry: a target through the quote', exit_geometry_errors,
+     lambda w: ((w.side('SELL'), 'MARKET', None, 'BRACKET'),
+                dict(take_profit_price=w.price(12.0), stop_loss_price=w.price(13.0), reference_price=w.price(10.0)))),
+    ('geometry: an inverted bracket and no entry price', exit_geometry_errors,
+     lambda w: ((w.side('BUY'), 'MARKET', None, 'BRACKET'),
+                dict(take_profit_price=w.price(8.0), stop_loss_price=w.price(12.0)))),
+    ('geometry: a trailing percent', exit_geometry_errors,
+     lambda w: ((w.side('SELL'), 'LIMIT', w.price(10.0), 'TRAILING_STOP'), dict(trailing_stop_percent=w.price(5.5)))),
+    ('geometry: a trailing percent of 100', exit_geometry_errors,
+     lambda w: ((w.side('BUY'), 'LIMIT', w.price(10.0), 'TRAILING_STOP'), dict(trailing_stop_percent=w.price(100.0)))),
+    ('geometry: a trailing amount at the entry', exit_geometry_errors,
+     lambda w: ((w.side('BUY'), 'LIMIT', w.price(10.0), 'TRAILING_STOP'), dict(trailing_stop_amount=w.price(10.0)))),
+    ('trigger: a side that is not BUY or SELL', protective_trigger_error,
+     lambda w: ((w.side('HOLD'), 'STP', w.price(7.0), w.price(7.72)), {})),
+    ('trigger: a trigger that is not a number', protective_trigger_error,
+     lambda w: ((w.side('SELL'), 'STP', None, w.price(7.72)), {})),
+    ('trigger: a trail', protective_trigger_error,
+     lambda w: ((w.side('SELL'), 'TRAIL', w.price(5.5), None), {})),
+    ('trigger: a trail of 100%', protective_trigger_error,
+     lambda w: ((w.side('BUY'), 'TRAIL', w.price(100.0), None), {})),
+    ('trigger: an unsupported order type', protective_trigger_error,
+     lambda w: ((w.side('SELL'), 'MKT', w.price(5.5), w.price(7.72)), {})),
+    ('trigger: no market price', protective_trigger_error,
+     lambda w: ((w.side('SELL'), 'STP', w.price(7.0), None), {})),
+    ('trigger: a stop below the market', protective_trigger_error,
+     lambda w: ((w.side('SELL'), 'STP', w.price(7.0), w.price(7.72)), {})),
+    ('trigger: a stop the market has reached', protective_trigger_error,
+     lambda w: ((w.side('SELL'), 'STP', w.price(50.0), w.price(7.72)), {})),
+    ("trigger: a short's stop the market has reached", protective_trigger_error,
+     lambda w: ((w.side('BUY'), 'STP', w.price(7.0), w.price(7.72)), {})),
+    ("trigger: a short's take-profit below the market", protective_trigger_error,
+     lambda w: ((w.side('BUY'), 'LMT', w.price(7.0), w.price(7.72)), {})),
+    ('trigger: a take-profit the market has reached', protective_trigger_error,
+     lambda w: ((w.side('SELL'), 'LMT', w.price(7.0), w.price(7.72)), {})),
+    ("trigger: a short's take-profit the market has reached", protective_trigger_error,
+     lambda w: ((w.side('BUY'), 'LMT', w.price(9.0), w.price(7.72)), {})),
+]
+
+
+@pytest.mark.parametrize('way_out, function, arguments', EVERY_WAY_OUT, ids=[case[0] for case in EVERY_WAY_OUT])
+def test_on_every_way_out_the_body_ran_with_the_process_streams_and_sockets_in_place(way_out, function, arguments):
+    before = _process_wide()
+    watch = _Watch(function)
+    args, kwargs = arguments(watch)
+    plain_args, plain_kwargs = arguments(_Unwatched)
+    # a watched argument is the same argument: the answer does not change
+    assert function(*args, **kwargs) == function(*plain_args, **plain_kwargs)
+    assert watch.from_the_body(), 'the body read nothing that was watched: nothing was seen'
+    assert all(state == before for _in_body, state in watch.reports)
+    assert _process_wide() == before
+
+
+def test_the_ways_out_are_all_of_them():
+    """The table above reaches every ``return`` of the two bodies: each answer the functions can
+    give - accepted, and refused once for each reason there is - is given by one of its calls."""
+    answers = {function.__name__: set() for _way_out, function, _arguments in EVERY_WAY_OUT}
+    for _way_out, function, arguments in EVERY_WAY_OUT:
+        args, kwargs = arguments(_Unwatched)
+        answer = function(*args, **kwargs)               # a list of reasons, or one reason, or none
+        reasons = answer if isinstance(answer, list) else [answer] if answer else []
+        answers[function.__name__].add(' '.join(reasons) or None)
+    geometry, trigger = answers['exit_geometry_errors'], answers['protective_trigger_error']
+    assert None in geometry and None in trigger
+    for reason in ('stop_loss_price', 'take_profit_price', 'bracket is inverted', 'trailing_stop_percent',
+                   'trailing_stop_amount'):
+        assert any(reason in answer for answer in geometry - {None}), reason
+    for reason in ('action must be', 'finite positive number', 'trailing percent', 'unsupported protective order type',
+                   'no current market price', 'SELL stop', 'BUY stop', 'SELL take-profit', 'BUY take-profit'):
+        assert any(reason in answer for answer in trigger - {None}), reason
+
+
+def test_validating_a_spec_leaves_them_alone_as_well():
+    """``propose`` and the server reach the geometry through ``ExecutionSpec.validate``, which
+    reads every price itself before it asks. Watched the same way: with the method on the
+    stack, whoever is reading."""
+    before = _process_wide()
+    watch = _Watch(ExecutionSpec.validate)
+    prices = dict(limit_price=10.0, take_profit_price=12.5, stop_loss_price=8.25)
+    watched = ExecutionSpec(order_type='LIMIT', exit_type='BRACKET',
+                            **{name: watch.price(value) for name, value in prices.items()})
+    plain = ExecutionSpec(order_type='LIMIT', exit_type='BRACKET', **prices)
+    assert watched.validate(action=watch.side('BUY'), reference_price=watch.price(10.0)) == []
+    refused_for_a_sell = watched.validate(action=watch.side('SELL'))
+    assert refused_for_a_sell and refused_for_a_sell == plain.validate(action='SELL')
+    from_the_body = watch.from_the_body()
+    assert len(from_the_body) >= 2 * (len(prices) + 1)       # every price and the side, on both calls
+    assert all(state == before for _in_body, state in watch.reports)
+    assert _process_wide() == before
+
+
+# The watch itself, shown to see what it is there to see. `carrier` does what both bodies do
+# first - normalise its side, hand a number to `_price` - under each decorator in turn.
+WHAT_A_DECORATOR_REPLACES = [
+    # (the decorator, is sys.stdout / sys.stderr / socket.socket another object while the body runs?)
+    ('has()', deal.has(), (True, True, True)),
+    ('pure', deal.pure, (True, True, True)),
+    ("has('stdout')", deal.has('stdout'), (False, True, True)),
+    ("has('network')", deal.has('network'), (True, True, False)),
+    ('ensure', deal.ensure(lambda _: _.result is not None), (False, False, False)),
+]
+
+
+@pytest.mark.parametrize('decorate, replaced', [case[1:] for case in WHAT_A_DECORATOR_REPLACES],
+                         ids=[case[0] for case in WHAT_A_DECORATOR_REPLACES])
+def test_the_watch_reports_what_a_decorator_does_to_the_process_while_a_body_runs(decorate, replaced):
+    """A test that watches for a harm has to be shown the harm once. Under ``has()`` and
+    ``pure`` the body sees all three replaced - while it reads its side, and again inside
+    ``_price`` - and a marker that permits one of them leaves that one; under ``ensure``,
+    which is all the two functions carry, nothing is. Either way deal has put everything back
+    when the call ends, which is why looking afterwards (or from a postcondition) shows
+    nothing."""
+    def carrier(action, value):
+        return (action or '').upper(), _price(value)
+
+    decorated = decorate(carrier)
+    watch, before = _Watch(decorated), _process_wide()
+    assert decorated(watch.side('buy'), watch.price(8.25)) == ('BUY', 8.25)
+    from_the_body = watch.from_the_body()
+    assert len(from_the_body) == 2                             # its side, then the number inside _price
+    for state in from_the_body:
+        assert tuple(now is not was for now, was in zip(state, before)) == replaced
+    assert _process_wide() == before
 
 
 # ---------------------------------------------------------------------------
