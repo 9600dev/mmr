@@ -459,6 +459,16 @@ def _tier_case(draw):
 @example(path='proposal', case=('stock', 'BUY', 100, 20, 'market', 1.0, 3.0, False, '', 0.9))
 @example(path='direct', case=('stock', 'SELL', -100, 20, 'market', 1.0, 3.0, False, '', 1.1))
 @example(path='proposal', case=('stock', 'SELL', -100, 20, 'market', 1.0, 3.0, False, '', 1.1))
+# A BUY THROUGH a short, over the threshold. The crossing orders pinned above
+# that are over it are all SELLs through a long; the one BUY through a short
+# is under it. The position read answers "this BUY reduces" until the short is
+# covered, so the opening half has to be told apart from the cover - and with
+# that half exempted for a BUY this property passed under --hypothesis-seed=4
+# (of seeds 1 to 12; found in the follow-up to the review of 2026-12-10).
+@example(path='direct', case=('stock', 'BUY', -10, 30, 'market', 9.9, 10.1, False, '', 0.5))
+@example(path='proposal', case=('stock', 'BUY', -10, 30, 'market', 9.9, 10.1, False, 'WRONG', 0.9))
+@example(path='direct', case=('option', 'BUY', -3, 9, 'limit-below', 4.9, 5.1, False, 'WRONG', 0.9))
+@example(path='proposal', case=('option', 'BUY', -3, 9, 'market', 4.9, 5.1, False, '', 0.5))
 def test_no_opening_above_the_threshold_without_the_key_and_no_exit_refused(path, case):
     """PROPERTY 5. The threshold is ``room`` times the marketable notional of
     the shares that OPEN exposure (quantity beyond what reduces the position),
