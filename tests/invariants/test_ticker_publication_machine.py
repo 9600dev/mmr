@@ -26,10 +26,10 @@ gateway in memory that records every request each connection received. The
 properties are read off that record and off the publisher - never off the
 trader's own bookkeeping.
 
-The machine does not generate one region, because the property is FALSE there
-today: a publish request that IB refuses while NOTHING is being published
-(BUG-103). The three pinned tests at the end state the property for exactly
-that region, as strict expected failures.
+In one region the property was FALSE until 2026-12-13: a publish request that
+IB refuses while NOTHING is being published (BUG-103). The three pinned tests
+at the end state the property for exactly that region; they were strict
+expected failures until the repair, and are plain tests since.
 """
 from __future__ import annotations
 
@@ -484,14 +484,17 @@ def test_pinned_asking_again_for_one_listing_changes_nothing_about_the_other(wor
     assert publications(world.gateway.session) == [(TWIN_A.conId, 'live'), (TWIN_B.conId, 'delayed')]
 
 
-# ------------------------------------------------------ BUG-103: the region the machine leaves out
+# ------------------------------------------- BUG-103: a request refused while nothing is published
+#
+# What was wrong (repaired 2026-12-13): publish_contract subscribes to the
+# shared ticker stream when nothing is published yet and only then asks IB;
+# when the ask raised, no filter was recorded, so the next publish subscribed
+# again and the earlier subscriber was never disposed - every leaked subscriber
+# republished every tick. The republish empties the filters itself, so a
+# remembered contract that is refused before one succeeds leaked one more
+# subscriber on EVERY reconnect.
 
-BUG_103 = ('BUG-103: publish_contract subscribes to the shared ticker stream when nothing is published yet '
-           'and only then asks IB; when the ask raises, no filter is recorded, so the next publish subscribes '
-           'again and the earlier subscriber is never disposed - every leaked subscriber republishes every tick.')
 
-
-@pytest.mark.xfail(strict=True, reason=BUG_103)
 def test_publishes_refused_while_the_socket_is_down_do_not_multiply_the_ticks(world):
     world.gateway.down = True
     world.drop()
@@ -505,7 +508,6 @@ def test_publishes_refused_while_the_socket_is_down_do_not_multiply_the_ticks(wo
     assert copies_of_one_tick(world, NVDA.conId) == 1
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_103)
 def test_a_contract_refused_before_anything_is_published_does_not_double_the_next_one(world):
     with pytest.raises(ValueError):
         world.publish(UNQUALIFIED)
@@ -513,8 +515,6 @@ def test_a_contract_refused_before_anything_is_published_does_not_double_the_nex
     assert copies_of_one_tick(world, NVDA.conId) == 1
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_103 + ' The republish empties the filters itself, so a remembered '
-                   'contract that is refused before one succeeds leaks one more subscriber on EVERY reconnect.')
 def test_a_refused_contract_remembered_first_does_not_add_a_copy_on_every_reconnect(world):
     with pytest.raises(ValueError):
         world.publish(UNQUALIFIED)
