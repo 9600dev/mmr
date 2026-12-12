@@ -33,7 +33,7 @@ from trader.trading.gate_valuation import (
 )
 from trader.trading import gateway_marker, gateway_recovery, ib_farms
 from trader.trading.ib_farms import FarmStatus
-from trader.trading.order_reference import split_order_reference
+from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
 from trader.trading import resize_plan as resize_rule
@@ -3731,8 +3731,16 @@ class Trader():
             # order's orderRef == algo_name; approve passes proposal.metadata
             # ['strategy']) so the open-rate check queries the right bucket
             # instead of a dead 'proposal' constant that never matches.
+            #
+            # "What it is stamped with" is order_owner(algo_name), not
+            # algo_name: the audit writer strips the label and files a blank
+            # one under 'manual'. Asked for verbatim, a blank or padded label
+            # named a bucket no row is ever stamped with, so its owner never
+            # saw its own submissions: four opens under '' or ' strat ' were
+            # all accepted with max_signals_per_hour = 2, and a per-strategy
+            # turnover cap charged it nothing (BUG-26).
             signal = Signal(
-                source_name=algo_name,
+                source_name=order_owner(algo_name),
                 action=Action.BUY if action == 'BUY' else Action.SELL,
                 probability=1.0,
                 risk=0.0,

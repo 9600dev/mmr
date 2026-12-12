@@ -22,7 +22,7 @@ from trader.trading.approved_order import ApprovedOrder, ExitReason, mint_approv
 from trader.trading.gate_evidence import record_refusal
 from trader.trading.order_math import order_notional, whole_shares_for_notional
 from trader.trading.order_structure import rejection_for_order
-from trader.trading.order_reference import split_order_reference
+from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_validator import OrderValidator
 from trader.trading.reduction_capacity import reserved_capacity, working_quantity
 from trader.trading.risk_gate import RiskGate, RiskGateResult
@@ -158,9 +158,11 @@ class TradeExecutioner():
             # it from proposal.metadata['strategy']; the direct path stamps its
             # algo_name). That is exactly the source the risk gate's pseudo-
             # signal names, so the open-rate check counts the right bucket
-            # instead of a dead 'manual'/'proposal' constant.
+            # instead of a dead 'manual'/'proposal' constant. order_owner is
+            # the one statement of that name: this writer and both gate sites
+            # (place_order below, Trader._place_expressive_order) call it.
             if strategy_name is None:
-                strategy_name = (getattr(order, 'orderRef', '') or '').split('|mmr:', 1)[0].strip() or 'manual'
+                strategy_name = order_owner(getattr(order, 'orderRef', ''))
             # Exit-class submissions (closes, protective stops, bracket legs)
             # are stamped so the rate limit — which counts only exposure-
             # increasing opens — can exclude them.
@@ -723,10 +725,11 @@ class TradeExecutioner():
 
             from trader.trading.strategy import Signal
             # Create a pseudo-signal for risk evaluation. Its source_name must
-            # match what the ORDER_SUBMITTED event is stamped with (the order's
-            # orderRef) so the open-rate check queries the right bucket.
+            # match what the ORDER_SUBMITTED event is stamped with (the owner
+            # part of the order's orderRef: order_owner, the rule _log_event
+            # stamps by) so the open-rate check queries the right bucket.
             signal = Signal(
-                source_name=(getattr(order, 'orderRef', '') or '').strip() or 'manual',
+                source_name=order_owner(getattr(order, 'orderRef', '')),
                 action=Action.BUY if str(order.action) == 'BUY' else Action.SELL,
                 probability=1.0,
                 risk=0.0,

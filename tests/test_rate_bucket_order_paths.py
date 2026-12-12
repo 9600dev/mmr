@@ -222,11 +222,15 @@ async def test_under_a_durable_intent_the_hourly_limit_counts_the_same_owner(tmp
 # --------------------------------------------------------------------------
 # BUG-26
 # --------------------------------------------------------------------------
+#
+# These two were strict expected failures until the expressive path named the
+# gate's bucket with ``order_reference.order_owner``, the rule the audit writer
+# stamps by: on place_expressive_order the gate counted the bucket named by
+# algo_name verbatim while the row was stamped with the stripped order-ref
+# prefix (blank -> 'manual'), so a blank or padded owner never saw its own
+# submissions. The wider statements - every label, both paths, the count the
+# gate read - are in tests/test_order_owner_bucket.py.
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-26: on place_expressive_order the gate counts the bucket named by algo_name verbatim '
-    "while the audit row is stamped with the stripped order-ref prefix (blank -> 'manual'), so a "
-    'blank or padded owner never sees its own submissions and is never rate-limited'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('label', ['', '   ', ' strat '])
 async def test_the_gate_counts_what_the_audit_trail_wrote_for_a_blank_or_padded_owner(label):
@@ -239,9 +243,6 @@ async def test_the_gate_counts_what_the_audit_trail_wrote_for_a_blank_or_padded_
     assert len(placed(trader)) == 2
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-26: the per-strategy turnover cap reads the same mismatched bucket: a padded owner on '
-    'place_expressive_order is charged nothing for its own opens'))
 @pytest.mark.asyncio
 async def test_the_per_strategy_turnover_cap_binds_a_padded_owner(monkeypatch):
     GateClock(NOON).install(monkeypatch)
