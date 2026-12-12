@@ -51,6 +51,7 @@ from trader.common.ib_compat import new_ticker
 from trader.common.reactivex import SuccessFail
 from trader.data.event_store import EventType
 from trader.data.proposal_store import ProposalStore
+from trader.listeners.ibreactive import IBAIORxError
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.sdk import MMR
 from trader.trading.proposal import ExecutionSpec, TradeProposal
@@ -542,12 +543,30 @@ def test_an_amount_of_40_in_a_currency_pair_is_never_6153_euros_because_ibkr_sen
 # be 25 shares with no market at all. (Under decision 7 a limit order by amount needs no quote, and this statement
 # goes with the rule. A MARKET order by amount is refused where the request fails, whatever is decided.)
 A_BOOK = dict(bid='low', ask='low', last='low', close='low')
-# The two ways the request fails in IBAIORx: nobody answers it, and IB says why it will not (10197: this login's
-# market data is with another session).
+
+
+class NotInAnyList(Exception):
+    """A failure of the request that no code was written for."""
+
+
+# The ways the request fails. In IBAIORx: nobody answers it (a TimeoutError), or IB answers the request with an
+# error in place of ticks and the caller is handed that error (tests/test_snapshot_error_branch.py has it on the
+# wire) - 10197, this login's market data is with another session; 354 and 10089, no subscription for the venue,
+# which is the venue with delayed data only; 200, a contract IBKR does not know. Below IBAIORx: the socket is
+# down, and ib_async says so before anything is written. And anything else: the direct path takes every Exception
+# alike, so the last row is one that no code names.
 NO_ANSWER = [
     pytest.param(TimeoutError, 'No market data received for the instrument within 17.0s', id='not-answered'),
     pytest.param(Exception, 'reqId: 77, errorCode: 10197, errorString: No market data during competing live session',
                  id='ib-10197'),
+    pytest.param(Exception, IBAIORxError(78, 354, 'Requested market data is not subscribed.', None), id='ib-354'),
+    pytest.param(Exception, IBAIORxError(79, 10089, 'Requested market data requires additional subscription for '
+                                         'API. See link in \'Market Data Connections\' dialog for more details.',
+                                         None), id='ib-10089'),
+    pytest.param(Exception, IBAIORxError(80, 200, 'No security definition has been found for the request', None),
+                 id='ib-200'),
+    pytest.param(ConnectionError, 'Not connected', id='not-connected'),
+    pytest.param(NotInAnyList, 'the request for a quote failed', id='in-no-list'),
 ]
 
 
