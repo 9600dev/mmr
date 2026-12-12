@@ -1621,6 +1621,40 @@ def test_a_universe_does_not_find_a_ticker_by_its_first_word_or_by_most_of_its_c
     assert only_the_short.find_symbol('GOOGL') is None and only_the_short.find_symbol('JPM PRC') is None
 
 
+def test_a_universe_does_not_find_a_ticker_by_the_text_before_or_after_its_dot():
+    """`universe remove` looks its symbol up here, and here a text is compared whole, the dot and
+    all: ``find_symbol`` has no `TICKER.EXCHANGE` reading. `BA.` (BAE Systems), `BT.A` and `RCI.B`
+    are held; Boeing's `BA` and Rogers' New York `RCI` are not. Each dotted ticker finds its own
+    row, and EVERY proper part of each finds nothing: the text before the dot, the text after
+    it, the text with the dot and nothing after it (`BT.`), the dot itself.
+      - With `BA` and `RCI` held as well - before the dotted tickers, or after them - each text
+        finds its OWN row.
+      - Where only `BA` and `RCI` are held, `BA.`, `RCI.B` and `RCI.` find nothing, and neither
+        does `BA.LSE`: a held ticker is not the text without ITS dot, or before it, either."""
+    bae, bt, rogers_b, boeing, rogers, amd = (
+        definition(**row) for row in (BAE_SYSTEMS, BT_GROUP, ROGERS_B, BOEING, ROGERS_NYSE, AMD))
+    universe = Universe('watch', [amd, bae, bt, rogers_b])
+    asked = []
+    for row in (bae, bt, rogers_b):
+        assert universe.find_symbol(row.symbol) == row
+        for part in near_parts(row.symbol):
+            found = universe.find_symbol(part)
+            assert found is None, (
+                f'{part!r}, a part of the held {row.symbol!r}, found {(found.conId, found.symbol)}')
+            asked.append(part)
+    assert {'BA', 'BT', 'RCI', 'A', 'B', 'BT.', 'RCI.', '.A', '.B', '.'} <= set(asked) and len(asked) == 28
+    for rows in ([boeing, bae, rogers, rogers_b], [bae, boeing, rogers_b, rogers]):
+        held = Universe('watch', rows)
+        for text, own in (('BA', boeing), ('BA.', bae), ('RCI', rogers), ('RCI.B', rogers_b)):
+            found = held.find_symbol(text)
+            assert found == own, (f'{text!r}, with {[row.symbol for row in rows]} held, found '
+                                  f'{found and (found.conId, found.symbol)}')
+    only_the_plain = Universe('watch', [boeing, rogers, amd])
+    for text in ('BA.', 'RCI.B', 'RCI.', 'BA.L', 'BA.LSE'):
+        found = only_the_plain.find_symbol(text)
+        assert found is None, f'{text!r} found {(found.conId, found.symbol)}'
+
+
 CONID_4391_SPELLED = ('4391', '04391', '+4391', '4_391', ' 4391', '4391 ', '4391.0', '４３９１')
 
 
@@ -1649,6 +1683,18 @@ def test_today_a_universe_compares_a_ticker_as_written():
     universe = Universe('watch', [definition(**BHP_ASX), definition(**BRK_B)])
     assert universe.find_symbol('BHP') == definition(**BHP_ASX)
     for text in ('bhp', 'Bhp', ' BHP', 'BHP ', 'BRKB', 'BRK.B', 'BRK  B'):
+        assert universe.find_symbol(text) is None, text
+
+
+def test_today_a_universe_compares_a_ticker_with_a_dot_as_written():
+    """TODAY, pinned by name beside the catalogue's pin of the same spellings: a class share IB
+    writes with a dot is found in a universe as IB writes it; with a hyphen, a space or a slash
+    where the dot is, with nothing there, or in another case, nothing is found. (The ticker with
+    a FINAL dot left off is not in this pin: `BA` for `BA.` is another company - the rule above.)"""
+    universe = Universe('watch', [definition(**ROGERS_B), definition(**BT_GROUP), definition(**AMD)])
+    assert universe.find_symbol('RCI.B') == definition(**ROGERS_B)
+    assert universe.find_symbol('BT.A') == definition(**BT_GROUP)
+    for text in ('RCI-B', 'RCI B', 'RCI/B', 'RCIB', 'rci.b', 'BT-A', 'BT A', 'BTA', 'bt.a'):
         assert universe.find_symbol(text) is None, text
 
 

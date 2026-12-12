@@ -34,10 +34,11 @@ import pytest
 from hypothesis import event, given, settings, strategies as st
 
 from catalogue_harness import (
-    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, EVERY_PART, LIBRARY, NEAR_TICKERS, STM_MILAN, STM_PARIS,
-    TOKYO_4391, MemoryStore, Service, catalogue_config, definition, first_word, idealpro, json_cli, kinds_of_part,
-    listings, near_changes, near_instruments, near_parts, near_pool, near_texts, proper_prefixes, run_cli, sdk_for,
-    stored, stored_ids,
+    AAPL_PUT, AMD, BAE_SYSTEMS, BHP_ADR, BHP_ASX, BOEING, DOTTED, ES_DEC, EURGBP, EVERY_PART, LIBRARY, NEAR_TICKERS,
+    ROGERS_B, ROGERS_NYSE, STM_MILAN, STM_PARIS, TOKYO_4391, MemoryStore, Service, after_the_dot, before_the_dot,
+    catalogue_config, definition, dotted_tickers, first_word, idealpro, json_cli, kinds_of_part, listings,
+    near_changes, near_instruments, near_parts, near_pool, near_texts, proper_prefixes, run_cli, sdk_for, stored,
+    stored_ids,
 )
 from trader import mmr_cli
 from trader.data import universe as universe_module
@@ -593,6 +594,91 @@ def test_remove_of_one_of_two_tickers_that_start_alike_leaves_the_other(db, caps
     assert len(rows) == 3
 
 
+# The first word over again, with a DOT where the space is. `universe remove` compares the whole text
+# typed, the dot and all: unlike the catalogue's lookup it has no `TICKER.EXCHANGE` reading.
+
+@pytest.mark.parametrize('text', ['BA', 'BT', 'RCI', 'A', 'B', 'BT.', '.A', 'RCI.', 'CI.B'])
+def test_remove_of_the_text_before_or_after_the_dot_of_a_stored_ticker_removes_nothing(db, capsys, text):
+    """`universe remove watch BA` where `watch` holds `BA.` - BAE Systems - and no Boeing: nothing
+    goes. `BA` is the text before the dot of the ticker and not the ticker; it is another
+    company's. Nor does `BT` remove BT Group's `BT.A` or `RCI` the class B share `RCI.B`; nor
+    does the text after the dot, the text up to and including it, or the dot and what follows.
+    The answer says the text was not found and every row is still there, in its place, here and
+    in the other universe that holds two of them."""
+    rows = [definition(**AMD)] + [definition(**spec) for spec in DOTTED]
+    seed(db, watch=rows, other=[definition(**BAE_SYSTEMS), definition(**ROGERS_B)])
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text)
+    assert stored(db, 'watch') == rows, f'`universe remove watch {text}` removed a row: {out}'
+    assert out == f'Symbol "{text}" not found in watch'
+    assert stored(db, 'other') == [definition(**BAE_SYSTEMS), definition(**ROGERS_B)]
+
+
+@pytest.mark.parametrize('held', [(BOEING, BAE_SYSTEMS, ROGERS_NYSE, ROGERS_B),
+                                  (BAE_SYSTEMS, BOEING, ROGERS_B, ROGERS_NYSE)],
+                         ids=['the dot-free stored first', 'the dotted stored first'])
+@pytest.mark.parametrize('removed', [('BA', 'RCI'), ('BA.', 'RCI.B')], ids=['the dot-free', 'the dotted'])
+def test_remove_of_a_ticker_or_of_the_same_text_with_a_dot_leaves_the_other(db, capsys, held, removed):
+    """Boeing's `BA` beside BAE Systems' `BA.`, and Rogers' New York `RCI` beside its class B
+    share `RCI.B`, stored in either order. `universe remove watch BA` takes out Boeing and leaves
+    `BA.`; `remove watch BA.` takes out BAE Systems and leaves `BA`; and the same for `RCI` and
+    `RCI.B`. Each command removes the one row whose WHOLE ticker was typed, and says so."""
+    rows = [definition(**AMD)] + [definition(**spec) for spec in held]
+    seed(db, watch=rows)
+    for ticker in removed:
+        out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', ticker)
+        rows = [row for row in rows if row.symbol != ticker]
+        assert stored(db, 'watch') == rows, f'`universe remove watch {ticker}`: {out}'
+        assert out == f'Removed {ticker} from watch'
+    assert len(rows) == 3
+
+
+@pytest.mark.parametrize('held,text', [(BOEING, 'BA.'), (ROGERS_NYSE, 'RCI.B'), (ROGERS_NYSE, 'RCI.'),
+                                       (BOEING, 'BA.LSE')],
+                         ids=['BA. where BA is held', 'RCI.B where RCI is held', 'RCI. where RCI is held',
+                              'BA.LSE where BA is held'])
+def test_remove_of_a_text_with_a_dot_does_not_remove_the_ticker_before_the_dot(db, capsys, held, text):
+    """The other way round. `watch` holds Boeing's `BA` and no BAE Systems: `universe remove watch
+    BA.` removes nothing and says `BA.` was not found - a held ticker is not the text without ITS
+    dot. Nor does `RCI.B` or `RCI.` remove a held `RCI`, and `BA.LSE` - BAE Systems in the
+    catalogue's `TICKER.EXCHANGE` notation - does not remove Boeing, which is not listed in
+    London."""
+    rows = [definition(**AMD), definition(**held), definition(**STM_PARIS)]
+    seed(db, watch=rows)
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text)
+    assert stored(db, 'watch') == rows, f'`universe remove watch {text}` removed {held["symbol"]}: {out}'
+    assert out == f'Symbol "{text}" not found in watch'
+
+
+def test_for_every_ticker_with_a_dot_remove_of_any_part_of_it_removes_nothing(db, capsys, monkeypatch):
+    """Nothing drawn: `BA.`, `BT.A` and `RCI.B` - each held between two bystanders, and all three
+    together - and `universe remove watch PART` for EVERY proper part of each. No row goes, the
+    answer says the part was not found, and the rows are in their places. The whole ticker,
+    typed last, removes its own row and no other. (The store is in memory, as in the sweep of
+    the pool below; every command goes through the real parser and dispatch.)"""
+    holder = {}
+    monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: holder['store'])
+    parser = mmr_cli.build_parser()
+    before, after = definition(**AIG_SMART), definition(**STM_PARIS)
+    typed = collections.Counter()
+    for held in [[spec] for spec in DOTTED] + [list(DOTTED)]:
+        rows = [before] + [definition(**spec) for spec in held] + [after]
+        for spec in held:
+            ticker = spec['symbol']
+            for part in near_parts(ticker):
+                holder['store'] = store = MemoryStore({'watch': rows})
+                out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', part, parser=parser)
+                assert store.rows('watch') == rows, f'`universe remove watch {part}` beside {ticker!r}: {out}'
+                assert out == f'Symbol "{part}" not found in watch'
+                typed['a part'] += 1
+                typed['before the dot'] += part == before_the_dot(ticker)
+                typed['after the dot'] += part == after_the_dot(ticker)
+            holder['store'] = store = MemoryStore({'watch': rows})
+            out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', ticker, parser=parser)
+            assert store.rows('watch') == [row for row in rows if row.symbol != ticker]
+            assert out == f'Removed {ticker} from watch'
+    assert (typed['a part'], typed['before the dot'], typed['after the dot']) == (2 * 28, 2 * 3, 2 * 2), typed
+
+
 @pytest.mark.parametrize('order', ['BHP BH HP', 'BH HP BHP', 'HP BHP BH'])
 def test_remove_of_a_ticker_leaves_the_tickers_it_is_part_of(db, capsys, order):
     """BH (Biglari Holdings), BHP and HP (Helmerich & Payne) held side by side, in three orders.
@@ -735,6 +821,39 @@ def test_for_every_ticker_of_the_pool_remove_of_any_part_of_it_removes_nothing(d
         assert store.rows('watch') == [before, after] and out == f'Removed {about.symbol} from watch'
     assert typed['a part'] >= 100 and typed['a first word'] >= 3, typed
     assert typed['four or more characters it starts with'] >= 3, typed
+
+
+def test_for_all_tickers_with_a_dot_remove_of_any_part_removes_nothing(db, capsys, monkeypatch):
+    """`universe remove` for ALL tickers of the two dotted shapes - a root of one to four letters
+    with a dot after it, and the same root with a class after the dot - each held between two
+    bystanders: every proper part typed removes nothing and says it was not found (or removes
+    the bystander whose whole ticker it happens to be); the whole ticker removes its own row.
+    Both shapes in every example."""
+    holder = {}
+    monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: holder['store'])
+    parser = mmr_cli.build_parser()
+    before, after = definition(**AIG_SMART), definition(**STM_PARIS)
+    examples, typed = 40, collections.Counter()
+
+    @settings(max_examples=examples, deadline=None)
+    @given(tickers=dotted_tickers())
+    def check(tickers):
+        for index, ticker in enumerate(tickers):
+            about = definition(46681391 + index, ticker, 'LSE', 'LSE', 'GBP', valid='LSE,SMART')
+            rows = [before, about, after]
+            for part in near_parts(ticker) + [ticker]:
+                holder['store'] = store = MemoryStore({'watch': rows})
+                out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', part, parser=parser)
+                named = [row for row in rows if row.symbol == part][:1]
+                gone = {found.conId for found in named}
+                assert store.rows('watch') == [row for row in rows if row.conId not in gone], (
+                    f'`universe remove watch {part}` beside the held {ticker!r}: {out}')
+                assert out == (f'Removed {part} from watch' if named else f'Symbol "{part}" not found in watch')
+                assert (about in named) == (part == ticker)
+                typed['before the dot'] += part == before_the_dot(ticker)
+
+    check()
+    assert typed['before the dot'] >= 2 * examples, typed
 
 
 def test_remove_of_a_ticker_the_universe_does_not_hold_changes_nothing(db, capsys):
