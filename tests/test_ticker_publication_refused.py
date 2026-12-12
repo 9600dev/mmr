@@ -209,6 +209,84 @@ def test_measured_worst_case_eight_refused_republishes_then_one_stream_error_is_
     assert world.errors == []
 
 
+# ------------------------------------ under chain errors: the trader that never met a refusal
+
+ENTERED = ['published and never refused', 'a republish refused while the socket was down',
+           'a rebuild refused while the socket was down']
+
+
+def _through_seven_chain_errors(directory, entered):
+    """Eight instruments published as ``entered`` says. Then: a chain error;
+    a minute later five more, a second apart; a publish for an instrument
+    that is streaming (what `mmr listen` sends); a seventh chain error; half
+    a minute of quiet; a reconnect. Copies of one tick after each step."""
+    directory.mkdir()
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        world = LinkWorld(directory, monkeypatch)
+        try:
+            world.start()
+            for contract in EIGHT:
+                world.publish(contract)
+            if entered != ENTERED[0]:
+                _down(world)
+                if entered == 'a rebuild refused while the socket was down':
+                    _chain_error(world)
+                else:
+                    world.trader._republish_ticker_subscriptions()
+                _back(world)
+            world.advance(61)                                   # whatever was rebuilt so far is a minute old
+            start, seen = world.loop.time(), []
+
+            def at(seconds, what=None):
+                world.advance(start + seconds - world.loop.time())
+                if what is not None:
+                    what()
+                seen.append(copies_of_one_tick(world, EIGHT[0].conId))
+
+            at(0, lambda: _chain_error(world))
+            for second in (61, 62, 63, 64, 65):
+                at(second, lambda: _chain_error(world))
+            at(65.5, lambda: world.publish(EIGHT[0]))
+            at(66, lambda: _chain_error(world))
+            at(96)
+            world.drop()
+            world.reconnected()
+            at(world.loop.time() - start)
+            assert world.errors == []
+            return seen
+        finally:
+            world.close()
+
+
+@pytest.mark.parametrize('entered', ENTERED[1:])
+def test_under_chain_errors_a_trader_whose_requests_were_refused_is_the_trader_that_never_met_a_refusal(
+        tmp_path, entered):
+    """The rebuild allowance - five a minute; a sixth chain error inside the
+    minute leaves the broadcast down until the next reconnect, on purpose -
+    is spent per error HEARD, one per observer. With one observer, a trader
+    whose republish was refused request by request goes through seven chain
+    errors exactly as a trader that never met a refusal: up through the
+    first six, down at the seventh (the sixth inside a minute), back at the
+    reconnect.
+
+    This is also where "the repair can only leave the feed more alive" has
+    its limit, so it is written down. Measured on the tree before the repair
+    for the same schedule: 0 copies at the FIRST error (eight observers heard
+    it and spent the allowance), 0 through the next five (a trader with no
+    observer hears nothing, so they cost it nothing), 1 after the publish
+    (which subscribes again), and 1 after the seventh - its five rebuilds
+    were a minute old by then. From that seventh error to the next reconnect
+    the old tree published and the repaired one does not; from the first
+    error to the publish, 65 seconds, the other way round. What the repaired
+    trader does here is what the allowance does to every trader with one
+    observer - the old tree included, when nothing was refused."""
+    ordinary = _through_seven_chain_errors(tmp_path / 'ordinary', ENTERED[0])
+    assert ordinary == [1, 1, 1, 1, 1, 1, 1, 0, 0, 1], (
+        'the fixture: five rebuilds a minute; the sixth error in a minute leaves the broadcast down; a reconnect '
+        'brings it back')
+    assert _through_seven_chain_errors(tmp_path / 'refused', entered) == ordinary
+
+
 # ------------------------------------------------------------- a subscription that cannot be ended
 
 def test_a_held_subscription_that_cannot_be_ended_does_not_stop_the_publish(world):
