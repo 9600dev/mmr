@@ -18,6 +18,17 @@ ignored. Here:
     wrong-side check, the conId handed over by the CLI, and the SDK itself
     when it IS told the type (which is how the strategy executor calls it).
 
+The wrong-side check is judged against the position's MARK, and a position's
+row carries other numbers a handler could take for a price. The book here
+keeps them apart: no position cost what it is marked at, and the average cost
+is reported the way IB reports it - per share for the stock and per unit for
+a pair, but per CONTRACT for an option or a future (the entry price times the
+multiplier: 342 for a call bought at 3.42 and marked 5.10, the unit behind
+BUG-110). With cost equal to mark in every row - as it was - a handler that
+judged a trigger against the average cost whenever the book reports one
+passed every test, and with the cost as IB reports it that handler lets
+`protect <long call> --stop 50` through although the call trades at 5.10.
+
 The register's WP-06 covers the handler for stocks; the one stock row here is
 the control that shows the harness can place a stop at all.
 """
@@ -45,6 +56,8 @@ FUTURE = Contract(secType='FUT', conId=495512563, symbol='ES', lastTradeDateOrCo
                   multiplier='50', exchange='CME', currency='USD', localSymbol='ESZ6')
 PAIR = Contract(secType='CASH', conId=12087797, symbol='EUR', exchange='IDEALPRO', currency='GBP',
                 localSymbol='EUR.GBP')
+SHORT_PAIR = Contract(secType='CASH', conId=12087792, symbol='EUR', exchange='IDEALPRO', currency='USD',
+                      localSymbol='EUR.USD')
 
 # name typed, contract, position, mark, a stop on the protective side of the mark, the side that protects
 POSITIONS = {
@@ -53,8 +66,29 @@ POSITIONS = {
     'short put': ('AAPL  260320P00200000', SHORT_PUT, -2.0, 1.20, 3.0, 'BUY'),
     'future': ('ESZ6', FUTURE, 1.0, 5001.25, 4900.0, 'SELL'),
     'pair': ('EUR.GBP', PAIR, 20_000.0, 0.86, 0.84, 'SELL'),
+    'short pair': ('EUR.USD', SHORT_PAIR, -15_000.0, 1.0842, 1.10, 'BUY'),
 }
-NON_STOCK = ['long call', 'short put', 'future', 'pair']
+NON_STOCK = ['long call', 'short put', 'future', 'pair', 'short pair']
+
+# The price each position was ENTERED at, in the unit its mark is quoted in.
+# None is the mark: the stock, the call and the future have gained, the long
+# pair has lost (bought above the mark), the written put has gained (sold
+# above the mark) and the short pair has lost (sold below the mark).
+ENTRY = {'stock': 187.35, 'long call': 3.42, 'short put': 3.10, 'future': 4950.25, 'pair': 0.8755,
+         'short pair': 1.0716}
+
+
+def multiplier(which) -> float:
+    return float(POSITIONS[which][1].multiplier or 1)
+
+
+def average_cost(which) -> float:
+    """What IB reports as the position's average cost: the entry price per
+    share for a stock and per unit for a pair - a price, like the mark - but
+    per CONTRACT for an option or a future: 342 for the call entered at 3.42,
+    247,512.50 for the future entered at 4950.25. That one is not a price in
+    the unit a trigger is typed in at all."""
+    return ENTRY[which] * multiplier(which)
 
 
 @pytest.fixture(autouse=True)
@@ -73,10 +107,12 @@ class _Service:
         self.asked: list = []
 
     def get_portfolio_summary(self):
+        # contract, position, mark, market value, average cost, unrealized PnL, realized PnL, account, daily PnL
         return unpack(pack([
-            PortfolioSummary(contract, position, mark, position * mark * float(contract.multiplier or 1),
-                             mark, 0.0, 0.0, 'DU_BOOK', 0.0)
-            for _name, contract, position, mark, _stop, _side in POSITIONS.values()]))
+            PortfolioSummary(contract, position, mark, position * mark * multiplier(which),
+                             average_cost(which), position * (mark - ENTRY[which]) * multiplier(which),
+                             0.0, 'DU_BOOK', 0.0)
+            for which, (_name, contract, position, mark, _stop, _side) in POSITIONS.items()]))
 
     def resolve_symbol(self, symbol, exchange='', universe='', sec_type=''):
         self.asked.append(('local', symbol, sec_type))
@@ -102,6 +138,20 @@ def _protect(service, *words):
 
 def _printed(capsys):
     return json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+
+def test_in_this_book_no_position_cost_what_it_is_marked_at():
+    """The fixture, as the handler reads it from the SDK: the average cost is
+    a column of every row, it is never the mark, and for the contracts with a
+    multiplier it is that many times the entry price."""
+    book = sdk_over(_Service()).portfolio().set_index('symbol')
+    for which, (name, _contract, _position, mark, _stop, _side) in POSITIONS.items():
+        assert book.loc[name, 'mktPrice'] == mark
+        assert book.loc[name, 'avgCost'] == average_cost(which) != mark
+        assert ENTRY[which] != mark
+    assert {which: multiplier(which) for which in POSITIONS} == {
+        'stock': 1, 'long call': 100, 'short put': 100, 'future': 50, 'pair': 1, 'short pair': 1}
+    assert average_cost('long call') == pytest.approx(342.0) and average_cost('future') == 247_512.5
 
 
 # --------------------------------------------------------------------------
@@ -186,10 +236,12 @@ def test_the_cli_hands_over_the_position_s_conid_size_and_currency(which):
     name, contract, position, mark, stop, side = POSITIONS[which]
     sdk = MagicMock()
     sdk.check_ib_upstream.return_value = None
+    # the columns MMR.portfolio() gives a handler to choose from: the cost is among them, and it is not the mark
     sdk.portfolio.return_value = pd.DataFrame([
         dict(symbol=row_name, conId=row_contract.conId, position=row_position, mktPrice=row_mark,
+             avgCost=average_cost(row), marketValue=row_position * row_mark * multiplier(row),
              currency=row_contract.currency)
-        for row_name, row_contract, row_position, row_mark, _stop, _side in POSITIONS.values()])
+        for row, (row_name, row_contract, row_position, row_mark, _stop, _side) in POSITIONS.items()])
     sdk.place_protective_order.return_value = SuccessFail.success()
 
     args = mmr_cli.build_parser().parse_args(['--json', 'protect', name, '--stop', str(stop), '--action', side])
