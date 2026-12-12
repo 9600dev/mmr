@@ -1251,6 +1251,31 @@ UNANSWERED = (
 )
 
 
+# --------------------------------------------------------------------------- what the far side answers an order with
+
+def _the_reduction_placed_the_opening_refused() -> SuccessFail:
+    """The server's answer to a position-crossing order whose opening half it refused."""
+    result = SuccessFail.fail(error='PARTIAL: reduction of 300 submitted (order 1090); the opening remainder of 200 '
+                                    'was refused: require_proposal_approval')
+    result.execution_outcome = {'reduction': {'status': 'SUBMITTED', 'order_ids': [1090], 'quantity': 300.0},
+                                'opening': {'status': 'REFUSED', 'quantity': 200.0}}
+    return result
+
+
+# The KINDS of answer trader_service has for an order it was handed, each made
+# anew when it is asked for. "The order is sent once, whatever came back" is
+# stated over these for every command that sends one - `buy` / `sell`, `close`,
+# and every close of `close-all-positions`: a second attempt after "failed" has
+# sent a second order whenever the first failure was an UNKNOWN or a PARTIAL.
+ANSWERS = {
+    'placed': lambda: SuccessFail.success(),
+    'refused, nothing sent': lambda: SuccessFail.never_sent(error='refused: position concentration 14.2% exceeds 10%'),
+    'the reduction placed, the opening refused': _the_reduction_placed_the_opening_refused,
+    'unknown: the server said so': lambda: SuccessFail.fail(error='UNKNOWN: the broker receipt was not recorded'),
+    'failed for no stated reason': lambda: SuccessFail.fail(),
+}
+
+
 @dataclass(frozen=True)
 class OrderRequest:
     """One request as it reached trader_service's direct order entry, in the words

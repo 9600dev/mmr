@@ -44,6 +44,7 @@ import ast
 import inspect
 import json
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 import zmq
@@ -51,8 +52,8 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from ib_async import Contract
 
-from agent_surface_harness import (REBUILT_BY_NAME, TRADER_READS, UNANSWERED, AccountRpc, Holding,  # noqa: F401
-                                   RecordingRpc, SentOrder, far_side, no_role_from_the_shell,
+from agent_surface_harness import (ANSWERS, REBUILT_BY_NAME, TRADER_READS, UNANSWERED, AccountRpc,  # noqa: F401
+                                   Holding, RecordingRpc, SentOrder, far_side, no_role_from_the_shell,
                                    nothing_leaves_the_process, run_mmr, sdk_over)
 from trader.common.reactivex import SuccessFail
 from trader.messaging import clientserver
@@ -228,23 +229,10 @@ def test_in_json_mode_the_verdict_is_in_the_error_field():
     assert result.returncode == 1
 
 
-def _partial():
-    """The server's answer to a position-crossing order whose opening half it refused."""
-    result = SuccessFail.fail(error='PARTIAL: reduction of 300 submitted (order 1090); the opening remainder of 200 '
-                                    'was refused: require_proposal_approval')
-    result.execution_outcome = {'reduction': {'status': 'SUBMITTED', 'order_ids': [1090], 'quantity': 300.0},
-                                'opening': {'status': 'REFUSED', 'quantity': 200.0}}
-    return result
-
-
-ANSWERS = {
-    'placed': lambda: SuccessFail.success(),
-    'refused, nothing sent': lambda: SuccessFail.never_sent(error='refused: position concentration 14.2% exceeds 10%'),
-    'the reduction placed, the opening refused': _partial,
-    'unknown: the server said so': lambda: SuccessFail.fail(error='UNKNOWN: the broker receipt was not recorded'),
-    'failed for no stated reason': lambda: SuccessFail.fail(),
-}
-
+# ANSWERS - the five kinds of answer the server has for an order (placed; refused,
+# nothing sent; the reduction placed and the opening refused; UNKNOWN in its own
+# words; failed for no stated reason) - is the harness's: the liquidation spec
+# states "sent once, whatever came back" over the same five.
 
 @pytest.mark.parametrize('answer', ANSWERS)
 @pytest.mark.parametrize('json_mode', [False, True], ids=['text', 'json'])
@@ -309,6 +297,67 @@ def test_whatever_the_answer_a_close_is_sent_once(named, answer):
     result = run_mmr(argv, sdk_over(rpc))
     assert rpc.orders == [closing_order]
     assert rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == (0 if answer == 'placed' else 1)
+
+
+# What a failure is answered WITH is the server's to choose, and a second attempt
+# keyed on its words - on "REJECTED", on a failure that is none of the kinds
+# anybody listed - is the same duplicate as one keyed on a kind. So, beside the
+# five: a failure with any words, under each prefix the server uses or none, said
+# to have sent nothing or not. (No "[" in the words: what the console makes of
+# brackets in them is NEW-WP-29-1, below.)
+_WORDS = st.text(alphabet=st.characters(codec='utf-8', exclude_characters='['), max_size=50)
+_SAID = st.one_of(st.none(), _WORDS, st.builds(
+    lambda prefix, words: prefix + words,
+    st.sampled_from(['UNKNOWN: ', 'DEFERRED: ', 'PARTIAL: ', 'REJECTED: ', 'refused: ', 'Order rejected - reason: ']),
+    _WORDS))
+
+
+@settings(max_examples=150, deadline=None)
+@given(named=st.sampled_from(sorted(CLOSES)), said=_SAID, never_sent=st.booleans())
+def test_whatever_the_words_of_a_failure_a_close_is_sent_once(named, said, never_sent):
+    """`close`, its order answered with a failure in any words: ONE order reached the
+    order entry, nothing else was asked of trader_service, and the command failed."""
+    argv, closing_order = CLOSES[named]
+    failure = SuccessFail.never_sent if never_sent else SuccessFail.fail
+    rpc = AccountRpc(BOOK, place_order_simple=lambda **order: failure(error=said))
+    result = run_mmr(argv, sdk_over(rpc))
+    assert rpc.orders == [closing_order]
+    assert rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 1
+
+
+@pytest.mark.parametrize('named', CLOSES)
+def test_a_close_that_was_answered_with_the_trade_is_sent_once(named):
+    """The fake's own success carries nothing; the server's carries the trade. A
+    command that "confirms" a success by sending again has sent a second order."""
+    argv, closing_order = CLOSES[named]
+    trade = SimpleNamespace(order=SimpleNamespace(orderId=1090), orderStatus=SimpleNamespace(status='Submitted'), log=[])
+    rpc = AccountRpc(BOOK, place_order_simple=lambda **order: SuccessFail.success(obj=trade))
+    result = run_mmr(argv, sdk_over(rpc))
+    assert rpc.orders == [closing_order]
+    assert rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 0 and '1090' in result.flat             # ... and its order id reached the caller
+
+
+# Every position of BOOK with the ONE order that closes it.
+EVERY_CLOSE = [SentOrder(9599491, 'F', 'SELL', 100.0, True, None), SentOrder(4036812, 'BHP', 'BUY', 340.0, True, None),
+               SentOrder(14094, 'BHP', 'SELL', 55.0, True, None), SentOrder(500001, 'WDS', 'SELL', 7.5, True, None)]
+
+
+@pytest.mark.parametrize('answer', ANSWERS)
+def test_whatever_the_answer_closing_everything_sends_each_close_once(answer):
+    """`close-all-positions --yes` on the same book, every close answered alike, for
+    each of the five answers: each position's own closing order reached the order
+    entry exactly ONCE, and besides them trader_service was asked for the one
+    cancel-all, first - no second attempt after an UNKNOWN or a PARTIAL (the order
+    may be working), no second cancel. For every book, every mix of answers and
+    any words, it is the spec's (tests/invariants/test_close_all_liquidation.py,
+    statement 5)."""
+    rpc = AccountRpc(BOOK, place_order_simple=lambda **order: ANSWERS[answer]())
+    result = run_mmr(['close-all-positions', '--yes'], sdk_over(rpc))
+    assert sorted(rpc.orders, key=lambda order: order.con_id) == sorted(EVERY_CLOSE, key=lambda order: order.con_id)
+    assert rpc.more_than_reads == ['cancel_all'] + ['place_order_simple'] * len(BOOK)
     assert result.returncode == (0 if answer == 'placed' else 1)
 
 
