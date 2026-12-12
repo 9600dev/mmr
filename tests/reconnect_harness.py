@@ -21,6 +21,9 @@ What is not:
     With it, who each connection was made AS: the address the client named,
     the client id of its start-API message, the account of every request
     that names one (``Wire.connections()``, ``Session.accounts_named()``).
+    And, for every attempt, which of a wrapper's two ways in made it - the
+    synchronous ``connect`` of a starting service or ``connect_async`` - which
+    the wire itself does not show (``gateway.attempt_ways``).
 
     The login it stands for manages FOUR accounts, as an IB login can (the
     case ``Trader._assert_account_pinned`` exists for): a master, listed
@@ -464,6 +467,13 @@ class FakeGateway:
         self.attempts: List[float] = []            # loop time of every connection attempt
         self.attempt_addresses: List[Tuple[str, int]] = []     # (host, port) each attempt was made to
         self.attempt_outcomes: List[str] = []
+        # Which of a wrapper's two ways in made each attempt: 'connect' (the
+        # synchronous one, of a starting service) or 'connect_async' (the one
+        # that replaces a connection); None for an attempt made by neither -
+        # an IB object a test connected by itself. ``way_in`` is the one in
+        # progress now (see ``Wire.wrapper``).
+        self.attempt_ways: List[Optional[str]] = []
+        self.way_in: Optional[str] = None
         # Outcome of the next connection attempts, oldest first; 'ok' when empty.
         #   'refuse'  the port is closed            (ConnectionRefusedError)
         #   'timeout' nothing answers the connect   (the client's own 10 s bound)
@@ -524,6 +534,7 @@ class FakeGateway:
     async def accept(self, conn: Connection, host: str = HOST, port: int = PORT) -> None:
         self.attempts.append(self.loop.time())
         self.attempt_addresses.append((host, port))
+        self.attempt_ways.append(self.way_in)
         outcome = 'refuse' if self.down else (self.connects.popleft() if self.connects else 'ok')
         self.attempt_outcomes.append(outcome)
         self.wake()
@@ -896,8 +907,37 @@ class Wire:
         from trader.listeners.ibreactive import IBAIORx
         wrapper = IBAIORx(ib_server_address=host, ib_server_port=port,
                           ib_client_id=client_id, ib_account=self.account)
+        self._note_its_ways_in(wrapper)
         self.wrappers.append(wrapper)
         return wrapper
+
+    def _note_its_ways_in(self, wrapper) -> None:
+        """A wrapper has two ways into IB, ``connect`` and ``connect_async``,
+        and which of them made a connection cannot be read off the wire: they
+        send the same. So each is passed through here, unchanged, with the
+        gateway told which one is in progress - whoever calls it: a test, a
+        world's ``start``, the trader's reconnect loop. ``gateway.attempt_ways``
+        then says, attempt by attempt, how production's own sequence (the
+        synchronous connect ONCE, ``connect_async`` for every connection
+        after it) compares with what a test did."""
+        gateway = self.gateway
+        connect, connect_async = wrapper.connect, wrapper.connect_async
+
+        def through_connect():
+            outer, gateway.way_in = gateway.way_in, 'connect'
+            try:
+                return connect()
+            finally:
+                gateway.way_in = outer
+
+        async def through_connect_async():
+            outer, gateway.way_in = gateway.way_in, 'connect_async'
+            try:
+                return await connect_async()
+            finally:
+                gateway.way_in = outer
+
+        wrapper.connect, wrapper.connect_async = through_connect, through_connect_async
 
     def connections(self) -> List[Tuple[Optional[str], Optional[int], Optional[int], List[str]]]:
         """Who each connection the gateway accepted was made as, oldest first:
