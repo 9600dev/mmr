@@ -29,11 +29,24 @@ that reports what it is told:
     delivered and the event loop has run. FAILS TODAY: strict xfail naming
     BUG-79. Who re-checks working exits, and when, is the owner's decision 18;
     whatever is decided, it has to make this machine pass.
-    The machine gives a reaction five turns of the event loop after the
-    report. The Trader has no periodic pass today, so there is nothing else
-    to run; if the decision is such a pass rather than a reaction to the
-    report, the shrink rule has to run it before the invariant is read
-    ("never for longer than one management pass").
+    The report reaches the handler where production delivers it: ON the
+    running event loop, in a callback of that loop. The machine then runs
+    the loop until what the report started is over - five turns at the
+    least, and for as long as a task started since the report is still
+    running (``_REACTION_BUDGET_S`` at the most; a task that has not
+    finished by then is an error, not a result). A reaction may therefore
+    do its work in the handler itself, or schedule it on the loop, wait
+    behind a lock and read in worker threads, as a re-check on the order
+    path does. (Until 2026-12-12 the handler was called with no loop
+    running and the loop was turned five times afterwards: a re-check
+    scheduled on the running loop was never seen, and the four xfails
+    would have outlived the defect.)
+    The Trader has no periodic pass today, so there is nothing else
+    to run; if the decision is such a pass - or a timer - rather than a
+    reaction to the report, the shrink rule has to run it before the
+    invariant is read ("never for longer than one management pass").
+    tests/test_position_report_delivery.py calls these statements over
+    Traders that do react on the loop, and they pass: the marks can expire.
   * In both machines a position report that changes nothing changes nothing:
     the same exits are working afterwards, for the same quantities. Whatever
     re-checks exits must not withdraw protection every time IB re-sends a
@@ -47,6 +60,7 @@ The executor's own stop is the twin that already behaves: the last two tests
 show a WORKING stop cut down, and then withdrawn, after the broker quantity
 falls with no fill of ours.
 """
+import asyncio
 import shutil
 import tempfile
 from pathlib import Path
@@ -74,13 +88,63 @@ async def _the_loop_runs():
         await asyncio.sleep(0)
 
 
+# The longest the loop is run for what one position report started. A re-check
+# on the order path - behind the account's order lock, with its journal reads
+# in a worker thread - takes milliseconds here; the bound only keeps a
+# reaction that never finishes from holding a test for ever, and such a
+# reaction is an error, not a result.
+_REACTION_BUDGET_S = 5.0
+
+
+async def _reported_on_the_loop(handler, report):
+    """Hand ``report`` to ``handler`` where the positions stream does - in a
+    callback of the RUNNING event loop - and run the loop until everything
+    that started is over: five turns at the least, and then for as long as a
+    task that did not exist before the report is still running. One that is
+    still running when the budget is spent raises ``TimeoutError``."""
+    loop = asyncio.get_running_loop()
+    before = asyncio.all_tasks(loop)
+    received = loop.create_future()
+
+    def the_positions_stream_calls_its_observer():
+        try:
+            handler(report)
+        except BaseException as raised:         # a handler that raises fails the test, as when it was called directly
+            received.set_exception(raised)
+        else:
+            received.set_result(None)
+
+    loop.call_soon(the_positions_stream_calls_its_observer)
+    await received
+    deadline = loop.time() + _REACTION_BUDGET_S
+    while True:
+        await _the_loop_runs()
+        started = [task for task in asyncio.all_tasks(loop) if task not in before and not task.done()]
+        if not started:
+            return
+        if loop.time() >= deadline:             # said, not read half-way: what is working now is not the outcome
+            raise TimeoutError(f'what a position report started was still running after '
+                               f'{_REACTION_BUDGET_S:g} s: {started}')
+        await asyncio.wait(started, timeout=deadline - loop.time())
+
+
 def _deliver_position(trader, contract):
     """What production does when the broker reports a position: the Trader's
     own handler receives it, and the event loop runs. Anything the Trader
-    schedules in reaction has had its chance by the time this returns."""
-    trader._Trader__update_positions(
-        Position(trader.ib_account, contract, trader.held.get(int(contract.conId), 0.0), 1.0))
-    run(_the_loop_runs())
+    schedules in reaction has had its chance by the time this returns.
+
+    The handler is called ON the loop. In production it is the observer of
+    the positions stream, which ib_async's positionEvent feeds as the
+    broker's messages are handled: always inside the running event loop.
+    Called from plain code with no loop running - as this function used to
+    call it, turning the loop afterwards - a reaction that schedules its
+    re-check on the running loop (``asyncio.get_running_loop().create_task(...)``,
+    what a re-check under the account's order lock has to do) finds no loop,
+    and the BUG-79 statements kept failing after the defect was gone: 140
+    working after such a report, against 0 for the same report delivered on
+    the loop."""
+    report = Position(trader.ib_account, contract, trader.held.get(int(contract.conId), 0.0), 1.0)
+    run(_reported_on_the_loop(trader._Trader__update_positions, report))
 
 
 def _working_exits(trader, contract, side):
