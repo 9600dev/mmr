@@ -776,8 +776,8 @@ def test_an_order_by_amount_whose_snapshot_request_fails_is_not_sent(instrument,
 # knows - with any message.
 ANOTHER_EXCEPTION = {kind.__name__: kind for kind in (
     TimeoutError, ConnectionError, ConnectionResetError, BrokenPipeError, OSError, EOFError, RuntimeError,
-    NotImplementedError, ValueError, LookupError, KeyError, IndexError, AttributeError, TypeError, ArithmeticError,
-    ZeroDivisionError, AssertionError, asyncio.InvalidStateError, Exception, NotInAnyList)}
+    NotImplementedError, ValueError, LookupError, KeyError, IndexError, AttributeError, NameError, TypeError,
+    ArithmeticError, ZeroDivisionError, AssertionError, asyncio.InvalidStateError, Exception, NotInAnyList)}
 
 
 @settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
@@ -785,13 +785,15 @@ ANOTHER_EXCEPTION = {kind.__name__: kind for kind in (
        order_type=st.sampled_from(['LIMIT', 'MARKET']), ib_error=st.none() | st.integers(1, 20_000),
        kind=st.sampled_from(sorted(ANOTHER_EXCEPTION)), said=st.text(max_size=40))
 # An exception that says nothing at all. An IB error that no row above names - 10090, part of the data is not
-# subscribed - and one with a code picked out of the air. And what a programming error under the request raises.
+# subscribed - and one with a code picked out of the air. And three that come from under the request, not from IB.
 @example(instrument='a stock', side='BUY', order_type='LIMIT', ib_error=None, kind='Exception', said='')
 @example(instrument=PAIR, side='SELL', order_type='LIMIT', ib_error=10_090, kind='Exception',
          said='Part of requested market data is not subscribed.')
 @example(instrument='an option x100', side='BUY', order_type='LIMIT', ib_error=19_999, kind='Exception', said='')
 @example(instrument='a yen stock', side='SELL', order_type='LIMIT', ib_error=None, kind='AttributeError',
          said="'NoneType' object has no attribute 'reqMktData'")
+@example(instrument='an option x100', side='SELL', order_type='LIMIT', ib_error=None, kind='RuntimeError',
+         said='This event loop is already running')
 @example(instrument='a stock', side='SELL', order_type='MARKET', ib_error=None, kind='InvalidStateError',
          said='invalid state')
 def test_an_order_by_amount_is_not_sent_whatever_made_its_snapshot_request_fail(
@@ -811,8 +813,17 @@ def test_an_order_by_amount_is_not_sent_whatever_made_its_snapshot_request_fail(
         trader.client.get_snapshot = no_snapshot
         trader.client.ib.tickers = lambda: [neighbour]           # the instrument has no quote anywhere
         try:
-            refusal = await _send(trader, contract, 'direct', side, None, amount=SIZED_FROM[instrument],
-                                  limit=round(LOW / unit, 2) if order_type == 'LIMIT' else None)
+            # Placed as `_send` places it, and without it: `_send` takes an AttributeError, a KeyError, a NameError
+            # or a TypeError for the order path falling over, and here the REQUEST may end in one. However the
+            # failure comes back - a refusal, or the exception itself - the caller has been told.
+            try:
+                result = await TraderServiceApi(trader).place_order_simple(
+                    contract, side, equity_amount=SIZED_FROM[instrument], quantity=None,
+                    limit_price=round(LOW / unit, 2) if order_type == 'LIMIT' else None,
+                    market_order=order_type == 'MARKET')
+                refusal = '' if result.is_success() else str(result.error or 'refused')
+            except Exception as ex:              # noqa: BLE001 - the direct path raises some of its refusals
+                refusal = f'{type(ex).__name__}: {ex}'
             submitted = [e.metadata for e in trader.event_store.events if e.event_type == EventType.ORDER_SUBMITTED]
             return [float(t.order.totalQuantity) for t in trader.placed], refusal, submitted
         finally:
