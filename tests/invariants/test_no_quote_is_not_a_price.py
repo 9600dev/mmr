@@ -17,9 +17,9 @@ order that opens exposure on it:
 * so a quote that holds no real price admits nothing, and nothing is sent.
 
 The quote is those four fields. What else its Ticker holds - the previous
-quote, the day's open, high and low, a vwap, a mark price - is no price of
-the quote, whether it is unset or IBKR's -1, and the invariant holds whatever
-is there.
+quote, the day's open, high and low, a vwap, a mark price, the instrument's
+minimum tick - is no price of the quote, whether it is unset, IBKR's -1 or a
+small positive number, and the invariant holds whatever is there.
 
 "Some real price" and not "the right one" on purpose: which of a quote's real
 prices each consumer prefers is another property (the valuation properties of
@@ -254,31 +254,47 @@ SMALLEST_STAND_IN = 1e-22                        # a share, in the instrument's 
 # In base currency, for each instrument: two and a half shares (or contracts, or euros) at HIGH, twenty-five at LOW.
 SIZED_FROM = {name: 2.5 * HIGH / quantity
               for name, (_, quantity, _) in {**INSTRUMENTS, **BY_AMOUNT_ONLY}.items()}
-# The four sides are not all the prices a Ticker carries. Beside them it holds the previous quote on each side,
-# the day's open, high and low, the vwap and the mark price. What is in them depends on where the Ticker has been
-# (tests/test_snapshot_wire.py has each of these on the wire):
-#   * nothing - every one of them in the Ticker the direct path puts in place of a request that failed, and in a
-#     first snapshot: the previous quote is unset until a side has ticked twice, the vwap and the mark price until
-#     somebody asks IBKR for them, and a snapshot asks for neither;
-#   * IBKR's -1 - the previous quote of a side, from its next tick after "no quote".
-# So every order of the properties and the tables of this section is sent twice, in worlds that differ in what
-# the order's own Ticker holds beside its quote and in nothing else: nothing, and -1 in every other price. Neither
-# is a price, so a sizing that reaches past the quote finds none in either - whether it looks where nothing is or
-# takes -1 without its sign. The two stand beside one another, neither in place of the other: a sizing that asks
-# one of these fields first, and goes wrong only when the Ticker has nothing there, shows in the world where it
-# has nothing and not in the other.
+# The four sides are not all that a Ticker carries. Beside them it holds other prices - the previous quote on each
+# side, the day's open, high and low, the vwap, the mark price - and its instrument's minimum tick: a small
+# positive number, below any price the instrument has, and no price of any quote. What is in them depends on where
+# the Ticker has been (tests/test_snapshot_wire.py has each of these on the wire):
+#   * nothing - every one of them in the Ticker the direct path puts in place of a request that failed, and the
+#     other prices of a first snapshot: the previous quote is unset until a side has ticked twice, the vwap and
+#     the mark price until somebody asks IBKR for them, and a snapshot asks for neither;
+#   * IBKR's -1 - the previous quote of a side, from its next tick after "no quote";
+#   * the minimum tick - IBKR states it for a market-data request, and ib_async writes it into that Ticker.
+# So every order of the properties and the tables of this section is sent three times, in worlds that differ in
+# what the order's own Ticker holds beside its quote and in nothing else: nothing; -1 in every other price; the
+# minimum tick. None of that is a price, so a sizing that reaches past the quote finds none in any of the three -
+# whether it looks where nothing is, takes -1 without its sign, or takes the tick for a price. The three stand
+# beside one another, none in place of another: a sizing that asks one of these fields first, and goes wrong
+# only when the Ticker has nothing there, shows in the world where it has nothing and in no other.
 OTHER_PRICES = ('prevBid', 'prevAsk', 'prevLast', 'open', 'high', 'low', 'vwap', 'markPrice')
-# world -> the fields that are filled in it, each with IBKR's -1. A field that is not named is unset.
+MIN_TICK = {'a stock': 0.01, 'a yen stock': 1.0, 'an option x100': 0.01, PAIR: 0.005}
+# world -> the fields that are filled in it: an other price with IBKR's -1, 'minTick' with the instrument's own
+# minimum tick. A field that is not named is unset.
 EVERY_ORDER_IS_SENT_IN = {
     'nothing beside its quote': (),
     "IBKR's -1 in every other price": OTHER_PRICES,
+    'its minimum tick': ('minTick',),
 }
+
+
+def _beside_the_quote(instrument: str, filled: tuple) -> dict:
+    """What the order's own Ticker holds beside its quote in one world, as
+    ``_world`` takes it: field -> value."""
+    return {field: MIN_TICK[instrument] if field == 'minTick' else -1.0 for field in filled}
 
 
 def _an_order_by_amount_is_within_its_amount(instrument: str, order_type: str, side: str, kinds: dict) -> None:
     """The statement of this section for one order by amount, in each of
-    the two worlds: whatever its Ticker holds beside the quote, the order
+    the three worlds: whatever its Ticker holds beside the quote, the order
     is held to the quote."""
+    # the fixture is what it says: a minimum tick is a positive number below every price a quote here holds (and
+    # not so small that the cap would stop a limit order sized at it before its amount did)
+    assert all(SMALLEST_STAND_IN <= MIN_TICK[name] < LOW * min(SPREAD.values()) / unit
+               for name, (_, _, unit) in {**INSTRUMENTS, **BY_AMOUNT_ONLY}.items()), (
+        'the fixture: a minimum tick is below every real price')
     for world, filled in EVERY_ORDER_IS_SENT_IN.items():
         _in_the_world(world, filled, instrument, order_type, side, kinds)
 
@@ -287,7 +303,7 @@ def _in_the_world(world: str, filled: tuple, instrument: str, order_type: str, s
     """The statement for one order in one world; a failure says which."""
     try:
         _in_one_world_an_order_by_amount_is_within_its_amount(
-            instrument, order_type, side, kinds, dict.fromkeys(filled, -1.0))
+            instrument, order_type, side, kinds, _beside_the_quote(instrument, filled))
     except AssertionError as failure:
         failure.add_note(f'beside its quote the Ticker held: {world}')
         raise
@@ -417,7 +433,7 @@ def test_the_direct_path_never_turns_an_amount_in_a_currency_pair_into_units_at_
 # side the order pays - so every instrument, order type and side is sent with each of the seven kinds in that
 # field, beside a quote whose other fields are real prices about the limit, real prices ten times it, and IBKR's -1
 # throughout. (150 generated examples do not cover that every time: a run now and then holds no LIMIT order with
-# -1 on the side it pays.) Each of these orders is sent in both worlds, as every order of the properties is.
+# -1 on the side it pays.) Each of these orders is sent in the three worlds, as every order of the properties is.
 THE_REST_OF_THE_QUOTE = ('low', 'high', '-1')
 
 
