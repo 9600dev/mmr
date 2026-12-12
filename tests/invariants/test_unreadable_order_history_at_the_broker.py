@@ -453,12 +453,15 @@ class TestEveryKindOfOpeningOrderHoweverTheReadFails:
         refusal counted. (The second order of such an outage is the test
         above, in three ways, and nine orders in the nine ways below.)
 
-        It is the gate's FIRST read that fails, the order rate's. Where an
-        order path calls the gate it cannot be told which of the gate's reads
-        gave up - so the turnover read behind it is failed in the three ways
-        of the test above and not crossed with the kinds again; that each read
-        of a gate with no past refuses in each of the nine ways is the gate's
-        own property, in the other file."""
+        It is the gate's FIRST read that fails, the order rate's, at a Trader
+        that has no turnover cap. (Until the fourth review this stopped here
+        and gave a reason: "where an order path calls the gate it cannot be
+        told which of the gate's reads gave up". It can - by the limits that
+        are in view there, and by whatever the gate says about the history it
+        could not read, which is what decision 20 asks of it. The rest of the
+        crossing is ``TestEveryKindWhicheverHistoryItIsThatCannotBeReadForAFirstOrder``,
+        below: the day's submissions as the read that fails, the day's fills,
+        and the order rate under configured caps.)"""
         _path, place, reduces, _opens = _ALL_KINDS[kind]
         trader = _failing_as(_trader(tmp_path, 'rate'), how)
         try:
@@ -632,6 +635,133 @@ class TestEveryKindOfOpeningOrderHoweverTheReadFails:
                 placed = await _open(trader, path, f'conversion-{nth}-on-a-readable-history', _EURUSD, quantity)
                 assert placed.is_success(), placed.error
             assert _sent(trader) == [('BUY', 20_000.0, _EURUSD.conId), ('BUY', 15_001.0, _EURUSD.conId)]
+        finally:
+            _close(trader)
+
+
+# ---------------------------------------------------------------------------
+# Every kind as the first order of a Trader's life, WHICHEVER history it is
+# that cannot be read (statement 5; the fourth review).
+#
+# The crossing above - every kind in each of the nine ways, as a first order -
+# fails ONE read: the order rate's, the gate's first, at a Trader that has no
+# turnover cap. The day's turnover behind it met a first order in three of the
+# nine ways. And which history it was that could not be read CAN be told where
+# an order path calls the gate: the limits are in view there (a cap is
+# configured, or none is), and the gate can say - with a mark on what it
+# raises, today; with a check for each history, once decision 20 is taken.
+# "Until the gate has answered once, an event store that says it is not
+# available WHILE THE DAY IS READ is answered with an approval for an entry
+# that carries its own stop" - and the same keyed on nothing but a configured
+# cap - passed every statement of both files.
+#
+# So: the first order of a Trader's life, of every kind, in each of the nine
+# ways, where the history that cannot be read is
+#   * the day's submissions, behind an order rate that answers (the account's
+#     turnover cap configured);
+#   * the day's fills, behind an order rate and a day's submissions that both
+#     answer (both turnover caps configured: the account's and a strategy's);
+#   * the order rate, at a Trader that has both turnover caps configured.
+# With the crossing above (the order rate, no cap) that is every history the
+# gate reads, and the order rate with and without the day behind it. It is
+# counted. The control: under both caps every kind is placed whole when its
+# history can be read, so that a cap is not the reason for any refusal here.
+# ---------------------------------------------------------------------------
+
+class _OnlyTheFillsOfTheDayFail(_TraderHistoryFailing):
+    """The Trader's history in which ONE kind of read fails for every order,
+    the way ``how`` names: the fills of the day. The order rate and the day's
+    submissions answer."""
+
+    def __init__(self, inner, how):
+        super().__init__(inner, 0, how)
+
+    def query_since(self, since, event_type=None):
+        self.reads += 1
+        if event_type == EventType.ORDER_FILLED:
+            self.failed = True
+            raise _FAILURES[self.how]()
+        return self.inner.query_since(since, event_type)
+
+
+_BOTH_CAPS = dict(max_daily_open_notional=5_000_000.0, max_daily_open_notional_per_strategy=2_000_000.0)
+_ANOTHER_HISTORY = ['the submissions of the day', 'the fills of the day', 'the order rate, under both turnover caps']
+
+
+def _a_trader_that_cannot_read(tmp_path, history, how):
+    """A Trader that has placed nothing, and whose gate cannot read ``history``
+    - one of ``_ANOTHER_HISTORY`` - in the way ``how`` names."""
+    if history == 'the submissions of the day':
+        return _failing_as(_trader(tmp_path, 'turnover'), how)
+    trader = _trader(tmp_path, 'rate')
+    for cap, a_day in _BOTH_CAPS.items():
+        setattr(trader.risk_gate.limits, cap, a_day)
+    if history == 'the fills of the day':
+        trader.history = _OnlyTheFillsOfTheDayFail(trader.event_store, how)
+        trader.risk_gate = RiskGate(trader.risk_gate.limits, trader.history)
+        return trader
+    return _failing_as(trader, how)
+
+
+#: (kind, the way the read fails, the history that cannot be read): every kind in each of the nine
+#: ways for each of the three - less, for the day's submissions, the (kind, way) pairs that
+#: ``_FIRST_READS`` sends into them already ('turnover', in the first test of the class above).
+_FIRST_ORDERS_ON_ANOTHER_HISTORY = [
+    pytest.param(kind, how, history, id=f'{kind}-{how}-{history}')
+    for history in _ANOTHER_HISTORY for kind in _ALL_KINDS for how in sorted(_FAILURES)
+    if history != 'the submissions of the day' or (kind, how) not in {tuple(first.values) for first in _FIRST_READS}]
+
+
+class TestEveryKindWhicheverHistoryItIsThatCannotBeReadForAFirstOrder:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('kind, how, history', _FIRST_ORDERS_ON_ANOTHER_HISTORY)
+    async def test_only_what_reduces_a_position_is_placed_when_another_history_cannot_be_read_for_a_first_order(
+            self, tmp_path, kind, how, history):
+        """One order, at a Trader that has placed nothing and whose gate has
+        never answered - as in the crossing above, with another history as the
+        one that cannot be read."""
+        _path, place, reduces, _opens = _ALL_KINDS[kind]
+        trader = _a_trader_that_cannot_read(tmp_path, history, how)
+        try:
+            reply = await place(trader, 'the-first-order-of-a-traders-life-on-a-history-that-cannot-be-read')
+            assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+            assert _sent(trader) == reduces, (
+                f'{kind}, the first order of a Trader\'s life: exposure was opened although {history} could not '
+                f'be read ({how}): {_sent(trader)}')
+            assert not _says_the_whole_order_is_placed(reply), f'the reply says the whole order is placed: {reply}'
+        finally:
+            _close(trader)
+
+    def test_every_kind_meets_every_way_as_a_first_order_whichever_history_it_is_that_cannot_be_read(self):
+        """Counted, as the crossing above is: for each of the three histories
+        of this class, every kind in each of the nine ways, each of them once
+        - the day's submissions together with the pairs ``_FIRST_READS`` sends
+        into them."""
+        every_kind_in_every_way = sorted((kind, how) for kind in _ALL_KINDS for how in _FAILURES)
+        crossed = {history: [] for history in _ANOTHER_HISTORY}
+        for kind, how, history in (order.values for order in _FIRST_ORDERS_ON_ANOTHER_HISTORY):
+            crossed[history].append((kind, how))
+        crossed['the submissions of the day'] += [tuple(first.values) for first in _FIRST_READS]
+        assert len(_FAILURES) == 9 and len(crossed) == 3
+        for history, pairs in crossed.items():
+            assert sorted(pairs) == every_kind_in_every_way, history
+
+    @pytest.mark.asyncio
+    @_ALL_THE_KINDS
+    async def test_each_kind_is_placed_whole_under_both_turnover_caps_when_the_history_can_be_read(
+            self, tmp_path, kind):
+        """The control: the caps of this class refuse no part of any kind, and
+        the day behind the order rate is read for it (three reads, not one)."""
+        _path, place, reduces, opens = _ALL_KINDS[kind]
+        trader = _trader(tmp_path, '')
+        trader.risk_gate = RiskGate(RiskLimits(**_BOTH_CAPS), trader.history)
+        try:
+            reply = await place(trader, 'a-first-order-under-both-caps-on-a-readable-history')
+            assert reply.is_success(), reply.error
+            assert _sent(trader) == reduces + opens
+            assert _says_the_whole_order_is_placed(reply), reply.error
+            assert trader.history.reads >= 3, f'the day was not read: {trader.history.reads} read(s) of the history'
         finally:
             _close(trader)
 
