@@ -2277,9 +2277,10 @@ def test_the_runner_is_the_standard_librarys_and_calls_what_it_is_handed():
 # * when it has been imported: every method it holds is the function its source defines;
 # * again when each service has BUILT ITS SERVER, with the start run for real - the trader
 #   service's whole `main` up to the moment its loop is told to run for ever, the strategy
-#   runtime's and the data service's own start: the class, the module it is written in and the
-#   base class hold, object for object, what they held before, and the object the server was
-#   handed is an instance of the class that holds the service object and nothing else.
+#   runtime's `connect()`, the data service's `start_server()`: the class, the module it is
+#   written in and the base class hold, object for object, what they held before, and the object
+#   the server was handed is an instance of the class that holds the service object and nothing
+#   else.
 #
 # What neither sees: something put under an endpoint's name later than that, by code that is not
 # part of those starts and names neither the class nor its module (through the object a server
@@ -3256,10 +3257,17 @@ class _Flow:
 
     ``holders`` stand for a container the ENDPOINT built that holds such
     values: ``list(positions)``, ``sorted(...)``, ``[p for p in positions]``,
-    ``{'status': status}``. The container is the endpoint's own - it may
-    append to it, sort it, delete from it - but what is IN it is still the
-    service's: ``rows[0]``, ``rows.pop()`` and the ``p`` of ``for p in rows``
-    are values of the service again.
+    ``{'status': status}``, what an operator made of them (``positions + []``)
+    and a container of its own that it put one into (``rows += positions``,
+    ``rows.append(status)``, ``kept['status'] = status``). The container is
+    the endpoint's own - it may append to it, sort it, delete from it - but
+    what is IN it is still the service's: ``rows[0]``, ``rows.pop()`` and
+    the ``p`` of ``for p in rows`` are values of the service again.
+
+    A value is also followed into a function written in the endpoint: as a
+    parameter it is given by a call or as a default - and as a parameter of
+    a function that is HANDED to a call (``sorted(rows, key=lambda row:
+    ...)``), which is given whatever else that call was handed.
     """
 
     def __init__(self, endpoint: _Endpoint):
