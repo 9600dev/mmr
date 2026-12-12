@@ -30,6 +30,27 @@ In one region the property was FALSE until 2026-12-13: a publish request that
 IB refuses while NOTHING is being published (BUG-103). The three pinned tests
 at the end state the property for exactly that region; they were strict
 expected failures until the repair, and are plain tests since.
+
+Since the repair the machine generates that region as well - a client that
+asks while the socket is down and nothing is published, one that asks for a
+contract IB will not stream before anything is published, and a chain error
+while the socket is down (the rebuild then asks for everything and is refused
+every time) - and three more properties hold at every step:
+
+* the tick stream has at most one observer, and exactly one while something
+  is streaming. A second one is DOUBLED before a tick arrives to show it, and
+  it is what turns one chain error into DARK: each observer spends one of the
+  five rebuilds a minute allows;
+* one tick of a live stream reaches the publisher once (the tick rule, at
+  every step instead of when it is drawn);
+* the list the 10197 recovery pass asks IB for again holds an instrument
+  exactly when a stream request for it has returned, on this connection or
+  an earlier one. A request the closed socket refused is a LEAKED LINE one
+  outage later; a stream missing from the list stays DARK through it.
+
+The first and the third are read off the wrapper (the tick stream's own
+observers, the recovery list) because the harm they forbid is not on the wire
+or on the publisher until later. Neither is the trader's bookkeeping.
 """
 from __future__ import annotations
 
@@ -124,6 +145,10 @@ class TickerPublication(RuleBasedStateMachine):
         self.on_this_connection: dict[int, bool] = {}
         self.streaming_before_the_drop: set[int] = set()
         self.rebuilds: list[float] = []
+        # Every instrument whose stream request has RETURNED, on this
+        # connection or an earlier one (a refused request is not among them).
+        self.streamed_ever: set[int] = set()
+        self.ticks_sent = 0
 
     def teardown(self) -> None:
         world = getattr(self, 'world', None)
@@ -147,6 +172,7 @@ class TickerPublication(RuleBasedStateMachine):
             assert stream is known
         else:
             self.on_this_connection[con_id] = delayed
+            self.streamed_ever.add(con_id)
         self.asked[con_id] = delayed
 
     @precondition(lambda self: self.up and self.on_this_connection)
@@ -203,6 +229,50 @@ class TickerPublication(RuleBasedStateMachine):
             self.world.publish(UNQUALIFIED, delayed)
         assert len(session.asked('mktData')) == before
 
+    # -- BUG-103's region: a request IB refuses while nothing is being published ---------------
+    @precondition(lambda self: not self.up and not self.streaming_before_the_drop)
+    @rule(con_id=st.sampled_from(sorted(INSTRUMENTS)), delayed=st.booleans())
+    def a_client_asks_while_the_socket_is_down_and_nothing_is_published(self, con_id, delayed) -> None:
+        """The region the machine left out until BUG-103 was repaired. With
+        nothing published every request meets the closed socket: refused,
+        and remembered. (strategy_service asks a trader that has just
+        restarted like this, on every reconcile cycle, until the socket is
+        back.) Measured over 20 runs: drawn in 14 of them, up to 37 times -
+        the socket has to be down first - so the region is also stated
+        without a draw, by the pinned sequences at the end."""
+        with pytest.raises(ConnectionError):
+            self.world.publish(INSTRUMENTS[con_id], delayed)
+        self.asked[con_id] = delayed
+
+    @precondition(lambda self: self.up and not self.on_this_connection)
+    @rule(delayed=st.booleans())
+    def a_client_asks_for_a_contract_ib_will_not_stream_while_nothing_is_published(self, delayed) -> None:
+        """The same region with the socket up: refused by ib_async with
+        nothing requested, and remembered - so it is refused again, FIRST,
+        by every republish (which asks in the order it was asked)."""
+        session = self.world.gateway.session
+        before = len(session.asked('mktData'))
+        with pytest.raises(ValueError):
+            self.world.publish(UNQUALIFIED, delayed)
+        assert len(session.asked('mktData')) == before
+
+    @precondition(lambda self: not self.up and len(self.rebuilds) < 4)
+    @rule()
+    def the_shared_ticker_chain_errors_while_the_socket_is_down(self) -> None:
+        """The rebuild asks again for everything that was asked for, and the
+        closed socket refuses every request: the region, entered by the
+        trader itself. (Measured before the repair with eight instruments
+        remembered: eight observers on the tick stream, and ONE chain error
+        after the reconnect left the whole broadcast down.) The trader comes
+        out of it with nothing published, and answers from here on as one
+        that has nothing published. Counted as a rebuild, like any other.
+        (Drawn in 15 of 20 measured runs; the last pinned sequence of this
+        file is the same thing without a draw.)"""
+        self.world.ib.pendingTickersEvent.emit('not a set of tickers')
+        self.world.settle()
+        self.rebuilds.append(self.world.loop.time())
+        self.streaming_before_the_drop = set()
+
     # -- what the link does --------------------------------------------------------------------
     @precondition(lambda self: self.up)
     @rule(gateway_stays_down=st.booleans())
@@ -228,6 +298,7 @@ class TickerPublication(RuleBasedStateMachine):
         self.world.reconnected()
         self.up = True
         self.on_this_connection = dict(self.asked)          # asked for again, each with its latest flag
+        self.streamed_ever.update(self.asked)
 
     @precondition(lambda self: self.up)
     @rule()
@@ -292,6 +363,48 @@ class TickerPublication(RuleBasedStateMachine):
         world = getattr(self, 'world', None)
         if world is not None:
             assert world.errors == []
+
+    @invariant()
+    def the_tick_stream_has_at_most_one_observer_and_one_while_something_is_streaming(self) -> None:
+        """DOUBLED before a tick arrives to show it, with the socket up or
+        down - and the state in which one chain error spends the whole
+        rebuild allowance. The count is the tick stream's own: nothing but
+        the trader's publication subscribes to it in this machine. None
+        while instruments are streaming would be DARK: ticks arrive and are
+        published to nobody."""
+        world = getattr(self, 'world', None)
+        if world is None:
+            return
+        watching = len(world.client._contracts_source.observers)
+        assert watching <= 1, f'{watching} observers on the tick stream: every tick would be published {watching} times'
+        if self.up and self.on_this_connection:
+            assert watching == 1, f'{sorted(self.on_this_connection)} are streaming and nothing publishes their ticks'
+
+    @invariant()
+    def the_recovery_list_holds_exactly_the_instruments_whose_stream_request_returned(self) -> None:
+        """What the 10197 recovery pass asks IB for again, once a minute
+        while a feed stays dark. Nothing clears it at a reconnect, so it is
+        every instrument whose stream request has returned on this connection
+        or an earlier one - no more (a request the closed socket refused: a
+        line nobody has, asked for on the next connection's first dark pass)
+        and no fewer (a stream the pass would leave dark)."""
+        world = getattr(self, 'world', None)
+        if world is None:
+            return
+        listed = sorted(contract.conId for contract in world.client._streaming_contracts.values())
+        assert listed == sorted(self.streamed_ever), (
+            f'stream requests that returned: {sorted(self.streamed_ever)}; on the recovery list: {listed}')
+
+    @precondition(lambda self: getattr(self, 'up', False) and self.on_this_connection)
+    @invariant()
+    def a_tick_of_a_live_stream_is_published_once_at_every_step(self) -> None:
+        """The tick rule as a property of every state the machine is in, not
+        only of the states in which the rule is drawn: DOUBLED and DARK are
+        seen at the step that causes them. One instrument a step, in turn."""
+        streaming = sorted(self.on_this_connection)
+        self.ticks_sent += 1
+        con_id = streaming[self.ticks_sent % len(streaming)]
+        assert copies_of_one_tick(self.world, con_id) == 1
 
 
 # No shrinking: every example boots a trader, and a failing sequence of at most
@@ -524,3 +637,38 @@ def test_a_refused_contract_remembered_first_does_not_add_a_copy_on_every_reconn
         _reconnect(world)
         copies.append(copies_of_one_tick(world, NVDA.conId))
     assert copies == [1, 1, 1]
+
+
+def test_pinned_a_rebuild_refused_while_the_socket_is_down_then_one_chain_error_leaves_each_tick_published_once(world):
+    """DOUBLED turning into DARK, as one sequence, so that it does not
+    depend on a draw. Eight instruments are streaming - each ticker's two
+    listings among them - when the socket drops; the shared chain errors
+    while it is down, so the rebuild asks for all eight and every request is
+    refused. The reconnect asks again and all eight stream. Then ONE chain
+    error.
+
+    (Measured before the repair of BUG-103: each refused request of the
+    rebuild left an observer on the tick stream, so after the reconnect one
+    tick was published eight times - and the one chain error, which each of
+    the eight observers heard, spent the five rebuilds a minute allows and
+    left every instrument streaming at IB and published to nobody.)"""
+    instruments = (NVDA, BHP, WDS, AAPL, TOYOTA, WDS_NEW_YORK, TWIN_A, TWIN_B)
+    for contract in instruments:
+        world.publish(contract, delayed=contract.currency != 'USD')
+    world.gateway.down = True
+    world.drop()
+    world.settle()
+    world.ib.pendingTickersEvent.emit('not a set of tickers')
+    world.settle()
+    world.gateway.down = False
+    world.reconnected()
+    every = {contract.conId: 1 for contract in instruments}
+    assert world.gateway.session.streams() == every
+    assert [copies_of_one_tick(world, contract.conId) for contract in instruments] == [1] * 8
+
+    world.ib.pendingTickersEvent.emit('not a set of tickers')
+    world.settle()
+
+    assert world.gateway.session.streams() == every
+    assert [copies_of_one_tick(world, contract.conId) for contract in instruments] == [1] * 8, (
+        'one chain error left instruments streaming at IB and published to nobody')
