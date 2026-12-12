@@ -781,7 +781,8 @@ async def test_a_refused_opening_half_leaves_the_close_placed_and_names_the_stop
 # For such an order the repair is not a no-op, and its own record said it
 # was: "for a stock that ends at the concentration check on both trees", and
 # "the same order sent MARKET or with a near-market limit was refused before".
-# Both are true when NO read lists the holding. They are false in this state.
+# The first is true of a position that cannot be read at ANY read, the second
+# of a holding that no read lists. Both are false in this state.
 # Held 1,500 AUDIT, bid 9.98, NetLiquidation 100,000 USD, cap 10%:
 #
 #   SELL 1500 on the direct path          before the repair          now
