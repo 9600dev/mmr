@@ -48,6 +48,12 @@ another module - and whatever was loaded last of all; and they are whole from
 the instant the first of them can be read.
 (``tests/test_outage_clock_census.py`` lists, of the clocks they do not reach,
 the ones that can be seen in the source.)
+Since the fourth: the wall clock that a module bound to a NAME of its own
+when it was imported is moved as well, and so are the functions of ``time``
+that read the wall clock in C when they are not told a time
+(``time.localtime()``); and an object keeps the clocks of the moment it was
+built - shown every jump when it is built under the clocks, none when it was
+built before them.
 """
 import asyncio
 import dataclasses
@@ -991,3 +997,235 @@ def test_the_clocks_are_not_installed_over_clocks_that_are_not_the_real_ones():
     with LaterClocks():                         # and once they are gone, they can be installed again
         pass
     assert time.monotonic is real
+
+
+# --------------------------------------------------------------------------- a clock that is kept as an object
+#
+# (The fourth review.) Two ways of holding a clock that no statement about a
+# long outage could see. A cure that timed the outage on either, refused for
+# half a minute and then carried on without the order history, passed them all
+# - and approved an open after 31 real seconds:
+#
+# * the wall clock bound to a name of a module's own when the module is
+#   imported (``_now = dt.datetime.now``). Moving the module's ``dt`` does not
+#   move it: the name does not look ``dt`` up again. But it is a global like
+#   any other, and it is now moved like one;
+# * a clock an OBJECT keeps from the moment it was built (``self._clock =
+#   time.monotonic`` in an ``__init__``). Nothing can move that from outside.
+#   What is pinned here is the rule the statements follow instead: an object
+#   that is built while the clocks are installed reads later with them, one
+#   that was built before them never does - so the Trader, the gate and the
+#   executioner of a statement about time are built INSIDE the ``with``.
+
+_BINDS_THE_WALL_CLOCK_TO_NAMES_OF_ITS_OWN = '''
+import datetime as dt
+from datetime import date, datetime
+
+now = dt.datetime.now
+utcnow = datetime.utcnow
+today = dt.datetime.today
+day = date.today
+since = dt.datetime(2026, 12, 8, 14, 5)         # a datetime, not a clock: it stays what it is
+
+
+def seconds():
+    """Each of the four, called: the first three in seconds, the fourth in days."""
+    return {'now()': now().timestamp(), 'utcnow()': utcnow().replace(tzinfo=dt.timezone.utc).timestamp(),
+            'today()': today().timestamp(), 'day()': float(day().toordinal())}
+
+
+class Outage:
+    """Times an outage on the clocks it is handed when it is BUILT."""
+
+    def __init__(self, clock=None, wall_clock=None):
+        import time
+        self._clock = clock or time.monotonic
+        self._now = wall_clock or dt.datetime.now
+        self.began, self.began_at = self._clock(), self._now()
+
+    def lasted(self):
+        return {'the clock of time it was built with': self._clock() - self.began,
+                'the wall clock it was built with': (self._now() - self.began_at).total_seconds()}
+'''
+#: ... and one that is HANDED its wall clock by a module of the package that was loaded before it.
+_A_PACKAGE['binds_the_wall_clock.py'] = _BINDS_THE_WALL_CLOCK_TO_NAMES_OF_ITS_OWN
+_A_PACKAGE['binds_the_wall_clock_meanwhile.py'] = _BINDS_THE_WALL_CLOCK_TO_NAMES_OF_ITS_OWN
+_A_PACKAGE['binds_a_wall_clock_it_was_handed.py'] = '''
+from .loaded_before import date, datetime, dt
+
+now = dt.datetime.now
+utcnow = datetime.utcnow
+today = dt.datetime.today
+day = date.today
+
+
+def seconds():
+    return {'now()': now().timestamp(), 'utcnow()': utcnow().replace(tzinfo=dt.timezone.utc).timestamp(),
+            'today()': today().timestamp(), 'day()': float(day().toordinal())}
+'''
+_BOUND_TO_A_NAME = ('now', 'utcnow', 'today', 'day')
+
+
+def _the_wall_clock_of(module):
+    """What the four names read, the real ``utcnow`` (on its way out) without its warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', DeprecationWarning)
+        return module.seconds()
+
+
+def _later_by(seconds, reading, was, clock):
+    if clock == 'day()':                            # whole days: a night, or a change of the clocks, may lie between
+        return seconds / _A_DAY - 1 <= reading[clock] - was[clock] <= seconds / _A_DAY + 1
+    return seconds - 1e-3 <= reading[clock] - was[clock] < seconds + _A_MOMENT
+
+
+def test_the_wall_clock_bound_to_a_name_of_a_modules_own_reads_later_and_is_the_real_one_again_afterwards():
+    module = types.ModuleType('a_module_that_binds_the_wall_clock')
+    exec(_BINDS_THE_WALL_CLOCK_TO_NAMES_OF_ITS_OWN, module.__dict__)    # noqa: S102 - the source is the constant above
+    bound = {name: getattr(module, name) for name in _BOUND_TO_A_NAME}
+    was = _the_wall_clock_of(module)
+    with LaterClocks(module) as clocks:
+        at_once = module.seconds()
+        clocks.move_on(3 * _A_DAY)
+        three_days_on = module.seconds()
+        assert type(module.now()) is dt.datetime and type(module.day()) is dt.date
+    afterwards = _the_wall_clock_of(module)
+    assert set(was) == {'now()', 'utcnow()', 'today()', 'day()'}
+    for clock in was:
+        assert _later_by(0.0, at_once, was, clock), f'{clock} moved before it was told to'
+        assert _later_by(3 * _A_DAY, three_days_on, was, clock), (
+            f'{clock}, bound to a name of the module\'s own when it was imported, read '
+            f'{three_days_on[clock] - was[clock]:g} later, three days after the clocks moved on')
+        assert _later_by(0.0, afterwards, was, clock), f'{clock} still reads later after the clocks were taken out'
+    assert all(getattr(module, name) == real for name, real in bound.items()), 'a name was not given the real clock back'
+    assert module.since == dt.datetime(2026, 12, 8, 14, 5) and module.dt is dt
+
+
+def test_the_wall_clock_a_module_of_a_named_package_binds_to_a_name_is_moved_whenever_the_module_is_loaded(a_package):
+    """Loaded before the clocks were installed, loaded while they are - and
+    bound from a ``dt`` that another module of the package handed over, which
+    read later already: each reads later with them, and the real clock once
+    they are gone (the last of the three had nothing put in its place, and so
+    had nothing put back)."""
+    package = importlib.import_module(a_package)
+    importlib.import_module(f'{a_package}.loaded_before')
+    before = importlib.import_module(f'{a_package}.binds_the_wall_clock')
+    was = _the_wall_clock_of(before)
+    with LaterClocks(packages=(package,)) as clocks:
+        clocks.move_on(_A_DAY)
+        meanwhile = importlib.import_module(f'{a_package}.binds_the_wall_clock_meanwhile')
+        handed = importlib.import_module(f'{a_package}.binds_a_wall_clock_it_was_handed')
+        assert handed.dt is not dt and handed.now != dt.datetime.now, (
+            'this module was handed the real wall clock: this test would prove nothing')
+        clocks.move_on(2 * _A_DAY)
+        three_days_on = {'loaded before': before.seconds(), 'loaded meanwhile': meanwhile.seconds(),
+                         'handed its wall clock': handed.seconds()}
+    afterwards = {'loaded before': _the_wall_clock_of(before), 'loaded meanwhile': _the_wall_clock_of(meanwhile),
+                  'handed its wall clock': _the_wall_clock_of(handed)}
+    for loaded, reading in three_days_on.items():
+        for clock in was:
+            assert _later_by(3 * _A_DAY, reading, was, clock), (
+                f'{clock} of a module that was {loaded}: read {reading[clock] - was[clock]:g} later, three days '
+                'after the clocks moved on')
+            assert _later_by(0.0, afterwards[loaded], was, clock), (
+                f'{clock} of a module that was {loaded}: still reads later after the clocks were taken out')
+    for module in (before, meanwhile, handed):
+        assert (module.now, module.utcnow, module.today, module.day) == (
+            dt.datetime.now, dt.datetime.utcnow, dt.datetime.today, dt.date.today)
+
+
+def test_an_object_keeps_the_clocks_of_the_moment_it_was_built():
+    """Built while the clocks are installed, it is shown every jump; built
+    before them, none - whatever is moved afterwards. That is why a statement
+    about an outage that LASTS builds its Trader inside the ``with``."""
+    module = types.ModuleType('a_module_whose_objects_keep_their_clocks')
+    exec(_BINDS_THE_WALL_CLOCK_TO_NAMES_OF_ITS_OWN, module.__dict__)    # noqa: S102 - the source is the constant above
+    built_before = module.Outage()
+    with LaterClocks(module) as clocks:
+        built_under = module.Outage()
+        handed_its_clocks = module.Outage(clock=time.perf_counter, wall_clock=module.datetime.utcnow)
+        clocks.move_on(3_600.0)
+        before, under, handed = built_before.lasted(), built_under.lasted(), handed_its_clocks.lasted()
+    assert len(under) == 2
+    for clock in under:
+        assert 3_600.0 - 1e-3 <= under[clock] < 3_600.0 + _A_MOMENT, (
+            f'{clock}: an object that was built while the clocks were installed was not shown the hour')
+        assert 3_600.0 - 1e-3 <= handed[clock] < 3_600.0 + _A_MOMENT, (
+            f'{clock}: an object that was handed its clocks while they were installed was not shown the hour')
+        assert -1e-3 <= before[clock] < _A_MOMENT, (
+            f'{clock}: an object that was built BEFORE the clocks were installed was shown the hour - the '
+            'statements about a long outage no longer have to build their Trader under the clocks; say so there')
+
+
+# --------------------------------------------------------------------------- the wall clock, asked of ``time`` in C
+#
+# (The fourth review.) ``time.localtime()``, ``gmtime()``, ``ctime()``,
+# ``asctime()`` and ``strftime(format)`` read the wall clock themselves when
+# they are not told a time - in C, where moving ``time.time`` moves nothing. A
+# gate that timed an outage on ``time.mktime(time.localtime())``, refused for
+# half a minute and carried on without the order history after that, passed
+# every statement about a long outage: "``time.*`` for every module" was the
+# functions that RETURN a clock's reading, and not the ones that use it.
+
+_ASKS_TIME_WHAT_TIME_IT_IS = '''
+import time
+from time import gmtime, localtime as local
+
+FORMAT = '%Y-%m-%d %H:%M:%S %j'
+
+
+def readings():
+    """Each of the five, not told a time: what it answers, as it answers it."""
+    return {'localtime': tuple(time.localtime()), 'localtime, told None': tuple(time.localtime(None)),
+            'gmtime': tuple(time.gmtime()), 'ctime': time.ctime(), 'asctime': time.asctime(),
+            'strftime': time.strftime(FORMAT),
+            'localtime, bound by name': tuple(local()), 'gmtime, bound by name': tuple(gmtime())}
+
+
+def told(seconds):
+    """... and told one."""
+    date = time.localtime(seconds)
+    return {'localtime': tuple(date), 'gmtime': tuple(time.gmtime(seconds)), 'ctime': time.ctime(seconds),
+            'asctime': time.asctime(date), 'strftime': time.strftime(FORMAT, date),
+            'localtime, bound by name': tuple(local(seconds)), 'gmtime, bound by name': tuple(gmtime(seconds))}
+'''
+
+
+def _it_is(reading, clock, at, real):
+    """Whether ``reading`` is what the function answers for some second of the half minute from ``at`` on."""
+    name = clock.split(',')[0]
+    for second in range(-1, int(_A_MOMENT) + 1):
+        if name in ('asctime', 'strftime'):
+            date = real['localtime'](at + second)
+            expected = real[name](date) if name == 'asctime' else real[name]('%Y-%m-%d %H:%M:%S %j', date)
+        else:
+            expected = real[name](at + second)
+        if reading == (tuple(expected) if isinstance(reading, tuple) else expected):
+            return True
+    return False
+
+
+def test_the_functions_of_time_that_read_the_wall_clock_when_they_are_not_told_a_time_read_it_later():
+    module = types.ModuleType('a_module_that_asks_time_what_time_it_is')
+    exec(_ASKS_TIME_WHAT_TIME_IT_IS, module.__dict__)       # noqa: S102 - the source is the constant above
+    real = {name: getattr(time, name) for name in ('time', 'localtime', 'gmtime', 'ctime', 'asctime', 'strftime')}
+    a_time = 1_796_734_805.25                       # told this, each answers for this - whatever the clocks read
+    was_told = module.told(a_time)
+    with LaterClocks(module) as clocks:
+        began = real['time']()
+        at_once = module.readings()
+        clocks.move_on(3 * _A_DAY + 7_260.0)
+        later, told_meanwhile = module.readings(), module.told(a_time)
+    afterwards, ended = module.readings(), real['time']()
+    assert set(at_once) == {'localtime', 'localtime, told None', 'gmtime', 'ctime', 'asctime', 'strftime',
+                            'localtime, bound by name', 'gmtime, bound by name'}
+    for clock in at_once:
+        assert _it_is(at_once[clock], clock, began, real), f'{clock} moved before it was told to: {at_once[clock]}'
+        assert _it_is(later[clock], clock, began + 3 * _A_DAY + 7_260.0, real), (
+            f'time.{clock}(), not told a time, read {later[clock]} three days and two hours after the clocks '
+            f'moved on from {at_once[clock]}')
+        assert not _it_is(later[clock], clock, began, real), f'{clock}: nothing is shown'
+        assert _it_is(afterwards[clock], clock, ended, real), (
+            f'{clock} still reads later after the clocks were taken out: {afterwards[clock]}')
+    assert told_meanwhile == was_told, 'a function that was TOLD a time answered for another'
+    assert (module.local, module.gmtime, time.strftime) == (real['localtime'], real['gmtime'], real['strftime'])

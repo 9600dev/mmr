@@ -55,6 +55,7 @@ import os
 import sys
 import threading
 import time
+import types
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
@@ -82,6 +83,18 @@ _CLOCKS_OF_WORK_DONE = {getattr(time, name) for name in ('CLOCK_PROCESS_CPUTIME_
 #: module itself measures in real time is read off these, whatever a test has
 #: done to the ``time`` module since (``LaterClocks``).
 _REAL_CLOCK = {name: getattr(time, name) for name in _CLOCKS_OF_TIME}
+#: The functions of ``time`` that read the wall clock UNLESS THEY ARE TOLD A TIME - ``time.localtime()``,
+#: ``time.strftime('%H:%M')`` - with the place among their arguments where that time goes. They read
+#: the clock in C: nothing that is done to ``time.time`` reaches them, and "since when has the store
+#: been down" is as easily ``time.mktime(time.localtime())`` as ``time.time()``.
+_ASKS_WHAT_TIME_IT_IS = {'localtime': 0, 'gmtime': 0, 'ctime': 0, 'asctime': 0, 'strftime': 1}
+_ASKS_WHAT_TIME_IT_IS = {name: place for name, place in _ASKS_WHAT_TIME_IT_IS.items() if hasattr(time, name)}
+#: ... of which these two are told it as a date (a ``struct_time``) and not as seconds.
+_TOLD_A_DATE = {'asctime', 'strftime'}
+_REAL_CLOCK.update({name: getattr(time, name) for name in _ASKS_WHAT_TIME_IT_IS})
+#: What ``dt.datetime.now`` is when it is handed over as an object - a method of a built-in class -
+#: and what stands in for it while the clocks are installed: a method of an ordinary one.
+_METHODS_OF_A_CLASS = (types.BuiltinFunctionType, types.MethodType)
 
 
 # --------------------------------------------------------------------------- the clock
@@ -370,11 +383,17 @@ class LaterClocks:
       that measure work done) for EVERY module - one that imports ``time``
       inside a function included, and with ``time.monotonic`` the clock of an
       ordinary asyncio event loop;
+    * ``time.localtime``, ``gmtime``, ``ctime``, ``asctime`` and ``strftime``
+      when they are not told a time - they then read the wall clock, in C -
+      for every module likewise;
     * the same functions where one of the named modules has bound them by name
       (``from time import monotonic``);
     * ``datetime.now`` / ``utcnow`` / ``today`` and ``date.today`` as the named
       modules see them, whether they hold the ``datetime`` module (``dt``) or
       the two classes;
+    * the same four where one of the named modules has bound the METHOD to a
+      name of its own (``_now = dt.datetime.now`` at the top of the module):
+      the name is a global of the module, and it is the global that is moved;
     * the same clocks where a dataclass that one of the named modules defines
       was HANDED one as the default of a field
       (``field(default_factory=dt.datetime.now)``): a record that is built
@@ -411,10 +430,21 @@ class LaterClocks:
     in a named one that gets hold of it in any way but a global of its own:
     ``datetime`` imported inside a function, the class reached through an
     object (``type(a_datetime).now()``), a ``now`` that was bound when the
-    module was imported in any way but as a dataclass's default factory (a
-    default argument, an attribute of a class).
+    module was imported in any way but as a global of the module or a
+    dataclass's default factory (a default argument, an attribute of a class,
+    the argument of a call - ``functools.partial(dt.datetime.now)``, an object
+    that is built at import and keeps it).
     (``date.today`` and ``datetime.today`` call ``time.time`` and so read
     later everywhere.)
+
+    And a clock that an OBJECT was handed is the clock of the moment the
+    object was BUILT (``self._clock = clock or time.monotonic`` in an
+    ``__init__``): the attribute holds the function itself, and no global is
+    looked up when it is called. An object that is built while these are
+    installed keeps a clock that reads later with them; one that was built
+    before keeps the real one, and no jump is ever shown to it. A statement
+    about how long something has lasted builds the objects it is about - a
+    Trader, its gate, its executioner - INSIDE the ``with``.
     """
 
     def __init__(self, *modules, packages=(), following: Optional[Callable[[], float]] = None) -> None:
@@ -445,13 +475,23 @@ class LaterClocks:
         self._say_what_cannot_be_moved()
 
     def _later(self, name: str) -> Callable[..., Any]:
-        real, per_second = _REAL_CLOCK[name], _CLOCKS_OF_TIME[name]
+        real, per_second = _REAL_CLOCK[name], _CLOCKS_OF_TIME.get(name, 1)
 
         def ahead() -> Any:
             if self._packages and len(sys.modules) != self._modules_at_the_last_look:
                 self._look_for_modules_loaded_since()
             return self.ahead if per_second == 1 else int(self.ahead * per_second)
 
+        if name in _ASKS_WHAT_TIME_IT_IS:
+            place, wall_clock, as_a_date = _ASKS_WHAT_TIME_IT_IS[name], _REAL_CLOCK['time'], _REAL_CLOCK['localtime']
+
+            def unless_it_is_told(*told: Any) -> Any:
+                if len(told) > place and (told[place] is not None or name in _TOLD_A_DATE):
+                    return real(*told)              # told a time: no clock is read
+                now = wall_clock() + ahead()
+                return real(*told[:place], as_a_date(now) if name in _TOLD_A_DATE else now)
+
+            return unless_it_is_told
         if name in _TOLD_WHICH_CLOCK:
             return lambda clock: real(clock) + (0 if clock in _CLOCKS_OF_WORK_DONE else ahead())
         return lambda: real() + ahead()
@@ -490,6 +530,39 @@ class LaterClocks:
                         # reads later already. What it needs is the real clock back when
                         # they are taken out - or it would go on reading later for good.
                         self._replaced.append((module, name, real))
+                if isinstance(value, _METHODS_OF_A_CLASS):
+                    # The wall clock bound to a name of the module's own when the module was
+                    # imported - ``_now = dt.datetime.now`` at its top. No ``dt`` is looked
+                    # up when that name is called, so moving the module's ``dt`` does not
+                    # move it; the name itself is a global, and that is what is moved. (Only
+                    # a method is compared: ``==`` on whatever else a module holds - an
+                    # array, a frame - need not answer with one truth value.)
+                    later_one, real_one = self._later_wall_clock_than(value), self._the_real_wall_clock_behind(value)
+                    if later_one is not None:
+                        self._put(module, name, later_one)
+                    elif real_one is not None:
+                        # ... bound while these clocks were installed, from a ``dt`` that
+                        # read later already: it needs the real one back afterwards.
+                        self._replaced.append((module, name, real_one))
+
+    def _later_wall_clock_than(self, method) -> Optional[Callable[..., Any]]:
+        """What reads later in place of ``datetime.now`` / ``utcnow`` / ``today``
+        or ``date.today`` handed over as an object, or None."""
+        for reader in ('now', 'utcnow', 'today'):
+            if method == getattr(dt.datetime, reader):
+                return getattr(self._wall_clock.datetime, reader)
+        if method == dt.date.today:
+            return self._wall_clock.date.today
+        return None
+
+    def _the_real_wall_clock_behind(self, method) -> Optional[Callable[..., Any]]:
+        """The real one, when ``method`` is the wall clock of THESE clocks, or None."""
+        for reader in ('now', 'utcnow', 'today'):
+            if method == getattr(self._wall_clock.datetime, reader):
+                return getattr(dt.datetime, reader)
+        if method == self._wall_clock.date.today:
+            return dt.date.today
+        return None
 
     def _later_than(self, factory) -> Optional[Callable[..., Any]]:
         """What reads later in place of ``factory`` - a clock that was handed
@@ -591,7 +664,7 @@ class LaterClocks:
         for name, real in _REAL_CLOCK.items():
             assert getattr(time, name) is real, f'time.{name} is not the real clock: something else has replaced it'
         try:
-            self._later_clocks = {name: self._later(name) for name in _CLOCKS_OF_TIME}
+            self._later_clocks = {name: self._later(name) for name in _REAL_CLOCK}
             # Before any of them can be read: a reading - another thread's - sets off a look
             # for modules, and the look puts this in the place of their ``dt``.
             self._wall_clock = _LaterDatetimeModule(self._later_clocks['time'])
@@ -626,6 +699,13 @@ class LaterClocks:
         if raised and raised[0] is None:
             self._say_what_cannot_be_moved()
         self._cannot_be_moved = []
+
+
+def clocks_are_installed() -> bool:
+    """Whether some ``LaterClocks`` is installed at this moment (``time.monotonic``
+    is not the real one): what a statement about time asks when it wants to
+    know that an object was built UNDER its clocks and not before them."""
+    return time.monotonic is not _REAL_CLOCK['monotonic']
 
 
 async def heartbeat(gaps: list, period: float = 0.01) -> None:
