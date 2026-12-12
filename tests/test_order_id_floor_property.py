@@ -133,7 +133,10 @@ class _Desk:
                      else new_limit_order('BUY', 1, 9.5, account=ACCOUNT, orderRef='owner', tif='DAY'))
             await self.server.reserve_broker_order(order, is_exit=is_exit, contract=HELD)
             before = len(order_ids_sent(self.frames[-1]))
-            await asyncio.wait_for(await self.adapter.subscribe_place_order(HELD, order), timeout=1.0)
+            # A deadline for a send that never comes back, not a measure of speed: the send is in-process and
+            # takes microseconds, but one second was not enough on a machine at a load of fifty (2026-12-13:
+            # the property failed once in a full run as 'flaky' - TimeoutError here, passing on the replay).
+            await asyncio.wait_for(await self.adapter.subscribe_place_order(HELD, order), timeout=30.0)
             wire_ids = order_ids_sent(self.frames[-1])
             assert len(wire_ids) == before + 1 and wire_ids[-1] == order.orderId
             self.intent_of[order.orderId] = intent
