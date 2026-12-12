@@ -1884,6 +1884,14 @@ FEWER_THAN_ITS_OWN = 'an order that adds to the position was judged on fewer sha
     pytest.param((100, 'BUY', -5, 0.0, 1414.0), 0.0, [MUST_BE_NAN], id='negative-size-zero'),
     pytest.param((100.0, 'BUY', NAN, 0.0, 1414.0), 1414.0, [MUST_BE_NAN], id='nan-size-a-number'),
     pytest.param((-37.5, 'SELL', -0.0, 0.0, 1469.16), -1.0, [MUST_BE_NAN], id='minus-zero-size-a-number'),
+    # ... answered with a number that is not a FLOAT. "Anything but NaN" is not
+    # floats only: a body that answered 0 for a position it could not read
+    # would hand the gate a number it passes. One way of making the clause
+    # silent for a result it cannot read is to make it silent for whatever is
+    # not a float - and with that every row above still passed.
+    pytest.param((None, 'BUY', 100, 0.0, 1414.0), 0, [MUST_BE_NAN], id='no-position-the-integer-zero'),
+    pytest.param((NAN, 'SELL', 100, 0.0, 1386.0), 1386, [MUST_BE_NAN], id='nan-position-an-integer'),
+    pytest.param((100, 'BUY', -5, 0.0, 1414.0), 1414, [MUST_BE_NAN], id='negative-size-an-integer'),
     # ... answered with NaN: accepted
     pytest.param((None, 'BUY', 100, 0.0, 1414.0), NAN, [], id='no-position-nan'),
     pytest.param((INF, 'BUY', 100, 0.0, 1414.0), NAN, [], id='infinite-position-nan'),
