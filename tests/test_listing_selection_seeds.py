@@ -350,6 +350,30 @@ def test_an_exchange_that_is_part_of_a_listings_venue_or_holds_it_does_not_choos
     assert service.orders == []
 
 
+@pytest.mark.parametrize('where', ['at IB only', 'in the catalogue'])
+def test_an_exchange_a_listing_is_only_valid_on_does_not_choose_the_listing(db, where):
+    """The predicate's venues are the row's route and its listing venue - not every venue IB
+    says the row is VALID on. IB answers every question about Apple with its SMART row: listed
+    on NASDAQ, valid on SMART, NASDAQ, ARCA and BATS (an answer near the question, as above).
+    With ARCA or BATS as the exchange the row is not a listing on that exchange: the ticker and
+    the conId are both refused and nothing is ordered - whether or not the catalogue holds that
+    very row. On NASDAQ and on SMART, whole and in either case, it is the listing."""
+    everywhere = dict(AAPL, valid='SMART,NASDAQ,ARCA,BATS')
+    accessor = catalogue(db, watch=[everywhere]) if where == 'in the catalogue' else UniverseAccessor(db, LIBRARY)
+    service = Service(accessor, ib=lambda contract: [details(**everywhere)])
+    sdk = sdk_for(service)
+    for exchange in ('NASDAQ', 'smart'):
+        assert sdk._resolve_contract('AAPL', exchange=exchange).conId == 265598
+        assert sdk._resolve_contract(265598, exchange=exchange).conId == 265598
+    for exchange in ('ARCA', 'BATS', 'arca'):
+        for question in ('AAPL', 265598):
+            message = refusal(lambda: sdk._resolve_contract(question, exchange=exchange))
+            assert 'No exact contract' in message, f'{question!r} on {exchange!r}: {message}'
+            assert 'No exact contract' in refusal(
+                lambda: sdk.buy(question, quantity=140, market=True, exchange=exchange)), (question, exchange)
+    assert service.orders == []
+
+
 def test_a_conid_that_is_part_of_the_conid_ib_answers_with_or_holds_it_is_refused(db):
     """A conId with a digit dropped or added is another instrument or none. IB answers every
     conId question with AAPL (265598): asked for 26559, 65598, 2655980 or 1265598 the row is not

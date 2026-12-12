@@ -35,6 +35,10 @@ Systems, and `BA` - the text before its dot - is Boeing, as `BRK` is not
 their exchange stated and their dot-free parts bare (the generated catalogues
 ask every name bare and hold none).
 
+An exchange names a row's route or its listing venue, never a venue the row is
+merely VALID on: Apple, routed through SMART and listed on NASDAQ, is not
+found on ARCA.
+
 Stack: the real SDK, the real service methods and a real UniverseAccessor on a
 temp DuckDB file; IB is scripted (``catalogue_harness``). The writers exercised
 are production's: the trader's portfolio writer and its wipe at start-up,
@@ -102,6 +106,12 @@ JPM_PRC = dict(con_id=344809106, symbol='JPM PRC', exchange='SMART', primary='NY
 # London tickers of fewer than three letters end in a dot at IB: `BA.` is BAE Systems, `BA` is Boeing;
 # `BT.A` is BT Group; `RCI.B` is the class B share of Rogers in Toronto and `RCI` its New York listing.
 # (BOEING, BAE_SYSTEMS, BT_GROUP, ROGERS_B and ROGERS_NYSE are the harness's: two test files ask them.)
+
+# Apple as the catalogue stores a US stock - routed through SMART, listed on NASDAQ - with the venues IB
+# says it is also VALID on: neither its route nor its listing venue.
+AAPL_EVERYWHERE = dict(AAPL, valid='SMART,NASDAQ,ARCA,BATS')
+# The venue copy IB lists for the same share on ARCA: routed there directly, listed on NASDAQ.
+AAPL_ON_ARCA = dict(AAPL, exchange='ARCA', valid='SMART,NASDAQ,ARCA,BATS')
 
 # One row per security type the order path trades, each with what makes it NOT a unit fixture:
 # a non-US listing in another currency, an option and a future with multipliers, a currency
@@ -811,6 +821,71 @@ def test_an_exchange_hint_that_is_only_near_a_stored_venue_finds_no_row(db):
     assert accessor.resolve_symbol('4391.TSEJ') == [tokyo] and accessor.resolve_symbol('RY.TSE') == [toronto]
 
 
+def test_a_row_is_not_found_on_a_venue_it_is_merely_valid_on(db):
+    """IB says of every instrument which venues it is VALID on, and a venue a row is valid on is
+    neither its route nor its listing venue. The Sydney row asked on SMART, above, is a row
+    routed directly; this is the other way round, and the common one. Apple is stored the way
+    the catalogue stores a US stock - routed through SMART, listed on NASDAQ - and is valid on
+    SMART, NASDAQ, ARCA and BATS.
+      - Asked on ARCA or on BATS it finds no row: by ticker, by conId, written `AAPL.ARCA`, with
+        the security type and the universe stated, and for the first row only. On NASDAQ and on
+        SMART it finds the row. Everything is asked twice, so the answers for NASDAQ and SMART
+        are remembered when ARCA and BATS are asked again, and do not become theirs.
+      - The copy IB lists for the same share on ARCA - routed there directly, listed on NASDAQ,
+        valid on the same four - is found on ARCA and on NASDAQ, and not on BATS or on SMART.
+      - Both rows stored: ARCA finds the copy only, SMART the SMART row only, NASDAQ both, BATS
+        neither.
+      - A row with no listing venue - an option routed through SMART and valid on CBOE and AMEX
+        as well - is found on SMART and on neither of those."""
+    accessor = accessor_for(db)
+    apple, on_arca, amd = definition(**AAPL_EVERYWHERE), definition(**AAPL_ON_ARCA), definition(**AMD)
+    accessor.update(Universe('watch', [amd, apple]))
+    assert apple.validExchanges == 'SMART,NASDAQ,ARCA,BATS' and (apple.exchange, apple.primaryExchange) == (
+        'SMART', 'NASDAQ')
+    for attempt in ('from the store', 'remembered'):
+        for venue in ('NASDAQ', 'SMART'):
+            for question, hints in (('AAPL', {'exchange': venue}), (265598, {'exchange': venue}),
+                                    (f'AAPL.{venue}', {}), ('AAPL', {'exchange': venue, 'first_only': True})):
+                assert accessor.resolve_symbol(question, **hints) == [apple], (question, hints, attempt)
+        for venue in ('ARCA', 'BATS'):
+            for question, hints in (('AAPL', {'exchange': venue}), (265598, {'exchange': venue}),
+                                    (f'AAPL.{venue}', {}),
+                                    ('AAPL', {'exchange': venue, 'sec_type': 'STK', 'universe': 'watch'}),
+                                    ('AAPL', {'exchange': venue, 'first_only': True}),
+                                    (265598, {'exchange': venue, 'first_only': True})):
+                answer = accessor.resolve_symbol(question, **hints)
+                assert answer == [], (
+                    f'{question!r} {hints} ({attempt}) was answered with a row that is only VALID on {venue}: '
+                    f'{[(found.conId, found.exchange, found.primaryExchange) for found in answer]}')
+
+    accessor.update(Universe('watch', [amd, on_arca]))
+    assert (on_arca.exchange, on_arca.primaryExchange) == ('ARCA', 'NASDAQ')
+    assert on_arca.validExchanges == apple.validExchanges
+    for question in ('AAPL', 265598):
+        assert accessor.resolve_symbol(question, exchange='ARCA') == [on_arca]
+        assert accessor.resolve_symbol(question, exchange='NASDAQ') == [on_arca]
+        for venue in ('BATS', 'SMART'):
+            assert accessor.resolve_symbol(question, exchange=venue) == [], (
+                f'{question!r} on {venue}: the ARCA copy is only valid there')
+
+    accessor.update(Universe('portfolio', [apple]))                # ... beside the copy in `watch`
+    for question in ('AAPL', 265598):
+        assert accessor.resolve_symbol(question, exchange='ARCA') == [on_arca], f'{question!r} on ARCA'
+        assert accessor.resolve_symbol(question, exchange='SMART') == [apple], f'{question!r} on SMART'
+        assert accessor.resolve_symbol(question, exchange='BATS') == [], f'{question!r} on BATS'
+    assert accessor.resolve_symbol('AAPL', exchange='NASDAQ') == [apple, on_arca]
+
+    option = definition(**dict(AAPL_PUT, valid='SMART,CBOE,AMEX'))
+    accessor.update(Universe('derivs', [option]))
+    assert (option.exchange, option.primaryExchange) == ('SMART', '')
+    for question in ('AAPL', 700010):
+        assert accessor.resolve_symbol(question, exchange='SMART', sec_type='OPT') == [option]
+        for venue in ('CBOE', 'AMEX'):
+            assert accessor.resolve_symbol(question, exchange=venue, sec_type='OPT') == [], (
+                f'{question!r} as an option on {venue}: the row is only valid there')
+            assert accessor.resolve_symbol(question, exchange=venue) == []
+
+
 def test_a_security_type_hint_that_is_only_near_a_stored_type_finds_no_row(db):
     """IB's security types hold one another too: IOPT (a structured product) ends in OPT and
     CONTFUT (a continuous future) in FUT. An option is not found as OP or as IOPT, a future not
@@ -1513,6 +1588,76 @@ def test_no_dispatched_command_takes_an_exchange_near_a_stored_venue_for_that_ve
         assert out == f'Could not resolve: {"4391" if "4391" in argv else "RY"}'
 
 
+@pytest.fixture
+def valid_only_stack(db, monkeypatch):
+    """Apple in `watch` as the catalogue stores a US stock: routed through SMART, listed on
+    NASDAQ, and valid on ARCA and BATS as well. IB answers a question with exactly what it
+    states (``listed_exactly``) and lists the share on SMART and NASDAQ and nowhere else, so
+    whatever answers for ARCA or BATS is production's own doing."""
+    config = catalogue_config(monkeypatch, db)
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**AAPL_EVERYWHERE), definition(**AMD)]))
+    service = Service(accessor, ib=listed_exactly(AAPL_EVERYWHERE, AMD))
+    sdk = sdk_for(service)
+    sdk._container = SimpleNamespace(config=lambda: config)        # where `propose` would store a proposal
+    return SimpleNamespace(db=db, accessor=accessor, service=service, sdk=sdk)
+
+
+def test_a_venue_a_stored_listing_is_only_valid_on_is_not_its_venue_for_the_service_or_the_sdk(valid_only_stack):
+    """Typed with ARCA or BATS as the exchange - venues the stored Apple row is VALID on and
+    neither routed nor listed on - trader_service answers with no row, by ticker and by conId;
+    the SDK resolves nothing; IB is asked for AAPL on exactly the exchange typed; the order by
+    ticker is refused, and so is the order by conId, whose stored row IB confirms and which is
+    still not a listing ON that exchange. Nothing reaches the order RPC. Typed on NASDAQ or on
+    SMART it is the stored row - before and after - and the order goes out for it without IB."""
+    service, sdk = valid_only_stack.service, valid_only_stack.sdk
+    apple = definition(**AAPL_EVERYWHERE)
+    for venue in ('NASDAQ', 'SMART'):
+        assert service.resolve_symbol('AAPL', exchange=venue, sec_type='STK') == [apple]
+        assert sdk.resolve('AAPL', exchange=venue) == [apple] and sdk.resolve(265598, exchange=venue) == [apple]
+    assert service.ib_requests == []
+    for venue in ('ARCA', 'BATS'):
+        for question in ('AAPL', 265598):
+            for hints in ({'exchange': venue}, {'exchange': venue, 'sec_type': 'STK'}):
+                answer = service.resolve_symbol(question, **hints)
+                assert answer == [], (
+                    f'trader_service answered {question!r} {hints} with a row that is only valid there: '
+                    f'{[(row.conId, row.exchange, row.primaryExchange) for row in answer]}')
+            resolved = sdk.resolve(question, exchange=venue)
+            assert resolved == [], (
+                f'{question!r} on {venue} resolved to {[(row.conId, row.exchange) for row in resolved]}')
+        with pytest.raises(ValueError, match='Could not resolve symbol: AAPL$'):
+            sdk.buy('AAPL', quantity=140, market=True, exchange=venue)
+        with pytest.raises(ValueError, match=f"No exact contract for 265598 .*exchange='{venue}'"):
+            sdk.sell(265598, quantity=25, market=True, exchange=venue)
+    assert service.orders == [], f'an order went out for {service.sent_conids()}'
+    assert {asked for asked in service.asked_of_ib() if asked[0]} == {
+        ('AAPL', 'STK', 'ARCA', ''), ('AAPL', 'STK', 'BATS', '')}
+    asked_of_ib = len(service.ib_requests)
+    sdk.buy('AAPL', quantity=140, market=True, exchange='NASDAQ')
+    sdk.sell(265598, quantity=25, market=True, exchange='SMART')
+    assert service.sent_conids() == [265598, 265598] and len(service.ib_requests) == asked_of_ib
+
+
+@pytest.mark.parametrize('argv', [
+    ('resolve', 'AAPL', '--exchange', 'ARCA'),
+    ('universe', 'add', 'us_watch', 'AAPL', '--exchange', 'ARCA', '--currency', 'USD'),
+    ('buy', 'AAPL', '--market', '--quantity', '140', '--exchange', 'BATS'),
+    ('propose', 'AAPL', 'BUY', '--market', '--quantity', '140', '--exchange', 'BATS'),
+], ids=lambda argv: ' '.join(argv))
+def test_no_dispatched_command_takes_a_venue_a_listing_is_only_valid_on_for_its_venue(valid_only_stack, capsys, argv):
+    """The same through the real parser and dispatch: with `--exchange ARCA` or `--exchange BATS`
+    nothing is shown, filed in a universe, ordered or proposed for the stored SMART row."""
+    out = run_cli(valid_only_stack.sdk, capsys, *argv)
+    assert stored(valid_only_stack.db, 'us_watch') == [], (
+        f'`{" ".join(argv)}` stored {stored_ids(valid_only_stack.db, "us_watch")}')
+    assert valid_only_stack.service.orders == [], f'an order went out for {valid_only_stack.service.sent_conids()}'
+    assert ProposalStore(valid_only_stack.db).query() == []
+    assert '265598' not in out, out
+    if argv[0] in ('resolve', 'universe'):                           # the two whose answer IS the catalogue's
+        assert out == 'Could not resolve: AAPL'
+
+
 # ---------------------------------------------------------------------------
 # The accessor: universes
 # ---------------------------------------------------------------------------
@@ -1770,6 +1915,17 @@ def asked_for(row, question, exchange='', sec_type='') -> bool:
             and sec_type in ('', row.secType))
 
 
+def merely_valid_on(row) -> list:
+    """The venues IB says a row is valid on that are neither its route nor its listing venue: what
+    the rule above means by "merely valid on"."""
+    return [venue for venue in dict.fromkeys(str(row.validExchanges).split(','))
+            if venue and venue not in (row.exchange, row.primaryExchange)]
+
+
+ONLY_VALID = 'its whole name on a venue it is only valid on'
+THROUGH_SMART = 'a row routed through SMART, asked for on a venue it is only valid on'
+
+
 @st.composite
 def near_catalogues(draw, sec_types=('STK', 'STK') + NEAR_TYPES):
     """Instruments from the near pools, and one to three universes each holding up to four of
@@ -1867,6 +2023,13 @@ def test_for_all_near_questions_the_catalogue_answers_with_exactly_the_rows_aske
     whole names have been answered and remembered, so that no remembered answer becomes a
     part's, and before they are asked whole once more. Which parts are asked is not a draw.
 
+    And every stored row is asked for by its whole ticker and its whole conId on EVERY venue it
+    is only VALID on (``ONLY_VALID``): which of them is asked is not a draw either, and the
+    answer is the rule's - no row, unless another stored row of that name is routed or listed
+    there. (How many of those rows were routed through SMART - the shape a US stock is stored
+    in - is reported as an event and not asserted: it is what the catalogues drew. The sweep
+    over the venues of the pool, below, asks it in every run.)
+
     The store is in memory here (``MemoryStore``: some thousand questions on a DuckDB file take
     minutes); the accessor is production's. The test counts what it asked and fails unless,
     for each near shape, most questions were ones the catalogue had to answer with no row.
@@ -1893,6 +2056,8 @@ def test_for_all_near_questions_the_catalogue_answers_with_exactly_the_rows_aske
             key for row in everything for key in (row.symbol, row.conId))]
         questions += wholes
         questions += [(EVERY_PART, part, '', '', '') for _, whole, *_ in wholes for part in every_part(whole)]
+        questions += list(dict.fromkeys((ONLY_VALID, name, venue, '', '') for row in everything
+                                        for venue in merely_valid_on(row) for name in (row.symbol, row.conId)))
         questions += wholes
         for shape, question, exchange, universe, sec_type in questions:
             scope = held.get(universe, []) if universe else everything     # a name that is no universe's holds nothing
@@ -1909,6 +2074,9 @@ def test_for_all_near_questions_the_catalogue_answers_with_exactly_the_rows_aske
             event(f'{shape}: {"a row" if expected else "no row"}')
             for kind in kinds_of_part(question, tickers) if shape == EVERY_PART and type(question) is str else ():
                 event(kind)
+            if shape == ONLY_VALID and any(row.exchange == 'SMART' and exchange in merely_valid_on(row)
+                                           for row in everything if names_the_row(row, question)):
+                event(THROUGH_SMART)
 
     check()
     assert asked[(RIGHT, 'a row')] >= examples and asked[('whole', 'a row')] >= examples, asked
@@ -1916,6 +2084,7 @@ def test_for_all_near_questions_the_catalogue_answers_with_exactly_the_rows_aske
     for shape in NEAR_SHAPES:
         assert asked[(shape, 'no row')] >= examples // 2, f'{shape}: {asked[(shape, "no row")]} of {examples}'
     assert asked[(EVERY_PART, 'no row')] >= 5 * examples, asked     # the shortest conId alone has five parts
+    assert asked[(ONLY_VALID, 'no row')] >= examples, asked
 
 
 def test_for_all_near_questions_what_is_resolved_and_ordered_is_the_ticker_and_exchange_typed(db):
@@ -2150,10 +2319,35 @@ def test_nothing_near_the_venue_or_the_security_type_of_a_row_names_it(db):
 
     `IBIS` does not find the instrument on IBIS2 nor `IBIS2` the one on IBIS, `SEHK` not the
     one on SEHKNTL (four of its seven characters), `ARCA` not the one on ARCAEDGE, `TSE` not
-    the one on TSEJ; `OPT` does not find the IOPT nor `FUT` the CONTFUT - in every run."""
+    the one on TSEJ; `OPT` does not find the IOPT nor `FUT` the CONTFUT - in every run.
+
+    And a venue is the row's only as its route or its listing venue - not because the row is
+    VALID there. For EVERY venue of the pool but SMART, three more instruments, each valid on
+    that venue and neither routed nor listed there: one routed through SMART and listed on
+    another venue of the pool (how a US stock is stored: SMART / NASDAQ, valid on ARCA and BATS
+    too), one routed and listed on that other venue, and - with SMART as the venue it is only
+    valid on - that directly routed one again; and Apple itself, on ARCA and on BATS. Asked by
+    ticker and by conId on the venue it is only valid on, and with every text near that venue,
+    each finds no row; on its route and on its listing venue, asked first and last, the row."""
     accessor = accessor_for(db)
     bystander = definition(**POOL_BYSTANDER)
     asked = collections.Counter()
+
+    def sweep_only_valid(row, venue, what):
+        accessor.library = MemoryStore({'watch': [bystander, row]})
+        accessor.invalidate_resolver_cache()
+        own = [own for own in dict.fromkeys((row.exchange, row.primaryExchange)) if own]
+        assert venue in row.validExchanges.split(',') and venue not in own, (venue, what)
+        for hint in own + [venue] + near_texts(venue) + [venue] + own:        # its own venues first: remembered
+            expected = [row] if hint in own else []
+            for question in (row.symbol, row.conId):
+                answer = accessor.resolve_symbol(question, exchange=hint)
+                assert answer == expected, (
+                    f'{question!r} on {hint!r} ({what}; valid on {row.validExchanges}, routed {row.exchange}, listed '
+                    f'{row.primaryExchange or "nowhere"}): answered with '
+                    f'{[(found.conId, found.symbol, found.exchange, found.primaryExchange) for found in answer]}')
+            asked[('only valid there', 'the row' if expected else 'no row',
+                   'that venue' if hint == venue else 'its own venue' if hint in own else 'near that venue')] += 1
 
     def sweep(row, field, whole, what):
         accessor.library = MemoryStore({'watch': [bystander, row]})
@@ -2179,6 +2373,21 @@ def test_nothing_near_the_venue_or_the_security_type_of_a_row_names_it(db):
     assert asked[('exchange', 'the row')] == 2 * (2 * len(NEAR_VENUES) - 1), asked
     assert asked[('sec_type', 'the row')] == 2 * len(NEAR_TYPES), asked
     assert asked[('exchange', 'no row')] >= 1200 and asked[('sec_type', 'no row')] >= 200, asked
+
+    listing_venues = [venue for venue in NEAR_VENUES if venue != 'SMART']
+    for index, venue in enumerate(listing_venues):
+        elsewhere = listing_venues[(index + 2) % len(listing_venues)]         # of another family: near no text asked
+        sweep_only_valid(definition(4036812, 'BHP', 'SMART', elsewhere, 'AUD', valid=f'SMART,{elsewhere},{venue}'),
+                         venue, 'routed through SMART')
+        direct = definition(4036812, 'BHP', elsewhere, elsewhere, 'AUD', valid=f'{elsewhere},SMART,{venue}')
+        sweep_only_valid(direct, venue, 'routed directly')
+        sweep_only_valid(direct, 'SMART', 'routed directly, valid on SMART')
+    for venue in ('ARCA', 'BATS'):                                 # ... and the US stock of the example above
+        sweep_only_valid(definition(**AAPL_EVERYWHERE), venue, 'Apple: routed through SMART, listed on NASDAQ')
+    sweeps = 3 * len(listing_venues) + 2
+    assert asked[('only valid there', 'no row', 'that venue')] == 2 * sweeps, asked    # asked twice in every sweep
+    assert asked[('only valid there', 'the row', 'its own venue')] == 2 * (4 * len(listing_venues) + 2 * 2), asked
+    assert asked[('only valid there', 'no row', 'near that venue')] >= 1500, asked
 
 
 def test_no_part_of_a_ticker_of_the_pool_is_resolved_or_ordered_as_that_ticker(db):
