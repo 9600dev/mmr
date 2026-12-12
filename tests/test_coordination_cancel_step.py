@@ -56,7 +56,9 @@ The refusal that follows on the same pass -- the position read after the
 cancel can be believed and is gone, has reversed, or has nothing left for
 the exit -- is run for each of those exits as well, for the operator and for
 a strategy: a protective order that got past it against a reversed position
-would open.
+would open. Gone one read EARLIER, before the cancel, the position sends
+nothing either; what the caller is then told blames an owner who does not
+exist (NEW-WP-02-1, a strict xfail of its own).
 
 And both hold whoever sends the exit and whatever competes for the shares:
 named cases and generated books run a strategy's exits beside the
@@ -1128,7 +1130,7 @@ async def _play(home, case):
         # (or it goes out after the first).
         _require(not_the_senders <= 4 and competing + case.asked > 5, f'never reaches the second read: {case}')
     _require(case.how in UNBELIEVABLE_EITHER_SIDE or (case.how in GONE and case.read == 'second'),
-             f'{case.how} is not refused at the {case.read} read: {case}')
+             f'{case.how} at the {case.read} read is not a case of this rule: {case}')
     _require(case.how != NOTHING_LEFT or not_the_senders,
              f'with nobody else in the book, nothing left is flat: {case}')
     trader = _coordinated_trader(home, held=case.held)
@@ -1347,6 +1349,65 @@ def test_whatever_competes_and_whoever_sends_the_exit_a_position_it_cannot_be_si
     event(f'the position: {case.how}')
     if case.asked < 5:
         event('the exit asks for part of the position')
+
+
+# ---------------------------------------------------------------------------
+# A position that is gone BEFORE the cancel, and what the caller is told
+# ---------------------------------------------------------------------------
+# The tests above meet a position that is gone at the second read. Here it
+# is gone one read earlier: between the door's look at the position and the
+# coordinator's first, with the sender's stop still working (the shares were
+# sold elsewhere). Nothing is sent and the exit is refused, through every way
+# in. But the refusal names a cause that is not there: "all 0 held are
+# reserved by working reductions owned elsewhere []; that owner must retire
+# them (or cancel them explicitly) before this close". No other owner has an
+# order on the instrument and nothing is claimed. That is NEW-WP-02-1,
+# pinned on the wording alone; the first test keeps what is right about the
+# answer out of the expected failure.
+
+async def _gone_before_the_first_read(make, held, door, kind):
+    """The operator's stop holds the whole position; while the reservations
+    are counted for the first time the position goes flat. The trader, and
+    what the exit was answered."""
+    trader = make(held)
+    await _protect(trader, abs(held))
+    account = trader.ib_account
+    counted = _dark_from_the_count(
+        trader, lambda: [Position(account, _stock(), 0, 10), Position(account, OTHER, OTHER_HELD, 5)])
+    result = await _send(trader, door, kind, abs(held))
+    _require(len(counted) >= 1, 'the reservations were never counted: the position never went flat')
+    return trader, result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door,kind', WAYS_IN)
+@pytest.mark.parametrize('held', [100, -60])
+async def test_a_position_gone_before_the_cancel_sends_nothing_of_any_kind_through_any_door(make, held, door, kind):
+    """Flat at the first read, the sender's stop still working: the exit is
+    refused and nothing is sent, whatever kind of order it is."""
+    trader, result = await _gone_before_the_first_read(make, held, door, kind)
+
+    assert _sent_after(trader, 1) == [], 'an order was sent for a position that is gone'
+    assert not result.is_success()
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP-02-1: a position that reads flat at the first read, with only the sender\'s own stop working, is '
+    'refused as "reserved by working reductions owned elsewhere []" -- a cause that is not there'))
+@pytest.mark.parametrize('door,kind', [('approve', 'MKT'), ('direct', 'MKT'), ('protect', 'STP')])
+@pytest.mark.parametrize('held', [100, -60])
+async def test_the_refusal_of_an_exit_whose_position_is_gone_does_not_blame_another_owner(make, held, door, kind):
+    """What the caller should be told is that the position is gone -- as it
+    is told one read later ("reduction already filled or reserved; reconcile
+    intent"). Whatever the words, they should not send it to wait for an
+    owner who does not exist while its own stop is still working on a flat
+    position."""
+    trader, result = await _gone_before_the_first_read(make, held, door, kind)
+
+    _require(not result.is_success() and _sent_after(trader, 1) == [],
+             f'not the refusal this is about: {_said(result)}, sent {_sent_after(trader, 1)}')
+    assert 'owned elsewhere' not in _said(result), _said(result)
 
 
 # ---------------------------------------------------------------------------
