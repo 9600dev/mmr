@@ -41,10 +41,11 @@ from ib_async import Contract, PortfolioItem
 
 import trader.trading.trading_runtime as trading_runtime
 from catalogue_harness import (
-    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, EURUSD, LIBRARY, NEAR_CONIDS, NEAR_TICKERS, NEAR_TYPES,
-    NEAR_VENUES, STM_MILAN, STM_PARIS, STM_PARIS_LINE_2, TOKYO_4391, MemoryStore, Service, as_numbers,
-    catalogue_config, definition, details, idealpro, listed_exactly, listings, near_changes, near_instruments,
-    near_parts, quiet_logs, run_cli, sdk_for, stored, stored_ids,
+    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, EURUSD, EVERY_PART, FIRST_WORD, LIBRARY, LONG_PREFIX,
+    NEAR_CONIDS, NEAR_TICKERS, NEAR_TYPES, NEAR_VENUES, STM_MILAN, STM_PARIS, STM_PARIS_LINE_2, TOKYO_4391,
+    MemoryStore, Service, as_numbers, catalogue_config, definition, details, every_part, first_word, idealpro,
+    kinds_of_part, listed_exactly, listings, near_changes, near_instruments, near_parts, near_pool, near_texts,
+    proper_prefixes, quiet_logs, run_cli, sdk_for, stored, stored_ids,
 )
 from trader.data import universe as universe_module
 from trader.data.data_access import SecurityDefinition
@@ -67,6 +68,20 @@ RY_TORONTO = dict(con_id=4458964, symbol='RY', exchange='SMART', primary='TSE', 
 BRK_B = dict(con_id=72063691, symbol='BRK B', exchange='SMART', primary='NYSE', currency='USD',
              valid='SMART,NYSE')
 TENCENT = dict(con_id=1101616, symbol='0700', exchange='SEHK', primary='SEHK', currency='HKD', valid='SEHK')
+# The other class share: `BRK` is the first word of both tickers and the whole of neither.
+BRK_A = dict(con_id=72063588, symbol='BRK A', exchange='SMART', primary='NYSE', currency='USD',
+             valid='SMART,NYSE')
+# Alphabet's two listings: GOOG is a ticker of its own and four of GOOGL's five characters.
+GOOGL = dict(con_id=208813719, symbol='GOOGL', exchange='SMART', primary='NASDAQ', currency='USD',
+             valid='SMART,NASDAQ')
+GOOG = dict(con_id=208813720, symbol='GOOG', exchange='SMART', primary='NASDAQ', currency='USD',
+            valid='SMART,NASDAQ')
+# JPMorgan's common stock, and `JPM PRC` - IB's spelling of a preferred share of the same company:
+# the first word of the one ticker is the whole of the other, and `JPM P` / `JPM PR` are five and
+# six of its seven characters.
+JPM = dict(con_id=1520593, symbol='JPM', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
+JPM_PRC = dict(con_id=344809106, symbol='JPM PRC', exchange='SMART', primary='NYSE', currency='USD',
+               valid='SMART,NYSE')
 # London tickers of fewer than three letters end in a dot at IB: `BA.` is BAE Systems, `BA` is Boeing;
 # `BT.A` is BT Group.
 BOEING = dict(con_id=4762, symbol='BA', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
@@ -427,6 +442,108 @@ def test_a_text_that_is_only_near_a_stored_ticker_finds_no_row(db):
     assert accessor.resolve_symbol('BHP') == [sydney] and accessor.resolve_symbol(4391) == [amd]
 
 
+@pytest.mark.parametrize('beside', ['alone', 'beside BRK A'])
+def test_the_first_word_of_a_two_word_ticker_finds_no_row(db, beside):
+    """`BRK B` is IB's spelling of the class B share and `BRK A` of the class A. `BRK` is the
+    first word of both tickers and the whole of neither - and, unlike `BRKB`, it does not even
+    say which class is meant. With BRK B stored - alone, and beside BRK A - `BRK` finds no row:
+    not the one class share there is, and not both. Nor does the last word (`B`; `A` is
+    Agilent, another company) or another piece of the ticker - bare, with the security type,
+    on the exchange the shares are listed on, or within the universe that holds them. Asked
+    after the whole tickers have been answered and remembered; each whole ticker still finds
+    its own row, and only that."""
+    accessor = accessor_for(db)
+    class_a, class_b, sydney = definition(**BRK_A), definition(**BRK_B), definition(**BHP_ASX)
+    accessor.update(Universe('watch', [class_b, sydney] if beside == 'alone' else [class_a, class_b, sydney]))
+    assert accessor.resolve_symbol('BRK B') == [class_b]
+    assert accessor.resolve_symbol('BRK A') == ([] if beside == 'alone' else [class_a])
+    for text in ('BRK', 'B', 'A', 'BR', 'RK B', 'K B'):
+        for hints in ({}, {'sec_type': 'STK'}, {'exchange': 'NYSE'}, {'exchange': 'SMART'}, {'universe': 'watch'},
+                      {'first_only': True}):
+            assert accessor.resolve_symbol(text, **hints) == [], (
+                f'{text!r} {hints} was answered with the row of a class share')
+    assert accessor.resolve_symbol('BRK B') == [class_b]
+    assert accessor.resolve_symbol('BRK B', first_only=True) == [class_b]
+
+
+def test_a_first_word_that_is_another_instrument_finds_that_instrument_or_nothing(db):
+    """JPM is JPMorgan's common stock and `JPM PRC` a preferred share of the same company: the
+    first word of the one ticker is the whole of the other.
+      - Only the preferred stored: `JPM` finds no row, nor do `JPM P` and `JPM PR` - five and
+        six of the ticker's seven characters - or its last word `PRC`.
+      - Only the common stock stored: `JPM PRC` finds no row - a stored ticker that is the
+        first word of the text is not the text - nor does `JP`.
+      - Both stored, in either order: each text finds its own row and only that, also when
+        only the first row is wanted."""
+    accessor = accessor_for(db)
+    common, preferred, amd = definition(**JPM), definition(**JPM_PRC), definition(**AMD)
+    accessor.update(Universe('watch', [preferred, amd]))
+    assert accessor.resolve_symbol('JPM PRC') == [preferred]
+    for text in ('JPM', 'JPM P', 'JPM PR', 'PRC', 'PM PRC'):
+        assert accessor.resolve_symbol(text) == [], f'{text!r} was answered with the row of the preferred share'
+        assert accessor.resolve_symbol(text, exchange='NYSE', sec_type='STK') == [], text
+    accessor.update(Universe('watch', [common, amd]))
+    assert accessor.resolve_symbol('JPM') == [common]
+    for text in ('JPM PRC', 'JPM P', 'JP', 'PM'):
+        assert accessor.resolve_symbol(text) == [], f'{text!r} was answered with the row of the common stock'
+    for rows in ([common, preferred, amd], [preferred, common, amd]):
+        accessor.update(Universe('watch', rows))
+        assert accessor.resolve_symbol('JPM') == [common] and accessor.resolve_symbol('JPM PRC') == [preferred]
+        assert accessor.resolve_symbol('JPM', first_only=True) == [common]
+        assert accessor.resolve_symbol('JPM PRC', first_only=True) == [preferred]
+        assert accessor.resolve_symbol('JPM P') == [] and accessor.resolve_symbol('JPM PR') == []
+
+
+def test_a_part_of_four_or_more_characters_finds_no_row(db):
+    """However long a part is, it is not the ticker. GOOGL and GOOG are two listings of one
+    company, and four of GOOGL's five characters are the whole of GOOG.
+      - GOOGL stored and GOOG not: `GOOG` finds no row; nor do `OOGL`, its last four
+        characters, or `GOO`.
+      - GOOG stored and GOOGL not: `GOOGL` finds no row.
+      - Both stored, in either order: each finds its own row and only that.
+    The same for a conId: 1282219 and 12822198 are the first seven and eight of the nine
+    digits of the stored conId 128221987, 2822198 seven from inside it and 28221987 its last
+    eight - no row, by int; and none as a ticker either."""
+    accessor = accessor_for(db)
+    googl, goog, tokyo = definition(**GOOGL), definition(**GOOG), definition(**TOKYO_4391)
+    accessor.update(Universe('watch', [googl, tokyo]))
+    assert accessor.resolve_symbol('GOOGL') == [googl] and accessor.resolve_symbol(128221987) == [tokyo]
+    for text in ('GOOG', 'OOGL', 'GOO'):
+        for hints in ({}, {'sec_type': 'STK'}, {'exchange': 'NASDAQ'}, {'universe': 'watch'}):
+            assert accessor.resolve_symbol(text, **hints) == [], f'{text!r} {hints} was answered with the GOOGL row'
+    for number in (1282219, 12822198, 2822198, 28221987):
+        assert accessor.resolve_symbol(number) == [], f'the int {number} was answered with the row of conId 128221987'
+        assert accessor.resolve_symbol(str(number)) == [], number
+    assert accessor.resolve_symbol('GOOGL') == [googl] and accessor.resolve_symbol(128221987) == [tokyo]
+    accessor.update(Universe('watch', [goog, tokyo]))
+    assert accessor.resolve_symbol('GOOG') == [goog] and accessor.resolve_symbol('GOOGL') == []
+    for rows in ([goog, googl, tokyo], [googl, goog, tokyo]):
+        accessor.update(Universe('watch', rows))
+        assert accessor.resolve_symbol('GOOG') == [goog] and accessor.resolve_symbol('GOOGL') == [googl]
+        assert accessor.resolve_symbol('GOOG', first_only=True) == [goog]
+        assert accessor.resolve_symbol('GOOGL', first_only=True) == [googl]
+
+
+def test_a_part_of_a_ticker_finds_no_row_whatever_is_stated_with_it(db):
+    """A hint narrows a question; none widens what its text names. An option on AAPL, the
+    December ES future and the Sydney listing of BHP are stored. With the hint that IS the
+    row's - its security type, its exchange, the universe that holds it, or all three - the
+    whole ticker finds the row, and EVERY proper part of the ticker finds nothing: `AAP` as an
+    option, `E` as a future on CME, `BH` on ASX or in `watch`."""
+    accessor = accessor_for(db)
+    put, future, sydney = definition(**AAPL_PUT), definition(**ES_DEC), definition(**BHP_ASX)
+    accessor.update(Universe('watch', [put, future, sydney]))
+    for row, hints in ((put, {'sec_type': 'OPT'}), (put, {'exchange': 'SMART'}), (future, {'sec_type': 'FUT'}),
+                       (future, {'exchange': 'CME', 'sec_type': 'FUT', 'universe': 'watch'}),
+                       (sydney, {'exchange': 'ASX'}), (sydney, {'universe': 'watch'}),
+                       (sydney, {'exchange': 'ASX', 'sec_type': 'STK', 'universe': 'watch'})):
+        assert accessor.resolve_symbol(row.symbol, **hints) == [row]
+        for part in near_parts(row.symbol):
+            assert accessor.resolve_symbol(part, **hints) == [], (
+                f'{part!r}, a part of {row.symbol!r}, {hints} was answered with a row')
+        assert accessor.resolve_symbol(row.symbol, **hints) == [row]
+
+
 def test_an_exchange_hint_that_is_only_near_a_stored_venue_finds_no_row(db):
     """IB's `TSE` is Toronto and `TSEJ` is Tokyo. The Tokyo listing 4391 asked for on TSE - a
     prefix of its venue - is not found, and Royal Bank of Canada, listed in Toronto, is not
@@ -584,6 +701,99 @@ def test_the_whole_ticker_is_traded_when_a_ticker_it_is_part_of_is_stored_beside
     assert service.ib_requests == []
 
 
+@pytest.mark.parametrize('beside', ['alone', 'beside BRK A'])
+def test_the_first_word_of_a_two_word_ticker_is_not_ordered_as_that_ticker(db, beside):
+    """BRK B is stored - alone, and beside BRK A - and IB lists the class shares and no ticker
+    `BRK`. The running service has answered `BRK B` and remembers it. It answers `BRK` with no
+    row - bare, as a stock, on the exchange the shares are listed on - the SDK resolves it to
+    nothing, and an order typed as `BRK` - a buy or a sell, by quantity or by amount - is
+    refused and never reaches the order RPC: not for the one class share there is, and not as
+    a choice between the two. What IB is asked about is `BRK` as typed, never a class share.
+    `BRK B` typed whole is still the class B share and is ordered as that; and `BRK A` typed
+    whole is the class A share - from IB where only BRK B is stored: a ticker that differs in
+    its second word is another instrument, never the stored one."""
+    accessor = accessor_for(db)
+    class_a, class_b = definition(**BRK_A), definition(**BRK_B)
+    accessor.update(Universe('watch', ([class_b] if beside == 'alone' else [class_a, class_b])
+                             + [definition(**BHP_ASX)]))
+    service = Service(accessor, ib=listings(BRK_A, BRK_B, BHP_ASX))
+    sdk = sdk_for(service)
+    assert sdk.resolve('BRK B') == [class_b] and service.ib_requests == []     # answered, and remembered
+    for hints in ({}, {'sec_type': 'STK'}, {'exchange': 'NYSE', 'sec_type': 'STK'}):
+        answer = service.resolve_symbol('BRK', **hints)
+        assert answer == [], f'trader_service answered BRK {hints} with {[(row.conId, row.symbol) for row in answer]}'
+    resolved = sdk.resolve('BRK')
+    assert resolved == [], f'the SDK resolved BRK to {[(row.conId, row.symbol) for row in resolved]}'
+    with pytest.raises(ValueError, match='Could not resolve symbol: BRK$'):
+        sdk._resolve_contract('BRK')
+    for order in (lambda: sdk.buy('BRK', quantity=140, market=True),
+                  lambda: sdk.sell('BRK', quantity=140, market=True),
+                  lambda: sdk.buy('BRK', amount=5250.0, limit_price=41.37)):
+        with pytest.raises(ValueError, match='Could not resolve symbol: BRK$'):
+            order()
+    assert service.orders == [], f'an order typed as BRK went out for conId {service.sent_conids()}'
+    assert set(service.asked_of_ib()) == {('BRK', 'STK', '', '')}
+    assert sdk.resolve('BRK B') == [class_b]
+    sdk.buy('BRK B', quantity=140, market=True)
+    sdk.sell('BRK A', quantity=3, market=True)
+    assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+        (72063691, 'BRK B'), (72063588, 'BRK A')]
+
+
+@pytest.mark.parametrize('held,typed', [(GOOGL, GOOG), (GOOG, GOOGL), (JPM_PRC, JPM), (JPM, JPM_PRC)],
+                         ids=['GOOG beside a stored GOOGL', 'GOOGL beside a stored GOOG',
+                              'JPM beside a stored JPM PRC', 'JPM PRC beside a stored JPM'])
+def test_an_order_typed_for_one_listing_is_not_an_order_for_the_stored_ticker_that_starts_like_it(db, held, typed):
+    """IB lists both instruments and the catalogue holds ONE of them. The text typed is the
+    OTHER's ticker: four of the stored GOOGL's five characters; the stored GOOG and one
+    character more; the first word of the stored preferred share; the stored common stock's
+    ticker and a second word. The running service has answered the stored ticker and
+    remembers it; it has no row for the text - bare, as a stock, or on the exchange both are
+    listed on. The SDK resolves the text to the listing typed, from IB, and the order goes out
+    for THAT conId and carries that ticker: the stored neighbour neither answers for the text
+    nor hides it from IB, which is asked for the text as typed."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**held), definition(**AMD)]))
+    service = Service(accessor, ib=listings(GOOGL, GOOG, JPM, JPM_PRC, AMD))
+    sdk = sdk_for(service)
+    text, beside = typed['symbol'], f'beside a stored {held["symbol"]}'
+    assert sdk.resolve(held['symbol']) == [definition(**held)] and service.ib_requests == []   # ... and remembered
+    for hints in ({}, {'sec_type': 'STK'}, {'exchange': typed['primary'], 'sec_type': 'STK'}):
+        answer = service.resolve_symbol(text, **hints)
+        assert answer == [], (
+            f'trader_service answered {text} {hints} {beside} with {[(row.conId, row.symbol) for row in answer]}')
+    resolved = sdk.resolve(text)
+    assert resolved == [definition(**typed)], (
+        f'the SDK resolved {text} {beside} to {[(row.conId, row.symbol) for row in resolved]}')
+    sdk.buy(text, quantity=140, market=True)
+    assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+        (typed['con_id'], text)], f'`buy {text}` {beside} sent an order for conId {service.sent_conids()}'
+    assert set(service.asked_of_ib()) == {(text, 'STK', '', '')}
+    assert sdk.resolve(held['symbol']) == [definition(**held)]                 # the stored ticker is still itself
+
+
+@pytest.mark.parametrize('first,second', [(GOOGL, GOOG), (GOOG, GOOGL), (JPM_PRC, JPM), (JPM, JPM_PRC),
+                                          (BRK_A, BRK_B)],
+                         ids=lambda row: row['symbol'])
+def test_two_stored_tickers_that_start_alike_are_each_traded_as_themselves(db, first, second):
+    """Both stored, in the order named: each ticker is its own one row for trader_service and
+    for the SDK - not two candidates, and not the other row because that one was stored first
+    or is the longer - each order goes out for its own conId, and IB is not asked."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**first), definition(**second)]))
+    service = Service(accessor, ib=listings(first, second))
+    sdk = sdk_for(service)
+    for spec in (first, second):
+        for answer in (service.resolve_symbol(spec['symbol']), sdk.resolve(spec['symbol'])):
+            assert answer == [definition(**spec)], (
+                f'{spec["symbol"]} was answered with {[(row.conId, row.symbol) for row in answer]}')
+    sdk.buy(first['symbol'], quantity=140, market=True)
+    sdk.sell(second['symbol'], quantity=25, market=True)
+    assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+        (first['con_id'], first['symbol']), (second['con_id'], second['symbol'])]
+    assert service.ib_requests == []
+
+
 @pytest.mark.parametrize('argv', [
     ('resolve', 'BH'),
     ('buy', 'BH', '--market', '--quantity', '140'),
@@ -603,6 +813,74 @@ def test_no_dispatched_command_takes_a_text_near_a_stored_ticker_for_that_ticker
     assert stored(near_stack.db, 'us_watch') == [], f'`{" ".join(argv)}` stored a row'
     assert ProposalStore(near_stack.db).query() == [], f'`{" ".join(argv)}` stored a proposal'
     assert 'Could not resolve' in out and 'BHP' not in out and '4036812' not in out, out
+
+
+@pytest.fixture
+def class_share_stack(db, monkeypatch):
+    """BRK B, GOOGL and AMD in `watch`. IB lists those three, BRK A and GOOG - and no ticker
+    `BRK`. The real SDK over the real service methods; the CLI's own catalogue handle and the
+    proposal store open the same temp database."""
+    config = catalogue_config(monkeypatch, db)
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BRK_B), definition(**GOOGL), definition(**AMD)]))
+    service = Service(accessor, ib=listings(BRK_A, BRK_B, GOOGL, GOOG, AMD))
+    sdk = sdk_for(service)
+    sdk._container = SimpleNamespace(config=lambda: config)        # where `propose` would store a proposal
+    return SimpleNamespace(db=db, accessor=accessor, service=service, sdk=sdk)
+
+
+@pytest.mark.parametrize('argv', [
+    ('resolve', 'BRK'),
+    ('buy', 'BRK', '--market', '--quantity', '140'),
+    ('sell', 'BRK', '--limit', '41.37', '--quantity', '140'),
+    ('snapshot', 'BRK', '--source', 'ib'),
+    ('universe', 'add', 'us_watch', 'BRK'),
+    ('propose', 'BRK', 'BUY', '--market', '--quantity', '140'),
+], ids=lambda argv: ' '.join(argv[:2]))
+def test_no_dispatched_command_takes_the_first_word_of_a_stored_ticker_for_that_ticker(class_share_stack, capsys,
+                                                                                         argv):
+    """Through the real parser and dispatch: `BRK` typed where BRK B is stored is not resolved,
+    ordered, quoted, added to a universe or proposed as the class B share. The command says it
+    could not resolve the text and shows no class share."""
+    out = run_cli(class_share_stack.sdk, capsys, *argv)
+    service = class_share_stack.service
+    assert service.orders == [], f'`{" ".join(argv)}` sent an order for conId {service.sent_conids()}'
+    assert service.snapshots == [], f'`{" ".join(argv)}` took a quote for {[c.symbol for c in service.snapshots]}'
+    assert stored(class_share_stack.db, 'us_watch') == [], f'`{" ".join(argv)}` stored a row'
+    assert ProposalStore(class_share_stack.db).query() == [], f'`{" ".join(argv)}` stored a proposal'
+    assert 'Could not resolve' in out and 'BRK B' not in out and '72063691' not in out, out
+    assert set(service.asked_of_ib()) == {('BRK', 'STK', '', '')}
+
+
+@pytest.mark.parametrize('argv', [
+    ('resolve', 'GOOG'),
+    ('buy', 'GOOG', '--market', '--quantity', '140'),
+    ('sell', 'GOOG', '--limit', '41.37', '--quantity', '140'),
+    ('snapshot', 'GOOG', '--source', 'ib'),
+    ('universe', 'add', 'us_watch', 'GOOG'),
+    ('propose', 'GOOG', 'BUY', '--market', '--quantity', '140'),
+], ids=lambda argv: ' '.join(argv[:2]))
+def test_a_dispatched_command_for_a_listing_is_for_that_listing_not_the_stored_ticker_it_starts(
+        class_share_stack, capsys, argv):
+    """GOOGL is stored, GOOG is not, and IB lists both. Each command does what it does to GOOG
+    - conId 208813720: that is the row shown, the order sent, the quote taken, the row filed
+    in the universe, the conId pinned in the proposal - and nothing to the stored GOOGL, which
+    the answer never shows. (`universe add` stores the first row `resolve` gives it, with no
+    check of its own: a catalogue that answered GOOG with its GOOGL row would file GOOGL in
+    the watchlist as the answer to GOOG.)"""
+    out = run_cli(class_share_stack.sdk, capsys, *argv)
+    service, db = class_share_stack.service, class_share_stack.db
+    proposals = ProposalStore(db).query()
+    assert 'GOOGL' not in out and '208813719' not in out, out
+    assert service.sent_conids() == ([208813720] if argv[0] in ('buy', 'sell') else [])
+    assert [(c.conId, c.symbol) for c in service.snapshots] == (
+        [(208813720, 'GOOG')] if argv[0] in ('snapshot', 'propose') else [])
+    assert stored(db, 'us_watch') == ([definition(**GOOG)] if argv[0] == 'universe' else [])
+    assert [(p.symbol, p.metadata.get('con_id')) for p in proposals] == (
+        [('GOOG', 208813720)] if argv[0] == 'propose' else [])
+    if argv[0] == 'resolve':
+        assert '208813720' in out and 'GOOG' in out
+    assert stored(db, 'watch') == [definition(**BRK_B), definition(**GOOGL), definition(**AMD)]
 
 
 def test_an_exchange_near_a_stored_venue_is_not_that_venue_for_the_service_or_the_sdk(near_stack):
