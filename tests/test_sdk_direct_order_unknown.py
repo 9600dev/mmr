@@ -623,8 +623,10 @@ def test_the_ways_a_call_goes_unanswered_are_the_ways_the_real_client_ends_one()
       All but two, which refuse a call that is WRITTEN wrongly - no method name,
       a timeout that is not a positive number - and cannot come out of a named
       call made with the client's own timeout;
-    * a bare ``raise``, which lets out whatever the socket raised before the
-      request had left: one entry ends in the socket's own error, unchanged;
+    * a bare ``raise``, which lets out what was raised before the request had
+      left and is not a sentence of the client's own - by the socket, or by the
+      packing of the request: one entry ends in the socket's own error, the
+      class the socket raised;
     * what ``_reconstruct_rpc_exception`` makes of a failure on the far side:
       every class its table rebuilds by name is the exact class of some entry,
       and so is its fallback, RPCError.
