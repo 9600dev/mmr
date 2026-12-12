@@ -771,6 +771,32 @@ class Quotes:
         return answer
 
 
+def _date_rows_as_the_ledger_does(events) -> None:
+    """The review harness keeps the events it is handed in a list, as they are
+    handed over. The ledger (``EventStore``) keeps every row in ONE clock - the
+    naive wall time of the process (tests/test_fill_row_dating.py) - whoever
+    wrote it: the executioner stamps a submission with a naive ``now()``, the
+    lifecycle tracker a cancellation or a fill with an aware UTC instant.
+
+    Kept as handed over, the first cancellation made every later read of the
+    list raise ("can't compare offset-naive and offset-aware datetimes") - and
+    with it the gate, for whatever was asked next: after one order had been
+    replaced by another, no open was approved in this harness again, whatever
+    its history said. A statement about the SECOND request for an order
+    through zero was then true of anything."""
+    if not hasattr(events, 'events'):
+        return                                      # not the list: a real store dates its own rows
+    append = events.append
+
+    @functools.wraps(append)        # it is the list's own append to whoever names the job it is handed as
+    def append_as_the_ledger_would(event):
+        if event.timestamp.tzinfo is not None:
+            event = dataclasses.replace(event, timestamp=event.timestamp.astimezone().replace(tzinfo=None))
+        append(event)
+
+    events.append = append_as_the_ledger_would
+
+
 def book_trader(positions: dict, *, quotes: Optional[Quotes] = None, portfolio_value: float = 250_000.0,
                 journal_dir=None):
     """The review harness's real Trader over a book of several instruments.
@@ -779,7 +805,12 @@ def book_trader(positions: dict, *, quotes: Optional[Quotes] = None, portfolio_v
     flat). Returns the trader with ``trader.lock`` (a ``LockLedger``),
     ``trader.quotes`` and ``trader.sent`` - ``(action, quantity, conId, when)``
     for every order the fake broker received, ``when`` on the running loop's
-    clock.
+    clock - and ``trader.sent_for``: for each of those orders, the placement
+    it was sent for (what ``named`` started, in whichever of its tasks the
+    order left). When the SAME order is asked for twice, that is the only way
+    to say which request an order at the broker belongs to: by the clock, an
+    order that request 1 sends when its hour is up and request 2 is asked for
+    in the same instant would be request 2's, sent at once.
 
     With ``journal_dir`` the trader is the harness's COORDINATED one: a durable
     intent / reservation journal (the real SQLite sidecar) in that directory,
@@ -795,6 +826,7 @@ def book_trader(positions: dict, *, quotes: Optional[Quotes] = None, portfolio_v
         trader.gather_risk_inputs = lambda: RiskInputs(
             open_order_count=0, daily_pnl=0, daily_pnl_evaluable=True,
             portfolio_value=portfolio_value, portfolio_value_evaluable=True)
+    _date_rows_as_the_ledger_does(trader.event_store)
     # Trader.__init__ sets this; the review fixture builds with object.__new__,
     # and a direct-path refusal reads it (trader_exception).
     trader.startup_time = dt.datetime(2026, 12, 8, 14, 0)
@@ -818,12 +850,14 @@ def book_trader(positions: dict, *, quotes: Optional[Quotes] = None, portfolio_v
     trader.lock = LockLedger()
     trader._order_lock = trader.lock
     trader.sent = []
+    trader.sent_for = []
     received = trader.client.subscribe_place_order.side_effect
 
     async def place(contract, order):
         observable = await received(contract, order)
         trader.sent.append((str(order.action), float(order.totalQuantity), contract.conId,
                             asyncio.get_running_loop().time()))
+        trader.sent_for.append(_PLACEMENT.get())
         return observable
 
     trader.client.subscribe_place_order.side_effect = place

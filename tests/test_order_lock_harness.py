@@ -22,7 +22,15 @@ was found by applying a plausible fix and watching a test say the wrong thing:
   reported sent at 3600 s);
 * more jobs can be waiting out a virtual wait at once than a default pool has
   threads (thirty orders in one hold, each of whose reads a deadline gave up
-  on, brought a correct cure to a standstill for thirty real seconds).
+  on, brought a correct cure to a standstill for thirty real seconds);
+* an order at the broker is filed under the placement it was SENT FOR, not
+  under whichever request the clock makes it look like (the order that the
+  first of two requests for the same order sends when its hour is up, in the
+  instant the second is asked for, read as the second's, sent at once);
+* the events of the book are dated in ONE clock, as the ledger dates them
+  (after the first order that was replaced by another, the list the review
+  harness keeps could no longer be read, and every later open was refused
+  for that - whatever its history said).
 
 And ``LaterClocks``, which a statement about an order LATER in an outage rests
 on: the clocks it moves are the ones code could ask - however that code got
@@ -209,6 +217,78 @@ def test_a_hold_is_filed_under_the_placement_whichever_of_its_tasks_takes_the_lo
         assert loop.time() == 4.0                               # the first holds it 0 to 2, the second 2 to 4
         assert (lock.waited_for('first'), lock.held_for('first')) == (0.0, 2.0)
         assert (lock.waited_for('second'), lock.held_for('second')) == (1.5, 2.0)
+
+    run_on_virtual_clock(main)
+
+
+def test_an_order_at_the_broker_is_filed_under_the_placement_it_was_sent_for():
+    """Two requests for the SAME order, and a third the first one left behind.
+    By the clock alone the order that the first request sends when its hour is
+    up, in the instant the second is asked for, is the second's and was sent
+    at once. ``sent_for`` says whose it is - also when it leaves in a task
+    that the placement started and no longer waits for."""
+    from order_lock_harness import LONG, SHORT, UNHELD, book_trader, close_trader
+
+    async def main(loop):
+        trader = book_trader({LONG: 100, SHORT: -40, UNHELD: 0})
+
+        def cover():
+            return trader.place_expressive_order(SHORT, 'BUY', 12, {'order_type': 'MARKET'})
+
+        async def late(seconds):
+            await asyncio.sleep(seconds)
+            return await cover()
+
+        async def answers_and_lets_the_order_go_on():
+            asyncio.ensure_future(late(1_800.0))
+            return 'answered'
+
+        try:
+            first = named('request 1', late(3_600.0))
+            await asyncio.sleep(3_600.0)
+            second = named('request 2', cover())
+            assert (await first).is_success() and (await second).is_success()
+            assert await named('request 3', answers_and_lets_the_order_go_on()) == 'answered'
+            await placements_over()
+            assert trader.sent == [('BUY', 12.0, SHORT.conId, 3_600.0)] * 2 + [('BUY', 12.0, SHORT.conId, 5_400.0)]
+            assert sorted(trader.sent_for[:2]) == ['request 1', 'request 2'] and trader.sent_for[2] == 'request 3'
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('ledger', ['the list the review harness keeps', 'the event store on a file'])
+def test_an_open_that_follows_a_replaced_order_is_judged_on_its_history_whichever_store_keeps_it(tmp_path, ledger):
+    """A sale through the long, asked for twice. The second one's reduction
+    replaces the working orders of the first, and the lifecycle tracker dates
+    their cancellation in UTC - beside submissions the executioner dated on
+    the wall. The ledger keeps both in one clock. The list kept them as they
+    came, could no longer be read ("can't compare offset-naive and
+    offset-aware datetimes"), and refused the second opening half - and every
+    open after it - for that."""
+    from order_lock_harness import LONG, SHORT, UNHELD, book_trader, close_trader, storage_trader
+    from trader.data.event_store import EventType
+
+    async def main(loop):
+        book = {LONG: 100, SHORT: -40, UNHELD: 0}
+        trader = (book_trader(book, journal_dir=tmp_path) if ledger == 'the list the review harness keeps'
+                  else storage_trader(tmp_path, book))
+        try:
+            for request in (1, 2):
+                whole = await named(f'request {request}', trader.place_expressive_order(
+                    LONG, 'SELL', 130, {'order_type': 'MARKET'}))
+                assert whole.is_success(), f'request {request}: {whole.error}'
+            assert [order[:3] for order in trader.sent] == [('SELL', 100.0, LONG.conId), ('SELL', 30.0, LONG.conId)] * 2
+            kept = trader.event_store.query_since(dt.datetime(2026, 1, 1))
+            assert sum(1 for event in kept if event.event_type == EventType.ORDER_CANCELLED) == 2, (
+                'the second request replaced nothing: there is no cancellation among the rows, and nothing is shown')
+            assert all(event.timestamp.tzinfo is None for event in kept), 'a row is not in the ledger\'s clock'
+            first, last = min(event.timestamp for event in kept), max(event.timestamp for event in kept)
+            assert (last - first).total_seconds() < _A_MOMENT, (
+                f'rows written within a moment of each other are dated {last - first} apart: two clocks')
+        finally:
+            close_trader(trader)
 
     run_on_virtual_clock(main)
 
