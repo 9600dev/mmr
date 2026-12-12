@@ -190,10 +190,6 @@ def test_a_stream_made_through_the_publishers_door_is_asked_for_again(wire):
     assert _stream_requests(session)[2:] == [AAPL.conId, BHP.conId]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-103: a stream request the library refuses is still written to the list the recovery loop '
-    're-requests (it is recorded BEFORE reqMktData is called), so the next recovery pass opens a stream '
-    'nobody has.'))
 def test_a_stream_request_that_was_refused_is_not_asked_for_by_the_recovery_loop(wire):
     client = wire.wrapper()
     with pytest.raises(ConnectionError):

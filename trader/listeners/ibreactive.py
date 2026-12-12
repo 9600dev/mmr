@@ -345,8 +345,11 @@ class IBAIORx():
         # data is lost. See _md_retry_action for the tri-state decision.
         self._md_lost_at: Optional[float] = None
         # Contracts with a STREAMING market-data request (snapshot=False),
-        # recorded where the request is made. What the 10197 recovery loop
-        # re-requests — see _resubscribe_market_data.
+        # recorded where the request is made, once it has returned (a request
+        # the library refused made no stream). What the 10197 recovery loop
+        # re-requests — see _resubscribe_market_data. Never cleared at a
+        # reconnect: an entry is a stream requested on this connection or an
+        # earlier one.
         self._streaming_contracts: Dict[int, Contract] = {}
         # Called with (code, message) for every "farm connection is OK"
         # message, which error_subject deliberately does not carry.
@@ -759,8 +762,14 @@ class IBAIORx():
         # and starts the subscription
 
         reqId = self.ib.client._reqIdSeq
-        if not one_time_snapshot:
-            self._streaming_contracts[hash(contract)] = contract
+        # The key is taken BEFORE the request, where it always was: an
+        # unqualified contract (no conId) has no hash and is refused here,
+        # with nothing requested. The record is written once the request has
+        # RETURNED: one the library refuses (ConnectionError 'Not connected'
+        # on a closed socket) made no stream, and the 10197 recovery pass asks
+        # IB for everything on this list - written first, a refused request
+        # stayed on it for good (BUG-103).
+        stream_key = None if one_time_snapshot else hash(contract)
         self._contracts_source.call_event_subscriber_sync(
             lambda: self.ib.reqMktData(
                 contract=contract,
@@ -770,6 +779,8 @@ class IBAIORx():
             ),
             asend_result=False
         )
+        if stream_key is not None:
+            self._streaming_contracts[stream_key] = contract
 
         if delayed:
             self.ib.reqMarketDataType(1)
@@ -819,8 +830,10 @@ class IBAIORx():
         # reqMktData immediately returns with an empty ticker
         # and starts the subscription
         reqId = self.ib.client._reqIdSeq
-        if not one_time_snapshot:
-            self._streaming_contracts[hash(contract)] = contract
+        # Key before the request, record after it has returned: see
+        # subscribe_contract_direct. A one-time snapshot is no stream and has
+        # no key (its contract may be unqualified, which has no hash).
+        stream_key = None if one_time_snapshot else hash(contract)
         result = self._contracts_source.call_event_subscriber_sync(
             lambda: self.ib.reqMktData(
                 contract=contract,
@@ -830,6 +843,8 @@ class IBAIORx():
             ),
             asend_result=False
         )
+        if stream_key is not None:
+            self._streaming_contracts[stream_key] = contract
 
         if delayed:
             self.ib.reqMarketDataType(1)
