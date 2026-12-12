@@ -75,6 +75,7 @@ from catalogue_harness import (
     near_texts, proper_prefixes, proper_suffixes, quiet_logs, run_cli, sdk_for, sixteen_characters, stored,
     stored_ids, venues_of,
 )
+from trader.common.reactivex import SuccessFail
 from trader.data import universe as universe_module
 from trader.data.data_access import SecurityDefinition
 from trader.data.proposal_store import ProposalStore
@@ -1559,6 +1560,133 @@ def test_the_contract_of_a_held_position_is_not_used_for_seven_of_its_eight_char
     typed_beside_the_one_held_position(db, listings(SCHW, SCHW_PRD, SCHW_PRJ), held, typed, meant)
 
 
+class ProtectingService(Service):
+    """The harness's service with the one more RPC a protective order goes out through; the
+    contract it is handed is recorded beside the orders."""
+
+    def place_standalone_order(self, **kwargs):
+        self.orders.append(kwargs)
+        return SuccessFail.success(obj=None)
+
+
+@pytest.mark.parametrize('held,typed,meant', [
+    (BAE_SYSTEMS, 'BA', BOEING), (BOEING, 'BA.', BAE_SYSTEMS), (ROGERS_B, 'RCI', ROGERS_NYSE), (BT_GROUP, 'BT', None),
+    (BRK_B, 'BRK', None), (GOOGL, 'GOOG', GOOG), (SCHW_PRD, 'SCHW PR', None), (SCHW_PRD, 'SCHW PRJ', SCHW_PRJ)],
+    ids=['BA beside a held BA.', 'BA. beside a held BA', 'RCI beside a held RCI.B', 'BT beside a held BT.A',
+         'BRK beside a held BRK B', 'GOOG beside a held GOOGL', 'SCHW PR beside a held SCHW PRD',
+         'SCHW PRJ beside a held SCHW PRD'])
+def test_a_protective_order_is_not_placed_on_the_held_position_a_text_is_only_near(db, held, typed, meant):
+    """A stop is the order that must find the RIGHT holding: ``place_protective_order`` (`mmr
+    protect`) looks the text up in the same memory of held positions before anything else. One
+    position is held and remembered and the catalogue is empty. A stop typed for `BA` beside a
+    held `BA.` is handed Boeing's contract, from IB - never BAE Systems' remembered one, which
+    would put a stop on the wrong company's shares; and the same for `BA.` beside a held `BA`,
+    the first word of a held class share, four of a held ticker's five characters, seven of
+    eight, and the other series. Where IB lists no such ticker the stop is not sent and the
+    answer says it never was. The held ticker, typed whole, gets its stop on the remembered
+    contract."""
+    service = ProtectingService(accessor_for(db), ib=listings(
+        BOEING, BAE_SYSTEMS, BT_GROUP, ROGERS_B, ROGERS_NYSE, BRK_A, BRK_B, GOOGL, GOOG, SCHW, SCHW_PRD, SCHW_PRJ))
+    sdk = sdk_for(service)
+    holding = Contract(conId=held['con_id'], symbol=held['symbol'], secType='STK', exchange=held['primary'],
+                       currency=held['currency'])                  # as IB reports a holding: on its listing exchange
+    sdk._contract_map[held['symbol']] = sdk._to_contract(holding)   # what portfolio() keeps for the row
+    result = sdk.place_protective_order(typed, 'SELL', quantity=140, order_type='STP', aux_price=37.25)
+    if meant is None:
+        assert service.orders == [], f'a stop typed for {typed} went out for the held conId {service.sent_conids()}'
+        assert not result.is_success() and result.not_submitted and f'Could not resolve symbol {typed}' in result.error
+    else:
+        assert [(order['contract'].conId, order['contract'].symbol, order['order_type'], order['aux_price'])
+                for order in service.orders] == [(meant['con_id'], typed, 'STP', 37.25)], (
+            f'a stop typed for {typed} beside a held {held["symbol"]} went out for {service.sent_conids()}')
+        assert result.is_success()
+    assert set(service.asked_of_ib()) == {(typed, 'STK', '', '')}
+    asked_the_catalogue = len(service.local_questions)
+    whole = sdk.place_protective_order(held['symbol'], 'SELL', quantity=25, order_type='STP', aux_price=37.25)
+    assert whole.is_success()
+    assert (service.orders[-1]['contract'].conId, service.orders[-1]['contract'].symbol,
+            service.orders[-1]['quantity']) == (held['con_id'], held['symbol'], 25)
+    assert len(service.local_questions) == asked_the_catalogue and set(service.asked_of_ib()) == {
+        (typed, 'STK', '', '')}, 'the held ticker was resolved again instead of protected on its remembered contract'
+
+
+class HoldingService(ProtectingService):
+    """... and with the three RPCs `close` reads the held positions through: the account holds
+    what it is constructed with, as IB reports a holding - on its listing exchange."""
+
+    def __init__(self, accessor, ib=None, held=()):
+        super().__init__(accessor, ib)
+        self.held = [(Contract(conId=spec['con_id'], symbol=spec['symbol'], secType='STK', exchange=spec['primary'],
+                               currency=spec['currency']), quantity) for spec, quantity in held]
+
+    def get_portfolio_summary(self):
+        return [(contract, quantity, 71.25, quantity * 71.25, 69.8, 1.45 * quantity, 0.0, 'DU1234567', 12.5)
+                for contract, quantity in self.held]
+
+    def get_positions(self):
+        return [('DU1234567', contract, quantity, 69.8) for contract, quantity in self.held]
+
+    def list_strategy_holdings(self, conid=None):
+        return []                                                  # no strategy attributes the holding to itself
+
+
+@pytest.mark.parametrize('held,typed', [
+    (BAE_SYSTEMS, 'BA'), (BOEING, 'BA.'), (ROGERS_B, 'RCI'), (BT_GROUP, 'BT'), (BRK_B, 'BRK'), (GOOGL, 'GOOG'),
+    (JPM_PRC, 'JPM'), (SCHW_PRD, 'SCHW PR')],
+    ids=['BA beside a held BA.', 'BA. beside a held BA', 'RCI beside a held RCI.B', 'BT beside a held BT.A',
+         'BRK beside a held BRK B', 'GOOG beside a held GOOGL', 'JPM beside a held JPM PRC',
+         'SCHW PR beside a held SCHW PRD'])
+def test_close_of_a_text_that_is_only_near_a_held_ticker_closes_nothing(db, capsys, held, typed):
+    """`close` sells what is HELD, at market, and names the holding by its ticker. 140 shares of
+    one instrument and 25 of AMD are held. Typed with a text that is only near the held ticker -
+    the text before its dot, the same text with a dot, the first word of a class share or of a
+    preferred, four of its five characters, seven of its eight - neither ``close_position`` nor
+    `mmr close TEXT --yes` finds an open position, and nothing reaches the order RPC: not a sale
+    of the neighbour's 140 shares. Nothing is asked of the catalogue or of IB about it. The held
+    ticker, typed whole, is closed: one market SELL of all 140 on the held contract."""
+    service = HoldingService(accessor_for(db), ib=listings(BOEING, BAE_SYSTEMS, ROGERS_NYSE, GOOG, JPM, SCHW),
+                             held=[(held, 140.0), (AMD, 25.0)])
+    sdk = sdk_for(service)
+    result = sdk.close_position(typed)
+    assert service.orders == [], (f'close_position({typed!r}) beside a held {held["symbol"]} sold '
+                                  f'{[(order["contract"].symbol, order["quantity"]) for order in service.orders]}')
+    assert not result.is_success() and result.error == f'No position for {typed}'
+    out = run_cli(sdk, capsys, 'close', typed, '--yes')
+    assert service.orders == [], (f'`mmr close {typed} --yes` beside a held {held["symbol"]} sold '
+                                  f'{[(order["contract"].symbol, order["quantity"]) for order in service.orders]}')
+    assert f'{typed}: no open position' in out, out
+    assert service.ib_requests == [] and service.local_questions == []
+    run_cli(sdk, capsys, 'close', held['symbol'], '--yes')
+    assert [(order['contract'].conId, order['contract'].symbol, order['action'], order['quantity'],
+             order['market_order']) for order in service.orders] == [(held['con_id'], held['symbol'], 'SELL', 140.0, True)]
+    assert service.ib_requests == [] and service.local_questions == []
+
+
+@pytest.mark.parametrize('held,typed', [
+    (BAE_SYSTEMS, 'BA'), (BOEING, 'BA.'), (ROGERS_B, 'RCI'), (BRK_B, 'BRK'), (GOOGL, 'GOOG'), (SCHW_PRD, 'SCHW PR')],
+    ids=['BA beside a held BA.', 'BA. beside a held BA', 'RCI beside a held RCI.B', 'BRK beside a held BRK B',
+         'GOOG beside a held GOOGL', 'SCHW PR beside a held SCHW PRD'])
+def test_protect_of_a_text_that_is_only_near_a_held_ticker_places_nothing(db, capsys, held, typed):
+    """`mmr protect TEXT --stop P` sizes its stop from the holding the text names, and names it by
+    its WHOLE ticker as `close` does. 140 shares of one instrument (marked 71.25) and 25 of AMD
+    are held: typed with a text that is only near the held ticker, the command finds no open
+    position and places nothing - not a stop for 140 shares of the neighbour. Typed whole, it
+    places one SELL stop for all 140 at the price given, on the held contract."""
+    service = HoldingService(accessor_for(db), ib=listings(BOEING, BAE_SYSTEMS, ROGERS_NYSE, GOOG, SCHW),
+                             held=[(held, 140.0), (AMD, 25.0)])
+    sdk = sdk_for(service)
+    out = run_cli(sdk, capsys, 'protect', typed, '--stop', '64.5')
+    assert service.orders == [], (f'`mmr protect {typed} --stop 64.5` beside a held {held["symbol"]} placed '
+                                  f'{[(order["contract"].symbol, order["quantity"]) for order in service.orders]}')
+    assert f'{typed}: no open position found' in out, out
+    assert service.ib_requests == [] and service.local_questions == []
+    run_cli(sdk, capsys, 'protect', held['symbol'], '--stop', '64.5')
+    assert [(order['contract'].conId, order['contract'].symbol, order['action'], order['quantity'],
+             order['order_type'], order['aux_price']) for order in service.orders] == [
+        (held['con_id'], held['symbol'], 'SELL', 140.0, 'STP', 64.5)]
+    assert service.ib_requests == [] and service.local_questions == []
+
+
 @pytest.fixture
 def dotted_stack(db, monkeypatch):
     """`BA.` (BAE Systems), `BT.A` (BT Group), `RCI.B` (Rogers, class B) and AMD in `watch`. IB
@@ -2781,6 +2909,48 @@ def test_no_part_of_a_ticker_with_a_mark_in_it_is_resolved_or_ordered_as_that_ti
                 asked['a part'] += 1
                 asked['before the mark'] += part in (before_the_dot(ticker), 'BF')
     assert asked['before the mark'] == len(DOTTED) + len(MARKED_TICKERS) and asked['a part'] >= 75, asked
+
+
+def test_no_part_of_a_held_ticker_is_traded_from_its_remembered_contract(db):
+    """The SDK's memory of held positions, swept. It is asked before the catalogue, so nothing a
+    catalogue sweep finds reaches it. For EVERY ticker of the near pool, every dotted and every
+    marked ticker and every ticker of the long pool - held and remembered, alone, with the
+    catalogue empty and IB listing nothing - `buy PART` for every proper part of it is refused,
+    IB is asked for the part as typed, and nothing reaches the order RPC. (Of a long ticker,
+    every beginning and every end; of a dotted one, every part without a dot.) No part of a
+    held ticker - its first word, the text before its dot or any other mark, fifteen of its
+    sixteen characters - is traded from the remembered contract; the whole ticker, typed last,
+    is, and neither the catalogue nor IB is asked about it. Nothing is drawn."""
+    accessor = accessor_for(db)
+    accessor.library = MemoryStore({})
+    held_tickers = list(NEAR_TICKERS) + [spec['symbol'] for spec in DOTTED] + list(MARKED_TICKERS) + list(LONG_TICKERS)
+    asked = collections.Counter()
+    with quiet_logs():                                             # the service logs every question it is put
+        for index, ticker in enumerate(held_tickers):
+            service = Service(accessor)                            # an IB that lists nothing
+            sdk = sdk_for(service)
+            holding = Contract(conId=61000007 + 104729 * index, symbol=ticker, secType='STK', exchange='NYSE',
+                               currency='USD')
+            sdk._contract_map[ticker] = sdk._to_contract(holding)   # what portfolio() keeps for the row
+            parts = (proper_prefixes(ticker) + proper_suffixes(ticker) if ticker in LONG_TICKERS
+                     else [part for part in near_parts(ticker) if '.' not in part])
+            for part in parts:
+                refusal = refused(lambda: sdk.buy(part, quantity=140, market=True))
+                assert service.orders == [], (f'`buy {part}` beside a held {ticker!r} was traded from the remembered '
+                                              f'contract: an order for conId {service.sent_conids()}')
+                assert refusal == f'Could not resolve symbol: {part}'
+                asked['a part'] += 1
+                asked['seven or more characters it starts with'] += part in proper_prefixes(ticker, at_least=7)
+                asked['a first word, or the text before a mark'] += part in (
+                    first_word(ticker), before_the_dot(ticker)) or (ticker in MARKED_TICKERS and part == 'BF')
+            assert set(service.asked_of_ib()) == {(part, 'STK', '', '') for part in parts}
+            asked_the_catalogue = len(service.local_questions)
+            sdk.sell(ticker, quantity=25, market=True)
+            assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+                (holding.conId, ticker)]
+            assert len(service.local_questions) == asked_the_catalogue, f'the held {ticker!r} was resolved again'
+    assert asked['a part'] >= 480 and asked['seven or more characters it starts with'] >= 60, asked
+    assert asked['a first word, or the text before a mark'] == 3 + len(DOTTED) + len(MARKED_TICKERS) + 6, asked
 
 
 def test_for_all_tickers_of_up_to_sixteen_characters_no_proper_part_names_the_row(db):
