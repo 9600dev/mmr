@@ -2703,6 +2703,89 @@ async def test_a_spec_that_equals_the_approved_one_and_cannot_be_placed_does_not
     assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')], _sent(trader)
 
 
+# The same defect from the side of a field the proposal does not NAME. The match asks for the
+# contract's currency only when the proposal names one, and for its venue fields only when it
+# names a venue; what the request carries there otherwise is never looked at. So a contract whose
+# currency is ``Decimal('sNaN')``, a list or nothing at all - each of which the wire delivers -
+# passes the match for a proposal that names no currency, and the same holds for its listing
+# exchange. The placement path then reads the field: it raises on the signalling NaN, has no FX
+# rate for a "currency" that is not one, and the approval's intent stays claimed under THAT
+# payload. A list as the listing exchange is not even refused: the order is handed to the broker
+# with it.
+#
+# (The invariant of record used to DEMAND that such a request be authorised - "it is yes only
+# where the value sits in a field nothing asks for" - so the one repair that closes this face in
+# the match itself, asking that those fields are text, failed the spec. It no longer does.)
+_NOT_TEXT_WHERE_NOTHING_IS_ASKED = [
+    # what is sent,                                               the row,              the contract
+    ('a signalling NaN as the currency, no currency named',        dict(currency=''),   dict(currency=Decimal('sNaN'))),
+    ('a signalling NaN as the listing exchange, no venue named',   dict(exchange=''),   dict(primaryExchange=Decimal('sNaN'))),
+    ('a list as the currency, no currency named',                  dict(currency=''),   dict(currency=['USD'])),
+    ('no currency at all, no currency named',                      dict(currency=''),   dict(currency=None)),
+    ('a number as the currency, no currency named',                dict(currency=''),   dict(currency=840)),
+    ('a list as the listing exchange, no venue named',             dict(exchange=''),   dict(primaryExchange=['NASDAQ'])),
+]
+_NOT_TEXT_IDS = [case[0] for case in _NOT_TEXT_WHERE_NOTHING_IS_ASKED]
+
+
+@pytest.mark.parametrize('label,proposal_over,contract_over', _NOT_TEXT_WHERE_NOTHING_IS_ASKED, ids=_NOT_TEXT_IDS)
+def test_a_field_that_is_not_text_crosses_the_wire_and_passes_the_match_when_the_proposal_does_not_name_it(
+        label, proposal_over, contract_over):
+    """The precondition of the defect below, stated where it can fail on its own - and the control:
+    the same contract is refused by a proposal that DOES name the field."""
+    (field, value), = contract_over.items()
+    proposal = _proposal(metadata={'con_id': 100}, **proposal_over)
+    delivered = _over_the_wire(_wire(1, proposal, contract=_audit(**contract_over)))
+    assert type(delivered['contract']) is Contract
+    assert _described(getattr(delivered['contract'], field)) == _described(value)
+
+    arguments = {name: argument for name, argument in delivered.items() if name != 'proposal_id'}
+    unnamed = dataclasses.replace(proposal, status='APPROVED', id=1)
+    compared = authorization.compare(unnamed, 1, **arguments)
+    assert _off(compared.agreement) == [] and compared.could_not_verify is None
+    assert authorization.sized_as_approved(compared, None)
+
+    # Named, the field is asked for and cannot answer. (The venue named here is the ROUTE the contract
+    # does state, SMART: both venue fields are read, and the one that cannot be read refuses.)
+    hint = 'currency' if field == 'currency' else 'exchange'
+    named = dataclasses.replace(unnamed, **{hint: 'USD' if hint == 'currency' else 'SMART'})
+    assert _off(authorization.compare(named, 1, **arguments).agreement) == [hint]
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'WP-04 finding 3 (not in the gap register), from the side of a field the proposal does not name: a '
+    'contract whose currency or listing exchange is not text - Decimal("sNaN"), a list, None, a number, as '
+    'the wire delivers them - passes the match of a proposal that names no currency / no venue; the '
+    'placement path then fails on the field ("[InvalidOperation]", "no price available to value the '
+    'position") and the approval\'s intent stays claimed under that payload, so the approved order itself '
+    'is answered "intent ID reused with a different account or payload" and is never sent - or, for a '
+    'list as the listing exchange, the order is handed to the broker with it'))
+@pytest.mark.asyncio
+@pytest.mark.parametrize('label,proposal_over,contract_over', _NOT_TEXT_WHERE_NOTHING_IS_ASKED, ids=_NOT_TEXT_IDS)
+async def test_a_field_that_is_not_text_where_the_proposal_asks_nothing_does_not_spend_the_approval(
+        trader, label, proposal_over, contract_over):
+    """One approval, one order - the approved one, and a request that produced none has not used it up.
+
+    Whichever way it is repaired - the match asks that a contract's currency
+    and venue fields are text, or a failure before any broker interaction
+    leaves the key usable - the approved order still goes out, once, and
+    what the broker is handed is a contract: its currency and its venues are
+    text.
+    """
+    proposal = _proposal(metadata={'con_id': 100}, **proposal_over)
+    pid = _store(trader, proposal)
+    api = TraderServiceApi(trader)
+    try:
+        await api.place_expressive_order(**_over_the_wire(_wire(pid, proposal, contract=_audit(**contract_over))))
+    except Exception:
+        pass                    # a request that died on the way has placed nothing either
+    await api.place_expressive_order(**_wire(pid, proposal))
+    assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')], _sent(trader)
+    handed_to_the_broker = trader.placed[0].contract
+    assert [type(getattr(handed_to_the_broker, field)) for field in ('currency', 'exchange', 'primaryExchange')] == [
+        str, str, str], handed_to_the_broker
+
+
 # --------------------------------------------------------------------------- 5. the pure module
 # What the handler asks of trader.trading.proposal_authorization, checked where
 # the wire cannot reach: which flag each difference turns off, and that a
@@ -2925,7 +3008,8 @@ def test_a_signalling_nan_turns_off_its_own_flag_with_or_without_an_earlier_diff
 def test_a_hint_field_that_cannot_be_read_does_not_satisfy_the_hint(field, row_fields):
     contract = _contract(**{field: _Unreadable(KeyError)})
     assert _off(_compared(_exact_case(**row_fields)[0], contract=contract).agreement) == [field]
-    # ... and is not looked at when the row names no such hint
+    # ... and is not looked at when the row names no such hint. TODAY's rule, not an invariant: see
+    # test_today_a_field_the_row_does_not_ask_for_may_hold_anything_at_all, and change this line with it.
     assert _off(_compared(contract=contract).agreement) == []
 
 
@@ -2973,6 +3057,65 @@ def test_with_no_venue_named_a_venue_field_may_be_missing():
     assert _off(_compared(contract=_UnreadableListing()).agreement) == []
 
 
+# What can stand in a field of a real contract and is not text. The signalling NaN, the list, None
+# and the number are delivered by the wire; the last stands for whatever else cannot be read.
+_NOT_TEXT = {
+    'a signalling NaN': lambda: Decimal('sNaN'),
+    'a list': lambda: ['USD'],
+    'None': lambda: None,
+    'a number': lambda: 840,
+    'a mapping': lambda: {'currency': 'USD'},
+    'a value that raises when it is read': lambda: _Unreadable(KeyError),
+}
+_UNASKED_FIELDS = ('currency', 'exchange', 'primaryExchange')
+_NOT_TEXT_IN_A_FIELD = [(field, what) for field in _UNASKED_FIELDS for what in _NOT_TEXT]
+
+
+@pytest.mark.parametrize('field,what', _NOT_TEXT_IN_A_FIELD,
+                         ids=[f'{what} as the {field}' for field, what in _NOT_TEXT_IN_A_FIELD])
+def test_today_a_field_the_row_does_not_ask_for_may_hold_anything_at_all(field, what):
+    """TODAY's rule, and not an invariant: the currency of a contract is compared only when the
+    row names one, its venue fields only when the row names a venue - and what is not compared
+    is not looked at, so it need not be a currency or a venue, or text, or readable.
+
+    The request is then not the approved order: the placement path cannot place it, and the
+    approval is spent on it ('WP-04 finding 3', the strict xfail
+    ``test_a_field_that_is_not_text_where_the_proposal_asks_nothing_does_not_spend_the_approval``).
+    A fix that makes the match ask that these fields are text turns every row of this test into
+    a refusal; the invariant of record (tests/invariants/test_proposal_authorization.py) says
+    nothing either way, so that fix is free to be made.
+    """
+    contract = _contract(**{field: _NOT_TEXT[what]()})
+    compared = _compared(contract=contract)                 # the row of _exact_case names no currency, no venue
+    assert _off(compared.agreement) == [] and compared.could_not_verify is None
+    assert authorization.sized_as_approved(compared, None) is True
+    assert authorization.proposal_authorizes(compared.agreement, True, False) is True
+
+
+@pytest.mark.parametrize('what', sorted(_NOT_TEXT))
+def test_a_currency_that_is_not_text_is_not_the_currency_the_row_names(what):
+    """The invariant beside today's rule: NAMED, the currency is asked for, and nothing that is
+    not that currency answers for it - whatever it is, and without an exception."""
+    compared = _compared(_exact_case(currency='USD')[0], contract=_contract(currency=_NOT_TEXT[what]()))
+    assert _off(compared.agreement) == ['currency']
+    assert authorization.sized_as_approved(compared, None) is False
+
+
+_CANNOT_STAND_BESIDE_A_VENUE = ('a signalling NaN', 'a list', 'a mapping', 'a value that raises when it is read')
+
+
+@pytest.mark.parametrize('field,other', [('exchange', 'NASDAQ'), ('primaryExchange', 'SMART')],
+                         ids=['the route', 'the listing exchange'])
+@pytest.mark.parametrize('what', _CANNOT_STAND_BESIDE_A_VENUE)
+def test_a_venue_field_that_cannot_be_read_refuses_although_the_other_names_the_venue(what, field, other):
+    """NAMED, the venue is asked of both venue fields together. The row names the venue the
+    READABLE field states; the other field cannot be read beside it, and that is a refusal."""
+    assert getattr(_contract(), 'primaryExchange' if field == 'exchange' else 'exchange') == other
+    compared = _compared(_exact_case(exchange=other)[0], contract=_contract(**{field: _NOT_TEXT[what]()}))
+    assert _off(compared.agreement) == ['exchange']
+    assert authorization.sized_as_approved(compared, None) is False
+
+
 def test_a_row_without_an_execution_spec_agrees_with_no_request():
     """Not a row the store returns; the condition cannot be evaluated, and that is a no."""
     row = _exact_case()[0]
@@ -2996,7 +3139,8 @@ def test_an_unhashable_route_names_no_venue():
     row = _exact_case(exchange='NASDAQ')[0]
     compared = _compared(row, contract=_contract(exchange=['NASDAQ'], primaryExchange='NASDAQ'))
     assert _off(compared.agreement) == ['exchange']
-    # with no venue named the route is not looked at
+    # with no venue named the route is not looked at (TODAY's rule, not an invariant: see
+    # test_today_a_field_the_row_does_not_ask_for_may_hold_anything_at_all)
     assert _off(_compared(contract=_contract(exchange=['NASDAQ'])).agreement) == []
 
 
