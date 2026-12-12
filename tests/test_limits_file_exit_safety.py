@@ -30,6 +30,9 @@ WHAT IS STATED
       the strict one, in every start - the limits do decide something.
     * A position-crossing order: its reduction is the same order under either file; only its
       opening remainder follows the limits.
+    * The same where the service's file is named by a name that begins with ``~`` and that no
+      shell expanded (a file below a directory literally called ``~``; found in review):
+      the limits in force are that file's, an opening follows them, an exit does not.
 
 HOW
 
@@ -42,7 +45,7 @@ import pytest
 import trader.trader_service as trader_service
 from limits_file_harness import (
     CONFIG_FLAG, EXITS, FLIPS, LOOSE, MSFT, NVDA, OPENS, REFUSED_BY_THE_TIGHT_FILE, STANDARD, STARTS, TIGHT,
-    Broker, drive, instrument, on_the_wire, said,
+    TILDE_STARTS, Broker, drive, instrument, on_the_wire, said,
 )
 from trader_connect_harness import Stage
 
@@ -159,6 +162,49 @@ class TestInTheStateThatNewlyRefusesOpenings:
             assert stage.gateway.cancelled == []
         finally:
             stage.close()
+
+
+class TestAStartByANameThatBeginsWithATilde:
+    """The service's file is named by a name that begins with ``~`` and that no shell
+    expanded: a file below a directory literally called ``~``. ``Container.resolve()``
+    expands such a name on its way to the Trader, and with the limits read from what the
+    Trader was handed they came from another file - here one that states the OTHER limit -
+    where the Container and the limits loader open the name as it is written (found in
+    review). In such a start too: the gate holds the limits of the file the service was
+    started with, the strict file refuses every opening order and the loose one lets it
+    through, and every exit is the order it is in the reference start, with the same cancels
+    beside it, under either file."""
+
+    FILES = [pytest.param(LOOSE, id='loose limits'), pytest.param(TIGHT, id='strict limits')]
+
+    @pytest.mark.parametrize('in_force', FILES)
+    @pytest.mark.parametrize('started', TILDE_STARTS)
+    def test_the_gate_holds_the_limits_of_the_named_file(self, driven, started, in_force):
+        assert driven('exit', 'a plain close', started, in_force).limit_in_force == in_force
+
+    @pytest.mark.parametrize('in_force', FILES)
+    @pytest.mark.parametrize('name', list(OPENS))
+    @pytest.mark.parametrize('started', TILDE_STARTS)
+    def test_an_opening_order_is_judged_by_the_named_file(self, driven, started, name, in_force):
+        order, got = OPENS[name], driven('open', name, started, in_force)
+        assert got.previews >= 1 and got.cancelled == []
+        if in_force == TIGHT:
+            assert got.answer['success'] is False and REFUSED_BY_THE_TIGHT_FILE in got.answer['error'], got.answer
+            assert got.placed == []
+        else:
+            assert got.answer['success'] is True and got.orders() == [order.reaches], got.answer
+
+    @pytest.mark.parametrize('in_force', FILES)
+    @pytest.mark.parametrize('name', list(EXITS))
+    @pytest.mark.parametrize('started', TILDE_STARTS)
+    def test_an_exit_is_the_same_order_with_the_same_cancels_beside_it(self, driven, started, name, in_force):
+        order, got, reference = EXITS[name], driven('exit', name, started, in_force), driven('exit', name, *REFERENCE)
+        if order.reaches is None:               # held today: held the same way
+            assert got.placed == [] and got.cancelled == [] and 'DEFERRED' in got.answer['error']
+        else:
+            assert got.answer['success'] is True and got.orders() == [order.reaches], got.answer
+        assert got.previews == 0
+        assert (got.placed, got.cancelled, got.answer) == (reference.placed, reference.cancelled, reference.answer)
 
 
 class TestAnOpeningOrderIsJudgedByTheFileTheServiceWasStartedWith:

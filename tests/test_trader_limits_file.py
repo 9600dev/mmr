@@ -22,9 +22,22 @@ WHAT IS STATED
     * A Trader resolved by a Container holds that path, and its ``connect()`` builds the gate
       from that file's ``risk_limits`` - in every way a service is started - and says so.
       A file with no such section gives the code defaults, not another file's limits.
+    * With TRADER_CONFIG set, ``connect()`` asks the loader exactly as it did before the fix -
+      with no path - and the loader opens that variable as it is written, which is what the
+      Container did. In such a start nothing about the limits changed. It is the Trader's own
+      attribute that must not be used there: ``Container.resolve()`` fills it from the same
+      variable but expands a leading ``~``, so a name that begins with one - a file below a
+      directory literally called ``~`` - reached the Trader as a path under the home directory
+      (found in review: the account came from one file and the limits from another, or from
+      the code defaults).
     * A Trader that was not told its file (built by hand, or by a fixture) loads the limits
       as every Trader did before: by the loader's own rule.
-    * ``trading_runtime.py`` asks for the limits in one place, and names the file there.
+    * ``trading_runtime.py`` asks for the limits in one place, and says there which file.
+
+    One start is NOT covered by the second point, and is pinned as an expected failure:
+    ``--config`` with a name that itself begins with ``~`` and no TRADER_CONFIG. The Container
+    opens that name as written and hands it on, ``resolve()`` expands it, and the limits are
+    those of the expanded path.
 
     What an exit sends to the broker does not depend on any of this:
     tests/test_limits_file_exit_safety.py.
@@ -37,6 +50,7 @@ HOW
 import ast
 import inspect
 import logging
+import os
 import pathlib
 import sys
 
@@ -64,6 +78,14 @@ THIRD_PAPER_ACCOUNT = 'DU333'
 AT_THE_DEFAULT_PATH, CHOSEN, BY_ENVIRONMENT = 99, 5, 11
 CODE_DEFAULT = RiskLimits().max_open_orders
 
+# A name that begins with `~`, as it reaches a process when no shell expanded it. OPENED as it is
+# written - which is what the Container and the limits loader do - it is a file below a directory
+# literally called `~` in the working directory. EXPANDED - which is what Container.resolve() does
+# to every string argument that begins with `~` - it is a path under the home directory.
+TILDE_NAME = '~/cfg/trader.yaml'
+BELOW_THE_TILDE, UNDER_HOME = 7, 13                 # max_open_orders of the two files that name can mean
+BELOW_THE_TILDE_ACCOUNT, UNDER_HOME_ACCOUNT = 'DU444', 'DU555'
+
 
 @pytest.fixture
 def stage(tmp_path, monkeypatch):
@@ -82,6 +104,37 @@ class Files:
                                          max_open_orders=CHOSEN, stores='chosen')
         self.by_environment = stage.write_config(path=stage.tmp_path / 'by_environment.yaml', paper=THIRD_PAPER_ACCOUNT,
                                                  max_open_orders=BY_ENVIRONMENT, stores='by_environment')
+
+
+class TildeFiles(Files):
+    """``Files``, and what ``TILDE_NAME`` can mean. ``below_the_tilde``: the file of that name
+    as it is written, from the working directory (which is the stage's from here on).
+    ``under_home``: the file the name leads to once the ``~`` is expanded - present, with an
+    account and limits of its own, so that a reader of the wrong file is caught and not only
+    suspected; or (``expanded_is_a_file=False``) absent, which is how the review met it.
+    HOME is a directory of the stage: nothing under the real one is read."""
+
+    def __init__(self, stage: Stage, expanded_is_a_file: bool = True):
+        super().__init__(stage)
+        (stage.tmp_path / '~' / 'cfg').mkdir(parents=True)
+        self.below_the_tilde = stage.write_config(
+            path=stage.tmp_path / '~' / 'cfg' / 'trader.yaml', paper=BELOW_THE_TILDE_ACCOUNT,
+            max_open_orders=BELOW_THE_TILDE, stores='below_the_tilde')
+        home = stage.tmp_path / 'home'
+        (home / 'cfg').mkdir(parents=True)
+        self.under_home = str(home / 'cfg' / 'trader.yaml')
+        if expanded_is_a_file:
+            stage.write_config(path=home / 'cfg' / 'trader.yaml', paper=UNDER_HOME_ACCOUNT,
+                               max_open_orders=UNDER_HOME, stores='under_home')
+        stage.monkeypatch.setenv('HOME', str(home))
+        stage.monkeypatch.chdir(stage.tmp_path)
+        # the premise: one name, two files
+        assert os.path.expanduser(TILDE_NAME) == self.under_home
+        assert os.path.realpath(TILDE_NAME) == os.path.realpath(self.below_the_tilde) != os.path.realpath(self.under_home)
+
+
+EXPANDED = [pytest.param(True, id='the expanded name is another trader.yaml'),
+            pytest.param(False, id='the expanded name is no file')]
 
 
 def resolved(stage, path='', **arguments) -> tuple:
@@ -181,14 +234,30 @@ ACCOUNT_OF = {'default': PAPER_ACCOUNT, 'chosen': OTHER_PAPER_ACCOUNT, 'by_envir
 LIMIT_OF = {'default': AT_THE_DEFAULT_PATH, 'chosen': CHOSEN, 'by_environment': BY_ENVIRONMENT}
 
 
+ONE_LOGIN = (PAPER_ACCOUNT, OTHER_PAPER_ACCOUNT, THIRD_PAPER_ACCOUNT, BELOW_THE_TILDE_ACCOUNT, UNDER_HOME_ACCOUNT)
+
+
 def started(stage, files, handed, exported, **arguments):
-    """A Trader started that way, connected for real."""
+    """A Trader started that way, connected for real. ``handed`` and ``exported`` name a file
+    of ``files``, or are the path itself, as typed."""
     if exported is not None:
         stage.monkeypatch.setenv('TRADER_CONFIG', getattr(files, exported, exported))
-    stage.gateway.managed = (PAPER_ACCOUNT, OTHER_PAPER_ACCOUNT, THIRD_PAPER_ACCOUNT)      # one login, three accounts
-    _, trader = resolved(stage, getattr(files, handed) if handed else '', **arguments)
+    stage.gateway.managed = ONE_LOGIN                           # one login, every account a file here names
+    _, trader = resolved(stage, getattr(files, handed, handed) if handed else '', **arguments)
     trader.connect()
     return trader
+
+
+def limits_loads(monkeypatch) -> list:
+    """What ``RiskLimits.load`` is asked with from here on, call by call (``None``: no path)."""
+    asked, real = [], RiskLimits.load
+
+    def load(path=None):
+        asked.append(path)
+        return real(path)
+
+    monkeypatch.setattr(RiskLimits, 'load', staticmethod(load))
+    return asked
 
 
 def assert_the_log_was_heard(caplog) -> None:
@@ -244,6 +313,106 @@ class TestTheGateJudgesWithTheLimitsOfTheFileTheServiceWasStartedWith:
                         '(code defaults for what it does not state)']
 
 
+# How connect() must ask the loader in each of the STARTS: the file it hands it, or None - no
+# path, which is the call it made before the fix.
+ASKED_WITH = {
+    'no --config, nothing exported': 'default',
+    '--config, nothing exported': 'chosen',
+    'TRADER_CONFIG exported, no --config (the container, a host that exports it)': None,
+    'TRADER_CONFIG exported and a --config beside it': None,
+    'an empty TRADER_CONFIG and a --config': 'chosen',
+    'TRADER_CONFIG names the default file, --config another': None,
+}
+
+
+def said_of_the_limits(caplog) -> list:
+    return [record.getMessage() for record in caplog.records if record.getMessage().startswith('risk limits: ')]
+
+
+class TestWithTraderConfigSetTheLoaderIsAskedAsItAlwaysWas:
+    """The Container opens TRADER_CONFIG as it is written, and so does the limits loader when
+    it is asked with no path - which is how ``connect()`` asked it before the fix. It still
+    asks that way whenever the variable is set: in a start with TRADER_CONFIG exported (the
+    container, a host that exports it, ``start_mmr.sh --config``) the limits are loaded by
+    the call that always loaded them."""
+
+    @pytest.mark.parametrize('start', list(STARTS))
+    def test_what_the_loader_is_asked_with_in_every_start(self, stage, start):
+        handed, exported, expected = STARTS[start]
+        files = Files(stage)
+        asked = limits_loads(stage.monkeypatch)
+        trader = started(stage, files, handed, exported)
+        assert asked == [getattr(files, ASKED_WITH[start]) if ASKED_WITH[start] else None]
+        assert trader.risk_gate.limits.max_open_orders == LIMIT_OF[expected]
+        assert set(ASKED_WITH) == set(STARTS)
+
+    @pytest.mark.parametrize('start', [name for name, (_, exported, _) in STARTS.items() if exported])
+    def test_connect_names_the_file_the_variable_names(self, stage, caplog, start):
+        handed, exported, expected = STARTS[start]
+        files = Files(stage)
+        with caplog.at_level(logging.INFO):
+            started(stage, files, handed, exported)
+        assert_the_log_was_heard(caplog)
+        assert said_of_the_limits(caplog) == [f'risk limits: the risk_limits of {getattr(files, expected)} '
+                                              '(code defaults for what it does not state)']
+
+
+class TestANameThatBeginsWithATilde:
+    """``TILDE_NAME`` as no shell expanded it: the Container reads the file below the
+    directory called ``~``. The account is that file's - and so are the limits."""
+
+    @pytest.mark.parametrize('expanded_is_a_file', EXPANDED)
+    def test_exported_in_trader_config_the_account_and_the_limits_are_one_files(self, stage, expanded_is_a_file):
+        """Found in review. The Trader's own attribute is the EXPANDED name in this start
+        (the premise: the first assertion). With the limits loaded from it the account was
+        this file's and max_open_orders the other file's - or, with no file there, the code
+        default - where it had been this file's before the fix."""
+        files = TildeFiles(stage, expanded_is_a_file)
+        asked = limits_loads(stage.monkeypatch)
+        trader = started(stage, files, None, TILDE_NAME)
+        assert trader.trader_config == files.under_home != TILDE_NAME
+        assert asked == [None]
+        limits = trader.risk_gate.limits
+        assert (trader.ib_account, limits.max_open_orders) == (BELOW_THE_TILDE_ACCOUNT, BELOW_THE_TILDE)
+        assert limits.max_daily_loss == MAX_DAILY_LOSS                  # a file's, not the code default
+        assert len({BELOW_THE_TILDE, UNDER_HOME, CODE_DEFAULT, AT_THE_DEFAULT_PATH, CHOSEN, BY_ENVIRONMENT}) == 6
+
+    @pytest.mark.parametrize('expanded_is_a_file', EXPANDED)
+    def test_exported_beside_a_config_flag_it_is_still_that_file(self, stage, expanded_is_a_file):
+        files = TildeFiles(stage, expanded_is_a_file)
+        trader = started(stage, files, 'chosen', TILDE_NAME)
+        assert (trader.ib_account, trader.risk_gate.limits.max_open_orders) == (BELOW_THE_TILDE_ACCOUNT, BELOW_THE_TILDE)
+
+    def test_the_gate_holds_what_the_loader_answers_when_it_is_asked_as_before_the_fix(self, stage):
+        """The same statement, against the loader itself: ``RiskLimits.load()`` is the call
+        ``connect()`` made before the fix."""
+        files = TildeFiles(stage)
+        trader = started(stage, files, None, TILDE_NAME)
+        assert trader.risk_gate.limits == RiskLimits.load() == RiskLimits.load(files.below_the_tilde)
+        assert RiskLimits.load(files.under_home).max_open_orders == UNDER_HOME != trader.risk_gate.limits.max_open_orders
+
+    def test_connect_names_the_file_as_the_variable_writes_it(self, stage, caplog):
+        """Not as the Trader's attribute spells it: that is the other file."""
+        files = TildeFiles(stage)
+        with caplog.at_level(logging.INFO):
+            started(stage, files, None, TILDE_NAME)
+        assert_the_log_was_heard(caplog)
+        assert said_of_the_limits(caplog) == [f'risk limits: the risk_limits of {TILDE_NAME} '
+                                              '(code defaults for what it does not state)']
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+        'BUG-89 (the service), a corner handed back: `--config` with a name that begins with `~` and no '
+        'TRADER_CONFIG. The Container opens the name as it is written and hands it on, Container.resolve() expands '
+        'it on the way to the Trader, and the limits are those of the expanded path - or the code defaults when '
+        'that is no file.'))
+    @pytest.mark.parametrize('expanded_is_a_file', EXPANDED)
+    def test_handed_with_config_the_account_and_the_limits_are_one_files(self, stage, expanded_is_a_file):
+        files = TildeFiles(stage, expanded_is_a_file)
+        trader = started(stage, files, TILDE_NAME, None)
+        assert trader.ib_account == BELOW_THE_TILDE_ACCOUNT             # the Container read the name as written
+        assert trader.risk_gate.limits.max_open_orders == BELOW_THE_TILDE
+
+
 class TestATraderThatWasNotToldItsFile:
     """Built by hand or by a fixture (``object.__new__``), a Trader has no file to name. Its
     limits are loaded as every Trader's were before: TRADER_CONFIG, else the default path."""
@@ -259,11 +428,16 @@ class TestATraderThatWasNotToldItsFile:
         _, trader = resolved(stage, files.chosen, trader_config='')
         if how == 'no attribute at all':
             del trader.trader_config
+        asked = limits_loads(stage.monkeypatch)
         with caplog.at_level(logging.INFO):
             trader.connect()
         assert_the_log_was_heard(caplog)
+        assert asked == [None]
         assert trader.risk_gate.limits.max_open_orders == LIMIT_OF[expected] == RiskLimits.load().max_open_orders
-        assert 'risk limits: the risk_limits of the default trader.yaml (TRADER_CONFIG, else ~/.config/mmr)' in caplog.text
+        # ... and the line names the file that rule led to
+        named = getattr(files, exported) if exported else 'the default trader.yaml (~/.config/mmr)'
+        assert said_of_the_limits(caplog) == [f'risk limits: the risk_limits of {named} '
+                                              '(code defaults for what it does not state)']
 
 
 class TestStartingAServiceImportsNothingOfTheTraderForTheFirstTime:
@@ -293,12 +467,14 @@ def _limit_loads(tree: ast.AST) -> list:
     return [node for node in ast.walk(tree) if isinstance(node, ast.Call) and _dotted(node.func).endswith('RiskLimits.load')]
 
 
-class TestTheLimitsAreNeverAskedForWithoutNamingAFile:
+class TestTheLimitsAreAskedForInOnePlaceThatSaysWhichFile:
     TREE = ast.parse(RUNTIME.read_text())
 
     def test_trading_runtime_holds_no_limits_load_without_an_argument(self):
         """``RiskLimits.load()`` picks a file by itself. In the module that builds the
-        service's gate, every call names one."""
+        service's gate no call is left bare: the one there is carries ``connect()``'s own
+        choice (the Trader's file - or, with TRADER_CONFIG set, the loader's rule on purpose:
+        TestWithTraderConfigSetTheLoaderIsAskedAsItAlwaysWas)."""
         loads = _limit_loads(self.TREE)
         assert loads, 'trading_runtime.py no longer loads the risk limits: this pin holds nothing'
         assert [(call.lineno, len(call.args) + len(call.keywords)) for call in loads if not (call.args or call.keywords)] == []

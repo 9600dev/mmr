@@ -32,9 +32,17 @@ read from: ``STANDARD`` (the default path, nothing exported - a host start, flag
 ``CONFIG_FLAG`` (``--config X``, nothing exported) and ``EXPORTED`` (TRADER_CONFIG names the
 file - the container, or a launcher that exports it). In the last two the file at the DEFAULT
 path states the other limits, so a service that read the wrong file would judge differently.
+
+``TILDE_EXPORTED`` is ``EXPORTED`` with a name that begins with ``~`` and that no shell
+expanded: the file is below a directory literally called ``~`` in the working directory, and
+where the name leads once the ``~`` IS expanded - under the home directory, which is a
+directory of the stage - a third file states the other limits too (``Container.resolve()``
+expands such a name on its way to a constructor; the Container and the limits loader open it
+as written).
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
@@ -78,6 +86,10 @@ REFUSED_BY_THE_TIGHT_FILE = f'max open orders exceeded: {WORKING_AT_THE_BROKER} 
 
 STANDARD, CONFIG_FLAG, EXPORTED = 'no --config, nothing exported', '--config X, nothing exported', 'TRADER_CONFIG exported'
 STARTS = (STANDARD, CONFIG_FLAG, EXPORTED)
+# The file named by a name that begins with `~` (see the module docstring).
+TILDE_NAME = '~/cfg/named.yaml'
+TILDE_EXPORTED = f'TRADER_CONFIG={TILDE_NAME} exported, as written'
+TILDE_STARTS = (TILDE_EXPORTED,)
 
 
 def working_orders(stop_owner: str) -> tuple:
@@ -214,6 +226,24 @@ class Driven:
                 'answer': self.answer, 'limit_in_force': self.limit_in_force}
 
 
+def _a_file_below_a_directory_called_tilde(stage: Stage, in_force: int, other: int) -> str:
+    """Write the service's file where ``TILDE_NAME`` leads AS WRITTEN from the working directory
+    (which becomes the stage's), and a file that states the other limit where the name leads
+    once the ``~`` is expanded (HOME becomes a directory of the stage: nothing under the real
+    one is read). Returns the name, as written."""
+    as_written = stage.tmp_path / TILDE_NAME
+    as_written.parent.mkdir(parents=True)
+    stage.write_config(path=as_written, max_open_orders=in_force)
+    home = stage.tmp_path / 'home'
+    expanded = home / TILDE_NAME[2:]
+    expanded.parent.mkdir(parents=True)
+    stage.write_config(path=expanded, max_open_orders=other, stores='under_home')
+    stage.monkeypatch.setenv('HOME', str(home))
+    stage.monkeypatch.chdir(stage.tmp_path)
+    assert os.path.expanduser(TILDE_NAME) == str(expanded) and os.path.samefile(TILDE_NAME, as_written)
+    return TILDE_NAME
+
+
 def start_service(stage: Stage, started: str, in_force: int, stop_owner: str = 'manual') -> Trader:
     """Write the configuration, start the service that way and wait until it is up. ``in_force``
     is what the file the service is started with states; every other file states the other."""
@@ -223,11 +253,14 @@ def start_service(stage: Stage, started: str, in_force: int, stop_owner: str = '
         stage.write_config(max_open_orders=in_force)
     else:
         stage.write_config(max_open_orders=other, stores='default')            # the file at the default path
-        named = stage.write_config(path=stage.tmp_path / 'named.yaml', max_open_orders=in_force)
+        if started in TILDE_STARTS:
+            named = _a_file_below_a_directory_called_tilde(stage, in_force, other)
+        else:
+            named = stage.write_config(path=stage.tmp_path / 'named.yaml', max_open_orders=in_force)
         if started == CONFIG_FLAG:
             path = named
         else:
-            assert started == EXPORTED, started
+            assert started in (EXPORTED, TILDE_EXPORTED), started
             stage.monkeypatch.setenv('TRADER_CONFIG', named)
     stage.gateway = Broker(stop_owner)
     stage.start_loop()

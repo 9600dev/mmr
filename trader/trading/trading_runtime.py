@@ -180,14 +180,17 @@ class Trader():
                  proposal_ttl_hours: float = 24.0,
                  gateway_lost_after_s: float = 600.0,
                  trader_config: str = ''):
-        # The trader.yaml this service's Container read (Container.__init__
-        # puts its path into the configuration; the environment name of this
-        # parameter is TRADER_CONFIG, the variable the Container itself chose
-        # that file by, so the two cannot name different files). connect()
-        # loads the risk limits from it: the account and the limits of a
-        # service come from ONE file. '' - a Trader built without a Container -
-        # leaves RiskLimits.load to its own rule (TRADER_CONFIG, else the
-        # default path), which is what every Trader had before.
+        # The trader.yaml this service's Container read, as the Container hands
+        # it on (Container.__init__ puts its path into the configuration).
+        # connect() loads the risk limits from it, so that the account and the
+        # limits of a service come from ONE file - when TRADER_CONFIG is not
+        # set. When it is set the Container read THAT file, and connect() does
+        # not use this attribute: the environment name of this parameter is
+        # TRADER_CONFIG, so resolve() fills it from the same variable, but with
+        # a leading `~` expanded, which is not how the Container opened it (see
+        # connect()). '' - a Trader built without a Container - leaves
+        # RiskLimits.load to its own rule (TRADER_CONFIG, else the default
+        # path), which is what every Trader had before.
         self.trader_config: str = trader_config
         self.ib_server_address = ib_server_address
         self.ib_server_port = ib_server_port
@@ -481,14 +484,35 @@ class Trader():
             # initialize event store and risk gate
             self.event_store = EventStore(self.duckdb_path)
             # The limits are those of the trader.yaml this service was started
-            # with - the file its Container read (see __init__). Asked with no
-            # path, RiskLimits.load picks a file by itself (TRADER_CONFIG, else
-            # the default location): a service started with `--config X` and
-            # no TRADER_CONFIG took its account from X and its limits from the
-            # default file. getattr: fixtures build Traders with object.__new__.
-            self.risk_gate = RiskGate(RiskLimits.load(getattr(self, 'trader_config', '') or None), self.event_store)
+            # with - the file its Container read - and which file that is, is
+            # decided here as the Container decided it:
+            #   * TRADER_CONFIG, when it is set. The Container opened that
+            #     variable's value as it is written, and so does the loader
+            #     when it is asked with no path. So it is asked with none - the
+            #     call this line always made: with TRADER_CONFIG set, nothing
+            #     about the limits has changed. It is NOT asked with
+            #     self.trader_config there: resolve() fills that from the same
+            #     variable but expands a leading `~`, and TRADER_CONFIG=~/x that
+            #     no shell expanded is a file below a directory called `~` to
+            #     the Container and a path under the home directory to
+            #     resolve() - the account of one file, the limits of another.
+            #   * otherwise the path the Container was handed - `--config`,
+            #     else the default one - which it hands on as trader_config.
+            #     Asked with no path, the loader would take the DEFAULT file: a
+            #     service started with `--config X` and no TRADER_CONFIG took
+            #     its account from X and its limits from another file.
+            #     NOT CLOSED: a `--config` name that itself begins with `~`
+            #     reaches the Trader expanded, as above (an expected failure
+            #     in tests/test_trader_limits_file.py).
+            # getattr: fixtures build Traders with object.__new__. Such a
+            # Trader, and one built without a Container (''), leave the loader
+            # to its own rule.
+            exported = os.getenv('TRADER_CONFIG')
+            self.risk_gate = RiskGate(
+                RiskLimits.load(None if exported else (getattr(self, 'trader_config', '') or None)),
+                self.event_store)
             logging.info('risk limits: the risk_limits of %s (code defaults for what it does not state)',
-                         getattr(self, 'trader_config', '') or 'the default trader.yaml (TRADER_CONFIG, else ~/.config/mmr)')
+                         exported or getattr(self, 'trader_config', '') or 'the default trader.yaml (~/.config/mmr)')
 
             # The order-lifecycle tracker itself is built in __init__ (so it
             # exists before the first connected_event runs); wire its event store
