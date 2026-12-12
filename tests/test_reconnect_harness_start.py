@@ -143,6 +143,68 @@ def test_a_started_world_is_left_with_what_trader_connect_leaves(tmp_path, monke
         world.close()
 
 
+def test_the_wall_clock_a_worlds_trader_reads_runs_on_with_every_other_clock_it_reads(tmp_path):
+    """What tells a trader that has been UP from one that has not is, in the
+    end, a clock: and a reconnect that goes by it can keep a record of its
+    own - "when was this link set up" - read off the wall clock, as the
+    trader's two existing records are (``dt.datetime.now()``).
+
+    In a world that clock stood still until 2026-12-12. A trader that had
+    answered heartbeats for twenty-six hours on the loop's clock had been up
+    for milliseconds by the wall clock; ``up_for`` moved its two records
+    back by hand and could not move a third it did not know of. So a
+    reconnect loop that took another client id on IB 326 "when the link had
+    been up for an hour, by its own note of when it was set up" passed every
+    test, the ones of a trader up since the day before among them.
+
+    Now the wall clock as the trader's module and its wrapper's read it runs
+    on with the loop's. At first it is the real clock. After twenty-six
+    hours of heartbeats it is twenty-six hours ahead of the real one - which
+    has not moved - and a record the trader made of it when it connected is
+    that old by it. What it hands out is an ordinary ``datetime``, aware
+    when asked to be; and when the world is gone, both modules read the real
+    clock again."""
+    from trader.listeners import ibreactive
+    from trader.trading import trading_runtime
+
+    began = datetime.datetime.now()
+    nothing, a_moment, an_hour = datetime.timedelta(0), datetime.timedelta(seconds=10), datetime.timedelta(hours=1)
+    with pytest.MonkeyPatch.context() as patch:
+        world = _a_world(tmp_path, patch)
+        try:
+            assert trading_runtime.dt is ibreactive.dt is ibreactive.datetime is world.dates
+            read = trading_runtime.dt.datetime.now
+
+            def ahead_of_the_real_clock() -> datetime.timedelta:
+                return read() - datetime.datetime.now()     # (the real one is read a moment later)
+
+            world.start()
+            world.publish(NVDA)
+            trader = world.trader
+            connected = trader.last_connect_time
+            assert type(connected) is datetime.datetime and type(read()) is datetime.datetime
+            # at first it IS the real clock, and the trader's two records are of this moment, in order
+            assert -a_moment < ahead_of_the_real_clock() <= nothing
+            assert began <= trader.startup_time <= connected <= read()
+
+            with world.quietly():
+                world.advance(26 * 3600.0)
+            assert len(world.gateway.sessions) == 1 and world.probes() == 26 * 120
+
+            a_day_and_two_hours = datetime.timedelta(hours=26)
+            assert a_day_and_two_hours - a_moment < ahead_of_the_real_clock() <= a_day_and_two_hours
+            assert a_day_and_two_hours <= read() - connected < a_day_and_two_hours + an_hour
+            assert datetime.datetime.now() - began < an_hour, 'the real clock ran on as well?'
+            aware = ibreactive.dt.datetime.now(datetime.timezone.utc)
+            assert aware.tzinfo is datetime.timezone.utc
+            assert a_day_and_two_hours - a_moment < aware - datetime.datetime.now(datetime.timezone.utc)
+            # everything else of the module is the real thing
+            assert trading_runtime.dt.timedelta is datetime.timedelta and ibreactive.dt.timezone is datetime.timezone
+        finally:
+            world.close()
+    assert trading_runtime.dt is datetime and ibreactive.dt is datetime and ibreactive.datetime is datetime
+
+
 REFUSED_AT_START = [
     pytest.param({}, ['DF_MASTER', 'DU_SIBLING', 'DU_ELDER'],
                  'configured ib_account "DU5550001" is not among IB managed accounts', id='a login without the account'),

@@ -54,12 +54,21 @@ What is not:
     ``time.monotonic()`` / ``time.time()`` there read the same number as the
     loop. No assertion in a test that uses this harness depends on the wall
     clock.
-    (Two fields of a trader ARE readings of the wall clock, which nothing
-    here moves: when the process started and when it connected. A test about
-    a trader that has been up for a day moves them back - ``LinkWorld.up_for``
-    - and reads them with hours to spare.)
 
-``Wire`` is the three of them together. ``LinkWorld`` adds a trader, wired as
+``VirtualDates``
+    stands for the module ``datetime`` (``dt``) inside ``trading_runtime``
+    and ``ibreactive``, so that the WALL clock as the trader and its wrapper
+    read it - ``dt.datetime.now()`` - runs on with the loop's: the real
+    instant, plus the seconds the loop's clock has moved. A trader has two
+    records of it (when the process started, when it connected), and a
+    reconnect that goes by "how long has this trader, or this link, been
+    up" can keep a third of its own; with the real clock there, a trader
+    that had run for a day in a test had been up for a few milliseconds by
+    every reading of it. Nothing else in the process reads this clock: a
+    test that reads a trader's two records against the real one sees them
+    age by what ``LinkWorld.up_for`` also moves them back.
+
+``Wire`` is the four of them together. ``LinkWorld`` adds a trader, wired as
 ``Trader.connect()`` wires it (trading_runtime.py 384-396): the wrapper and
 the two connection handlers - and, with ``order_path=True``, the event store,
 the order tracker's journal and the executioner (440-446, 492-493), which is
@@ -316,6 +325,31 @@ class VirtualTime:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(_real_time, name)
+
+
+class VirtualDates:
+    """Stands for the module ``datetime`` in a production module's namespace.
+    ``datetime.now()`` there is the real instant plus what the loop's clock
+    has moved since it started - a plain ``datetime``, as the real one
+    returns - and everything else is the real module's."""
+
+    def __init__(self, loop: VirtualClockLoop) -> None:
+        dates = self
+
+        class _DateTime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.datetime.now(tz) + dates.moved()
+
+        self._loop = loop
+        self.datetime = _DateTime
+
+    def moved(self) -> datetime.timedelta:
+        """How far the loop's clock has run on."""
+        return datetime.timedelta(seconds=self._loop.time() - VirtualClockLoop.START)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(datetime, name)
 
 
 # ------------------------------------------------------------------------------------------ gateway
@@ -925,6 +959,10 @@ class Wire:
         monkeypatch.setattr(executioner, 'time', self.clock)
         monkeypatch.setattr(order_acceptance, 'time', self.clock)
         monkeypatch.setattr(server_order_journal, 'time', self.clock)
+        self.dates = VirtualDates(self.loop)
+        monkeypatch.setattr(trading_runtime, 'dt', self.dates)
+        monkeypatch.setattr(ibreactive, 'dt', self.dates)
+        monkeypatch.setattr(ibreactive, 'datetime', self.dates)        # the same module, under its other name there
         self.wrappers: List[Any] = []
         self.errors: List[dict] = []                # what the loop was told nobody handled
         self.loop.set_exception_handler(lambda _loop, context: self.errors.append(context))
@@ -1168,6 +1206,7 @@ class LinkWorld(Wire):
         failed attempt that was given only by a STARTED trader - come back
         under another client id when told IB 326, name no account after a
         failed attempt - was given by no trader of any test."""
+        from trader.trading import trading_runtime
         from trader.trading.trading_runtime import AccountNotPinnedError
 
         trader = self.trader
@@ -1180,7 +1219,7 @@ class LinkWorld(Wire):
         except AccountNotPinnedError:
             self.client.ib.disconnect()                                     # 409
             raise
-        trader.last_connect_time = datetime.datetime.now()                  # 413
+        trader.last_connect_time = trading_runtime.dt.datetime.now()        # 413: the clock production reads
         self.settle()
 
     def publish(self, contract: Contract, delayed: bool = False):
@@ -1221,12 +1260,15 @@ class LinkWorld(Wire):
         for ``seconds`` longer than it has. A trader of a test is seconds
         old, and a trader whose link dies in production was running, for an
         hour or for weeks: whatever tells the two apart must be old here
-        too. A trader reads two clocks. Its own two records of the WALL
-        clock - when the process started (``startup_time``), when it
-        connected (``last_connect_time``) - are moved back, since nothing in
-        this harness moves the wall clock. Everything else in it reads the
-        clock the loop reads, and that one is let run, heartbeats and all,
-        with no log written (``quietly``)."""
+        too. Every clock the trader reads is let run for that long,
+        heartbeats and all, with no log written (``quietly``): the loop's,
+        ``time`` as its modules read it, and the wall clock as it reads it
+        (``VirtualDates``) - so a record of the wall clock that a reconnect
+        keeps for itself has aged with the rest. Its own two records of the
+        wall clock - when the process started (``startup_time``), when it
+        connected (``last_connect_time``) - are moved back as well, so that
+        they are that old to a test, which reads them against the real
+        clock. (By the trader's own clock they are then older still.)"""
         ago = datetime.timedelta(seconds=seconds)
         self.trader.startup_time -= ago
         self.trader.last_connect_time -= ago
