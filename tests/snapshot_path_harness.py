@@ -53,6 +53,8 @@ IN_OPEN_ORDERS_END, IN_EXECUTIONS_END, IN_POSITIONS_END, IN_COMPLETED_ORDERS_END
 LIVE_TICKS = dict(bid=1, ask=2, last=4, high=6, low=7, volume=8, close=9, open=14, halted=49)
 DELAYED_TICKS = dict(bid=66, ask=67, last=68, high=72, low=73, volume=74, close=75, open=76, halted=90)
 SHORTABLE_SHARES_TICK = 89
+# ... and the ticks that carry the size of a side ALONE, which IBKR sends when only the size has changed.
+LIVE_SIZE_TICKS = dict(bid=0, ask=3, last=5)
 
 
 class KnownDefect(AssertionError):
@@ -382,18 +384,25 @@ class Wire:
         return proto_frame(IN_TICK_REQ_PARAMS, TickReqParams_pb2.TickReqParams(
             reqId=req_id, minTick=min_tick, bboExchange=bbo_exchange, snapshotPermissions=permissions))
 
-    def quote_frames(self, req_id: int, *, delayed: bool = False, **fields: float) -> list:
+    def quote_frames(self, req_id: int, *, delayed: bool = False, sizes: Optional[dict] = None,
+                     **fields: float) -> list:
         """Frames for the named fields, as IBKR words them.
 
         ``bid`` / ``ask`` / ``last`` of -1 are IBKR's "no quote on this side"
         / "no last trade": a price tick of -1 with a size of 0. ``volume`` and
         ``shortable`` are size / generic ticks; ``halted`` is the halt tick.
+
+        IBKR sends the size of a side in the same message as its price.
+        ``sizes`` names it, side by side (``sizes={'bid': 300.0}``); a side
+        that is not named there carries 100. Beside -1 the size is 0, whatever
+        ``sizes`` says: that pair is how IBKR words "no quote".
         """
         ticks = DELAYED_TICKS if delayed else LIVE_TICKS
         frames = []
         for name, value in fields.items():
             if name in ('bid', 'ask', 'last'):
-                frames.append(self.price_frame(req_id, ticks[name], value, 0.0 if value == -1 else 100.0))
+                size = 0.0 if value == -1 else (sizes or {}).get(name, 100.0)
+                frames.append(self.price_frame(req_id, ticks[name], value, size))
             elif name in ('close', 'open', 'high', 'low'):
                 frames.append(self.price_frame(req_id, ticks[name], value, 0.0))
             elif name == 'volume':
@@ -406,9 +415,9 @@ class Wire:
                 raise ValueError(f'unknown quote field {name!r}')
         return frames
 
-    def quote(self, req_id: int, *, delayed: bool = False, **fields: float) -> None:
-        """Deliver ``fields`` for ``req_id`` in one packet."""
-        self.receive(*self.quote_frames(req_id, delayed=delayed, **fields))
+    def quote(self, req_id: int, *, delayed: bool = False, sizes: Optional[dict] = None, **fields: float) -> None:
+        """Deliver ``fields`` for ``req_id`` in one packet (``sizes``: see ``quote_frames``)."""
+        self.receive(*self.quote_frames(req_id, delayed=delayed, sizes=sizes, **fields))
 
     def data_type(self, req_id: int, kind: int) -> None:
         self.receive(self.type_frame(req_id, kind))
