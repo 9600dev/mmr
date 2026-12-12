@@ -653,10 +653,14 @@ def taken(results: Path) -> tuple:
     been left as it was."""
     try:
         kept = json.loads((results / RUN).read_text())
-        rows = [str(name) for name in kept['rows']]
-        told = (f'the records were last run into by a matrix of {len(rows)} rows ({" ".join(rows[:6])}'
-                f'{" ..." if len(rows) > 6 else ""}) that took {kept["minutes"]} minutes with {kept["jobs"]} jobs, on '
-                f'a working tree that was {"clean" if kept["clean"] else "NOT clean"} and was left as it was')
+        # (Which rows it ran is said for a person. What a runner before this one left does not say, and is read:
+        # that the matrix ended, and on which tree, is what is asked of it.)
+        rows = [str(name) for name in kept['rows']] if 'rows' in kept else None
+        ran = (f'of {len(rows)} rows ({" ".join(rows[:6])}{" ..." if len(rows) > 6 else ""})' if rows is not None
+               else 'whose rows are not on record')
+        told = (f'the records were last run into by a matrix {ran} that took {kept["minutes"]} minutes with '
+                f'{kept["jobs"]} jobs, on a working tree that was {"clean" if kept["clean"] else "NOT clean"} and '
+                f'was left as it was')
         tree = str(kept['tree'])
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise Refused(f'{results} has no record of a matrix that ended ({RUN}: {type(error).__name__}: {error}): '

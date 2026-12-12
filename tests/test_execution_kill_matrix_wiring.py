@@ -825,6 +825,8 @@ def test_a_gap_in_naming_is_red_and_says_no_rule_that_is_named_for_the_row():
     in_tier_2 = verdict(gap, {1: GREEN, 2: GREEN}, {1: seeded_run(a=('failed', [])),
                                                     2: seeded_run(b=('passed', [('s', ['I5b/ids'])]))})
     assert (in_tier_2.status, in_tier_2.ok) == ('NAMED', False) and 'I5b/ids in t::b' in in_tier_2.said[0]
+    # ... and named where nothing is red at all (by a test that passes), it is named: that is what it is.
+    assert verdict(gap, {1: GREEN}, {1: seeded_run(b=('passed', [('s', ['I5d/cancel'])]))}).status == 'NAMED'
     nothing = verdict(gap, {1: GREEN}, {1: seeded_run()})
     assert (nothing.status, nothing.ok) == ('SURVIVES', False)
     assert nothing.said == ('declared to trip the harness, and no test is red: nothing sees it at all. The row has '
@@ -1199,10 +1201,22 @@ def test_the_matrix_exits_0_only_if_every_row_is_what_it_is_declared_to_be(tmp_p
     printed = capsys.readouterr()
     assert 'ANOTHER TREE' not in printed.out and 'was left as it was: the tree as it stands' in printed.err
     assert printed.out.rstrip().splitlines()[-1].startswith('2 rows: 1 KILLED, 1 QUIET; records and logs in ')
-    # (What a matrix that ended leaves says which rows it ran. One that does not is not this runner's.)
-    (stands / runner.RUN).write_text(json.dumps({name: value for name, value in kept.items() if name != 'rows'}))
-    assert runner.main(['D4', '--from', str(stands)]) == 2
-    assert "has no record of a matrix that ended (run.json: KeyError: 'rows')" in capsys.readouterr().err
+    # (What a matrix that ended leaves says which rows it ran, for a person. What a runner before this one left
+    # does not, and is read all the same: that the matrix ended, and on which tree, is what is asked of it. What
+    # does not say THAT is not read.)
+    older = {name: value for name, value in kept.items() if name not in ('rows', 'runs')}
+    (stands / runner.RUN).write_text(json.dumps({**older, 'tree': runner.fingerprint(REPOSITORY)}))
+    assert runner.main(['D4', '--from', str(stands)]) == 0
+    printed = capsys.readouterr()
+    assert ('the records were last run into by a matrix whose rows are not on record that took 60.0 minutes with 4 '
+            'jobs, on a working tree that was clean and was left as it was: the tree as it stands') in printed.err
+    assert '2 rows: 1 KILLED, 1 QUIET' in printed.out
+    for missing in ('tree', 'clean', 'minutes', 'jobs'):
+        (stands / runner.RUN).write_text(json.dumps({name: value for name, value in kept.items() if name != missing}))
+        assert runner.main(['D4', '--from', str(stands)]) == 2, missing
+        assert f"has no record of a matrix that ended (run.json: KeyError: '{missing}')" in capsys.readouterr().err
+    (stands / runner.RUN).write_text(json.dumps([kept]))
+    assert runner.main(['D4', '--from', str(stands)]) == 2 and 'run.json: TypeError' in capsys.readouterr().err
     # A tree that cannot be compared with the one the records are of is not known to be it: the matrix fails.
     (stands / runner.RUN).write_text(json.dumps({**kept, 'tree': runner.fingerprint(REPOSITORY)}))
 
