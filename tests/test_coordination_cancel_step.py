@@ -52,6 +52,12 @@ approve and the direct door, and for a stop, a trailing stop and a
 take-profit limit through ``protect`` -- the door at which the coordinator is
 told that the order is protective.
 
+The refusal that follows on the same pass -- the position read after the
+cancel can be believed and is gone, has reversed, or has nothing left for
+the exit -- is run for each of those exits as well, for the operator and for
+a strategy: a protective order that got past it against a reversed position
+would open.
+
 A test here scripts the broker, so each one checks that the broker did what
 was scripted. Those checks raise ``HarnessError``, never ``AssertionError``,
 and the strict xfails expect an ``AssertionError``: a cell whose event did
@@ -941,6 +947,85 @@ async def test_position_unreadable_at_the_second_count_sends_nothing_of_any_kind
     assert (theirs.orderStatus.status, bystander.orderStatus.status) == ('Submitted', 'Submitted')
     assert not result.is_success()
     assert 'UNKNOWN: broker inventory unreadable after cancellation' in _said(result), _other_words(result)
+
+
+# ---------------------------------------------------------------------------
+# ... and the refusal that follows: a position that is gone, has reversed,
+# or has nothing left for the exit
+# ---------------------------------------------------------------------------
+# When the position read after the cancel CAN be believed, the pass has one
+# refusal more: the position is not one this exit reduces (it is flat, or on
+# the other side), or nothing of it is left for the exit. The tests under
+# "After the cancel" pin that one as they pinned the other -- for a market
+# order through approve and direct -- and the same exemptions fit it. With
+# "... except a protective order" there, the operator's stop fills in answer
+# to its cancel, more goes with it, and the order `protect` then places goes
+# out against a position on the other side: an order that OPENS, through the
+# door that exists for orders that cannot. With nothing left for it the order
+# is stopped further on (nothing is reserved for no shares), but the caller
+# is not told what it has to be told: UNKNOWN -- a fill has just happened
+# that it must reconcile.
+#
+# So both, for every exit this file sends that those tests do not: each way
+# in for a strategy, and for the operator each way that is not a market order.
+
+EVERY_OTHER_EXIT = [(door, kind, sender) for sender in (OPERATOR, STRATEGY) for door, kind in WAYS_IN
+                    if (kind, sender) != ('MKT', OPERATOR)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door,kind,sender', EVERY_OTHER_EXIT)
+@pytest.mark.parametrize('held,after,what', [
+    (100, 0, 'flat'), (100, -50, 'reversed'), (100, -0.5, 'reversed by a fraction'),
+    (-60, 0, 'flat'), (-60, 25, 'reversed'),
+])
+async def test_position_gone_or_reversed_after_the_cancel_sends_nothing_of_any_kind_for_any_sender(
+        make, held, after, what, door, kind, sender):
+    """The sender's stop filled in answer to its cancel (and, for the
+    reversed cases, more went with it). What is left is not a position the
+    new order reduces: a SELL against a short, or a BUY against a long, would
+    OPEN -- a stop, a trailing stop or a take-profit as much as a close."""
+    trader = make(held)
+    stop = await _protect(trader, abs(held), owner='' if sender == OPERATOR else sender)
+    bystander = await _protect(trader, OTHER_HELD, contract=OTHER)
+    trader.client.ib.cancelOrder.side_effect = lambda order: _fill(
+        trader, stop, abs(held), position_after=after)
+
+    result = await _send(trader, door, kind, abs(held), sender)
+
+    _require(stop.orderStatus.status == 'Filled' and trader.inventory == after,
+             f'the stop did not fill in answer to its cancel: {_book(trader)}, position {trader.inventory}')
+    assert _sent_after(trader, 2) == [], f'{what}: an order was sent that the position does not allow'
+    assert not result.is_success()
+    assert 'UNKNOWN: reduction already filled or reserved' in _said(result), _other_words(result)
+    assert bystander.orderStatus.status == 'Submitted'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door,kind,sender', EVERY_OTHER_EXIT)
+@pytest.mark.parametrize('held', [100, -60])
+async def test_nothing_is_left_for_an_exit_of_any_kind_when_its_stop_filled_and_another_owner_holds_the_rest(
+        make, held, door, kind, sender):
+    """Half the position is under another owner's stop, half under the
+    sender's. The sender asks for everything and its stop FILLS in answer to
+    the cancel: half the position is left and the other owner's stop holds
+    all of it. Nothing is sent, the other owner's stop is not touched, and
+    the refusal is UNKNOWN -- a fill happened that the caller must reconcile
+    -- whatever kind of order was asked for and whoever asked."""
+    trader = make(held)
+    size = abs(held)
+    foreign = await _protect(trader, size // 2, owner='orb_other')
+    stop = await _protect(trader, size // 2, owner='' if sender == OPERATOR else sender)
+    trader.client.ib.cancelOrder.side_effect = lambda order: _fill(trader, stop, size // 2)
+
+    result = await _send(trader, door, kind, size, sender)
+
+    _require(stop.orderStatus.status == 'Filled' and abs(trader.inventory) == size // 2,
+             f'the stop did not fill in answer to its cancel: {_book(trader)}')
+    assert _sent_after(trader, 2) == [], f'sent with nothing left for it: {_book(trader)}'
+    assert not result.is_success()
+    assert 'UNKNOWN: reduction already filled or reserved' in _said(result), _other_words(result)
+    assert foreign.orderStatus.status == 'Submitted' and trader.client.ib.cancelOrder.call_count == 1
 
 
 # ---------------------------------------------------------------------------
