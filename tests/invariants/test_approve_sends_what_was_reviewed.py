@@ -171,8 +171,9 @@ def _propose(sdk, instrument, side, *, metadata=None, **size):
 # 1. The order sent is the order shown for review (true today)
 # --------------------------------------------------------------------------
 
-# The execution fields the TRUSTED block shows today. (allow_overnight is sent
-# and not shown - the structural property further down pins that as a defect.)
+# The execution fields the TRUSTED block showed when this property was written.
+# (allow_overnight was sent and not shown; it is shown since unit U06, and the
+# structural property further down holds the block to EVERY field that is sent.)
 _SHOWN_EXECUTION_FIELDS = ('order_type', 'limit_price', 'exit_type', 'take_profit_price', 'stop_loss_price',
                            'trailing_stop_percent', 'trailing_stop_amount', 'tif', 'outside_rth',
                            'good_till_date')
@@ -238,8 +239,8 @@ def test_the_order_sent_is_the_order_shown_for_review(store_path, instrument, si
     if trusted['exchange']:
         assert trusted['exchange'] in (contract.exchange, contract.primaryExchange)
     # The execution spec that leaves is, field for field, the one that was
-    # proposed - including what the TRUSTED block does not show yet
-    # (allow_overnight: a defect of the block, pinned further down).
+    # proposed - including allow_overnight, which the loop above does not
+    # compare (the structural property further down does).
     assert request['execution_spec'] == spec.to_dict()
 
 
@@ -474,9 +475,9 @@ def test_no_metadata_changes_the_instrument_that_is_traded(store_path, reviewed,
     assert [request['contract'].conId for request in sent(rpc)] in ([], [reviewed.con_id])
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG-07: propose writes the resolved conId into the CALLER's metadata dict, so a dict reused "
-    "for a second proposal pins the first proposal's instrument on it and approve trades that"))
+# Binding since remediation unit U06 (2026-12-13): propose writes its own keys
+# into a copy of the dict it is handed. The strict xfail naming BUG-07 that
+# stood here is gone; nothing else in the property changed.
 @_SETTINGS
 @example(first=AMD, second=NVDA, notes={'batch': 'monday-rebalance'})
 @given(first=instruments, second=instruments, notes=_NOTES)
@@ -507,17 +508,19 @@ def test_a_metadata_dict_is_not_a_channel_between_two_proposals(store_path, firs
 # 4. The review block shows every field the order is built from (BUG-07)
 # --------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-07: the TRUSTED block omits allow_overnight - whether an opening limit may trade in '
-    'the thin overnight session - although approve sends it (sdk.py::MMR.proposal_detail)'))
+# Binding since remediation unit U06 (2026-12-13): the TRUSTED block lists
+# allow_overnight with every other field of the execution spec. The strict
+# xfail naming BUG-07 that stood here is gone; nothing else in the property
+# changed. (The next property - the block names the conId - still waits for
+# the owner: decision N4 of the remediation plan.)
 @_SETTINGS
 @example(instrument=AMD, sided_spec=('BUY', ExecutionSpec(order_type='LIMIT', limit_price=41.5,
                                                          allow_overnight=True)))
 @given(instrument=instruments, sided_spec=sided_specs)
 def test_every_execution_field_that_is_sent_was_shown_for_review(store_path, instrument, sided_spec):
     """For ALL execution specs: each field of the spec the trader receives is in
-    the TRUSTED block with the value that is sent. Today ``allow_overnight``
-    is sent and not shown."""
+    the TRUSTED block with the value that is sent. (Until remediation unit U06
+    ``allow_overnight`` was sent and not shown; the pinned example is that case.)"""
     side, spec = sided_spec
     rpc = RecordingRpc()
     sdk = make_sdk(store_path, rpc)
