@@ -50,6 +50,22 @@ in memory. Every production wait keeps its value; the clock is virtual. The
 model is a few lines of arithmetic written here (the backoff table and the
 sleep rule), not imported from the implementation.
 
+THE TRADER is one production could be running, as far as its connections go.
+Its FIRST connection is made the way ``Trader.connect()`` makes it - by the
+synchronous ``IBAIORx.connect()``, after which the instant is written down
+(``last_connect_time``) - and every one after it by ``connect_async``, called
+by the reconnect loop. That is production's sequence, and the only one it
+has. Until 2026-12-12 the harness made the first connection with
+``connect_async`` as well, and every harm above was then stated for a trader
+no process has ever been. For STRANGER it mattered: a trader that takes
+another client id on IB 326 ONCE IT HAS BEEN STARTED - told by a mark the
+synchronous connect leaves, or by ``last_connect_time`` - passed this machine
+and every pinned sequence below, 326 and all. So the sequence is itself
+checked after every step
+(``the_trader_connects_the_way_a_production_trader_does``): the statements
+here cannot go back to being about that other trader without this file
+saying so.
+
 Two regions are deliberately not generated, because the properties are false
 there today and are pinned elsewhere as strict expected failures: the
 unanswered-probe count carried into a fresh connection (BUG-104 - so
@@ -64,6 +80,7 @@ loop today (pinned by name, as it behaves, in
 """
 from __future__ import annotations
 
+import datetime
 import shutil
 import tempfile
 from pathlib import Path
@@ -507,6 +524,28 @@ class ReconnectDriver(RuleBasedStateMachine):
                 f'STRANGER: the trader is connected as {world.connections()[-1]}')
 
     @invariant()
+    def the_trader_connects_the_way_a_production_trader_does(self) -> None:
+        """Not a harm: what makes the harms above statements about the
+        trader that runs. Of every attempt the gateway has seen, the first
+        was made by the synchronous connect of a starting service and each
+        one after it by ``connect_async`` - nothing else is a sequence
+        production has - and the trader carries the instant its start
+        connected, which ``Trader.connect()`` writes down and nothing else
+        does. A reconnect can go by either to tell a trader that has been up
+        from one that has not; so a machine whose trader lacks them proves
+        what it proves about a trader that has never been started."""
+        world = getattr(self, 'world', None)
+        if world is None:
+            return
+        ways = self.gateway.attempt_ways
+        assert ways[:1] == ['connect'], (
+            f'the first connection of this trader was made by {ways[:1]}: no production trader starts so')
+        assert set(ways[1:]) <= {'connect_async'}, (
+            f'a connection after the first was made by {sorted(set(map(str, ways[1:])))}')
+        assert isinstance(getattr(world.trader, 'last_connect_time', None), datetime.datetime), (
+            'the trader does not carry the instant it connected: no production trader is without it')
+
+    @invariant()
     def nothing_failed_where_nobody_was_looking(self) -> None:
         world = getattr(self, 'world', None)
         if world is not None and not self.shut_down:
@@ -528,6 +567,7 @@ INVARIANTS = ('connected_and_subscribed_or_still_trying', 'nothing_is_there_twic
               'a_connection_that_answered_is_closed_for_silence_only_after_four_misses_in_a_row',
               'after_shutdown_nothing_connects_again', 'nothing_failed_where_nobody_was_looking')
 INVARIANTS += ('every_connection_was_made_as_this_trader',)
+INVARIANTS += ('the_trader_connects_the_way_a_production_trader_does',)
 
 
 def _run(*steps) -> ReconnectDriver:
@@ -853,6 +893,66 @@ def test_pinned_the_trader_is_one_of_four_accounts_of_its_login_and_comes_back_f
     assert len(state.gateway.sessions) == 7
     mine_only = [(mine, AAPL.conId, 100.0), (mine, BHP.conId, -40.0)]
     assert seen['the wrapper holds'] == mine_only and seen['the trader holds'] == mine_only
+
+
+def test_pinned_a_trader_that_had_been_up_since_the_day_before_is_told_326_and_asks_again_as_itself():
+    """STRANGER for the trader that meets IB 326 in production: one that has
+    been UP. The trader of every sequence above is seconds old when its link
+    goes; a reconnect is what happens to a trader that was running, for an
+    hour or for weeks. "Up since yesterday, so the id is held by my own dead
+    connection and will not be freed: take another" is the invitation of IB
+    326 at its most reasonable, and it can only be accepted by a trader
+    that is old.
+
+    So this one is: started the way production starts it, and then up for
+    twenty-six hours on every clock it has - its own two records of the wall
+    clock (when the process started, when it connected) and the clock
+    everything else in it reads, on which its one connection answers 3,120
+    heartbeats. Then what was seen on 2026-12-09: four heartbeats go
+    unanswered, the trader closes its end, and the gateway - which still
+    holds the dead connection - says 326 to three attempts before it lets
+    the fourth in. A minute later the socket drops and the gateway holds
+    the id for 400 s.
+
+    Fourteen connections, every one of them client 7's; the three that were
+    let in asked for DU_FAKE's updates and no other. And the sequence was
+    production's: the first connection by the synchronous connect, the
+    thirteen after it by ``connect_async``."""
+    def it_has_been_up_for_twenty_six_hours(machine):
+        machine.world.up_for(26 * 3600.0)
+        machine._reach_quiescence()
+
+    def the_link_falls_silent_and_the_gateway_still_holds_the_id(machine):
+        machine.gateway.connects.extend(['in_use', 'in_use', 'in_use'])
+        machine.the_next_live_requests_get_no_answer(silent=4)
+        machine.time_passes(seconds=125.0)
+
+    age = {}
+
+    def how_old_it_is(machine):
+        trader, now = machine.world.trader, datetime.datetime.now()
+        age['since the process started'] = now - trader.startup_time
+        age['since it connected'] = now - trader.last_connect_time
+
+    state = _run(it_has_been_up_for_twenty_six_hours,
+                 how_old_it_is,
+                 the_link_falls_silent_and_the_gateway_still_holds_the_id,
+                 lambda machine: machine.time_passes(seconds=61.0),
+                 lambda machine: machine.the_socket_drops_and_the_gateway_goes_on_holding_the_traders_client_id(
+                     held_for=400.0))
+    a_day_and_two_hours = datetime.timedelta(hours=26)
+    assert age['since the process started'] >= a_day_and_two_hours and age['since it connected'] >= a_day_and_two_hours
+    me = ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+    told_in_use = ('127.0.0.1', 4002, 7, [])
+    assert state.world.connections() == [me] + [told_in_use] * 3 + [me] + [told_in_use] * 8 + [me]
+    sessions = state.gateway.sessions
+    first = sessions[0]
+    assert first.closed_by == 'client' and first.index not in state.forced
+    assert first.outcomes_of('currentTime') == ['answered'] * (26 * 120) + ['silent'] * 4
+    assert [session.told for session in sessions if session.outcomes_of('startApi') == ['refused']] == (
+        [[CLIENT_ID_IN_USE]] * 11)
+    assert state.gateway.attempt_ways == ['connect'] + ['connect_async'] * 13
+    assert state.gateway.connects == type(state.gateway.connects)()     # every refusal scripted was met
 
 
 # ------------------------------------------------------------------------- the model's own arithmetic
