@@ -23,6 +23,7 @@ from ib_async import Contract, Order, OrderStatus, Trade
 from non_stock_harness import OptionDesk, definition, sdk_over
 from trader import mmr_cli
 from trader.common.reactivex import SuccessFail
+from trader.messaging.clientserver import RPCError
 
 
 @pytest.fixture(autouse=True)
@@ -433,6 +434,84 @@ def test_without_json_a_placed_order_reads_as_placed_with_its_id_and_the_exit_it
     assert '20877' in text and 'PreSubmitted' in text
     assert f'replaced: {_WITHDRAWN}' in text
     assert mmr_cli._exit_code == 0
+
+
+# --------------------------------------------------------------------------
+# An order whose reply never arrived: whichever option was typed, at a limit
+# as at market, and whatever the call raised
+# --------------------------------------------------------------------------
+#
+# test_an_order_whose_reply_never_arrived_is_not_printed_as_a_success types
+# a call on AAPL AT MARKET. With a lost reply to a LIMIT order told as placed
+# it passed, and so did every other test of this file.
+
+
+class _LostReplyDesk(OptionDesk):
+    """A server that is handed the order and whose reply never arrives."""
+
+    def __init__(self, rows, lost):
+        super().__init__(rows)
+        self.lost = lost
+
+    def place_order_simple(self, *args, **kwargs):
+        super().place_order_simple(*args, **kwargs)
+        raise self.lost
+
+
+# What the order call can raise once the order has left: the RPC client's two timeouts after a send, a
+# dropped link, an undecodable reply, and an error of the server's handler, which the client raises again.
+LOST = {
+    'timeout': lambda: TimeoutError('RPC place_order_simple timed out after 30s; outcome UNKNOWN'),
+    'reply unavailable': lambda: TimeoutError(
+        'RPC place_order_simple: reply unavailable after submission; outcome UNKNOWN'),
+    'connection': lambda: ConnectionError('connection reset'),
+    'undecodable': lambda: RuntimeError('reply could not be decoded'),
+    'server ValueError': lambda: ValueError('could not convert string to float'),
+    'server error of a type the client does not know': lambda: RPCError(
+        'RPC error (TraderException): place_order_simple()', exc_type='TraderException'),
+}
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('lost', list(LOST))
+@pytest.mark.parametrize('words, expiry, strike, right, quantity, limit, market', CASES)
+@pytest.mark.parametrize('typed', list(UNDERLYINGS_TYPED))
+def test_a_reply_that_never_arrived_is_not_printed_as_a_success_whichever_option_was_typed(
+        typed, words, expiry, strike, right, quantity, limit, market, lost, side, action, capsys):
+    """A limit order whose reply was lost may be resting at the broker; it is
+    not "only a limit". Whatever was typed and whatever the call raised, the
+    operator reads a failure that names what was lost."""
+    error = LOST[lost]()
+    desk = _LostReplyDesk(_answered_by_ib(typed), error)
+
+    _run(sdk_over(desk), 'options', side, typed, *words)
+
+    assert len(desk.orders) == 1, 'the case: the order did leave'
+    assert (desk.orders[0]['action'], desk.orders[0]['limit_price'], desk.orders[0]['market_order']) == (
+        action, limit, market)
+    printed = _everything_printed(capsys)
+    assert printed and not any(document.get('success') is not False for document in printed), (
+        f'{side} {typed} {" ".join(words)}: the reply was lost ({lost}) and the operator reads a success')
+    assert str(error) in json.dumps(printed[-1])
+    assert mmr_cli._exit_code == 1
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('lost', ['timeout', 'server ValueError'])
+@pytest.mark.parametrize('typed, case', [('spy', CASES[0]), ('aapl', CASES[1])],
+                         ids=['a put at a limit', 'a call at market'])
+def test_without_json_a_reply_that_never_arrived_reads_as_a_failure(typed, case, lost, side, action, capsys):
+    """The text an operator at the prompt reads, for the same loss: what was
+    lost, and never `success`."""
+    error = LOST[lost]()
+    desk = _LostReplyDesk(_answered_by_ib(typed), error)
+
+    text = _run_without_json(sdk_over(desk), capsys, 'options', side, typed, *case[0])
+
+    assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
+    assert str(error) in text
+    assert 'success' not in text
+    assert mmr_cli._exit_code == 1
 
 
 # --------------------------------------------------------------------------
