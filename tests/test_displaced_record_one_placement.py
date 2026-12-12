@@ -518,6 +518,43 @@ async def test_the_halves_of_a_position_crossing_order_report_once_in_the_reply_
         stack.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['placed'] + list(FAILURES))
+@pytest.mark.parametrize('door', list(EXPRESSIVE_DOORS))
+async def test_the_expressive_path_reads_its_record_while_it_holds_the_order_lock(tmp_path, door, failure):
+    """Every read of the record that an expressive placement causes happens while the
+    placing task holds the order lock: the discard at the start, which finds nothing, and
+    the report at the end, which finds what this placement cancelled. Read after the lock
+    had been released, the record would be the next request's to find first. And nothing
+    is re-placed, whatever became of the close."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    trader = stack.trader
+    try:
+        await _place_book(stack, 'two-exits', OPERATOR)
+        if failure != 'placed':
+            _fail_the_close(stack.broker, failure)
+        reads, read = [], trader.executioner.pop_displaced
+
+        def watched():
+            record = read()
+            reads.append((trader._order_lock_owner is asyncio.current_task(), len(record)))
+            return record
+
+        async def no_restore(displaced):
+            raise AssertionError('the expressive path re-placed a cancelled exit')
+
+        trader.executioner.pop_displaced = watched
+        trader._restore_displaced = no_restore
+
+        result = await EXPRESSIVE_DOORS[door](stack, OPERATOR)
+
+        assert result.is_success() is (failure == 'placed')
+        assert reads == [(True, 0), (True, 2)]
+        assert _record(stack) == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
 REPORT_FAULTS = ('the-record-cannot-be-read', 'the-lines-cannot-be-written', 'the-sentence-cannot-be-written')
 
 

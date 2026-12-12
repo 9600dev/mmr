@@ -483,3 +483,82 @@ async def test_an_exit_claimed_in_memory_and_refused_before_any_reservation_says
         assert not result.is_success() and attempts == [] and d.in_memory() == []
         assert result.not_submitted is True
         assert d.memory.get('the-exit')['status'] == 'REJECTED'
+
+
+# ---------------------------------------------------------------------------
+# 5. The intent a failure was filed under, and the same arm on the other path
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_refused_direct_order_sent_without_an_intent_id_names_the_intent_it_was_filed_under(tmp_path):
+    """The CLI and the SDK send an intent id with every direct order. A caller that sends
+    none still gets one - the trader claims the request under an id of its own - and until
+    BUG-30 was repaired only the reply of a PLACED order carried it: a refusal filed
+    REJECTED in the journal answered with no id, so its row could not be found from the
+    reply."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        (stop_id,) = await _place_book(stack, 'one-exit')
+        stack.broker.no_order_id()
+
+        result = await stack.api.place_order_simple(
+            audit(), 'SELL', equity_amount=None, quantity=100, limit_price=None, market_order=True)
+
+        assert not result.is_success() and result.not_submitted is True
+        assert result.client_intent_id.startswith('simple:') and result.client_intent_id in result.error
+        row = stack.journal(result.client_intent_id)
+        assert (row['status'], row['orders']) == ('REJECTED', [])
+        assert names_order(result, stop_id)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_an_approve_that_raises_before_any_order_was_reserved_says_nothing_was_sent(tmp_path):
+    """The branch that files a failed direct order is the one any placement ends in when it
+    RAISES instead of returning its refusal. An approve whose look at the position raises
+    has reserved nothing and sent nothing: it says so, and names its intent, as a returned
+    refusal always did."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        def unreadable(*args, **kwargs):
+            raise RuntimeError('the position cannot be read')
+
+        stack.trader.split_for_order = unreadable
+        result = await stack.api.place_expressive_order(
+            audit(), 'SELL', 100, {'order_type': 'MARKET'}, algo_name='proposal', client_intent_id='raised')
+
+        assert not result.is_success() and 'the position cannot be read' in result.error
+        assert result.not_submitted is True and result.client_intent_id == 'raised'
+        row = stack.journal('raised')
+        assert (row['status'], row['orders']) == ('REJECTED', [])
+        assert stack.broker.sent == [] and stack.broker.cancels == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_crossing_approve_that_raises_after_its_reduction_went_out_does_not_say_so(tmp_path):
+    """...and the same branch after an order WAS reserved: SELL 130 against 100 held, the
+    reduction of 100 is at the broker, and the gate raises while it judges the opening 30.
+    The failure is UNKNOWN - an order of this intent is out - and never "nothing was
+    sent"; the stop the reduction cancelled is named."""
+    stack = staged_stack(tmp_path, held=100, other_held=50, gate=True)
+    try:
+        (stop_id,) = await _place_book(stack, 'one-exit')
+
+        def the_gate_raises(*args, **kwargs):
+            raise RuntimeError('the event store cannot be read')
+
+        stack.trader.risk_gate.evaluate = the_gate_raises
+        result = await stack.api.place_expressive_order(
+            audit(), 'SELL', 130, {'order_type': 'MARKET'}, algo_name='proposal', client_intent_id='crossing')
+
+        assert not result.is_success() and result.error.startswith('UNKNOWN: intent crossing: ')
+        assert result.not_submitted is False and result.client_intent_id == 'crossing'
+        row = stack.journal('crossing')
+        assert row['status'] == 'UNKNOWN' and len(row['orders']) == 1
+        assert _sent(stack, 1) == [('AUDIT', 'MKT', 'SELL', 100.0)] and stack.broker.cancels == [stop_id]
+        assert names_order(result, stop_id) and _record(stack) == []
+    finally:
+        stack.close()
