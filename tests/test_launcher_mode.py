@@ -28,10 +28,11 @@ HOW
     (``Live``, ``~``, no value, quotes, a trailing comment). On the small file a rewrite of
     line 1 only, or of a line the launcher wrote itself only, cannot be told from the real one.
 
-    Two statements fail today and are stated as xfail(strict): an invocation that starts no
-    service must not edit the configuration file (BUG-88: ``--cli`` rewrites a live stack's
-    trader.yaml to paper) and the file named with ``--config`` must be the file the services
-    read (BUG-89: they are launched without it). The setup wizard, the other way a mode gets
+    Two statements failed when this file was written and were stated as xfail(strict). One
+    is fixed and is an ordinary test now: ``--cli``, which starts no service, must not edit
+    the configuration file (BUG-88: it rewrote a live stack's trader.yaml to paper). The
+    other still fails: the file named with ``--config`` must be the file the services read
+    (BUG-89: they are launched without it). The setup wizard, the other way a mode gets
     into the file, follows, with the route by which it writes a mode that resolves live
     (BUG-87), and a third failing statement found while putting it on the real file: on a
     first run the stack is started in the launcher's own mode, not the one the wizard has
@@ -468,12 +469,14 @@ class TestCliMode:
         assert first_line(box.trader_yaml) == 'trading_mode: paper'
         assert resolved_without_a_variable(box) == 'paper'
 
-    @pytest.mark.xfail(strict=True, reason='BUG-88: start_mmr.sh defaults the mode to paper and rewrites trading_mode '
-                                           'before it reaches the --cli branch, so opening a second terminal with '
-                                           '--cli turns a live stack\'s trader.yaml into paper')
     def test_cli_leaves_the_configuration_file_of_a_running_stack_alone(self, box):
         """The launcher's own banner tells the operator to run `./start_mmr.sh --cli` in
-        another terminal. An invocation that starts no service changes no configuration."""
+        another terminal. An invocation that starts no service changes no configuration.
+
+        (BUG-88, a strict xfail until it was fixed: the launcher defaulted the mode to paper
+        and rewrote trading_mode before it reached the --cli branch, so opening a second
+        terminal turned a live stack's trader.yaml into paper. The table around this case is
+        tests/test_launcher_cli_writes_nothing.py.)"""
         box.write_yaml('trading_mode: live')
         before = box.trader_yaml.read_bytes()
         run = ended(box, '--cli')

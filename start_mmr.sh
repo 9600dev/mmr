@@ -583,9 +583,18 @@ else
     IB_PORT=7497
 fi
 
-# Update trader.yaml so Python config picks up the mode
-sed -i.bak "s/^trading_mode:.*/trading_mode: ${TRADING_MODE}/" "$TRADER_CONFIG"
-rm -f "${TRADER_CONFIG}.bak"
+# Update trader.yaml so Python config picks up the mode.
+#
+# Not under --cli. That invocation launches no service: it is what the banner
+# below tells the operator to run in a second terminal, beside a stack that is
+# already up. Rewriting the line there put this script's mode - with no flag,
+# the default, paper - into the file of a LIVE stack, and the file's mode is
+# what a service started later without TRADING_MODE believes. The CLI itself
+# is still handed TRADING_MODE, exactly as before; only the file is left alone.
+if [ "$CLI_MODE" != true ]; then
+    sed -i.bak "s/^trading_mode:.*/trading_mode: ${TRADING_MODE}/" "$TRADER_CONFIG"
+    rm -f "${TRADER_CONFIG}.bak"
+fi
 
 # ─── Helper Functions ────────────────────────────────────────────────────────
 
