@@ -90,8 +90,10 @@ replace the first; this gateway answers every such request it gets, so a
 test reads which accounts were asked for, not which one "won". The accounts
 beside the trader's have no orders, no executions and no PnL. And the gateway
 says "client id in use" when a test tells it to - to whoever connects next
-('in_use'), or to one client id until a given instant (``held_client_ids``):
-it does not find out by itself that two of its connections share an id.
+('in_use'), to whoever connects for as long as the test says
+(``turning_away = 'in_use'``), or to one client id until a given instant
+(``held_client_ids``): it does not find out by itself that two of its
+connections share an id.
 Asked about an account the login does not manage, it answers with nothing
 and an end marker; what IB says in that case is not known here, and a test
 of such a login reads what the trader ASKED, not what it was told.
@@ -488,8 +490,16 @@ class FakeGateway:
         #             the client says who it is - is answered with IB 326 "client id is
         #             already in use", and the socket is closed (CLIENT_ID_IN_USE)
         self.connects: Deque[str] = collections.deque()
-        # True: the gateway is down - every connection attempt is refused until it is False again.
-        self.down = False
+        # What the gateway does to EVERY connection attempt until further notice - whatever is
+        # scripted in ``connects``, which is left as it is meanwhile:
+        #   None       nothing: an attempt is let in, or meets what is scripted for it
+        #   'refuse'   the gateway is down: the port is closed
+        #   'in_use'   the gateway is UP and goes on holding the client id of whoever connects (another
+        #              process has it; a connection that died is still there on its side): each attempt
+        #              is accepted, says who it is, and is told IB 326 and closed - the scripted
+        #              'in_use', for as long as this stands
+        # ``down`` (below) is the first of the two under its older name.
+        self.turning_away: Optional[str] = None
         # client id -> the loop time until which the gateway HOLDS it: a connection
         # that says this id before then is told IB 326 and closed, as with 'in_use',
         # and one that says any other id is let in. ('in_use' refuses whoever
@@ -535,11 +545,25 @@ class FakeGateway:
         # itself the timer would re-arm forever. Pacing is not under test.
         monkeypatch.setattr(Client, 'MaxRequests', 0)
 
+    @property
+    def down(self) -> bool:
+        """True: no attempt gets in until this is False again. Setting it True
+        is the gateway going down - every attempt is refused; setting it False
+        lets attempts in again, whichever way they were being turned away
+        (``turning_away``)."""
+        return self.turning_away is not None
+
+    @down.setter
+    def down(self, down: bool) -> None:
+        self.turning_away = 'refuse' if down else None
+
     async def accept(self, conn: Connection, host: str = HOST, port: int = PORT) -> None:
         self.attempts.append(self.loop.time())
         self.attempt_addresses.append((host, port))
         self.attempt_ways.append(self.way_in)
-        outcome = 'refuse' if self.down else (self.connects.popleft() if self.connects else 'ok')
+        if self.turning_away not in (None, 'refuse', 'in_use'):
+            raise AssertionError(f'the gateway cannot turn every attempt away with {self.turning_away!r}')
+        outcome = self.turning_away or (self.connects.popleft() if self.connects else 'ok')
         self.attempt_outcomes.append(outcome)
         self.wake()
         if outcome == 'refuse':
