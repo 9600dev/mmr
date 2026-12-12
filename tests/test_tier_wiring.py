@@ -736,6 +736,50 @@ async def test_an_opening_half_under_the_threshold_needs_no_key(desk, path):
     assert sent(trader) == [('SELL', 10.0), ('SELL', 10.0)]
 
 
+# The four flips above are SELLs through a long. The other direction takes the
+# same lines with another answer from the position read - a BUY against a
+# short is "an exit" to the classifier until the short is covered - and until
+# a follow-up to the review of 2026-12-10 no example sent one over the
+# threshold: with the opening half of a BUY through a short exempted at the
+# tier, every example in this file passed, and the property in
+# tests/invariants/test_gate_valuation.py passed under one Hypothesis seed in
+# twelve.
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+async def test_the_opening_half_of_a_buy_through_a_short_needs_the_key_and_the_cover_does_not(desk, path):
+    """Short 10, BUY 20, threshold 100 USD, no key. The 10 cover; the ten
+    that open a long are 101 USD at the ask and are an OPENING."""
+    trader = desk(threshold=100.0, positions=[(stock(), -10)])
+    result = await ORDER_PATHS[path](trader, stock(), 'BUY', 20)
+    assert sent(trader) == [('BUY', 10.0)]                   # only the cover reached the broker
+    outcome = result.execution_outcome if path == 'direct' else result.obj
+    assert outcome['reduction']['status'] == 'SUBMITTED'
+    assert outcome['opening']['status'] == 'REJECTED' and outcome['opening']['quantity'] == 10.0
+    assert NEEDS_KEY in outcome['opening']['error'] and '101.00' in outcome['opening']['error']
+    assert [record.metadata.get('exit_class') for record in submissions(trader)] == [True]
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+async def test_with_the_key_both_halves_of_a_buy_through_a_short_are_placed(desk, path):
+    trader = desk(threshold=100.0, positions=[(stock(), -10)])
+    result = await ORDER_PATHS[path](trader, stock(), 'BUY', 20, approver_key=KEY)
+    assert result.is_success(), result.error
+    assert sent(trader) == [('BUY', 10.0), ('BUY', 10.0)]
+    assert [record.metadata.get('exit_class') for record in submissions(trader)] == [True, None]
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+async def test_an_opening_half_of_a_buy_through_a_short_under_the_threshold_needs_no_key(desk, path):
+    """One share fewer: the nine that open are 90.90 USD."""
+    trader = desk(threshold=100.0, positions=[(stock(), -10)])
+    result = await ORDER_PATHS[path](trader, stock(), 'BUY', 19)
+    assert result.is_success(), result.error
+    assert sent(trader) == [('BUY', 10.0), ('BUY', 9.0)]
+
+
 # ---------------------------------------------------------------------------
 # An order that ADDS to a position
 # ---------------------------------------------------------------------------
