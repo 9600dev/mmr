@@ -202,7 +202,22 @@ while [[ $# -gt 0 ]]; do
         shift
         ;;
     --config)
-        TRADER_CONFIG="$2"
+        # The file named here is the one this script checks, edits and names
+        # in its banner. EXPORTED, it is also the one every process launched
+        # below reads: the services are started without a --config of their
+        # own, and TRADER_CONFIG is what the Container, the risk-limits loader,
+        # the dashboard and the CLI all honour first. Assigned to a plain shell
+        # variable (as it was), the flag reached the children only when the
+        # invoking shell had exported TRADER_CONFIG itself; otherwise the
+        # stack ran on ~/.config/mmr/trader.yaml under a banner naming this
+        # file. ABSOLUTE, against the invoking directory: this script changes
+        # to $MMR_DIR before it launches anything, where a relative name is
+        # another file, or none.
+        case "$2" in
+            /*) TRADER_CONFIG="$2" ;;
+            *)  TRADER_CONFIG="$PWD/$2" ;;
+        esac
+        export TRADER_CONFIG
         shift; shift
         ;;
     --cli)
@@ -266,7 +281,8 @@ Add-ons (combine with any mode above):
 Trading mode (host services only):
   --paper              Paper trading (default)
   --live               Live trading
-  --config <path>      Override trader.yaml location
+  --config <path>      Override trader.yaml location, for this script and
+                       for every process it launches
                        (default: $HOME/.config/mmr/trader.yaml)
 
 Lifecycle:

@@ -28,11 +28,11 @@ HOW
     (``Live``, ``~``, no value, quotes, a trailing comment). On the small file a rewrite of
     line 1 only, or of a line the launcher wrote itself only, cannot be told from the real one.
 
-    Two statements failed when this file was written and were stated as xfail(strict). One
-    is fixed and is an ordinary test now: ``--cli``, which starts no service, must not edit
-    the configuration file (BUG-88: it rewrote a live stack's trader.yaml to paper). The
-    other still fails: the file named with ``--config`` must be the file the services read
-    (BUG-89: they are launched without it). The setup wizard, the other way a mode gets
+    Two statements failed when this file was written and were stated as xfail(strict). Both
+    are fixed and are ordinary tests now: ``--cli``, which starts no service, must not edit
+    the configuration file (BUG-88: it rewrote a live stack's trader.yaml to paper), and
+    the file named with ``--config`` must be the file the services read (BUG-89: they were
+    launched without it). The setup wizard, the other way a mode gets
     into the file, follows, with the route by which it writes a mode that resolves live
     (BUG-87), and a third failing statement found while putting it on the real file: on a
     first run the stack is started in the launcher's own mode, not the one the wizard has
@@ -411,18 +411,20 @@ class TestTheConfigurationFile:
             assert call['arguments'] == [], module          # and nothing else on its command line
 
     def test_a_config_file_the_caller_had_already_exported_does_reach_the_services(self, box):
-        """The nuance of BUG-89: assigning an EXPORTED variable keeps it exported, so the
-        flag works exactly when TRADER_CONFIG was already in the invoking shell's environment."""
+        """The nuance of BUG-89 as it was: assigning an EXPORTED variable keeps it exported, so
+        the flag worked - before the fix too - when TRADER_CONFIG was already in the invoking
+        shell's environment. (It works without that now: the next test.)"""
         box.write_yaml('trading_mode: paper')
         chosen = box.write_yaml('trading_mode: paper', box.root / 'chosen.yaml')
         run = start(box, '--config', str(chosen), '--live', env={'TRADER_CONFIG': str(box.trader_yaml)})
         assert first_line(chosen) == 'trading_mode: live'
         assert {told_configuration_file(call, str(box.trader_yaml)) for call in run.services().values()} == {str(chosen)}
 
-    @pytest.mark.xfail(strict=True, reason='BUG-89: start_mmr.sh assigns --config to an unexported shell variable and '
-                                           'launches the services without it, so it edits and reports one file while '
-                                           'the services read ~/.config/mmr/trader.yaml')
     def test_the_file_named_with_config_is_the_file_every_service_reads(self, started_with_config):
+        """(BUG-89, a strict xfail until it was fixed: start_mmr.sh assigned --config to an
+        unexported shell variable and launched the services without it, so it edited and
+        reported one file while the services read ~/.config/mmr/trader.yaml. The table around
+        this case is tests/test_launcher_config_flag.py.)"""
         box, chosen, run = started_with_config
         assert run.banner('Config:') == str(chosen)
         told = {module: told_configuration_file(call, str(box.trader_yaml)) for module, call in run.services().items()}
