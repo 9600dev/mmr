@@ -31,6 +31,7 @@ import functools
 import inspect
 import io
 import json
+import re
 import subprocess
 from types import SimpleNamespace
 
@@ -500,6 +501,39 @@ def test_today_the_liquidation_reports_each_close_on_a_line_of_its_own():
     assert [result.flat.count(f'Close {symbol}: failed') for symbol in ('F', 'BHP', 'GOOGL')] == [0, 1, 0]
     assert f'Close BHP: failed — {rpc.refusals[4036812]}' in result.flat
     assert 'All open orders cancelled' in result.flat and result.returncode == 1
+
+
+def _size_listed_for(symbol: str, held: float) -> float:
+    """The size on ``symbol``'s line of the list close-all-positions prints before it
+    asks - however the number is written. A dry run prints the same list and sends
+    nothing."""
+    rpc = AccountRpc([Holding(symbol, 500001, held, currency='AUD', exchange='ASX', primary='ASX', price=24.1)])
+    result = run_mmr(['close-all-positions', '--dry-run'], sdk_over(rpc))
+    assert rpc.orders == [] and rpc.made('cancel_all') == []
+    (listed,) = re.findall(rf'{symbol}: ([0-9.]+) shares', result.flat)
+    return float(listed)
+
+
+@pytest.mark.parametrize('held', [100.0, -340.0])
+def test_the_liquidation_lists_a_whole_size_as_the_size_it_will_close(held):
+    assert _size_listed_for('WDS', held) == abs(held)
+
+
+NEW_WP_29_2 = pytest.mark.xfail(strict=True, reason=(
+    "NEW-WP-29-2: the list close-all-positions prints before it asks for consent rounds every size to a whole "
+    "number of shares (f'{abs(pos):.0f}', half to even) - 7.5 held is listed as '8 shares', 2.5 as '2 shares' and "
+    "0.4 as '0 shares' - while the orders it then sends are for 7.5, 2.5 and 0.4"))
+
+
+@NEW_WP_29_2
+@pytest.mark.parametrize('held', [7.5, 2.5, -0.4])
+def test_the_liquidation_lists_a_fractional_size_as_the_size_it_will_close(held):
+    """What the operator is shown, and asked to say yes to, is what is then sent. For
+    a whole number of shares it is (above); a fractional holding is listed
+    rounded - to the nearest even on a half - and one of less than half a share
+    as "0 shares". (`close` asks with the size as it is: its prompt formats the
+    quantity with ``:g``.)"""
+    assert _size_listed_for('WDS', held) == abs(held)
 
 
 PLAN = {'current_total': 5293.0, 'target_total': 4000.0, 'scale_factor': 0.7557,
