@@ -657,6 +657,19 @@ def a_service_that_is_up(site, tmp_path_factory, how: str, changes: dict):
 #     every spelling of a flag               the words the Container reads, as it reads them: a
 #                                            start that read the variable a second time, and
 #                                            knew `true` and `false` only, passes the four rows
+#
+#     however the three keys are stated      each one in the file; or in its variable, over a
+#                                            file that says something else or does not have
+#                                            the key; or in the file beside a variable that is
+#                                            set and EMPTY (what compose forwards for a
+#                                            variable nobody set: no statement at all) - and
+#                                            the file at its default path, or named by
+#                                            TRADER_CONFIG as it is in the container
+#
+# A variable beats the file in BOTH directions - `REQUIRE_PROPOSAL_APPROVAL=false` over a file
+# that says true switches the gate off, in the statement above: it is the operator's last word,
+# tighter or looser. So each key is tried both ways. A start that kept the stricter of variable
+# and file, or the looser, passes whichever half pulls its way.
 
 VARIABLE_OF = {GATE: 'REQUIRE_PROPOSAL_APPROVAL', TIER: 'APPROVER_REQUIRED_ABOVE_USD', TTL: 'PROPOSAL_TTL_HOURS'}
 
@@ -674,6 +687,71 @@ class Stated(NamedTuple):
     in_force: object                    # what must be in force
     variable: Optional[str]             # its variable: None when it is not set, '' when it is set and empty
     in_the_file: object                 # what the file says; UNSTATED when the file does not have the key
+
+
+# The three variables at once, each over a file that says the opposite. Every one TIGHTENS what
+# the file says (the start the second review made) ...
+EVERY_VARIABLE_TIGHTENS = {GATE: Stated(True, 'true', False), TIER: Stated(2500.5, '2500.5', 9_999_999),
+                           TTL: Stated(2.0, '2', 500)}
+# ... and every one LOOSENS it: the gate and the tier are switched OFF over a file that has them
+# on, and a proposal lives 500 hours where the file says an hour and a half.
+EVERY_VARIABLE_LOOSENS = {GATE: Stated(False, 'false', True), TIER: Stated(0.0, '0', 5000),
+                          TTL: Stated(500.0, '500', 1.5)}
+# A threshold that is looser than the file's and still ON, beside a gate and a time-to-live that
+# only the file states.
+A_LOOSER_THRESHOLD_STILL_ON = {GATE: Stated(True, None, True), TIER: Stated(9_999_999.0, '9999999', 2500.5),
+                               TTL: Stated(1.5, None, 1.5)}
+# A trader.yaml that has none of the three keys - written before they existed, or by hand: the
+# variables are all there is.
+THE_VARIABLES_ALONE = {GATE: Stated(True, 'yes', UNSTATED), TIER: Stated(5000.0, '5000', UNSTATED),
+                       TTL: Stated(1.5, '1.5', UNSTATED)}
+# Variables that are set and EMPTY, as compose forwards `${VAR:-}` for a variable nobody set: no
+# statement at all, so the file's strict values stand. (Tried where compose is: in the container,
+# with TRADER_CONFIG naming the file.)
+EMPTY_VARIABLES ={GATE: Stated(True, '', True), TIER: Stated(5000, '', 5000), TTL: Stated(1.5, '', 1.5)}
+TRIED_IN_EVERY_RUN = (EVERY_VARIABLE_TIGHTENS, EVERY_VARIABLE_LOOSENS, A_LOOSER_THRESHOLD_STILL_ON,
+                      THE_VARIABLES_ALONE, EMPTY_VARIABLES)
+
+# The four places a key can be stated in.
+IN_THE_FILE, OVER_THE_FILE, WHERE_THE_FILE_IS_SILENT, BESIDE_AN_EMPTY_VARIABLE = PLACES = (
+    'in the file', 'in its variable, over a file that says otherwise',
+    'in its variable, the file not having the key', 'in the file, beside its variable set and empty')
+
+
+def the_place_of(said: Stated) -> str:
+    if said.variable is None:
+        return IN_THE_FILE
+    if said.variable == '':
+        return BESIDE_AN_EMPTY_VARIABLE
+    return WHERE_THE_FILE_IS_SILENT if said.in_the_file is UNSTATED else OVER_THE_FILE
+
+
+def stated_in(place: str, value, spelt: str, otherwise) -> Stated:
+    """``value`` stated in ``place``: ``spelt`` is how its variable has it, ``otherwise`` what a
+    file that disagrees says."""
+    if place == IN_THE_FILE:
+        return Stated(value, None, value)
+    if place == BESIDE_AN_EMPTY_VARIABLE:
+        return Stated(value, '', value)
+    meant = value if isinstance(value, bool) else float(value)      # a variable holds text: its number is a float
+    return Stated(meant, spelt, UNSTATED if place == WHERE_THE_FILE_IS_SILENT else otherwise)
+
+
+any_threshold = st.one_of(st.just(0), positive_money)
+
+
+@st.composite
+def three_keys_stated(draw):
+    """Each of the three keys stated in one of the four places - and not all three simply in
+    the file, which is a statement the class below already makes."""
+    gate = draw(st.booleans())
+    spelt = draw(st.sampled_from(TestWrittenCorrectlyIsInForceInEitherMode.SPELT[gate]))
+    threshold, another = draw(st.tuples(any_threshold, any_threshold).filter(lambda two: two[0] != two[1]))
+    hours, other_hours = draw(st.tuples(positive_hours, positive_hours).filter(lambda two: two[0] != two[1]))
+    places = draw(st.tuples(*[st.sampled_from(PLACES)] * 3).filter(lambda three: set(three) != {IN_THE_FILE}))
+    return {GATE: stated_in(places[0], gate, spelt, not gate),
+            TIER: stated_in(places[1], threshold, repr(threshold), another),
+            TTL: stated_in(places[2], hours, repr(hours), other_hours)}
 
 
 def what_it_holds(trader) -> tuple:
@@ -834,6 +912,89 @@ class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
                     f'{how}: REQUIRE_PROPOSAL_APPROVAL={spelt!r} over a file that says {not expected} - the service on '
                     f'{trader.ib_account} was constructed with the gate {"on" if constructed[0] else "off"} and is UP '
                     f'with it {"on" if gate_is_on(trader) else "off"}')
+
+    def test_the_statements_tried_in_every_run_mean_what_they_say_and_pull_both_ways(self):
+        """So that none of them can drift into agreeing with its file, or all into one direction."""
+        spelt = TestWrittenCorrectlyIsInForceInEitherMode.SPELT
+        for stated in TRIED_IN_EVERY_RUN:
+            assert set(stated) == set(POLICY_KEYS)
+            for key, said in stated.items():
+                if said.variable in (None, ''):
+                    assert said.in_force == said.in_the_file            # no variable, or an empty one: the file's word
+                elif key == GATE:
+                    assert said.variable in spelt[said.in_force]
+                else:
+                    assert float(said.variable) == said.in_force
+        tightens, loosens = EVERY_VARIABLE_TIGHTENS, EVERY_VARIABLE_LOOSENS
+        assert {the_place_of(said) for stated in (tightens, loosens) for said in stated.values()} == {OVER_THE_FILE}
+        assert (tightens[GATE].in_force, tightens[GATE].in_the_file) == (True, False)
+        assert 0 < tightens[TIER].in_force < tightens[TIER].in_the_file
+        assert 0 < tightens[TTL].in_force < tightens[TTL].in_the_file
+        assert (loosens[GATE].in_force, loosens[GATE].in_the_file) == (False, True)
+        assert loosens[TIER].in_force == 0 < loosens[TIER].in_the_file          # the tier OFF, over a file that has it on
+        assert loosens[TTL].in_force > loosens[TTL].in_the_file > 0
+        still_on = A_LOOSER_THRESHOLD_STILL_ON[TIER]
+        assert the_place_of(still_on) == OVER_THE_FILE and still_on.in_force > still_on.in_the_file > 0
+        assert {the_place_of(said) for said in THE_VARIABLES_ALONE.values()} == {WHERE_THE_FILE_IS_SILENT}
+        assert {the_place_of(said) for said in EMPTY_VARIABLES.values()} == {BESIDE_AN_EMPTY_VARIABLE}
+        # ... and where the file is silent or the variable empty, what must be in force is not the
+        # code default either: a start that fell back to it would be seen.
+        defaults = inspect.signature(Trader.__init__).parameters
+        for stated in (THE_VARIABLES_ALONE, EMPTY_VARIABLES):
+            assert all(stated[key].in_force != defaults[key].default for key in POLICY_KEYS)
+
+    @given(stated=three_keys_stated())
+    @settings(max_examples=200, deadline=None)
+    def test_whatever_is_drawn_is_a_statement_that_means_what_it_says(self, stated):
+        """(Nothing is started.) What the property below is handed: three keys, not all simply
+        in the file; a variable that spells what must be in force, over a file that says
+        something else; and the file's own word wherever there is no variable or an empty one."""
+        spelt = TestWrittenCorrectlyIsInForceInEitherMode.SPELT
+        assert set(stated) == set(POLICY_KEYS)
+        assert {the_place_of(said) for said in stated.values()} != {IN_THE_FILE}
+        for key, said in stated.items():
+            place = the_place_of(said)
+            if place in (IN_THE_FILE, BESIDE_AN_EMPTY_VARIABLE):
+                assert said.in_force == said.in_the_file
+            else:
+                assert said.variable in spelt[said.in_force] if key == GATE else float(said.variable) == said.in_force
+                assert place == WHERE_THE_FILE_IS_SILENT or said.in_the_file != said.in_force
+
+    def test_every_place_a_key_can_be_stated_in_is_drawn_for_every_key(self):
+        """(Nothing is started.) So that the property below cannot shrink to one place, or to
+        one key in its variable, unnoticed."""
+        drawn = set()
+
+        @given(stated=three_keys_stated())
+        @settings(max_examples=200, deadline=None, database=None)
+        def draw(stated):
+            drawn.update((key, the_place_of(said)) for key, said in stated.items())
+
+        draw()
+        assert drawn == {(key, place) for key in POLICY_KEYS for place in PLACES}
+
+    # An example is a real start. One that fails is reported as it was drawn, every statement that
+    # is not in force named: minimising it would cost some hundreds of starts for each way.
+    @EVERY_WAY
+    @given(stated=three_keys_stated(), by_trader_config=st.booleans())
+    @example(stated=EVERY_VARIABLE_TIGHTENS, by_trader_config=False)
+    @example(stated=EVERY_VARIABLE_TIGHTENS, by_trader_config=True)
+    @example(stated=EVERY_VARIABLE_LOOSENS, by_trader_config=False)
+    @example(stated=A_LOOSER_THRESHOLD_STILL_ON, by_trader_config=False)
+    @example(stated=THE_VARIABLES_ALONE, by_trader_config=False)
+    @example(stated=EMPTY_VARIABLES, by_trader_config=True)
+    @settings(max_examples=6, deadline=None, phases=(Phase.explicit, Phase.reuse, Phase.generate))
+    def test_however_the_three_keys_are_stated_each_is_in_force_once_the_service_is_up(
+            self, site, tmp_path_factory, how, stated, by_trader_config):
+        """For ANY way of stating the three keys - each in the file, in its variable over a
+        file that says something else or does not have the key, or in the file beside an empty
+        variable - with the file at its default path or named by TRADER_CONFIG, in either mode
+        and each way of naming it: every one of the three is in force on the service that is up."""
+        with a_service_that_is_up_as_stated(site, tmp_path_factory, how, stated, by_trader_config) as (trader, constructed):
+            assert on_the_account_it_was_told(trader, how)
+            assert not_in_force(trader, stated) == [], (
+                f'{how}{", TRADER_CONFIG naming the file" if by_trader_config else ""}: the service on {trader.ib_account} was '
+                f'constructed holding (gate, threshold, time-to-live) = {constructed} and is UP holding {what_it_holds(trader)}')
 
 
 class TestWrittenWronglyIsRefusedOrStricterInEitherMode:
