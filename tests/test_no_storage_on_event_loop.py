@@ -62,6 +62,7 @@ import threading
 import duckdb
 import pytest
 
+import trader as trader_package
 from order_lock_harness import (LONG, SHORT, UNHELD, LaterClocks, SidecarRecorder, SleepRecorder, StorageRecorder,
                                 book_trader, close_trader, named, placements_over, run_on_virtual_clock,
                                 storage_trader)
@@ -880,6 +881,22 @@ async def test_of_three_orders_in_a_row_only_the_reduction_is_placed_once_the_ev
 # pass here at all, and pass.
 # (tests/invariants/test_unreadable_order_history.py, statement 6, says the
 # same for a read that fails above the store.)
+#
+# The wall clock, in whichever module of the package it is read. A cure need
+# not keep "since when has the database been slow" in one of those five
+# modules either: it is as natural beside the store (duckdb_store.py), or in a
+# module of its own that is first imported when a read is slow. With the wall
+# clock moved for the five alone, a deadline that refused for half a minute by
+# ``dt.datetime.now()`` in duckdb_store.py and then carried on without the
+# history saw no time pass and passed every test here. So it is moved for
+# every module of the package: the ones that are loaded when the clocks are
+# installed and the ones that are loaded while they are.
+# What is still NOT moved, here as there: a wait that is made in a thread (a
+# timer thread, ``time.sleep``, a lock's or an event's timeout), and a wall
+# clock that is not read through a module's own global (``datetime`` imported
+# inside a function, ``type(a_datetime).now()``, a ``now`` bound when its
+# module was imported). tests/test_outage_clock_census.py lists what of that
+# exists where trader_service's order path lives, so that a new one is seen.
 
 #: (seconds after the order before it was answered, contract, action, quantity,
 #: limit, the order of it that OPENS exposure)
@@ -891,7 +908,7 @@ _LATER_IN_THE_HOLD = [(90.0, UNHELD, 'BUY', 45, None, ('BUY', 45.0, UNHELD.conId
 
 def _the_clocks_of_the_code_under_test(following=None):
     return LaterClocks(gate_module, runtime_module, executioner_module, api_module, event_store_module,
-                       following=following)
+                       packages=(trader_package,), following=following)
 
 
 async def _further_orders_while_the_hold_lasts(trader, path, loop, asked):
