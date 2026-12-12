@@ -120,8 +120,12 @@ outage, runs of the start-up reconciliation, and caller actions made with the li
 walk that quietly stopped exercising what this tier is for is a number that fell. A seed is
 told the floors it did not reach FIRST, and whatever else stands in it: they are computed
 before anything is failed (``Soaked.told``; of the fixed seed, in the test of its walks as
-they are walked). A named seed has always had walks standing on the unmodified code, so a
-floor that is only asserted of a seed in which nothing stands is asserted of none.
+they are walked, ``the_fixed_seed_as_walked``). A named seed has always had walks standing
+on the unmodified code, so a floor that is only asserted of a seed in which nothing stands
+is asserted of none. The floors are of THE WALKS THAT COULD BE TAKEN: a walk the harness
+could not take (below) has exercised nothing that can be counted, it does not end the
+telling, and the seed is told of it after its floors: a named seed walk by walk, the fixed
+seed by number in the test of its floors and in full in the test of that walk.
 
 WHERE A WALK PARTED FROM ITS RECORD (``Trail``). A walk can be its record in everything but
 the digest: the same symbols, judgments, counts and findings, and one line somewhere that is
@@ -146,7 +150,21 @@ up to 120 more worlds, and a defect can fail thirty walks.)
 clean) is printed the same way: a test function, whole, of THE SEQUENCE THAT RAISES IT
 (``a_fault_as_a_pinned_test``). That is the symbols that had been performed AND the one that
 was being performed when the harness gave up: without the last they replay clean and name
-nothing. Pasted, it raises what the walk raised, for as long as the fault is there.
+nothing. Pasted, it raises what the walk raised, for as long as the fault is there. That
+is so of a walk of the fixed seed as of one of a named seed: the test of a walk does not
+fail with a bare traceback out of the walk (``a_walk_held_to_its_record``, ``Soaked.told``),
+and a walk that could not be taken is taken once, whoever asks for it again
+(``once_a_process``). On the unmodified code no walk of the fixed seed is one, so a test of
+the tier runs the fixed seed's two tests AS THEY ARE under a register in which two findings
+answer for one verdict, and holds what each then fails with.
+    THE PRINTING DOES NOT FAIL THE TELLING. Making a walk short replays OTHER sequences than
+the one that was walked, and under a defect some of those are sequences the harness cannot
+take (with production's shutdown made to raise where the link is down, every candidate
+that has lost its reconnection). Such a candidate is passed over, as one in which a symbol
+no longer applies is; what is printed says how many were, and the first is printed after
+the walk, as the sequence that raises its fault. Where the shortening cannot be done at
+all, it is given up: the walk is printed as it was walked, and says why
+(``as_a_pinned_test``, which does not raise). One candidate used to be all a seed was told.
 
 WHAT THE SOAK FOUND on the unmodified code (2026-12-12, the fixed seed: sixty-five of its
 eighty walks were clean on the exploration's register, and what stood in the other fifteen
@@ -213,7 +231,13 @@ the fixed seed's plan, it meets the floors, nothing stands in it); the register 
 positive, near-miss and strict xfail of what the soak found; a sequence replayed is the walk
 it was; when production runs its reconciliation; the trail, and what a walk that parted from
 its record is told; the printing of a walk in which something stands and of a fault of the
-harness, on real sequences; and what a seed that fails is told, on walks that are given.
+harness, on real sequences; what a seed that fails is told, on walks that are given; and
+that it is told ALL of it whatever the shortening of a walk meets (a candidate the harness
+cannot take, on letters and on real sequences; no sequence that can be replayed at all).
+The fixed seed's own two tests fail with what two functions return, and those are held
+there as well, since on the unmodified code no walk of the fixed seed fails: what the test
+of a walk is told (on a sequence that is given, a verdict two findings answer for among
+its faults), and what the test of the floors is told (on the lines of the record).
 
 DETERMINISM. Nothing drawn that is not a SHA-256 of what names it, no set or dict iterated
 in an order a hash decides, every file a world's own, no sleep, and no clock but the one
@@ -239,16 +263,20 @@ WHAT IT COSTS (as it was timed on 2026-12-12, on a shared sixteen-core machine a
 averages of 10 to 60, with the reconciliation running: every figure moves with the load). A
 walk is 1 to 2.5 s, and the fixed seed some 110 s of CPU: taken in four processes, its
 eighty walks were half a minute. This file with the tier on, in one process: three to five
-and a half minutes in the runs that were timed. Its default suite: twenty seconds to a
-minute and a quarter. In four shards, one at a time: two minutes each. A shard is not a
+and a half minutes in the runs that were timed. Its default suite: twenty-five seconds to
+a minute and a half. In four shards, one at a time: two minutes each. A shard is not a
 quarter of the file: every shard runs the file's other tests as well. A named seed is its
 walks again, and what it takes to make short the walks in which something stands (seed 9,
 with three: two and three quarter minutes). A RED fixed seed costs about what a green one
 does: a walk whose every standing verdict has a pinned finding's shape is not made short,
 and of the others one process makes six short (production with its reconnect loop taken
 out: sixty-six walks failing, the eighty and their floors in a minute and three quarters;
-with trades frozen by a reconnect believed: twenty-nine failing, three minutes). The design
-gives the tier five to ten minutes.
+with trades frozen by a reconnect believed: twenty-nine failing, three minutes). Where a
+defect leaves sequences the harness cannot take, the shortening pays a world for every
+candidate it passes over: with production's shutdown made to raise where the link is down
+(forty-one walks that could not be taken, twenty-four in which something stands), the
+eighty and their floors were seven minutes at a load of forty to fifty. The design gives
+the tier five to ten minutes.
 
 WHAT IT DOES NOT DO. One request at a time, graceful restarts only, the date real: the
 model's limits are the soak's. A walk never changes its world on the way (the environment,
@@ -261,9 +289,21 @@ REPORTS is read by nobody, and a run of it that raised would be a number that fe
 verdict: the specification has no rule about it. Fresh seeds exist only where somebody
 names them: with none named, the tier walks the fixed seed and no other. And a seed
 SAMPLES: what its walks do not happen to draw it sees as a digest that moved, if at all,
-and never as a rule. (One such sequence, which a seeded defect pointed at, is a test of the
-default suite now, given symbol for symbol: a restart on slow ZMQ servers, thirty seconds,
-and then an open.)
+and never as a rule. (Two such sequences, each of which a seeded defect pointed at, are
+tests of the default suite now, given symbol for symbol: a restart on slow ZMQ servers,
+thirty seconds, and then an open; and a drop where the broker leaves a start-up read
+unanswered, and two minutes, in which production's reconnect loop tries its handler again
+and again. No walk of the fixed seed reconnects in such a world.)
+    Two limits of what the floors and a named seed can tell, as a review measured them.
+The floor under conversions counts conversions ASKED: the fixed seed asks fifteen and three
+place their replacement, all three against a broker that confirms the cancel at once. A
+conversion that replaces after a LATE confirmation is in no walk of it, so the SDK's own
+wait for that confirmation is held in this file by one given sequence of the default
+suite, and by a count there (one replacement, two orders), never by a rule in a walk. And
+a named seed is held to no ceiling: a regression whose verdicts have the shape of a pinned
+finding passes it (the fixed seed's ceilings catch it), and all a named seed shows of one
+is that finding answering oftener, which is why its test prints the fixed seed's totals,
+as they are on record, beside its own.
 
 Run as a script, see RECORDING at the foot.
 """
@@ -280,7 +320,7 @@ import sys
 import textwrap
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Callable, Mapping, NamedTuple, Optional, Sequence
 
@@ -1157,7 +1197,11 @@ FURTHER = {'FN-A': A_SOAKED, 'FN-AB': AB_SOAKED, 'FN-H': H_SOAKED, 'FN-I': I_SOA
 # process is up and serves requests with whatever the handler had got to: no pulse, no PnL
 # post, no replay retry, and (where it was the positions read) no positions subscription.
 # Nothing tries again until the socket next drops. A RECONNECT is another matter: the
-# reconnect loop awaits the handler itself, and tries again when it raises.
+# reconnect loop awaits the handler itself, and tries again when it raises. (Held as this
+# finding's green neighbour by a sequence of the default suite, given symbol for symbol: a
+# drop in each of the two worlds, and two minutes. Nothing stands, FN-AK answers for
+# nothing, and the read is asked for again after each backoff. The loop itself is held by
+# the world's own tests, ``tests/test_execution_model_world.py``.)
 #
 # What a restart's own record says of it: one exception swallowed, nothing sent, and the
 # time it took to come up, which is the time production gives a read. (Which read it was the
@@ -1214,7 +1258,7 @@ REPLAYS = 120                       # the most sequences that are replayed to ma
 
 
 def minimized(scenario: str, names: Sequence[str], kind: str, *, pinned: Sequence = PINNED,
-              replays: int = REPLAYS) -> tuple:
+              replays: int = REPLAYS, untaken: Optional[list] = None) -> tuple:
     """(the shortest sequence found, the replays it took) of a scenario in which a verdict of
     ``kind`` ('rule/clause') stands, starting from one in which it does: symbols are taken
     away for as long as it still stands. First everything after the symbol it first stands
@@ -1222,18 +1266,37 @@ def minimized(scenario: str, names: Sequence[str], kind: str, *, pinned: Sequenc
     symbol can go or ``replays`` sequences have been replayed. A sequence in which a symbol
     no longer applies is no sequence, and is not a candidate.
 
+    NOR IS A SEQUENCE THE HARNESS CANNOT TAKE (a world that did not end clean, a verdict two
+    findings answer for: whatever ``replay`` raises of a sequence). Such a candidate is passed
+    over as the other is, it has cost its replay, and it is not lost: ``untaken`` is a list
+    that is handed the exception every one of them was raised with, which says of which
+    sequence. (Taken away from a walk, a symbol can leave the others in a place no walk had
+    got to: under a defect that makes a restart with the link down raise, every candidate
+    that lost its reconnection is such a sequence, and one of them used to end the search,
+    and with it everything the seed was being told.) Only the sequence the search STARTS
+    from is no candidate: if that one cannot be taken there is nothing to make short, and
+    what it raised is raised.
+
     Not the shortest there is: the shortest this finds. And what stands in it is a verdict of
     the same rule and clause, which need not be the same mechanism: whoever pins it reads it."""
-    def shows(candidate: Sequence[str]) -> Optional[int]:
+    def stands_at(sequence: Sequence[str]) -> Optional[int]:
         """The place of the first symbol a verdict of that kind stands at, or None."""
-        try:
-            found = replay(scenario, candidate, pinned=pinned)
-        except NotASequence:
-            return None
+        found = replay(scenario, sequence, pinned=pinned)
         return next((place for place, each, _pin, _shaped in found.stands if each == kind), None)
 
+    def shows(candidate: Sequence[str]) -> Optional[int]:
+        """... of a candidate: None, too, of one that is no sequence, or that cannot be taken."""
+        try:
+            return stands_at(candidate)
+        except NotASequence:
+            return None
+        except (SoakError, findings.Ambiguous) as fault:
+            if untaken is not None:
+                untaken.append(fault)
+            return None
+
     names, spent = (tuple(names.split()) if isinstance(names, str) else tuple(names)), 1
-    first = shows(names)
+    first = stands_at(names)
     if first is None:
         raise SoakError(f'{scenario}: no verdict of {kind} stands in {SEPARATOR.join(names)}')
     names = names[:max(first, 0) + 1]                       # (what stands only in the second that ends a walk
@@ -1262,13 +1325,27 @@ def function_name(title: str) -> str:
     return 'test_soak_' + re.sub(r'[^a-z0-9]+', '_', title.lower()).strip('_')
 
 
-def pinned_test(found: Walked, title: str, why: str, register: str = 'PINNED') -> str:
+FAULT_LINES = 12                    # the most lines of what a fault said that are printed with it
+
+
+def _in_comments(spoken: Sequence) -> str:
+    """Words nobody here wrote (what a fault said), as the comment lines of a printed function,
+    where they can break nothing of it: quotes, backslashes, lines of their own. No more than
+    ``FAULT_LINES`` lines of them, and how many more there were."""
+    lines = [line.strip() for each in spoken for line in str(each).splitlines() if line.strip()]
+    if len(lines) > FAULT_LINES:
+        lines[FAULT_LINES:] = [f'... and {len(lines) - FAULT_LINES} more lines']
+    return ''.join(_wrapped(line, '    # ', '    #   ') + '\n' for line in lines)
+
+
+def pinned_test(found: Walked, title: str, why: str, register: str = 'PINNED', notes: Sequence = ()) -> str:
     """A sequence in which something stands, as a PINNED TEST: a test function, whole, that
     replays it in its scenario and asserts that nothing stands. ``title`` names the test,
     ``why`` begins its docstring, and ``register`` is the name, in this file, of the register
     it is judged with. Pasted into this file it runs as it is, and fails for as long as the
     sequence shows what it shows; whoever triages it then fixes the code, or pins the finding
-    (a strict xfail that names it, and its shape in the register)."""
+    (a strict xfail that names it, and its shape in the register). ``notes``: what something
+    else SAID (an exception), printed as comments between the docstring and the replay."""
     symbols = '\n'.join(f'        {symbol}' for symbol in found.names)
     stands = '\n'.join(_wrapped(f'{found.where(place)}: {pin}', '        ', '            ')
                        for place, _kind, pin, _shaped in found.stands)
@@ -1278,8 +1355,12 @@ def pinned_test(found: Walked, title: str, why: str, register: str = 'PINNED') -
             f'{_wrapped(chr(34) * 3 + why)}\n'
             f'    What stands in it:\n{stands or "        nothing"}\n'
             f'{rests}"""\n'
+            f'{_in_comments(notes)}'
             f"    played = replay('{found.scenario}', '''\n{symbols}\n    ''', pinned={register})\n"
             f'    assert played.stands == (), played.told\n')
+
+
+PASSED_OVER = 'passed over'         # what the title of a walk is followed by in the title of such a candidate
 
 
 def as_a_pinned_test(found: Walked, title: str, *, pinned: Sequence = PINNED, register: str = 'PINNED',
@@ -1290,19 +1371,53 @@ def as_a_pinned_test(found: Walked, title: str, *, pinned: Sequence = PINNED, re
     Where every verdict that stands has the shape of a pinned finding (a walk of the fixed
     seed in which a finding answers for more than is on record for it), there is nothing to
     make short: judged with no ceiling, as a sequence that is replayed is, nothing stands in
-    it. It is printed as it was walked, and says so."""
+    it. It is printed as it was walked, and says so.
+
+    IT DOES NOT RAISE. It is called where a failure is being told (``Soaked.told``, the test
+    of a walk of the fixed seed), and nothing the shortening meets may take the telling with
+    it. The walk was taken: it is printed, whatever a replay of some other sequence does.
+
+        a CANDIDATE the harness cannot take   is passed over (``minimized``). What is printed
+                                              says how many were, and the first of them is
+                                              printed after the walk, as a walk the harness
+                                              cannot take is: the pinned test of the sequence
+                                              that raises its fault
+        the shortening itself fails           (replayed, the walk cannot be taken, or no verdict
+                                              of that kind stands in it; what it was made short
+                                              to cannot be taken; anything else it raises) and
+                                              is GIVEN UP: the walk is printed as it was walked,
+                                              and says so, with what was raised as comments"""
     new = [kind for _place, kind, _pin, shaped in found.stands if not shaped]
     if not new:
         return pinned_test(found, title, (
             f'{title}: every verdict that stands in it has the shape of a pinned finding, one more than is on '
             f'record for it in this walk. Judged with no ceiling nothing stands, so it is not made short '
             f'({len(found.names)} symbols, as they were walked): what changed is the record of this walk.'), register)
-    kind = new[0]
-    names, spent = minimized(found.scenario, found.names, kind, pinned=pinned, replays=replays)
-    short = replay(found.scenario, names, pinned=pinned)
-    why = (f'{title}: a verdict of {kind} stands. {len(found.names)} symbols, made short to {len(names)} in '
-           f'{spent} replays.')
-    return pinned_test(short, title, why, register)
+    kind, untaken = new[0], []
+    try:
+        names, spent = minimized(found.scenario, found.names, kind, pinned=pinned, replays=replays, untaken=untaken)
+        short = replay(found.scenario, names, pinned=pinned)
+        if kind not in short.kinds():
+            raise SoakError(f'{found.scenario}: no verdict of {kind} stands in what the walk was made short to '
+                            f'({SEPARATOR.join(names)})')
+    except Exception as error:      # noqa: BLE001 - whatever the shortening raised, the walk is printed all the same
+        printed = pinned_test(found, title, (
+            f'{title}: a verdict of {kind} stands. As it was walked ({len(found.names)} symbols): making it short '
+            f'was given up ({type(error).__name__}), and what that said is in the comment.'),
+            register, notes=[f'{type(error).__name__}: {error}'])
+    else:
+        printed = pinned_test(short, title, (
+            f'{title}: a verdict of {kind} stands. {len(found.names)} symbols, made short to {len(names)} in '
+            f'{spent} replays.'
+            + (f' Passed over on the way, because the harness could not take them: {len(untaken)} of the sequences '
+               f'that were replayed (the first is printed after this one, as the sequence that raises its fault).'
+               if untaken else '')), register)
+    if not untaken:
+        return printed
+    return printed + '\n\n' + a_fault_as_a_pinned_test(
+        untaken[0], f'{title} {PASSED_OVER}', register,
+        what=f'a sequence that was replayed to make that walk short, and that the harness could not take (the '
+             f'first of {len(untaken)})')
 
 
 def what_stands(found: Walked) -> str:
@@ -1313,32 +1428,27 @@ def what_stands(found: Walked) -> str:
     return '\n'.join(f'  {found.where(place)}: {pin}   [{said(shaped)}]' for place, _kind, pin, shaped in found.stands)
 
 
-FAULT_LINES = 12                    # the most lines of what a fault said that are printed with it
-
-
-def a_fault_as_a_pinned_test(error: BaseException, title: str, register: str = 'PINNED') -> str:
+def a_fault_as_a_pinned_test(error: BaseException, title: str, register: str = 'PINNED',
+                             what: str = 'a walk the harness could not take') -> str:
     """A walk the harness could not take, as a PINNED TEST: a test function, whole, that replays
     THE SEQUENCE THAT RAISES THE FAULT and then asserts that nothing stands. The sequence is
     the symbols that had been performed and, last, the one that was being performed when the
     harness gave up (``faulting``): without that one the symbols replay clean, and name
     nothing. Pasted into this file it raises what the walk raised, for as long as the fault
-    is there. What the fault said goes in as comments, where its words can break nothing."""
+    is there. What the fault said goes in as comments, where its words can break nothing.
+    ``what``: what the sequence is, where it is no walk (a candidate of a shortening)."""
     scenario, names = faulting(error)
     performing = getattr(error, 'performing', '')
     where = (f'at its last symbol ({performing})' if performing else
              'after its last symbol (in the second that ends it, or as its world is closed)' if names else
              'before its first symbol (as its world is made, or in what is given)')
-    why = (f'{title}: a walk the harness could not take. Replayed, this sequence raises {type(error).__name__} '
+    why = (f'{title}: {what}. Replayed, this sequence raises {type(error).__name__} '
            f'{where}: a fault of the harness, or a verdict two findings answer for, and never a verdict that '
            f'stands. What it said is in the comment.')
-    spoken = [line.strip() for line in str(error).splitlines() if line.strip()]
-    if len(spoken) > FAULT_LINES:
-        spoken[FAULT_LINES:] = [f'... and {len(spoken) - FAULT_LINES} more lines']
-    said = ''.join(_wrapped(line, '    # ', '    #   ') + '\n' for line in spoken)
     symbols = '\n'.join(f'        {symbol}' for symbol in names)
     return (f'def {function_name(title)}():\n'
             f'{_wrapped(chr(34) * 3 + why)}"""\n'
-            f'{said}'
+            f'{_in_comments([error])}'
             f"    played = replay('{scenario}', '''\n{symbols}\n    ''', pinned={register})\n"
             f'    assert played.stands == (), played.told\n')
 
@@ -1404,7 +1514,9 @@ def totals(lines: Sequence[Recorded]) -> tuple:
 # 149 drops, 100 reconnections, 92 restarts, 26 late answers, 6 conversions asked, 85 broker
 # events during an outage, 107 runs of the reconciliation, 920 caller actions with the link
 # up), taken down to a round number: a floor is there to notice a walk that stopped doing
-# something, and not to fail a seed for its luck.
+# something, and not to fail a seed for its luck. (So half a seed can reach them all: the odd
+# walks of the fixed seed do. A seed half of whose walks could not be taken fails for those
+# walks, which it is told of, and not for its floors.)
 #     No floor is under 'replacements' (conversions that PLACED what they were asked for): the
 # eight seeds had 2 to 11 of them, and half of two is a floor that a seed would miss by luck
 # a few times a year. The fixed seed's record holds its own, walk by walk. Nor under 'outage
@@ -1430,7 +1542,31 @@ def on_record(index: int) -> Recorded:
     return Recorded(*held['walked'][index])
 
 
-@lru_cache(maxsize=None)
+def once_a_process(take: Callable) -> Callable:
+    """``lru_cache`` for a function that takes a walk, and A WALK THE HARNESS COULD NOT TAKE IS
+    KEPT AS ONE IT TOOK IS: asked for again, it is raised the fault it was raised with the
+    first time (the same exception, with the traceback it then had), and is not walked again
+    to be told so again. A walk of the fixed seed is asked for twice, by the test of the walk
+    and by the test of the floors, and each has to be told the same thing of it. Nothing
+    else a function raises is kept: only what ``run`` raises of a walk. ``__wrapped__`` is the
+    function itself, as ``lru_cache``'s is."""
+    kept: dict = {}
+
+    @wraps(take)
+    def once(*arguments):
+        if arguments not in kept:
+            try:
+                kept[arguments] = (take(*arguments), None, None)
+            except (SoakError, findings.Ambiguous) as fault:
+                kept[arguments] = (None, fault, fault.__traceback__)
+        found, fault, raised_at = kept[arguments]
+        if fault is not None:
+            raise fault.with_traceback(raised_at)
+        return found
+    return once
+
+
+@once_a_process
 def walked(seed: int, index: int) -> Walked:
     """A walk of a seed, taken once per process, judged with the soak's register. Of the fixed
     seed: held to its record, every finding answering for what is on record for it in that
@@ -1476,7 +1612,8 @@ _made_short: list = []              # the walks of the fixed seed THIS process h
 
 @dataclasses.dataclass
 class Soaked:
-    """What the walks of one named seed came to."""
+    """What walks of one seed came to: all eighty of a named seed (``told`` is what that seed
+    then fails with), or the ones a process took of the fixed seed."""
     seed: int
     lines: list                     # Recorded, of every walk that could be taken
     standing: list                  # (index, Walked): a walk in which something stands
@@ -1496,7 +1633,9 @@ class Soaked:
         which something unrelated stands. Then every walk in which something stands, as the
         body of a pinned test (the first ``shorten`` of them made short first), and every
         fault of the harness as the pinned test of the sequence that raises it. ``pinned``:
-        the register the walks were judged with, and ``register`` its name in this file."""
+        the register the walks were judged with, and ``register`` its name in this file.
+        Nothing that making a walk short meets ends the telling (``as_a_pinned_test``): the
+        floors are told, and every walk after them, whatever a replay of a candidate does."""
         short = self.below()
         out = [f'seed {self.seed}: {len(short)} of its floors were not reached, something stands in '
                f'{len(self.standing)} of {WALKS} walks, and {len(self.faults)} could not be taken']
@@ -1520,11 +1659,12 @@ class Soaked:
         return '\n'.join(out)
 
 
-def gathered(seed: int, take: Callable[[int], Walked]) -> Soaked:
-    """What the walks of a seed come to, each taken by ``take(index)``. A walk the harness
+def gathered(seed: int, take: Callable[[int], Walked], indices: Optional[Sequence[int]] = None) -> Soaked:
+    """What the walks of a seed come to, each taken by ``take(index)``: all eighty, or the ones
+    ``indices`` names, in that order (a process's own of the fixed seed). A walk the harness
     cannot take does not end the seed: it is a fault on its record."""
     found = Soaked(seed, [], [], [])
-    for index in range(WALKS):
+    for index in range(WALKS) if indices is None else indices:
         try:
             each = take(index)
         except (SoakError, findings.Ambiguous) as error:
@@ -1539,6 +1679,86 @@ def gathered(seed: int, take: Callable[[int], Walked]) -> Soaked:
 def soaked(seed: int) -> Soaked:
     """Every walk of a named seed, as it is walked."""
     return gathered(seed, lambda index: walked(seed, index))
+
+
+# THE FIXED SEED IS TOLD WHAT A NAMED SEED IS, by its two tests: the test of each walk (what is
+# wrong with THAT walk) and the test of its floors (what the walks came to between them). Each
+# is one function here and three lines in the tier, so that what a walk of the fixed seed
+# fails with is held by tests of the default suite, on walks that are given and on the lines of
+# the record: on the unmodified code no walk of the fixed seed fails, and nothing in the tier
+# would show what one is told when it does.
+
+def a_walk_held_to_its_record(index: int, held: Recorded, take: Callable[[], Walked], *, pinned: Sequence = PINNED,
+                              register: str = 'PINNED', made_short: Optional[list] = None) -> str:
+    """What the test of ONE walk of the fixed seed fails with, and '' where the walk is its line
+    of the record and nothing stands in it. ``take()`` takes the walk, ``held`` is its line.
+    The first of these that is so:
+
+        the harness could not take it    what the fault said, and the walk as the pinned test of
+                                         THE SEQUENCE THAT RAISES IT (``a_fault_as_a_pinned_test``):
+                                         as a walk of a named seed is told, and never as a bare
+                                         traceback out of the walk
+        something stands in it           what stands, the symbol at which its world parted from
+                                         the one on record, and the walk as the body of a pinned
+                                         test: made short while this process has made fewer than
+                                         ``SHORTENED`` short (``made_short``: their numbers), and
+                                         as it was walked after that
+        it is not its record             in which fields, and at which symbol its world parted
+
+    Nothing a walk does raises out of this: a fault of the harness is a failure that is told,
+    and what the shortening of a walk meets cannot take the telling with it."""
+    made_short = _made_short if made_short is None else made_short
+    title = f'seed {FIXED} walk {index} {held.scenario} lap {held.lap}'
+    try:
+        found = take()
+    except (SoakError, findings.Ambiguous) as fault:
+        return (f'{title}: the harness could not take it\n  {fault}\n\n'
+                + a_fault_as_a_pinned_test(fault, title, register))
+    if found.stands:
+        if len(made_short) < SHORTENED:                     # (as for a named seed: making a walk short is up to
+            made_short.append(index)                        # ``REPLAYS`` more worlds, and a defect can fail thirty)
+            printed = as_a_pinned_test(found, title, pinned=pinned, register=register)
+        else:
+            printed = pinned_test(found, title, (
+                f'{title}: as it was walked ({len(found.names)} symbols; this process had made {SHORTENED} walks '
+                f'short already: {made_short}. `python tests/test_execution_model_soak.py minimize {FIXED} '
+                f'{index}` makes this one short).'), register)
+        where = parted(found, held)
+        return (f'{title}: {len(found.stands)} verdict(s) stand\n{what_stands(found)}\n'
+                + (f'  (its world first differs from the one on record {where})\n' if where else '')
+                + f'\n{printed}')
+    return '' if recorded_of(found, held.lap) == held else not_its_record(index, found, held)
+
+
+def the_fixed_seed_as_walked(found: Soaked, mine: Sequence[int], held: Sequence[Recorded]) -> tuple:
+    """THE FIXED SEED AS ONE PROCESS HAS IT: (its lines, what is wrong with them). ``found``:
+    what the walks this process took came to (``gathered``, of ``mine``: its shard of the
+    eighty, in order); ``held``: the lines of the record. The lines are the process's own of
+    the walks it took, and the record's of the walks another shard takes (which holds each
+    of those to that line). A walk the harness could not take has no line. What is wrong, in
+    this order:
+
+        the floors those lines do not reach    FIRST, and whatever else is wrong: of the walks as
+                                               they were walked, whether or not each is its record
+        the walks the harness could not take   by number (the test of each prints the sequence
+                                               that raises its fault): the floors are of the rest
+        the walks that are not their record    by number (the test of each says in what)
+    """
+    faulted = [index for index, _fault in found.faults]
+    took = [index for index in mine if index not in faulted]
+    if len(took) != len(found.lines) or not set(faulted) <= set(mine):
+        raise ValueError(f'what was gathered is not of walks {list(mine)}: {len(found.lines)} lines, and faults in '
+                         f'walks {faulted}')
+    own = dict(zip(took, found.lines))
+    lines = [own.get(index, held[index]) for index in range(WALKS) if index not in faulted]
+    problems = [f'below a floor: {line}' for line in below(totals(lines)[0])]
+    if faulted:
+        problems.append(f'walks {faulted} could not be taken (the test of each prints the sequence that raises its '
+                        f'fault): the floors are of the other {len(lines)}')
+    differ = [index for index in took if own[index] != held[index]]
+    if differ:
+        problems.append(f'walks {differ} are not their lines of the record (the test of each says in what)')
+    return lines, problems
 
 
 # ---------------------------------------------------------------------------
@@ -1576,7 +1796,7 @@ def test_the_walks_are_deselected_by_their_marker_unless_the_tier_is_the_soaks()
     in any of the three: the walks are not there, or they run."""
     walking = tests_that_walk()
     fixed = [name for name in walking if 'named_seed' not in name]      # (the test of the seeds that are kept or
-    assert len(fixed) == 6 and len(walking) - len(fixed) == bool(MINE)  # named is there only where there is one)
+    assert len(fixed) == 7 and len(walking) - len(fixed) == bool(MINE)  # named is there only where there is one)
     assert 'test_a_walk_of_the_fixed_seed_is_its_record_and_nothing_stands_in_it' in fixed
     runs = {tier: collected(tier) for tier in (None, '1', '3')}
     told = {}
@@ -2062,6 +2282,47 @@ def test_thirty_seconds_after_a_restart_with_slow_zmq_servers_the_replay_retry_h
     assert placed.at - refused.at > 60.0 > 30.0                         # the retry came in between
 
 
+def test_a_start_up_read_left_unanswered_after_a_reconnection_is_asked_again_by_productions_own_loop():
+    """PRODUCTION'S RECONNECT LOOP, on a sequence that is given, and FN-AK'S GREEN NEIGHBOUR. A
+    process that STARTS while the broker leaves a start-up read unanswered comes up with its
+    connect handler dead, and nothing tries again (FN-AK). A RECONNECTION is another matter:
+    the reconnect loop awaits the handler itself, the handler's failure is the loop's to
+    catch, and the loop comes round again after its next backoff, and again. So here, in the
+    two worlds where a read goes unanswered: the socket drops, and two minutes pass. Nothing
+    stands (nothing was swallowed: no task died with nobody awaiting it), FN-AK answers for
+    nothing, the link is back, and the broker was asked for the read it leaves unanswered at
+    12, 46 and 84 seconds: two seconds of backoff and the ten ib_async's own sync gives a
+    new connection, then production's handler, thirty seconds a read, with four and eight
+    seconds of backoff between its failures. (The positions are asked for at 2 s as well: by
+    ib_async's own sync.)
+
+    The walks of a seed reach this only by luck: a drop in one of the two worlds, and time
+    enough after it. As its record stood on 2026-12-12, the fixed seed's three walks in those
+    worlds (29, 58 and 68) reconnect not once, and two defects seeded into the loop passed
+    every test of this file. The handler no longer awaited by the loop: it then dies as a task
+    nobody awaits, as it does at a boot, which is I11 at the first minute with no finding's
+    shape (FN-AK is a process that STARTS). And the loop giving up after its first failed
+    attempt: the read is then asked for once. The loop itself is held where the world is
+    (``tests/test_execution_model_world.py``: a sync that fails after a reconnect is retried
+    by the production reconnect loop, and the loop backs off as production does); what is
+    held HERE is that the specification has nothing to say of it in a walk's own world,
+    the reconciliation running, and that FN-AK's predicate does not answer for it."""
+    for scenario, read, asked_at in (
+            ('in-from-flat/open-orders-unanswered/flat/prompt', 'REQ_ALL_OPEN_ORDERS', [12.0, 46.0, 84.0]),
+            ('in-from-flat/positions-unanswered/flat/prompt', 'REQ_POSITIONS', [2.0, 12.0, 46.0, 84.0])):
+        kept: list = []
+        found = replay(scenario, 'drop long-wait long-wait', pinned=PINNED, lines=kept)
+        assert found.stands == () and found.answered == (), scenario
+        assert (found.count('drops'), found.count('reconnects'), found.count('restarts')) == (1, 1, 0), scenario
+        assert [where for where, _mark, _judged, _carried in kept] == [
+            'what is given', 'drop', 'long-wait', 'long-wait', 'the end']
+        after_the_drop = [line.split() for _where, _mark, _judged, carried in kept[1:] for line in carried]
+        assert [float(at) for at, way, _session, message, *_fields in after_the_drop
+                if (way, message) == ('>', read)] == pytest.approx(asked_at), scenario
+        assert READ_WAIT == 30.0 and [12.0 + READ_WAIT + 4.0, 46.0 + READ_WAIT + 8.0] == asked_at[-2:]
+    assert World.current is None
+
+
 class _Stood(NamedTuple):
     stands: tuple
 
@@ -2098,6 +2359,195 @@ def test_a_walk_in_which_something_stands_is_made_short_one_symbol_at_a_time(mon
         minimized('s', 'a c', 'I2/now')
     with pytest.raises(SoakError, match='no verdict of I3/final stands in c > a'):
         minimized('s', 'c a', 'I3/final')
+
+
+def a_fault(kind: type, scenario: str, names: Sequence[str], performing: str, said: str) -> BaseException:
+    """An exception as ``run`` raises it of a sequence the harness cannot take: it says in which
+    scenario, after which symbols and at which, and carries all three."""
+    fault = kind(f'{scenario}: {_whereabouts(names, performing)}: {said}')
+    fault.scenario, fault.names, fault.performing = scenario, tuple(names), performing
+    return fault
+
+
+def letters(kind: type = SoakError, replayed: Optional[list] = None) -> Callable:
+    """A stand-in for ``replay`` on sequences of LETTERS, with no world: a verdict of I8/unneeded
+    stands at 'c' wherever an 'a' and a 'g' came before it, and a 'g' straight after an 'a' is a
+    sequence the harness cannot take (raised as ``run`` raises a fault, at the 'g', as a
+    ``kind``). What it returns is a walk as ``replay`` returns one. ``replayed`` is handed
+    every sequence it is asked for."""
+    def stood(scenario, names, *, pinned=()):
+        names = tuple(names.split()) if isinstance(names, str) else tuple(names)
+        if replayed is not None:
+            replayed.append(names)
+        at = next((index for index, pair in enumerate(zip(names, names[1:])) if pair == ('a', 'g')), None)
+        if at is not None:
+            raise a_fault(kind, scenario, names[:at + 1], 'g', 'this world did not end clean')
+        at = next((index for index, name in enumerate(names) if name == 'c' and {'a', 'g'} <= set(names[:index])), None)
+        stands = () if at is None else ((at, 'I8/unneeded', 'I8/unneeded SIMX orders=1', ''),)
+        return Walked(scenario, names, 'no digest', 0, (), (), stands, told='what its judge said of every step')
+    return stood
+
+
+def printed_functions(text: str) -> list:
+    """The test functions in what a failure printed, each as its own text, in order."""
+    return re.findall(r'^def test_soak_.*?^    assert played\.stands == \(\), played\.told$', text, re.M | re.S)
+
+
+def commented(text: str) -> str:
+    """What a printed function says in its comments (what a fault said), as one line."""
+    return ' '.join(line.strip('# ') for line in text.splitlines() if line.startswith('    #'))
+
+
+def test_a_candidate_the_harness_cannot_take_is_passed_over_as_one_that_is_no_sequence_is_and_is_not_lost(monkeypatch):
+    """``minimized``, where taking a symbol away leaves A SEQUENCE THE HARNESS CANNOT TAKE: on
+    letters (``letters``). The candidate that has lost the 'f' between an 'a' and a 'g' is one:
+    a fault of the harness, raised as a ``SoakError`` or (a verdict two findings answer for) as
+    ``findings.Ambiguous``. It used to end the search there, and with the search everything
+    the seed was being told: its floors, the walk, every other walk. It is passed over, as a
+    candidate that is no sequence is. The search goes on to the symbols before it; what is
+    left is the shortest of the sequences that COULD be taken; the candidate has cost its
+    replay, and counts against the budget; and it is handed on as the exception it was raised
+    with, which says of which sequence (``untaken``). Only the sequence the search STARTS from
+    is no candidate: where that one cannot be taken, what it raised is raised."""
+    for kind in (SoakError, findings.Ambiguous):
+        replayed, handed = [], []
+        monkeypatch.setattr(sys.modules[__name__], 'replay', letters(kind, replayed))
+        assert minimized('s', 'p a f g c t', 'I8/unneeded', untaken=handed) == (('a', 'f', 'g', 'c'), 10)
+        assert replayed[0] == tuple('pafgct') and len(replayed) == 10                   # each replay is counted
+        # The candidate without its 'f' was tried twice (with the 'p' before it, and without), and passed over twice:
+        assert [replayed.index(names) for names in (tuple('pagc'), tuple('agc'))] == [3, 8]
+        assert replayed[5] == tuple('afgc') and tuple('fgc') == replayed[-1]            # ... and the search went on
+        assert [type(fault) for fault in handed] == [kind, kind]
+        assert [faulting(fault) for fault in handed] == [('s', tuple('pag')), ('s', tuple('ag'))]
+        assert str(handed[0]) == 's: g (after p > a): this world did not end clean'
+        # Whoever asks for no list is handed none, and the search is the same search:
+        assert minimized('s', 'p a f g c t', 'I8/unneeded') == (('a', 'f', 'g', 'c'), 10)
+        # It has cost its replay: at a budget of four the search stops AT it, with the shortest it has.
+        del handed[:]
+        assert minimized('s', 'p a f g c t', 'I8/unneeded', replays=4, untaken=handed) == (tuple('pafgc'), 4)
+        assert [faulting(fault) for fault in handed] == [('s', tuple('pag'))]
+        # The sequence the search starts from is no candidate: it is raised, and handed to nobody.
+        del handed[:]
+        with pytest.raises(kind, match=re.escape('s: g (after a): this world did not end clean')) as raised:
+            minimized('s', 'a g c', 'I8/unneeded', untaken=handed)
+        assert (raised.value.names, raised.value.performing, handed) == (('a',), 'g', [])
+        with pytest.raises(SoakError, match='no verdict of I8/unneeded stands in a > f > c'):
+            minimized('s', 'a f c', 'I8/unneeded', untaken=handed)
+
+
+def test_a_walk_in_which_something_stands_is_printed_whatever_making_it_short_meets(monkeypatch):
+    """``as_a_pinned_test`` DOES NOT RAISE. It is called where a failure is being told, and the
+    walk it is handed was taken: that walk is printed, whatever a replay of some OTHER sequence
+    does. On letters (``letters``), a walk of six in which a verdict stands at its fifth:
+
+        a candidate cannot be taken     the walk is made short all the same (to the shortest of
+                                        the sequences that could be), what is printed says how
+                                        many were passed over, and the FIRST of them is printed
+                                        after it as a walk the harness cannot take is: a test
+                                        function of the sequence that raises its fault. Run, the
+                                        one fails with what stands and the other raises the fault
+        the walk cannot be replayed     (every replay raises) making it short is given up: it is
+                                        printed as it was walked, and says so, with what was
+                                        raised as comments, where its words break nothing
+        replayed, nothing stands        given up the same way: a walk replayed is not the walk
+                                        it was, and that is said and not raised
+        the harness itself is broken    (a replay raises what is no fault of a walk) the same
+        what it was made short to       cannot be taken when it is replayed to be printed: given
+                                        up, and the candidate that was passed over on the way is
+                                        still printed after the walk
+    """
+    module = sys.modules[__name__]
+    found = Walked('s', tuple('pafgct'), 'no digest', 0, (), (), ((4, 'I8/unneeded', 'I8/unneeded SIMX orders=1', ''),),
+                   told='what its judge said of every step')
+
+    def words(function: ast.FunctionDef) -> str:
+        return ' '.join(ast.get_docstring(function).split())
+
+    def comments(text: str) -> list:
+        return [line.strip() for line in text.splitlines() if line.startswith('    #')]
+
+    # A CANDIDATE cannot be taken (twice: with the 'p' before it and without).
+    for kind in (SoakError, findings.Ambiguous):
+        monkeypatch.setattr(module, 'replay', letters(kind))
+        printed = as_a_pinned_test(found, 'seed 7 walk 3', register='REGISTER')
+        bodies = printed_functions(printed)
+        short, passed = ast.parse(printed).body
+        assert [short.name, passed.name] == ['test_soak_seed_7_walk_3', 'test_soak_seed_7_walk_3_passed_over']
+        assert [printed_symbols(body) for body in bodies] == [list('afgc'), list('pag')]
+        assert words(short).startswith(
+            'seed 7 walk 3: a verdict of I8/unneeded stands. 6 symbols, made short to 4 in 10 replays. Passed over '
+            'on the way, because the harness could not take them: 2 of the sequences that were replayed (the first '
+            'is printed after this one, as the sequence that raises its fault). What stands in it: at symbol 4 (c): ')
+        assert words(passed) == (
+            'seed 7 walk 3 passed over: a sequence that was replayed to make that walk short, and that the harness '
+            f'could not take (the first of 2). Replayed, this sequence raises {kind.__name__} at its last symbol '
+            '(g): a fault of the harness, or a verdict two findings answer for, and never a verdict that stands. '
+            'What it said is in the comment.')
+        assert comments(printed) == ['# s: g (after p > a): this world did not end clean']
+        assert printed == bodies[0] + '\n\n\n' + bodies[1] + '\n'       # two blank lines between: as they are pasted
+        assert all(len(row) <= 120 for row in printed.splitlines())
+        space = {'replay': letters(kind), 'REGISTER': ()}
+        exec(compile(printed, '<two pinned tests>', 'exec'), space)                     # noqa: S102 - its own text
+        with pytest.raises(AssertionError, match='what its judge said of every step'):
+            space[short.name]()
+        with pytest.raises(kind, match='this world did not end clean'):
+            space[passed.name]()
+
+    # THE WALK ITSELF cannot be replayed: whatever is asked for, the harness cannot take it.
+    def cannot(scenario, names, *, pinned=()):
+        raise a_fault(SoakError, scenario, tuple(names)[:2], tuple(names)[2],
+                      'it said """this""", \'\'\'that\'\'\', a \\ and\n    a line of its own')
+    monkeypatch.setattr(module, 'replay', cannot)
+    printed = as_a_pinned_test(found, 'seed 7 walk 4', register='REGISTER')
+    (as_walked,) = ast.parse(printed).body
+    assert as_walked.name == 'test_soak_seed_7_walk_4' and printed_symbols(printed) == list('pafgct')
+    assert words(as_walked).startswith(
+        'seed 7 walk 4: a verdict of I8/unneeded stands. As it was walked (6 symbols): making it short was given up '
+        '(SoakError), and what that said is in the comment. What stands in it: at symbol 5 (c): I8/unneeded SIMX ')
+    assert comments(printed) == ['# SoakError: s: f (after p > a): it said """this""", \'\'\'that\'\'\', a \\ and',
+                                 '# a line of its own']
+    assert len(as_walked.body) == 3 and "    ''', pinned=REGISTER)\n" in printed     # a docstring and two statements
+
+    # REPLAYED, NOTHING STANDS in it: a walk replayed is not the walk it was. Said, and not raised.
+    monkeypatch.setattr(module, 'replay', lambda scenario, names, *, pinned=(): Walked(
+        scenario, tuple(names), 'no digest', 0, (), (), ()))
+    printed = as_a_pinned_test(found, 'seed 7 walk 4', register='REGISTER')
+    assert [function.name for function in ast.parse(printed).body] == ['test_soak_seed_7_walk_4']
+    assert printed_symbols(printed) == list('pafgct') and 'given up (SoakError)' in words(ast.parse(printed).body[0])
+    assert comments(printed) == ['# SoakError: s: no verdict of I8/unneeded stands in p > a > f > g > c > t']
+
+    # THE HARNESS ITSELF is broken: what a replay raises is no fault of a walk. The walk is printed all the same.
+    def broken(scenario, names, *, pinned=()):
+        raise RuntimeError('a bug of the harness itself')
+    monkeypatch.setattr(module, 'replay', broken)
+    printed = as_a_pinned_test(found, 'seed 7 walk 4', register='REGISTER')
+    assert printed_symbols(printed) == list('pafgct') and 'given up (RuntimeError)' in words(ast.parse(printed).body[0])
+    assert comments(printed) == ['# RuntimeError: a bug of the harness itself']
+
+    # WHAT IT WAS MADE SHORT TO cannot be taken when it is replayed to be printed (the second time it is asked
+    # for): given up, and the candidate that was passed over on the way is printed after the walk, as before.
+    asked: list = []
+    again = letters()
+
+    def once_only(scenario, names, *, pinned=()):
+        asked.append(tuple(names))
+        if tuple(names) == tuple('afgc') and asked.count(tuple(names)) > 1:
+            raise a_fault(SoakError, scenario, tuple(names), '', 'this world did not end clean either')
+        return again(scenario, names, pinned=pinned)
+    monkeypatch.setattr(module, 'replay', once_only)
+    printed = as_a_pinned_test(found, 'seed 7 walk 5', register='REGISTER')
+    as_walked, passed = ast.parse(printed).body
+    assert [as_walked.name, passed.name] == ['test_soak_seed_7_walk_5', 'test_soak_seed_7_walk_5_passed_over']
+    assert [printed_symbols(body) for body in printed_functions(printed)] == [list('pafgct'), list('pag')]
+    assert 'making it short was given up (SoakError)' in words(as_walked)
+    assert comments(printed) == ['# SoakError: s: after a > f > g > c: this world did not end clean either',
+                                 '# s: g (after p > a): this world did not end clean']
+    assert 'and that the harness could not take (the first of 2). Replayed, this sequence raises' in words(passed)
+    # A walk whose every verdict has a pinned finding's shape is replayed by nobody: there is nothing to make short.
+    monkeypatch.setattr(module, 'replay', broken)
+    shaped = dataclasses.replace(found, stands=((4, 'I8/unneeded', 'I8/unneeded SIMX orders=1', 'FN-A'),))
+    assert 'one more than is on record for it in this walk' in ' '.join(
+        as_a_pinned_test(shaped, 'seed 7 walk 6').split())
 
 
 def test_a_walk_in_which_something_stands_is_printed_as_a_pinned_test_that_runs_and_fails():
@@ -2349,6 +2799,320 @@ def test_a_seed_that_fails_is_told_its_floors_first_and_every_walk_as_the_body_o
     assert recorded.green() and recorded.below() == []
     assert not Soaked(FIXED, held_lines()[:20], [], []).green()                         # (a quarter of it is not)
     assert World.current is None
+
+
+def test_a_seed_is_told_all_of_it_where_making_a_walk_short_meets_a_sequence_the_harness_cannot_take(monkeypatch):
+    """A SEED THAT FAILS, where the shortening of one of its walks meets a sequence the harness
+    cannot take: the walks of the test above, given again, and ONE candidate of the shortening
+    (the first walk without its 'fill') raised as a world that did not end clean is. That one
+    candidate used to be ALL the seed was told: a bare traceback of a sequence that is no walk
+    of it, and neither its floors, nor the walk, nor the other walk, nor the walk the harness
+    could not take. (So it was with production's shutdown made to raise where the link is
+    down: every candidate that had lost its reconnection was such a sequence.) The seed is
+    told what it is told above, in the same order: its floors FIRST; the first walk made
+    short all the same, past the candidate; the candidate itself after it, as the sequence
+    that raises its fault; the other walk; the walk that could not be taken. Each is a test
+    function that does, run, what it says. And where NO sequence can be replayed at all, the
+    seed is still told all of it, with every walk as it was walked."""
+    module = sys.modules[__name__]
+    name = 'out-of-a-long/nominal/long-100/prompt'
+    long = 'simple.sell-40-mkt settle drop fill simple.sell-40-mkt settle'
+    stood = replay(name, long, pinned=explored.PINNED)
+    clean = replay(name, 'simple.sell-40-mkt settle', pinned=explored.PINNED)
+    assert stood.kinds() == ('I3/final',) and clean.stands == ()
+    fault = a_fault(SoakError, name, ('simple.sell-40-mkt',), 'settle', 'RuntimeError: a world that did not end clean')
+
+    def given(index: int) -> Walked:
+        if index == 5:
+            raise fault
+        return stood if index in (3, 40) else clean
+    found = gathered(7, given)
+    without_its_fill = ('simple.sell-40-mkt', 'settle', 'drop', 'simple.sell-40-mkt')
+    real, tried = replay, []
+
+    def faulty(scenario, names, **how):
+        names = tuple(names.split()) if isinstance(names, str) else tuple(names)
+        tried.append(names)
+        if names == without_its_fill:
+            raise a_fault(SoakError, scenario, names, '', 'WorldFault: this world did not end clean')
+        return real(scenario, names, **how)
+    monkeypatch.setattr(module, 'replay', faulty)
+    told = found.told(shorten=1, pinned=explored.PINNED, register='explored.PINNED')        # it does not raise
+    assert tried.index(without_its_fill) == 2 and len(tried) == 11          # met at the third replay: eight more
+    assert told.splitlines()[0] == (f'seed 7: {len(FLOORS)} of its floors were not reached, something stands in '
+                                    f'2 of 80 walks, and 1 could not be taken')
+    assert told.splitlines()[1:4] == [
+        '', '--- seed 7 is BELOW ITS FLOORS (what its 79 walks that could be taken exercised, all together):',
+        f'  fills: 2, and the floor is {FLOORS["fills"]}']
+    assert told.index('BELOW ITS FLOORS') < told.index('--- seed 7 walk 3 ')            # before any walk
+    titles = [f'seed 7 walk {index} {plan(7)[index][0]} lap {plan(7)[index][1]}' for index in (3, 5, 40)]
+    bodies = printed_functions(told)
+    short, passed, as_walked, faulted = [ast.parse(body).body[0] for body in bodies]
+    assert [function.name for function in (short, passed, faulted, as_walked)] == [
+        function_name(titles[0]), function_name(f'{titles[0]} {PASSED_OVER}'), function_name(titles[1]),
+        function_name(titles[2])]
+    assert [printed_symbols(body) for body in bodies] == [
+        ['simple.sell-40-mkt', 'drop', 'fill', 'simple.sell-40-mkt'], list(without_its_fill), long.split(),
+        ['simple.sell-40-mkt', 'settle']]
+    assert all(len(row) <= 120 for body in bodies for row in body.splitlines())         # as wide as this file is
+    said = ' '.join(ast.get_docstring(short).split())
+    assert ('a verdict of I3/final stands. 6 symbols, made short to 4 in 10 replays. Passed over on the way, because '
+            'the harness could not take them: 1 of the sequences that were replayed (the first is printed after '
+            'this one, as the sequence that raises its fault).') in said
+    assert ('a sequence that was replayed to make that walk short, and that the harness could not take (the first '
+            'of 1). Replayed, this sequence raises SoakError after its last symbol') in ' '.join(
+        ast.get_docstring(passed).split())
+    assert commented(bodies[1]) == (f'{name}: after {SEPARATOR.join(without_its_fill)}: WorldFault: this world did '
+                                    f'not end clean') and commented(bodies[0]) == ''
+    assert all(f'\n--- {title}:\n  at symbol 5 (simple.sell-40-mkt): I3/final SIMX ' in told
+               for title in (titles[0], titles[2]))
+    assert f'\n--- {titles[1]}: the harness could not take it\n  {fault}\n' in told
+    # Run, each does what it says: the two walks fail with the verdict, and the candidate raises its fault
+    # for as long as the fault is there (here: for as long as ``replay`` is the one that raises it).
+    space = {'replay': faulty, 'explored': explored, 'PINNED': PINNED}
+    for body in bodies:
+        exec(compile(body, '<a pinned test>', 'exec'), space)                           # noqa: S102 - its own text
+    for function in (short, as_walked):
+        with pytest.raises(AssertionError, match='I3 a reduction of 40 was owed and not placed'):
+            space[function.name]()
+    with pytest.raises(SoakError, match='WorldFault: this world did not end clean'):
+        space[passed.name]()
+    space['replay'] = real
+    space[passed.name]()                                                # the fault gone, it replays, and passes
+    # NO sequence can be replayed at all: the seed is told all of it all the same, every walk as it was walked.
+    def never(scenario, names, **how):
+        raise a_fault(SoakError, scenario, (), '', 'RuntimeError: no world can be made')
+    monkeypatch.setattr(module, 'replay', never)
+    told = found.told(shorten=2, pinned=explored.PINNED, register='explored.PINNED')
+    assert told.splitlines()[0].startswith(f'seed 7: {len(FLOORS)} of its floors were not reached, something stands')
+    assert told.index('BELOW ITS FLOORS') < told.index('--- seed 7 walk 3 ')
+    bodies = printed_functions(told)
+    assert [ast.parse(body).body[0].name for body in bodies] == [function_name(titles[index]) for index in (0, 2, 1)]
+    assert [printed_symbols(body) for body in bodies] == [long.split(), long.split(), ['simple.sell-40-mkt', 'settle']]
+    for body in bodies[:2]:
+        assert 'As it was walked (6 symbols): making it short was given up (SoakError)' in ' '.join(
+            ast.get_docstring(ast.parse(body).body[0]).split())
+        assert commented(body) == f'SoakError: {name}: at the start: RuntimeError: no world can be made'
+    assert World.current is None
+
+
+def test_a_walk_of_the_fixed_seed_is_told_what_is_wrong_with_it_and_a_fault_is_printed_and_not_raised(monkeypatch):
+    """WHAT THE TEST OF ONE WALK OF THE FIXED SEED FAILS WITH (``a_walk_held_to_its_record``), on a
+    sequence that is given and on a line of a record that is made of it. On the unmodified code
+    no walk of the fixed seed fails, and nothing in the tier shows what one is told when it does:
+
+        it is its line, nothing stands    nothing: its test passes
+        it is not its line                in which fields, and where its world parted
+        a verdict over what is on record  what stands, where its world parted, and the walk as a
+                                          pinned test (as it was walked: there is nothing to make
+                                          short); it counts among the walks this process has
+                                          made short, and after six of those a walk is printed as
+                                          it was walked, with the command that makes it short
+        THE HARNESS COULD NOT TAKE IT     what the fault said, and a test function of THE SEQUENCE
+                                          THAT RAISES IT, which replayed raises it: a verdict two
+                                          findings answer for, here, through the real stack, as a
+                                          later edit of the register would bring about. (It was
+                                          raised bare out of the walk: a traceback, no function.)
+        something stands, and nothing     the walk is printed all the same, as it was walked: the
+        can be replayed to make it short  shortening cannot take the telling with it
+
+    What is no fault of a walk (a register that cannot be built) is not swallowed: it is raised."""
+    module = sys.modules[__name__]
+    name, names = 'out-of-a-long/nominal/long-100/prompt', 'simple.sell-40-mkt drop fill simple.sell-40-mkt'
+    its_own = replay(name, names, pinned=PINNED, ceilings={'FN-I': 1})
+    line, short = recorded_of(its_own, 2), []
+    title = f'seed {FIXED} walk 13 {name} lap 2'
+    assert its_own.stands == () and a_walk_held_to_its_record(13, line, lambda: its_own, made_short=short) == ''
+    # It is not its line: told field by field, and nothing is printed (nothing stands in it).
+    other = line._replace(judged=line.judged + 1)
+    told = a_walk_held_to_its_record(13, other, lambda: its_own, made_short=short)
+    assert told == not_its_record(13, its_own, other) and 'def test_soak_' not in told and short == []
+    assert f'  judged: walked {line.judged}, recorded {line.judged + 1}' in told.splitlines()
+    # A verdict over what is on record for its finding: it stands, and the walk is printed as it was walked.
+    over = replay(name, names, pinned=PINNED, ceilings={})
+    told = a_walk_held_to_its_record(13, line, lambda: over, made_short=short)
+    assert told.splitlines()[:3] == [
+        f'{title}: 1 verdict(s) stand', what_stands(over),
+        '  (its world first differs from the one on record at symbol 4 (simple.sell-40-mkt))']
+    assert what_stands(over).endswith('[the shape of FN-I: more than is on record for it in this walk]')
+    (function,) = ast.parse(told[told.index('def test_soak_'):]).body
+    assert function.name == function_name(title) and printed_symbols(told[told.index('def test_soak_'):]) == \
+        names.split() and short == [13]
+    assert 'one more than is on record for it in this walk' in ' '.join(ast.get_docstring(function).split())
+    full = [1, 2, 3, 4, 5, 6]
+    told = a_walk_held_to_its_record(14, line, lambda: over, made_short=full)
+    assert ('as it was walked (4 symbols; this process had made 6 walks short already: [1, 2, 3, 4, 5, 6]. `python '
+            'tests/test_execution_model_soak.py minimize 1 14` makes this one short)') in ' '.join(told.split())
+    assert full == [1, 2, 3, 4, 5, 6] and SHORTENED == 6
+    # THE HARNESS COULD NOT TAKE IT: a verdict two findings answer for, through the real stack.
+    greedy = Finding('FN-X', 'anything final', ('nowhere.py:1',), (
+        Shape('I3', 'final', lambda verdict, step, record: True, 'any refusal for good'),))
+    register = PINNED + (greedy,)
+    told = a_walk_held_to_its_record(
+        13, line, lambda: replay(name, names + ' settle', pinned=register, ceilings={'FN-I': 1}), register='REGISTER',
+        made_short=short)
+    head, _blank, printed = told.partition('\n\n')
+    assert head.splitlines()[0] == f'{title}: the harness could not take it' and len(head.splitlines()) == 2
+    assert head.splitlines()[1].startswith(
+        f'  {name}: simple.sell-40-mkt (after simple.sell-40-mkt > drop > fill): I3/final in step ')
+    assert "has the shape of ['FN-I', 'FN-X']" in head and short == [13]            # (no walk was made short for it)
+    (function,) = ast.parse(printed).body
+    assert function.name == function_name(title) and printed_symbols(printed) == names.split()
+    assert 'a walk the harness could not take. Replayed, this sequence raises Ambiguous at its last symbol ' \
+        '(simple.sell-40-mkt)' in ' '.join(ast.get_docstring(function).split())
+    space = {'replay': replay, 'REGISTER': register}
+    exec(compile(printed, '<a pinned test>', 'exec'), space)                            # noqa: S102 - its own text
+    with pytest.raises(findings.Ambiguous, match=r"has the shape of \['FN-I', 'FN-X'\]"):
+        space[function.name]()
+    # ... and a world that did not end clean: the same, to the letter of what a named seed is told of one.
+    unclean = a_fault(SoakError, name, ('simple.sell-40-mkt', 'drop'), '', 'WorldFault: this world did not end clean')
+
+    def cannot() -> Walked:
+        raise unclean
+    told = a_walk_held_to_its_record(13, line, cannot, made_short=short)
+    assert told == f'{title}: the harness could not take it\n  {unclean}\n\n' + a_fault_as_a_pinned_test(unclean, title)
+    assert printed_symbols(told.partition('\n\n')[2]) == ['simple.sell-40-mkt', 'drop'] and short == [13]
+
+    def misbuilt() -> Walked:
+        raise ValueError('two pinned findings share an id')
+    with pytest.raises(ValueError, match='two pinned findings share an id'):
+        a_walk_held_to_its_record(13, line, misbuilt, made_short=short)
+    # SOMETHING STANDS that has no finding's shape, and nothing can be replayed to make it short.
+    stood = replay(name, names, pinned=explored.PINNED)
+    assert [shaped for _place, _kind, _pin, shaped in stood.stands] == ['']
+
+    def never(scenario, sequence, **how):
+        raise a_fault(SoakError, scenario, (), '', 'RuntimeError: no world can be made')
+    monkeypatch.setattr(module, 'replay', never)
+    told = a_walk_held_to_its_record(15, line, lambda: stood, pinned=explored.PINNED, register='explored.PINNED',
+                                     made_short=short)
+    assert told.splitlines()[0] == f'seed {FIXED} walk 15 {name} lap 2: 1 verdict(s) stand' and short == [13, 15]
+    printed = told[told.index('def test_soak_'):]
+    assert printed_symbols(printed) == names.split() and 'pinned=explored.PINNED)' in printed
+    assert 'As it was walked (4 symbols): making it short was given up (SoakError)' in ' '.join(
+        ast.get_docstring(ast.parse(printed).body[0]).split())
+    assert World.current is None
+
+
+def test_the_fixed_seed_is_told_its_floors_of_the_walks_that_were_taken_and_the_ones_that_were_not_by_number():
+    """WHAT THE TEST OF THE FIXED SEED'S FLOORS FAILS WITH (``the_fixed_seed_as_walked``), on the
+    lines of the record themselves: nothing is walked. A walk the harness could not take used
+    to end the telling where it was met, in the middle of a list of the walks: nothing of the
+    floors, and nothing of which walks differ. It is a walk with no line: the floors are told
+    of the others, FIRST and whatever else is wrong; then the walks that could not be taken,
+    by number; then the walks that are not their lines of the record, by number. In a shard,
+    the lines of the walks another process takes are the record's. And ``gathered`` takes the
+    walks it is given the numbers of, a fault among them, as it takes all eighty."""
+    held, everything = held_lines(), list(range(WALKS))
+    fault = a_fault(SoakError, held[5].scenario, ('drop',), 'restart', 'ConnectionError: Not connected')
+    untaken = ('walks {} could not be taken (the test of each prints the sequence that raises its fault): the floors '
+               'are of the other {}')
+    differing = 'walks {} are not their lines of the record (the test of each says in what)'
+
+    def process(mine: Sequence[int], faulted: Sequence[int] = (), altered: Sequence[int] = ()) -> Soaked:
+        """What a process that took ``mine`` gathered of them: each its line of the record, but
+        for the walks it could not take, and the ones that differ in a judgment."""
+        lines = [held[index]._replace(judged=held[index].judged + (index in altered))
+                 for index in mine if index not in faulted]
+        return Soaked(FIXED, lines, [], [(index, fault) for index in faulted])
+    # Every walk is its line: nothing is wrong, and the lines are the record's.
+    assert the_fixed_seed_as_walked(process(everything), everything, held) == (held, [])
+    # ONE walk could not be taken. It is named, the telling goes on, and the floors (met) are of the other 79.
+    lines, problems = the_fixed_seed_as_walked(process(everything, faulted=[5]), everything, held)
+    assert lines == held[:5] + held[6:] and problems == [untaken.format([5], 79)]
+    # SIXTY could not: the floors those twenty do not reach come FIRST, and then the sixty are named.
+    lines, problems = the_fixed_seed_as_walked(process(everything, faulted=everything[20:]), everything, held)
+    floors = [f'below a floor: {line}' for line in below(totals(held[:20])[0])]
+    assert lines == held[:20] and len(floors) >= 5 and problems == floors + [untaken.format(everything[20:], 20)]
+    assert problems[0] == f'below a floor: fills: {totals(held[:20])[0]["fills"]}, and the floor is {FLOORS["fills"]}'
+    # (Half of a seed can still reach every floor, as its odd walks do here: a floor is half of the least of
+    # eight seeds. What fails a seed whose walks could not be taken is that they could not, and that is said
+    # whether or not a floor is missed.)
+    lines, problems = the_fixed_seed_as_walked(process(everything, faulted=everything[0::2]), everything, held)
+    assert lines == held[1::2] and problems == [untaken.format(everything[0::2], 40)]
+    # A walk that is not its line is named after those, and its line is the walk's own.
+    lines, problems = the_fixed_seed_as_walked(process(everything, altered=[7]), everything, held)
+    assert problems == [differing.format([7])] and lines[7] == held[7]._replace(judged=held[7].judged + 1)
+    assert lines[:7] + lines[8:] == held[:7] + held[8:]
+    lines, problems = the_fixed_seed_as_walked(process(everything, everything[20:], [7, 30]), everything, held)
+    assert problems == floors + [untaken.format(everything[20:], 20), differing.format([7])]
+    # A SHARD: the walks another process takes are read as they are on record.
+    mine = everything[1::4]
+    assert the_fixed_seed_as_walked(process(mine), mine, held) == (held, [])
+    lines, problems = the_fixed_seed_as_walked(process(mine, faulted=[5], altered=[9, 10]), mine, held)
+    assert problems == [untaken.format([5], 79), differing.format([9])] and len(lines) == WALKS - 1
+    assert [index for index, (now, then) in enumerate(zip(lines, held[:5] + held[6:])) if now != then] == [8]
+    # What was gathered has to be of the walks it is said to be of.
+    with pytest.raises(ValueError, match='what was gathered is not of walks'):
+        the_fixed_seed_as_walked(process(everything, faulted=[5]), everything[:10], held)
+    with pytest.raises(ValueError, match=r'faults in walks \[5\]'):          # (the right number of lines, at that)
+        the_fixed_seed_as_walked(process(mine, faulted=[5]), [index for index in mine if index != 5], held)
+    # ``gathered``, of the walks it is given the numbers of, in that order; and the two together, as the test
+    # of the tier puts them (three walks that are given: one could not be taken, two are not the record's).
+    one = Walked('a-scenario', ('settle',), 'd' * 64, 3, tuple((what, 1) for what in COUNTED), (), ())
+
+    def take(index: int) -> Walked:
+        if index == 5:
+            raise fault
+        return one
+    found = gathered(FIXED, take, [9, 5, 3])
+    assert found.lines == [recorded_of(one, plan(FIXED)[index][1]) for index in (9, 3)]
+    assert (found.faults, found.standing, found.seed) == ([(5, fault)], [], FIXED)
+    assert len(gathered(FIXED, take).lines) == WALKS - 1 == len(gathered(FIXED, take, everything).lines)
+    lines, problems = the_fixed_seed_as_walked(gathered(FIXED, take, [3, 5, 9]), [3, 5, 9], held)
+    assert problems == [untaken.format([5], 79), differing.format([3, 9])]
+    assert [line for line in lines if line.scenario == 'a-scenario'] == [recorded_of(one, 0)] * 2
+
+
+def test_a_walk_the_harness_could_not_take_is_kept_as_one_it_took_is_and_is_not_walked_again():
+    """``once_a_process``, which is what keeps the walks of a seed for the tests of the tier. A
+    walk is taken once, whoever asks for it and however often; and so is one the harness could
+    not take: asked for again, it is raised THE fault it was raised with (the same exception,
+    under the traceback it had: it does not grow with the asking), and the walk is not taken
+    again. The fixed seed asks twice for each of its walks (the test of the walk, the test of
+    the floors), and a defect can leave forty of them untakeable. What is no fault of a walk
+    is not kept: it is raised, and the function is tried again the next time."""
+    calls: list = []
+
+    @once_a_process
+    def take(seed: int, index: int) -> str:
+        """What it is the keeper of."""
+        calls.append((seed, index))
+        if index in (5, 6):
+            raise a_fault(SoakError if index == 5 else findings.Ambiguous, 'a-scenario', ('settle',), 'restart',
+                          'it could not be taken')
+        if index == 7:
+            raise ValueError('no fault of a walk')
+        return f'walk {index} of seed {seed}'
+
+    def depth(error: BaseException) -> int:
+        frames, at = 0, error.__traceback__
+        while at is not None:
+            frames, at = frames + 1, at.tb_next
+        return frames
+    assert take(1, 0) == take(1, 0) == 'walk 0 of seed 1' and take(2, 0) == 'walk 0 of seed 2'
+    assert calls == [(1, 0), (2, 0)]
+    for index, kind in ((5, SoakError), (6, findings.Ambiguous)):
+        raised = []
+        for _time in range(3):
+            with pytest.raises(kind, match=re.escape('a-scenario: restart (after settle): it could not be taken')) \
+                    as caught:
+                take(1, index)
+            raised.append((caught.value, depth(caught.value)))
+        assert raised[0][0] is raised[1][0] is raised[2][0] and calls.count((1, index)) == 1
+        assert raised[0][1] == raised[1][1] == raised[2][1] >= 3 and faulting(raised[0][0]) == (
+            'a-scenario', ('settle', 'restart'))
+    for _time in range(2):
+        with pytest.raises(ValueError, match='no fault of a walk'):
+            take(1, 7)
+    assert calls.count((1, 7)) == 2
+    assert (take.__name__, take.__doc__) == ('take', 'What it is the keeper of.')
+    assert take.__wrapped__(1, 0) == 'walk 0 of seed 1' and calls.count((1, 0)) == 2    # the function itself: not kept
+    # The one function through which the tests of the tier take a walk of a seed is kept so (by its text:
+    # no test of the default suite may so much as name a function that walks).
+    (keeper,) = [node for node in ast.parse(Path(__file__).read_text()).body
+                 if isinstance(node, ast.FunctionDef) and node.name == 'walked']
+    assert [ast.unparse(decorator) for decorator in keeper.decorator_list] == ['once_a_process']
 
 
 def test_where_the_throttle_engages_a_paced_walk_ends_there_by_name_and_no_other_walk_has_one(monkeypatch):
@@ -2940,6 +3704,29 @@ def test_a_record_is_rendered_as_it_is_written_and_a_walk_that_differs_is_told_f
         assert ast.literal_eval('\n'.join(rows).strip()) == findings_ and len(rows) == (3 if len(findings_) > 9 else 1)
 
 
+def test_no_record_is_taken_of_a_seed_that_is_not_green():
+    """RECORDING refuses what is not a green seed, and says which it is (``unrecordable``): a walk
+    in which something stands; a walk that was not taken; and walks that are, all together,
+    below a floor. (That last one used to be written into this file, and said on the standard
+    error alone.) On the lines of the record, each as the ``walks`` command prints a walk and
+    as another process reads it: nothing is walked."""
+    told = {index: {'index': index, 'stands': [], 'recorded': json.loads(json.dumps(line))}
+            for index, line in enumerate(held_lines())}
+    assert unrecordable(told) == ''                                     # the record as it is: of a green seed
+    stood = {**told, 7: {**told[7], 'stands': [[3, 'I3/final', 'a pin', '']]}}
+    assert unrecordable(stood) == ('the fixed seed is not green, and no record is taken of it: something stands in '
+                                   "walks [7] ({7: [[3, 'I3/final', 'a pin', '']]})")
+    untaken = {index: each for index, each in told.items() if index not in (5, 6)}
+    assert unrecordable(untaken) == ('the fixed seed is not green, and no record is taken of it: something stands in '
+                                     'walks [] ({}); walks [5, 6] were not taken')
+    # Eighty walks, each taken, nothing standing in any, and between them they did too little: here every
+    # one is the walk of a world that refuses everything, in which nothing fills.
+    quiet = next(index for index, each in told.items() if not each['recorded'][5][COUNTED.index('fills')])
+    refused = unrecordable({index: told[quiet] for index in told})
+    assert refused.startswith('the fixed seed is below its floors, and no record is taken of it: [')
+    assert f"'fills: 0, and the floor is {FLOORS['fills']}'" in refused
+
+
 def test_a_walk_that_differs_from_its_record_in_its_digest_alone_is_told_the_symbol_at_which_its_world_parted():
     """THE TRAIL, on real worlds. A walk can be its record in every field but the digest: the
     same symbols, judgments, counts and findings, and something else on the wire or in the
@@ -3019,24 +3806,13 @@ def test_a_walk_of_the_fixed_seed_is_its_record_and_nothing_stands_in_it(index):
     the broker saw, its trail mark for mark, the judgments, what it exercised, what each
     finding answered for. A walk in which something stands is printed as the body of a pinned
     test; one that is not its record is told in which fields; and either is told the symbol
-    at which its world parted from the one on record."""
-    held = on_record(index)
-    found = walked(FIXED, index)
-    if found.stands:
-        title = f'seed {FIXED} walk {index} {held.scenario} lap {held.lap}'
-        if len(_made_short) < SHORTENED:                    # (as for a named seed: making a walk short is up to
-            _made_short.append(index)                       # ``REPLAYS`` more worlds, and a defect can fail thirty)
-            printed = as_a_pinned_test(found, title)
-        else:
-            printed = pinned_test(found, title, (
-                f'{title}: as it was walked ({len(found.names)} symbols; this process had made {SHORTENED} walks '
-                f'short already: {_made_short}. `python tests/test_execution_model_soak.py minimize {FIXED} '
-                f'{index}` makes this one short).'))
-        where = parted(found, held)
-        pytest.fail(f'{title}: {len(found.stands)} verdict(s) stand\n{what_stands(found)}\n'
-                    + (f'  (its world first differs from the one on record {where})\n' if where else '')
-                    + f'\n{printed}', pytrace=False)
-    assert recorded_of(found, held.lap) == held, not_its_record(index, found, held)
+    at which its world parted from the one on record. A walk the harness could not take is
+    printed too, as the pinned test of the sequence that raises its fault: no walk of the
+    fixed seed fails with a bare traceback out of the walk (``a_walk_held_to_its_record``)."""
+    problem = a_walk_held_to_its_record(index, on_record(index), lambda: walked(FIXED, index))
+    if problem:
+        pytest.fail(problem, pytrace=False)
+    found = walked(FIXED, index)                            # (the walk that was just held to its line: taken once)
     assert len(found.names) == STEPS or found.ended         # (thirty symbols, unless the throttle ended it: PACING)
 
 
@@ -3046,16 +3822,14 @@ def test_the_walks_of_the_fixed_seed_meet_the_floors_as_they_are_walked():
     once, whoever asks first), and what the eighty exercised between them. In a shard, a
     process takes its own walks and reads the others as they are on record: the shard that
     takes each of those holds it to that line. The floors are told FIRST, of the walks as they
-    were walked, whether or not each is its record; then the walks that are not, by number."""
-    mine, held = set(catalogue.shard(range(WALKS))), held_lines()
-    lines = [recorded_of(walked(FIXED, index), plan(FIXED)[index][1]) if index in mine else held[index]
-             for index in range(WALKS)]
+    were walked, whether or not each is its record; then the walks the harness could not take,
+    by number (they do not end the telling: the floors are of the others); then the walks that
+    are not their record, by number (``the_fixed_seed_as_walked``)."""
+    mine, held = sorted(catalogue.shard(range(WALKS))), held_lines()
+    found = gathered(FIXED, lambda index: walked(FIXED, index), mine)
+    lines, problems = the_fixed_seed_as_walked(found, mine, held)
     counts, answered = totals(lines)
     print(f'the fixed seed: {counts}; answered {answered}')
-    differ = [index for index in sorted(mine) if lines[index] != held[index]]
-    problems = [f'below a floor: {line}' for line in below(counts)]
-    if differ:
-        problems.append(f'walks {differ} are not their lines of the record (the test of each says in what)')
     assert mine and not problems, 'the fixed seed, as it was walked:\n  ' + '\n  '.join(problems)
     record = the_record()
     assert (counts, answered, digest_of(lines)) == (record['counts'], record['answered'], record['digest'])
@@ -3157,6 +3931,61 @@ def test_a_walk_that_fails_is_made_short_and_printed_and_what_is_printed_fails_t
         space[function.name]()
 
 
+@walks
+def test_a_walk_of_the_fixed_seed_the_harness_cannot_take_fails_both_tests_of_the_seed_as_they_say(monkeypatch):
+    """THE FIXED SEED IS TOLD WHAT A NAMED SEED IS, on walks that are drawn and by its two tests AS
+    THEY ARE. On the unmodified code no walk of the fixed seed fails to be taken, so what its
+    tests do when one does would be held by nothing in the tier (they raised the fault bare,
+    both of them: no function of the sequence, no floors, and no word of which walks differ).
+    Here the register is one a later edit could leave behind: one finding more, whose shape
+    is also FN-I's, and a verdict two findings answer for is a fault of the harness. Then:
+
+        the test of a walk in which FN-I answers   FAILS with what the fault said and with the
+                                                   pinned test of the sequence that raises it;
+                                                   that function, run, raises the fault at the
+                                                   symbol the walk was at
+        the test of a walk in which nothing does   passes: the walk is its record all the same
+        the test of the floors, in a process       FAILS, and says which walk could not be taken;
+        whose shard is those two walks             the floors are met, and are of the other 79
+    """
+    module, lines = sys.modules[__name__], held_lines()
+    untakeable = next(index for index, line in enumerate(lines) if dict(line.answered).get('FN-I'))
+    quiet = next(index for index, line in enumerate(lines) if not line.answered)
+    greedy = Finding('FN-X', 'anything final', ('nowhere.py:1',), (
+        Shape('I3', 'final', lambda verdict, step, record: True, 'any refusal for good'),))
+    monkeypatch.setattr(module, 'PINNED', PINNED + (greedy,))
+    monkeypatch.setattr(module, 'walked', once_a_process(walked.__wrapped__))      # (not the walks this process keeps)
+    monkeypatch.setattr(catalogue, 'shard', lambda items: [untakeable, quiet])
+    of_a_walk, of_the_floors = (test_a_walk_of_the_fixed_seed_is_its_record_and_nothing_stands_in_it,
+                                test_the_walks_of_the_fixed_seed_meet_the_floors_as_they_are_walked)
+    of_a_walk(quiet)
+    with pytest.raises(pytest.fail.Exception) as failed:
+        of_a_walk(untakeable)
+    head, _blank, printed = failed.value.msg.partition('\n\n')
+    title = f'seed {FIXED} walk {untakeable} {lines[untakeable].scenario} lap {lines[untakeable].lap}'
+    assert head.splitlines()[0] == f'{title}: the harness could not take it' and len(head.splitlines()) == 2
+    assert head.splitlines()[1].startswith(f'  {lines[untakeable].scenario}: ')
+    assert "I3/final in step" in head and "has the shape of ['FN-I', 'FN-X']" in head
+    (function,) = ast.parse(printed).body
+    symbols = printed_symbols(printed)
+    assert function.name == function_name(title) and 1 <= len(symbols) <= STEPS
+    assert f'this sequence raises Ambiguous at its last symbol ({symbols[-1]})' in ' '.join(
+        ast.get_docstring(function).split())
+    space = {'replay': replay, 'PINNED': module.PINNED}
+    exec(compile(printed, '<a pinned test>', 'exec'), space)                            # noqa: S102 - its own text
+    with pytest.raises(findings.Ambiguous, match=r"has the shape of \['FN-I', 'FN-X'\]") as again:
+        space[function.name]()
+    assert faulting(again.value) == (lines[untakeable].scenario, tuple(symbols))
+    with pytest.raises(AssertionError) as floors:
+        of_the_floors()
+    assert not isinstance(floors.value, findings.Ambiguous)             # (which is an AssertionError too)
+    assert [line.strip() for line in str(floors.value).splitlines()[:2]] == [
+        'the fixed seed, as it was walked:',
+        f'walks [{untakeable}] could not be taken (the test of each prints the sequence that raises its fault): '
+        f'the floors are of the other {WALKS - 1}']
+    assert 'below a floor' not in str(floors.value) and 'are not their lines' not in str(floors.value)
+
+
 # The seeds this process walks besides the fixed one: the ones that are kept and the ones that are
 # named, or its shard of them. Where it has none there is no test of them (nothing is skipped: a
 # shard is decided when tests are collected).
@@ -3177,6 +4006,9 @@ if MINE:
         throttled = sum(1 for line in found.lines if line.ended)
         print(f'seed {seed}: {len(found.lines)} walks ({throttled} ended by the throttle); {counts}; '
               f'answered {answered}')
+        # A named seed is held to no ceiling: a regression whose verdicts have a pinned finding's shape shows
+        # in it only as that finding answering oftener. Beside its totals, then, something to hold them to:
+        print(f'  (the fixed seed, on record: {the_record()["counts"]}; answered {the_record()["answered"]})')
         if not found.green():
             pytest.fail(found.told(), pytrace=False)
 
@@ -3193,7 +4025,8 @@ if MINE:
 # ``record`` walks the fixed seed, every finding answering for whatever has its shape, and
 # prints the record as it would be written; with ``--write`` it replaces the one in this file
 # (between the two marker lines below). It REFUSES to do either if a verdict stands in any
-# walk, or if a walk could not be taken: a record is of a green seed. ``--jobs`` walks in
+# walk, if a walk could not be taken, or if the walks are below a floor between them: a
+# record is of a green seed (``unrecordable``). ``--jobs`` walks in
 # that many processes. Taking it is a reviewed act: what changed, and why, is read before it
 # is committed (``git diff`` of the block names the walks whose lines differ; the test of a
 # walk that is not its line says at which symbol its world parted from the one on record;
@@ -3274,6 +4107,21 @@ def render(held: Mapping) -> str:
     return '\n'.join(lines + ['    ),', '}', END])
 
 
+def unrecordable(told: Mapping) -> str:
+    """Why NO RECORD IS TAKEN of what the walks of the fixed seed came to, and '' where one is.
+    ``told``: its number -> what the ``walks`` command printed of a walk. A record is of a GREEN
+    seed, as a named seed is green: every walk taken, nothing standing in any, and every floor
+    reached by them all together. (A record that is below a floor used to be written, and said
+    so on the standard error alone: the default suite then failed on the record it was given.)"""
+    standing_ = {index: each['stands'] for index, each in sorted(told.items()) if each['stands']}
+    if standing_ or sorted(told) != list(range(WALKS)):
+        untaken = sorted(set(range(WALKS)) - set(told))
+        return (f'the fixed seed is not green, and no record is taken of it: something stands in walks '
+                f'{sorted(standing_)} ({standing_})' + (f'; walks {untaken} were not taken' if untaken else ''))
+    short = below(totals([as_recorded(told[index]['recorded']) for index in range(WALKS)])[0])
+    return f'the fixed seed is below its floors, and no record is taken of it: {short}' if short else ''
+
+
 def walks_command(arguments: list) -> None:
     seed, indices = int(arguments[0]), [int(index) for index in arguments[1:]] or list(range(WALKS))
     for index in indices:
@@ -3302,10 +4150,9 @@ def record_command(arguments: list) -> None:
         if child.returncode:
             raise SystemExit(f'a walk of the fixed seed could not be taken: no record is taken of it\n{err[-3000:]}')
         told.update((each['index'], each) for each in map(json.loads, out.splitlines()))
-    standing_ = {index: each['stands'] for index, each in sorted(told.items()) if each['stands']}
-    if standing_ or sorted(told) != list(range(WALKS)):
-        raise SystemExit(f'the fixed seed is not green, and no record is taken of it: something stands in walks '
-                         f'{sorted(standing_)} ({standing_})')
+    refused = unrecordable(told)
+    if refused:
+        raise SystemExit(refused)
     lines = [as_recorded(told[index]['recorded']) for index in range(WALKS)]
     counts, answered = totals(lines)
     held = {'seed': FIXED, 'walks': WALKS, 'steps': STEPS, 'digest': digest_of(lines), 'counts': counts,
@@ -3317,8 +4164,7 @@ def record_command(arguments: list) -> None:
     text = path.read_text()
     begin, end = block_of(text)
     path.write_text(text[:begin] + render(held) + text[end:])
-    print(f'the record of seed {FIXED} is written: {counts}; answered {answered}; below a floor: {below(counts)}',
-          file=sys.stderr)
+    print(f'the record of seed {FIXED} is written: {counts}; answered {answered}', file=sys.stderr)
 
 
 def replay_command(arguments: list) -> None:
