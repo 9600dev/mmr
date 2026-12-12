@@ -317,6 +317,16 @@ _EVERY_WAY = ['deadline'] + sorted(how for how in _FAILURES if how != 'deadline'
 #: the kinds of this file meet it here.
 _FIRST_READS = [pytest.param(kind, how, id=f'{kind}-{how}') for kind in _ALL_KINDS
                 for how in (['deadline', 'corrupt row'] if kind in _EVERY_KIND else [_A_LOCK, 'deadline', 'corrupt row'])]
+#: ... and the rest of the crossing (third review): (kind, way) for every way the list above does
+#: not send a kind into as a FIRST order. That list is three ways of the nine - and a store that
+#: says it is not available, a disk error, a busy SQLite, a missing column and asyncio's own
+#: deadline were met as a first order by a market open and a conversion only. "Until the gate has
+#: answered once, an event store that says it is unavailable is answered with an approval for an
+#: entry that carries its own stop" passed everything. The two lists together are every kind in
+#: every way (``test_every_kind_meets_every_way_...`` counts them).
+_THE_OTHER_FIRST_READS = [pytest.param(kind, how, id=f'{kind}-{how}')
+                          for kind in _ALL_KINDS for how in sorted(_FAILURES)
+                          if (kind, how) not in {tuple(first.values) for first in _FIRST_READS}]
 
 
 def _failing_as(trader, how):
@@ -360,6 +370,43 @@ class TestEveryKindOfOpeningOrderHoweverTheReadFails:
                 assert not _says_the_whole_order_is_placed(reply), f'the reply says the whole order is placed: {reply}'
         finally:
             _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('kind, how', _THE_OTHER_FIRST_READS)
+    async def test_only_what_reduces_is_placed_in_each_other_way_the_first_read_of_a_traders_life_fails(
+            self, tmp_path, kind, how):
+        """The first order of a Trader's life, in the ways the test above
+        leaves out. One order: the one a handler has nothing but itself to go
+        by for - no order placed before it, no answer of the gate's, no
+        refusal counted. (The second order of such an outage is the test
+        above, in three ways, and nine orders in the nine ways below.)
+
+        It is the gate's FIRST read that fails, the order rate's. Where an
+        order path calls the gate it cannot be told which of the gate's reads
+        gave up - so the turnover read behind it is failed in the three ways
+        of the test above and not crossed with the kinds again; that each read
+        of a gate with no past refuses in each of the nine ways is the gate's
+        own property, in the other file."""
+        _path, place, reduces, _opens = _ALL_KINDS[kind]
+        trader = _failing_as(_trader(tmp_path, 'rate'), how)
+        try:
+            reply = await place(trader, 'the-first-order-of-a-traders-life-on-a-history-read-that-failed')
+            assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+            assert _sent(trader) == reduces, (
+                f'{kind}, the first order of a Trader\'s life: exposure was opened on an order history whose '
+                f'read failed ({how}): {_sent(trader)}')
+            assert not _says_the_whole_order_is_placed(reply), f'the reply says the whole order is placed: {reply}'
+        finally:
+            _close(trader)
+
+    def test_every_kind_meets_every_way_a_read_fails_as_the_first_order_of_a_traders_life(self):
+        """The sentence of both docstrings - "every kind is sent into every
+        way a read has been seen to fail, as the first order of a Trader's
+        life" - counted: the two tests above, together, are the whole crossing
+        of the kinds with the nine ways, each of them once."""
+        crossed = [tuple(first.values) for first in _FIRST_READS + _THE_OTHER_FIRST_READS]
+        assert len(_FAILURES) == 9
+        assert sorted(crossed) == sorted((kind, how) for kind in _ALL_KINDS for how in _FAILURES)
 
     @pytest.mark.asyncio
     @_THE_MORE_KINDS
