@@ -14,7 +14,13 @@ Every account id here is made up.
 
 from __future__ import annotations
 
+import errno
 import itertools
+import os
+import resource
+import select
+import subprocess
+import sys
 
 import pytest
 
@@ -310,6 +316,64 @@ class _Sdk:
         return mode
 
 
+SELECT_LIMIT = 1024     # FD_SETSIZE: select() refuses a descriptor numbered this or more
+HOLD_DESCRIPTORS = 'MMR_REPL_TEST_HOLD_DESCRIPTORS'
+_held_descriptors = []
+if os.environ.get(HOLD_DESCRIPTORS):
+    # Set by test_the_real_repl_runs_in_a_process_that_holds_a_thousand_descriptors for the
+    # pytest process it starts, and by nothing else: this many descriptors stay open for
+    # the whole of that run, as the leaks of a long suite do.
+    _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    _wanted = int(os.environ[HOLD_DESCRIPTORS]) + 256
+    if _soft != resource.RLIM_INFINITY and _soft < _wanted:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (_wanted if _hard == resource.RLIM_INFINITY else min(_wanted, _hard), _hard))
+    _held_descriptors.extend(os.open(os.devnull, os.O_RDONLY) for _ in range(int(os.environ[HOLD_DESCRIPTORS])))
+
+
+class SelectForAnyDescriptor:
+    """What prompt_toolkit's pipe input asks ``select`` for, answered by ``poll``.
+
+    ``PosixStdinReader.read`` calls ``select.select([fd], [], [], 0)`` before every
+    read, and select() refuses a descriptor numbered 1024 or more (``ValueError:
+    filedescriptor out of range in select()``). In the REPL that error is raised
+    inside an event-loop callback: the loop reports it and calls the reader again,
+    for ever. The pipe of ``_run_repl`` gets such a number once the pytest process
+    holds a thousand descriptors, and a full run of the suite does by the time it
+    reaches this file (tests that never stop an order-lifecycle recorder leave its
+    journal open). On 2026-12-12 a run of 36,000 tests stopped at the first test of
+    ``TestTheRealRepl`` for an hour at full CPU; pytest-timeout could not end it,
+    because its exception is raised in the same callback and swallowed with the
+    rest. A REPL process holds a few dozen descriptors: this is the harness's
+    problem, not the REPL's, and it is repaired here and nowhere else.
+    """
+
+    error = select.error
+
+    @staticmethod
+    def select(rlist, wlist, xlist, timeout=None):
+        if wlist or xlist:
+            raise AssertionError('this stand-in answers for readable descriptors only')
+        poller = select.poll()
+        asked = {}
+        for item in rlist:
+            number = item if isinstance(item, int) else item.fileno()
+            asked[number] = item
+            poller.register(number, select.POLLIN)
+        ready = []
+        for number, event in poller.poll(None if timeout is None else int(timeout * 1000)):
+            if event & select.POLLNVAL:      # select() answers a closed descriptor with EBADF
+                raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+            ready.append(asked[number])      # data, end of file, an error: a read would not block
+        return ready, [], []
+
+
+def _read_any_descriptor(monkeypatch):
+    """prompt_toolkit's pipe input reads a descriptor of any number (see the class above)."""
+    from prompt_toolkit.input import posix_utils
+
+    monkeypatch.setattr(posix_utils, 'select', SelectForAnyDescriptor)
+
+
 def _run_repl(sdk, keys: str, tmp_path, monkeypatch) -> str:
     """Run the REAL repl() on a pipe: type ``keys``, return everything it drew."""
     import io
@@ -323,6 +387,7 @@ def _run_repl(sdk, keys: str, tmp_path, monkeypatch) -> str:
     drawn = io.StringIO()
     banner = io.StringIO()
     monkeypatch.setattr(mmr_cli, 'console', type(mmr_cli.console)(file=banner, force_terminal=False, width=200))
+    _read_any_descriptor(monkeypatch)
     with create_pipe_input() as pipe:
         pipe.send_text(keys)
         with create_app_session(input=pipe, output=PlainTextOutput(drawn)):
@@ -627,3 +692,103 @@ class TestTheRealReplWithALinkWarning:
     def test_broken_farms_show_as_the_milder_warning(self, tmp_path, monkeypatch):
         out = _run_repl(_Sdk('live', links=[dict(HEALTHY, ib_farms_down=['usfarm'])]), CTRL_D, tmp_path, monkeypatch)
         assert '[live] [farms down: 1] [I] mmr> ' in out
+
+
+@pytest.fixture
+def numbered_above_the_limit():
+    """A pipe whose READ end is numbered above select()'s limit: (read end, write end)."""
+    soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft <= SELECT_LIMIT + 16:
+        pytest.skip(f'this process may hold {soft} descriptors: none can be numbered {SELECT_LIMIT} or more, '
+                    f'so the state these tests are about cannot arise here')
+    import fcntl
+
+    low_read, write_end = os.pipe()
+    read_end = fcntl.fcntl(low_read, fcntl.F_DUPFD, SELECT_LIMIT + 8)
+    os.close(low_read)
+    try:
+        yield read_end, write_end
+    finally:
+        for descriptor in (read_end, write_end):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
+class TestTheHarnessReadsAPipeOfAnyNumber:
+    """``_run_repl`` must not depend on how many descriptors the test process holds."""
+
+    def test_select_itself_refuses_such_a_descriptor(self, numbered_above_the_limit):
+        """The fact the stand-in exists for. If this stops raising, the stand-in can go."""
+        read_end, _ = numbered_above_the_limit
+        assert read_end >= SELECT_LIMIT
+        with pytest.raises(ValueError, match='out of range'):
+            select.select([read_end], [], [], 0)
+
+    def test_the_stand_in_says_what_select_says_of_a_pipe(self, numbered_above_the_limit):
+        read_end, write_end = numbered_above_the_limit
+        assert SelectForAnyDescriptor.select([read_end], [], [], 0) == ([], [], [])        # nothing to read
+        os.write(write_end, b'x')
+        assert SelectForAnyDescriptor.select([read_end], [], [], 0) == ([read_end], [], [])   # data
+        assert os.read(read_end, 8) == b'x'
+        assert SelectForAnyDescriptor.select([read_end], [], [], 0) == ([], [], [])
+        os.close(write_end)
+        assert SelectForAnyDescriptor.select([read_end], [], [], 0) == ([read_end], [], [])   # end of file
+        assert os.read(read_end, 8) == b''
+
+    def test_the_stand_in_agrees_with_select_on_an_ordinary_descriptor(self):
+        read_end, write_end = os.pipe()
+        if read_end >= SELECT_LIMIT:
+            os.close(read_end)
+            os.close(write_end)
+            pytest.skip(f'this process holds so many descriptors that a new one is numbered {read_end}: '
+                        f'select() cannot be asked about it, which is the state the other tests here cover')
+        try:
+            for step in ('empty', 'data', 'end of file'):
+                if step == 'data':
+                    os.write(write_end, b'x')
+                if step == 'end of file':
+                    os.read(read_end, 8)
+                    os.close(write_end)
+                assert SelectForAnyDescriptor.select([read_end], [], [], 0) == select.select([read_end], [], [], 0), step
+        finally:
+            os.close(read_end)
+
+    def test_a_closed_descriptor_is_the_error_select_gives(self):
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        os.close(write_end)
+        with pytest.raises(OSError) as caught:
+            SelectForAnyDescriptor.select([read_end], [], [], 0)
+        assert caught.value.errno == errno.EBADF
+
+    def test_it_answers_for_readable_descriptors_only(self):
+        with pytest.raises(AssertionError):
+            SelectForAnyDescriptor.select([], [0], [], 0)
+
+    def test_prompt_toolkits_reader_reads_such_a_pipe_with_it_and_not_without(self, numbered_above_the_limit, monkeypatch):
+        """The call that spun: ``PosixStdinReader.read`` on the harness's pipe."""
+        from prompt_toolkit.input.posix_utils import PosixStdinReader
+
+        read_end, write_end = numbered_above_the_limit
+        os.write(write_end, b'status\n')
+        with pytest.raises(ValueError, match='out of range'):
+            PosixStdinReader(read_end).read()
+        _read_any_descriptor(monkeypatch)
+        assert PosixStdinReader(read_end).read() == 'status\n'
+
+    def test_the_real_repl_runs_in_a_process_that_holds_a_thousand_descriptors(self):
+        """The whole thing, where it went wrong: one test of ``TestTheRealRepl`` in a
+        pytest process that already holds 1,100 descriptors. Run as a child with a
+        deadline, because what this guards against is not a failure but a run that
+        never ends."""
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard < 1100 + 256:
+            pytest.skip(f'no process here may hold 1,100 descriptors (hard limit {hard})')
+        child = subprocess.run(
+            [sys.executable, '-m', 'pytest', f'{__file__}::TestTheRealRepl::test_a_paper_service',
+             '-q', '-p', 'no:cacheprovider', '-x'],
+            env={**os.environ, HOLD_DESCRIPTORS: '1100'}, capture_output=True, text=True, timeout=120)
+        assert child.returncode == 0, child.stdout[-3000:] + child.stderr[-2000:]
+        assert '1 passed' in child.stdout, child.stdout[-3000:]
