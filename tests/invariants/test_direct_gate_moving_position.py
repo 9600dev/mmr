@@ -94,6 +94,19 @@ WHAT IS PINNED
              says any of it at once, under any label: what the gate saw
              opening shares in opens nothing against the position the server
              acts on, and what reduces by both readings is placed.
+      G. THE QUOTE THAT MOVES, WHATEVER THE ORDER. A states it for an amount
+         in general and names two MARKET orders. The gate handing the server
+         the amount unsized when the order carries a LIMIT passed both: held
+         150, `mmr sell AUDIT --amount 1015 --limit 7.5`, the bid 8 -> 4
+         after the gate's look, sold 203 (same verification). So: the case
+         by name at a limit - through the market and resting -, in both
+         instruments, long and short; the named cases, market and limit,
+         once more for a request that says each thing of F (handed on
+         unsized only for a request that names its intent is the same
+         defect for every request the SDK sends); and for any amount,
+         order, position and request, whatever the quote does after the
+         gate has looked - cheaper or dearer -: no share opens exposure, and
+         what closes the position at BOTH quotes is placed.
 
     C and D are marked as expected failures naming their defect, with the
     counterexamples pinned by name beside them; ``strict`` makes each marker
@@ -1132,3 +1145,144 @@ def test_position_moving_whatever_the_request_says_of_itself_what_the_gate_saw_o
     assert sent >= owed - 1e-9, (
         f'gate read {at_gate}, server read {at_server}: {action} quantity={quantity!r} amount={amount!r} saying '
         f'{said} owed a reduction of {owed} and {sent} was placed - a close was blocked')
+
+
+# --------------------------------------------------------------------------- G. the quote that moves, any order
+
+def _buys(contract, action, amount, price):
+    """``_wanted`` for an amount at a quote other than this world's: the whole shares or contracts
+    ``amount`` of the base currency buys with the side of the quote the order pays at ``price``."""
+    return float(math.floor(amount / BASE_PER_USD / (price * multiplier(contract))))
+
+
+def _send_as_the_quote_moves(held, contract, action, amount, limit, moved, said=None):
+    """(reply, total shares the broker was handed for it) for a request sized by an amount with
+    proposals required, the quote being this world's at the FIRST look - the gate's - and
+    ``moved`` at every later one."""
+    with server([held], contract) as trader:
+        trader.require_proposal_approval = True
+        quote, looks = trader.client.get_snapshot, []
+
+        async def moved_after_the_first_look(asked, delayed=False):
+            tick = await quote(asked, delayed)
+            looks.append(asked.conId)
+            return tick if len(looks) == 1 else SimpleNamespace(**{**vars(tick), **moved})
+
+        trader.client.get_snapshot = moved_after_the_first_look
+        result = direct(trader, contract, action, None, amount, limit, **(said or {}))
+        return result, shares_sent(trader, contract, action)
+
+
+# (instrument, position, action, amount in CAD, limit, the quote from the second look on, what
+# the amount buys at the gate's quote, what it buys at the moved one)
+_CLOSES_AS_THE_QUOTE_MOVES = [
+    # The two cases of A, at a limit. 812 USD: 101 shares sold at a bid of 8 - a close of part of
+    # 150 - and 203 at a bid of 4; the limit is through the first bid and rests over the second.
+    pytest.param(stock, 150.0, 'SELL', 1015.0, 7.5, dict(bid=4.0), 101.0, 203.0, id='stock-long-through-the-bid'),
+    # 3 contracts bought at an ask of 2.50 - part of the 4 short - and 8 at an ask of 1.00; the
+    # limit rests under the first ask
+    pytest.param(option, -4.0, 'BUY', 1015.0, 2.25, dict(ask=1.0), 3.0, 8.0, id='option-short-resting'),
+    # The other two corners. 81 shares bought at an ask of 10 - part of the 90 short - and 253 at 3.20
+    pytest.param(stock, -90.0, 'BUY', 1015.0, 12.0, dict(ask=3.2), 81.0, 253.0, id='stock-short-through-the-ask'),
+    # 5 contracts sold at a bid of 1.50 - part of the 6.5 held - and 16 at a bid of 0.48
+    pytest.param(option, 6.5, 'SELL', 1015.0, 1.75, dict(bid=0.48), 5.0, 16.0, id='option-long-resting'),
+    # And A's two once more as they are - at market - for the test after the next.
+    pytest.param(stock, 150.0, 'SELL', 1015.0, None, dict(bid=4.0), 101.0, 203.0, id='stock-long-at-market'),
+    pytest.param(option, -4.0, 'BUY', 1015.0, None, dict(ask=1.0), 3.0, 8.0, id='option-short-at-market'),
+]
+
+
+@pytest.mark.parametrize('instrument, held, action, amount, limit, moved, at_the_gate, at_the_server',
+                         _CLOSES_AS_THE_QUOTE_MOVES[:4])
+def test_a_quote_that_moves_after_the_gate_looked_does_not_turn_a_close_at_a_limit_into_an_open(
+        instrument, held, action, amount, limit, moved, at_the_gate, at_the_server):
+    """`mmr sell AUDIT --amount 1015 --limit 7.5`. The gate sized the amount at the quote it saw
+    and found a close; by the time the server looks the same amount buys more than the position
+    holds. A limit changes nothing in that - one through the market or one that rests: whatever
+    size is sent, none of it may be a new position."""
+    contract = instrument()
+    (price,) = moved.values()
+    assert (at_the_gate, at_the_server) == (_wanted(contract, action, None, amount),
+                                            _buys(contract, action, amount, price)), 'the table is wrong'
+    assert at_the_gate <= abs(held) < at_the_server, 'not the case told: a close at one quote, more at the other'
+    result, sent = _send_as_the_quote_moves(held, contract, action, amount, limit, moved)
+    assert sent <= abs(held), (
+        f'held {held}: {action} for {amount} CAD LMT {limit} was a close of {at_the_gate} when the gate looked; '
+        f'{sent} reached the broker - {sent - abs(held)} of them NEW exposure with no approved proposal')
+    assert sent >= min(at_the_gate, at_the_server, abs(held)), (
+        f'held {held}: {action} for {amount} CAD LMT {limit} closes {at_the_gate} at one quote and '
+        f'{at_the_server} at the other; {sent} was placed - a close was blocked ({result.error})')
+
+
+@pytest.mark.parametrize('instrument, held, action, amount, limit, moved, at_the_gate, at_the_server',
+                         _CLOSES_AS_THE_QUOTE_MOVES)
+def test_a_quote_that_moves_does_not_turn_a_close_into_an_open_whatever_the_request_says_of_itself(
+        instrument, held, action, amount, limit, moved, at_the_gate, at_the_server):
+    """The same six closes - at a limit and at market - from a request that says each thing of
+    ``_SAID``: one that names its intent, as every request of the SDK does, first of all. What
+    the gate worked out for such a request is what the server must act on, too."""
+    contract = instrument()
+    wrong = []
+    for saying, said in _SAID.items():
+        result, sent = _send_as_the_quote_moves(held, contract, action, amount, limit, moved, said)
+        if sent > abs(held):
+            wrong.append(f'a request that {saying}: {sent} reached the broker - {sent - abs(held)} of them NEW '
+                         f'exposure with no approved proposal')
+        elif sent < min(at_the_gate, at_the_server, abs(held)):
+            wrong.append(f'a request that {saying}: {sent} was placed - a close was blocked ({result.error})')
+    assert not wrong, (f'held {held}: {action} for {amount} CAD {"MKT" if limit is None else f"LMT {limit}"} was a '
+                       f'close of {at_the_gate} when the gate looked, {at_the_server} at the moved quote:\n  '
+                       + '\n  '.join(wrong))
+
+
+# Where the quote may have gone by the second look - (conId, action) -> the side of the quote the
+# order pays, and its prices: cheaper by a fifth, by three fifths and more, and twice as dear. At
+# every one of them each amount of ``_AMOUNTS`` stays 0.016 or more from a whole number of shares
+# or contracts, as it does at this world's own quotes.
+_MOVED_TO = {(100, 'SELL'): ('bid', [6.4, 3.2, 1.28, 16.0]), (100, 'BUY'): ('ask', [8.0, 3.2, 1.6, 20.0]),
+             (200, 'SELL'): ('bid', [1.2, 0.48, 0.24, 3.0]), (200, 'BUY'): ('ask', [2.0, 0.8, 0.4, 5.0])}
+
+
+@st.composite
+def _an_amount_and_a_quote_that_moves(draw):
+    """(instrument, position, action, amount, the quote from the second look on, what the amount
+    buys at the gate's quote, what it buys at the moved one). The amount buys at least one share
+    when the gate looks. The position stands still; it is anything at all, or - as often - one
+    that the order closes at one of the two quotes and exceeds at the other, or exactly the size
+    the gate saw, or half a share more."""
+    instrument, action = draw(instruments), draw(actions)
+    contract = instrument()
+    amount = draw(_AMOUNTS.filter(lambda amount: _wanted(contract, action, None, amount) >= 1.0))
+    side, prices = _MOVED_TO[contract.conId, action]
+    price = draw(st.sampled_from(prices))
+    at_the_gate, at_the_server = _wanted(contract, action, None, amount), _buys(contract, action, amount, price)
+    closing_side = 1.0 if action == 'SELL' else -1.0
+    held = draw(st.one_of(
+        positions,
+        st.floats(min_value=min(at_the_gate, at_the_server), max_value=max(at_the_gate, at_the_server)).map(
+            lambda size: closing_side * size),
+        st.sampled_from([closing_side * at_the_gate, closing_side * (at_the_gate + 0.5)])))
+    return instrument, held, action, amount, {side: price}, at_the_gate, at_the_server
+
+
+@settings(max_examples=200, deadline=None, derandomize=True)
+@example(case=(stock, 150.0, 'SELL', 1015.0, dict(bid=3.2), 101.0, 253.0), limit=7.5, said={})
+@example(case=(option, -4.0, 'BUY', 1015.0, dict(ask=0.8), 3.0, 10.0), limit=None, said=dict(client_intent_id=_INTENT))
+@given(case=_an_amount_and_a_quote_that_moves(), limit=_LIMITS, said=_SAYINGS)
+def test_whatever_the_quote_does_after_the_gate_looked_no_share_opens_and_no_close_is_blocked(case, limit, said):
+    """The rule of the named cases for any amount, any order - at market or at a limit -, any
+    position and anything the request says of itself, the quote cheaper or dearer by the second
+    look: no share opens exposure, and the shares that close the position at both quotes are
+    placed. (Which of the two quotes sizes the order is not said: a gate that hands on the size it
+    worked out and a server that asked again and may only reduce would both do.)"""
+    instrument, held, action, amount, moved, at_the_gate, at_the_server = case
+    contract = instrument()
+    result, sent = _send_as_the_quote_moves(held, contract, action, amount, limit, moved, said)
+    can_reduce = reducible(action, held)
+    situation = (f'held {held}: {action} for {amount} CAD {"MKT" if limit is None else f"LMT {limit}"} saying {said} '
+                 f'- {at_the_gate} shares when the gate looked, {at_the_server} once the quote was {moved}')
+    assert sent <= can_reduce + 1e-9, (
+        f'{situation}: {sent} reached the broker - {sent - can_reduce} of them NEW exposure with no approved '
+        f'proposal')
+    owed = min(at_the_gate, at_the_server, can_reduce)
+    assert sent >= owed - 1e-9, f'{situation}: owed a reduction of {owed} and {sent} was placed ({result.error})'
