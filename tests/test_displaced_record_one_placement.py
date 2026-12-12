@@ -49,6 +49,8 @@ reduction coordination, the durable intent journal; two instruments are held.
 """
 import asyncio
 import logging
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
@@ -58,6 +60,7 @@ from review.test_review_strategy_contract import TS, make_work
 from staged_broker import TERMINAL, audit, names_order, other, staged_stack
 from test_executor_close_identity import (  # noqa: F401  (native is a fixture)
     HELD, NATIVE_OWNER, _native_holding_of_four, native)
+from trader.common.reactivex import SuccessFail
 from trader.objects import Action
 from trader.trading.submission_outcome import (
     CLOSE, KINDS, OPEN, PROTECTIVE, classify_submission, deferral_text)
@@ -223,6 +226,28 @@ async def test_a_workflow_that_is_no_placement_throws_the_stale_record_away_too(
         (line,) = _never_accounted_for(caplog)
         assert f'(order {stop_id})' in line.getMessage()
         assert stack.broker.working(audit()) == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stale_record_that_names_no_order_is_still_counted_when_it_is_thrown_away(tmp_path, caplog):
+    """Rows that cannot be read as (contract, order, remaining) have no order to name. The
+    line is written all the same and says how many there were: something WAS cancelled and
+    never accounted for, and an empty line would say nothing happened."""
+    request, expected = EXITS['close']
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        stack.trader.executioner.__dict__['_displaced'] = [object(), ('only', 'two')]
+        caplog.set_level(logging.ERROR)
+
+        result = await request(stack)
+
+        assert result.is_success(), result.error
+        assert _sent(stack) == [expected] and not result.warnings
+        (line,) = _never_accounted_for(caplog)
+        assert line.getMessage().endswith(': 2 unreadable record(s)')
+        assert _record(stack) == [] and _lock_is_free(stack)
     finally:
         stack.close()
 
@@ -754,6 +779,57 @@ def test_the_sentence_carries_none_of_the_words_a_reply_is_filed_by():
         ' Working exit order(s) [1] were CANCELLED to make room for this placement and were NOT re-placed '
         'because its outcome is unknown: check `mmr orders` and re-protect AUDIT if it is still held.')
     assert _note([], 'AUDIT', outcome_known=True) == '' == _note([], 'AUDIT')
+
+
+class _Reporter(_Runtime):
+    """...and what ``Trader._report_displaced`` reads besides: an executioner with a record."""
+    _report_displaced = Trader._report_displaced
+
+    def __init__(self, record):
+        self.executioner = SimpleNamespace(pop_displaced=lambda: record)
+
+
+def _a_record(*order_ids):
+    return [(SimpleNamespace(symbol='AUDIT'), SimpleNamespace(orderId=order_id, orderType='STP', action='SELL'), 100.0)
+            for order_id in order_ids]
+
+
+def _reported(record, result):
+    """``result`` after the expressive path's report has been made on it, with ``record`` as
+    what the executioner hands over."""
+    asyncio.run(_Reporter(record)._report_displaced(result, 'AUDIT'))
+    return result
+
+
+@pytest.mark.parametrize('failure', ['no order id to be had', 'no order id to be had.', 'no order id to be had...'])
+def test_the_sentence_follows_the_failure_after_one_full_stop(failure):
+    """One sentence each. Whatever the failure ends in, the reply reads
+    "<the failure>. Working exit order(s) ...": never run together, never two full stops."""
+    result = _reported(_a_record(7, 8), SuccessFail.fail(error=failure))
+    assert result.error == 'no order id to be had.' + _note([7, 8], 'AUDIT', outcome_known=True)
+    assert not result.warnings
+
+
+def test_the_report_adds_to_the_warnings_a_reply_already_carries():
+    """The cancelled exits are one thing a placed reply can have to say; they are added to
+    whatever it says already, not written over it."""
+    result = SuccessFail.success(obj=[])
+    result.warnings = ['an earlier notice']
+    _reported(_a_record(7), result)
+    assert result.warnings[0] == 'an earlier notice' and len(result.warnings) == 2
+    assert names_order(result.warnings[1:], 7) and result.error is None
+
+
+@pytest.mark.parametrize('answer', ['a-mock', 'nothing', 'a-text'])
+@pytest.mark.parametrize('placed', [True, False])
+def test_an_answer_that_is_not_a_list_is_not_a_record(placed, answer):
+    """``pop_displaced`` answers with a list. Anything else - in practice the Mock a test
+    double answers every call with, which is truthy and iterates as empty - is no record:
+    the reply is left exactly as it was. Read as one, it put "Working exit order(s) []
+    were CANCELLED" on every failure of a trader whose executioner is a double."""
+    result = SuccessFail.success(obj=[]) if placed else SuccessFail.fail(error='no order id to be had')
+    _reported({'a-mock': MagicMock(), 'nothing': None, 'a-text': 'order 7'}[answer], result)
+    assert result.warnings == [] and result.error == (None if placed else 'no order id to be had')
 
 
 # What a failed reply can say: the trader's own markers and prose, the words the classifiers

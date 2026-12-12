@@ -32,6 +32,7 @@ Real stack: tests/staged_broker.py for the book, tests/in_memory_journal_world.p
 storage trouble.
 """
 import asyncio
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -179,6 +180,47 @@ async def test_a_failed_direct_close_is_read_the_same_with_and_without_its_sente
 
         assert stack.journal('the-close')['error'] in without
         assert readings(result.error) == readings(without)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', list(FAILURES))
+async def test_the_sentence_follows_the_failure_of_a_direct_close_after_one_full_stop(tmp_path, failure):
+    """One sentence each: the reply is the failure as the trader filed it - its status, the
+    intent, the error in the journal row - a full stop, and the sentence about the exits.
+    Nothing else is added and the two are never run together."""
+    _arrange, status, _reserved, _states_not_sent, sentence = FAILURES[failure]
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        before = await _place_book(stack, 'two-exits')
+        FAILURES[failure][0](stack)
+        result = await _close(stack)
+        row = stack.journal('the-close')
+        assert row['error'] and not row['error'].endswith('.')
+        assert result.error == f"{status}: intent the-close: {row['error']}. Working exit order(s) {before}{sentence}"
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['placed', 'refused'])
+async def test_an_answer_that_is_not_a_list_is_no_record_for_a_direct_order(tmp_path, outcome):
+    """``pop_displaced`` answers with a list. Anything else - in practice the Mock a test
+    double answers every call with, which is truthy and iterates as empty - is no record:
+    a placed order carries no warnings and a refused one says nothing about exits. Read as
+    one, it put "Working exit order(s) [] were CANCELLED" on the refusal."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        stack.trader.executioner.pop_displaced = lambda: MagicMock()
+        if outcome == 'refused':
+            stack.broker.no_order_id()
+        result = await _close(stack)
+        assert result.is_success() is (outcome == 'placed')
+        assert not result.warnings and 'Working exit' not in str(result.error)
+        assert result.not_submitted is (outcome == 'refused')
+        assert _sent(stack) == ([('AUDIT', 'MKT', 'SELL', 100.0)] if outcome == 'placed' else [])
+        assert _lock_is_free(stack)
     finally:
         stack.close()
 
