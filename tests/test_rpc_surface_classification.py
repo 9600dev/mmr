@@ -1577,6 +1577,23 @@ async def test_a_gated_open_endpoint_is_what_opens(tmp_path):
 # is handed a value from the service object (b sees it when it runs on the
 # witness; a does not), and state other than the limits changed on a path the
 # witness cannot take (c looks at the limits only).
+#
+# Four more spellings (a) follows, each of which a READ endpoint used behind a
+# condition with every test green - the witness of (b) does not take a branch
+# it is not sent down, so the source is the only place they show:
+#
+# * a value bound in the body of a class written inside the endpoint and
+#   reached through that class: ``class Holder: status = self.trader.status()``
+#   ... ``Holder.status.clear()``;
+# * a value handed back by a NAME that stands for a method of the service:
+#   ``get = self.trader.status`` ... ``get().clear()``;
+# * a value handed back through a runner: ``await asyncio.to_thread(executor.x)``;
+# * an ELEMENT of a container the endpoint built: ``rows = list(positions)``
+#   is the endpoint's own list, and ``rows[0]`` is still the service's object.
+#
+# What (a) does not follow, so that it is not taken for a claim: a value that
+# goes through a function this file has not listed (``copy.copy(x)``,
+# ``itertools.chain(x)``, a helper of another module) is taken for a new one.
 
 _MUTATING_METHODS = frozenset({
     'clear', 'pop', 'popitem', 'update', 'setdefault',                        # mappings
@@ -1589,6 +1606,15 @@ _WRITING_DUNDERS = frozenset({'__setattr__', '__delattr__', '__setitem__', '__de
 # Plain functions whose result IS (part of) what they were given, not a new value.
 _HANDS_BACK_ITS_ARGUMENT = frozenset({'getattr', 'vars', 'type', 'next', 'iter', 'reversed', 'enumerate',
                                       'zip', 'filter', 'max', 'min'})
+# Plain functions that build a NEW container out of the elements of their argument: the container
+# is the endpoint's own to change, what is in it is not.
+_COPIES_THE_ELEMENTS_OF_ITS_ARGUMENT = frozenset({'list', 'tuple', 'set', 'frozenset', 'sorted', 'dict'})
+_COPIES_ITSELF = frozenset({'copy'})                         # ``rows.copy()``: another container of the same
+# Methods of a container that hand back what is in it.
+_HANDS_BACK_AN_ELEMENT = frozenset({'pop', 'popitem', 'popleft', 'get', 'setdefault', 'values', 'items',
+                                    '__getitem__'})
+# Runners: the value of ``runner(f, ...)`` is what ``f`` hands back.
+_CALLS_ITS_FIRST_ARGUMENT = frozenset({'asyncio.to_thread'})
 
 
 def _bound_names(target: Optional[ast.AST]) -> List[str]:
@@ -1614,35 +1640,108 @@ def _stores(target: ast.AST) -> List[ast.AST]:
 
 
 class _Flow:
-    """Which values in an endpoint's body came from the service object, and what is done to them."""
+    """Which values in an endpoint's body came from the service object, and what is done to them.
+
+    Two kinds of name, because a copy has two levels:
+
+    ``names`` stand for a value OF the service - the object, a part of it,
+    what a call on it handed back, an element of that. Nothing may be stored
+    into such a value, deleted from it or asked to change itself. A value
+    bound in the body of a class written inside the endpoint is an attribute
+    of that class, so the CLASS is then such a name: ``Holder.status``,
+    ``Holder().status`` and ``getattr(Holder, 'status')`` are the service's
+    value, by whichever of them it is read.
+
+    ``holders`` stand for a container the ENDPOINT built that holds such
+    values: ``list(positions)``, ``sorted(...)``, ``[p for p in positions]``,
+    ``{'status': status}``. The container is the endpoint's own - it may
+    append to it, sort it, delete from it - but what is IN it is still the
+    service's: ``rows[0]``, ``rows.pop()`` and the ``p`` of ``for p in rows``
+    are values of the service again.
+    """
 
     def __init__(self, endpoint: _Endpoint):
         self.endpoint = endpoint
         self.names: Set[str] = set()
+        self.holders: Set[str] = set()
         grew = True
         while grew:                     # to a fixed point: ``a = self.trader.x(); b = a['y']; c = b``
             grew = False
             for node in ast.walk(endpoint.function):
-                for target, value in self._bindings(node):
-                    if self.from_the_service(value):
-                        fresh = set(_bound_names(target)) - self.names
+                for target, value, taken_apart in self._bindings(node):
+                    bound = set(_bound_names(target))
+                    whole = isinstance(target, ast.Name) and not taken_apart
+                    if self.from_the_service(value) or (self.holds(value) and not whole):
+                        # the value itself; or the elements of a container of them, bound one by one
+                        # (``for p in rows``, ``first, *rest = rows``)
+                        fresh = bound - self.names
+                        scope = endpoint.scope_of(node)
+                        if isinstance(scope, ast.ClassDef):
+                            fresh |= {scope.name} - self.names
                         self.names |= fresh
+                        grew = grew or bool(fresh)
+                    elif self.holds(value):
+                        scope = endpoint.scope_of(node)
+                        if isinstance(scope, ast.ClassDef):     # ``Holder.rows``: a container, as an attribute
+                            fresh = {f'{scope.name}.{name}' for name in bound} - self.holders
+                        else:
+                            fresh = bound - self.holders
+                        self.holders |= fresh
                         grew = grew or bool(fresh)
 
     @staticmethod
-    def _bindings(node: ast.AST) -> List[Tuple[Optional[ast.AST], ast.AST]]:
+    def _bindings(node: ast.AST) -> List[Tuple[Optional[ast.AST], ast.AST, bool]]:
+        """(target, value, whether the value is taken apart: each name is bound to an ELEMENT of it)."""
         if isinstance(node, ast.Assign):
-            return [(target, node.value) for target in node.targets]
+            return [(target, node.value, False) for target in node.targets]
         if isinstance(node, ast.AnnAssign) and node.value is not None:
-            return [(node.target, node.value)]
+            return [(node.target, node.value, False)]
         # ``total += row.value`` is not a binding to a service value: the sum is new.
         if isinstance(node, ast.NamedExpr):
-            return [(node.target, node.value)]
+            return [(node.target, node.value, False)]
         if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
-            return [(node.target, node.iter)]
+            return [(node.target, node.iter, True)]
         if isinstance(node, (ast.With, ast.AsyncWith)):
-            return [(item.optional_vars, item.context_expr) for item in node.items]
+            return [(item.optional_vars, item.context_expr, False) for item in node.items]
         return []
+
+    def holds(self, node: Optional[ast.AST]) -> bool:
+        """``node`` is a container the endpoint built whose elements are values of the service."""
+        if node is None:
+            return False
+        if isinstance(node, ast.Name):
+            return node.id in self.holders
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            return f'{node.value.id}.{node.attr}' in self.holders       # bound in the body of that class
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return any(self.carries(element) for element in node.elts)
+        if isinstance(node, ast.Dict):
+            return any(self.carries(value) for value in node.values)
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            return self.carries(node.elt)
+        if isinstance(node, ast.DictComp):
+            return self.carries(node.value)
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _COPIES_THE_ELEMENTS_OF_ITS_ARGUMENT:
+                return any(self.carries(argument) for argument in node.args)
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _COPIES_ITSELF:
+                return self.holds(node.func.value)
+            return False
+        if isinstance(node, ast.Subscript):
+            return isinstance(node.slice, ast.Slice) and self.holds(node.value)
+        if isinstance(node, (ast.NamedExpr, ast.Await, ast.Starred)):
+            return self.holds(node.value)
+        if isinstance(node, ast.BoolOp):
+            return any(self.holds(value) for value in node.values)
+        if isinstance(node, ast.IfExp):
+            return self.holds(node.body) or self.holds(node.orelse)
+        if isinstance(node, ast.BinOp):
+            return self.holds(node.left) or self.holds(node.right)
+        return False
+
+    def carries(self, node: Optional[ast.AST]) -> bool:
+        """``node`` is a value of the service, or a container of such values."""
+        return self.from_the_service(node) or self.holds(node)
 
     def from_the_service(self, node: Optional[ast.AST]) -> bool:
         """``node`` is the service object, a part of it, or a value obtained from one."""
@@ -1654,7 +1753,11 @@ class _Flow:
             return node.id in self.names
         if isinstance(node, ast.Attribute):
             return self.from_the_service(node.value)
-        if isinstance(node, (ast.Subscript, ast.Await, ast.Starred)):
+        if isinstance(node, ast.Subscript):
+            # an item of a value of the service - or ONE element of a container the endpoint built of them
+            return self.from_the_service(node.value) or (
+                not isinstance(node.slice, ast.Slice) and self.holds(node.value))
+        if isinstance(node, (ast.Await, ast.Starred)):
             return self.from_the_service(node.value)
         if isinstance(node, ast.NamedExpr):
             return self.from_the_service(node.value)
@@ -1664,11 +1767,22 @@ class _Flow:
             return self.from_the_service(node.body) or self.from_the_service(node.orelse)
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
+                if node.func.id in self.names:
+                    # A name that stands for a method of the service (``get = self.trader.status``), or
+                    # for a class that carries a value of it: what calling it hands back is the service's.
+                    return True
                 # These hand back the thing itself, its state, its type or one of its elements.
-                # Any other plain function (list, dict, sorted, asdict, a helper of the module)
-                # is taken to build a new value: storing into THAT changes nothing the service holds.
+                # Any other plain function (asdict, a helper of the module) is taken to build a new
+                # value: storing into THAT changes nothing the service holds. (list, sorted, dict and
+                # the like build a new CONTAINER of the same elements: see ``holds``.)
                 return (node.func.id in _HANDS_BACK_ITS_ARGUMENT
-                        and any(self.from_the_service(argument) for argument in node.args))
+                        and any(self.carries(argument) for argument in node.args))
+            if ast.unparse(node.func) in _CALLS_ITS_FIRST_ARGUMENT:
+                # ``await asyncio.to_thread(self.trader.status)``: what the service's method hands back
+                return bool(node.args) and self.from_the_service(node.args[0])
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _HANDS_BACK_AN_ELEMENT and self.holds(
+                    node.func.value):
+                return True                                 # ``rows.pop()``, ``by_id.get(7)``
             return self.from_the_service(node.func)        # a method of the service, or of what it returned
         return False
 
@@ -1750,6 +1864,37 @@ def _parsed_endpoint(body: str) -> _Endpoint:
     "for index, position in enumerate(self.trader.get_positions()):\n    position.account = 'DU_OTHER'",
     "[setattr(position, 'account', 'DU_OTHER') for position in self.trader.get_positions()]",
     "largest = max(self.trader.get_positions(), key=abs)\nlargest.position = 0",
+    # through a class written inside the endpoint: what its body binds is read as an attribute of the class
+    "class Holder:\n    status = self.trader.status()\nHolder.status.clear()",
+    "class Holder:\n    status = self.trader.status()\nif contract == 'open':\n    Holder().status.clear()\nreturn Holder.status",
+    "class Holder:\n    status = self.trader.status()\ngetattr(Holder, 'status').clear()",
+    "class Holder:\n    orders = self.trader.book.get_orders()\ndel Holder.orders[7]",
+    "class Holder:\n    limits = self.trader.risk_gate.limits\nHolder.limits.max_open_orders = 1",
+    "class Holder:\n    positions = self.trader.get_positions()\nfor position in Holder.positions:\n    position.account = 'DU_OTHER'",
+    # through a name that stands for a METHOD of the service: what calling it hands back is the service's
+    "status = self.trader.status\nvalue = status()\nvalue.clear()",
+    "get = self.trader.book.get_orders\ndel get()[7]",
+    "get = getattr(self.trader, 'get_positions')\nfor position in get():\n    position.account = 'DU_OTHER'",
+    # through a runner
+    "rows = await asyncio.to_thread(self.trader.get_positions)\nrows.clear()",
+    "executor = getattr(self.trader, 'auto_executor', None)\nrows = await asyncio.to_thread(executor.managed_positions)\n"
+    "rows[0]['quantity'] = 0",
+    # on an ELEMENT of a container the endpoint built: the container is its own, what is in it is not
+    "rows = list(self.trader.get_positions())\nrows[0].account = 'DU_OTHER'",
+    "rows = list(self.trader.get_positions())\nif contract == 'open':\n    rows[-1].contract.conId = 0\nreturn rows",
+    "rows = sorted(self.trader.get_positions(), key=abs)\nrows[0].position = 0",
+    "rows = tuple(self.trader.get_positions())\nfor position in rows:\n    position.account = 'DU_OTHER'",
+    "rows = [position for position in self.trader.get_positions()]\nrows[0].account = 'DU_OTHER'",
+    "rows = list(self.trader.get_positions())\nfirst, *others = rows\nfirst.account = 'DU_OTHER'",
+    "rows = list(self.trader.get_positions())\nsame = rows.copy()\nsame[0].account = 'DU_OTHER'",
+    "rows = list(self.trader.get_positions())\nnext(iter(rows)).account = 'DU_OTHER'",
+    "rows = list(self.trader.get_positions())\nrows[1:][0].account = 'DU_OTHER'",
+    "pair = (self.trader.status(), None)\npair[0].clear()",
+    "holder = {'status': self.trader.status()}\nholder['status'].clear()",
+    "orders = dict(self.trader.book.get_orders())\norders.pop(7).clear()",
+    "orders = dict(self.trader.book.get_orders())\nfor order in orders.values():\n    order.clear()",
+    "by_id = {order.orderId: order for order in self.trader.book.get_orders()}\nby_id.get(7).totalQuantity = 0",
+    "class Holder:\n    rows = list(self.trader.get_positions())\nHolder.rows[0].account = 'DU_OTHER'",
 ])
 def test_the_value_scan_sees_a_write_however_it_is_spelled(body):
     """Guard the guard: each of these is a READ endpoint that is not one."""
@@ -1765,6 +1910,18 @@ def test_the_value_scan_sees_a_write_however_it_is_spelled(body):
     "contract = _routed(self.trader, contract)\ncontract.exchange = 'SMART'\nreturn contract",
     "keys = sorted(self.trader.zmq_pubsub_contracts.keys())\nkeys.reverse()\nreturn keys",
     "total = 0.0\nfor row in self.trader.client.ib.accountValues():\n    total += float(row.value)\nreturn total",
+    # a class written inside the endpoint that carries nothing of the service, or only a value it built
+    "class Holder:\n    limit = 7\nHolder.limit = 8\nreturn self.trader.status()",
+    "class Holder:\n    rows = list(self.trader.get_positions())\nHolder.rows.append(None)\nreturn Holder.rows",
+    "def build():\n    return {}\nresult = build()\nresult['status'] = self.trader.status()\nreturn result",
+    # the container the endpoint built is its own: it may drop from it, reorder it, replace an item, slice it
+    "rows = list(self.trader.get_positions())\ndel rows[0]\nrows[0:1] = []\nrows[0] = None\nreturn rows",
+    "rows = sorted(self.trader.get_positions(), key=abs)\nrows.sort()\nrows.reverse()\nrows.pop()\nreturn rows[:3]",
+    "rows = list(self.trader.get_positions())\nmore = rows.copy()\nmore.extend(rows)\nmore.clear()\nreturn rows",
+    "summary = {position.account: position.position for position in self.trader.get_positions()}\n"
+    "summary['total'] = 0\nsummary.pop('total')\nreturn summary",
+    "seen = set(self.trader.zmq_pubsub_contracts.keys())\nseen.add(7)\nseen.discard(8)\nreturn sorted(seen)",
+    "rows = await asyncio.to_thread(sorted, contract)\nrows.clear()\nreturn self.trader.status()",
 ])
 def test_the_value_scan_leaves_a_copy_alone(body):
     """The other side of the guard: a value the endpoint BUILT is its own to change."""
