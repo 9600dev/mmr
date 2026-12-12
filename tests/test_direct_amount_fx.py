@@ -120,6 +120,138 @@ async def test_under_approval_an_opening_amount_is_sized_before_it_is_refused(de
 
 
 # ---------------------------------------------------------------------------
+# An amount sent with a limit price, under either policy
+# ---------------------------------------------------------------------------
+#
+# `mmr sell X --amount N --limit P`. The limit is the price on the order; the
+# AMOUNT is still an amount in the account's currency, converted at the
+# account's rate and sized at the quote (what the order trades against), not
+# at the limit. Both implementations of the conversion see such an order, and
+# until a review (2026-12-10) the RPC twin - the one that runs when
+# ``require_proposal_approval`` is on - was never run with a limit: "not
+# converted when a limit price is given" passed every test in the package.
+#
+# These are REDUCTIONS, because under that policy a direct opening is refused
+# whatever its size. Each expected count is written out beside the counts the
+# wrong conversions give; no two of them agree.
+#
+#     1,420 CAD of a USD stock bid at 9.90, sold with a limit of 9.00
+#         divided by the rate, at the bid:     1,014.29 USD / 9.90  ->  102   (right)
+#         not converted:                       1,420.00 USD / 9.90  ->  143
+#         multiplied:                          1,988.00 USD / 9.90  ->  200
+#         converted, sized at the limit:       1,014.29 USD / 9.00  ->  112
+#         converted at the dollar rate, for a stock that is not in dollars
+#                                              (the EUR and CAD rows: 110 for 103, 72 for 102)
+
+# (instrument, position, action, amount in CAD, limit, shares)
+AMOUNTS_OF_A_POSITION = [
+    pytest.param(stock, 500, 'SELL', 1420.0, 9.00, 102, id='usd-stock-sell-limit-below-the-bid'),      # 1,014.29 USD / 9.90
+    pytest.param(stock, 500, 'SELL', 1420.0, 12.00, 102, id='usd-stock-sell-limit-above-the-bid'),     # the limit does not size it
+    pytest.param(stock, -500, 'BUY', 1420.0, 11.00, 100, id='usd-stock-cover-limit-above-the-ask'),    # 1,014.29 USD / 10.10 (not 140, 196, 92)
+    pytest.param(stock, -500, 'BUY', 1420.0, 9.00, 100, id='usd-stock-cover-limit-below-the-ask'),
+    pytest.param(option, 50, 'SELL', 2900.0, 4.00, 4, id='usd-option-x100-limit'),                     # 2,071.43 USD / 490 (not 5, 8)
+    pytest.param(euro_stock, 500, 'SELL', 1530.0, 9.00, 103, id='eur-stock-limit'),                    # 1,020.00 EUR / 9.90 (not 154, 231, 110)
+    pytest.param(base_stock, 500, 'SELL', 1420.0, 13.00, 102, id='base-currency-stock-limit'),         # 1,420.00 CAD / 13.90 (not 72)
+    # ... and without a limit, for what is not a USD stock (the USD stock is
+    # the test above): the RPC twin has its own read of the rate
+    pytest.param(option, 50, 'SELL', 2900.0, None, 4, id='usd-option-x100-market'),
+    pytest.param(euro_stock, 500, 'SELL', 1530.0, None, 103, id='eur-stock-market'),
+    pytest.param(euro_stock, -500, 'BUY', 1530.0, None, 100, id='eur-stock-cover-market'),             # 1,020.00 EUR / 10.10
+    pytest.param(base_stock, 500, 'SELL', 1420.0, None, 102, id='base-currency-stock-market'),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('approval', [False, True], ids=['approval-off', 'approval-on'])
+@pytest.mark.parametrize(('instrument', 'held', 'action', 'amount', 'limit', 'shares'), AMOUNTS_OF_A_POSITION)
+async def test_an_amount_of_a_position_is_converted_and_sized_the_same_way_with_a_limit_under_either_policy(
+        desk, approval, instrument, held, action, amount, limit, shares):
+    trader = desk(approval=approval, positions=[(instrument(), held)])
+    result = await direct_order(trader, instrument(), action, None, limit, amount=amount)
+    assert result.is_success(), result.error
+    assert placed(trader) == [(action, float(shares), 'MKT' if limit is None else 'LMT', limit)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('approval', [False, True], ids=['approval-off', 'approval-on'])
+@pytest.mark.parametrize(('held', 'action', 'limit', 'closes', 'opens'), [
+    pytest.param(50, 'SELL', 12.00, 50, 52, id='sell-102-through-a-long-of-50'),     # 1,014.29 USD / 9.90 = 102
+    pytest.param(-30, 'BUY', 9.00, 30, 70, id='buy-100-through-a-short-of-30'),      # 1,014.29 USD / 10.10 = 100
+])
+async def test_an_amount_with_a_limit_that_crosses_the_position_closes_it_and_the_rest_is_an_opening(
+        desk, approval, held, action, limit, closes, opens):
+    """The amount is worth more shares than are held. What is held is closed
+    under either policy; the rest - the converted count less the position, so
+    52 and 70, not 93 and 110 - is an opening: placed when direct openings are
+    allowed, refused when they need a proposal."""
+    trader = desk(approval=approval, positions=[(stock(), held)])
+    result = await direct_order(trader, stock(), action, None, limit, amount=1420.0)
+    outcome = result.execution_outcome
+    assert outcome['reduction']['status'] == 'SUBMITTED' and outcome['reduction']['quantity'] == float(closes)
+    assert outcome['opening']['quantity'] == float(opens)
+    if approval:
+        assert outcome['opening']['status'] == 'REJECTED'
+        assert 'approved proposal' in outcome['opening']['error']
+        assert placed(trader) == [(action, float(closes), 'LMT', limit)]
+    else:
+        assert outcome['opening']['status'] == 'SUBMITTED'
+        assert placed(trader) == [(action, float(closes), 'LMT', limit), (action, float(opens), 'LMT', limit)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('action', 'limit', 'shares'), [('BUY', 9.00, 100.0), ('BUY', 12.00, 100.0),
+                                                        ('SELL', 12.00, 102.0)])
+async def test_under_approval_an_opening_amount_with_a_limit_is_sized_before_it_is_refused(
+        desk, action, limit, shares):
+    """From flat. The quantity the proposal gate judges is the converted one,
+    sized at the quote - then the open is refused, as every direct open is."""
+    trader = desk(approval=True)
+    judged = []
+    real = trader.split_for_order
+    trader.split_for_order = lambda contract, action, quantity: (
+        judged.append((action, quantity)), real(contract, action, quantity))[1]
+    result = await direct_order(trader, stock(), action, None, limit, amount=1420.0)
+    assert judged == [(action, shares)]
+    assert not result.is_success() and 'require_proposal_approval' in result.error
+    assert trader.placed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('approval', [False, True], ids=['approval-off', 'approval-on'])
+@pytest.mark.parametrize(('action', 'limit'), [('BUY', 9.00), ('SELL', 12.00)])
+async def test_an_amount_with_a_limit_in_a_currency_with_no_rate_sizes_nothing(desk, approval, action, limit):
+    """A limit price is not a rate: no SEK rate, no size - for the order that
+    would open and for the one that would reduce the 500 held."""
+    trader = desk(approval=approval, positions=[(orphan_stock(), 500)])
+    result = await direct_order(trader, orphan_stock(), action, None, limit, amount=1420.0)
+    assert not result.is_success()
+    assert NO_RATE in result.error
+    assert trader.placed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('approval', [False, True], ids=['approval-off', 'approval-on'])
+@pytest.mark.parametrize('book', ['snapshot-fails', 'dark', 'the-side-it-trades-against-unset'])
+@pytest.mark.parametrize(('held', 'action', 'limit'), [(500, 'SELL', 9.00), (-500, 'BUY', 11.00)])
+async def test_an_amount_with_a_limit_is_not_sized_at_the_limit_when_there_is_no_quote(
+        desk, approval, book, held, action, limit):
+    """The limit is the price ON the order, not the price the amount is sized
+    at: with no bid to sell at (no ask to buy at) there is no share count, and
+    nothing is sent - not the 112 shares that 1,014.29 USD would be at the
+    9.00 limit, nor the 92 at 11.00. Under either policy, for a reduction too:
+    an exit of a size nobody asked for is not the exit that was asked for."""
+    unset = {'ask' if action == 'BUY' else 'bid': float('nan')}
+    quotes = {'dark': {100: dark(stock())},
+              'the-side-it-trades-against-unset': {100: quote(stock(), **unset)}}.get(book, {})
+    trader = desk(approval=approval, positions=[(stock(), held)], quotes=quotes)
+    if book == 'snapshot-fails':
+        trader.client.get_snapshot = AsyncMock(side_effect=RuntimeError('10197: no market data'))
+    result = await direct_order(trader, stock(), action, None, limit, amount=1420.0)
+    assert not result.is_success()
+    assert trader.placed == []
+
+
+# ---------------------------------------------------------------------------
 # What cannot be sized sizes nothing
 # ---------------------------------------------------------------------------
 
