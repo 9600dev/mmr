@@ -42,7 +42,11 @@ exist) to see them refused. It therefore does NOT import the autouse seal - that
 one ends the session on an attempt - and seals what it runs itself. A child of
 multiprocessing is this interpreter, not a binary that can be made not to exist:
 in those tests a recorder is under each name the seal stands in for, so that a
-seal that failed would end in the recorder and never in a child.
+seal that failed would end in the recorder and never in a child. The recorders
+are there as long as the test is, so that is also how long a thread of such a
+test may act: one that is started before a seal (to be older than it) works when
+its test tells it to and at no other time, and has ended when the test's
+recorders are taken away (:class:`OlderThread`).
 """
 from __future__ import annotations
 
@@ -285,13 +289,85 @@ def test_an_attempt_is_not_swallowed_by_the_code_that_made_it():
     assert len(attempts) == 2
 
 
+class OlderThread:
+    """A thread that is ALREADY RUNNING when its test seals something: somebody
+    else's, as far as a seal can tell (it holds the thread that sealed and the
+    threads started since).
+
+    It does its work when its test tells it to (:meth:`go`) and at no other time.
+    A test that fails before it gets that far leaves a thread that does NOTHING -
+    not when its wait runs out, and not once the test is over. By then the test's
+    recorders are gone and the names are the interpreter's own again (and a later
+    test's recorders hand an older thread on to the interpreter's function): a
+    bystander that woke up late did start a real child, under a seal that had
+    failed, half a minute after its test (measured 2026-12-12 - the package's own
+    run, with the harness's stand-ins taken out). When the block ends the thread
+    has ended: before the fixtures of its test are torn down."""
+
+    def __init__(self, work, patience: float = 30):
+        self._work, self._patience = work, patience      # seconds: the thread's wait to be told, its test's for it
+        self._told, self._over, self._ended = threading.Event(), threading.Event(), threading.Event()
+        self.worked = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            if self._told.wait(self._patience) and not self._over.is_set():
+                self._work()
+                self.worked = True
+        finally:
+            self._ended.set()
+
+    def go(self) -> bool:
+        """Tell the thread to do its work now, and wait for it: True once it is done."""
+        self._told.set()
+        return self._ended.wait(self._patience) and self.worked
+
+    def ended(self, within: float) -> bool:
+        """Has the thread ended - by itself, or because it was told something?"""
+        self._thread.join(within)
+        return not self._thread.is_alive()
+
+    def __enter__(self) -> 'OlderThread':
+        return self
+
+    def __exit__(self, *failure) -> None:
+        self._over.set()                                 # first: a thread that wakes up now finds its test over
+        self._told.set()
+        self._thread.join(self._patience)
+
+
+def test_an_older_thread_of_these_tests_works_when_it_is_told_to_and_at_no_other_time():
+    """The scaffolding of the tests that need a thread older than a seal. Such a
+    thread reaches for the names the seal stands in for - on purpose - so what it
+    may do is a statement of its own: nothing unless its test says so. Not when
+    the test failed before it got that far (under a seal that failed, those tests
+    do), not when its wait ran out; told to, once."""
+    did: list = []
+    with pytest.raises(ZeroDivisionError):               # a test that fails before it tells its thread to go
+        with OlderThread(lambda: did.append('after its test had failed')) as left_waiting:
+            raise ZeroDivisionError('the test fails here')
+    assert left_waiting.ended(within=0) and not left_waiting.worked      # over with the block, not later
+    assert did == []
+
+    forgotten = OlderThread(lambda: did.append('when its wait ran out'), patience=0.05)
+    assert forgotten.ended(within=30) and not forgotten.worked           # nobody told it anything: it gave up
+    assert did == []
+
+    with OlderThread(lambda: did.append('when it was told to')) as told:
+        assert did == []                                 # not before
+        assert told.go()
+        assert did == ['when it was told to']
+    assert told.ended(within=0) and did == ['when it was told to']       # and not a second time
+
+
 def test_a_seal_holds_the_threads_started_inside_it_and_none_that_was_already_running():
     """A helper runs its command in a worker thread: threads started inside the seal
     are held like the thread that sealed. A thread that was already running is
     somebody else's (an earlier test may have left one behind): nothing is raised
     in it and nothing it does is counted."""
     outcome: dict = {}
-    proceed, done = threading.Event(), threading.Event()
 
     def tries(name):
         try:
@@ -300,22 +376,14 @@ def test_a_seal_holds_the_threads_started_inside_it_and_none_that_was_already_ru
         except LeftTheProcess:
             outcome[name] = 'stopped'
 
-    def bystander():
-        proceed.wait(30)
-        tries('a thread that was already running')
-        done.set()
-
-    earlier = threading.Thread(target=bystander, daemon=True)
-    earlier.start()
-    with sealed() as attempts:
-        proceed.set()
-        assert done.wait(30)
-        later = threading.Thread(target=tries, args=('a thread started inside',))
-        later.start()
-        later.join(30)
-        asyncio.run(asyncio.to_thread(tries, 'a worker of the event loop'))
-        tries('the thread that sealed')
-    earlier.join(30)
+    with OlderThread(lambda: tries('a thread that was already running')) as earlier:
+        with sealed() as attempts:
+            assert earlier.go()
+            later = threading.Thread(target=tries, args=('a thread started inside',))
+            later.start()
+            later.join(30)
+            asyncio.run(asyncio.to_thread(tries, 'a worker of the event loop'))
+            tries('the thread that sealed')
     assert outcome == {'a thread that was already running': 'not stopped', 'a thread started inside': 'stopped',
                        'a worker of the event loop': 'stopped', 'the thread that sealed': 'stopped'}
     assert len(attempts) == 3
@@ -468,7 +536,9 @@ def test_the_events_the_seal_watches_are_these_nine():
 # In the tests below a RECORDER is under each of those names - put there before
 # anything is sealed, so that the seal's stand-in stands in front of IT. A seal
 # that failed ends in a recorder and never in a child, and "nothing was started"
-# is stated as "no recorder was reached".
+# is stated as "no recorder was reached". (A thread one of these tests starts to
+# be older than its seal is an OlderThread, above: it has ended before the
+# recorders are taken away again.)
 
 class ReachedTheInterpreter(BaseException):
     """A call got as far as one of the three names (to its recorder, here)."""
@@ -537,27 +607,20 @@ def test_the_recorders_are_this_tests_and_nobody_elses(monkeypatch):
     """The scaffolding itself: a thread that was running before the recorders went
     in gets the interpreter's function (a stand-in for it, here) and leaves no
     trace; this test's own thread gets the recorder."""
-    proceed, done = threading.Event(), threading.Event()
     older_thread_got: dict = {}
 
     def older():
-        proceed.wait(30)
         try:
             older_thread_got['fork_exec'] = _posixsubprocess.fork_exec(DOCKER_ARGV, [Docker.BINARY])
             older_thread_got['a double'] = double()
         except BaseException as ended:                   # it met a recorder after all
             older_thread_got['ended in'] = ended
-        finally:
-            done.set()
 
-    thread = threading.Thread(target=older, daemon=True)
-    thread.start()
-    box = Underneath(monkeypatch)
-    box.own['fork_exec'] = lambda *args, **kwargs: 'the interpreter was asked'       # never the real one, in a test
-    double = box.for_this_test_only(lambda: 'the interpreter was asked', lambda: 'the double was asked')
-    proceed.set()
-    assert done.wait(30)
-    thread.join(30)
+    with OlderThread(older) as thread:
+        box = Underneath(monkeypatch)
+        box.own['fork_exec'] = lambda *args, **kwargs: 'the interpreter was asked'   # never the real one, in a test
+        double = box.for_this_test_only(lambda: 'the interpreter was asked', lambda: 'the double was asked')
+        assert thread.go()
     assert older_thread_got == {'fork_exec': 'the interpreter was asked', 'a double': 'the interpreter was asked'}
     assert box.reached == []
     assert double() == 'the double was asked'
@@ -697,7 +760,6 @@ def test_the_stand_ins_hold_the_threads_started_inside_a_seal_and_none_that_was_
     answer."""
     underneath.answer = NOBODYS_CHILD
     outcome: dict = {}
-    proceed, done = threading.Event(), threading.Event()
 
     def tries(name):
         try:
@@ -705,22 +767,14 @@ def test_the_stand_ins_hold_the_threads_started_inside_a_seal_and_none_that_was_
         except LeftTheProcess:
             outcome[name] = 'stopped'
 
-    def bystander():
-        proceed.wait(30)
-        tries('a thread that was already running')
-        done.set()
-
-    earlier = threading.Thread(target=bystander, daemon=True)
-    earlier.start()
-    with sealed() as attempts:
-        proceed.set()
-        assert done.wait(30)
-        later = threading.Thread(target=tries, args=('a thread started inside',))
-        later.start()
-        later.join(30)
-        asyncio.run(asyncio.to_thread(tries, 'a worker of the event loop'))
-        tries('the thread that sealed')
-    earlier.join(30)
+    with OlderThread(lambda: tries('a thread that was already running')) as earlier:
+        with sealed() as attempts:
+            assert earlier.go()
+            later = threading.Thread(target=tries, args=('a thread started inside',))
+            later.start()
+            later.join(30)
+            asyncio.run(asyncio.to_thread(tries, 'a worker of the event loop'))
+            tries('the thread that sealed')
     assert outcome == {'a thread that was already running': NOBODYS_CHILD, 'a thread started inside': 'stopped',
                        'a worker of the event loop': 'stopped', 'the thread that sealed': 'stopped'}
     assert len(attempts) == 3
@@ -743,25 +797,18 @@ def test_a_call_no_seal_holds_goes_through_each_stand_in_as_it_was_made(undernea
                                                         errpipe=9),
     }
     answered: dict = {}
-    proceed, done = threading.Event(), threading.Event()
 
     def bystander():
-        proceed.wait(30)
         try:
             for name, call in calls.items():
                 answered[name] = call()
         except BaseException as stopped:                 # a stand-in that refused a thread it does not hold
             answered['stopped'] = stopped
-        finally:
-            done.set()
 
-    earlier = threading.Thread(target=bystander, daemon=True)
-    earlier.start()
-    with sealed() as attempts:
-        assert underneath.now() != underneath.recorders  # the stand-ins are in front of the recorders
-        proceed.set()
-        assert done.wait(30)
-    earlier.join(30)
+    with OlderThread(bystander) as earlier:
+        with sealed() as attempts:
+            assert underneath.now() != underneath.recorders          # the stand-ins are in front of the recorders
+            assert earlier.go()
     assert attempts == []
     assert answered == dict.fromkeys(calls, underneath.answer)
     assert underneath.reached == [
