@@ -29,6 +29,15 @@ every book it can meet -
    own verdicts for a request that never left and for one that got no reply,
    every class it rebuilds by name from a failure on the far side, and its
    RPCError for a failure of a type it does not know.
+5. *An answer is final.* Whatever a close is ANSWERED with - placed; refused with
+   nothing sent; the reduction placed and the opening refused; UNKNOWN, in the
+   server's own words (the order may be working); a failure with no reason, or
+   in any words at all - the liquidation does not send that close again, and
+   does not cancel again: every position's own closing order goes out exactly
+   once, after the one cancel-all, and nothing else is asked of trader_service.
+   The same holds for the cancel-all, whatever IT is answered with. (Statement 3
+   says a refused close does not stop the others. This one says the refusal -
+   or the UNKNOWN - is not tried a second time.)
 
 HOW the command words its report is not part of this: the lines it prints today
 are pinned in tests/test_helper_argv_contract.py, where rewording them is not a
@@ -63,6 +72,7 @@ cancel-all that is REFUSED.
 from __future__ import annotations
 
 from collections import Counter
+from types import SimpleNamespace
 
 import pytest
 from hypothesis import assume, given, settings
@@ -72,6 +82,7 @@ from agent_surface_harness import (AccountRpc, Holding, SentOrder, no_role_from_
                                    run_mmr, sdk_over)
 from agent_surface_harness import nothing_leaves_the_process  # noqa: F401 (fixture: a test starts no process)
 from agent_surface_harness import REBUILT_BY_NAME, UNANSWERED, far_side
+from agent_surface_harness import ANSWERS
 from trader.common.reactivex import SuccessFail
 
 _SETTINGS = settings(max_examples=150, deadline=None)
@@ -364,6 +375,86 @@ class TestNeverTwice:
         assert rpc.more_than_reads.count('cancel_all') == 1
 
 
+# What trader_service ANSWERS a close with (statement 5). The five kinds it has
+# are the harness's ANSWERS. Two more, walked with them: a refusal in words that
+# are none of those five's, and a success that carries the trade - the fake's own
+# success carries nothing, and a command that "confirms" by sending again has
+# sent a second order.
+_EVERY_KIND = {
+    **ANSWERS,
+    'rejected, in words of the broker': lambda: SuccessFail.fail(error='REJECTED: broker error 201 - Order rejected'),
+    'placed, and the trade came back': lambda: SuccessFail.success(
+        obj=SimpleNamespace(order=SimpleNamespace(orderId=1090))),
+}
+
+# And, drawn: a failure in ANY words, under each prefix the server uses or none,
+# said to have sent nothing or not. A second attempt keyed on the words of a
+# failure is the same duplicate as one keyed on its kind.
+_SAID = st.one_of(st.none(), _WORDS, st.builds(
+    lambda prefix, words: prefix + words,
+    st.sampled_from(['UNKNOWN: ', 'DEFERRED: ', 'PARTIAL: ', 'REJECTED: ', 'refused: ', 'Order rejected - reason: ']),
+    _WORDS))
+_ANSWER = st.one_of(
+    st.sampled_from(sorted(_EVERY_KIND)).map(_EVERY_KIND.get),
+    st.builds(lambda said, never_sent: (lambda: (SuccessFail.never_sent if never_sent else SuccessFail.fail)(error=said)),
+              _SAID, st.booleans()))
+
+
+def _each_close_once_and_nothing_else(rpc, book) -> None:
+    """Statement 5, of one liquidation in which every call was answered: each
+    position's own closing order went out exactly once, after ONE cancel-all, and
+    trader_service was asked for nothing else."""
+    assert Counter(rpc.orders) == _closes(book)
+    assert _cancelled_before_any_close(rpc), f'not ONE cancel-all, before the closes: {rpc.more_than_reads}'
+    assert sorted(rpc.more_than_reads) == ['cancel_all'] + ['place_order_simple'] * sum(_closes(book).values())
+
+
+class TestAnAnswerIsFinal:
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data())
+    def test_whatever_the_closes_and_the_cancel_all_are_answered_every_close_goes_out_exactly_once(self, book, data):
+        """Every close is ANSWERED, each in its own way, and so is the cancel-all:
+        placed (with the trade or without); refused with nothing sent; the
+        reduction placed and the opening refused; UNKNOWN in the server's own
+        words; a failure with no reason, or in any words. Then each position's own
+        closing order went out exactly once, after the one cancel-all; nothing
+        else was asked of trader_service; and the exit status is 0 exactly when
+        every close was placed."""
+        open_ids = [h.con_id for h in book if h.position != 0]
+        answered = {con_id: data.draw(_ANSWER) for con_id in open_ids}
+        cancelled = data.draw(_ANSWER)
+        rpc = AccountRpc(book, place_order_simple=lambda **order: answered[int(order['contract'].conId)](),
+                         cancel_all=lambda: cancelled())
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, book)
+        assert result.returncode == (0 if all(answered[con_id]().is_success() for con_id in open_ids) else 1)
+
+    @pytest.mark.parametrize('answer', _EVERY_KIND)
+    @pytest.mark.parametrize('one', [None, *(h.con_id for h in _READABLE)],
+                             ids=['every close', *(h.symbol for h in _READABLE)])
+    def test_each_kind_of_answer_for_every_close_of_a_book_and_for_each_close_in_turn(self, one, answer):
+        """Walked: each kind of answer, given to every close of the book, and to each
+        close in turn while the others are placed."""
+        def place(**order):
+            return (_EVERY_KIND[answer] if one in (None, int(order['contract'].conId)) else ANSWERS['placed'])()
+
+        rpc = AccountRpc(_READABLE, place_order_simple=place)
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, _READABLE)
+        assert result.returncode == (0 if _EVERY_KIND[answer]().is_success() else 1)
+
+    @pytest.mark.parametrize('answer', _EVERY_KIND)
+    def test_each_kind_of_answer_for_the_cancel_all(self, answer):
+        """The cancel-all is asked for once whatever it is answered with, and the
+        closes go out after it all the same (a cancel that failed is a warning,
+        and whether the working orders are gone is then not known: one more reason
+        to close, none to cancel again)."""
+        rpc = AccountRpc(_READABLE, cancel_all=lambda: _EVERY_KIND[answer]())
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, _READABLE)
+        assert result.returncode == 0
+
+
 class TestPinnedRegressions:
     @BUG_76
     def test_the_first_close_times_out_and_the_short_behind_it_is_never_attempted(self):
@@ -479,3 +570,37 @@ class TestPinnedRegressions:
         result = _liquidate(rpc, '--yes')
         assert rpc.more_than_reads.count('cancel_all') == 1
         _nothing_twice_and_nothing_else(rpc, book, result)
+
+    def test_an_unknown_the_server_answered_is_not_a_reason_to_send_the_close_again(self):
+        """The wrong implementation statement 5 was written against: a handler that
+        sends a close again when the server ANSWERED it with a failure that starts
+        "UNKNOWN". That answer is the server saying it does not know whether the
+        order went to the broker - it may be working. The BUG-76 book; F's close is
+        answered so, T's is placed. SELL 100 F went out once, BUY 34 T once."""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', price=28.4, daily_pnl=-5.0)]
+        said = 'UNKNOWN: intent direct:5f0c: broker submission did not return a receipt'
+        rpc = AccountRpc(book, place_order_simple=lambda **order: (
+            SuccessFail.fail(error=said) if order['contract'].conId == 9599491 else SuccessFail.success()))
+        result = _liquidate(rpc, '--yes')
+        assert rpc.orders == [SentOrder(9599491, 'F', 'SELL', 100.0, True, None),
+                              SentOrder(37018770, 'T', 'BUY', 34.0, True, None)]
+        assert rpc.more_than_reads == ['cancel_all', 'place_order_simple', 'place_order_simple']
+        assert said in result.flat and result.returncode == 1
+
+    def test_nor_is_a_failure_that_gives_no_reason_or_a_partial(self):
+        """The same handler, keyed on "any failure that is not worded DEFERRED": the
+        short in Sydney is answered with a failure that gives no reason, the long
+        with a PARTIAL (its reduction IS working). Each went out once, and the
+        cancel-all was not asked for again."""
+        book = [Holding('WDS', 500001, 7.5, currency='AUD', exchange='ASX', primary='ASX', price=24.1, daily_pnl=6.0),
+                Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', price=41.6,
+                        daily_pnl=-9.0)]
+        rpc = AccountRpc(book, place_order_simple=lambda **order: ANSWERS[
+            'failed for no stated reason' if order['contract'].conId == 4036812
+            else 'the reduction placed, the opening refused']())
+        result = _liquidate(rpc, '--yes')
+        assert rpc.orders == [SentOrder(500001, 'WDS', 'SELL', 7.5, True, None),
+                              SentOrder(4036812, 'BHP', 'BUY', 340.0, True, None)]
+        assert rpc.more_than_reads == ['cancel_all', 'place_order_simple', 'place_order_simple']
+        assert result.returncode == 1
