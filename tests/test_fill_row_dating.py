@@ -40,6 +40,7 @@ zone other than UTC is what tells "converted" from "stripped".
 import asyncio
 import datetime as dt
 import os
+import sqlite3
 import threading
 import time
 from decimal import Decimal as D
@@ -285,6 +286,58 @@ def test_what_waits_behind_a_busy_journal_is_dated_when_it_was_heard_not_when_it
     assert [(row.order_id, row.action, row.quantity, row.price) for row in fills.values()] == [
         (31, 'SELL', 15, 20.125), (32, 'SELL', 7.5, 19.875)]
     assert cancellation.order_id == 31
+
+
+def test_a_fill_the_journal_refused_at_first_is_dated_when_it_was_heard(ledger):
+    """A busy journal does not only make the worker wait. Held by another
+    process for longer than SQLite will wait, it REFUSES the write, and the
+    worker tries the same observation again later. The row it finally writes
+    reads the instant the fill was heard - not the instant of the attempt
+    that got through."""
+    zone = 'America/New_York'
+    book = ledger(zone)
+    write, refused = book.tracker._persist_observation, threading.Event()
+
+    def locked(row):
+        if not refused.is_set():
+            book.clock.now = OBSERVED + dt.timedelta(hours=3)       # time passes before the journal takes it
+            refused.set()
+            raise sqlite3.OperationalError('database is locked')
+        return write(row)
+
+    book.tracker._persist_observation = locked
+    heard_on_the_loop(book.tracker, sell(31, 3131, filled='12.5', average='20.125', status='Filled'))
+    assert refused.wait(10.0), 'the observation was due, and the journal refused it'
+
+    assert book.tracker.flush(10.0), book.tracker.health
+    assert book.clock.now == OBSERVED + dt.timedelta(hours=3)
+    row, = book.fills()
+    assert row.timestamp == wall(OBSERVED, zone)
+    assert (row.action, row.quantity, row.price, row.timestamp.microsecond) == ('SELL', 12.5, 20.125, 123456)
+
+
+@pytest.mark.parametrize('zone', ['America/New_York', 'Asia/Kolkata'])
+def test_a_fill_heard_before_the_journal_is_attached_is_dated_when_it_was_heard(ledger, zone):
+    """Trader.connect() opens the socket before it attaches the tracker's
+    journal, so the first things the broker says reach a tracker that can
+    only hold them in memory. They wait there for the journal, and are
+    written when it comes - with the instant they were heard, not the instant
+    the journal arrived."""
+    book = ledger(zone)
+    book.tracker.close(timeout=2)                           # the tracker under test is the one below
+    waiting = OrderLifecycleTracker(None)                   # as Trader.__init__ leaves it: no journal yet
+    try:
+        heard_on_the_loop(waiting, sell(31, 3131, filled='12.5', average='20.125', status='Filled'))
+        assert waiting.health['pending'] == 1 and book.fills() == [], 'heard and held; nothing is written yet'
+        book.clock.now = OBSERVED + dt.timedelta(hours=3)
+        waiting.set_event_store(book.store)                 # Trader.connect(), further down
+
+        assert waiting.flush(10.0), waiting.health
+        row, = book.fills()
+        assert row.timestamp == wall(OBSERVED, zone)
+        assert (row.action, row.quantity, row.price, row.timestamp.microsecond) == ('SELL', 12.5, 20.125, 123456)
+    finally:
+        waiting.close(timeout=2)
 
 
 def test_ledger_order_is_the_order_of_hearing_whatever_order_the_executions_happened_in(ledger):
