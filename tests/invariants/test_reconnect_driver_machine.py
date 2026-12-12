@@ -36,6 +36,12 @@ THE HARMS
   can be answered with IB 326, "the client id is already in use. Retry with
   a unique client id" (the gateway still holds a connection of the same
   client). The trader asks again as itself.
+  Nothing the trader knows of the link that died, or of the outage it is
+  in, makes it a reason either - least of all what its own reconnect goes
+  by: that IB had said 1100 on that link (the cause the trader keeps while
+  it is down, and five times the patience for a silent link); that the
+  process slept through part of the outage (the loop then asks at once and
+  starts its waits again, and does nothing else differently).
   Nor is the login's own list a guide to the account. It manages four here:
   the master, a sibling sub-account, the trader's, another sibling - each
   with a book of its own - so the trader's account is not the first the
@@ -384,6 +390,119 @@ class ReconnectDriver(RuleBasedStateMachine):
             [['refused']] * (len(expected) - 1) + [['answered']]), (
             'the trader was let in while the gateway held its client id, or turned away after')
 
+    # -- ... for as long as it takes, with the trader's own state changing meanwhile ---------------
+    # The two rules that tell an attempt 326 run to the end of their outage in
+    # one step, and the process is frozen (above) inside an outage only while
+    # the gateway is DOWN - where an attempt is refused before it has said who
+    # it is. So no attempt of any sequence was told 326 by a trader whose loop
+    # had detected a sleep, which is the one thing the loop does differently
+    # in mid-outage: with a loop that takes another client id on 326 ONCE IT
+    # HAS DETECTED A SLEEP - a laptop lid, a paused container: exactly where
+    # the gateway still holds the connection that died meanwhile - this
+    # machine passed in 10 runs of 10, and every pinned sequence with it.
+    #
+    # The rule below makes the second way a gateway keeps a trader out a state
+    # of its own, as the first is: it is UP, and for as long as it lasts it
+    # answers every attempt with IB 326. Time passes inside it, hours pass,
+    # the process is frozen and wakes, each attempt is due when the backoff
+    # says - the model is the same arithmetic as for a gateway that is down,
+    # since being told 326 takes an attempt no longer than being refused - and
+    # every property is checked after every step of it.
+    #
+    # The other state the reconnect path goes by is one of the LINK: IB had
+    # said 1100 on it. The trader keeps that as the cause for as long as it is
+    # down, and gives a silent link five times the patience under it.
+    #
+    # So what is drawn for the rule below is how such an outage BEGINS: on a
+    # link IB had just said 1100 on, or had not; with none, or up to five, of
+    # its attempts told 326 before the step is over; and with the process then
+    # asleep for a while, or awake. What follows is the other rules'.
+    # (Each list begins with the values a run should meet most. What a
+    # generated run draws from a list is not even: counted over ten runs, the
+    # first of five values made 41% of the draws, the first of six 25%. The
+    # loop sees a sleep only in a wait of 8 s or more, that is after two
+    # attempts; so those come first, and the long sleep before the rest.)
+
+    def _the_outage_has_seen(self, attempts: int) -> None:
+        """Time passes until so many attempts of the outage in progress have
+        been made (and the model has been told how late it is)."""
+        outage, world = self.outage, self.world
+        world.until(lambda: len(self.gateway.attempts) >= outage.first + attempts)
+        world.settle()
+        outage.time_passed_until(world.loop.time())
+
+    @precondition(lambda self: self.outage is None and not self.shut_down)
+    @rule(ib_had_said_1100=st.booleans(),
+          told_326_at_once=st.sampled_from([3, 2, 0, 4, 1, 5]),
+          then_asleep_for=st.sampled_from([1000.0, 0.0, 400.0, 50.0]))
+    def the_socket_drops_and_the_gateway_holds_the_traders_client_id_until_it_lets_go(
+            self, ib_had_said_1100=False, told_326_at_once=0, then_asleep_for=0.0) -> None:
+        """Another process has the id, or the connection that dropped is
+        still there on the gateway's side, and nobody knows for how long:
+        every attempt is accepted, says "client 7", is told IB 326 ("Retry
+        with a unique client id") and closed - until the gateway lets go,
+        which is ``the_gateway_comes_back``. Until then the trader is where
+        it is while a gateway is down: not connected, one loop at work, an
+        attempt whenever the backoff says. And each of them client 7's."""
+        if ib_had_said_1100:
+            self.ib_reports_its_own_connectivity(code=1100)
+        self.world.settle()
+        self.gateway.turning_away = 'in_use'
+        self.outage = Outage(self.world.loop.time(), len(self.gateway.attempts))
+        self.held_since = len(self.gateway.sessions)        # the first connection of this outage, when there is one
+        self.world.drop()
+        self.world.settle()
+        self._the_outage_has_seen(told_326_at_once)
+        if then_asleep_for:
+            self.the_process_is_frozen(seconds=then_asleep_for)
+
+    # ... and the same outage once more as ONE step, from the 1100 to the
+    # gateway letting go - because what a generated run draws is not spread
+    # evenly over the rules. Counted over ten runs (the seeds 4100 to 4109,
+    # thirty-odd sequences each), one and the same rule of this machine was
+    # drawn anywhere between not once and thirty-two times in a run; a state
+    # that only one rule can reach is then missing from a run whenever that
+    # rule is. So each of the two states can be reached through either rule:
+    # there with 1100 drawn, here with 1100 always and, beside it, the farms
+    # the trader holds broken and more attempts before and after the sleep.
+    #
+    # Measured the way this file measures (above: 9 runs of 12 was not enough)
+    # with a loop that takes another client id on 326 only once it has
+    # detected a sleep, and with one that takes another only when IB had said
+    # 1100 on the link that died. Before these two rules the machine failed
+    # in 0 runs of 10 with the first and in 2 of 10 with the second; with the
+    # rule above alone and nothing drawn for it, in 5 and 4 of 10; with both
+    # rules and their values listed in no particular order, in 10 and 10 of
+    # 10 - and in 8 and 10 of 10 on the seeds 5200 to 5209; as they are, in
+    # 30 of 30 with each (ten runs from each of the seeds 4100, 5200, 6300).
+
+    @precondition(lambda self: self.outage is None and not self.shut_down)
+    @rule(farms_broken=st.sampled_from([(2103, 2105, 2157), (), (2105,)]),
+          told_326_before_the_sleep=st.sampled_from([2, 3, 6, 0, 4, 1, 5]),
+          asleep_for=st.sampled_from([1000.0, 0.0, 400.0, 50.0]),
+          told_326_after_it=st.integers(min_value=1, max_value=4))
+    def ib_says_1100_and_the_link_that_said_so_dies_with_the_gateway_holding_the_traders_client_id(
+            self, farms_broken, told_326_before_the_sleep, asleep_for, told_326_after_it) -> None:
+        """IB reports no farm broken, or one, or every class of them, and
+        then that its own link to IBKR is lost (1100) - and the trader holds
+        all of it. The socket drops, and the gateway holds the trader's
+        client id. So many attempts are told IB 326; the process does not
+        run for a while (or does: 0 s), in whichever wait that leaves it in;
+        so many more are told 326 after it; the gateway lets go.
+
+        Every attempt was due when the backoff says - started again by a
+        sleep it detects, and by nothing else - each was told 326, and the
+        trader is let in by the first attempt after the gateway let go. That
+        every one of them was client 7's is STRANGER, after the step."""
+        for code in farms_broken:
+            self.a_farm_is_reported_broken(code=code)
+        self.the_socket_drops_and_the_gateway_holds_the_traders_client_id_until_it_lets_go(
+            ib_had_said_1100=True, told_326_at_once=told_326_before_the_sleep, then_asleep_for=asleep_for)
+        self._the_outage_has_seen(len(self.gateway.attempts) - self.outage.first + told_326_after_it)
+        self.connected_and_subscribed_or_still_trying()
+        self.an_attempt_made_while_the_gateway_holds_the_client_id_says_who_it_is_and_is_told_so()
+        self.the_gateway_comes_back()
+
     # -- what IB says ------------------------------------------------------------------------------
     @precondition(lambda self: self.outage is None and not self.shut_down)
     @rule(silent=st.integers(min_value=1, max_value=5))
@@ -524,6 +643,25 @@ class ReconnectDriver(RuleBasedStateMachine):
                 f'STRANGER: the trader is connected as {world.connections()[-1]}')
 
     @invariant()
+    def an_attempt_made_while_the_gateway_holds_the_client_id_says_who_it_is_and_is_told_so(self) -> None:
+        """Not a harm: what makes STRANGER a statement about IB 326 in an
+        outage of the kind the gateway makes by holding the id. Each attempt
+        of such an outage was accepted, said which client it was, and was
+        answered with IB 326 and nothing else - so a trader that is still
+        client 7 at the end of it has declined the invitation once for
+        every attempt it made, asleep or awake in between."""
+        world = getattr(self, 'world', None)
+        if world is None or self.outage is None or self.gateway.turning_away != 'in_use':
+            return
+        made = self.gateway.sessions[self.held_since:]
+        assert len(made) == len(self.gateway.attempts) - self.outage.first, (
+            'an attempt made while the gateway held the client id did not get as far as saying who it was')
+        for session in made:
+            assert session.outcomes_of('startApi') == ['refused'] and session.told == [CLIENT_ID_IN_USE], (
+                f'connection {session.index} was not told that its client id is in use: '
+                f'{session.outcomes_of("startApi")}, {session.told}')
+
+    @invariant()
     def the_trader_connects_the_way_a_production_trader_does(self) -> None:
         """Not a harm: what makes the harms above statements about the
         trader that runs. Of every attempt the gateway has seen, the first
@@ -568,6 +706,7 @@ INVARIANTS = ('connected_and_subscribed_or_still_trying', 'nothing_is_there_twic
               'after_shutdown_nothing_connects_again', 'nothing_failed_where_nobody_was_looking')
 INVARIANTS += ('every_connection_was_made_as_this_trader',)
 INVARIANTS += ('the_trader_connects_the_way_a_production_trader_does',)
+INVARIANTS += ('an_attempt_made_while_the_gateway_holds_the_client_id_says_who_it_is_and_is_told_so',)
 
 
 def _run(*steps) -> ReconnectDriver:
