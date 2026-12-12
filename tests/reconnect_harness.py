@@ -53,15 +53,24 @@ What is not:
     clock.
 
 ``Wire`` is the three of them together. ``LinkWorld`` adds a trader, wired as
-``Trader.connect()`` wires it (trading_runtime.py 379-395): the wrapper, the
-two connection handlers, the status watcher - and, with ``order_path=True``,
-the event store, the order tracker's journal and the executioner (435-441,
-487-488), which is what an EXIT needs. The ZMQ servers, the RPC server and
-the risk gate are not built: ``Trader.connect()`` itself is another package's
-subject. The first connection is made with ``IBAIORx.connect_async`` (the
-reconnect's own entry) rather than the synchronous ``connect``; both replace
-the IB object, carry its handlers across, and end in ib_async's
-``connectedEvent``.
+``Trader.connect()`` wires it (trading_runtime.py 384-396): the wrapper and
+the two connection handlers - and, with ``order_path=True``, the event store,
+the order tracker's journal and the executioner (440-446, 492-493), which is
+what an EXIT needs. The ZMQ servers, the RPC server and the risk gate are not
+built: ``Trader.connect()`` itself is another package's subject.
+
+``LinkWorld.start()`` then does what ``Trader.connect()`` does from its
+connect on (397-413), in its order. The FIRST connection is made with the
+SYNCHRONOUS ``IBAIORx.connect()``; the status watcher is attached; the login
+is looked at, and one that production refuses to run on is refused here; the
+instant is written down (``last_connect_time``). Every later connection is
+``connect_async``'s, made by the trader's own reconnect loop. That is
+production's sequence, and it has no other. Until 2026-12-12 the first
+connection here was ``connect_async``'s as well ("both replace the IB
+object, carry its handlers across, and end in ib_async's connectedEvent"),
+so a trader of the tests lacked whatever a start leaves behind - and a
+reconnect that goes by such a thing ran in no test
+(tests/test_reconnect_harness_start.py).
 
 WHAT THE GATEWAY DOES NOT MODEL, so no test here may lean on it: a broker. It
 acknowledges an order ('Submitted') and a cancel ('Cancelled') when told to,
@@ -85,6 +94,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import datetime
 import gc
 import importlib
 import logging
@@ -1005,14 +1015,20 @@ class Wire:
 class LinkWorld(Wire):
     """A trader wired to a gateway that exists only in memory.
 
-    ``world.start()`` makes the first connection. After that the test says
+    ``world.start()`` makes the first connection, as ``Trader.connect()``
+    makes it. After that the test says
     what the gateway does (``world.drop()``, ``gateway.connects``,
     ``gateway.unanswered``, ``gateway.fail`` ...) and lets time pass;
     ``world.reconnected()`` lets it pass until the reconnect loop returns.
+
+    The trader is a paper trader on a paper login unless the test says
+    ``paper_trading=False`` - and then its account must look live, as
+    production insists at its start.
     """
 
     def __init__(self, tmp_path, monkeypatch, *, account: str = ACCOUNT, client_id: int = CLIENT_ID,
-                 host: str = HOST, port: int = PORT, order_path: bool = False) -> None:
+                 host: str = HOST, port: int = PORT, order_path: bool = False,
+                 paper_trading: bool = True) -> None:
         from trader.trading.trading_runtime import Trader
 
         super().__init__(monkeypatch, account=account)
@@ -1028,21 +1044,21 @@ class LinkWorld(Wire):
             zmq_rpc_server_address='tcp://127.0.0.1', zmq_rpc_server_port=1,
             zmq_strategy_rpc_server_address='tcp://127.0.0.1', zmq_strategy_rpc_server_port=1,
             zmq_messagebus_server_address='tcp://127.0.0.1', zmq_messagebus_server_port=1,
-            paper_trading=True)
-        # --- Trader.connect(), lines 379-395, without the servers ---------------------------
+            paper_trading=paper_trading)
+        # --- Trader.connect(), lines 384-396, without the servers ---------------------------
+        # (what it does from its connect on, 397-413, is ``start``)
         trader.client = self.wrapper(client_id, host, port)
         trader.data = object()                      # status() only asks whether storage exists
         trader.contract_subscriptions = {}
         trader.market_data_subscriptions = {}
         trader.client.ib.connectedEvent += trader.connected_event
         trader.client.ib.disconnectedEvent += trader.disconnected_event
-        trader._watch_ib_status()
         trader.zmq_pubsub_server = Publisher()
         # -------------------------------------------------------------------------------------
         trader.proposal_ttl = None                  # the pulse's proposal sweep is not under test
         trader._startup_reconciled = True           # nor the report-only reconciliation 8 s after start
         if order_path:
-            # The rest of Trader.connect() an EXIT needs (435-441, 487-488). No
+            # The rest of Trader.connect() an EXIT needs (440-446, 492-493). No
             # risk gate: an exit is not judged by one, and an open is refused
             # without one.
             from trader.trading.executioner import TradeExecutioner
@@ -1064,8 +1080,39 @@ class LinkWorld(Wire):
         self.trader._known_portfolio_conids.add(contract.conId)
 
     def start(self) -> None:
-        """The first connection, through to the end of the first setup."""
-        self.run(self.client.connect_async())
+        """The first connection, through to the end of the first setup - made
+        the way production makes it, and leaving what production leaves.
+
+        A trader's first connection is ``Trader.connect()``'s: the SYNCHRONOUS
+        ``IBAIORx.connect()`` (trading_runtime.py 397), then the status
+        watcher (400), then a look at the login - the service refuses to run
+        on one that does not manage its account (405-411) - and then the
+        instant it connected is written down (413). ``connect_async`` only
+        ever REPLACES that connection (985, the reconnect loop).
+
+        So this is not a detail. Whatever a reconnect goes by to tell "a
+        trader that has been up" from one that has not - something the
+        synchronous connect leaves in the wrapper, the trader's
+        ``last_connect_time`` - is there in every production trader at every
+        reconnect it ever makes. A world that started with ``connect_async``
+        (as this one did until 2026-12-12) had none of it: its reconnects ran
+        as those of a wrapper that had never started, and a wrong answer to a
+        failed attempt that was given only by a STARTED trader - come back
+        under another client id when told IB 326, name no account after a
+        failed attempt - was given by no trader of any test."""
+        from trader.trading.trading_runtime import AccountNotPinnedError
+
+        trader = self.trader
+        with collector_off():                       # see collector_off: a synchronous ib_async call
+            self.client.connect()                                           # 397
+        trader._watch_ib_status()                                           # 400
+        managed = self.client.ib.managedAccounts()                          # 405
+        try:
+            trader._assert_account_pinned(managed)                          # 407
+        except AccountNotPinnedError:
+            self.client.ib.disconnect()                                     # 409
+            raise
+        trader.last_connect_time = datetime.datetime.now()                  # 413
         self.settle()
 
     def publish(self, contract: Contract, delayed: bool = False):
