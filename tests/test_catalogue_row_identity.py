@@ -806,6 +806,40 @@ def test_two_stored_tickers_that_start_alike_are_each_traded_as_themselves(db, f
     assert service.ib_requests == []
 
 
+@pytest.mark.parametrize('held,typed,meant', [(BRK_B, 'BRK', None), (GOOGL, 'GOOG', GOOG), (JPM_PRC, 'JPM', JPM),
+                                              (GOOG, 'GOOGL', GOOGL)],
+                         ids=['BRK beside a held BRK B', 'GOOG beside a held GOOGL', 'JPM beside a held JPM PRC',
+                              'GOOGL beside a held GOOG'])
+def test_the_contract_of_a_held_position_is_not_used_for_a_text_that_is_only_near_its_ticker(db, held, typed, meant):
+    """Before it asks the catalogue, the SDK looks the text up among the positions it has
+    shown (``portfolio()`` keeps each holding's contract by ticker, so that a held instrument
+    is traded without resolving it again). That memory names a position by its WHOLE ticker
+    too. The catalogue is empty and one position is held and remembered: `buy BRK` beside a
+    held BRK B is refused and nothing is sent; `buy GOOG` beside a held GOOGL, `buy JPM`
+    beside a held JPM PRC and `buy GOOGL` beside a held GOOG are orders for the listing typed,
+    from IB. The held ticker, typed whole, is traded from the remembered contract."""
+    service = Service(accessor_for(db), ib=listings(BRK_A, BRK_B, GOOGL, GOOG, JPM, JPM_PRC))
+    sdk = sdk_for(service)
+    holding = Contract(conId=held['con_id'], symbol=held['symbol'], secType='STK', exchange=held['primary'],
+                       currency=held['currency'])                  # as IB reports a holding: on its listing exchange
+    sdk._contract_map[held['symbol']] = sdk._to_contract(holding)   # what portfolio() keeps for the row
+    if meant is None:
+        with pytest.raises(ValueError, match=f'Could not resolve symbol: {typed}$'):
+            sdk.buy(typed, quantity=140, market=True)
+        assert service.orders == [], f'`buy {typed}` sent an order for the held conId {service.sent_conids()}'
+    else:
+        sdk.buy(typed, quantity=140, market=True)
+        assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+            (meant['con_id'], typed)], f'`buy {typed}` beside a held {held["symbol"]} sent {service.sent_conids()}'
+    assert set(service.asked_of_ib()) == {(typed, 'STK', '', '')}
+    asked_the_catalogue = len(service.local_questions)
+    sdk.sell(held['symbol'], quantity=25, market=True)
+    assert (service.orders[-1]['contract'].conId, service.orders[-1]['contract'].symbol) == (
+        held['con_id'], held['symbol'])
+    assert len(service.local_questions) == asked_the_catalogue and set(service.asked_of_ib()) == {
+        (typed, 'STK', '', '')}, 'the held ticker was resolved again instead of traded from its remembered contract'
+
+
 @pytest.mark.parametrize('argv', [
     ('resolve', 'BH'),
     ('buy', 'BH', '--market', '--quantity', '140'),
