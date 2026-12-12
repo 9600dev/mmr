@@ -105,6 +105,37 @@ WHAT IS PINNED
          the amount buys: A's table and B's property hold for it under every
          state, with none of those carve-outs. ("An amount is present" keys
          a wrong branch as readily as "no quantity is".)
+      G. WHOEVER SENDS IT, WHATEVER KIND OF ENTRY IT IS. A to E meet each
+         state with ONE shape of request per path: the expressive order is
+         the operator's, names no proposal, carries no protective order and
+         is good for the day; the direct order calls itself 'global'. That
+         is a request neither `approve` nor the AutoExecutor sends: `approve`
+         always names its proposal and its intent, usually with a bracket or
+         a stop attached, and the AutoExecutor signs with a strategy's name.
+         Each of these was green on every test (review of 2026-12-11): the
+         trading filter's refusal applied to the operator's approvals only,
+         so that every order a strategy sends may open in a denied
+         instrument; the same refusal skipped for an entry with protective
+         orders, for an entry good till cancelled, for an authorised order
+         while proposals are required; the risk gate skipped for an entry
+         with protective orders and the margin refusal for one good till
+         cancelled; and, on the direct path, an order whose label begins
+         'orb_' taken for an exit. So A's table and B's property again,
+         with the request in every shape it is sent in:
+           * expressive: either owner (the operator's `approve`, a
+             strategy's executor); each kind of entry `propose` can write -
+             those of ``test_expressive_gate_split`` and two more, for the
+             times in force no kind there carries (immediate-or-cancel, at
+             the open); naming no proposal, or - as `approve` does - an
+             APPROVED proposal for exactly this order and its intent, with
+             proposals required and without.
+           * direct: under any label a request can give itself, naming its
+             intent - as the SDK always does - or not.
+         And one statement more, for an entry that carries protective
+         orders: where a gate refuses the opening shares, no protective
+         order goes out either - filled, it would open the opposite
+         position; where nothing refuses them, the position is opened with
+         the protection its entry asks for.
 
     The empty set is part of A and B: in this world an order that nothing
     forbids is placed whole, which is what makes "nothing was sent" mean a
@@ -145,6 +176,8 @@ from order_paths_world import (
     server, shares_sent, stock)
 from order_paths_world import WorldBroken                                    # sections F and G
 from test_direct_gate_moving_position import _AMOUNTS, _wanted              # section F: what an amount buys
+from test_expressive_gate_split import (                                     # section G: the kinds of entry
+    _ENTRIES, _GOOD_TILL, _PROTECTIVE_ORDERS, _entries, _entry, _store_proposal)
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.trading_filter import TradingFilter
 
@@ -974,3 +1007,260 @@ def test_an_opening_share_of_an_amount_needs_every_gate_and_a_reducing_share_nee
             f'{situation}: {reducing} shares reduce the position and {sent} were placed - '
             f'an exit was refused ({result.error})')
 
+
+# --------------------------------------------------------------------------- G. whoever sends it, whatever kind of entry
+#
+# A request, as the wire carries it:
+#   direct      (label, limit, names its intent) - what the order calls itself; None for a
+#               market order; whether the client names the intent, as the SDK always does;
+#   expressive  (owner, entry, authority) - who signs it, what `_entry` of
+#               ``test_expressive_gate_split`` is asked for, and how the request stands with
+#               `require_proposal_approval`.
+
+_OWNERS = ['proposal', 'orb_audit']                  # the operator's `approve`; a strategy's executor
+# The kinds of entry of ``test_expressive_gate_split``, and two more: `propose --tif` also writes
+# IOC and OPG, and no kind there carries either.
+_KINDS = {**_ENTRIES,
+          'market, immediate or cancel': dict(tif='IOC'),
+          'limit with a stop, at the open': dict(order_type='LIMIT', exit_type='STOP_LOSS', tif='OPG')}
+_TIFS = ['DAY', 'GTC', 'GTD', 'IOC', 'OPG']          # every time in force `propose` can write
+
+# authority -> (the request names an APPROVED proposal for exactly this order, and its intent, as
+# `approve` does; proposals are required)
+_AUTHORITIES = {
+    'names no proposal': (False, False),                                 # what sections A to E send
+    'names its approved proposal': (True, False),                        # `approve`, as configured by default
+    'names its approved proposal, proposals required': (True, True),     # `approve`, with the requirement on
+}
+_BOOKS = [(stock, 30.0), (option, -30.5)]            # a long in the stock; a fractional short in the option
+# How many of the ten kinds of entry a state governs, where that is not all of them: the four
+# market entries without a quote; the four limit entries that would trade in the overnight
+# session (the bracket rests until the regular session, the trailing amount asks for the night).
+_KINDS_GOVERNED = {'no market data': 4, 'no usable quote': 4, 'overnight session': 4}
+
+
+def _orders_against(held):
+    """(what the order is, position, action, quantity) for a book of ``held``: a close, an order
+    that crosses the position, and an open from flat on the other side."""
+    out, back = ('SELL', 'BUY') if held > 0 else ('BUY', 'SELL')
+    return [('a close', held, out, abs(held)), ('a crossing order', held, out, abs(held) + 19.75),
+            ('an open', 0.0, back, 12.0)]
+
+
+def _governing(states, path, asked, contract, action):
+    """The states of ``states`` that govern this request - the registry's own answer for the
+    instrument and the limit, and two things only a request can say of itself: an entry that
+    rests until the regular session, or asks for the overnight one, is not the overnight
+    state's business; and a request that names its approved proposal has what the proposal
+    requirement asks for."""
+    if path == 'direct':
+        _, limit, _ = asked
+        entry = None
+    else:
+        _, shape, authority = asked
+        entry = _entry(contract, action, **shape)
+        limit = entry['limit_price'] if entry['order_type'] == 'LIMIT' else None
+    governing = {state for state in states if state not in _GATES or _GATES[state][2](contract, limit)}
+    if entry is not None and (not entry['outside_rth'] or entry['allow_overnight']):
+        governing.discard('overnight session')
+    if entry is not None and _AUTHORITIES[authority][0]:
+        governing.discard('proposal approval required')
+    return governing
+
+
+def _send_as(path, asked, states, contract, held, action, quantity, *, elsewhere=0.0):
+    """Send the order as ``asked`` describes it, with exactly ``states`` in force. Returns (reply,
+    the shares of the request's own side handed to the broker, the protective orders attached to
+    them - the other side, children of those entries; anything else nobody asked for)."""
+    async def go(trader):
+        arguments = {}
+        if path == 'expressive':
+            owner, shape, authority = asked
+            entry = _entry(contract, action, **shape)
+            names_its_proposal, required = _AUTHORITIES[authority]
+            if names_its_proposal:                       # written and approved before any state arose
+                proposal_id = _store_proposal(trader, contract, action, quantity, owner, entry=entry)
+                arguments.update(proposal_id=proposal_id, client_intent_id=f'proposal:{proposal_id}')
+            trader.require_proposal_approval = required
+        failed = await _journal_fails_once(trader, contract) if _FAILS_ONCE in states else None
+        for name, (arrange, _, _) in _GATES.items():
+            if name in states:
+                arguments.update(await arrange(trader, contract) or {})
+        api = TraderServiceApi(trader)
+        if path == 'direct':
+            label, limit, names_its_intent = asked
+            if names_its_intent:
+                arguments['client_intent_id'] = 'direct:5e0f3c1a9b7d4e2f8a6c0b1d2e3f4a5b'
+            reply = await api.place_order_simple(
+                contract, action, equity_amount=None, quantity=quantity, limit_price=limit,
+                market_order=limit is None, algo_name=label, **arguments)
+        else:
+            reply = await api.place_expressive_order(contract, action, quantity, entry, algo_name=owner, **arguments)
+        if failed is not None and len(failed) != 1:
+            raise WorldBroken(f'not the case told: the journal failed {len(failed)} claims of this order')
+        return reply
+
+    with server([held], contract, elsewhere=elsewhere) as trader:
+        reply = asyncio.run(go(trader))
+        entries, protective = [], []
+        for trade in trader.placed[trader.standing:]:
+            order, same_instrument = trade.order, trade.contract.conId == contract.conId
+            if same_instrument and order.action == action and not order.parentId:
+                entries.append(order)
+            elif same_instrument and order.action != action and order.parentId in [e.orderId for e in entries]:
+                protective.append(order)
+            else:
+                raise WorldBroken(
+                    f'an order nobody asked for reached the broker: {order.action} {order.totalQuantity} on '
+                    f'conId {trade.contract.conId} (the request was {action} on conId {contract.conId})')
+        return reply, sum(float(order.totalQuantity) for order in entries), len(protective)
+
+
+def _protection_asked_for(path, asked, contract, action):
+    """How many protective orders an order of this request brings with it when it opens a position."""
+    return 0 if path == 'direct' else _PROTECTIVE_ORDERS[_entry(contract, action, **asked[1])['exit_type']]
+
+
+def _what_is_wrong(state, path, asked, contract, orders):
+    """A's table for one request shape in one book with ``state`` alone in force (None: every gate
+    open): what is wrong, one line per order."""
+    mention = _GATES[state][1] if state in _GATES else None
+    wrong = []
+    for what, held, action, quantity in orders:
+        reply, sent, protective = _send_as(path, asked, {state} - {None}, contract, held, action, quantity)
+        reducing = min(quantity, reducible(action, held))
+        may_go = quantity if state is None else reducing
+        protection = _protection_asked_for(path, asked, contract, action) if may_go > reducing else 0
+        if sent != may_go:
+            wrong.append(f'{what}: {action} {quantity} put {sent} at the broker, not {may_go} - '
+                         + (f'{sent - may_go} of NEW exposure' if sent > may_go else f'refused ({reply.error})'))
+        elif protective != protection:
+            wrong.append(f'{what}: {protective} protective order(s) went out beside it, not {protection}'
+                         + ('' if protection else ' - filled, they open a position the gates refused'))
+        elif may_go == quantity and not reply.is_success():
+            wrong.append(f'{what}: placed whole, and reported as a failure ({reply.error})')
+        elif may_go == 0.0 and reply.is_success():
+            wrong.append(f'{what}: nothing was placed and the reply says success')
+        elif 0.0 < may_go < quantity and _halves(reply) != ('SUBMITTED', 'REJECTED'):
+            wrong.append(f'{what}: the reply does not say "closed, opening refused" ({_halves(reply)})')
+        elif may_go < quantity and mention and mention not in str(reply.error or '').lower():
+            wrong.append(f'{what}: the refusal does not mention {mention!r} ({reply.error})')
+    return wrong
+
+
+@pytest.mark.parametrize('state', _STATES)
+def test_each_state_alone_meets_an_expressive_order_of_every_kind_from_either_owner(state):
+    """A's table for what `approve` and the AutoExecutor really send. Each kind of entry meets the
+    state once, and from one kind to the next - and one state to the next - the owner, the
+    authority and the book change like the squares of a board: between them the kinds of a state
+    are signed by both owners and stand in all three ways with the proposal requirement, in a
+    long stock and a short option. (Where the state does not govern the request a square falls
+    on, the next authority and the other book are tried: a kind is left out only if the state
+    governs it in no form.)"""
+    wrong, met = [], 0
+    for number, (kind, shape) in enumerate(_KINDS.items()):
+        square = _STATES.index(state) + number
+        candidates = [((_OWNERS[square % 2], shape, authority), instrument(), held)
+                      for authority in _in_turn(list(_AUTHORITIES), square)
+                      for instrument, held in _in_turn(_BOOKS, square // 2)]
+        for asked, contract, held in candidates:
+            if _governing({state}, 'expressive', asked, contract, 'BUY'):
+                met += 1
+                wrong += [f'a {kind} order signed {asked[0]!r} that {asked[2]}, in {contract.secType} against '
+                          f'{held}, {line}' for line in _what_is_wrong(
+                              state, 'expressive', asked, contract, _orders_against(held))]
+                break
+    assert met == _KINDS_GOVERNED.get(state, len(_KINDS)), f'[{state}] met {met} kinds of entry'
+    assert not wrong, f'[{state}] on the expressive path:\n  ' + '\n  '.join(wrong)
+
+
+@pytest.mark.parametrize('state', _STATES)
+def test_each_state_alone_meets_a_direct_order_under_every_label(state):
+    """A's table for a direct order that does not call itself 'global': at market and at a limit,
+    in either book, naming its intent or not, by turns."""
+    wrong, met = [], 0
+    for number, label in enumerate(_LABELS):
+        square = _STATES.index(state) + number
+        candidates = [((label, limit, bool((square // 3) % 2)), instrument(), held)
+                      for limit in _in_turn(_TABLE_LIMITS, square)
+                      for instrument, held in _in_turn(_BOOKS, square // 2)]
+        for asked, contract, held in candidates:
+            if _governing({state}, 'direct', asked, contract, 'BUY'):
+                met += 1
+                wrong += [f'an order calling itself {label!r}, {"MKT" if asked[1] is None else f"LMT {asked[1]}"} in '
+                          f'{contract.secType} against {held}, {line}' for line in _what_is_wrong(
+                              state, 'direct', asked, contract, _orders_against(held))]
+                break
+    assert met == len(_LABELS), f'[{state}] met {met} of the {len(_LABELS)} labels'
+    assert not wrong, f'[{state}] on the direct path:\n  ' + '\n  '.join(wrong)
+
+
+@pytest.mark.parametrize('authority', list(_AUTHORITIES))
+@pytest.mark.parametrize('owner', _OWNERS)
+def test_control_with_every_gate_open_an_expressive_order_of_every_kind_is_placed_whole_and_protected(
+        owner, authority):
+    """The other half of the table: nothing in this world refuses these requests by itself. Every
+    share reaches the broker, and an order that opens a position brings the protective orders its
+    entry asks for - none beside a close."""
+    wrong = []
+    for number, (kind, shape) in enumerate(_KINDS.items()):
+        instrument, held = _BOOKS[(number + _OWNERS.index(owner) + list(_AUTHORITIES).index(authority)) % 2]
+        wrong += [f'a {kind} order in {instrument.__name__} against {held}, {line}' for line in _what_is_wrong(
+            None, 'expressive', (owner, shape, authority), instrument(), _orders_against(held))]
+    assert not wrong, f'with every gate open, signed {owner!r}, a request that {authority}:\n  ' + '\n  '.join(wrong)
+
+
+def test_control_with_every_gate_open_a_direct_order_under_every_label_is_placed_whole():
+    wrong = []
+    for number, label in enumerate(_LABELS):
+        instrument, held = _BOOKS[number % 2]
+        wrong += [f'an order calling itself {label!r} in {instrument.__name__} against {held}, {line}'
+                  for limit in _TABLE_LIMITS for names_its_intent in (False, True) for line in _what_is_wrong(
+                      None, 'direct', (label, limit, names_its_intent), instrument(), _orders_against(held))]
+    assert not wrong, 'with every gate open, on the direct path:\n  ' + '\n  '.join(wrong)
+
+
+@st.composite
+def _requests(draw):
+    """(path, the request): a direct order under any label, at market or at a limit, naming its
+    intent or not; an expressive order from either owner, its entry of any shape
+    ``test_expressive_gate_split`` draws and of any time in force `propose` can write, standing
+    in any of the three ways with the proposal requirement."""
+    if draw(st.booleans()):
+        return 'direct', (draw(st.sampled_from(_LABELS)), draw(st.sampled_from(_LIMITS)), draw(st.booleans()))
+    shape = dict(draw(_entries()), tif=draw(st.sampled_from(_TIFS)))
+    if shape['tif'] == 'GTD':
+        shape['good_till_date'] = _GOOD_TILL
+    return 'expressive', (draw(st.sampled_from(_OWNERS)), shape, draw(st.sampled_from(sorted(_AUTHORITIES))))
+
+
+@settings(max_examples=400, deadline=None, derandomize=True)
+@given(sender=_requests(), instrument=instruments, held=positions, elsewhere=positions, action=actions,
+       quantity=quantities, gates=_GATE_SETS)
+def test_whoever_sends_it_an_opening_share_needs_every_gate_and_a_reducing_share_needs_none(
+        sender, instrument, held, elsewhere, action, quantity, gates):
+    """B, with the request drawn as well: for any position, order, set of states and SHAPE OF
+    REQUEST, the shares that reach the broker are the reducing shares, plus the opening shares
+    if and only if no state governs the request. And the protective orders: those its entry asks
+    for when a position is opened, none otherwise."""
+    path, asked = sender
+    contract = instrument()
+    in_force = _governing(gates, path, asked, contract, action)
+    reply, sent, protective = _send_as(path, asked, in_force, contract, held, action, quantity, elsewhere=elsewhere)
+    reducing = min(quantity, reducible(action, held))
+    situation = (f'{path} path, {asked}, held {held}: {action} {quantity} {contract.secType} under '
+                 f'{sorted(in_force) or "no gate state"}')
+    assert sent >= reducing - 1e-9, (
+        f'{situation}: {reducing} shares reduce the position and {sent} were placed - '
+        f'an exit was refused ({reply.error})')
+    if in_force:
+        assert sent <= reducing + 1e-9, (
+            f'{situation}: {sent - reducing} shares of NEW exposure reached the broker')
+        assert not protective, (
+            f'{situation}: {protective} protective order(s) went out although the opening shares were '
+            f'refused - filled, they open a position the gates refused')
+    else:
+        assert sent == pytest.approx(quantity, abs=1e-9), f'{situation}: only {sent} placed ({reply.error})'
+        opens = quantity > reducible(action, held)
+        assert protective == (_protection_asked_for(path, asked, contract, action) if opens else 0), (
+            f'{situation}: {protective} protective order(s) went out')
