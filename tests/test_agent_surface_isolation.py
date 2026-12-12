@@ -25,11 +25,15 @@ What is stated here does not mention that variable, except to take it away:
 * nothing a test runs can start a process by any route the standard library has
   from Python code - the ones the interpreter announces with an auditing event,
   and multiprocessing, which it does not announce: a child on any start method,
-  the worker of a pool, the server of a manager, a request to the fork server,
-  the fork server and the resource tracker themselves. An attempt is refused
-  before anything starts and is not swallowed. (Not claimed, here or in the
-  harness: native code that forks or execs by itself, and what a thread older
-  than the seal does.);
+  the worker of a pool, the server of a manager, a request to the fork server
+  (by the module's name for it, or on a server object), the fork server and the
+  resource tracker themselves, and the primitive under all of them by either
+  name the standard library has for it. An attempt is refused before anything
+  starts and is not swallowed. (Not claimed, here or in the harness: native code
+  that forks or execs by itself; what a thread older than the seal does; a call
+  through a reference to one of those functions that somebody took before the
+  seal began, which is not a call through a name; a request written to the fork
+  server's socket by hand, which is a connection.);
 * that holds for the helpers as well - also where a helper reaches past the
   recorder the harness puts under it, while its module is being loaded, and in
   the one place where helpers are called before any fixture exists (a sweep over
@@ -68,6 +72,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -533,7 +538,12 @@ def test_the_events_the_seal_watches_are_these_nine():
 # is fork. A seal that watched the events alone let a `spawn` child, a `forkserver`
 # child and the worker of a ProcessPoolExecutor run to their end (measured with
 # the harness as it was: exit code 0 three times, nothing recorded). The harness
-# now puts a stand-in in front of three names while something is sealed.
+# now puts a stand-in in front of five names while something is sealed: the door
+# every Process goes through, and behind it the request to a fork server and the
+# primitive that forks and execs, each under both names the standard library has
+# for it. (With three - the door and one name for each - a request made on the
+# fork server OBJECT and a call of `subprocess._fork_exec` each forked a process
+# inside the seal with nothing recorded: measured 2026-12-12.)
 #
 # In the tests below a RECORDER is under each of those names - put there before
 # anything is sealed, so that the seal's stand-in stands in front of IT. A seal
@@ -543,14 +553,14 @@ def test_the_events_the_seal_watches_are_these_nine():
 # recorders are taken away again.)
 
 class ReachedTheInterpreter(BaseException):
-    """A call got as far as one of the three names (to its recorder, here)."""
+    """A call got as far as one of the five names (to its recorder, here)."""
 
 
 NOBODYS_CHILD = 4_999_999            # a pid above every one macOS and Linux hand out, for a recorder that answers
 
 
 class Underneath:
-    """What is under the three names for the length of one test: recorders.
+    """What is under the five names for the length of one test: recorders.
     ``reached`` is every call that got as far as one of them. A recorder raises
     :class:`ReachedTheInterpreter` - nothing goes on as if a process had been
     started - unless the test gave it an ``answer`` to hand back.
@@ -560,9 +570,12 @@ class Underneath:
     restarts a worker just now) is handed on to the interpreter's own function
     and is not recorded."""
 
-    NAMES = ((multiprocessing.process.BaseProcess, 'start'),
-             (multiprocessing.forkserver, 'connect_to_new_process'),
-             (_posixsubprocess, 'fork_exec'))
+    # What a recorder calls itself in ``reached`` -> where the name is, and the name.
+    NAMES = {'start': (multiprocessing.process.BaseProcess, 'start'),
+             'connect_to_new_process': (multiprocessing.forkserver, 'connect_to_new_process'),
+             'ForkServer.connect_to_new_process': (multiprocessing.forkserver.ForkServer, 'connect_to_new_process'),
+             'fork_exec': (_posixsubprocess, 'fork_exec'),
+             '_fork_exec': (subprocess, '_fork_exec')}
     _NO_ANSWER = object()
 
     def __init__(self, monkeypatch):
@@ -570,8 +583,8 @@ class Underneath:
         self.answer = self._NO_ANSWER
         self.own = self.now()                            # the interpreter's own: nothing is sealed yet
         self._not_this_tests = [thread for thread in threading.enumerate() if thread is not threading.current_thread()]
-        for where, name in self.NAMES:
-            monkeypatch.setattr(where, name, self.recorder(name))
+        for called, (where, name) in self.NAMES.items():
+            monkeypatch.setattr(where, name, self.recorder(called))
         self.recorders = self.now()
 
     def _somebody_elses_thread(self) -> bool:
@@ -596,8 +609,8 @@ class Underneath:
         return lambda *args, **kwargs: (own if self._somebody_elses_thread() else double)(*args, **kwargs)
 
     def now(self) -> dict:
-        """What is under each of the three names at this moment."""
-        return {name: getattr(where, name) for where, name in self.NAMES}
+        """What is under each of the five names at this moment."""
+        return {called: getattr(where, name) for called, (where, name) in self.NAMES.items()}
 
 
 @pytest.fixture
@@ -675,7 +688,21 @@ MULTIPROCESSING = {
     'the resource tracker': (
         lambda: multiprocessing.resource_tracker.ResourceTracker().ensure_running(),
         '_posixsubprocess.fork_exec', 'from multiprocessing.resource_tracker import main'),
+    # The two routes that were measured to get past a seal that stood in for three
+    # names: neither goes through a name multiprocessing itself uses.
+    'a child asked of the fork server, on the server object': (
+        lambda: multiprocessing.forkserver._forkserver.connect_to_new_process([]),
+        'multiprocessing.forkserver.ForkServer.connect_to_new_process', 'a child of the fork server'),
+    'a child asked of a fork server object of the caller\'s own': (
+        lambda: multiprocessing.forkserver.ForkServer().connect_to_new_process([]),
+        'multiprocessing.forkserver.ForkServer.connect_to_new_process', 'a child of the fork server'),
+    'a program through the primitive, by the name subprocess bound it to': (
+        lambda: subprocess._fork_exec(DOCKER_ARGV, [Docker.BINARY]),
+        'subprocess._fork_exec', Docker.BINARY),
 }
+
+# The route as an attempt names it -> what the recorder under that name calls itself.
+RECORDER_OF = {route: called for (_, _, route, _), called in zip(harness._UNANNOUNCED, Underneath.NAMES)}
 
 
 @pytest.mark.parametrize('route', MULTIPROCESSING)
@@ -699,11 +726,61 @@ def test_the_same_route_arrives_at_the_interpreters_function_when_nothing_is_sea
     action, named, _ = MULTIPROCESSING[route]
     ended = _ends_in(action)
     assert isinstance(ended, ReachedTheInterpreter)
-    assert [name for name, _, _ in underneath.reached] == [named.rsplit('.', 1)[-1]]
+    assert [name for name, _, _ in underneath.reached] == [RECORDER_OF[named]]
 
 
-def test_the_names_the_seal_stands_in_for_are_these_three():
-    assert [(where, name) for where, name, _, _ in harness._UNANNOUNCED] == list(Underneath.NAMES)
+def test_the_names_the_seal_stands_in_for_are_these_five():
+    assert [(where, name) for where, name, _, _ in harness._UNANNOUNCED] == list(Underneath.NAMES.values())
+    assert RECORDER_OF == {
+        'multiprocessing.Process.start': 'start',
+        'multiprocessing.forkserver.connect_to_new_process': 'connect_to_new_process',
+        'multiprocessing.forkserver.ForkServer.connect_to_new_process': 'ForkServer.connect_to_new_process',
+        '_posixsubprocess.fork_exec': 'fork_exec',
+        'subprocess._fork_exec': '_fork_exec'}
+
+
+def _names_for(function, *owners) -> set:
+    """Every (module, name) under which a loaded module has ``function`` - itself, or
+    as a method bound to some object - and, for each of ``owners`` (classes),
+    every (class, name) it is an attribute under. Nothing is asked of what the
+    modules hold but what it IS: no attribute of theirs is looked up."""
+    held = set()
+    for listed, module in list(sys.modules.items()):
+        try:
+            names = object.__getattribute__(module, '__dict__')      # not through a lazy module's own lookup
+        except AttributeError:
+            continue
+        for name, value in list(names.items()) if isinstance(names, dict) else ():
+            if value is function or (type(value) is types.MethodType and value.__func__ is function):
+                held.add((names.get('__name__', listed), name))
+    return held | {(owner.__qualname__, name) for owner in owners for name, value in vars(owner).items()
+                   if value is function}
+
+
+def test_no_loaded_module_has_another_name_for_what_the_seal_stands_in_for():
+    """The stand-ins are under NAMES. A module that bound the primitive, or the
+    request to the fork server, when it was imported has it under a name of its
+    own, and a call through that name does not pass the others - which is how
+    ``subprocess._fork_exec`` and the fork server object got past a seal that
+    stood in for three. So, walked and not listed: of all the modules loaded in
+    this process - the standard library's, the trading stack's and those of
+    everything it depends on are, by now - none has either function under a name
+    the seal does not stand in for. (A reference that is not a module's or the
+    class's attribute - a variable somebody kept - cannot be walked: the harness
+    says so under "What is NOT claimed".)"""
+    assert harness._seals == []                          # so that what is under the names is the interpreter's own
+    primitive = _posixsubprocess.fork_exec
+    assert type(primitive).__name__ == 'builtin_function_or_method' and primitive.__self__ is _posixsubprocess
+    request = vars(multiprocessing.forkserver.ForkServer)['connect_to_new_process']
+    assert request.__qualname__ == 'ForkServer.connect_to_new_process' and request.__module__ == (
+        'multiprocessing.forkserver')
+    assert _names_for(primitive) == {('_posixsubprocess', 'fork_exec'), ('subprocess', '_fork_exec')}
+    assert _names_for(request, multiprocessing.forkserver.ForkServer) == {
+        ('multiprocessing.forkserver', 'connect_to_new_process'), ('ForkServer', 'connect_to_new_process')}
+    stood_in_for = {(getattr(where, '__qualname__', where.__name__), name)
+                    for where, name, _, _ in harness._UNANNOUNCED}
+    assert _names_for(primitive) | _names_for(request, multiprocessing.forkserver.ForkServer) == stood_in_for - {
+        ('BaseProcess', 'start')}
 
 
 def test_a_spawn_child_started_below_the_door_ends_at_the_primitive_and_is_refused_there(underneath, monkeypatch):
@@ -785,18 +862,22 @@ def test_the_stand_ins_hold_the_threads_started_inside_a_seal_and_none_that_was_
 
 
 def test_a_call_no_seal_holds_goes_through_each_stand_in_as_it_was_made(underneath):
-    """Each of the three stand-ins, called while something is sealed by a thread the
+    """Each of the five stand-ins, called while something is sealed by a thread the
     seal does not hold: what is under the name receives the caller's arguments -
     positional and by name - unchanged, the caller receives its answer, and
     nothing is recorded as an attempt."""
     underneath.answer = object()
     child = multiprocessing.get_context('spawn').Process(target=os.getpid, name='wp29-child')
+    server = multiprocessing.forkserver._forkserver
     environment = [b'PATH=/usr/bin']
     calls = {
         'start': lambda: child.start(),
         'connect_to_new_process': lambda: multiprocessing.forkserver.connect_to_new_process([7, 8], urgent=True),
+        'ForkServer.connect_to_new_process': lambda: server.connect_to_new_process([5, 6], urgent=False),
         'fork_exec': lambda: _posixsubprocess.fork_exec(DOCKER_ARGV, [Docker.BINARY], True, (3,), None, environment,
                                                         errpipe=9),
+        '_fork_exec': lambda: subprocess._fork_exec(DOCKER_ARGV, [Docker.BINARY], False, (4,), None, environment,
+                                                    errpipe=11),
     }
     answered: dict = {}
 
@@ -816,12 +897,14 @@ def test_a_call_no_seal_holds_goes_through_each_stand_in_as_it_was_made(undernea
     assert underneath.reached == [
         ('start', (child,), {}),
         ('connect_to_new_process', ([7, 8],), {'urgent': True}),
-        ('fork_exec', (DOCKER_ARGV, [Docker.BINARY], True, (3,), None, environment), {'errpipe': 9})]
+        ('ForkServer.connect_to_new_process', (server, [5, 6]), {'urgent': False}),
+        ('fork_exec', (DOCKER_ARGV, [Docker.BINARY], True, (3,), None, environment), {'errpipe': 9}),
+        ('_fork_exec', (DOCKER_ARGV, [Docker.BINARY], False, (4,), None, environment), {'errpipe': 11})]
 
 
 def test_the_stand_ins_are_in_place_from_the_first_seal_to_the_last_and_gone_between(underneath):
     """Seals nest (the autouse seal of a test, ``run_mmr`` inside it) and overlap.
-    While ANY of them is in force the three names refuse; when the last one ends
+    While ANY of them is in force the five names refuse; when the last one ends
     each name is what it was before the first - the processes of the next test
     file are the interpreter's own business again."""
     before = underneath.now()
@@ -853,11 +936,11 @@ def test_the_stand_ins_are_in_place_from_the_first_seal_to_the_last_and_gone_bet
     assert harness._seals == [] and harness._stood_in == []
 
 
-@pytest.mark.parametrize('missing', range(len(Underneath.NAMES)), ids=[name for _, name in Underneath.NAMES])
+@pytest.mark.parametrize('missing', range(len(Underneath.NAMES)), ids=list(Underneath.NAMES))
 def test_a_name_the_seal_cannot_find_is_an_error_and_nothing_runs_as_if_it_were_sealed(underneath, monkeypatch,
                                                                                          missing):
     """Another interpreter may start its children some other way. If one of the
-    three names is not where the seal looks for it, the seal has a hole it cannot
+    five names is not where the seal looks for it, the seal has a hole it cannot
     see: sealing fails, the block is not run, and the names it did find are what
     they were. (The name is made missing in the seal's own table, not taken out
     of the standard library: other people's threads may be using it.)"""
@@ -892,17 +975,23 @@ def test_a_name_somebody_replaced_inside_a_seal_is_theirs_to_put_back(underneath
     assert _posixsubprocess.fork_exec is stand_in and harness._stood_in == []
 
 
-def test_between_seals_the_three_names_are_the_interpreters_own():
+def test_between_seals_the_five_names_are_the_interpreters_own():
     """No recorder here: after seals have come and gone - this module's, and the
     autouse seals of every module that ran before it - the names are the
     interpreter's own functions, not a stand-in that was left behind."""
+    on_the_class = lambda: vars(multiprocessing.forkserver.ForkServer)['connect_to_new_process']    # noqa: E731
     with sealed():
         assert _posixsubprocess.fork_exec.__module__ == harness.__name__     # a stand-in, while sealed
+        assert subprocess._fork_exec.__module__ == harness.__name__
+        assert on_the_class().__module__ == harness.__name__
     assert type(_posixsubprocess.fork_exec).__name__ == 'builtin_function_or_method'
     assert multiprocessing.process.BaseProcess.start.__module__ == 'multiprocessing.process'
     assert multiprocessing.process.BaseProcess.start.__qualname__ == 'BaseProcess.start'
     request = multiprocessing.forkserver.connect_to_new_process
     assert request.__func__ is multiprocessing.forkserver.ForkServer.connect_to_new_process
+    assert subprocess._fork_exec is _posixsubprocess.fork_exec               # one primitive, under both its names
+    assert on_the_class().__module__ == 'multiprocessing.forkserver'
+    assert on_the_class().__qualname__ == 'ForkServer.connect_to_new_process'
 
 
 @pytest.mark.parametrize('swallow', [False, True], ids=['the refusal propagates', 'the refusal is swallowed'])

@@ -34,21 +34,34 @@ tests' commands in the live paper container. So, by construction:
   (:func:`_a_configuration_of_its_own`);
 * nothing a test does can start a process at all (:func:`sealed`,
   :func:`nothing_leaves_the_process`): the attempt is refused before anything
-  starts, whichever function of the standard library was used for it, and it
+  starts, whichever function of the standard library was CALLED for it, and it
   ends the session. That is: every way the interpreter ANNOUNCES before it acts
   (subprocess, asyncio's subprocesses, os.exec* / posix_spawn / spawn* / system /
   fork / forkpty, pty.spawn), and multiprocessing, which it does not announce -
   a Process on any start method, a pool or a manager, the fork server and the
-  resource tracker (:data:`_STARTS_A_PROCESS`, :data:`_UNANNOUNCED`).
+  resource tracker, and the two things under them by every name the standard
+  library has for them: the primitive that forks and execs, and the request to
+  a fork server (:data:`_STARTS_A_PROCESS`, :data:`_UNANNOUNCED`).
 
   What is NOT claimed: code that is not Python. A C extension, or libc called
   through ctypes, that forks or execs by itself raises no event and passes none
   of those functions: no seal inside the process can see it. Nor a thread that
   was already running when the seal began: it is somebody else's and is left
   alone (:class:`_Seal`), so work handed to a pool of threads that is older
-  than the seal is not held. (Connections are not sealed either: a ZeroMQ dial
-  of the live ports is refused by the suite's own guard, ``RPCClient.connect``
-  under ``MMR_PYTEST``, which is a line of production code.)
+  than the seal is not held. Nor a call that does not go through a NAME: the
+  stand-ins for what is not announced are under names, so a reference to one of
+  those functions that somebody took BEFORE the seal began - a module outside
+  the standard library that bound the primitive when it was imported (``from
+  _posixsubprocess import fork_exec``), a bound method somebody kept - reaches
+  the interpreter's function when it is called inside the seal. (The standard
+  library's own two such bindings are names the seal stands in for:
+  ``subprocess._fork_exec`` and the module-level
+  ``multiprocessing.forkserver.connect_to_new_process``.) Nor a request that is
+  WRITTEN to a running fork server's socket by hand instead of made through
+  ``ForkServer.connect_to_new_process``: that is a connection, and connections
+  are not sealed. (A ZeroMQ dial of the live ports is refused by the suite's own
+  guard, ``RPCClient.connect`` under ``MMR_PYTEST``, which is a line of
+  production code.)
 
 tests/test_agent_surface_isolation.py holds the harness to all three.
 
@@ -147,22 +160,34 @@ _STARTS_A_PROCESS = frozenset({'subprocess.Popen', 'os.exec', 'os.posix_spawn', 
 # alone: a `spawn` child, a `forkserver` child and the worker of a
 # ProcessPoolExecutor each ran to its end inside it, and nothing was recorded.
 #
-# So, while something is sealed, three names of the standard library are
-# stand-ins that refuse first (:func:`_stand_in`) - a door and the two primitives
-# behind it, so that a route which gets past one ends at another:
+# So, while something is sealed, five names of the standard library are
+# stand-ins that refuse first (:func:`_stand_in`) - a door, and behind it the two
+# things a launch ends in, each under both names the standard library has for
+# it, so that a route which gets past one ends at another:
 #
 #   multiprocessing.process.BaseProcess.start           every Process, on any start method: a
 #                                                       child, a pool's worker, a manager's server
-#   multiprocessing.forkserver.connect_to_new_process   the request to a fork server for a child,
-#                                                       by the name multiprocessing makes it through
-#   _posixsubprocess.fork_exec                          whoever else reaches for the primitive:
-#                                                       multiprocessing.util.spawnv_passfds, and
-#                                                       with it the resource tracker and the fork
-#                                                       server itself
+#   multiprocessing.forkserver.connect_to_new_process   the request to a fork server for a child:
+#   multiprocessing.forkserver.ForkServer               by the module-level name multiprocessing
+#       .connect_to_new_process                         makes it through (a method bound when the
+#                                                       module was imported), and on the class, for
+#                                                       a request made on a server object itself
+#   _posixsubprocess.fork_exec                          the primitive that forks and execs: by the
+#   subprocess._fork_exec                               name multiprocessing.util.spawnv_passfds
+#                                                       reaches for it under (and with it the
+#                                                       resource tracker and the fork server
+#                                                       itself), and by the name subprocess bound
+#                                                       it to when it was imported
 #
-# The names are looked up by multiprocessing each time it calls them, which is why
-# replacing them is enough. (subprocess took `fork_exec` by name when it was
-# imported and so never meets the stand-in: it is announced, above.)
+# multiprocessing looks each of its names up when it calls it, which is why
+# replacing them is enough. `subprocess.Popen` is announced (above) before it gets
+# as far as `_fork_exec`; the stand-in under that name is for a caller that goes
+# to it directly.
+#
+# These five are every name the standard library has for the door and the two
+# things behind it (tests/test_agent_surface_isolation.py walks the modules that
+# are loaded for another). A reference that was TAKEN before the seal began is
+# not a name, and is not stood in for: "What is NOT claimed", at the top.
 #
 # Each row: where the name lives, the name, the route as an attempt names it, and
 # how to say what was to be started from the call's own arguments - never what it
@@ -196,7 +221,8 @@ def _the_process(process=None, *_, **__) -> str:
 
 
 def _the_fork_servers_child(*_, **__) -> str:
-    """``connect_to_new_process(fds)``: the request carries descriptors, not what the child is."""
+    """``connect_to_new_process(fds)`` - called on the module or on a server object:
+    the request carries descriptors, not what the child is."""
     return 'a child of the fork server'
 
 
@@ -209,7 +235,10 @@ _UNANNOUNCED = tuple(row for row in (
     (multiprocessing.process.BaseProcess, 'start', 'multiprocessing.Process.start', _the_process),
     (multiprocessing.forkserver, 'connect_to_new_process', 'multiprocessing.forkserver.connect_to_new_process',
      _the_fork_servers_child),
+    (multiprocessing.forkserver.ForkServer, 'connect_to_new_process',
+     'multiprocessing.forkserver.ForkServer.connect_to_new_process', _the_fork_servers_child),
     (_posixsubprocess, 'fork_exec', '_posixsubprocess.fork_exec', _the_program),
+    (subprocess if _posixsubprocess is not None else None, '_fork_exec', 'subprocess._fork_exec', _the_program),
 ) if row[0] is not None)
 
 
@@ -302,11 +331,14 @@ def sealed() -> Iterator[list]:
     "Start a process" is every route the standard library has from Python code:
     the ones the interpreter announces (:data:`_STARTS_A_PROCESS`; the hook stays
     for the rest of the session and does nothing while nothing is sealed) and
-    multiprocessing's, which it does not (:data:`_UNANNOUNCED`; the stand-ins are
-    in place from the first seal that is entered to the last that is left, and
-    outside a seal those names are what they were). It is not native code that
-    forks or execs by itself - a C extension, libc through ctypes: see the module
-    docstring.
+    multiprocessing's, which it does not - down to the primitive and the request
+    to a fork server, under each name the standard library has for them
+    (:data:`_UNANNOUNCED`; the stand-ins are in place from the first seal that is
+    entered to the last that is left, and outside a seal those names are what
+    they were). It is not native code that forks or execs by itself - a C
+    extension, libc through ctypes - and not a call through a reference to one
+    of those functions that was taken before the seal began: "What is NOT
+    claimed" in the module docstring.
 
     It is what makes "no test starts docker" a property of the harness and not of
     the code under test: the container proxy, a helper that reaches past its fake
