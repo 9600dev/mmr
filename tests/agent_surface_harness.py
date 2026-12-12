@@ -34,7 +34,21 @@ tests' commands in the live paper container. So, by construction:
   (:func:`_a_configuration_of_its_own`);
 * nothing a test does can start a process at all (:func:`sealed`,
   :func:`nothing_leaves_the_process`): the attempt is refused before anything
-  starts, whichever function was used for it, and it ends the session.
+  starts, whichever function of the standard library was used for it, and it
+  ends the session. That is: every way the interpreter ANNOUNCES before it acts
+  (subprocess, asyncio's subprocesses, os.exec* / posix_spawn / spawn* / system /
+  fork / forkpty, pty.spawn), and multiprocessing, which it does not announce -
+  a Process on any start method, a pool or a manager, the fork server and the
+  resource tracker (:data:`_STARTS_A_PROCESS`, :data:`_UNANNOUNCED`).
+
+  What is NOT claimed: code that is not Python. A C extension, or libc called
+  through ctypes, that forks or execs by itself raises no event and passes none
+  of those functions: no seal inside the process can see it. Nor a thread that
+  was already running when the seal began: it is somebody else's and is left
+  alone (:class:`_Seal`), so work handed to a pool of threads that is older
+  than the seal is not held. (Connections are not sealed either: a ZeroMQ dial
+  of the live ports is refused by the suite's own guard, ``RPCClient.connect``
+  under ``MMR_PYTEST``, which is a line of production code.)
 
 tests/test_agent_surface_isolation.py holds the harness to all three.
 
@@ -58,6 +72,8 @@ import inspect
 import io
 import itertools
 import logging
+import multiprocessing.forkserver
+import multiprocessing.process
 import os
 import re
 import shutil
@@ -113,13 +129,74 @@ class LeftTheProcess(BaseException):
     (the container proxy has one around its docker probe) must not swallow it."""
 
 
-# Every way the standard library starts a process raises one of these auditing
-# events (PEP 578) BEFORE it starts anything, whichever function was called and
-# however it was imported: subprocess.run / Popen / check_output and asyncio's
-# subprocesses ('subprocess.Popen'), os.execv* ('os.exec'), os.posix_spawn*,
-# os.spawn*, os.system, os.fork / forkpty, pty.spawn.
+# ANNOUNCED. Most of the ways the standard library starts a process raise one of
+# these auditing events (PEP 578) BEFORE anything is started, whichever function
+# was called and however it was imported: subprocess.run / Popen / check_output,
+# os.popen and asyncio's subprocesses ('subprocess.Popen'), os.execv* ('os.exec'),
+# os.posix_spawn*, os.spawn*, os.system, os.fork / forkpty, pty.spawn.
 _STARTS_A_PROCESS = frozenset({'subprocess.Popen', 'os.exec', 'os.posix_spawn', 'os.spawn', 'os.system', 'os.fork',
                                'os.forkpty', 'pty.spawn', 'os.startfile'})
+
+# NOT ANNOUNCED. multiprocessing starts a child without any of those events unless
+# its start method is `fork` (which is 'os.fork'). On `spawn` - the default on
+# macOS, and what trader/strategy/callback_worker.py uses - the child, like the
+# fork server and the resource tracker, is an interpreter started through
+# `_posixsubprocess.fork_exec` called directly; and a fork server that is ALREADY
+# running forks the child itself when it is asked to over a socket, so that this
+# process starts nothing at all. Measured with a seal that watched the events
+# alone: a `spawn` child, a `forkserver` child and the worker of a
+# ProcessPoolExecutor each ran to its end inside it, and nothing was recorded.
+#
+# So, while something is sealed, three names of the standard library are
+# stand-ins that refuse first (:func:`_stand_in`) - a door and the two primitives
+# behind it, so that a route which gets past one ends at another:
+#
+#   multiprocessing.process.BaseProcess.start           every Process, on any start method: a
+#                                                       child, a pool's worker, a manager's server
+#   multiprocessing.forkserver.connect_to_new_process   the request to a fork server for a child,
+#                                                       by the name multiprocessing makes it through
+#   _posixsubprocess.fork_exec                          whoever else reaches for the primitive:
+#                                                       multiprocessing.util.spawnv_passfds, and
+#                                                       with it the resource tracker and the fork
+#                                                       server itself
+#
+# The names are looked up by multiprocessing each time it calls them, which is why
+# replacing them is enough. (subprocess took `fork_exec` by name when it was
+# imported and so never meets the stand-in: it is announced, above.)
+#
+# Each row: where the name lives, the name, the route as an attempt names it, and
+# how to say what was to be started from the call's own arguments - never what it
+# was to be handed (the target's arguments, the environment).
+try:
+    import _posixsubprocess
+except ImportError:                                      # not a POSIX interpreter: no such primitive to stand in for
+    _posixsubprocess = None
+
+
+def _the_process(process=None, *_, **__) -> str:
+    """``BaseProcess.start(process)``: the kind of process, its name, the function it was to run."""
+    target = getattr(process, '_target', None)
+    function = (f'{type(process).__qualname__}.run' if target is None else
+                f'{getattr(target, "__module__", "?")}.{getattr(target, "__qualname__", repr(target))}')
+    return f'{type(process).__name__} {getattr(process, "name", "?")!r} to run {function}'
+
+
+def _the_fork_servers_child(*_, **__) -> str:
+    """``connect_to_new_process(fds)``: the request carries descriptors, not what the child is."""
+    return 'a child of the fork server'
+
+
+def _the_program(argv=None, executables=None, *_, **__) -> str:
+    """``fork_exec(argv, executables, close_fds, pass_fds, cwd, env, ...)``: the first two."""
+    return f'{argv!r} {executables!r}'
+
+
+_UNANNOUNCED = tuple(row for row in (
+    (multiprocessing.process.BaseProcess, 'start', 'multiprocessing.Process.start', _the_process),
+    (multiprocessing.forkserver, 'connect_to_new_process', 'multiprocessing.forkserver.connect_to_new_process',
+     _the_fork_servers_child),
+    (_posixsubprocess, 'fork_exec', '_posixsubprocess.fork_exec', _the_program),
+) if row[0] is not None)
 
 
 class _Seal:
@@ -140,6 +217,25 @@ class _Seal:
 
 _seals: list = []
 _hook_installed = False
+_stood_in: list = []                 # (where, name, what was there, its stand-in), while something is sealed
+_sealing = threading.RLock()         # the list of seals and the stand-ins change together
+
+
+def _refuse(route: str, what: Callable[[], str]) -> None:
+    """Called where a process is about to be started. If a seal holds the calling
+    thread: keep the attempt on every such seal and raise. Otherwise nothing."""
+    thread = threading.get_ident()
+    holding = [seal for seal in list(_seals) if seal.holds(thread)]
+    if not holding:
+        return
+    try:
+        described = what()
+    except Exception:                                    # an attempt is refused whether or not it can be described
+        described = '(what was to be started could not be described)'
+    attempt = f'{route}: {described}'[:400]
+    for seal in holding:
+        seal.attempts.append(attempt)
+    raise LeftTheProcess(f'a test of the agent surface tried to start a process and was stopped - {attempt}')
 
 
 def _refuse_to_start(event: str, args: tuple) -> None:
@@ -147,16 +243,39 @@ def _refuse_to_start(event: str, args: tuple) -> None:
     and does nothing while nothing is."""
     if not _seals or event not in _STARTS_A_PROCESS:
         return
-    thread = threading.get_ident()
-    holding = [seal for seal in list(_seals) if seal.holds(thread)]
-    if not holding:
-        return
     # What was to be started - never the environment it was to be started with.
-    what = ' '.join(repr(arg) for arg in args if isinstance(arg, (str, bytes, list, tuple, int)))
-    attempt = f'{event}: {what}'[:400]
-    for seal in holding:
-        seal.attempts.append(attempt)
-    raise LeftTheProcess(f'a test of the agent surface tried to start a process and was stopped - {attempt}')
+    _refuse(event, lambda: ' '.join(repr(arg) for arg in args if isinstance(arg, (str, bytes, list, tuple, int))))
+
+
+def _stand_in(route: str, what: Callable[..., str], real: Callable) -> Callable:
+    """``real`` behind a refusal, for a function that starts a process without an
+    auditing event. Called by a thread a seal holds, it keeps the attempt and
+    raises BEFORE ``real`` is reached; called by anybody else it IS ``real``: the
+    caller's arguments go in as they are and its answer comes back."""
+    def unless_sealed(*args, **kwargs):
+        _refuse(route, lambda: what(*args, **kwargs))
+        return real(*args, **kwargs)
+    return unless_sealed
+
+
+def _stand_in_for_the_unannounced() -> None:
+    """Put a stand-in in front of whatever is under each name NOW - the
+    interpreter's own function, or what a test put there before it sealed."""
+    for where, name, route, what in _UNANNOUNCED:
+        real = getattr(where, name)
+        stand_in = _stand_in(route, what, real)
+        setattr(where, name, stand_in)
+        _stood_in.append((where, name, real, stand_in))
+
+
+def _put_back_the_unannounced() -> None:
+    """What was under each name is back - unless somebody has since put something
+    else there: that one is theirs to take away, and a stand-in they hand back
+    later is harmless (it refuses nothing while nothing is sealed)."""
+    while _stood_in:
+        where, name, real, stand_in = _stood_in.pop()
+        if getattr(where, name, None) is stand_in:
+            setattr(where, name, real)
 
 
 @contextlib.contextmanager
@@ -166,19 +285,38 @@ def sealed() -> Iterator[list]:
     made, before anything is started, and is kept in the list this yields (so that
     an attempt somebody swallowed is still known when the block ends).
 
+    "Start a process" is every route the standard library has from Python code:
+    the ones the interpreter announces (:data:`_STARTS_A_PROCESS`; the hook stays
+    for the rest of the session and does nothing while nothing is sealed) and
+    multiprocessing's, which it does not (:data:`_UNANNOUNCED`; the stand-ins are
+    in place from the first seal that is entered to the last that is left, and
+    outside a seal those names are what they were). It is not native code that
+    forks or execs by itself - a C extension, libc through ctypes: see the module
+    docstring.
+
     It is what makes "no test starts docker" a property of the harness and not of
     the code under test: the container proxy, a helper that reaches past its fake
     subprocess layer and a handler that opens a file in a viewer all end here."""
     global _hook_installed
-    if not _hook_installed:
-        sys.addaudithook(_refuse_to_start)
-        _hook_installed = True
     seal = _Seal()
-    _seals.append(seal)
+    with _sealing:
+        if not _hook_installed:
+            sys.addaudithook(_refuse_to_start)
+            _hook_installed = True
+        if not _seals:
+            try:
+                _stand_in_for_the_unannounced()
+            except BaseException:                        # a name that is not there any more (another interpreter):
+                _put_back_the_unannounced()              # nothing is sealed, and nothing runs as if it were
+                raise
+        _seals.append(seal)
     try:
         yield seal.attempts
     finally:
-        _seals.remove(seal)
+        with _sealing:
+            _seals.remove(seal)
+            if not _seals:
+                _put_back_the_unannounced()
 
 
 def is_sealed() -> bool:
