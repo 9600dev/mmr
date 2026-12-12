@@ -660,8 +660,11 @@ class TestAPositionOfUnknownSizeIsNotClosed:
             assert (order['action'], order['quantity']) == ('SELL', quantity)
 
 
-BUG_23 = ('BUG-23: when IB reports nothing for the trading account the server answers from its Portfolio '
-          'cache, which has no account filter and never forgets an item, and `close` sizes its order from that row')
+BUG_23 = ('decision needed: 6 (BUG-23, returned to the owner by the review of fix unit U27, 2026-12-13) - when IB '
+          'reports nothing for the trading account the server answers from its Portfolio cache, which has no '
+          'account filter and never forgets an item, and `close` sizes its order from that row. Why a summary '
+          'that stops listing such rows was built and taken out again: '
+          'tests/test_stale_portfolio_row_at_the_broker.py')
 
 
 class TestAPositionOfAnotherAccountIsNotClosed:

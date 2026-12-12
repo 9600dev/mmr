@@ -13,7 +13,11 @@ filter. ``get_positions`` learned on 2026-11-14 that an EMPTY live answer on a
 synced connection means flat (the cache had reported a position closed during
 an outage, and a SELL against it went out ungated). The summary never learned
 it: BUG-23, pinned here as strict xfails, together with what ``mmr close``
-then sends.
+then sends. They wait for the owner (decision 6): a repair that stopped
+listing such rows was built in 2026-12 and taken out again, because an order
+sized from one of them is an exit whenever the position is reported before the
+order arrives - tests/test_stale_portfolio_row_at_the_broker.py has what was
+measured and the question.
 
 What is pinned as it is TODAY, pending the owner's decision on what a failed
 live read should mean ("use the cache" or "unknown"): both readers answer a
@@ -41,8 +45,11 @@ AIG = Stock('AIG', 'NYSE', 'USD', conId=61319701)
 XOM = Stock('XOM', 'NYSE', 'USD', conId=13977)
 BHP = Stock('BHP', 'ASX', 'AUD', conId=4036812)
 
-BUG_23 = ('BUG-23: when ib.portfolio() is empty the portfolio summary answers from a cache that never '
-          'removes an entry and has no account filter')
+BUG_23 = ('decision needed: 6 (BUG-23, returned to the owner by the review of fix unit U27, 2026-12-13) - when '
+          'ib.portfolio() is empty the portfolio summary answers from a cache that never removes an entry and '
+          'has no account filter. Not listing such a row loses an order the server calls an exit when the '
+          'position is reported between the client\'s read and the server\'s: '
+          'tests/test_stale_portfolio_row_at_the_broker.py')
 UNKNOWN_READ_AS_FLAT = ('G16 (2026-12 gap register; latent, no BUG id): a remembered position whose size the '
                         'broker did not state reads 0.0 (flat) to the exit classifier, NaN to the executor\'s '
                         'snapshot')
