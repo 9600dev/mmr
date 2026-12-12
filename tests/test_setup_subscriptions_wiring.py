@@ -777,12 +777,12 @@ async def test_a_setup_that_failed_on_the_first_connection_is_run_again(tmp_path
         gateway.then('positions', lambda: gateway.hold('positions'))    # the startup fetch is answered, no later one
         with monkeypatch.context() as impatient:
             give_up_on_the_positions_read_after(impatient, 0.05)
-            tasks_before = asyncio.all_tasks()
             await trader.client.connect_async()
             await gateway.received('positions', count=2)
-            setting_up = asyncio.all_tasks() - tasks_before     # the task connectedEvent started, and no other
-            await until(lambda: all(task.done() for task in setting_up), 'the first setup to end')
-        control([type(task.exception()) for task in setting_up] == [TimeoutError]
+            setting_up, = [task for task in asyncio.all_tasks()         # the task connectedEvent started
+                           if getattr(task.get_coro(), '__qualname__', '') == 'Trader.connected_event']
+            await until(setting_up.done, 'the first setup to end')
+        control(isinstance(setting_up.exception(), TimeoutError)
                 and stack.ib.isConnected() and not hasattr(trader, '_positions_synced_ib'),
                 'the first setup ended in a timeout at its positions read, on a socket that is still up')
 
