@@ -353,6 +353,23 @@ _MORE_KINDS.update({
         (_the_future_quoted if kind in _IN_THE_FUTURE else lambda place: place)(_as_an_approved_proposal(place)),
         reduces, opens)
     for kind, (_path, place, reduces, opens) in _ON_THE_APPROVE_PATH.items()})
+# ---- ... and the two approve-path kinds "at a Trader that is ...", approved (the fourth review).
+# The list of what is ALSO sent as an approved proposal was made before those two joined the kinds,
+# so no order was both: approved, and at a Trader that is on the paper account. "A human approved
+# it - and this is only the paper account", one ``and`` between two of the kinds above, where the
+# approve path calls the gate, was answered with an approval for a history that could not be read,
+# and nothing failed. What is sent approved is now held to the approve path as it stands when the
+# list of kinds is closed: every kind of it - 23, not 21.
+_APPROVED = ', as an approved proposal'
+_MORE_KINDS.update({
+    f'{kind}{_APPROVED}': ('approve path', _as_an_approved_proposal(place), reduces, opens)
+    for kind, (path, place, reduces, opens) in list(_MORE_KINDS.items())
+    if path == 'approve path' and kind.startswith('a market order at a Trader that is ')})
+_SENT_APPROVED = {kind[:-len(_APPROVED)] for kind in _MORE_KINDS if kind.endswith(_APPROVED)}
+assert _SENT_APPROVED == {kind for kind, entry in {**_EVERY_KIND, **_MORE_KINDS}.items()
+                          if entry[0] == 'approve path' and not kind.endswith(_APPROVED)}, (
+    'a kind of the approve path is not also sent as an approved proposal')
+assert len(_SENT_APPROVED) == 23
 assert not set(_MORE_KINDS) & set(_EVERY_KIND)
 _ALL_KINDS = {**_EVERY_KIND, **_MORE_KINDS}
 _ALL_THE_KINDS = pytest.mark.parametrize('kind', list(_ALL_KINDS))
