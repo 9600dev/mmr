@@ -684,6 +684,104 @@ class TestWhatReadsLikePermissionIsNotAHistory:
 
 
 # ---------------------------------------------------------------------------
+# Whatever the order is IN (statement 5).
+#
+# The kinds above are in stocks, a stock option, a currency pair and - since
+# the third review - a future and an option on it. An ``if`` on the security
+# type where an order path calls the gate can name any type a contract can
+# carry: "crypto trades round the clock and must not wait for a backup", "a
+# bond", "a CFD". The types are a short list that IB keeps, so they are all
+# here: for each, an opening order in an instrument of that type is not
+# placed on a history that cannot be read - on either path, whichever read
+# fails, in three ways (a lock, a deadline, a store that says it is not
+# there) and twice - and the same order is placed when the history can be
+# read, so that the history is the only reason.
+# ---------------------------------------------------------------------------
+
+#: Every security type ib_async can make a contract of (``Contract.create``), a contract that
+#: names none, and one that names a type nobody knows.
+_SECURITY_TYPES = ('STK', 'OPT', 'FUT', 'CONTFUT', 'CASH', 'IND', 'CFD', 'BOND', 'CMDTY', 'FOP', 'FUND', 'WAR',
+                   'IOPT', 'BAG', 'CRYPTO', 'NEWS', 'EVENT', 'EC', '', 'XYZ')
+#: ... of which these are quoted per contract and not per unit: a multiplier of ten.
+_WITH_A_MULTIPLIER = ('OPT', 'FUT', 'CONTFUT', 'FOP', 'WAR', 'IOPT')
+
+
+def _an_instrument_of(sec_type):
+    """(contract, how many, (bid, ask, last)): an instrument of ``sec_type`` nobody holds, and an
+    order in it that is inside every limit of the book - 6 at 23.50, ten times that with a
+    multiplier; for a currency pair the conversion of the kinds above, a little smaller."""
+    if sec_type == 'CASH':
+        return _EURUSD, 15_000, (1.0841, 1.0843, 1.0842)
+    contract = Contract(conId=900 + _SECURITY_TYPES.index(sec_type), symbol='AUDITX', secType=sec_type,
+                        exchange='SMART', currency='USD',
+                        multiplier='10' if sec_type in _WITH_A_MULTIPLIER else '')
+    return contract, 6, (23.40, 23.50, 23.45)
+
+
+def _an_open_in(sec_type, path):
+    contract, quantity, prices = _an_instrument_of(sec_type)
+    order = _approve_path_order if path == 'approve path' else _direct_path_order
+    return _with_quotes_for({contract: prices}, order(contract, 'BUY', quantity)), [
+        ('BUY', float(quantity), contract.conId)]
+
+
+_EVERY_SECURITY_TYPE = pytest.mark.parametrize(
+    'sec_type', _SECURITY_TYPES, ids=[sec_type or 'no security type' for sec_type in _SECURITY_TYPES])
+#: (security type, the history that cannot be read). One pair is not here, because it is not
+#: stated: a conversion does not rest on the day's turnover - the caps exempt it and the day is not
+#: read for it (``TestACurrencyConversionOnAnUnreadableHistory``, in the other file).
+_TYPE_AND_HISTORY = [pytest.param(sec_type, unreadable, id=f'{sec_type or "no security type"}-{unreadable}')
+                     for sec_type in _SECURITY_TYPES for unreadable in ('rate', 'turnover')
+                     if (sec_type, unreadable) != ('CASH', 'turnover')]
+
+
+class TestWhateverTheOrderIsIn:
+
+    def test_no_security_type_that_a_contract_can_be_made_of_is_missing_from_the_list(self):
+        """The list is IB's, as ib_async carries it: read from the table
+        ``Contract.create`` chooses a class by, so that a type a later
+        ib_async adds is asked for here on the day it is installed."""
+        import re
+        made_of = set(re.findall(r'"([A-Z]*)":', inspect.getsource(Contract.create)))
+        assert {'STK', 'FUT', 'CRYPTO'} <= made_of, 'the table of Contract.create was not read'
+        assert made_of <= set(_SECURITY_TYPES), f'not in the list: {sorted(made_of - set(_SECURITY_TYPES))}'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    @_EVERY_SECURITY_TYPE
+    async def test_an_open_in_an_instrument_of_each_security_type_is_placed_when_the_history_can_be_read(
+            self, tmp_path, sec_type, path):
+        """The control: nothing about the type, the book or the account refuses it."""
+        place, opens = _an_open_in(sec_type, path)
+        trader = _trader(tmp_path, '')
+        try:
+            placed = await place(trader, 'an-open-on-a-readable-history')
+            assert placed.is_success(), placed.error
+            assert _sent(trader) == opens
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    @pytest.mark.parametrize('how', [_A_LOCK, 'deadline', 'store closed'])
+    @pytest.mark.parametrize('sec_type, unreadable', _TYPE_AND_HISTORY)
+    async def test_an_open_in_an_instrument_of_any_security_type_is_not_placed_on_an_unreadable_history(
+            self, tmp_path, sec_type, unreadable, how, path):
+        place, _opens = _an_open_in(sec_type, path)
+        trader = _failing_as(_trader(tmp_path, unreadable), how)
+        try:
+            for nth in (1, 2):
+                refused = await place(trader, f'open-{nth}-on-a-history-read-that-failed')
+                assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+                assert _sent(trader) == [], (
+                    f'open {nth} of the outage, in an instrument of security type {sec_type!r}, reached the broker '
+                    f'on an order history whose read failed ({how}): {_sent(trader)}')
+                assert not refused.is_success()
+        finally:
+            _close(trader)
+
+
+# ---------------------------------------------------------------------------
 # However long the outage lasts (statement 6): through the real Trader.
 #
 # The two kinds of patience the other file states for the gate, where an order
