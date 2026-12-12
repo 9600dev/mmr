@@ -1127,9 +1127,13 @@ class AccountRpc(RecordingRpc):
 # a wire that is scripted (:class:`_Wire`). What comes out is what the SDK would
 # be handed: the client's own sentences for a request that never left and for
 # one that got no reply, every class it rebuilds from a failure on the far side,
-# and its wrapper for one it does not know.
-# tests/test_sdk_direct_order_unknown.py holds the list to the client's source:
-# every `raise` of that call is the ending of some entry.
+# and its wrapper for one it does not know. (Two things under that call are not
+# the client's own here: the lock, where a call is to find the client busy, and
+# the opening and re-opening of a socket, which would dial.)
+# tests/test_sdk_direct_order_unknown.py holds the list to the client's source -
+# every `raise` of that call is the ending of some entry, but for the two that
+# refuse a call that is written wrongly - and the scripted far side to what the
+# real server sends when its handler raises.
 
 class _Wire:
     """What the real RPC client finds where its ZeroMQ socket would be, for ONE

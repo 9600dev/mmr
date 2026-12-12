@@ -41,6 +41,7 @@ last test holds ``UNANSWERED`` to the client's own source.
 from __future__ import annotations
 
 import ast
+import asyncio
 import inspect
 import json
 import textwrap
@@ -53,7 +54,7 @@ from hypothesis import strategies as st
 from ib_async import Contract
 
 from agent_surface_harness import (ANSWERS, REBUILT_BY_NAME, TRADER_READS, UNANSWERED, AccountRpc,  # noqa: F401
-                                   Holding, RecordingRpc, SentOrder, far_side, no_role_from_the_shell,
+                                   Holding, RecordingRpc, SentOrder, Unanswered, far_side, no_role_from_the_shell,
                                    nothing_leaves_the_process, run_mmr, sdk_over)
 from trader.common.reactivex import SuccessFail
 from trader.messaging import clientserver
@@ -646,3 +647,45 @@ def test_a_far_side_failure_is_rebuilt_by_the_real_client_whatever_its_words(nam
     unknown = far_side(f'Wrapped{name}', 'the event store is locked', 7).of('cancel_all')
     assert type(unknown) is clientserver.RPCError
     assert unknown.exc_type == f'Wrapped{name}' and unknown.exc_args == ('the event store is locked', 7)
+
+
+class _JournalIsLocked(Exception):
+    """A type the client has never heard of, raised by a handler."""
+
+
+@pytest.mark.parametrize('failure', [PermissionError(13, 'Permission denied'), KeyError('conId'),
+                                     _JournalIsLocked('the order journal is locked', 5)],
+                         ids=lambda failure: type(failure).__name__)
+def test_the_scripted_far_side_says_what_the_real_server_says_when_its_handler_raises(failure):
+    """``far_side(name, *arguments)`` scripts the reply of a handler that raised. That
+    reply is the real server's: its ``RPCServer._handle_request``, handed the
+    request as the real client packed it, with an endpoint that raises, sends the
+    same reply - the type's name and the exception's arguments, nothing else - and
+    the real client makes the same exception of both."""
+    @clientserver.rpcmethod
+    def place_order_simple(**order):
+        raise failure
+
+    sent: list = []
+
+    class Outbound:
+        async def send_multipart(self, frames):
+            sent.append(frames)
+
+    server = clientserver.RPCServer.__new__(clientserver.RPCServer)      # no ZeroMQ context, nothing bound
+    server.instance, server.socket = SimpleNamespace(place_order_simple=place_order_simple), Outbound()
+    scripted = far_side(type(failure).__name__, *failure.args)
+
+    def through_the_real_server(request):
+        asyncio.run(server._handle_request(b'the client', request))
+        (_, _, reply), = sent
+        return [reply]
+
+    wire = scripted.wire()
+    wire.reply, by_the_script = through_the_real_server, wire.reply
+    by_the_real_server = Unanswered(scripted.how, lambda: wire).of('place_order_simple')
+    (request,) = wire.left                               # what the real client sent, as the real server read it
+    assert clientserver.unpack(sent[0][-1]) == clientserver.unpack(by_the_script(request)[-1])
+    made_of_the_script = scripted.of('place_order_simple')
+    assert type(by_the_real_server) is type(made_of_the_script)
+    assert by_the_real_server.args == made_of_the_script.args
