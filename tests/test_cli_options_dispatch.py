@@ -225,6 +225,217 @@ def test_an_option_that_ib_does_not_know_places_no_order(capsys):
 
 
 # --------------------------------------------------------------------------
+# An order the server did not place: whichever option was typed, and however
+# the server said so
+# --------------------------------------------------------------------------
+#
+# test_a_refused_order_is_reported_as_refused types its order ONE way - a
+# call on AAPL at market - and the server refuses it in ONE way. With
+# `options sell` printing a refused PUT as a success it passed, and so did
+# every other test of this file. Here: each of the four CASES (two puts, two
+# calls; two at a limit, two at market; two expiries; four strikes and
+# sizes) under three underlyings, and every way the order RPC has of saying
+# that the order was not placed.
+
+# The underlying as typed -> the conId of the contract IB answers the option with.
+UNDERLYINGS_TYPED = {'aapl': 4242, 'spy': 777, 'BRK B': 31337}
+
+
+def _answered_by_ib(typed):
+    return [_option_row(con_id=UNDERLYINGS_TYPED[typed], symbol=typed.upper())]
+
+
+_GATE = 'risk gate rejected: position concentration too high'
+_FILTER = 'trading filter: orders in OPT are denied'
+_UNKNOWN = 'UNKNOWN: broker acknowledgement timed out; reconcile before retrying'
+_NO_PRICE = 'no usable price to value the order'
+
+
+def _raised(error):
+    """The failure the order RPC builds from an exception placement raised."""
+    return SuccessFail.fail(error=str(error), exception=error)
+
+
+# name -> (the server's answer, built afresh for each order; the words of it the operator has to read).
+# `no reason given` is what the order RPC answers when placement ended without a result
+# (trader_service_api.py: `return result if result else SuccessFail.fail()`); `raised without text` is
+# the answer built from an exception that has no text - `error` is '' and only the exception says
+# anything; `an empty reason` is '' and nothing else.
+NOT_PLACED = {
+    'refused': (lambda: SuccessFail.fail(error=_GATE), _GATE),
+    'refused, nothing was sent': (lambda: SuccessFail.never_sent(error=_FILTER), _FILTER),
+    'unknown': (lambda: SuccessFail.fail(error=_UNKNOWN), _UNKNOWN),
+    'raised': (lambda: _raised(ValueError(_NO_PRICE)), _NO_PRICE),
+    'raised without text': (lambda: _raised(TimeoutError()), ''),
+    'no reason given': (lambda: SuccessFail.fail(), ''),
+    'an empty reason': (lambda: SuccessFail.fail(error=''), ''),
+}
+
+
+def _everything_printed(capsys):
+    return [json.loads(line) for line in capsys.readouterr().out.strip().splitlines() if line.strip()]
+
+
+def _run_without_json(sdk, capsys, *words):
+    """The command as an operator at the prompt types it. Returns the text it
+    prints, on one line (the console wraps long lines)."""
+    args = mmr_cli.build_parser().parse_args(list(words))
+    assert mmr_cli.dispatch(sdk, args) is True
+    return ' '.join(capsys.readouterr().out.split())
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('answer', list(NOT_PLACED))
+@pytest.mark.parametrize('words, expiry, strike, right, quantity, limit, market', CASES)
+@pytest.mark.parametrize('typed', list(UNDERLYINGS_TYPED))
+def test_an_order_the_server_did_not_place_is_printed_as_a_failure_whichever_option_was_typed(
+        typed, words, expiry, strike, right, quantity, limit, market, answer, side, action, capsys):
+    """The operator reads `success` and believes a position is open - or
+    closed - that is not. That is as wrong for a put as for a call, at a
+    limit as at market, and for a failure the server gave no reason for as
+    for one it worded."""
+    reply, said_by_the_server = NOT_PLACED[answer]
+    desk = OptionDesk(_answered_by_ib(typed), reply=reply())
+
+    _run(sdk_over(desk), 'options', side, typed, *words)
+
+    assert len(desk.orders) == 1, 'the case: the order was handed over, and it is the server that said no'
+    order = desk.orders[0]
+    assert (order['action'], order['quantity'], order['limit_price'], order['market_order']) == (
+        action, quantity, limit, market)
+    assert (order['contract'].conId, order['contract'].strike, order['contract'].right) == (
+        UNDERLYINGS_TYPED[typed], strike, right)
+    printed = _everything_printed(capsys)
+    assert printed, 'nothing was printed for an order the server did not place'
+    assert not any(document.get('success') is not False for document in printed), (
+        f'{side} {typed} {" ".join(words)}: the server answered {answer!r} and the operator reads a success')
+    said = printed[-1]
+    assert (said.get('action'), said.get('symbol')) == (action, f'{typed.upper()} {expiry} {strike}{right}'), (
+        'what is printed is not the answer to this order')
+    assert said_by_the_server in str(said.get('error')), 'the operator is not told why, in the words the server gave'
+    assert mmr_cli._exit_code == 1, 'the command says the order failed and exits as if it had not'
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_an_option_that_ib_does_not_know_reads_as_a_failure_for_either_command(side, capsys):
+    """test_an_option_that_ib_does_not_know_places_no_order types `options
+    sell` of a call; this is a put, and both commands."""
+    desk = OptionDesk([])
+
+    _run(sdk_over(desk), 'options', side, 'spy', '-e', '2026-06-19', '-s', '520.5', '-r', 'P', '-q', '7',
+         '--limit', '1.15')
+
+    assert desk.orders == []
+    printed = _everything_printed(capsys)
+    assert printed and not any(document.get('success') is not False for document in printed)
+    assert 'Could not resolve option contract' in str(printed[-1].get('message'))
+    assert mmr_cli._exit_code == 1
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('answer', ['refused', 'no reason given'])
+def test_an_order_typed_with_a_relative_expiry_and_not_placed_is_printed_as_a_failure(side, action, answer, capsys):
+    """`-e 3m` is resolved to a listed date first; the refusal that follows
+    is the refusal of the order for THAT date, and reads as one."""
+    reply, said_by_the_server = NOT_PLACED[answer]
+    desk = OptionDesk(_answered_by_ib('spy'), reply=reply())
+    sdk = sdk_over(desk)
+    sdk.options_expirations = lambda symbol: ['2027-01-15']        # one date listed: the closest to any target
+
+    _run(sdk, 'options', side, 'spy', '-e', '3m', '-s', '520.5', '-r', 'P', '-q', '7', '--limit', '1.15')
+
+    assert len(desk.orders) == 1
+    order = desk.orders[0]
+    assert (order['action'], order['quantity'], order['limit_price']) == (action, 7.0, 1.15)
+    assert order['contract'].lastTradeDateOrContractMonth == '20270115'
+    printed = _everything_printed(capsys)
+    assert printed and not any(document.get('success') is not False for document in printed)
+    assert (printed[-1].get('action'), printed[-1].get('symbol')) == (action, 'SPY 2027-01-15 520.5P')
+    assert said_by_the_server in str(printed[-1].get('error'))
+    assert mmr_cli._exit_code == 1
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('answer', ['refused', 'unknown', 'no reason given'])
+@pytest.mark.parametrize('typed, case', [('spy', CASES[0]), ('aapl', CASES[1]), ('BRK B', CASES[2])],
+                         ids=['a put at a limit', 'a call at market', 'a call on a class share at a limit'])
+def test_without_json_an_order_the_server_did_not_place_reads_as_failed(typed, case, answer, side, action, capsys):
+    """Every other example of this file reads the JSON document. The text an
+    operator at the prompt reads is printed by another branch; it must say
+    `failed`, never `success`, and give the server's words when there are
+    any."""
+    words, expiry, strike, right = case[:4]
+    reply, said_by_the_server = NOT_PLACED[answer]
+    desk = OptionDesk(_answered_by_ib(typed), reply=reply())
+
+    text = _run_without_json(sdk_over(desk), capsys, 'options', side, typed, *words)
+
+    assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
+    assert f'{action} {typed.upper()} {expiry} {strike}{right}: failed' in text
+    assert 'success' not in text
+    assert said_by_the_server in text
+    assert mmr_cli._exit_code == 1
+
+
+_WITHDRAWN = 'cancelled working TRAIL SELL 2 at 10% (order 57): exits may not exceed the position'
+
+
+def _placed(typed, action, quantity, limit, market):
+    """The server's answer to an order it placed beside a working trailing
+    stop: the order, as the broker has it, and the exit it withdrew."""
+    price = {'orderType': 'MKT'} if market else {'orderType': 'LMT', 'lmtPrice': limit}
+    reply = SuccessFail.success(obj=Trade(Contract(conId=UNDERLYINGS_TYPED[typed]),
+                                          Order(orderId=20877, action=action, totalQuantity=quantity, **price),
+                                          OrderStatus(orderId=20877, status='PreSubmitted')))
+    reply.warnings = [_WITHDRAWN]
+    return reply
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('words, expiry, strike, right, quantity, limit, market', CASES)
+@pytest.mark.parametrize('typed', list(UNDERLYINGS_TYPED))
+def test_what_the_server_says_about_a_placed_order_is_printed_whichever_option_was_typed(
+        typed, words, expiry, strike, right, quantity, limit, market, side, action, capsys):
+    """The other half: for an order that WAS placed, the order id, the
+    broker's status and the working exit the order replaced are the server's
+    - for a call as for a put, at market as at a limit. (The example above
+    that reads them types one option: a put at a limit.)"""
+    desk = OptionDesk(_answered_by_ib(typed), reply=_placed(typed, action, quantity, limit, market))
+
+    _run(sdk_over(desk), 'options', side, typed, *words)
+
+    assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
+    printed = _everything_printed(capsys)
+    assert len(printed) == 1, 'one order, one document'
+    said = printed[0]
+    assert said.get('success') is True and said.get('action') == action
+    assert said.get('symbol') == f'{typed.upper()} {expiry} {strike}{right}'
+    assert (said.get('orderId'), said.get('status')) == (20877, 'PreSubmitted')
+    assert said.get('replaced') == [_WITHDRAWN]
+    assert mmr_cli._exit_code == 0
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('typed, case', [('spy', CASES[0]), ('aapl', CASES[1])],
+                         ids=['a put at a limit', 'a call at market'])
+def test_without_json_a_placed_order_reads_as_placed_with_its_id_and_the_exit_it_replaced(
+        typed, case, side, action, capsys):
+    """The text view of the same answer: `success`, the order id and status
+    the server gave, and the line that says which stop is gone."""
+    words, expiry, strike, right, quantity, limit, market = case
+    desk = OptionDesk(_answered_by_ib(typed), reply=_placed(typed, action, quantity, limit, market))
+
+    text = _run_without_json(sdk_over(desk), capsys, 'options', side, typed, *words)
+
+    assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
+    assert f'{action} {typed.upper()} {expiry} {strike}{right}: success' in text
+    assert 'failed' not in text
+    assert '20877' in text and 'PreSubmitted' in text
+    assert f'replaced: {_WITHDRAWN}' in text
+    assert mmr_cli._exit_code == 0
+
+
+# --------------------------------------------------------------------------
 # A limit typed together with --market (owner decision 22)
 # --------------------------------------------------------------------------
 
