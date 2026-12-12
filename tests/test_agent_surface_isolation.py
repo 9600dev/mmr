@@ -50,6 +50,8 @@ import _posixsubprocess
 import ast
 import asyncio
 import concurrent.futures
+import hashlib
+import logging
 import multiprocessing
 import multiprocessing.forkserver
 import multiprocessing.process
@@ -889,6 +891,39 @@ def test_the_autouse_fixture_ends_the_session_after_a_multiprocessing_attempt_as
     assert stop.value.returncode == 1 and 'multiprocessing.Process.start: ' in stop.value.msg
     assert session.shouldfail == stop.value.msg
     assert underneath.reached == [] and not harness.is_sealed()
+
+
+def test_the_one_place_production_code_starts_a_child_is_stopped_although_it_catches_everything(
+        underneath, tmp_path, monkeypatch):
+    """trader/strategy/callback_worker.py is the one place in the code under test
+    that starts a child of multiprocessing, and it does so on the spawn start
+    method: from a supervisor thread of its own, which catches whatever comes out.
+    The real worker, asked to get ready inside a seal: no child; the attempt is
+    kept although the worker swallowed the refusal in its own thread; and what was
+    to run is the worker's child."""
+    from trader.objects import BarSize
+    from trader.strategy.callback_worker import CallbackWorkerError, StrategyCallbackWorker
+    from trader.trading.strategy import StrategyContext
+
+    monkeypatch.setattr(container_module, 'MMR_CONFIG_DIR', tmp_path / 'config')
+    source = tmp_path / 'orb_wds.py'
+    source.write_text('from trader.trading.strategy import Strategy\n\n\nclass OrbWds(Strategy):\n    pass\n')
+    context = StrategyContext(
+        name='orb_wds', bar_size=BarSize.Mins1, conids=[500001], universe=None, historical_days_prior=0,
+        paper_only=True, storage=SimpleNamespace(duckdb_path=str(tmp_path / 'history.duckdb')),
+        universe_accessor=None, logger=logging.getLogger('wp29-worker'), params={},
+        deployment_generation='generation-7')
+    worker = StrategyCallbackWorker(str(source), hashlib.sha256(source.read_bytes()).hexdigest(), 'OrbWds', context)
+    try:
+        with sealed() as attempts:
+            ended = _ends_in(worker.wait_ready)
+    finally:
+        worker.stop()
+    assert isinstance(ended, CallbackWorkerError) and 'LeftTheProcess' in str(ended), f'it ended in {ended!r}'
+    assert len(attempts) == 1, attempts
+    assert attempts[0].startswith('multiprocessing.Process.start: SpawnProcess ')
+    assert 'to run trader.strategy.callback_worker._child_main' in attempts[0]
+    assert underneath.reached == [] and worker.pid is None
 
 
 def test_what_is_reported_of_a_multiprocessing_attempt_is_never_what_the_child_was_to_be_handed(underneath):
