@@ -22,6 +22,7 @@ carries the same numeric order id as one of ours.
 """
 import ast
 import asyncio
+import contextlib
 import datetime as dt
 import pathlib
 import threading
@@ -688,6 +689,60 @@ async def test_a_position_the_last_read_no_longer_listed_is_not_held_again_when_
 
         gateway.drop()                                      # a second outage; nothing happens at the broker
         assert holdings(trader) == {(ACCOUNT, 'BBB'): -40.0}
+
+
+# A fetch of ib_async's startup sync, and the request of setup_subscriptions
+# that shares its key in ib_async's registry (the name the gateway knows it by).
+OWN_REQUEST_AFTER = {'positions': 'positions', 'openOrders': 'allOpenOrders', 'completedOrders': 'completedOrders'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('startup_fetch', list(OWN_REQUEST_AFTER))
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP-07-2: a startup fetch ib_async gave up on is never withdrawn, so ib_async takes the answer to MMR\'s '
+    'own next request of that key for the abandoned fetch\'s and discards it - the positions read and the open '
+    'orders read wait out 30 s and fail setup_subscriptions, the replay waits out 5 s and fails, although the '
+    'broker answered each of them'))
+async def test_mmr_s_own_request_is_answered_although_the_startup_fetch_of_its_kind_never_was(
+        tmp_path, monkeypatch, startup_fetch):
+    """The gateway drops ONE request of ib_async's startup sync (it never
+    answers it; ib_async gives up after its timeout and connects anyway).
+    setup_subscriptions then asks for the same thing itself - the replay's
+    completed orders, MMR's own positions read, the open orders the book is
+    primed with - and the gateway answers at once.
+
+    ib_async keeps expecting the answer it gave up on for a minute, and takes
+    the next answer of that key for it. MMR withdraws every request it
+    abandons ITSELF for exactly this reason (ib_compat.forget_unanswered);
+    nobody withdraws the ones the startup sync abandoned. So the answer MMR
+    asked for is thrown away, and its request waits out its own bound.
+
+    No clock decides here: once the gateway has answered, the rest of
+    setup_subscriptions needs a handful of turns of the event loop, and is
+    given five hundred. (Were the bound to run out in that time, the request
+    would have failed - which is not "answered" either.)"""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        script_book(gateway)
+        with monkeypatch.context() as impatient:
+            shorten_startup_sync(impatient, 1.0)
+            gateway.lose(startup_fetch, times=1)            # one startup fetch: never answered
+            await trader.client.connect_async()
+        own, answered = OWN_REQUEST_AFTER[startup_fetch], []
+        control(gateway.count(startup_fetch) == 1 and (own == startup_fetch or gateway.count(own) == 0),
+                'the startup sync asked once, and MMR has not asked yet')
+        gateway.then(own, lambda: answered.append(own))
+        connecting = asyncio.create_task(trader.connected_event())
+        try:
+            await until(lambda: answered, f'the gateway to answer MMR\'s own {own} request')
+            for _turn in range(500):
+                await asyncio.sleep(0)
+            set_up = connecting.done() and connecting.exception() is None and trader._execution_history_ready
+            assert set_up, f'the gateway answered MMR\'s {own} request, and MMR did not take the answer'
+        finally:
+            connecting.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await connecting
 
 
 # ---------------------------------------------------------------------------------------------
