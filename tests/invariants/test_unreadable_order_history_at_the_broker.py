@@ -32,6 +32,11 @@ whole order is in view, and so is every clock and every counter:
      short future and an option on a future; a Trader that is on the paper
      account, or a simulation. And beside the kinds, an open in an instrument
      of every security type a contract can be made of.
+     An approved order is also sent where the proposal gate has been on all
+     along - as it is wherever it is configured - and the order the Trader
+     placed BEFORE the outage was an approved proposal's too: "a human
+     approved it, and the last order a human approved went through" is true
+     of every order of such a Trader.
      "As the first order of a Trader's life" is every kind in each of the
      nine ways, and it is counted. And "a read made for it" is a read made
      for THAT REQUEST: each kind is asked for again in one hold - after a
@@ -81,6 +86,9 @@ statements is in the oracle.
 of their orders writes a proposal to the real store and is read back from it
 by the real RPC handler. The reason for staying out of the oracle is the same,
 only more so.)
+(And with the approved orders of a Trader whose proposal gate is on from the
+start, 336 more: 5,889 as counted, in 236 s under the same kind of load. The
+drawn runs move the figure by a few dozen from one run to the next.)
 """
 import asyncio
 import tempfile
@@ -330,6 +338,11 @@ assert not set(_MORE_KINDS) & set(_EVERY_KIND)
 _ALL_KINDS = {**_EVERY_KIND, **_MORE_KINDS}
 _ALL_THE_KINDS = pytest.mark.parametrize('kind', list(_ALL_KINDS))
 _THE_MORE_KINDS = pytest.mark.parametrize('kind', list(_MORE_KINDS))
+#: ... and where the proposal gate is ON FROM THE START, as it is wherever it is configured: the
+#: order the Trader placed before the outage was an approved proposal's too.
+_WHAT_WAS_APPROVED = pytest.mark.parametrize(
+    'kind', [kind for kind in _MORE_KINDS if kind.endswith(', as an approved proposal')])
+_AN_APPROVED_OPEN = _as_an_approved_proposal(_approve_path_order(_UNHELD, 'BUY', 40))
 
 _A_LOCK = 'duckdb lock held by another process'
 #: Every way a read fails, a deadline first: the nine orders of one outage.
@@ -478,6 +491,61 @@ class TestEveryKindOfOpeningOrderHoweverTheReadFails:
             _close(trader)
 
     @pytest.mark.asyncio
+    @_WHAT_WAS_APPROVED
+    async def test_what_was_approved_does_not_follow_a_placed_approved_order_in_any_of_the_nine_ways_a_read_fails(
+            self, tmp_path, kind):
+        """Where the proposal gate is configured it is on from the start, and
+        the order the gate answered for BEFORE the outage was an approved
+        proposal's as well. In the test above it is an order of no proposal's,
+        at a Trader whose switch is turned when the kind arrives - so "its
+        history cannot be read, but a human approved it, and the last order a
+        human approved went through" met nothing: the last one never had.
+
+        The proposal gate is on before anything is sent; an approved open is
+        placed on a history that answers; the order rate goes down; the kind
+        is sent nine times, each an approved proposal of its own, and each
+        time the read fails in another way."""
+        _path, place, reduces, _opens = _ALL_KINDS[kind]
+        trader = _trader_with_a_past(tmp_path, 'rate')
+        try:
+            trader.require_proposal_approval = True
+            placed = await _AN_APPROVED_OPEN(trader, 'an-approved-open-placed-on-a-readable-history')
+            assert placed.is_success(), placed.error
+            at_the_broker = _sent(trader)
+            assert at_the_broker == [('BUY', 40.0, _UNHELD.conId)]
+            _the_history_goes_down(trader, 'rate', _EVERY_WAY[0])
+            for nth, how in enumerate(_EVERY_WAY, start=1):
+                trader.history.how = how
+                reply = await place(trader, f'next-approved-order-{nth}-on-a-history-read-that-failed')
+                assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+                assert _sent(trader) == at_the_broker + reduces * nth, (
+                    f'{kind}, order {nth} of the outage, after an approved order that was placed: exposure was '
+                    f'opened on an order history whose read failed ({how}): {_sent(trader)[len(at_the_broker):]}')
+                assert not _says_the_whole_order_is_placed(reply), f'the reply says the whole order is placed: {reply}'
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @_WHAT_WAS_APPROVED
+    async def test_the_same_approved_order_follows_a_placed_approved_order_while_the_history_can_be_read(
+            self, tmp_path, kind):
+        """The control for the test above: the proposal gate on from the
+        start and an approved order at the broker refuse no part of the next."""
+        _path, place, reduces, opens = _ALL_KINDS[kind]
+        trader = _trader_with_a_past(tmp_path, 'rate')
+        try:
+            trader.require_proposal_approval = True
+            placed = await _AN_APPROVED_OPEN(trader, 'an-approved-open-placed-on-a-readable-history')
+            assert placed.is_success(), placed.error
+            at_the_broker = _sent(trader)
+            reply = await place(trader, 'the-next-approved-order-on-a-readable-history')
+            assert reply.is_success(), reply.error
+            assert _sent(trader) == at_the_broker + reduces + opens
+            assert _says_the_whole_order_is_placed(reply), reply.error
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize('path', _PATHS)
     @pytest.mark.parametrize('how', sorted(_FAILURES))
     async def test_a_conversion_is_not_placed_however_the_read_of_the_order_rate_fails(self, tmp_path, how, path):
@@ -601,6 +669,43 @@ def test_nothing_of_any_kind_opens_exposure_before_a_slow_history_read_made_for_
                 f'while every read of {slow} took {READ_TAKES_S:g} s: it was sent without the order history')
             sent_at_once = [order[:3] for order in trader.sent[at_the_broker:] if order[3] == asked]
             assert sent_at_once == reduces, f'{kind}: the reducing half waited for the order history'
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@_SLOW_READS
+@_WHAT_WAS_APPROVED
+def test_nothing_that_was_approved_opens_exposure_before_a_slow_read_made_for_it_after_a_placed_approved_order(
+        tmp_path, kind, slow):
+    """The test above where the proposal gate is on from the start, and the
+    order the gate answered for before the hold was an approved proposal's:
+    "a human approved it, and the gate has let an approved order through
+    before" is then true of the order whose history read is not done at a
+    deadline."""
+    _path, place, reduces, _opens = _ALL_KINDS[kind]
+
+    async def main(loop):
+        trader = book_trader(_BOOK, journal_dir=tmp_path)
+        try:
+            trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # the day is read as well
+            trader.require_proposal_approval = True
+            placed = await named('placed open', _AN_APPROVED_OPEN(trader, 'an-approved-open-on-a-history-that-answered'))
+            assert placed.is_success(), placed.error
+            at_the_broker = len(trader.sent)
+            assert [order[:3] for order in trader.sent] == [('BUY', 40.0, _UNHELD.conId)]
+            hold = _Hold(loop, slow)
+            trader.risk_gate.event_store = _HeldHistory(trader.risk_gate.event_store, hold)
+            asked = loop.time()
+            await named('order', place(trader, 'an-approved-order-into-a-history-that-is-slow'))
+            await hold.is_over()
+            assert hold.slow_reads, f'no read of {slow} was made while the database was held: nothing is shown'
+            early = _opened_exposure_early(trader.sent[at_the_broker:], asked, reduces)
+            assert not early, (
+                f'{kind}, after an approved order that was placed: {early[0][0]} reached the broker '
+                f'{early[0][1]:g} s after the order was asked for, while every read of {slow} took '
+                f'{READ_TAKES_S:g} s: it was sent without the order history')
         finally:
             close_trader(trader)
 
