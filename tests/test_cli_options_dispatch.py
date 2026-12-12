@@ -18,6 +18,7 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+from ib_async import Contract, Order, OrderStatus, Trade
 
 from non_stock_harness import OptionDesk, definition, sdk_over
 from trader import mmr_cli
@@ -156,13 +157,63 @@ def test_the_order_that_reaches_the_server_is_the_one_typed(
     assert said['symbol'] == f'AAPL {expiry} {strike}{right}'
 
 
-def test_a_refused_order_is_reported_as_refused(capsys):
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+def test_a_refused_order_is_reported_as_refused(side, action, capsys):
+    """Both commands. With `options buy` alone here, `sell_option` could
+    report every refused sale as a success and nothing failed."""
     desk = OptionDesk([_option_row()], reply=SuccessFail.fail(error='risk gate rejected: position concentration too high'))
-    _run(sdk_over(desk), 'options', 'buy', 'AAPL', '-e', '2026-03-20', '-s', '250', '-r', 'C', '-q', '50', '--market')
+    _run(sdk_over(desk), 'options', side, 'AAPL', '-e', '2026-03-20', '-s', '250', '-r', 'C', '-q', '50', '--market')
+    order, = desk.orders                        # the case: the order was handed over, and it is the server that said no
+    assert order['action'] == action
     said = _printed(capsys)
     assert said['success'] is False
-    assert said['action'] == 'BUY'
+    assert said['action'] == action
     assert 'position concentration too high' in said['error']
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+def test_what_the_server_says_about_a_placed_order_is_what_the_operator_reads(side, action, capsys):
+    """An order placed beside a working stop replaces the stop: the server
+    says which order it withdrew, and the operator has to read it - the
+    position is no longer protected. The order id and the broker's status are
+    the ones the server answered with."""
+    withdrawn = 'cancelled working STP SELL 3 @ 2.15 (order 41): exits may not exceed the position'
+    placed = Trade(Contract(conId=4242), Order(orderId=7741, action=action, totalQuantity=3, orderType='LMT',
+                                               lmtPrice=2.5),
+                   OrderStatus(orderId=7741, status='Submitted'))
+    reply = SuccessFail.success(obj=placed)
+    reply.warnings = [withdrawn]
+    desk = OptionDesk([_option_row(con_id=4242)], reply=reply)
+
+    _run(sdk_over(desk), 'options', side, 'aapl', '-e', '2026-03-20', '-s', '250', '-r', 'P', '-q', '3', '--limit', '2.5')
+
+    said = _printed(capsys)
+    assert said['success'] is True and said['action'] == action
+    assert (said['orderId'], said['status']) == (7741, 'Submitted')
+    assert said['replaced'] == [withdrawn]
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('lost', [TimeoutError('RPC place_order_simple timed out after 30s'),
+                                  ConnectionError('connection reset')], ids=['timeout', 'connection'])
+def test_an_order_whose_reply_never_arrived_is_not_printed_as_a_success(side, lost, capsys):
+    """The order left and nothing came back. Today the SDK lets the exception
+    out and the command prints it as a failure; with BUG-73 fixed the answer
+    is UNKNOWN under an intent id. Either way the operator reads a failure
+    that names what was lost - never `success`."""
+
+    class _NoReply(OptionDesk):
+        def place_order_simple(self, *args, **kwargs):
+            super().place_order_simple(*args, **kwargs)
+            raise lost
+
+    desk = _NoReply([_option_row()])
+    _run(sdk_over(desk), 'options', side, 'AAPL', '-e', '2026-03-20', '-s', '250', '-r', 'C', '-q', '1', '--market')
+
+    assert len(desk.orders) == 1                # the case: the order did leave
+    printed = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines() if line.strip()]
+    assert printed and not any(document.get('success') is not False for document in printed)
+    assert str(lost) in json.dumps(printed[-1])
 
 
 def test_an_option_that_ib_does_not_know_places_no_order(capsys):
