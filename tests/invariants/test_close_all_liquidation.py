@@ -461,6 +461,13 @@ _EVERY_KIND = {
     'placed, and the trade came back': lambda: SuccessFail.success(
         obj=SimpleNamespace(order=SimpleNamespace(orderId=1090))),
 }
+# (The harness's table has since grown beyond its five kinds, by the same verdicts
+# carrying what an answer can carry besides its words: the trade, the working
+# exits the placement replaced, the exception the server had. A second attempt
+# keyed on any of those passed everything here. They come in through ``**ANSWERS``
+# and are walked and drawn with the rest - the two rows written out above among
+# them, under names of their own. The last test of the class below says which
+# fields the walk covers.)
 
 # And, drawn: a failure in ANY words, under each prefix the server uses or none,
 # said to have sent nothing or not. A second attempt keyed on the words of a
@@ -528,6 +535,19 @@ class TestAnAnswerIsFinal:
         result = _liquidate(rpc, '--yes')
         _each_close_once_and_nothing_else(rpc, _READABLE)
         assert result.returncode == 0
+
+    def test_the_kinds_that_are_walked_vary_everything_an_answer_carries(self):
+        """So that "whatever it is answered with" is not five wordings: among the
+        kinds walked above there is a success and a failure; an answer with words
+        and one without; one that says nothing was sent; one that carries the
+        trade, one the working exits it replaced, one the exception the server
+        had, one the outcome of each half of the order."""
+        answers = [make() for make in _EVERY_KIND.values()]
+        assert {answer.is_success() for answer in answers} == {True, False}
+        assert any(answer.error for answer in answers) and any(
+            not answer.is_success() and not answer.error for answer in answers)
+        for carried in ('not_submitted', 'obj', 'warnings', 'exception', 'execution_outcome'):
+            assert any(getattr(answer, carried, None) for answer in answers), f'no kind carries {carried}'
 
 
 class TestPinnedRegressions:
