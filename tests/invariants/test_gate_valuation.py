@@ -341,6 +341,23 @@ def _cap_case(draw):
 @example(path='proposal', case=('stock', 'SELL', 100, 100, [], 9.9, 10.1, 1.4, None, 0.8))
 @example(path='proposal', case=('stock', 'BUY', 0, 60, [('BUY', 100, 'ours', 'this', 'Submitted')],
                                 9.9, 10.1, 1.4, 9.0, 0.97))
+# A BUY of exactly the position's OWN SIZE onto a long. The SELL above (100
+# onto a short of 100) had no BUY beside it, and `_cap_case` draws the two
+# sizes independently of each other. With "a BUY of exactly the position's
+# size is its close" - the direction forgotten - in the exit classifier that
+# every gate asks, an order that doubles a long goes out past this cap, and
+# nothing pinned here or in the tests around this file told that from the
+# unchanged code (second follow-up, 2026-12-12). The tier lines of property 5
+# notice it only while the tier is switched on, and it is off unless
+# configured; the cap is the gate that is always there. Over the cap, at the
+# market and at a limit:
+@example(path='direct', case=('stock', 'BUY', 100, 100, [], 9.9, 10.1, 1.4, None, 0.8))
+@example(path='proposal', case=('stock', 'BUY', 100, 100, [], 9.9, 10.1, 1.4, None, 0.8))
+@example(path='direct', case=('option', 'BUY', 15, 15, [], 4.9, 5.1, 1.4, 5.0, 0.97))
+@example(path='proposal', case=('option', 'BUY', 15, 15, [], 4.9, 5.1, 1.4, 5.0, 0.97))
+#   ... and one that fits is placed, the BUY and the SELL
+@example(path='direct', case=('stock', 'BUY', 100, 100, [], 9.9, 10.1, 1.4, None, 1.03))
+@example(path='proposal', case=('stock', 'SELL', 100, 100, [], 9.9, 10.1, 1.4, None, 1.25))
 def test_an_order_is_placed_only_if_the_position_it_leaves_fits_the_cap(path, case):
     """PROPERTY 4. The account is sized so that the position the order leaves
     - what is held on its side, what is working on its side, and the order,
