@@ -236,6 +236,13 @@ def test_the_caller_is_told_what_the_server_answered(method, kind, reason, displ
     if kind == UNKNOWN:
         assert not told.not_submitted, (
             'the server could not say what became of the order, and the caller is told that nothing was sent')
+    # For EVERY kind, not only the two above: a failure the server did not
+    # mark - whatever its error says - is not provably unsent, and an order
+    # that was placed was sent.
+    assert bool(told.not_submitted) is (kind == REFUSED_NOTHING_SENT), (
+        f'the server answered {kind!r} and the caller was told '
+        f'{"that nothing was sent" if told.not_submitted else "nothing of whether anything was sent"}: '
+        '"nothing was sent" is the mark the server sets, never a reading of the error')
 
 
 class _NoReply(OptionDesk):
