@@ -317,3 +317,20 @@ class TestPinnedRegressions:
                               SentOrder(4036812, 'BHP', 'BUY', 340.0, True, None)]
         assert rpc.more_than_reads == ['cancel_all', 'place_order_simple', 'place_order_simple']
         assert result.returncode == 1
+
+    def test_a_cancel_all_that_times_out_is_not_asked_for_a_second_time(self):
+        """The first call of the liquidation, on the same book. A cancel-all that was
+        not answered may still arrive; one that is asked for AGAIN can arrive after
+        the closes have gone out, and cancel them. It was asked for once - and
+        whatever went out after it (nothing, today: the finding at the top) is
+        closing orders, each once."""
+        book = [Holding('WDS', 500001, 7.5, currency='AUD', exchange='ASX', primary='ASX', price=24.1, daily_pnl=6.0),
+                Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', price=41.6,
+                        daily_pnl=-9.0)]
+        rpc = AccountRpc(book, cancel_all=_never_answers(TimeoutError(
+            'RPC cancel_all timed out after 30s; outcome UNKNOWN')))
+        result = _liquidate(rpc, '--yes')
+        assert rpc.more_than_reads.count('cancel_all') == 1 and _cancelled_before_any_close(rpc)
+        assert set(rpc.orders) <= set(_closes(book)) and len(set(rpc.orders)) == len(rpc.orders)
+        assert sorted(rpc.more_than_reads) == ['cancel_all'] + ['place_order_simple'] * len(rpc.orders)
+        assert result.returncode == 1
