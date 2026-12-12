@@ -709,7 +709,7 @@ class NotInAnyList(Exception):
 # wire) - 10197, this login's market data is with another session; 354 and 10089, no subscription for the venue,
 # which is the venue with delayed data only; 200, a contract IBKR does not know. Below IBAIORx: the socket is
 # down, and ib_async says so before anything is written. And anything else: the direct path takes every Exception
-# alike, so the last row is one that no code names.
+# alike, so the last row is one that no code names, and the statement after this one draws the failure.
 NO_ANSWER = [
     pytest.param(TimeoutError, 'No market data received for the instrument within 17.0s', id='not-answered'),
     pytest.param(Exception, 'reqId: 77, errorCode: 10197, errorString: No market data during competing live session',
@@ -765,6 +765,63 @@ def test_an_order_by_amount_whose_snapshot_request_fails_is_not_sent(instrument,
     real = _real_prices(fields, A_BOOK)
     assert len(placed) == 1 and any(0 < placed[0] * price * per_share <= amount for price in real), (
         f'{amount:,.0f} of {instrument} ({order_type} {side}) on a real quote became {placed}: {refusal}')
+
+
+# ... and whatever the failure is. A list holds the failures somebody thought of, and a rule that turns on what
+# failed - this error code, that class of exception - is right for each of them and wrong for the next one. Drawn:
+# IB's answer to the request with any error code and any text, as IBAIORx raises it; and an exception of any of
+# these classes - the ones in the list, their relatives, the ones a programming error raises, one that nothing
+# knows - with any message.
+ANOTHER_EXCEPTION = {kind.__name__: kind for kind in (
+    TimeoutError, ConnectionError, ConnectionResetError, BrokenPipeError, OSError, EOFError, RuntimeError,
+    NotImplementedError, ValueError, LookupError, KeyError, IndexError, AttributeError, TypeError, ArithmeticError,
+    ZeroDivisionError, AssertionError, asyncio.InvalidStateError, Exception, NotInAnyList)}
+
+
+@settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(instrument=st.sampled_from(sorted(INSTRUMENTS) + [PAIR]), side=st.sampled_from(['BUY', 'SELL']),
+       order_type=st.sampled_from(['LIMIT', 'MARKET']), ib_error=st.none() | st.integers(1, 20_000),
+       kind=st.sampled_from(sorted(ANOTHER_EXCEPTION)), said=st.text(max_size=40))
+# An exception that says nothing at all. An IB error that no row above names - 10090, part of the data is not
+# subscribed - and one with a code IBKR has not used. And what a programming error under the request raises.
+@example(instrument='a stock', side='BUY', order_type='LIMIT', ib_error=None, kind='Exception', said='')
+@example(instrument=PAIR, side='SELL', order_type='LIMIT', ib_error=10_090, kind='Exception',
+         said='Part of requested market data is not subscribed.')
+@example(instrument='an option x100', side='BUY', order_type='LIMIT', ib_error=19_999, kind='Exception', said='')
+@example(instrument='a yen stock', side='SELL', order_type='LIMIT', ib_error=None, kind='AttributeError',
+         said="'NoneType' object has no attribute 'reqMktData'")
+@example(instrument='a stock', side='SELL', order_type='MARKET', ib_error=None, kind='InvalidStateError',
+         said='invalid state')
+def test_an_order_by_amount_is_not_sent_whatever_made_its_snapshot_request_fail(
+        instrument, side, order_type, ib_error, kind, said):
+    """The statement above for a failure that is drawn: nothing reaches the
+    broker, nothing is on record, and the caller is told."""
+    failure = (ANOTHER_EXCEPTION[kind](said) if ib_error is None
+               else Exception(IBAIORxError(77, ib_error, said, None)))
+
+    async def main():
+        trader, contract, _, unit, _ = _world(instrument, A_BOOK, nav=BIG_NAV)
+
+        async def no_snapshot(asked, delayed=False):
+            raise failure
+
+        neighbour, _ = trader.client.ib.tickers()
+        trader.client.get_snapshot = no_snapshot
+        trader.client.ib.tickers = lambda: [neighbour]           # the instrument has no quote anywhere
+        try:
+            refusal = await _send(trader, contract, 'direct', side, None, amount=SIZED_FROM[instrument],
+                                  limit=round(LOW / unit, 2) if order_type == 'LIMIT' else None)
+            submitted = [e.metadata for e in trader.event_store.events if e.event_type == EventType.ORDER_SUBMITTED]
+            return [float(t.order.totalQuantity) for t in trader.placed], refusal, submitted
+        finally:
+            trader.order_tracker.close(timeout=1)
+
+    placed, refusal, submitted = asyncio.run(main())
+    assert placed == [], (
+        f'{SIZED_FROM[instrument]:,.0f} of {instrument} became {side} {placed} ({order_type}) with no quote at all: '
+        f'the request for one failed with {failure!r} ({failure})')
+    assert submitted == [], 'nothing reached the broker and yet a submission is on record'
+    assert refusal, 'nothing was sent, and the caller was not told'
 
 
 # --------------------------------------------------------------------------- the approver tier
