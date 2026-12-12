@@ -212,6 +212,12 @@ def proper_prefixes(text: str, at_least: int = 1) -> List[str]:
     return [text[:size] for size in range(at_least, len(text)) if text[:size] == text[:size].strip()]
 
 
+def proper_suffixes(text: str, at_least: int = 1) -> List[str]:
+    """The proper suffixes of ``text`` that have ``at_least`` that many characters, shortest first, none
+    with space at its beginning: `OOGL` of GOOGL from four characters on, `PRC` and `PM PRC` of JPM PRC."""
+    return [text[-size:] for size in range(at_least, len(text)) if text[-size:] == text[-size:].strip()]
+
+
 def first_word(text: str) -> Optional[str]:
     """The first word of a ticker of several words (`BRK` of BRK B, `JPM` of JPM PRC); None for
     a ticker of one word."""
@@ -260,6 +266,139 @@ def near_pool() -> List[dict]:
     con_ids = NEAR_CONIDS + tuple(53000017 + 7919 * index for index in range(len(NEAR_TICKERS) - len(NEAR_CONIDS)))
     return [dict(con_id=con_id, symbol=symbol, **venues[index % len(venues)])
             for index, (con_id, symbol) in enumerate(zip(con_ids, NEAR_TICKERS))]
+
+
+# ---------------------------------------------------------------------------
+# Tickers with a DOT. IB writes a London ticker of fewer than three letters with
+# a dot after it, and a class share in London or Toronto with the class after
+# one: `BA.` is BAE Systems, `BT.A` BT Group, `RCI.B` the class B share of
+# Rogers Communications. The text BEFORE the dot is another instrument or none:
+# `BA` is Boeing, `RCI` is Rogers' New York listing, `BT` is nothing here. It is
+# the first word of `BRK B` over again, with a dot where the space is.
+#
+# None of them is in the near pools above, on purpose. A bare text with a dot
+# is read as `TICKER.EXCHANGE` - and one that ends in a dot is answered with the
+# ticker without it, the defect NEW-WP-27-1 names - so the generated properties,
+# which ask every name bare, would state that defect as the rule. The dotted
+# tickers have examples and sweeps of their own, which ask a dotted ticker with
+# its exchange stated (that switches the `TICKER.EXCHANGE` reading off) and
+# only its dot-free parts bare. Boeing's conId is IB's; the others are
+# illustrative.
+# ---------------------------------------------------------------------------
+
+BOEING = dict(con_id=4762, symbol='BA', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
+BAE_SYSTEMS = dict(con_id=29609134, symbol='BA.', exchange='LSE', primary='LSE', currency='GBP', valid='LSE,SMART')
+BT_GROUP = dict(con_id=46681391, symbol='BT.A', exchange='LSE', primary='LSE', currency='GBP', valid='LSE,SMART')
+ROGERS_B = dict(con_id=7001, symbol='RCI.B', exchange='SMART', primary='TSE', currency='CAD', valid='SMART,TSE')
+ROGERS_NYSE = dict(con_id=11017, symbol='RCI', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
+DOTTED = (BAE_SYSTEMS, BT_GROUP, ROGERS_B)        # a dot at the end, and a dot inside (routed directly, and via SMART)
+
+
+def before_the_dot(text: str) -> Optional[str]:
+    """The text before the first dot of a ticker that has one (`BA` of BA., `BT` of BT.A, `RCI` of
+    RCI.B); None for a ticker without a dot."""
+    return text.split('.')[0] if '.' in text else None
+
+
+def after_the_dot(text: str) -> Optional[str]:
+    """The text after the last dot of a ticker that has one inside (`A` of BT.A, `B` of RCI.B); None for
+    a ticker without a dot or with nothing after it (BA.)."""
+    return text.rsplit('.', 1)[1] or None if '.' in text else None
+
+
+def venues_of(spec: dict) -> List[str]:
+    """The exchanges a row answers on: its route and its listing venue (one entry where they are the
+    same, or where IB names no listing venue)."""
+    return list(dict.fromkeys(venue for venue in (spec['exchange'], spec['primary']) if venue))
+
+
+# Any OTHER mark. A space and a dot are the two marks in the stock tickers above; other sources write a
+# class share with a hyphen or a slash (`BF-B`, `BF/B` for IB's `BF B`). Nothing in a lookup may give
+# such a mark a meaning: the text before it is not the ticker, whichever mark it is. These tickers are
+# constructed - a class-share shape and a trailing-mark shape for each of five marks - and claim no
+# listing.
+MARKS = '-&/+_'
+MARKED_TICKERS = tuple(shape.format(mark) for mark in MARKS for shape in ('BF{}B', 'BF{}'))
+
+
+def marked_pool() -> List[dict]:
+    """``MARKED_TICKERS`` as stocks, one instrument per ticker, as row specs (conIds illustrative)."""
+    return [dict(con_id=59000041 + 6271 * index, symbol=symbol, exchange='SMART', primary='NYSE', currency='USD',
+                 valid='SMART,NYSE') for index, symbol in enumerate(MARKED_TICKERS)]
+
+
+@st.composite
+def dotted_tickers(draw):
+    """Hypothesis strategy: the two shapes of a ticker with a dot, on one root - ``(ROOT., ROOT.CLASS)``
+    with a root of one to four letters and a class of one or two letters or digits: `BP.` and `BP.A`,
+    `TECK.` and `TECK.B`. Both shapes come with every draw, so which is asked is not a draw."""
+    letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+    root = draw(st.text(alphabet=letters, min_size=1, max_size=4))
+    share_class = draw(st.text(alphabet=letters + '0123456789', min_size=1, max_size=2))
+    return root + '.', root + '.' + share_class
+
+
+# ---------------------------------------------------------------------------
+# LONG tickers. No ticker of ``NEAR_TICKERS`` is longer than `JPM PRC`, seven
+# characters, so the longest proper part the near pools can ask has six - and a
+# lookup that reads a text of seven or more characters as "starts with" passed
+# everything. IB's tickers do get longer (`SCHW PRD`, a preferred share of a
+# four-letter company, has eight), and nothing in a lookup knows how long one
+# may be. So: tickers of EVERY length from eight to sixteen characters - one
+# word of that length, cut from sixteen different characters, and tickers of
+# several words, cut from `SCHW PRD WI RT A` wherever a cut does not end in a
+# space. Only `SCHW PRD` is claimed to be an IB spelling; the others are
+# constructed - more words in the same manner - and claim no listing. Each cut
+# is a prefix of the longer ones, so stored together they are also tickers that
+# start alike over eight to fifteen characters.
+#
+# ``MAX_TICKER`` is the length up to which "however long a part is, it is not
+# the ticker" is SHOWN, here and by ``sixteen_characters``; a lookup that
+# changes its mind only from seventeen characters on is not told apart.
+# ---------------------------------------------------------------------------
+
+MAX_TICKER = 16
+LONG_WORD = 'ABCDEFGHJKLMNPQR'
+LONG_WORDS = 'SCHW PRD WI RT A'
+TICKER_CHARACTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+
+def cuts(text: str, at_least: int = 1) -> List[str]:
+    """Every prefix of ``text`` of ``at_least`` that many characters or more, and ``text`` itself, that
+    does not end in a space: the tickers of every length one text gives."""
+    return [text[:size] for size in range(at_least, len(text) + 1) if text[:size] == text[:size].strip()]
+
+
+LONG_TICKERS = tuple(cuts(LONG_WORD, at_least=8) + cuts(LONG_WORDS, at_least=8))
+# The largest conId a signed 32-bit integer holds: ten digits, one more than any conId of the near pool.
+LONGEST_CONID = 2147483647
+
+
+def long_pool() -> List[dict]:
+    """``LONG_TICKERS`` as stocks, one instrument per ticker, as row specs - for sweeps that draw nothing.
+    The listings are of the four kinds ``near_pool`` uses; every conId is different, the first is the
+    ten-digit ``LONGEST_CONID`` and the others have nine digits."""
+    venues = (dict(exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE'),
+              dict(exchange='SMART', primary='NASDAQ', currency='USD', valid='SMART,NASDAQ'),
+              dict(exchange='SEHK', primary='SEHK', currency='HKD', valid='SEHK'),
+              dict(exchange='TSEJ', primary='TSEJ', currency='JPY', valid='TSEJ,SMART'))
+    con_ids = (LONGEST_CONID,) + tuple(418893644 + 104729 * index for index in range(1, len(LONG_TICKERS)))
+    return [dict(con_id=con_id, symbol=symbol, **venues[index % len(venues)])
+            for index, (con_id, symbol) in enumerate(zip(con_ids, LONG_TICKERS))]
+
+
+@st.composite
+def sixteen_characters(draw):
+    """Hypothesis strategy: a text of exactly ``MAX_TICKER`` characters written as IB writes a ticker -
+    upper-case letters and digits in one to four words, one space between two words and none at either
+    end. ``cuts`` of it are tickers of every length up to sixteen, so a property that stores each cut in
+    turn covers every length in every example: how long a generated ticker is, is not a draw."""
+    characters = draw(st.lists(st.sampled_from(TICKER_CHARACTERS), min_size=MAX_TICKER, max_size=MAX_TICKER))
+    spaces = sorted(draw(st.lists(st.integers(1, MAX_TICKER - 2), max_size=3, unique=True)))
+    for index, at in enumerate(spaces):
+        if index == 0 or at - spaces[index - 1] > 1:               # never two spaces in a row
+            characters[at] = ' '
+    return ''.join(characters)
 
 
 @st.composite
