@@ -1094,6 +1094,178 @@ def test_pinned_a_trader_that_had_been_up_since_the_day_before_is_told_326_and_a
     assert state.gateway.connects == type(state.gateway.connects)()     # every refusal scripted was met
 
 
+def _the_gateway_holds_the_id_until_it_lets_go(machine):
+    machine.the_socket_drops_and_the_gateway_holds_the_traders_client_id_until_it_lets_go()
+
+
+def _ib_says_its_link_to_ibkr_is_lost(machine):
+    machine.ib_reports_its_own_connectivity(code=1100)
+    status = machine.world.trader.status()
+    assert status['ib_upstream_connected'] is False and status['ib_upstream_error'].endswith('has been lost.')
+
+
+def test_pinned_a_trader_that_slept_while_the_gateway_held_its_client_id_wakes_and_asks_again_as_itself():
+    """STRANGER where the reconnect loop itself changes what it does: after
+    a sleep. The socket drops and the gateway goes on holding the trader's
+    client id; three attempts are told IB 326, at 2, 6 and 14 s. Then the
+    process does not run for a thousand seconds - a laptop lid - in the
+    middle of the 16 s wait. It wakes; the loop sees that the wait took more
+    than three times its length, asks at once and starts its waits again;
+    and the gateway, where nothing has slept, says 326 as before. Half a
+    minute later the same, for two hundred seconds inside the 32 s wait.
+    Then an hour goes by, and the gateway lets go.
+
+    Forty-one attempts are told 326, each due when the backoff says - with
+    its two restarts - and each of them client 7's; the forty-second, two
+    minutes after the forty-first, is let in as client 7, for DU_FAKE.
+
+    A loop that takes another client id on 326 once it has detected a sleep
+    - "nobody is going to free the id of a connection that died while we
+    were asleep" - makes its second attempt after waking as somebody else,
+    and fails here at that step. (The 2 s and 4 s waits restart nothing
+    however long they took, and a sleep there is a sleep all the same: that
+    side of the line is in tests/test_reconnect_loop_retry.py.)"""
+    outage = {}
+
+    def at_the_end_of_it(machine):
+        outage['made'] = machine.gateway.attempts[machine.outage.first:]
+        outage['the backoff says'] = list(machine.outage.expected)
+
+    state = _run(_the_gateway_holds_the_id_until_it_lets_go,
+                 lambda machine: machine.time_passes(seconds=29.0),             # told 326 at 2, 6 and 14 s
+                 lambda machine: machine.the_process_is_frozen(seconds=1000.0),  # asleep in the 16 s wait, and on
+                 lambda machine: machine.time_passes(seconds=29.0),             # awake: at once, then after 4, 8, 16 s
+                 lambda machine: machine.the_process_is_frozen(seconds=200.0),   # ... and again, in the 32 s wait
+                 lambda machine: machine.the_gateway_stays_down_for_hours(hours=1),
+                 at_the_end_of_it,
+                 lambda machine: machine.the_gateway_comes_back())
+    sessions = state.gateway.sessions
+    dropped = sessions[0].closed_at
+    assert outage['made'] == outage['the backoff says'] and len(outage['made']) == 41
+    after_the_drop = [at - dropped for at in outage['made']]
+    assert after_the_drop[:13] == [2, 6, 14, 1029, 1033, 1041, 1057, 1258, 1262, 1270, 1286, 1318, 1382]
+    assert {later - earlier for earlier, later in zip(after_the_drop[12:], after_the_drop[13:])} == {120}
+    me = ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+    told_in_use = ('127.0.0.1', 4002, 7, [])                # it had said who it was, each time
+    assert state.world.connections() == [me] + [told_in_use] * 41 + [me]
+    assert [session.told for session in sessions[1:-1]] == [[CLIENT_ID_IN_USE]] * 41
+    assert sessions[-1].opened_at - sessions[-2].opened_at == 120 and sessions[-1].closed_by is None
+    assert state.gateway.attempt_ways == ['connect'] + ['connect_async'] * 42
+
+
+def test_pinned_a_link_that_had_carried_ibs_1100_dies_and_the_trader_told_326_asks_again_as_itself():
+    """STRANGER for a link IB itself had given up on. The reconnect path
+    goes by that state twice over: the trader keeps IB's 1100 as the cause
+    for as long as it is down, and a link that falls silent under a standing
+    1100 is given five times the patience before the trader closes it. "The
+    gateway has lost IBKR; it will not tidy up the connection that holds our
+    id: take another" goes by it a third time.
+
+    So IB says 1100, and then the link that said so dies, in the three ways
+    it can - each time with the gateway holding the trader's client id:
+
+    * the socket drops, and the id is held until the gateway lets go, two
+      minutes later (five refusals; this gateway says 326 to whoever asks);
+    * the socket drops, and the id - client 7's and no other - is held for
+      400 s (eight);
+    * the link falls silent, the trader closes it at the twentieth
+      unanswered request - not the fourth - and three attempts are told
+      326.
+
+    Twenty connections, every one of them client 7's; the four that were
+    let in asked for DU_FAKE's updates and no other."""
+    def held_for_400_seconds(machine):
+        machine.the_socket_drops_and_the_gateway_goes_on_holding_the_traders_client_id(held_for=400.0)
+
+    def the_next_twenty_live_requests_get_no_answer_and_the_gateway_will_say_326_three_times(machine):
+        machine.gateway.connects.extend(['in_use', 'in_use', 'in_use'])
+        machine.the_next_live_requests_get_no_answer(silent=20)
+
+    state = _run(_ib_says_its_link_to_ibkr_is_lost,
+                 _the_gateway_holds_the_id_until_it_lets_go,
+                 lambda machine: machine.time_passes(seconds=125.0),            # told 326 at 2, 6, 14, 30 and 62 s
+                 lambda machine: machine.the_gateway_comes_back(),
+                 lambda machine: machine.time_passes(seconds=61.0),
+                 _ib_says_its_link_to_ibkr_is_lost,
+                 held_for_400_seconds,
+                 lambda machine: machine.time_passes(seconds=31.0),             # one answered heartbeat
+                 _ib_says_its_link_to_ibkr_is_lost,
+                 the_next_twenty_live_requests_get_no_answer_and_the_gateway_will_say_326_three_times,
+                 lambda machine: machine.time_passes(seconds=400.0),            # thirteen unanswered: still open
+                 lambda machine: machine.time_passes(seconds=400.0))            # the twentieth; 326, 326, 326; let in
+    me = ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+    told_in_use = ('127.0.0.1', 4002, 7, [])
+    assert state.world.connections() == [me] + [told_in_use] * 5 + [me] + [told_in_use] * 8 + [me] + [told_in_use] * 3 + [me]
+    sessions = state.gateway.sessions
+    assert [session.closed_by for session in sessions] == ['gateway'] * 15 + ['client'] + ['gateway'] * 3 + [None]
+    assert [session.told[-1:] for session in sessions if session.outcomes_of('startApi') == ['refused']] == (
+        [[CLIENT_ID_IN_USE]] * 16)
+    silent = sessions[15]                                   # closed by the trader, and not as IB's 1101 has it closed
+    assert silent.index not in state.forced
+    heartbeats = silent.outcomes_of('currentTime')
+    assert heartbeats[-20:] == ['silent'] * 20 and set(heartbeats[:-20]) == {'answered'}
+    # IB had said 1100 on each of the three links that died, and on none of the sixteen refused ones
+    assert [code for session in sessions for code, _text in session.told if code == 1100] == [1100] * 3
+    assert [[code for code, _text in session.told] for session in (sessions[0], sessions[6], sessions[15])] == [[1100]] * 3
+    assert state.gateway.connects == type(state.gateway.connects)()     # every refusal scripted was met
+    assert state.gateway.attempt_ways == ['connect'] + ['connect_async'] * 19
+
+
+def test_pinned_whatever_the_trader_knows_when_it_is_told_326_it_asks_again_as_itself():
+    """The two sequences above hold one thing at a time, and a reconnect can
+    go by two together - "we slept AND the gateway had lost IBKR". So, in
+    one outage: every class of farm is reported broken; IB says 1100; the
+    socket drops and the gateway holds the trader's client id until it lets
+    go; the process sleeps for a thousand seconds through the 16 s wait;
+    seven attempts are told 326 before the gateway lets go.
+
+    And then the one thing an outage can add to that by itself: the trader
+    is let in - and thrown out while its setup is waiting for the open
+    orders - between two refusals. "It had us a moment ago and closed on
+    us: it will not have us under this id" is the invitation of 326 once
+    more.
+
+    Fourteen connections, every one of them client 7's."""
+    def every_farm_is_reported_broken(machine):
+        for code in sorted(FARMS):
+            machine.a_farm_is_reported_broken(code=code)
+
+    def let_in_and_thrown_out_between_refusals(machine):
+        machine.the_socket_drops_and_the_reconnect_meets_trouble(
+            connect_failures=['in_use', 'ok', 'in_use', 'in_use'], setup_failures=[('allOpenOrders', 'hangup', 1)])
+
+    known = {}
+
+    def what_the_trader_knows_in_mid_outage(machine):
+        status = machine.world.trader.status()
+        known['the cause it gives'] = status['ib_upstream_error']
+        known['the farms it holds broken'] = status['ib_farms_down']
+
+    state = _run(every_farm_is_reported_broken,
+                 _ib_says_its_link_to_ibkr_is_lost,
+                 _the_gateway_holds_the_id_until_it_lets_go,
+                 lambda machine: machine.time_passes(seconds=29.0),             # told 326 at 2, 6 and 14 s
+                 lambda machine: machine.the_process_is_frozen(seconds=1000.0),  # asleep; awake: 326 at once
+                 what_the_trader_knows_in_mid_outage,
+                 lambda machine: machine.time_passes(seconds=29.0),             # ... and after 4, 8 and 16 s
+                 lambda machine: machine.the_gateway_comes_back(),
+                 lambda machine: machine.time_passes(seconds=61.0),
+                 let_in_and_thrown_out_between_refusals)
+    assert known == {'the cause it gives': 'Connectivity between IB and TWS has been lost.',
+                     'the farms it holds broken': ['secdefil', 'usfarm', 'ushmds']}
+    me = ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+    told_in_use = ('127.0.0.1', 4002, 7, [])
+    assert state.world.connections() == [me] + [told_in_use] * 7 + [me, told_in_use, me, told_in_use, told_in_use, me]
+    sessions = state.gateway.sessions
+    dropped = sessions[0].closed_at
+    assert [session.opened_at - dropped for session in sessions[1:9]] == [2, 6, 14, 1029, 1033, 1041, 1057, 1089]
+    thrown_out = sessions[10]
+    assert thrown_out.outcomes_of('allOpenOrders') == ['hangup'] and thrown_out.closed_by == 'gateway'
+    assert [session.told[-1:] for session in sessions if session.outcomes_of('startApi') == ['refused']] == (
+        [[CLIENT_ID_IN_USE]] * 10)
+    assert state.gateway.attempt_ways == ['connect'] + ['connect_async'] * 13
+
+
 # ------------------------------------------------------------------------- the model's own arithmetic
 
 def test_the_backoff_table_is_two_doubling_to_sixty_four_then_two_minutes():
