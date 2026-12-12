@@ -17,11 +17,13 @@ a visible edit of this file and not a line in a larger diff.
    working exits and leaves a record on the executioner. Only a caller that
    reads it can report or restore what was cancelled. The table lists every
    function that hands the chokepoint an order and says whether that path
-   reads the record. The paths that do not are BUG-05 (expressive: approve,
-   the executor, the emergency close) or cannot cancel anything (resize, which
-   defers when anything is working); they are listed as such rather than
-   hidden, and the day one of them starts reading the record this table has
-   to be edited.
+   reads the record. Until BUG-05 was repaired the expressive path (approve,
+   the executor, the emergency close) and the restore itself did not; they
+   do now. The one path that still does not cannot cancel anything (resize,
+   which defers when anything is working). It is listed as such rather than
+   hidden, and a record that any path leaves unread is thrown away - logged,
+   never applied - when the next request takes the order lock
+   (``Trader._discard_unread_displaced``, the reader that is nobody's).
 """
 from __future__ import annotations
 
@@ -142,15 +144,24 @@ CHOKEPOINT_CALLERS = {
     ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order'):
         (READS, 'in the same function, on every outcome'),
     ('trader/trading/trading_runtime.py', 'Trader._place_expressive_order._place_and_wait'):
-        ('never', 'BUG-05: approve, the executor and the emergency close neither report nor restore'),
+        (READS, 'in Trader._report_displaced, which the outermost Trader.place_expressive_order calls before '
+                'it releases the order lock (the halves of a flip leave the record to that call): approve, '
+                'the executor and the emergency close name what they cancelled; they put nothing back (N1)'),
     ('trader/trading/trading_runtime.py', 'Trader._resize_position'):
         ('never', 'cannot displace: it defers, with nothing changed, when any working exit exists'),
     ('trader/trading/trading_runtime.py', 'Trader._restore_displaced'):
-        ('never', 'it is the restore; an exit a restore itself cancels is left on record (BUG-05 family)'),
+        (READS, 'in the same function, after its loop: an exit it put back and a later re-placement '
+                'cancelled again is reported as not restored'),
 }
 RECORD_READERS = {
     ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order'): 2,     # normal path and except branch
     ('trader/messaging/trader_service_api.py', 'TraderServiceApi.place_order_simple'): 1,
+    ('trader/trading/trading_runtime.py', 'Trader._report_displaced'): 1,           # the expressive path
+    ('trader/trading/trading_runtime.py', 'Trader._restore_displaced'): 1,          # what the restore itself cancelled
+    # Nobody's reader: at the start of every outermost hold of the order lock, a record the
+    # previous workflow left unread is logged and dropped. It reports to no request and
+    # re-places nothing.
+    ('trader/trading/trading_runtime.py', 'Trader._discard_unread_displaced'): 1,
 }
 
 
@@ -170,6 +181,27 @@ def test_the_record_is_read_exactly_where_the_table_says():
     assert readers == RECORD_READERS, (
         'the set of places that read what reduction coordination cancelled has changed; update '
         f'CHOKEPOINT_CALLERS with it. Found {readers}')
+
+
+def test_the_one_path_that_does_not_read_the_record_is_the_one_that_cannot_displace():
+    """Every function that hands the chokepoint a non-child exit reads the record, or is the
+    resize trim, which defers before it could cancel anything. A new path that forgets would
+    have to be written into the table as 'never' - and then explain itself here."""
+    unread = {caller for caller, (reads, _why) in CHOKEPOINT_CALLERS.items() if reads != READS}
+    assert unread == {('trader/trading/trading_runtime.py', 'Trader._resize_position')}
+
+
+def test_the_report_and_the_discard_are_each_called_from_one_place():
+    """The expressive report belongs to the public entry of that path, once per placement;
+    the discard to the outermost hold of the order lock. Called from anywhere else, the
+    record would be read in the middle of the placement that is still producing it - or
+    thrown away there."""
+    callers = {name: sorted((rel, scope) for rel, scope, _call in _calls(name))
+               for name in ('_report_displaced', '_discard_unread_displaced')}
+    assert callers == {
+        '_report_displaced': [('trader/trading/trading_runtime.py', 'Trader.place_expressive_order')],
+        '_discard_unread_displaced': [('trader/trading/trading_runtime.py', 'Trader.serialized_orders')],
+    }
 
 
 def test_the_record_itself_is_touched_only_in_the_executioner():

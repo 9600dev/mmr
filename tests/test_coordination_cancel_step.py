@@ -649,8 +649,14 @@ async def test_a_stop_cancelled_after_a_partial_fill_is_reported_with_what_remai
     result = await _exit(trader, 'approve', size)
 
     assert result.is_success(), result.error
-    (contract, order, remaining), = trader.executioner.pop_displaced()
-    assert (contract.conId, order.orderId, float(remaining)) == (100, stop.order.orderId, size * 3 // 5)
+    # Read from the reply: the approve door reports what it cancelled itself and leaves
+    # nothing on record (before BUG-05 was repaired this test had to read the record the
+    # approve door left behind).
+    (line,) = result.warnings
+    action, trigger = _side(held)
+    assert (f'cancelled working STP {action} {size * 3 // 5:g} AUDIT stop {trigger:g} '
+            f'(order {stop.order.orderId})') in line
+    assert trader.executioner.pop_displaced() == []
 
 
 # ---------------------------------------------------------------------------

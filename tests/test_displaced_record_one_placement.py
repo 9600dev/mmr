@@ -1,0 +1,847 @@
+"""What a placement cancelled is that placement's to account for - once, and nobody else's.
+
+Reduction coordination cancels the caller's own working exits when a new exit
+would not fit beside them, and leaves a record of what it cancelled on the
+executioner. BUG-05 was what happened to that record on the paths that did not
+read it: an approve, an executor's close or an emergency close cancelled a stop
+and answered as if it had cancelled nothing, the record stayed behind, and the
+next request that happened to read it - any request, for any instrument - put
+the old order back (a GTC stop, or a MARKET close, on a position that could be
+flat) or was told that its own exits were gone.
+
+After the repair the record has one lifetime, on every path:
+
+  * the placement that produced it reads it before it releases the order lock:
+    the expressive path names what it cancelled (``Trader._report_displaced``),
+    and the restore reads what its own re-placements cancelled
+    (``Trader._restore_displaced``);
+  * a record that is still there when the NEXT workflow takes the lock belongs
+    to no request: it is logged once at ERROR and thrown away
+    (``Trader._discard_unread_displaced``). It is never re-placed and never
+    reported to the request that found it.
+
+``tests/test_displaced_record_lifetime.py`` holds the register's own cases
+(they were strict xfails until the repair) and the WP-06 state machine draws
+sequences of requests. This file holds what the repair itself could get wrong:
+
+  1. the discard - for every door a later request can come in by, and whatever
+     the discard itself runs into: an exit is placed all the same;
+  2. the report on the expressive path - what a failed close says, that it
+     places NOTHING (whether cancelled exits are put back there is the owner's
+     decision N1), that the halves of a position-crossing order report once,
+     and that a report which fails never replaces the reply;
+  3. the sentence - it adds no word a reader files a reply by, checked on the
+     classifiers themselves and through the real ``MMR.approve`` and
+     ``AutoExecutor``;
+  4. the restore - two exits that cannot both go back.
+
+Real stack throughout (tests/staged_broker.py): RPC entry, Trader, chokepoint,
+reduction coordination, the durable intent journal; two instruments are held.
+"""
+import asyncio
+import logging
+
+import pandas as pd
+import pytest
+from hypothesis import given, settings, strategies as st
+
+from review.test_review_strategy_contract import TS, make_work
+from staged_broker import TERMINAL, audit, names_order, other, staged_stack
+from test_executor_close_identity import (  # noqa: F401  (native is a fixture)
+    HELD, NATIVE_OWNER, _native_holding_of_four, native)
+from trader.objects import Action
+from trader.trading.submission_outcome import (
+    CLOSE, KINDS, OPEN, PROTECTIVE, classify_submission, deferral_text)
+from trader.trading.trading_runtime import Trader, _is_transient_refusal
+
+MARKET = {'order_type': 'MARKET'}
+OPERATOR = 'proposal'          # the owner name `approve` stamps: the operator class
+STRATEGY = 'orb_audit'         # a strategy is its own owner class
+
+# Every word a reader files a failed reply by (the plan's rule R9): the status markers the
+# trader itself writes, the executor's refusal and ambiguity vocabularies
+# (trader/trading/submission_outcome.py), and the gate words the SDK and the CLI look for.
+CLASSIFIER_WORDS = ('UNKNOWN:', 'DEFERRED:', 'PARTIAL:', 'unknown', 'timeout', 'timed out', 'connection',
+                    'reject', 'refus', 'risk gate', 'margin', 'leverage')
+
+
+def _sent(stack, start=0):
+    return [(s.symbol, s.order_type, s.action, s.quantity) for s in stack.broker.sent[start:]]
+
+
+def _exits(stack, contract=None):
+    return sorted(((s.order_type, s.action, s.quantity, s.aux_price, s.limit_price)
+                   for s in stack.broker.working(contract or audit())), key=str)
+
+
+def _record(stack):
+    """What is on the executioner's record now (read without clearing it)."""
+    return [(contract.symbol, order.orderId) for contract, order, _remaining
+            in stack.trader.executioner.__dict__.get('_displaced', [])]
+
+
+def _lock_is_free(stack):
+    lock = stack.trader._order_lock
+    return stack.trader._order_lock_owner is None and (lock is None or not lock.locked())
+
+
+def _never_accounted_for(caplog):
+    return [record for record in caplog.records
+            if record.levelno == logging.ERROR and 'never accounted for' in record.getMessage()]
+
+
+async def _protect(stack, quantity=100, stop=8.25, owner='', contract=None):
+    result = await stack.api.place_standalone_order(
+        contract or audit(), 'SELL', quantity, 'STP', aux_price=stop, order_ref=owner)
+    assert result.is_success(), result.error
+    return result.obj.order.orderId
+
+
+async def _a_close_whose_path_forgot_its_record(stack):
+    """AUDIT: the operator's stop is working; an approve-style close cancels it and fills,
+    and the path does not read the record - which is what the expressive path did until
+    BUG-05 was repaired, and what any path that forgets would do. AUDIT is flat and the
+    cancelled stop is on record. Returns the stop's broker id."""
+    stop_id = await _protect(stack)
+
+    async def forgot(result, symbol):
+        return None
+
+    stack.trader._report_displaced = forgot
+    try:
+        close = await stack.api.place_expressive_order(audit(), 'SELL', 100, MARKET, algo_name=OPERATOR)
+    finally:
+        del stack.trader._report_displaced
+    assert close.is_success(), close.error
+    stack.broker.fill(close.obj[0].order.orderId)
+    assert stack.broker.held(audit()) == 0 and stack.broker.status(stop_id) == 'Cancelled'
+    assert _record(stack) == [('AUDIT', stop_id)]
+    return stop_id
+
+
+# ---------------------------------------------------------------------------
+# 1. A record nobody read is thrown away at the start of the next workflow
+# ---------------------------------------------------------------------------
+
+# door -> (the later request, for OTHER, of which 50 are held; what it sends; does it succeed)
+LATER_REQUESTS = {
+    'protect-refused-before-the-broker': (
+        lambda stack: stack.api.place_standalone_order(other(), 'SELL', 50, 'STP'),      # no stop price
+        [], False),
+    'protect-rejected-by-the-broker': (
+        lambda stack: stack.api.place_standalone_order(other(), 'SELL', 50, 'STP', aux_price=15.5),
+        [('OTHER', 'STP', 'SELL', 50.0)], False),
+    'protect-accepted': (
+        lambda stack: stack.api.place_standalone_order(other(), 'SELL', 50, 'TRAIL', trailing_percent=5.5),
+        [('OTHER', 'TRAIL', 'SELL', 50.0)], True),
+    'direct-refused': (
+        lambda stack: stack.api.place_order_simple(
+            other(), 'BUY', equity_amount=None, quantity=5, limit_price=None, market_order=True),
+        [], False),                                          # no risk gate: an open is refused
+    'direct-close': (
+        lambda stack: stack.api.place_order_simple(
+            other(), 'SELL', equity_amount=None, quantity=20, limit_price=None, market_order=True),
+        [('OTHER', 'MKT', 'SELL', 20.0)], True),
+    'approve-refused': (
+        lambda stack: stack.api.place_expressive_order(other(), 'SELL', 0, MARKET, algo_name=OPERATOR),
+        [], False),                                          # structurally malformed
+    'approve-close': (
+        lambda stack: stack.api.place_expressive_order(other(), 'SELL', 20, MARKET, algo_name=OPERATOR),
+        [('OTHER', 'MKT', 'SELL', 20.0)], True),
+    'emergency-close': (
+        lambda stack: stack.api.emergency_close_position(other().conId, 20.0, STRATEGY, 'emergency:later'),
+        [('OTHER', 'MKT', 'SELL', 20.0)], True),
+    'resize-trim': (
+        lambda stack: stack.api.resize_position(other(), 30),
+        [('OTHER', 'MKT', 'SELL', 20.0)], True),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door', list(LATER_REQUESTS))
+async def test_a_record_left_by_a_path_that_forgot_is_logged_once_and_never_re_placed(tmp_path, caplog, door):
+    """Whatever comes next, through whichever door, and whether it succeeds or not: it sends
+    its own order or nothing, AUDIT (flat) gets no order, its reply names nothing of AUDIT's,
+    and the stale record is gone after ONE error line that names the cancelled stop."""
+    request, expected, succeeds = LATER_REQUESTS[door]
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop_id = await _a_close_whose_path_forgot_its_record(stack)
+        if door == 'protect-rejected-by-the-broker':
+            broker.on_exchange(lambda sent: sent.symbol == 'OTHER', broker.reject())
+        before = len(broker.sent)
+        caplog.clear()
+        caplog.set_level(logging.ERROR)
+
+        result = await request(stack)
+
+        assert result.is_success() is succeeds, result.error
+        assert _sent(stack, before) == expected, (
+            f'{door} sent {_sent(stack, before)} after an earlier placement left a record behind')
+        assert broker.working(audit()) == [] and broker.cancels == [stop_id]
+        assert not names_order(result, stop_id), (
+            f'{door} was told about order {stop_id}, which an earlier placement cancelled: '
+            f'{result.warnings!r} {result.error!r}')
+        assert 're-placed' not in str(result.error) or door == 'protect-rejected-by-the-broker'
+        assert _record(stack) == []
+        (line,) = _never_accounted_for(caplog)
+        assert f'(order {stop_id})' in line.getMessage() and 'STP SELL 100 AUDIT' in line.getMessage()
+
+        # ... once: the next workflow has nothing to throw away
+        caplog.clear()
+        again = await stack.api.place_standalone_order(other(), 'SELL', 10, 'STP')       # no stop price
+        assert not again.is_success() and _never_accounted_for(caplog) == []
+        assert _sent(stack, before) == expected and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_that_is_no_placement_throws_the_stale_record_away_too(tmp_path, caplog):
+    """The order lock is also taken by the operator's release acts and by an intent-scoped
+    snapshot. They are the next workflow as much as an order is: the record does not wait
+    behind them for a placement to find."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        stop_id = await _a_close_whose_path_forgot_its_record(stack)
+        caplog.clear()
+        caplog.set_level(logging.ERROR)
+
+        async with stack.trader.serialized_orders():
+            assert _record(stack) == []
+
+        (line,) = _never_accounted_for(caplog)
+        assert f'(order {stop_id})' in line.getMessage()
+        assert stack.broker.working(audit()) == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_the_halves_of_one_placement_do_not_throw_its_record_away(tmp_path, caplog):
+    """The lock is re-entered by the task that holds it (the halves of a position-crossing
+    order, the legs of a bracket). Re-entering is not a new workflow: nothing is discarded
+    there, or a flip would lose what its reduction cancelled before it could say so."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        stop_id = await _protect(stack)
+        caplog.set_level(logging.ERROR)
+        async with stack.trader.serialized_orders():
+            stack.trader.executioner.__dict__['_displaced'] = [
+                (audit(), stack.broker.trades[stop_id].order, 100.0)]
+            async with stack.trader.serialized_orders():          # the same task, again
+                assert _record(stack) == [('AUDIT', stop_id)]
+            assert _record(stack) == [('AUDIT', stop_id)] and stack.trader._order_lock_owner is not None
+            assert stack.trader.executioner.pop_displaced() != []
+        assert _never_accounted_for(caplog) == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+# door -> an exit of OTHER (50 held) and the order it puts at the broker
+EXITS = {
+    'protect': (lambda stack: stack.api.place_standalone_order(other(), 'SELL', 50, 'STP', aux_price=15.5),
+                ('OTHER', 'STP', 'SELL', 50.0)),
+    'close': (lambda stack: stack.api.place_order_simple(
+        other(), 'SELL', equity_amount=None, quantity=50, limit_price=None, market_order=True),
+        ('OTHER', 'MKT', 'SELL', 50.0)),
+    'approve': (lambda stack: stack.api.place_expressive_order(other(), 'SELL', 50, MARKET, algo_name=OPERATOR),
+                ('OTHER', 'MKT', 'SELL', 50.0)),
+    'emergency': (lambda stack: stack.api.emergency_close_position(other().conId, 50.0, STRATEGY, 'emergency:x'),
+                  ('OTHER', 'MKT', 'SELL', 50.0)),
+    'resize': (lambda stack: stack.api.resize_position(other(), 10),
+               ('OTHER', 'MKT', 'SELL', 40.0)),
+}
+DISCARD_FAULTS = ('the-record-cannot-be-read', 'the-record-cannot-be-described', 'the-log-line-cannot-be-written')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', DISCARD_FAULTS)
+@pytest.mark.parametrize('door', list(EXITS))
+async def test_an_exit_is_placed_whatever_the_discard_runs_into(tmp_path, monkeypatch, door, fault):
+    """The discard runs at the start of EVERY placement, exits included. Reading the record
+    raises, describing it raises, the logger raises: the exit that was waiting behind it is
+    placed as asked, the lock is released with no owner, and the next placement gets it."""
+    request, expected = EXITS[door]
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    trader, broker = stack.trader, stack.broker
+    try:
+        if fault == 'the-record-cannot-be-read':
+            read, calls = trader.executioner.pop_displaced, []
+
+            def unreadable_once():
+                calls.append(1)
+                if len(calls) == 1:
+                    raise RuntimeError('the record cannot be read')
+                return read()
+
+            trader.executioner.pop_displaced = unreadable_once
+        else:
+            await _a_close_whose_path_forgot_its_record(stack)
+            if fault == 'the-record-cannot-be-described':
+                def cannot_describe(displaced):
+                    raise RuntimeError('the record cannot be described')
+                monkeypatch.setattr('trader.trading.executioner.describe_displaced', cannot_describe)
+            else:
+                import trader.trading.trading_runtime as runtime
+                real_error = runtime.logging.error
+
+                def cannot_log(message, *args, **kwargs):
+                    if 'never accounted for' in str(message):
+                        raise OSError('the log cannot be written')
+                    return real_error(message, *args, **kwargs)
+
+                monkeypatch.setattr(runtime.logging, 'error', cannot_log)
+        before = len(broker.sent)
+
+        result = await request(stack)
+
+        assert result.is_success(), result.error
+        assert _sent(stack, before) == [expected]
+        assert _lock_is_free(stack)
+        assert broker.working(audit()) == []            # nothing was sent for the other instrument
+        # ... and the next placement is not locked out
+        monkeypatch.undo()
+        later = await stack.api.place_expressive_order(other(), 'SELL', 0, MARKET, algo_name=OPERATOR)
+        assert not later.is_success() and 'structurally malformed' in later.error      # refused, not hung
+        assert _lock_is_free(stack) and _sent(stack, before) == [expected]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_discard_that_raises_still_leaves_the_lock_without_an_owner(tmp_path):
+    """Belt and braces for the function nobody is meant to replace: were the discard itself
+    to raise, the placement behind it fails - but the lock is released AND its owner is
+    reset, so the next placement is neither refused as "already inside" nor locked out. (A
+    candidate of this repair ran the discard outside the try / finally: the owner stayed
+    set and the task that had failed could later re-enter a lock it did not hold.)"""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    trader = stack.trader
+    try:
+        def raises():
+            raise RuntimeError('the discard raised')
+
+        trader._discard_unread_displaced = raises
+        with pytest.raises(RuntimeError, match='the discard raised'):
+            async with trader.serialized_orders():
+                pytest.fail('entered a lock whose start-up failed')
+        assert _lock_is_free(stack)
+
+        del trader._discard_unread_displaced
+        result = await EXITS['close'][0](stack)
+        assert result.is_success() and _sent(stack) == [EXITS['close'][1]] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. The expressive path says what it cancelled - and places nothing for it
+# ---------------------------------------------------------------------------
+
+BOOKS = {
+    'one-exit': [('STP', 100, {'aux_price': 8.25})],
+    'two-exits': [('STP', 60, {'aux_price': 8.25}), ('LMT', 40, {'limit_price': 12.5})],
+}
+EXPRESSIVE_DOORS = {
+    'approve': lambda stack, owner: stack.api.place_expressive_order(
+        audit(), 'SELL', 100, MARKET, algo_name=owner, client_intent_id='the-close'),
+    'emergency': lambda stack, owner: stack.api.emergency_close_position(audit().conId, 100.0, owner, 'the-close'),
+}
+# failure -> (journal status, was an order reserved, does the trader state nothing was sent)
+FAILURES = {
+    'refused': ('REJECTED', False, True),        # no order id to be had: nothing was reserved or sent
+    'lost': ('UNKNOWN', True, False),            # no receipt: it may be working
+    'rejected': ('UNKNOWN', True, False),        # the broker refused it after the receipt
+}
+
+
+async def _place_book(stack, book, owner):
+    placed = {}
+    for order_type, quantity, price in BOOKS[book]:
+        result = await stack.api.place_standalone_order(audit(), 'SELL', quantity, order_type,
+                                                        order_ref=owner, **price)
+        assert result.is_success(), result.error
+        placed[result.obj.order.orderId] = (order_type, 'SELL', float(quantity),
+                                            price.get('aux_price'), price.get('limit_price'))
+    assert stack.broker.cancels == []
+    return placed
+
+
+def _fail_the_close(broker, failure):
+    is_the_close = (lambda sent: sent.order_type == 'MKT')
+    if failure == 'refused':
+        broker.no_order_id()
+    elif failure == 'lost':
+        broker.lose_receipt(is_the_close)
+    else:
+        broker.on_exchange(is_the_close, broker.reject())
+
+
+def _without_the_note(error):
+    """The reply as it was before the sentence about cancelled exits was appended."""
+    text = str(error)
+    at = text.find(' Working exit order(s) ')
+    return text if at < 0 else text[:at]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('owner', [OPERATOR, STRATEGY])
+@pytest.mark.parametrize('book', list(BOOKS))
+@pytest.mark.parametrize('failure', list(FAILURES))
+@pytest.mark.parametrize('door', list(EXPRESSIVE_DOORS))
+async def test_a_failed_expressive_close_names_every_exit_it_cancelled_and_places_nothing_for_them(
+        tmp_path, door, failure, book, owner):
+    """The caller's exits are working on 100 shares; a close of all 100 cancels them and then
+    fails - refused before anything was reserved, lost on the way, or rejected by the
+    broker. The reply is the failure it always was, plus ONE sentence that lists every
+    cancelled order; the trader's own statements about the attempt (the intent id, whether
+    anything was sent, the journal row) are what they were; and NO order is placed for the
+    cancelled exits. That last part is deliberate and is not this repair's to change: on
+    this door the exits are named, and whether they are put back is the owner's decision N1
+    (the cells that ask for them back are the strict xfails of
+    test_displaced_record_lifetime.py)."""
+    status, reserved, states_not_sent = FAILURES[failure]
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        before = await _place_book(stack, book, owner)
+        _fail_the_close(broker, failure)
+
+        result = await EXPRESSIVE_DOORS[door](stack, owner)
+
+        assert not result.is_success()
+        cancelled = [order_id for order_id in broker.cancels if order_id in before]
+        assert sorted(cancelled) == sorted(before)
+        assert all(broker.status(order_id) == 'Cancelled' for order_id in before)
+        # the one sentence: every cancelled order, in the order they were cancelled
+        note = f' Working exit order(s) {cancelled} were CANCELLED to make room for this placement'
+        assert str(result.error).count(' Working exit order(s) ') == 1 and note in result.error
+        assert result.error.endswith(' and were NOT re-placed: check `mmr orders` and re-protect AUDIT '
+                                     'if it is still held.')
+        assert all(names_order(result, order_id) for order_id in before) and not result.warnings
+        # what the trader states about the attempt is what it stated before
+        assert result.client_intent_id == 'the-close'
+        assert result.not_submitted is states_not_sent
+        row = stack.journal('the-close')
+        assert (row['status'], bool(row['orders'])) == (status, reserved)
+        assert row['error'] in result.error and 'Working exit' not in row['error']
+        assert str(result.error).startswith('UNKNOWN: intent the-close: ') is (status == 'UNKNOWN')
+        # NOTHING is placed for the cancelled exits, and nothing is left on record
+        assert _sent(stack, len(before)) == ([('AUDIT', 'MKT', 'SELL', 100.0)] if failure == 'rejected' else [])
+        assert _exits(stack) == [] and broker.working(other()) == []
+        assert _record(stack) == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('owner', [OPERATOR, STRATEGY])
+@pytest.mark.parametrize('door', list(EXPRESSIVE_DOORS))
+async def test_an_expressive_close_that_cancelled_nothing_says_nothing_about_exits(tmp_path, door, owner):
+    """The controls. A close beside ANOTHER owner's stop cancels nothing (it is deferred); a
+    close of a position with no working exit cancels nothing; a failed close of the same
+    cancels nothing. None of their replies mentions a cancelled exit."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        theirs = await _protect(stack, owner='orb_someone_else')
+        deferred = await EXPRESSIVE_DOORS[door](stack, owner)
+        assert not deferred.is_success() and 'DEFERRED' in deferred.error
+        assert 'Working exit' not in deferred.error and broker.cancels == [] and broker.status(theirs) == 'Submitted'
+
+        broker.trader.client.ib.cancelOrder(broker.trades[theirs].order)
+        broker.no_order_id()
+        refused = await stack.api.place_expressive_order(
+            audit(), 'SELL', 100, MARKET, algo_name=owner, client_intent_id='refused')
+        assert not refused.is_success() and 'Working exit' not in refused.error and refused.not_submitted is True
+
+        placed = await stack.api.place_expressive_order(
+            audit(), 'SELL', 100, MARKET, algo_name=owner, client_intent_id='placed')
+        assert placed.is_success() and not placed.warnings
+        assert _sent(stack, 1) == [('AUDIT', 'MKT', 'SELL', 100.0)] and broker.cancels == [theirs]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door', list(EXPRESSIVE_DOORS))
+async def test_a_successful_strategy_close_names_the_strategys_own_stop(tmp_path, door):
+    """The executor's close and the emergency close carry the strategy's name, so the stop
+    they displace is the strategy's own disaster stop. One line per cancelled exit, each
+    about ITS exit, in the reply's warnings - what `protect` and `close` always said."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        before = await _place_book(stack, 'two-exits', STRATEGY)
+        result = await EXPRESSIVE_DOORS[door](stack, STRATEGY)
+        assert result.is_success(), result.error
+        assert len(result.warnings) == len(before)
+        for order_id, (order_type, side, quantity, stop, limit) in before.items():
+            price = f'stop {stop:g}' if stop else f'limit {limit:g}'
+            (line,) = [line for line in result.warnings if f'(order {order_id})' in line]
+            assert f'cancelled working {order_type} {side} {quantity:g} AUDIT {price}' in line
+        assert _sent(stack, len(before)) == [('AUDIT', 'MKT', 'SELL', 100.0)]
+        assert _record(stack) == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_the_halves_of_a_position_crossing_order_report_once_in_the_reply_the_caller_gets(tmp_path):
+    """SELL 130 against 100 held, with the operator's stop working and no risk gate: the
+    reduction of 100 goes out (the stop is cancelled for it) and the opening 30 is refused.
+    Each half is itself a call of the expressive path, made while the order lock is held.
+    The stop is named ONCE, in the reply the caller receives - a half that reported for
+    itself would have named it in a result the caller never sees."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop_id = await _protect(stack)
+        result = await stack.api.place_expressive_order(
+            audit(), 'SELL', 130, MARKET, algo_name=OPERATOR, client_intent_id='crossing')
+
+        assert not result.is_success() and result.error.startswith('PARTIAL: flip split')
+        assert result.obj['reduction']['status'] == 'SUBMITTED' and result.obj['opening']['status'] == 'REJECTED'
+        assert _sent(stack, 1) == [('AUDIT', 'MKT', 'SELL', 100.0)] and broker.cancels == [stop_id]
+        (line,) = result.warnings
+        assert f'cancelled working STP SELL 100 AUDIT stop 8.25 (order {stop_id})' in line
+        assert 'Working exit' not in result.error            # something WAS placed: a warning, not a failure note
+        assert stack.journal('crossing')['status'] == 'PARTIAL' and _record(stack) == []
+    finally:
+        stack.close()
+
+
+REPORT_FAULTS = ('the-record-cannot-be-read', 'the-lines-cannot-be-written', 'the-sentence-cannot-be-written')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', REPORT_FAULTS)
+@pytest.mark.parametrize('door', list(EXPRESSIVE_DOORS))
+async def test_a_report_that_fails_never_replaces_the_reply(tmp_path, monkeypatch, caplog, door, fault):
+    """The report is extra information on a reply. When it breaks the caller still gets the
+    reply of the placement - the close that went out as a success with its order, the close
+    that was refused as its own refusal - the lock is released, and the next request is
+    served. A record the report could not read is thrown away when that next request takes
+    the lock; it is not acted on."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    trader, broker = stack.trader, stack.broker
+    try:
+        stop_id = await _protect(stack, owner=OPERATOR)
+        fails = fault == 'the-sentence-cannot-be-written'
+        if fault == 'the-record-cannot-be-read':
+            read, calls = trader.executioner.pop_displaced, []
+
+            def unreadable_in_the_report():
+                calls.append(1)
+                if len(calls) == 2:                      # 1: the discard at the start; 2: the report
+                    raise RuntimeError('the record cannot be read')
+                return read()
+
+            trader.executioner.pop_displaced = unreadable_in_the_report
+        elif fault == 'the-lines-cannot-be-written':
+            def cannot_describe(displaced):
+                raise RuntimeError('the lines cannot be written')
+            monkeypatch.setattr('trader.trading.executioner.describe_displaced', cannot_describe)
+        else:
+            async def cannot_write(*args, **kwargs):
+                raise RuntimeError('the sentence cannot be written')
+            trader._displaced_note = cannot_write
+            broker.no_order_id()
+        caplog.set_level(logging.ERROR)
+
+        result = await EXPRESSIVE_DOORS[door](stack, OPERATOR)
+
+        if fails:
+            assert not result.is_success() and 'order ID allocation' in result.error
+            assert result.not_submitted is True and stack.journal('the-close')['status'] == 'REJECTED'
+            assert _sent(stack, 1) == []
+        else:
+            assert result.is_success(), result.error
+            assert [(t.order.orderType, float(t.order.totalQuantity)) for t in result.obj] == [('MKT', 100.0)]
+            assert _sent(stack, 1) == [('AUDIT', 'MKT', 'SELL', 100.0)]
+        assert broker.cancels == [stop_id] and _lock_is_free(stack)
+        assert [record for record in caplog.records if 'could not report the working exits' in record.getMessage()]
+
+        # the next request is served, and acts on nothing the failed report left behind
+        monkeypatch.undo()
+        caplog.clear()
+        sent = len(broker.sent)
+        later = await stack.api.place_standalone_order(other(), 'SELL', 50, 'STP')        # no stop price
+        assert not later.is_success() and 'structurally malformed' in later.error
+        assert not names_order(later, stop_id) and _sent(stack, sent) == []
+        assert len(_never_accounted_for(caplog)) == (1 if fault == 'the-record-cannot-be-read' else 0)
+        assert _record(stack) == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. The sentence adds no word a reply is filed by
+# ---------------------------------------------------------------------------
+
+def _filed(error, not_submitted):
+    """Every reading a caller makes of a failed reply's text, in one tuple."""
+    text = str(error)
+    return (
+        _is_transient_refusal(text),                                  # the trader's journal: RETRYABLE or REJECTED
+        'UNKNOWN:' in text,                                           # MMR.approve: leave the proposal APPROVED
+        deferral_text(text) is not None,                              # the executor: a deferred close waits
+        tuple(classify_submission(kind, True, False, text, not_submitted, False) for kind in KINDS),
+        tuple(classify_submission(kind, True, True, text, False, False) for kind in KINDS),
+        tuple(word in text if word.endswith(':') else word in text.lower() for word in CLASSIFIER_WORDS),
+    )
+
+
+class _Runtime:
+    """Only what ``Trader._account_for_displaced`` reads when it does not restore."""
+    _account_for_displaced = Trader._account_for_displaced
+    _displaced_note = Trader._displaced_note
+
+
+def _note(order_ids, symbol, **kwargs):
+    from types import SimpleNamespace
+    displaced = [(SimpleNamespace(symbol=symbol), SimpleNamespace(orderId=order_id), 1.0) for order_id in order_ids]
+    return asyncio.run(_Runtime()._displaced_note(displaced, symbol, restore=False, **kwargs))
+
+
+def test_the_sentence_carries_none_of_the_words_a_reply_is_filed_by():
+    note = _note([1, 22, 333], 'AUDIT', outcome_known=True)
+    assert note == (' Working exit order(s) [1, 22, 333] were CANCELLED to make room for this placement and '
+                    'were NOT re-placed: check `mmr orders` and re-protect AUDIT if it is still held.')
+    assert [word for word in CLASSIFIER_WORDS if word.lower() in note.lower()] == []
+    # the sentence of a caller that does NOT know the outcome is the one it always was - and
+    # says "unknown", which is why the expressive path does not use it
+    assert _note([1], 'AUDIT') == (
+        ' Working exit order(s) [1] were CANCELLED to make room for this placement and were NOT re-placed '
+        'because its outcome is unknown: check `mmr orders` and re-protect AUDIT if it is still held.')
+    assert _note([], 'AUDIT', outcome_known=True) == '' == _note([], 'AUDIT')
+
+
+# What a failed reply can say: the trader's own markers and prose, the words the classifiers
+# look for (in the cases they are written in), digits and punctuation.
+_FRAGMENTS = st.sampled_from([
+    'UNKNOWN: ', 'DEFERRED: ', 'PARTIAL: ', 'REJECTED: ', 'RETRYABLE: ', 'intent the-close: ', 'unknown', 'Unknown',
+    'timeout', 'timed out', 'Connection', 'connection', 'rejected', 'Refused', 'refusal', 'risk gate', 'Risk gate',
+    'margin', 'leverage', 'order ID allocation requires a positive integer', 'Order rejected by IB',
+    'broker submission did not return a receipt', 'all 100 held are reserved', ' (owner proposal)', '[7]', ' 12 ',
+    '. ', ': ', '\n', '', 'place_order()', 'No valid quantity', 'is on the denylist'])
+_BASE_TEXT = st.lists(_FRAGMENTS, max_size=8).map(''.join)
+_ORDER_IDS = st.lists(st.integers(min_value=1, max_value=99_999), min_size=1, max_size=5)
+
+
+@settings(max_examples=400, deadline=None)
+@given(base=_BASE_TEXT, order_ids=_ORDER_IDS, not_submitted=st.booleans(),
+       symbol=st.sampled_from(['AUDIT', 'OTHER', 'BRK B', 'WDS', '0700']))
+def test_appending_the_sentence_changes_no_reading_of_any_reply(base, order_ids, not_submitted, symbol):
+    """For ANY failed reply: the trader's journal status, ``MMR.approve``'s UNKNOWN test,
+    the executor's deferral and its filing (as a reply and as an exception, for an open, a
+    close and a stop) and the presence of every classifier word are the same with the
+    sentence as without it. Appended the way the expressive path appends it."""
+    note = _note(order_ids, symbol, outcome_known=True)
+    with_note = f'{base.rstrip(".")}.{note}'
+    assert _filed(with_note, not_submitted) == _filed(base, not_submitted)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', list(FAILURES))
+@pytest.mark.parametrize('door', list(EXPRESSIVE_DOORS))
+async def test_the_replies_the_real_stack_gives_are_read_the_same_with_and_without_the_sentence(
+        tmp_path, door, failure):
+    """The same on the replies themselves, as the real stack words them after a refusal, a
+    lost receipt and a broker rejection."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        await _place_book(stack, 'two-exits', STRATEGY)
+        _fail_the_close(stack.broker, failure)
+        result = await EXPRESSIVE_DOORS[door](stack, STRATEGY)
+        before = _without_the_note(result.error)
+        assert before != result.error and stack.journal('the-close')['error'] in before
+        assert _filed(result.error, result.not_submitted) == _filed(before, result.not_submitted)
+    finally:
+        stack.close()
+
+
+# -- through the real MMR.approve and the real AutoExecutor ------------------
+
+def _silently(server):
+    """The reply as it would be WITHOUT the sentence and the warnings: the record is read and
+    nothing is said (what the expressive path did before the repair, minus the record it left)."""
+    async def silent(result, symbol):
+        server.executioner.pop_displaced()
+    server._report_displaced = silent
+
+
+async def _strategy_exit_for_everything_held(ctx):
+    """A working exit under the strategy's own name for all 104 shares of the listing: the
+    strategy's close of 4 does not fit beside it, so reduction coordination cancels it for
+    the close. A take-profit, not a stop: a stop under its name the executor would adopt as
+    its disaster stop and cancel itself before it closes (as it does in production, where
+    the trader then has nothing left to cancel)."""
+    result = await ctx.api.place_standalone_order(HELD, 'SELL', 104, 'LMT', limit_price=12.5,
+                                                  order_ref=NATIVE_OWNER)
+    assert result.is_success(), result.error
+    return result.obj
+
+
+def _native_close(ctx, failure, silent):
+    """One strategy close of its 4 shares beside the strategy's own working exit, failing as
+    told. Returns what was filed, the reply as the executor kept it, and the exit's id."""
+    server = ctx.server
+    _native_holding_of_four(ctx)
+    stop = asyncio.run(_strategy_exit_for_everything_held(ctx))
+    if silent:
+        _silently(server)
+    place = server.client.subscribe_place_order.side_effect
+    if failure == 'refused':
+        allocate = server.client.ib.client.getReqId
+        server.client.ib.client.getReqId = lambda: -1
+    elif failure == 'lost':
+        async def no_receipt(contract, order):
+            raise ConnectionError('socket dropped during the send')
+        server.client.subscribe_place_order.side_effect = no_receipt
+    elif failure == 'rejected':
+        async def rejected(contract, order):
+            observable = await place(contract, order)
+            trade = server.placed[-1]
+            trade.orderStatus.status = 'Inactive'
+            server.order_tracker.on_trade(trade)
+            return observable
+        server.client.subscribe_place_order.side_effect = rejected
+
+    ctx.manager._process_signal(make_work(strategy_name=NATIVE_OWNER, conid=HELD.conId, action=Action.SELL,
+                                          bar_ts=TS + pd.Timedelta(minutes=1)))
+
+    server.client.subscribe_place_order.side_effect = place
+    if failure == 'refused':
+        server.client.ib.client.getReqId = allocate
+    closing, = ctx.manager.intents.all(strategy=NATIVE_OWNER, conid=HELD.conId, kind='CLOSE')
+    proposal = ctx.proposals.get(closing['payload']['proposal_id'])
+    error = str(closing['payload'].get('error') or '')
+    journal = server.server_order_journal().get(closing['intent_id'])
+    filed = dict(
+        intent=closing['status'],                                       # how the executor filed the close
+        proposal=proposal.status,                                       # how MMR.approve left the proposal
+        proposal_order_ids=len(proposal.order_ids or []),
+        journal=(journal['status'], len(journal['orders'])),            # the trader's own record of the attempt
+        sells=[(trade.order.orderType, float(trade.order.totalQuantity)) for trade in server.placed
+               if trade.order.action == 'SELL' and trade is not stop],
+        exit=stop.orderStatus.status,
+    )
+    return filed, error, stop.order.orderId
+
+
+# failure -> what is filed, by whom. Written out: the two runs of each row are compared with
+# this, not with each other, so a change that moved BOTH would still be seen.
+FILED = {
+    'placed': dict(intent='WORKING', proposal='EXECUTED', proposal_order_ids=1, journal=('SUBMITTED', 1),
+                   sells=[('MKT', 4.0)], exit='Cancelled'),
+    'refused': dict(intent='REJECTED', proposal='FAILED', proposal_order_ids=0, journal=('REJECTED', 0),
+                    sells=[], exit='Cancelled'),
+    'lost': dict(intent='UNKNOWN', proposal='APPROVED', proposal_order_ids=0, journal=('UNKNOWN', 1),
+                 sells=[], exit='Cancelled'),
+    # The executor reconciles the intent against the broker after an UNKNOWN reply: it finds
+    # the order the broker ended, with nothing filled.
+    'rejected': dict(intent='CANCELLED', proposal='APPROVED', proposal_order_ids=0, journal=('UNKNOWN', 1),
+                     sells=[('MKT', 4.0)], exit='Cancelled'),
+}
+
+
+@pytest.mark.parametrize('report', ['as-it-is', 'switched-off'])
+@pytest.mark.parametrize('failure', list(FILED))
+def test_approve_and_the_executor_file_a_close_the_same_with_and_without_the_report(native, failure, report):
+    """A strategy's close through the whole path - the real AutoExecutor, ``MMR.propose`` /
+    ``approve``, the RPC handler, the durable-intent Trader - beside the strategy's own
+    stop, which the close displaces. Run as it is, and with the report switched off.
+    What the executor files (and so whether it retries and whether the key stays reserved),
+    what ``approve`` leaves the proposal as, what the trader's journal says and what is at
+    the broker are the same in both; the one difference is that the failed reply, as the
+    executor keeps it, names the cancelled stop."""
+    filed, error, stop_id = _native_close(native, failure, silent=report == 'switched-off')
+    assert filed == FILED[failure], error
+    assert names_order(error, stop_id) is (report == 'as-it-is' and failure != 'placed'), error
+
+
+# ---------------------------------------------------------------------------
+# 4. The restore reads what it cancelled itself
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first', ['LMT', 'STP'], ids=['take-profit-first', 'stop-first'])
+async def test_two_legs_of_one_blocking_oca_group_cannot_both_go_back_and_the_reply_says_which(
+        tmp_path, caplog, first):
+    """A take-profit and a stop for all 100 shares, alternatives of ONE blocking OCA group:
+    at most one of them can trade, so together they fit the position. A trailing stop for
+    100 replaces both and the broker rejects it. Put back, they are two independent orders
+    (the group is gone) - 200 shares of exits on 100 - so the second re-placement cancels
+    the first to make room for itself.
+
+    The reply calls re-placed only what is working, names the leg that is gone by the id
+    it had, and the record of that second cancel is read by the restore - not left for the
+    next request. Nothing more is placed for the leg that was lost (N1)."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    legs = {'LMT': {'limit_price': 12.5}, 'STP': {'aux_price': 8.25}}
+    order = [first, 'STP' if first == 'LMT' else 'LMT']
+    try:
+        # Both legs reach the chokepoint as members of the group 'pair' (type 1: cancel the
+        # others with a block). MMR builds no such group itself; a bracket's legs get theirs
+        # from the broker.
+        chokepoint = stack.trader.executioner.subscribe_place_order_direct
+
+        async def in_the_group(approved):
+            approved.order.ocaGroup, approved.order.ocaType = 'pair', 1
+            return await chokepoint(approved)
+
+        stack.trader.executioner.subscribe_place_order_direct = in_the_group
+        placed = {}
+        for order_type in order:
+            result = await stack.api.place_standalone_order(audit(), 'SELL', 100, order_type, **legs[order_type])
+            assert result.is_success(), result.error
+            placed[order_type] = result.obj.order.orderId
+        del stack.trader.executioner.subscribe_place_order_direct
+        assert broker.cancels == [] and len(broker.working(audit())) == 2          # they fit: one group
+        assert {s.oca_group for s in broker.working(audit())} == {'pair'}
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.reject())
+        caplog.set_level(logging.ERROR)
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        assert not result.is_success() and 'REJECTED' in result.error
+        (working,) = broker.working(audit())                      # the leg re-placed last
+        assert working.order_type == order[1] and working.oca_group == '' and working.quantity == 100.0
+        lost_id = placed[order[0]]
+        assert f'Previous protective order(s) re-placed as [{working.order_id}].' in result.error
+        assert f'PREVIOUS PROTECTION [{lost_id}] WAS CANCELLED AND COULD NOT BE RESTORED' in result.error
+        # every id the reply calls re-placed is working; the one it re-placed and lost is not among them
+        again = [s for s in broker.sent if s.order_type == order[0]][-1]
+        assert broker.status(again.order_id) == 'Cancelled' and again.order_id != lost_id
+        assert not names_order(result.error, again.order_id)
+        assert [record for record in caplog.records
+                if f'order {lost_id} was re-placed as {again.order_id} and then CANCELLED again' in record.getMessage()]
+        # read by the restore: nothing is on record, and a later refused request finds nothing
+        assert _record(stack) == []
+        sent = len(broker.sent)
+        later = await stack.api.place_standalone_order(other(), 'SELL', 50, 'STP')        # no stop price
+        assert not later.is_success() and _sent(stack, sent) == [] and len(broker.working(audit())) == 1
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_two_exits_that_fit_are_both_put_back_and_none_is_called_lost(tmp_path):
+    """The control: a stop for 60 and a take-profit for 40 fit in 100 shares, before and
+    after. Both go back, the reply lists both, nothing is reported lost."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        before = await _place_book(stack, 'two-exits', '')
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.reject())
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+        assert not result.is_success() and 'COULD NOT BE RESTORED' not in result.error
+        assert _exits(stack) == sorted(before.values(), key=str)
+        assert all(names_order(result.error, s.order_id) for s in broker.working(audit()))
+        assert _record(stack) == []
+    finally:
+        stack.close()

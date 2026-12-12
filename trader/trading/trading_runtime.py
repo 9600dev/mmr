@@ -1552,7 +1552,14 @@ class Trader():
 
     @asynccontextmanager
     async def serialized_orders(self):
-        """Serialize exposure decisions through submission, reentrant for split legs."""
+        """Serialize exposure decisions through submission, reentrant for split legs.
+
+        The OUTERMOST acquisition is where one workflow ends and the next
+        begins, so it is also where a record of displaced exits that the
+        previous workflow never read is thrown away (see
+        ``_discard_unread_displaced``): what a placement cancelled is that
+        placement's to report, and no later request may act on it.
+        """
         task = asyncio.current_task()
         if getattr(self, '_order_lock_owner', None) is task:
             yield
@@ -1563,9 +1570,51 @@ class Trader():
         async with self._order_lock:
             self._order_lock_owner = task
             try:
+                # Inside the try: whatever happens here, the owner is reset.
+                self._discard_unread_displaced()
                 yield
             finally:
                 self._order_lock_owner = None
+
+    def _discard_unread_displaced(self) -> None:
+        """Drop, loudly, a displaced-exit record an EARLIER workflow left unread.
+
+        Reduction coordination records the caller's own working exits it
+        cancelled to make room for a new one, and the placement that caused
+        the cancel reads the record before it releases the order lock: to name
+        the orders in its reply, or to put them back. A record that is still
+        there when the next workflow takes the lock belongs to no request any
+        more. Applied to that next request it re-placed an old stop - or an
+        old MARKET close - for another instrument, on a position that could
+        be flat, and told a caller that had cancelled nothing that its exits
+        were gone (BUG-05).
+
+        So it is logged once at ERROR, naming every order, and nothing else is
+        done with it: NOT re-placed, NOT reported to the new request. The
+        orders it names were cancelled and may have left a position without
+        the exit it had; the line is the only trace, which is why it is an
+        ERROR.
+
+        Never raises. It runs at the start of every placement, exits included:
+        a failure to read or describe a stale record must not cost the order
+        that is waiting behind it.
+        """
+        try:
+            executioner = getattr(self, 'executioner', None)
+            if executioner is None or not hasattr(executioner, 'pop_displaced'):
+                return
+            left = executioner.pop_displaced()
+            if not isinstance(left, list) or not left:
+                return
+            from trader.trading.executioner import describe_displaced
+            lines = describe_displaced(left)
+            logging.error(
+                'working exit order(s) cancelled by an EARLIER placement were never accounted for by it; '
+                'the record is discarded here and nothing is re-placed for it - check `mmr orders` and '
+                're-protect what is still held: %s',
+                '; '.join(lines) if lines else f'{len(left)} unreadable record(s)')
+        except Exception as ex:
+            logging.error('could not discard an unread displaced-exit record (the placement goes on): %s', ex)
 
     def _journal_recovered(self) -> None:
         """A durable journal operation succeeded; clear the outage flag.
@@ -2376,8 +2425,68 @@ class Trader():
         args = (contract, action, quantity, execution_spec)
         kwargs = dict(algo_name=algo_name, approver_key=approver_key,
                       force_open=force_open, allow_open=allow_open)
-        return await self._run_order_intent('expressive', client_intent_id,
-                                           self._place_expressive_order, args, kwargs)
+        # A call made while this task already holds the order lock is one
+        # half of a position-crossing order (``_place_flip_split``). It leaves
+        # what it displaced on record for the outer call, which reports once
+        # for the whole placement.
+        owner = getattr(self, '_order_lock_owner', None)
+        nested = owner is not None and owner is asyncio.current_task()
+        async with self.serialized_orders():
+            result = await self._run_order_intent('expressive', client_intent_id,
+                                                 self._place_expressive_order, args, kwargs)
+            if not nested:
+                # Still under the lock hold that produced the record.
+                await self._report_displaced(result, getattr(contract, 'symbol', '?'))
+            return result
+
+    async def _report_displaced(self, result: SuccessFail, symbol: str) -> None:
+        """Say, in ``result``, which of the caller's working exits this
+        expressive placement cancelled to make room for itself.
+
+        approve, the AutoExecutor's close and the emergency close all end
+        here. Reduction coordination cancels the caller's own working exits
+        for them exactly as it does for `protect` and `close`, and until
+        2026-12 nothing on this path read the record: a close that went out
+        answered with no warnings while the stop was gone, a close that failed
+        named nothing, and the record stayed behind for a later request to
+        act on (BUG-05).
+
+        Something was placed (a success, or a position-crossing order whose
+        reduction went out): one line per cancelled exit in ``warnings``, as
+        on the other two paths. Nothing was, or it is not known: ONE sentence
+        naming the cancelled order ids is appended to the error.
+
+        REPORT ONLY. This places no order and cancels none; whether a
+        cancelled exit is put back on this path is the owner's decision (N1).
+        The appended sentence makes no statement about the outcome (the reply
+        it is appended to already does), so it adds none of the words a
+        reader files a reply by: a refusal stays a refusal and an UNKNOWN
+        stays UNKNOWN for ``sdk.approve`` and the AutoExecutor.
+
+        Never raises: the report is extra information on a reply and must not
+        replace it.
+        """
+        try:
+            executioner = getattr(self, 'executioner', None)
+            if executioner is None or not hasattr(executioner, 'pop_displaced'):
+                return
+            displaced = executioner.pop_displaced()
+            if not isinstance(displaced, list) or not displaced:
+                return
+            placed = result.is_success() or (isinstance(result.obj, dict) and 'reduction' in result.obj)
+            if placed:
+                from trader.trading.executioner import describe_displaced
+                lines = describe_displaced(displaced)
+                result.warnings = list(getattr(result, 'warnings', None) or []) + lines
+                for line in lines:
+                    logging.warning('place_expressive_order: %s', line)
+                return
+            note = await self._displaced_note(displaced, symbol, restore=False, outcome_known=True)
+            base = str(result.error or result.exception or 'order placement failed').rstrip('.')
+            result.error = f'{base}.{note}'
+        except Exception as ex:
+            logging.error('place_expressive_order: could not report the working exits this placement '
+                          'cancelled (its result stands as it is): %s', ex)
 
     async def _run_order_intent(self, operation: str, intent_id: str, call,
                                 args: tuple, kwargs: dict) -> SuccessFail:
@@ -4184,7 +4293,8 @@ class Trader():
                 return SuccessFail.fail(error=f'{type(ex).__name__}: {ex}.{note}')
             return SuccessFail.fail(exception=ex)
 
-    async def _account_for_displaced(self, displaced: list, symbol: str, *, restore: bool) -> str:
+    async def _account_for_displaced(self, displaced: list, symbol: str, *, restore: bool,
+                                     outcome_known: bool = False) -> str:
         """Text for a FAILED placement about the working exits that reduction
         coordination cancelled to make room for it; '' when there were none.
 
@@ -4194,13 +4304,21 @@ class Trader():
         would cancel it if it IS working (coordination displaces the caller's
         own reductions). Either way the caller is told; until 2026-11-14 only
         the IB-rejection path did either.
+
+        ``outcome_known=True`` (with ``restore=False``) is for a caller whose
+        reply already states what became of the placement - nothing was sent,
+        or its own verdict - and that does not put exits back: the sentence
+        then names the cancelled orders and gives no reason. "unknown" is one
+        of the words a reader files a reply by, so a sentence appended to a
+        reply that does not say it must not bring it in.
         """
         if not displaced:
             return ''
         if not restore:
             cancelled = [getattr(order, 'orderId', '?') for _contract, order, _remaining in displaced]
+            reason = '' if outcome_known else ' because its outcome is unknown'
             text = (f' Working exit order(s) {cancelled} were CANCELLED to make room for this placement and '
-                    f'were NOT re-placed because its outcome is unknown: check `mmr orders` and re-protect '
+                    f'were NOT re-placed{reason}: check `mmr orders` and re-protect '
                     f'{symbol} if it is still held.')
             logging.error('%s%s', symbol, text)
             return text
@@ -4213,11 +4331,45 @@ class Trader():
                      f'RESTORED — {symbol} IS UNPROTECTED.')
         return text
 
+    async def _displaced_note(self, displaced: list, symbol: str, *, restore: bool,
+                              outcome_known: bool = False) -> str:
+        """``_account_for_displaced`` for a caller that must keep its own reply.
+
+        The accounting is extra information on a failure. If it breaks, the
+        caller still appends a sentence - that working exits were cancelled
+        and could not be accounted for - to the failure it already has,
+        instead of replacing that failure with an exception.
+        """
+        try:
+            if outcome_known:
+                return await self._account_for_displaced(displaced, symbol, restore=restore, outcome_known=True)
+            # Asked the way it has always been asked when the outcome is not known.
+            return await self._account_for_displaced(displaced, symbol, restore=restore)
+        except Exception as ex:
+            logging.error('could not account for displaced exits of %s: %s', symbol, ex)
+            return (f' Working exit order(s) were CANCELLED to make room for this placement and '
+                    f'could not be accounted for ({type(ex).__name__}: {ex}): check `mmr orders` '
+                    f'and re-protect {symbol} if it is still held.')
+
     async def _restore_displaced(self, displaced: list) -> tuple:
         """Re-place protective orders that coordination cancelled for a
-        replacement the broker then rejected. Returns (restored_ids, lost_ids)."""
+        replacement the broker then rejected. Returns (restored_ids, lost_ids).
+
+        Each re-placement is itself a placement through the chokepoint, so its
+        reduction coordination can cancel the caller's own working exits that
+        do not fit beside it - and the exit most likely to be in its way is
+        the one this loop has just put back (the take-profit and the stop of a
+        filled bracket are 200 shares of exits on 100 held, re-placed as two
+        independent orders; a stop for 60 and a take-profit for 40 on a
+        position that has shrunk to 70). The record of those cancels is read
+        here, once, after the loop: an order this loop re-placed and a later
+        re-placement cancelled again is not working, so it is reported LOST
+        under the id it had before, never as re-placed. Report only: nothing
+        further is placed or cancelled for it.
+        """
         from trader.trading.order_acceptance import ACCEPTED, UNCONFIRMED, await_acceptance
         restored, lost = [], []
+        replaces: dict = {}        # the id an exit was re-placed under -> the id it had before
         for d_contract, d_order, remaining in displaced:
             old_id = getattr(d_order, 'orderId', '?')
             try:
@@ -4240,11 +4392,31 @@ class Trader():
                 verdict, _ = await await_acceptance(trade, timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))
                 if verdict in (ACCEPTED, UNCONFIRMED):
                     restored.append(trade.order.orderId)
+                    replaces[trade.order.orderId] = old_id
                 else:
                     lost.append(old_id)
             except Exception as ex:
                 logging.error('could not restore displaced protective order %s: %s', old_id, ex)
                 lost.append(old_id)
+        try:
+            cancelled_again = (self.executioner.pop_displaced()
+                               if hasattr(self.executioner, 'pop_displaced') else [])
+            for _contract, order, _remaining in cancelled_again if isinstance(cancelled_again, list) else []:
+                new_id = getattr(order, 'orderId', None)
+                if new_id in replaces and new_id in restored:
+                    restored.remove(new_id)
+                    lost.append(replaces[new_id])
+                    logging.error(
+                        'displaced protective order %s was re-placed as %s and then CANCELLED again to make '
+                        'room for a later re-placement: it is not working and is reported as not restored',
+                        replaces[new_id], new_id)
+                else:
+                    logging.warning(
+                        'restoring displaced protective orders cancelled working order %s (%s %s), which '
+                        'this restore had not placed', new_id, getattr(order, 'orderType', '?'),
+                        getattr(order, 'action', '?'))
+        except Exception as ex:
+            logging.error('could not read what restoring the displaced protective orders cancelled: %s', ex)
         return restored, lost
 
     @log_method

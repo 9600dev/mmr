@@ -14,9 +14,16 @@ over-reduce beside it. That is the safe choice and it has three obligations:
      stop on a position that may be gone.
 
 The record lives on the executioner between the chokepoint and whichever
-caller remembers to read it. What that shape got wrong is section 3 of the
-register (BUG-05, BUG-30, BUG-55) and is stated here as strict xfails. What it
-gets right was pinned for one path and one shape; the rest - the remaining
+caller reads it. What that shape got wrong is section 3 of the register
+(BUG-05, BUG-30, BUG-55). BUG-05 is repaired as far as it has one answer:
+every path now reads the record before it releases the order lock - `approve`
+and the emergency close name what they cancelled, a restore reads what it
+cancelled itself - and a record nobody read is thrown away, loudly, when the
+next request takes the lock (tests/test_displaced_record_one_placement.py).
+Stated here as strict xfails are what is left: BUG-55, BUG-30, and the cells
+that ask for cancelled exits to be PUT BACK on the doors where they are only
+named, which is the owner's decision N1. What the shape gets right was pinned
+for one path and one shape; the rest - the remaining
 quantity of a part-filled stop, the warnings of a successful `protect`, the
 reset of the record, the exit claim under which a stop is restored - could be
 changed with the suite green (register gap G08; S01 mutants M10, M10b, M55,
@@ -48,21 +55,18 @@ from staged_broker import TERMINAL, audit, names_order, other, staged_stack
 OPERATOR = ''                 # `mmr protect` sends no owner name: the operator class
 STRATEGY = 'orb_audit'        # a strategy is its own owner class
 
-BUG_05 = ('BUG-05: the displaced-order record outlives the placement that set it and the expressive '
-          'path (approve, emergency close) never reads it: exits cancelled to make room are neither '
-          'reported nor restored there, and a later refused request re-places or claims them')
 BUG_30 = ('BUG-30: a failed close never restores the working exits it cancelled, because the '
           'not_submitted flag the restore keys on is lost before the RPC layer reads it')
 BUG_55 = ('BUG-55: the displaced record is reset on every pass through the chokepoint, so the opening '
           'half of a fully submitted flip erases what its reduction cancelled')
-BUG_05_PUT_BACK = (BUG_05 + ' (after a refusal or a broker rejection this cell asks for the cancelled exits to '
-                   'be WORKING again, as `protect` leaves them today: a fix that only NAMES them in the reply - '
-                   'which S05 property 3 and S06 property 5 would accept - leaves it failing, and whether that '
-                   'is enough is then a decision to take, not an oversight)')
-BUG_05_RESTORE = ('BUG-05: (the same record; a consequence the register does not describe) putting a displaced '
-                  'exit back is itself a placement, its coordination can cancel a working exit - here the exit it '
-                  'has just restored - and nobody reads that record: the reply says both were re-placed, one of '
-                  'them is gone, and the record waits for a later request')
+# BUG-05 as far as it is NOT fixed. The expressive path (approve, the executor's close, the
+# emergency close) now reads the record and NAMES what it cancelled - on success in the
+# warnings, on failure in the error - and the record no longer outlives the placement.
+N1_PUT_BACK = ('decision needed: N1 (the part of BUG-05 that is not fixed) - after a refusal that provably sent '
+               'nothing, or a broker rejection, this cell asks for the exits the close cancelled to be WORKING '
+               'again, as `protect` leaves them. The expressive path now NAMES them in the failed reply and '
+               'puts nothing back: whether a cancelled exit is put back, on which doors and under which '
+               'checks, is the owner\'s decision, not an oversight')
 
 
 def _reducing(stack, contract=None):
@@ -572,7 +576,8 @@ async def test_a_placement_that_replaced_nothing_says_nothing(tmp_path):
 
 async def _an_expressive_close_displaces_the_stop_and_fills(stack):
     """AUDIT: stop working, an approve-style close cancels it and fills. The instrument is
-    flat and - today (BUG-05) - the record of the cancelled stop is still on the executioner."""
+    flat. (Until BUG-05 was repaired the record of the cancelled stop was still on the
+    executioner at this point; the close now reads it and names the stop in its reply.)"""
     await _protect(stack)
     close = await stack.api.place_expressive_order(
         audit(), 'SELL', 100, {'order_type': 'MARKET'}, algo_name='proposal')
@@ -653,9 +658,10 @@ def _lost_silently_cells():
                 continue        # the direct path returns the receipt; it does not wait for a verdict
             for book in BOOKS:
                 marks = ()
-                if path in ('approve', 'emergency'):
-                    # 'lost' asks only that what is gone is NAMED; the other two ask for it back
-                    marks = (pytest.mark.xfail(strict=True, reason=BUG_05 if failure == 'lost' else BUG_05_PUT_BACK),)
+                if path in ('approve', 'emergency') and failure != 'lost':
+                    # 'lost' asks only that what is gone is NAMED, and it is (BUG-05, fixed);
+                    # the other two ask for it back
+                    marks = (pytest.mark.xfail(strict=True, reason=N1_PUT_BACK),)
                 elif path == 'close' and failure == 'refused':
                     marks = (pytest.mark.xfail(strict=True, reason=BUG_30),)
                 yield pytest.param(path, failure, book, marks=marks, id=f'{path}-{failure}-{book}')
@@ -1011,18 +1017,20 @@ async def test_an_exit_cancelled_before_a_later_cancel_went_unconfirmed_is_not_l
         stack.close()
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_05_RESTORE)
 @pytest.mark.asyncio
 async def test_putting_two_exits_back_on_a_smaller_position_reports_only_what_is_working(tmp_path):
     """Stop 60 and take-profit 40 on 100 shares. Their replacement, a trailing stop for 100,
     sells 30 and is then cancelled: the broker's answer reads as a rejection, 70 shares are
     held, and both exits go back - but 60 + 40 no longer fit in 70.
 
-    Today the stop is re-placed for 60, and then the take-profit's re-placement cancels it to
-    make room for itself (coordination cancels the caller's own working exits). The reply
-    says 're-placed as [4, 5]'; order 4 is Cancelled; 70 shares are left with a take-profit
-    for 40 and no stop; and the cancelled stop sits on the record for a later request to
-    re-place (BUG-05). Found 2026-12-10 while stating the restore for two exits.
+    The stop is re-placed for 60, and then the take-profit's re-placement cancels it to
+    make room for itself (coordination cancels the caller's own working exits). Until
+    BUG-05 was repaired the reply said 're-placed as [4, 5]' with order 4 Cancelled, and the
+    cancelled stop sat on the record for a later request to re-place. Found 2026-12-10
+    while stating the restore for two exits. The restore now reads what it cancelled
+    itself: the reply calls the take-profit re-placed and the stop not restored. (70 shares
+    are still left with a take-profit for 40 and no stop: what a restore does about that
+    is decision N1.)
 
     Stated so that it holds however this is fixed - the second exit made to fit beside the
     first, or the loss reported: the working exits fit the position, and the reply does not
@@ -1048,7 +1056,6 @@ async def test_putting_two_exits_back_on_a_smaller_position_reports_only_what_is
         stack.close()
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_05_RESTORE)
 @pytest.mark.asyncio
 @pytest.mark.parametrize('side', list(_BRACKETS))
 async def test_the_legs_of_a_filled_bracket_reported_as_put_back_are_working(tmp_path, side):
@@ -1058,12 +1065,14 @@ async def test_the_legs_of_a_filled_bracket_reported_as_put_back_are_working(tmp
     not "fit" beside each other by its own arithmetic. A trailing stop replaces them and the
     broker rejects it.
 
-    Today the take-profit is put back, then the stop's re-placement cancels it to make room
-    for itself, and the reply says 're-placed as [5, 6]': order 5 is Cancelled, the position
-    has its stop and no take-profit, and the cancelled take-profit sits on the record for a
-    later request to find (BUG-05). Found 2026-12-10 while pinning what a restored
-    take-profit is sent as: test_both_legs_of_a_filled_bracket_are_put_back_at_the_exchange
-    needs a second lot of 100 shares in the position for the two legs to fit.
+    The take-profit is put back, then the stop's re-placement cancels it to make room for
+    itself. Until BUG-05 was repaired the reply said 're-placed as [5, 6]' with order 5
+    Cancelled, and the cancelled take-profit sat on the record for a later request to find.
+    Found 2026-12-10 while pinning what a restored take-profit is sent as:
+    test_both_legs_of_a_filled_bracket_are_put_back_at_the_exchange needs a second lot of
+    100 shares in the position for the two legs to fit. The restore now reads what it
+    cancelled itself and reports the take-profit as not restored. (The position still has
+    its stop and no take-profit: counting the two legs as alternatives is decision N1.)
 
     Stated so that it holds however this is fixed - the two legs of one bracket counted as
     alternatives, or the loss reported: nothing is left held at the gateway, and the reply
@@ -1093,15 +1102,17 @@ async def test_the_legs_of_a_filled_bracket_reported_as_put_back_are_working(tmp
 # ---------------------------------------------------------------------------
 # BUG-05 / BUG-55, as the behaviour they should be
 # ---------------------------------------------------------------------------
+#
+# The BUG-05 tests of this section were strict xfails until the repair: each of them
+# failed on the tree before it, for the reason its docstring gives.
 
-@pytest.mark.xfail(strict=True, reason=BUG_05)
 @pytest.mark.asyncio
 @pytest.mark.parametrize('book', list(BOOKS))
 @pytest.mark.parametrize('entry', ['approve', 'emergency'])
 async def test_an_approve_style_close_names_every_exit_it_replaced(tmp_path, entry, book):
     """The close goes out and the caller's exits are cancelled to make room, as on the other
-    two paths. Today the reply's warnings are empty: the stop (and the take-profit) are gone
-    and nobody was told."""
+    two paths. Before the repair the reply's warnings were empty: the stop (and the
+    take-profit) were gone and nobody was told."""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     broker = stack.broker
     try:
@@ -1116,12 +1127,12 @@ async def test_an_approve_style_close_names_every_exit_it_replaced(tmp_path, ent
         stack.close()
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_05)
 @pytest.mark.asyncio
 async def test_a_refused_request_for_another_instrument_sends_nothing_for_a_flat_one(tmp_path):
     """`mmr protect OTHER --stop 0 --force` after an approved close of AUDIT has filled.
-    Today the refusal answers 'Previous protective order(s) re-placed' and a GTC SELL STP
-    100 AUDIT is working against a position of zero: it opens a short when it triggers."""
+    Before the repair the refusal answered 'Previous protective order(s) re-placed' and a
+    GTC SELL STP 100 AUDIT was working against a position of zero: it opens a short when it
+    triggers."""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     broker = stack.broker
     try:
@@ -1139,15 +1150,14 @@ async def test_a_refused_request_for_another_instrument_sends_nothing_for_a_flat
         stack.close()
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_05)
 @pytest.mark.asyncio
 async def test_a_refused_request_never_resends_an_old_market_close(tmp_path):
     """The record holds whatever was cancelled, and that need not be a stop. An approved
     close of 25 is still working when an approved close of all 100 replaces it; the 100
-    fill. The cancelled order on record is a MARKET SELL 25 - and a refused `protect` of
-    another instrument "restores" it: a market order, at once, on a position of zero.
-    (Found by the state machine in test_displaced_state_machine.py, 2026-12-10; the register
-    describes only the re-placed stop.)"""
+    fill. The cancelled order was a MARKET SELL 25 - and before the repair a refused
+    `protect` of another instrument "restored" it: a market order, at once, on a position
+    of zero. (Found by the state machine in test_displaced_state_machine.py, 2026-12-10;
+    the register describes only the re-placed stop.)"""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     broker = stack.broker
     try:
@@ -1171,13 +1181,12 @@ async def test_a_refused_request_never_resends_an_old_market_close(tmp_path):
         stack.close()
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_05)
 @pytest.mark.asyncio
 async def test_a_refused_order_for_another_instrument_claims_no_cancelled_exits(tmp_path):
-    """The direct path reads the same stale record: a refused BUY of OTHER is told that a
-    working exit 'was CANCELLED to make room for this placement' - it cancelled nothing.
-    (Were that path to put back what it believes it cancelled, as it should for exits it
-    did cancel - BUG-30 - the same record would re-place the old stop on the flat AUDIT.)"""
+    """The direct path read the same stale record: before the repair a refused BUY of OTHER
+    was told that a working exit 'was CANCELLED to make room for this placement' - it had
+    cancelled nothing. (Were that path to put back what it believed it cancelled, the same
+    record would have re-placed the old stop on the flat AUDIT.)"""
     stack = staged_stack(tmp_path, held=100, other_held=0)        # no risk gate: an open is refused
     broker = stack.broker
     try:

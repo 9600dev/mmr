@@ -34,37 +34,33 @@ request these must hold:
      often enough that a reply naming one of two, a restore of one of two and a
      record of one of two each fail this machine.
 
-With the expressive path in the mix the machine finds BUG-05 (the record of
-what a placement cancelled outlives it, and a later refused request for another
-instrument re-places the old stop - or, found by this machine and not in the
-register, an old MARKET close; and an `approve` names nothing it cancelled), so
-that machine is a strict xfail. The same machine without the expressive
-requests passes today and is what notices a regression in the two paths that
-do read the record.
+With the expressive path in the mix the machine found BUG-05 (the record of
+what a placement cancelled outlived it, and a later refused request for another
+instrument re-placed the old stop - or, found by this machine and not in the
+register, an old MARKET close; and an `approve` named nothing it cancelled), so
+that machine was a strict xfail until the repair: the expressive path now
+reads the record before it releases the order lock (it names what it cancelled,
+in the warnings of a success and in the error of a failure) and a record nobody
+read is discarded when the next request takes the lock. The same machine
+without the expressive requests passed before the repair too and is what
+notices a regression in the two paths that always read the record.
 
 Invariant 4 names the mechanism rather than the harm, on purpose: 1 and 2 need
 a specific three-request sequence that random generation finds in about one
-run in three (measured over 40 seeds), which would make the strict xfail
-flaky. 4 - and 5 - fail on the first accepted `approve` that cancels anything,
-so the xfail is reliable; when the record is gone from the executioner
-altogether 4 holds trivially and the others remain. The xfail does expire:
-with the expressive path made to read the record (names on success, through a
-flip too; put back or named on failure) this machine passes - measured
-2026-12-10 against a scratch copy with that change applied.
+run in three (measured over 40 seeds), which would have made the strict xfail
+flaky. 4 - and 5 - failed on the first accepted `approve` that cancelled
+anything, so the xfail was reliable; were the record gone from the executioner
+altogether 4 would hold trivially and the others remain.
 """
 import asyncio
 import shutil
 import tempfile
 from pathlib import Path
 
-import pytest
 from hypothesis import HealthCheck, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
 from staged_broker import TERMINAL, audit, names_order, other, staged_stack
-
-BUG_05 = ('BUG-05: the displaced-order record outlives the placement that set it; a later refused '
-          'request re-places an old stop, for another instrument and on a position that may be flat')
 
 _INSTRUMENTS = st.sampled_from(['AUDIT', 'OTHER'])
 _OUTCOMES = st.sampled_from(['accepted', 'refused-before-the-broker', 'refused-after-coordination'])
@@ -233,13 +229,13 @@ class TheTwoPathsThatReadTheRecord(DisplacedRecordMachine):
 
 # The default profile: both machines together run in about 15 s (measured; the budget is 60 s).
 # derandomize: the same sequences on every run, so a failure here is a change in the code and
-# never the draw. The xfail machine gets more examples than it needs - over 40 random seeds it
-# failed within 32 - because a strict xfail that passes by luck fails the suite.
+# never the draw. The machine with the expressive path keeps the examples it was given as a
+# strict xfail (BUG-05; over 40 random seeds it failed within 32 on the tree before the repair).
 _SUPPRESS = [HealthCheck.too_slow, HealthCheck.filter_too_much]
 TestProtectAndClose = TheTwoPathsThatReadTheRecord.TestCase
 TestProtectAndClose.settings = settings(max_examples=60, stateful_step_count=12, deadline=None,
                                         derandomize=True, suppress_health_check=_SUPPRESS)
 
-TestProtectApproveAndClose = pytest.mark.xfail(strict=True, reason=BUG_05)(DisplacedRecordMachine.TestCase)
+TestProtectApproveAndClose = DisplacedRecordMachine.TestCase
 TestProtectApproveAndClose.settings = settings(max_examples=150, stateful_step_count=12, deadline=None,
                                                derandomize=True, suppress_health_check=_SUPPRESS)
