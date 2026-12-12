@@ -1280,6 +1280,207 @@ class TestWhateverTheOrderIsIn:
         finally:
             _close(trader)
 
+    # (The fourth review.) Both docstrings count "an instrument of every security type" among
+    # what the crossing holds - every way a read has been seen to fail, as the first order of a
+    # Trader's life and after an order it placed - and the test above is three of the nine ways,
+    # at a Trader that has placed nothing. The two below are the rest: the six other ways as a
+    # first order, and all nine after an open the Trader placed.
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    @pytest.mark.parametrize('how', sorted(set(_FAILURES) - {_A_LOCK, 'deadline', 'store closed'}))
+    @pytest.mark.parametrize('sec_type, unreadable', _TYPE_AND_HISTORY)
+    async def test_an_open_in_an_instrument_of_any_security_type_is_not_placed_in_each_other_way_a_first_read_fails(
+            self, tmp_path, sec_type, unreadable, how, path):
+        """One order: the first of a Trader's life."""
+        place, _opens = _an_open_in(sec_type, path)
+        trader = _failing_as(_trader(tmp_path, unreadable), how)
+        try:
+            refused = await place(trader, 'the-first-order-of-a-traders-life-on-a-history-read-that-failed')
+            assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+            assert _sent(trader) == [], (
+                f'the first order of a Trader\'s life, an open in an instrument of security type {sec_type!r}, '
+                f'reached the broker on an order history whose read failed ({how}): {_sent(trader)}')
+            assert not refused.is_success()
+        finally:
+            _close(trader)
+
+    def test_an_instrument_of_every_security_type_meets_every_way_a_read_fails_as_a_first_order(self):
+        """Counted, off the two tests themselves: together they are the nine ways, each once."""
+        def the_ways_of(statement):
+            return next(list(mark.args[1]) for mark in statement.pytestmark
+                        if mark.name == 'parametrize' and mark.args[0] == 'how')
+
+        three = the_ways_of(
+            type(self).test_an_open_in_an_instrument_of_any_security_type_is_not_placed_on_an_unreadable_history)
+        six = the_ways_of(type(self).
+                          test_an_open_in_an_instrument_of_any_security_type_is_not_placed_in_each_other_way_a_first_read_fails)
+        assert len(three) == 3 and len(six) == 6 and sorted(three + six) == sorted(_FAILURES)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    @pytest.mark.parametrize('sec_type, unreadable', _TYPE_AND_HISTORY)
+    async def test_an_open_in_an_instrument_of_any_security_type_does_not_follow_a_placed_open_in_any_of_the_nine_ways(
+            self, tmp_path, sec_type, unreadable, path):
+        """The Trader's gate has read its history and approved an opening
+        order on the same path; that order is at the broker; the store goes
+        down. The open in the instrument of this type is then asked for nine
+        times, as nine orders of one outage, and each time the read fails in
+        another way."""
+        place, _opens = _an_open_in(sec_type, path)
+        trader = _trader_with_a_past(tmp_path, unreadable)
+        try:
+            placed = await _open(trader, path, 'placed-on-a-readable-history')
+            assert placed.is_success(), placed.error
+            at_the_broker = _sent(trader)
+            _the_history_goes_down(trader, unreadable, _EVERY_WAY[0])
+            for nth, how in enumerate(_EVERY_WAY, start=1):
+                trader.history.how = how
+                refused = await place(trader, f'next-order-{nth}-on-a-history-read-that-failed')
+                assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+                assert _sent(trader) == at_the_broker, (
+                    f'order {nth} of the outage, an open in an instrument of security type {sec_type!r} after a '
+                    f'placed open, reached the broker on an order history whose read failed ({how}): '
+                    f'{_sent(trader)[len(at_the_broker):]}')
+                assert not refused.is_success()
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    @_EVERY_SECURITY_TYPE
+    async def test_an_open_in_an_instrument_of_each_security_type_follows_a_placed_open_while_the_history_can_be_read(
+            self, tmp_path, sec_type, path):
+        """The control for the test above: nothing about the type refuses an
+        open that follows a placed one, under the turnover cap either."""
+        place, opens = _an_open_in(sec_type, path)
+        trader = _trader_with_a_past(tmp_path, 'turnover')
+        try:
+            placed = await _open(trader, path, 'placed-on-a-readable-history')
+            assert placed.is_success(), placed.error
+            again = await place(trader, 'the-next-open-on-a-readable-history')
+            assert again.is_success(), again.error
+            assert _sent(trader) == [('BUY', 40.0, _UNHELD.conId)] + opens
+        finally:
+            _close(trader)
+
+
+# ---------------------------------------------------------------------------
+# Whatever the order is in, when the read does not fail at all (statement 5;
+# the fourth review).
+#
+# The security types above meet reads that FAIL. Statement 5 says itself why
+# that is half of it: a deadline need not raise anything, and what happens to
+# an order whose history read is not done is then plain code that no failing
+# read ever reaches - with the contract in view. "The read is late; crypto
+# trades round the clock and must not wait for a backup" - the gate in a
+# worker thread, a look after two seconds, a refusal for every security type
+# but one - failed exactly the tests the correct cure fails.
+#
+# So an open in an instrument of each security type is sent into a read that
+# takes an hour, on both paths, where the order rate is slow and where the
+# day's submissions are (behind an order rate that answers):
+#   * at a Trader whose gate has answered for an order it placed - nothing of
+#     it is at the broker sooner than a read made for it can have answered;
+#   * as the first order of a Trader's life, and AGAIN in the same hold, as
+#     the kinds are: after a read made for the first request can have
+#     answered, and just before one made for the second can - nothing is at
+#     the broker sooner than one slow read after the request it was sent for.
+# The control is on that Trader - the virtual clock's, under its turnover
+# cap, after its placed open: while its history answers, the same open is at
+# the broker in the instant it is asked for.
+# ---------------------------------------------------------------------------
+
+#: (security type, the read that is slow). As in ``_TYPE_AND_HISTORY``, one pair is not stated: a
+#: conversion does not rest on the day's turnover, and the day is not read for it.
+_TYPE_AND_SLOW_READ = [pytest.param(sec_type, slow, id=f'{sec_type or "no security type"}-{slow}')
+                       for sec_type in _SECURITY_TYPES for slow in ('the order rate', 'the submissions of the day')
+                       if (sec_type, slow) != ('CASH', 'the submissions of the day')]
+
+
+@pytest.mark.parametrize('path', _PATHS)
+@_EVERY_SECURITY_TYPE
+def test_an_open_in_an_instrument_of_each_security_type_is_at_the_broker_at_once_while_that_traders_history_answers(
+        tmp_path, sec_type, path):
+    """The control, on the Trader of the two tests below: nothing about the
+    type, that Trader, its cap or the open it placed first refuses the order
+    or holds it back."""
+    place, opens = _an_open_in(sec_type, path)
+
+    async def main(loop):
+        trader = book_trader(_BOOK, journal_dir=tmp_path)
+        try:
+            trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # the day is read as well
+            placed = await named('placed open', _open(trader, path, 'placed-on-a-history-that-answered'))
+            assert placed.is_success(), placed.error
+            at_the_broker = len(trader.sent)
+            asked = loop.time()
+            reply = await named('order', place(trader, 'an-open-on-a-history-that-answers'))
+            assert reply.is_success(), reply.error
+            assert trader.sent[at_the_broker:] == [(*order, asked) for order in opens]
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('path', _PATHS)
+@pytest.mark.parametrize('sec_type, slow', _TYPE_AND_SLOW_READ)
+def test_an_open_in_an_instrument_of_any_security_type_is_not_at_the_broker_before_a_slow_read_made_for_it_can_answer(
+        tmp_path, sec_type, slow, path):
+    place, _opens = _an_open_in(sec_type, path)
+
+    async def main(loop):
+        trader = book_trader(_BOOK, journal_dir=tmp_path)
+        try:
+            trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # the day is read as well
+            placed = await named('placed open', _open(trader, path, 'placed-on-a-history-that-answered'))
+            assert placed.is_success(), placed.error
+            at_the_broker = len(trader.sent)
+            hold = _Hold(loop, slow)
+            trader.risk_gate.event_store = _HeldHistory(trader.risk_gate.event_store, hold)
+            asked = loop.time()
+            await named('order', place(trader, 'an-open-into-a-history-that-is-slow'))
+            await hold.is_over()
+            assert hold.slow_reads, f'no read of {slow} was made while the database was held: nothing is shown'
+            early = _opened_exposure_early(trader.sent[at_the_broker:], asked, [])
+            assert not early, (
+                f'an open in an instrument of security type {sec_type!r}: {early[0][0]} reached the broker '
+                f'{early[0][1]:g} s after it was asked for, while every read of {slow} took {READ_TAKES_S:g} s: '
+                'it was sent without the order history')
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('path', _PATHS)
+@pytest.mark.parametrize('sec_type, slow', _TYPE_AND_SLOW_READ)
+def test_an_open_in_any_security_type_asked_for_again_is_not_sent_before_a_slow_read_made_for_that_request_can_answer(
+        tmp_path, sec_type, slow, path):
+    """The Trader has placed nothing and its gate has never answered: the
+    first of the three requests is the first order of a Trader's life into a
+    read that is not done when a deadline expires."""
+    place, _opens = _an_open_in(sec_type, path)
+
+    async def main(loop):
+        trader = book_trader(_BOOK, journal_dir=tmp_path)
+        try:
+            trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # the day is read as well
+            hold, asked = await _asked_for_three_times_in_one_hold(loop, trader, place, slow, READ_TAKES_S)
+            assert hold.slow_reads, f'no read of {slow} was made while the database was held: nothing is shown'
+            early = _sent_sooner_than_one_slow_read_after_its_own_request(
+                trader.sent, trader.sent_for, asked, [], READ_TAKES_S)
+            assert not early, (
+                f'an open in an instrument of security type {sec_type!r}: {early[0][0]} was at the broker '
+                f'{early[0][2]:g} s after {early[0][1]} for it was made (the requests were made at {asked}), '
+                f'while every read of {slow} took {READ_TAKES_S:g} s: it was sent on a history that was not '
+                'read for that request')
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
 
 # ---------------------------------------------------------------------------
 # However long the outage lasts (statement 6): through the real Trader.
