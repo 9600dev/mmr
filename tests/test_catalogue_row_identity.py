@@ -1006,6 +1006,56 @@ def test_a_universe_finds_a_ticker_only_by_the_whole_ticker_and_a_conid_only_by_
     assert universe.find_symbol(4391) == amd and universe.find_contract(Contract(conId=4036812)) == sydney
 
 
+def test_a_universe_does_not_find_a_ticker_by_its_first_word_or_by_most_of_its_characters():
+    """BRK B, GOOGL and the preferred share JPM PRC are held; `BRK`, `GOOG` and `JPM` are not.
+    The first word of a held ticker finds nothing - not where one class share is held and not
+    where both are - nor do four of GOOGL's five characters, five and six of JPM PRC's seven,
+    a last word or the last four characters; nor do seven or eight of the nine digits of a
+    held conId, by ``find_symbol`` or by ``find_contract``. With GOOG and JPM held as well -
+    after the tickers that start with them, or before - each text finds its OWN row; and where
+    only GOOG and JPM are held, `GOOGL` and `JPM PRC` find nothing."""
+    class_a, class_b, googl, goog, common, preferred, tokyo = (
+        definition(**row) for row in (BRK_A, BRK_B, GOOGL, GOOG, JPM, JPM_PRC, TOKYO_4391))
+    universe = Universe('watch', [class_b, googl, preferred, tokyo])
+    assert universe.find_symbol('BRK B') == class_b and universe.find_symbol('GOOGL') == googl
+    assert universe.find_symbol('JPM PRC') == preferred
+    for text in ('BRK', 'B', 'GOOG', 'OOGL', 'JPM', 'JPM P', 'JPM PR', 'PRC'):
+        assert universe.find_symbol(text) is None, f'{text!r} found {universe.find_symbol(text)}'
+    for number in (1282219, 12822198, 2822198, 28221987):
+        assert universe.find_symbol(number) is None, number
+        assert universe.find_contract(Contract(conId=number)) is None, number
+    both_classes = Universe('watch', [class_a, class_b])
+    assert both_classes.find_symbol('BRK') is None
+    assert both_classes.find_symbol('BRK A') == class_a and both_classes.find_symbol('BRK B') == class_b
+    for rows in ([googl, goog, preferred, common], [goog, googl, common, preferred]):
+        held = Universe('watch', rows)
+        assert held.find_symbol('GOOG') == goog and held.find_symbol('GOOGL') == googl
+        assert held.find_symbol('JPM') == common and held.find_symbol('JPM PRC') == preferred
+    only_the_short = Universe('watch', [goog, common])
+    assert only_the_short.find_symbol('GOOGL') is None and only_the_short.find_symbol('JPM PRC') is None
+
+
+CONID_4391_SPELLED = ('4391', '04391', '+4391', '4_391', ' 4391', '4391 ', '4391.0', '４３９１')
+
+
+def test_a_text_that_only_spells_a_conid_is_not_that_conid(db):
+    """A text is a ticker, however it spells a number. AMD (conId 4391) and the Sydney listing
+    of BHP are held and no ticker is a number. The text `4391` finds nothing, and neither does
+    any other text that could be READ as that number: with a leading zero, a sign, an
+    underscore, space around it, a decimal point, or in full-width digits. In a universe and in
+    the catalogue; the int 4391 finds AMD."""
+    amd, sydney = definition(**AMD), definition(**BHP_ASX)
+    universe = Universe('us', [amd, sydney])
+    accessor = accessor_for(db)
+    accessor.update(universe)
+    assert universe.find_symbol(4391) == amd and accessor.resolve_symbol(4391) == [amd]
+    for text in CONID_4391_SPELLED:
+        assert universe.find_symbol(text) is None, f'the text {text!r} found the row whose conId is 4391'
+        assert accessor.resolve_symbol(text) == [], f'the text {text!r} was answered with the row whose conId is 4391'
+        assert accessor.resolve_symbol(text, universe='us') == [], text
+    assert universe.find_symbol(4391) == amd and accessor.resolve_symbol(4391) == [amd]
+
+
 def test_today_a_universe_compares_a_ticker_as_written():
     """TODAY, pinned by name (the same reservation as for the catalogue's own comparison above:
     these spellings name no other instrument): another case or a space around the ticker finds
@@ -1013,6 +1063,16 @@ def test_today_a_universe_compares_a_ticker_as_written():
     universe = Universe('watch', [definition(**BHP_ASX), definition(**BRK_B)])
     assert universe.find_symbol('BHP') == definition(**BHP_ASX)
     for text in ('bhp', 'Bhp', ' BHP', 'BHP ', 'BRKB', 'BRK.B', 'BRK  B'):
+        assert universe.find_symbol(text) is None, text
+
+
+def test_today_a_universe_compares_a_digit_ticker_as_written():
+    """TODAY, pinned by name beside the catalogue's own pin of the same spellings: Hong Kong's
+    `0700` is found as `0700`; without its zero, or with one more, nothing is found - a ticker
+    of digits is compared as text and not as the number it spells."""
+    universe = Universe('hk', [definition(**TENCENT), definition(**AMD)])
+    assert universe.find_symbol('0700') == definition(**TENCENT)
+    for text in ('700', '00700'):
         assert universe.find_symbol(text) is None, text
 
 

@@ -28,9 +28,10 @@ import pytest
 from hypothesis import event, given, settings, strategies as st
 
 from catalogue_harness import (
-    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, LIBRARY, NEAR_TICKERS, STM_MILAN, STM_PARIS, TOKYO_4391,
-    MemoryStore, Service, catalogue_config, definition, json_cli, listings, near_changes, near_instruments,
-    near_parts, near_texts, run_cli, sdk_for, stored, stored_ids,
+    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, EVERY_PART, LIBRARY, NEAR_TICKERS, STM_MILAN, STM_PARIS,
+    TOKYO_4391, MemoryStore, Service, catalogue_config, definition, first_word, json_cli, kinds_of_part, listings,
+    near_changes, near_instruments, near_parts, near_pool, near_texts, proper_prefixes, run_cli, sdk_for, stored,
+    stored_ids,
 )
 from trader import mmr_cli
 from trader.data import universe as universe_module
@@ -43,6 +44,19 @@ AIG_HOME = dict(con_id=61319701, symbol='AIG', exchange='NYSE', primary='NYSE', 
 # Biglari Holdings: a ticker of its own, and a prefix of BHP.
 BH = dict(con_id=316162093, symbol='BH', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
 HP = dict(con_id=9039, symbol='HP', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
+# Two class shares whose tickers share their first word; two listings of which one ticker is four
+# of the other's five characters; a common stock and a preferred share whose ticker starts with it.
+BRK_A = dict(con_id=72063588, symbol='BRK A', exchange='SMART', primary='NYSE', currency='USD',
+             valid='SMART,NYSE')
+BRK_B = dict(con_id=72063691, symbol='BRK B', exchange='SMART', primary='NYSE', currency='USD',
+             valid='SMART,NYSE')
+GOOGL = dict(con_id=208813719, symbol='GOOGL', exchange='SMART', primary='NASDAQ', currency='USD',
+             valid='SMART,NASDAQ')
+GOOG = dict(con_id=208813720, symbol='GOOG', exchange='SMART', primary='NASDAQ', currency='USD',
+            valid='SMART,NASDAQ')
+JPM = dict(con_id=1520593, symbol='JPM', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
+JPM_PRC = dict(con_id=344809106, symbol='JPM PRC', exchange='SMART', primary='NYSE', currency='USD',
+               valid='SMART,NYSE')
 
 
 class RecordingMMR:
@@ -466,6 +480,20 @@ def test_remove_of_a_number_does_not_match_a_conid_that_was_imported_as_text(db,
     assert stored(db, 'imported') == before and out == 'Symbol "4391" not found in imported'
 
 
+@pytest.mark.parametrize('text', ['04391', '+4391', '4_391', '4391.0', '４３９１', '439', '391', '43910'])
+def test_remove_of_a_text_that_only_spells_a_conid_or_part_of_one_removes_nothing(db, capsys, text):
+    """The number typed another way - with a leading zero, a sign, an underscore, a decimal
+    point, in full-width digits - is still a text and the ticker of no row; and so are the
+    first three of the conId's four digits, its last three, and the four with one more. `us`
+    holds AMD (conId 4391) and nothing whose ticker is that text: nothing is removed, and the
+    answer says the text was not found."""
+    rows = [definition(**BHP_ASX), definition(**AMD), definition(**STM_PARIS)]
+    seed(db, us=rows)
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'us', text)
+    assert stored(db, 'us') == rows, f'`universe remove us {text}` removed the row whose conId is 4391: {out}'
+    assert out == f'Symbol "{text}" not found in us'
+
+
 @pytest.mark.parametrize('text', ['BH', 'B', 'HP', 'H', 'BHPX', 'XBHP', 'BPH', 'BHQ'])
 def test_remove_of_a_text_that_is_only_near_a_stored_ticker_removes_nothing(db, capsys, text):
     """`universe remove watch B` where BHP is the one ticker in `watch` that starts with B:
@@ -478,6 +506,54 @@ def test_remove_of_a_text_that_is_only_near_a_stored_ticker_removes_nothing(db, 
     assert stored(db, 'watch') == rows, f'`universe remove watch {text}` removed BHP'
     assert out == f'Symbol "{text}" not found in watch'
     assert stored(db, 'other') == [definition(**BHP_ASX)]
+
+
+@pytest.mark.parametrize('text', ['BRK', 'B', 'GOOG', 'OOGL', 'JPM', 'JPM P', 'JPM PR', 'PRC'])
+def test_remove_of_a_first_word_or_of_most_of_a_stored_ticker_removes_nothing(db, capsys, text):
+    """`universe remove watch BRK` where BRK B is the one class share in `watch`: nothing goes.
+    `BRK` is the first word of the ticker and not the ticker (and where both class shares are
+    held it would not even say which). Nor does `GOOG` remove GOOGL - four of its five
+    characters, and another listing - or `JPM` the preferred share JPM PRC; nor do five or six
+    of that ticker's seven characters, a last word or a last four characters. The answer says
+    the text was not found and every row is still there, in its place, here and in the other
+    universe that holds two of them."""
+    rows = [definition(**AMD), definition(**BRK_B), definition(**GOOGL), definition(**JPM_PRC)]
+    seed(db, watch=rows, other=[definition(**BRK_B), definition(**GOOGL)])
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text)
+    assert stored(db, 'watch') == rows, f'`universe remove watch {text}` removed a row: {out}'
+    assert out == f'Symbol "{text}" not found in watch'
+    assert stored(db, 'other') == [definition(**BRK_B), definition(**GOOGL)]
+
+
+def test_remove_of_the_first_word_of_two_class_shares_removes_neither(db, capsys):
+    """BRK A and BRK B are both held. `universe remove watch BRK` removes neither - not the
+    first, not both - and says `BRK` was not found; `universe remove watch "BRK B"` then
+    removes the class B share and leaves the class A share."""
+    rows = [definition(**BRK_A), definition(**AMD), definition(**BRK_B)]
+    seed(db, watch=rows)
+    assert run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', 'BRK') == 'Symbol "BRK" not found in watch'
+    assert stored(db, 'watch') == rows
+    assert run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', 'BRK B') == 'Removed BRK B from watch'
+    assert stored(db, 'watch') == [definition(**BRK_A), definition(**AMD)]
+
+
+@pytest.mark.parametrize('held', [(GOOG, GOOGL, JPM, JPM_PRC), (GOOGL, GOOG, JPM_PRC, JPM)],
+                         ids=['the shorter stored first', 'the longer stored first'])
+@pytest.mark.parametrize('removed', [('GOOG', 'JPM'), ('GOOGL', 'JPM PRC')], ids=['the shorter', 'the longer'])
+def test_remove_of_one_of_two_tickers_that_start_alike_leaves_the_other(db, capsys, held, removed):
+    """GOOG beside GOOGL, and the common stock JPM beside the preferred share JPM PRC, stored
+    in either order. `universe remove watch GOOG` takes out GOOG and leaves GOOGL, which starts
+    with it; `remove watch GOOGL` takes out GOOGL and leaves GOOG; `remove watch JPM` leaves
+    the preferred share, whose first word it is, and `remove watch "JPM PRC"` the common stock.
+    Each command removes the one row whose WHOLE ticker was typed, and says so."""
+    rows = [definition(**AMD)] + [definition(**spec) for spec in held]
+    seed(db, watch=rows)
+    for ticker in removed:
+        out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', ticker)
+        rows = [row for row in rows if row.symbol != ticker]
+        assert stored(db, 'watch') == rows, f'`universe remove watch {ticker}`: {out}'
+        assert out == f'Removed {ticker} from watch'
+    assert len(rows) == 3
 
 
 @pytest.mark.parametrize('order', ['BHP BH HP', 'BH HP BHP', 'HP BHP BH'])
