@@ -22,8 +22,14 @@ What is stated here does not mention that variable, except to take it away:
   with every opt-out absent, and whatever the proxy function has become;
 * the real proxy runs only for a test that hands ``run_mmr`` the ``Docker``
   stand-in (the control: the same install then does hand the command over);
-* nothing a test runs can start a process by any route the standard library has;
-  an attempt is refused before anything starts and is not swallowed;
+* nothing a test runs can start a process by any route the standard library has
+  from Python code - the ones the interpreter announces with an auditing event,
+  and multiprocessing, which it does not announce: a child on any start method,
+  the worker of a pool, the server of a manager, a request to the fork server,
+  the fork server and the resource tracker themselves. An attempt is refused
+  before anything starts and is not swallowed. (Not claimed, here or in the
+  harness: native code that forks or execs by itself, and what a thread older
+  than the seal does.);
 * that holds for the helpers as well - also where a helper reaches past the
   recorder the harness puts under it, while its module is being loaded, and in
   the one place where helpers are called before any fixture exists (a sweep over
@@ -33,12 +39,22 @@ What is stated here does not mention that variable, except to take it away:
 
 This module tries, on purpose, to start processes (a binary at a path that cannot
 exist) to see them refused. It therefore does NOT import the autouse seal - that
-one ends the session on an attempt - and seals what it runs itself.
+one ends the session on an attempt - and seals what it runs itself. A child of
+multiprocessing is this interpreter, not a binary that can be made not to exist:
+in those tests a recorder is under each name the seal stands in for, so that a
+seal that failed would end in the recorder and never in a child.
 """
 from __future__ import annotations
 
+import _posixsubprocess
 import ast
 import asyncio
+import concurrent.futures
+import multiprocessing
+import multiprocessing.forkserver
+import multiprocessing.process
+import multiprocessing.resource_tracker
+import multiprocessing.util
 import os
 import subprocess
 import sys
@@ -180,8 +196,10 @@ def test_a_proxy_the_harness_cannot_find_is_an_error_and_no_command_runs(monkeyp
 
 DOCKER_ARGV = [Docker.BINARY, 'exec', '-u', 'trader', 'mmr-mmr-1', 'mmr', 'approve', '42']
 
-# The standard library's ways to start a process, each aimed at a binary that does
-# not exist (so that a seal that failed would end in FileNotFoundError, not docker).
+# The standard library's ANNOUNCED ways to start a process - the interpreter raises
+# an auditing event before it acts - each aimed at a binary that does not exist (so
+# that a seal that failed would end in FileNotFoundError, not docker). The ways it
+# does NOT announce are multiprocessing's: MULTIPROCESSING, further down.
 ROUTES = {
     'subprocess.run': lambda: subprocess.run(DOCKER_ARGV, capture_output=True),
     'subprocess.Popen': lambda: subprocess.Popen(DOCKER_ARGV),
@@ -423,6 +441,417 @@ def test_the_autouse_fixture_seals_the_whole_test_and_ends_the_session_after_an_
     with pytest.raises(StopIteration):                   # a test that tried nothing just ends
         next(quiet)
     assert not harness.is_sealed()
+
+
+def test_the_events_the_seal_watches_are_these_nine():
+    """Written out here, not read from the harness: the eight announced above and
+    ``os.startfile``, which is how Windows opens a file with its program - refused
+    like the rest."""
+    assert harness._STARTS_A_PROCESS == {'subprocess.Popen', 'os.exec', 'os.posix_spawn', 'os.spawn', 'os.system',
+                                         'os.fork', 'os.forkpty', 'pty.spawn', 'os.startfile'}
+    with sealed() as attempts:
+        with pytest.raises(LeftTheProcess):
+            _audited('os.startfile')
+    assert len(attempts) == 1 and attempts[0].startswith('os.startfile: ')
+
+
+# --------------------------------------------------------------------------- no process through multiprocessing
+
+# multiprocessing starts a child WITHOUT an auditing event unless its start method
+# is fork. A seal that watched the events alone let a `spawn` child, a `forkserver`
+# child and the worker of a ProcessPoolExecutor run to their end (measured with
+# the harness as it was: exit code 0 three times, nothing recorded). The harness
+# now puts a stand-in in front of three names while something is sealed.
+#
+# In the tests below a RECORDER is under each of those names - put there before
+# anything is sealed, so that the seal's stand-in stands in front of IT. A seal
+# that failed ends in a recorder and never in a child, and "nothing was started"
+# is stated as "no recorder was reached".
+
+class ReachedTheInterpreter(BaseException):
+    """A call got as far as one of the three names (to its recorder, here)."""
+
+
+NOBODYS_CHILD = 4_999_999            # a pid above every one macOS and Linux hand out, for a recorder that answers
+
+
+class Underneath:
+    """What is under the three names for the length of one test: recorders.
+    ``reached`` is every call that got as far as one of them. A recorder raises
+    :class:`ReachedTheInterpreter` - nothing goes on as if a process had been
+    started - unless the test gave it an ``answer`` to hand back."""
+
+    NAMES = ((multiprocessing.process.BaseProcess, 'start'),
+             (multiprocessing.forkserver, 'connect_to_new_process'),
+             (_posixsubprocess, 'fork_exec'))
+    _NO_ANSWER = object()
+
+    def __init__(self, monkeypatch):
+        self.reached: list = []
+        self.answer = self._NO_ANSWER
+        self.own = self.now()                            # the interpreter's own: nothing is sealed yet
+        for where, name in self.NAMES:
+            monkeypatch.setattr(where, name, self._recorder(name))
+        self.recorders = self.now()
+
+    def _recorder(self, name: str):
+        def reached(*args, **kwargs):
+            self.reached.append((name, args, kwargs))
+            if self.answer is self._NO_ANSWER:
+                raise ReachedTheInterpreter(name)
+            return self.answer
+        return reached
+
+    def now(self) -> dict:
+        """What is under each of the three names at this moment."""
+        return {name: getattr(where, name) for where, name in self.NAMES}
+
+
+@pytest.fixture
+def underneath(monkeypatch) -> Underneath:
+    return Underneath(monkeypatch)
+
+
+def _ends_in(action):
+    """What ``action`` ended in: the exception (of any kind), or None if it returned."""
+    try:
+        action()
+    except BaseException as ended:                       # LeftTheProcess is one, and so is the recorders' own
+        return ended
+    return None
+
+
+def _child(method: str, **process):
+    """Start a child that would run ``os.getpid`` and exit, by this start method."""
+    return lambda: multiprocessing.get_context(method).Process(
+        target=os.getpid, name='wp29-child', **process).start()
+
+
+_FORK = multiprocessing.get_context('fork')              # a pool on this start method needs no named semaphore
+_GETPID = f'{os.getpid.__module__}.getpid'               # posix.getpid
+
+# Every way multiprocessing gets a process started, with the route its attempt
+# must name and what it must say was to be started. (A pool or a manager on the
+# spawn start method goes through the same door; built on `fork` here because on
+# spawn its queues first register named semaphores with the resource tracker,
+# which is the last row - and a refused registration leaves a semaphore behind.)
+MULTIPROCESSING = {
+    'a spawn child': (_child('spawn'), 'multiprocessing.Process.start', f"SpawnProcess 'wp29-child' to run {_GETPID}"),
+    'a forkserver child': (_child('forkserver'), 'multiprocessing.Process.start',
+                           f"ForkServerProcess 'wp29-child' to run {_GETPID}"),
+    'a fork child': (_child('fork'), 'multiprocessing.Process.start', f"ForkProcess 'wp29-child' to run {_GETPID}"),
+    'the worker of a process pool': (
+        lambda: concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=_FORK).submit(os.getpid),
+        'multiprocessing.Process.start', 'to run concurrent.futures.process._process_worker'),
+    'the worker of a multiprocessing pool': (
+        lambda: _FORK.Pool(1), 'multiprocessing.Process.start', 'to run multiprocessing.pool.worker'),
+    'the server of a manager': (
+        lambda: _FORK.Manager(), 'multiprocessing.Process.start',
+        'to run multiprocessing.managers.BaseManager._run_server'),
+    'a child asked of the fork server': (
+        lambda: multiprocessing.forkserver.connect_to_new_process([]),
+        'multiprocessing.forkserver.connect_to_new_process', 'a child of the fork server'),
+    'a program through the primitive multiprocessing uses': (
+        lambda: multiprocessing.util.spawnv_passfds(Docker.BINARY, DOCKER_ARGV, ()),
+        '_posixsubprocess.fork_exec', Docker.BINARY),
+    'the resource tracker': (
+        lambda: multiprocessing.resource_tracker.ResourceTracker().ensure_running(),
+        '_posixsubprocess.fork_exec', 'from multiprocessing.resource_tracker import main'),
+}
+
+
+@pytest.mark.parametrize('route', MULTIPROCESSING)
+def test_inside_a_seal_nothing_of_multiprocessing_starts_a_process(underneath, route):
+    """Refused where it is made and BEFORE the interpreter's own function is
+    reached; the attempt is kept, names the route and says what was to be
+    started."""
+    action, named, to_start = MULTIPROCESSING[route]
+    with sealed() as attempts:
+        ended = _ends_in(action)
+    assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+    assert underneath.reached == []
+    assert len(attempts) == 1, attempts
+    assert attempts[0].startswith(f'{named}: ') and to_start in attempts[0] and attempts[0] in str(ended)
+
+
+@pytest.mark.parametrize('route', MULTIPROCESSING)
+def test_the_same_route_arrives_at_the_interpreters_function_when_nothing_is_sealed(underneath, route):
+    """The control: with no seal in the way every row above does arrive at the name
+    its attempt speaks of - "refused" is not "it would not have got there anyway"."""
+    action, named, _ = MULTIPROCESSING[route]
+    ended = _ends_in(action)
+    assert isinstance(ended, ReachedTheInterpreter)
+    assert [name for name, _, _ in underneath.reached] == [named.rsplit('.', 1)[-1]]
+
+
+def test_the_names_the_seal_stands_in_for_are_these_three():
+    assert [(where, name) for where, name, _, _ in harness._UNANNOUNCED] == list(Underneath.NAMES)
+
+
+def test_a_spawn_child_started_below_the_door_ends_at_the_primitive_and_is_refused_there(underneath, monkeypatch):
+    """The route that was measured to get out: on `spawn` the child is an interpreter
+    started through ``_posixsubprocess.fork_exec``. Here multiprocessing's OWN
+    ``start`` is called - not the stand-in the seal put in front of it - and
+    everything up to that primitive is the interpreter's: the launch ends at the
+    second stand-in, with the child's command line, and nothing is started."""
+    quiet = os.open(os.devnull, os.O_RDONLY)             # where the resource tracker's descriptor would be:
+    monkeypatch.setattr(multiprocessing.resource_tracker, 'getfd', lambda: quiet)     # the tracker has a row of its own
+    child = multiprocessing.get_context('spawn').Process(target=os.getpid, name='wp29-child')
+    try:
+        with sealed() as attempts:
+            ended = _ends_in(lambda: underneath.own['start'](child))
+    finally:
+        os.close(quiet)
+    assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+    assert underneath.reached == [] and child.pid is None
+    assert len(attempts) == 1, attempts
+    assert attempts[0].startswith('_posixsubprocess.fork_exec: ')
+    assert 'from multiprocessing.spawn import spawn_main' in attempts[0]
+
+
+def test_a_forkserver_child_started_below_the_door_ends_at_the_request_to_the_server_and_is_refused_there(underneath):
+    """On `forkserver` this process starts nothing itself: it asks the server, over a
+    socket, to fork - and a server that is already running needs nothing else.
+    Below the door the launch ends at that request, which is refused before any
+    server, running or not, is asked."""
+    child = multiprocessing.get_context('forkserver').Process(target=os.getpid, name='wp29-child')
+    with sealed() as attempts:
+        ended = _ends_in(lambda: underneath.own['start'](child))
+    assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+    assert underneath.reached == [] and child.pid is None
+    assert attempts == ['multiprocessing.forkserver.connect_to_new_process: a child of the fork server']
+
+
+def test_the_fork_server_itself_is_not_started(underneath, monkeypatch):
+    """The server is an interpreter of its own, started through the same primitive
+    as a spawn child."""
+    monkeypatch.setattr(multiprocessing.resource_tracker, 'ensure_running', lambda: None)     # its own row, above
+    with sealed() as attempts:
+        ended = _ends_in(multiprocessing.forkserver.ForkServer().ensure_running)
+    assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+    assert underneath.reached == []
+    assert len(attempts) == 1, attempts
+    assert attempts[0].startswith('_posixsubprocess.fork_exec: ')
+    assert 'from multiprocessing.forkserver import main' in attempts[0]
+
+
+def test_the_stand_ins_hold_the_threads_started_inside_a_seal_and_none_that_was_already_running(underneath):
+    """As for the announced routes: a thread started inside the seal is held like the
+    thread that sealed; one that was already running is somebody else's - its call
+    goes THROUGH the stand-in to what is under the name and comes back with the
+    answer."""
+    underneath.answer = NOBODYS_CHILD
+    outcome: dict = {}
+    proceed, done = threading.Event(), threading.Event()
+
+    def tries(name):
+        try:
+            outcome[name] = multiprocessing.util.spawnv_passfds(Docker.BINARY, DOCKER_ARGV, ())
+        except LeftTheProcess:
+            outcome[name] = 'stopped'
+
+    def bystander():
+        proceed.wait(30)
+        tries('a thread that was already running')
+        done.set()
+
+    earlier = threading.Thread(target=bystander, daemon=True)
+    earlier.start()
+    with sealed() as attempts:
+        proceed.set()
+        assert done.wait(30)
+        later = threading.Thread(target=tries, args=('a thread started inside',))
+        later.start()
+        later.join(30)
+        asyncio.run(asyncio.to_thread(tries, 'a worker of the event loop'))
+        tries('the thread that sealed')
+    earlier.join(30)
+    assert outcome == {'a thread that was already running': NOBODYS_CHILD, 'a thread started inside': 'stopped',
+                       'a worker of the event loop': 'stopped', 'the thread that sealed': 'stopped'}
+    assert len(attempts) == 3
+    assert [(name, args[:2], kwargs) for name, args, kwargs in underneath.reached] == [
+        ('fork_exec', (DOCKER_ARGV, [Docker.BINARY]), {})]           # the bystander's call, and no other
+
+
+def test_a_call_no_seal_holds_goes_through_each_stand_in_as_it_was_made(underneath):
+    """Each of the three stand-ins, called while something is sealed by a thread the
+    seal does not hold: what is under the name receives the caller's arguments -
+    positional and by name - unchanged, the caller receives its answer, and
+    nothing is recorded as an attempt."""
+    underneath.answer = object()
+    child = multiprocessing.get_context('spawn').Process(target=os.getpid, name='wp29-child')
+    environment = [b'PATH=/usr/bin']
+    calls = {
+        'start': lambda: child.start(),
+        'connect_to_new_process': lambda: multiprocessing.forkserver.connect_to_new_process([7, 8], urgent=True),
+        'fork_exec': lambda: _posixsubprocess.fork_exec(DOCKER_ARGV, [Docker.BINARY], True, (3,), None, environment,
+                                                        errpipe=9),
+    }
+    answered: dict = {}
+    proceed, done = threading.Event(), threading.Event()
+
+    def bystander():
+        proceed.wait(30)
+        try:
+            for name, call in calls.items():
+                answered[name] = call()
+        except BaseException as stopped:                 # a stand-in that refused a thread it does not hold
+            answered['stopped'] = stopped
+        finally:
+            done.set()
+
+    earlier = threading.Thread(target=bystander, daemon=True)
+    earlier.start()
+    with sealed() as attempts:
+        assert underneath.now() != underneath.recorders  # the stand-ins are in front of the recorders
+        proceed.set()
+        assert done.wait(30)
+    earlier.join(30)
+    assert attempts == []
+    assert answered == dict.fromkeys(calls, underneath.answer)
+    assert underneath.reached == [
+        ('start', (child,), {}),
+        ('connect_to_new_process', ([7, 8],), {'urgent': True}),
+        ('fork_exec', (DOCKER_ARGV, [Docker.BINARY], True, (3,), None, environment), {'errpipe': 9})]
+
+
+def test_the_stand_ins_are_in_place_from_the_first_seal_to_the_last_and_gone_between(underneath):
+    """Seals nest (the autouse seal of a test, ``run_mmr`` inside it) and overlap.
+    While ANY of them is in force the three names refuse; when the last one ends
+    each name is what it was before the first - the processes of the next test
+    file are the interpreter's own business again."""
+    before = underneath.now()
+    assert before == underneath.recorders
+    with sealed() as outer:
+        inside = underneath.now()
+        assert all(inside[name] is not before[name] for name in before)
+        with sealed() as inner:
+            assert underneath.now() == inside            # one set of stand-ins, however many seals
+            assert isinstance(_ends_in(_child('spawn')), LeftTheProcess)
+        assert underneath.now() == inside                # the inner seal is over; the outer one is not
+        assert isinstance(_ends_in(_child('forkserver')), LeftTheProcess)
+        assert isinstance(_ends_in(MULTIPROCESSING['the resource tracker'][0]), LeftTheProcess)
+    assert len(inner) == 1 and len(outer) == 3           # what the inner seal refused, the outer one saw too
+    assert underneath.now() == before
+
+    first, second = sealed(), sealed()                   # two that overlap: the first to begin ends first
+    first.__enter__()
+    second.__enter__()
+    first.__exit__(None, None, None)
+    assert underneath.now() != before
+    assert isinstance(_ends_in(_child('spawn')), LeftTheProcess)
+    second.__exit__(None, None, None)
+    assert underneath.now() == before
+
+    with sealed():                                       # and a later seal puts them in the way again
+        assert isinstance(_ends_in(_child('fork')), LeftTheProcess)
+    assert underneath.now() == before and underneath.reached == []
+    assert harness._seals == [] and harness._stood_in == []
+
+
+@pytest.mark.parametrize('where,name', Underneath.NAMES, ids=[name for _, name in Underneath.NAMES])
+def test_a_name_the_seal_cannot_find_is_an_error_and_nothing_runs_as_if_it_were_sealed(underneath, monkeypatch,
+                                                                                         where, name):
+    """Another interpreter may start its children some other way. If one of the
+    three names is gone the seal has a hole it cannot see: sealing fails, the
+    block is not run, and the names it did find are what they were."""
+    monkeypatch.delattr(where, name)
+    ran = []
+    with pytest.raises(AttributeError):
+        with sealed():
+            ran.append('the block')
+    assert ran == [] and harness._seals == [] and harness._stood_in == []
+    found = {other: getattr(owner, other) for owner, other in Underneath.NAMES if other != name}
+    assert found == {other: recorder for other, recorder in underneath.recorders.items() if other != name}
+
+
+def test_a_name_somebody_replaced_inside_a_seal_is_theirs_to_put_back(underneath):
+    """A test may put its own double under one of the names while it is sealed and
+    take it away later than the seal ends. The seal does not take it away for
+    them; and the stand-in they then hand back refuses nothing while nothing is
+    sealed, and refuses again when something is."""
+    underneath.answer = NOBODYS_CHILD
+    with sealed():
+        stand_in = _posixsubprocess.fork_exec
+        theirs = _posixsubprocess.fork_exec = lambda *args, **kwargs: 'their double'
+    assert _posixsubprocess.fork_exec is theirs          # not taken away by the end of the seal
+    _posixsubprocess.fork_exec = stand_in                # ... they hand back what they found
+    assert multiprocessing.util.spawnv_passfds(Docker.BINARY, DOCKER_ARGV, ()) == NOBODYS_CHILD
+    with sealed() as attempts:
+        assert isinstance(_ends_in(MULTIPROCESSING['a program through the primitive multiprocessing uses'][0]),
+                          LeftTheProcess)
+    assert len(attempts) == 1 and len(underneath.reached) == 1
+    assert _posixsubprocess.fork_exec is stand_in and harness._stood_in == []
+
+
+def test_between_seals_the_three_names_are_the_interpreters_own():
+    """No recorder here: after seals have come and gone - this module's, and the
+    autouse seals of every module that ran before it - the names are the
+    interpreter's own functions, not a stand-in that was left behind."""
+    with sealed():
+        assert _posixsubprocess.fork_exec.__module__ == harness.__name__     # a stand-in, while sealed
+    assert type(_posixsubprocess.fork_exec).__name__ == 'builtin_function_or_method'
+    assert multiprocessing.process.BaseProcess.start.__module__ == 'multiprocessing.process'
+    assert multiprocessing.process.BaseProcess.start.__qualname__ == 'BaseProcess.start'
+    request = multiprocessing.forkserver.connect_to_new_process
+    assert request.__func__ is multiprocessing.forkserver.ForkServer.connect_to_new_process
+
+
+@pytest.mark.parametrize('swallow', [False, True], ids=['the refusal propagates', 'the refusal is swallowed'])
+@pytest.mark.parametrize('method', ['spawn', 'forkserver'])
+def test_a_command_run_in_process_that_starts_a_multiprocessing_child_fails_whoever_catches_what(
+        underneath, method, swallow):
+    """Through ``run_mmr``, which seals its own call: a capability that starts a
+    child by a start method the interpreter does not announce is stopped, and the
+    call raises - also when the code on the way caught the refusal and reported
+    success."""
+    def capability(*args, **kwargs):
+        try:
+            _child(method)()
+        except BaseException:
+            if not swallow:
+                raise
+        return SuccessFail.success()
+
+    ended = _ends_in(lambda: run_mmr(['cancel-all'], RecordingSdk(cancel_all=capability)))
+    assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+    assert 'multiprocessing.Process.start: ' in str(ended) and "'wp29-child'" in str(ended)
+    assert underneath.reached == [] and harness._seals == []
+
+
+def test_the_autouse_fixture_ends_the_session_after_a_multiprocessing_attempt_as_well(underneath):
+    """The fixture every module of the package imports, driven by hand: a child the
+    test tried to start - and caught the refusal of, as a strict xfail does - ends
+    the session at teardown."""
+    session = SimpleNamespace(shouldfail=False)
+    one_test = harness._one_sealed_test(SimpleNamespace(session=session))
+    next(one_test)
+    assert isinstance(_ends_in(_child('spawn')), LeftTheProcess)
+    with pytest.raises(pytest.exit.Exception) as stop:
+        next(one_test)
+    assert stop.value.returncode == 1 and 'multiprocessing.Process.start: ' in stop.value.msg
+    assert session.shouldfail == stop.value.msg
+    assert underneath.reached == [] and not harness.is_sealed()
+
+
+def test_what_is_reported_of_a_multiprocessing_attempt_is_never_what_the_child_was_to_be_handed(underneath):
+    """An attempt ends up in a failure message and in the session's last line. What
+    was to be started is in it; the environment a program was to run with is not,
+    and neither are the arguments of a child's target (a manager hands its server
+    the authentication key that way)."""
+    environment = [b'MMR_APPROVER_KEY=s3cr3t-out-of-band', b'PATH=/usr/bin']
+    child = multiprocessing.get_context('spawn').Process(
+        target=os.getenv, name='wp29-child', args=('s3cr3t-out-of-band',), kwargs={'default': 's3cr3t'})
+    with sealed() as attempts:
+        program = _ends_in(lambda: _posixsubprocess.fork_exec(DOCKER_ARGV, [Docker.BINARY], True, (), None,
+                                                              environment))
+        started = _ends_in(child.start)
+    assert isinstance(program, LeftTheProcess) and isinstance(started, LeftTheProcess)
+    assert len(attempts) == 2, attempts
+    assert Docker.BINARY in attempts[0] and "'wp29-child' to run os.getenv" in attempts[1]
+    said = [*attempts, str(program), str(started)]
+    assert not any('s3cr3t' in text or 'MMR_APPROVER_KEY' in text for text in said)
+    assert underneath.reached == []
 
 
 # --------------------------------------------------------------------------- the configuration
