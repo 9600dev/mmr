@@ -1,0 +1,547 @@
+"""The executor's proposal bookkeeping changes nothing an exit does (exit safety of BUG-13).
+
+An opening that is refused between ``propose`` and ``approve`` withdraws the proposal it
+created (BUG-13, tests/test_executor_refused_opening_proposal.py). That may not refuse,
+delay, shrink or resize an exit, or cancel a protective order that stays working. This file
+is the measurement behind it: every exit is driven twice - with the withdrawal, and with it
+switched off, which is the executor as it was before - and the two runs are compared.
+
+OVER THE MODEL BROKER (a real AutoExecutor, tests/executor_model_broker.py), with the
+proposals ALSO written to a real ``ProposalStore`` in the executor's database, so that the
+withdrawal has rows to withdraw. Each exit comes AFTER an opening of the same strategy and
+instrument was refused between propose and approve - the state the withdrawal creates: a
+SELL signal, an operator's close, a time exit, a close clamped to what the account still
+holds, a close beside shares nobody attributes, a close deferred behind somebody else's
+order, the journal-independent emergency path, a part-filled close, a close after a
+restart, a pyramided stack, one of two strategies selling, a holding sold between two
+others, a holding bought on the next bar under a 300 s cooldown (a refused opening arms
+none). And the exits around a pyramid ADD that is refused while the strategy holds: the
+stack sold by signal, by the operator, by its time exit, by the emergency path, by its own
+stop, after a later add that is bought; and a close that is RESUMED after a lost reply.
+Compared: every call the executor makes to the trader (name and arguments, in order),
+every order at the broker, the executor's own tables, its intent journal and the model
+clock at the end - which moves on every reading, so one more or one fewer clock read would
+show. What differs is what the fix is: the abandoned proposal's own row (REJECTED instead
+of PENDING), stated per scenario.
+
+THROUGH THE REAL SDK AND TRADER (``stale_state_support.native_stack``: MMR's propose and
+approve, the proposal store, the RPC handlers, the Trader's coordinator and placement sink
+over a fake broker transport): the orders and cancels that reach the broker for a SELL
+signal, an operator's close, a time exit and a close beside the strategy's own stop, each
+after a refused add, and for a resumed close - written out, and the same either way. And
+what is newly refused in that state beside what is not: a later approval of the abandoned
+add places nothing; an operator's pending close in the same store is approved and goes
+out; the strategy's own SELL goes out.
+"""
+import contextlib
+import functools
+import threading
+from unittest import mock
+
+import pandas as pd
+import pytest
+
+from executor_model_broker import ALPHA, ExecutorHarness
+from stale_state_support import Clock, executor_environment, native_stack
+from test_approve_exit_orders import cancelled, placed, record_the_wire
+from test_auto_executor import TS, native_submit_owner  # noqa: F401  (a fixture: the real SDK, store and Trader)
+from test_executor_unpriceable_stop import OWNER, listening, open_holding
+from test_executor_unpriceable_stop_exits import (
+    _a_pyramided_stack_is_sold_whole, _close_after_a_restart, _close_beside_shares_nobody_attributes,
+    _close_clamped_to_what_the_account_still_holds, _close_deferred_behind_somebody_elses_order, _emergency_exit,
+    _everything, _one_strategy_sells_and_the_other_keeps_its_shares, _operator_close, _part_filled_close,
+    _record_calls, _sell_signal, _sold_between_two_holdings, _time_exit, comparable)
+from trader.data.proposal_store import ProposalStore
+from trader.objects import Action
+from trader.strategy.auto_executor import AutoExecutor, BarWork
+from trader.trading.proposal import ExecutionSpec, TradeProposal
+
+GENERATION = 'generation-1'
+REFUSAL = 'opening authority revoked before approval'
+
+
+def _the_bookkeeping_switched_off():
+    """The executor as it was before the fix: nothing is withdrawn."""
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch.object(
+        AutoExecutor, '_withdraw_unapproved_proposals', lambda self, intent, reason: []))
+    return stack
+
+
+# ---------------------------------------------------------------------------
+# Over the model broker, with a real proposal store.
+# ---------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def executor_with_a_proposal_store(protective_pct='8'):
+    """A real executor over the model broker whose proposals are ALSO rows of a real
+    ``ProposalStore`` in the executor's database, under the same numbers, exposed the way
+    ``MMR`` exposes its store. The model still decides what an approval does."""
+    with listening() as heard, ExecutorHarness(protective_pct=protective_pct, quiet=False) as harness:
+        store, broker = ProposalStore(harness.path), harness.broker
+        broker._next_proposal_id = 1                # the store's own sequence starts there
+        model_propose = broker.propose
+
+        def propose(**kwargs):
+            answered = model_propose(**kwargs)
+            number = store.add(TradeProposal(
+                symbol=kwargs['symbol'], action=kwargs['action'], quantity=kwargs.get('quantity'),
+                amount=kwargs.get('amount'), source=kwargs.get('source', ''),
+                metadata=dict(kwargs.get('metadata') or {})))
+            assert number == answered[0], 'the model and the store number proposals alike'
+            return answered
+
+        broker.propose = propose
+        broker._proposal_store = lambda: store
+        yield harness, heard, store
+
+
+def _refuse_the_next_opening(harness):
+    """Authority is there when the next BUY is decided and gone when it is to be approved."""
+    answers = iter([True, False])
+    harness.executor.authority_check = lambda strategy, generation: next(answers, True)
+
+
+def _a_refused_buy(harness, quantity, **fields):
+    _refuse_the_next_opening(harness)
+    proposed, approved = len(harness.broker.propose_calls), len(harness.broker.approve_calls)
+    harness.buy(OWNER, ALPHA.conid, quantity, deployment_generation=GENERATION, **fields)
+    assert len(harness.broker.propose_calls) == proposed + 1, 'premise: the opening got as far as its proposal'
+    assert len(harness.broker.approve_calls) == approved, 'premise: and no further'
+    harness.executor.authority_check = None
+    harness.clock.advance(60)
+
+
+def after_a_refused_opening(scenario):
+    """``scenario``, preceded by an opening of the same strategy and instrument that was
+    refused between propose and approve: its exits run in the state the withdrawal creates."""
+    @functools.wraps(scenario)
+    def run(harness):
+        _a_refused_buy(harness, 140)
+        assert harness.holding(OWNER, ALPHA.conid) is None
+        scenario(harness)
+    return run
+
+
+def _refused_opening_then_bought_inside_the_cooldown_and_sold(harness):
+    """A refused opening arms no cooldown and holds no reservation, before the fix and after
+    it: under a 300 s cooldown the BUY of the next bar opens, and its holding is sold."""
+    harness.executor.cooldown_seconds = 300.0
+    _a_refused_buy(harness, 140)                            # one minute passes
+    open_holding(harness)
+    harness.manage()
+    harness.clock.advance(60)
+    harness.sell(OWNER, ALPHA.conid)
+    harness.manage()
+
+
+def _stack_with_a_refused_add(harness, **fields):
+    open_holding(harness, pyramid_max_adds=1, **fields)
+    harness.manage()
+    harness.clock.advance(60)
+    _a_refused_buy(harness, 60, pyramid_max_adds=1)
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140
+    harness.manage()
+
+
+def _refused_add_then_sell_signal(harness):
+    _stack_with_a_refused_add(harness)
+    harness.sell(OWNER, ALPHA.conid)
+    harness.manage()
+
+
+def _refused_add_then_operator_close(harness):
+    _stack_with_a_refused_add(harness)
+    harness.clock.advance(3600)
+    harness.operator_close(OWNER, ALPHA.conid, 'flatten before the close')
+    harness.drain()
+    harness.manage()
+
+
+def _refused_add_then_time_exit(harness):
+    _stack_with_a_refused_add(harness, max_hold_bars=3)
+    for _ in range(3):
+        harness.clock.advance(60)
+        harness.bar(OWNER, ALPHA.conid)
+    harness.manage()
+
+
+def _refused_add_then_emergency_exit(harness):
+    _stack_with_a_refused_add(harness)
+    harness.break_journal()                                 # the SELL takes the journal-independent path
+    harness.sell(OWNER, ALPHA.conid)
+    harness.mend_journal()
+    for _ in range(3):
+        harness.clock.advance(5)
+        harness.manage()
+
+
+def _refused_add_then_the_stop_fills(harness):
+    _stack_with_a_refused_add(harness)
+    stop, = harness.broker.working_stops(OWNER, ALPHA.conid)     # placed for the 140, untouched by the add
+    harness.clock.advance(3600)
+    harness.broker.fill(stop['orderId'])
+    for _ in range(3):
+        harness.manage()
+
+
+def _refused_add_then_a_later_add_and_the_stack_is_sold(harness):
+    _stack_with_a_refused_add(harness)
+    harness.buy(OWNER, ALPHA.conid, 60, pyramid_max_adds=1)
+    harness.manage()
+    harness.clock.advance(60)
+    harness.sell(OWNER, ALPHA.conid)
+    harness.manage()
+
+
+def _lose_the_reply_of_the_close_then_let_it_resume(harness):
+    """The close's approval never comes back; the trader, asked, says its claim for the
+    intent ended with nothing reserved. The executor resumes the proposal it recorded."""
+    broker = harness.broker
+    broker.faults['approve'] = 'vanish'
+    harness.sell(OWNER, ALPHA.conid)
+    close, = harness.intents(kind='CLOSE', active=True)
+    assert close['status'] == 'UNKNOWN' and close['payload']['proposal_id'] is not None
+    broker.claims[close['intent_id']] = 'RETRYABLE'
+    for _ in range(3):
+        harness.clock.advance(61)
+        harness.manage()
+    return close
+
+
+def _resumed_close(harness):
+    open_holding(harness)
+    harness.manage()
+    harness.clock.advance(60)
+    _lose_the_reply_of_the_close_then_let_it_resume(harness)
+
+
+def _refused_add_then_a_resumed_close(harness):
+    _stack_with_a_refused_add(harness)
+    _lose_the_reply_of_the_close_then_let_it_resume(harness)
+
+
+STOPPED_THEN_CLOSED = [('stop', 'STP', 140, 'Cancelled'), ('close', 'MKT', 140, 'Filled')]
+# name -> (the scenario, OWNER's SELLs that must have reached the broker as (kind, order type,
+# quantity, final status), the proposals the bookkeeping withdraws on the way: how many)
+EXITS = {
+    # Every exit a holding can take, after an opening of the same key was refused.
+    'sell signal': (after_a_refused_opening(_sell_signal), STOPPED_THEN_CLOSED, 1),
+    'operator close': (after_a_refused_opening(_operator_close), STOPPED_THEN_CLOSED, 1),
+    'time exit': (after_a_refused_opening(_time_exit), STOPPED_THEN_CLOSED, 1),
+    'close clamped to the account': (after_a_refused_opening(_close_clamped_to_what_the_account_still_holds),
+                                     [('stop', 'STP', 140, 'Cancelled'), ('stop', 'STP', 60, 'Cancelled'),
+                                      ('close', 'MKT', 60, 'Filled')], 1),
+    'close beside manual shares': (after_a_refused_opening(_close_beside_shares_nobody_attributes),
+                                   STOPPED_THEN_CLOSED, 1),
+    'deferred close': (after_a_refused_opening(_close_deferred_behind_somebody_elses_order),
+                       STOPPED_THEN_CLOSED, 1),
+    'emergency exit': (after_a_refused_opening(_emergency_exit),
+                       [('stop', 'STP', 140, 'Cancelled'), ('emergency', 'MKT', 140, 'Filled')], 1),
+    'part-filled close': (after_a_refused_opening(_part_filled_close), STOPPED_THEN_CLOSED, 1),
+    'close after a restart': (after_a_refused_opening(_close_after_a_restart), STOPPED_THEN_CLOSED, 1),
+    'pyramided stack': (after_a_refused_opening(_a_pyramided_stack_is_sold_whole),
+                        [('stop', 'STP', 140, 'Cancelled'), ('stop', 'STP', 200, 'Cancelled'),
+                         ('close', 'MKT', 200, 'Filled')], 1),
+    'two strategies, one sells': (after_a_refused_opening(_one_strategy_sells_and_the_other_keeps_its_shares),
+                                  STOPPED_THEN_CLOSED, 1),
+    'sold between two holdings': (after_a_refused_opening(_sold_between_two_holdings), STOPPED_THEN_CLOSED * 2, 1),
+    'bought inside the cooldown, then sold': (_refused_opening_then_bought_inside_the_cooldown_and_sold,
+                                              STOPPED_THEN_CLOSED, 1),
+    # A pyramid add is refused while the strategy holds; then the stack leaves.
+    'refused add, then sell signal': (_refused_add_then_sell_signal, STOPPED_THEN_CLOSED, 1),
+    'refused add, then operator close': (_refused_add_then_operator_close, STOPPED_THEN_CLOSED, 1),
+    'refused add, then time exit': (_refused_add_then_time_exit, STOPPED_THEN_CLOSED, 1),
+    'refused add, then emergency exit': (_refused_add_then_emergency_exit,
+                                         [('stop', 'STP', 140, 'Cancelled'), ('emergency', 'MKT', 140, 'Filled')],
+                                         1),
+    # The holding's own stop: working before the add, untouched by its refusal, and it fills.
+    'refused add, then the stop fills': (_refused_add_then_the_stop_fills, [('stop', 'STP', 140, 'Filled')], 1),
+    'refused add, a later add, then sold': (_refused_add_then_a_later_add_and_the_stack_is_sold,
+                                           [('stop', 'STP', 140, 'Cancelled'), ('stop', 'STP', 200, 'Cancelled'),
+                                            ('close', 'MKT', 200, 'Filled')], 1),
+    # A close resumed after a lost reply: the identity check reads its own proposal's row.
+    'resumed close': (_resumed_close, STOPPED_THEN_CLOSED, 0),
+    'refused add, then a resumed close': (_refused_add_then_a_resumed_close, STOPPED_THEN_CLOSED, 1),
+}
+
+
+def _bookkeeping_heard(heard):
+    return [message for message in heard.loud() if 'could be withdrawn' in message]
+
+
+def run_exit(name, *, bookkeeping=True):
+    """Drive one exit scenario. Returns (everything that can be compared, the proposal
+    store's rows as (number, action, status, reason), what the bookkeeping said)."""
+    scenario, _sells, _withdrawn = EXITS[name]
+    with contextlib.ExitStack() as stack:
+        if not bookkeeping:
+            stack.enter_context(_the_bookkeeping_switched_off())
+        harness, heard, store = stack.enter_context(executor_with_a_proposal_store())
+        calls = _record_calls(harness.broker)
+        scenario(harness)
+        rows = [(int(number), action, status, reason) for number, action, status, reason in store.db.execute(
+            'SELECT id, action, status, rejection_reason FROM trade_proposals ORDER BY id', fetch='all')]
+        return _everything(harness, calls), rows, _bookkeeping_heard(heard)
+
+
+@pytest.mark.parametrize('name', sorted(EXITS))
+def test_an_exit_reaches_the_broker_the_same_with_the_bookkeeping_as_without_it(name):
+    _scenario, sells, withdrawn = EXITS[name]
+
+    done, rows, heard = run_exit(name)
+    undone, rows_before, heard_before = run_exit(name, bookkeeping=False)
+
+    # The scenario is the one it claims to be: the exit went out in full, nothing harmful was asked for.
+    assert [(row['kind'], row['orderType'], row['totalQuantity'], row['status'])
+            for row in done['orders'] if row['orderRef'] == OWNER and row['action'] == 'SELL'] == sells
+    assert done['violations'] == [] and [row for row in done['owned'] if row[0] == OWNER and row[2]] == []
+    # ...it passed through the bookkeeping: the abandoned proposal is withdrawn, and was not before
+    # (this model never moves a proposal's row, so every row that is not PENDING is the bookkeeping's)...
+    moved = [row for row in rows if row[2] != 'PENDING']
+    assert len(moved) == withdrawn and all(
+        (action, status, reason) == ('BUY', 'REJECTED', REFUSAL)
+        for _number, action, status, reason in moved)
+    assert rows_before == [(number, action, 'PENDING', '') for number, action, _status, _reason in rows]
+    # ...which had nothing to report, because nothing was left behind...
+    assert heard == [] and heard_before == []
+    # ...and not one call to the trader, order, row of the executor or clock reading differs.
+    assert done == undone
+
+
+def test_the_comparison_can_tell_two_runs_apart():
+    """The control of the comparison itself: two different scenarios are NOT equal, and one
+    more management pass shows - so "equal" above is a finding, not a habit."""
+    signal, _rows, _heard = run_exit('refused add, then sell signal')
+    operator, _rows, _heard = run_exit('refused add, then operator close')
+    assert signal != operator
+    with executor_with_a_proposal_store() as (harness, _heard, _store):
+        calls = _record_calls(harness.broker)
+        _stack_with_a_refused_add(harness)
+        harness.manage()                                    # the one pass the scenario did not make
+        harness.sell(OWNER, ALPHA.conid)
+        harness.manage()
+        longer = _everything(harness, calls)
+    assert len(longer['calls']) > len(signal['calls']) and longer['clock'] > signal['clock']
+    assert [dict(row, placed_at=None, brokerIntentCreatedAt=None) for row in longer['orders']] \
+        == [dict(row, placed_at=None, brokerIntentCreatedAt=None) for row in signal['orders']]
+    assert longer != signal
+
+
+def test_the_scenarios_pass_through_the_new_code():
+    """So that "the same with as without" is about code that ran: the withdrawal is called
+    for the refused add."""
+    withdrawals = []
+    withdraw = AutoExecutor._withdraw_unapproved_proposals
+
+    def withdrawing(self, intent, reason):
+        answer = withdraw(self, intent, reason)
+        withdrawals.append((intent['kind'], reason, answer))
+        return answer
+
+    with mock.patch.object(AutoExecutor, '_withdraw_unapproved_proposals', withdrawing):
+        with executor_with_a_proposal_store() as (harness, _heard, _store):
+            EXITS['refused add, then a resumed close'][0](harness)
+    assert withdrawals == [('OPEN', REFUSAL, [])]
+
+
+# ---------------------------------------------------------------------------
+# The same through the real SDK, the RPC handlers and the Trader.
+# ---------------------------------------------------------------------------
+
+EXECUTOR = 'native_owner|mmr:auto-*'
+
+
+def _native(tmp_path, monkeypatch, name, protective_pct):
+    clock = Clock()
+    executor_environment(monkeypatch, clock, protective_pct=protective_pct)
+    directory = tmp_path / name
+    directory.mkdir()
+    ctx = native_stack(directory, monkeypatch, held=100)
+    ctx.clock = clock
+    return ctx
+
+
+def _holding_of_four_with_a_refused_add(ctx):
+    """The strategy buys 4 (the account holds 100 of its own); then a pyramid add of 4 is
+    refused between propose and approve. Returns the add's proposal number."""
+    ctx.executor._process_signal(ctx.work(quantity=4, pyramid_max_adds=1, max_hold_bars=3,
+                                          bar_ts=ctx.clock.bar))
+    opening, = ctx.server.placed
+    ctx.fill(opening)
+    ctx.executor.manage_positions()
+    assert ctx.executor.state.open_position(ctx.owner, ctx.contract.conId)['quantity'] == 4
+    answers = iter([True, False])
+    ctx.executor.authority_check = lambda strategy, generation: next(answers, True)
+    ctx.executor._process_signal(ctx.work(quantity=4, pyramid_max_adds=1, deployment_generation=GENERATION,
+                                          bar_ts=ctx.clock.next_bar()))
+    add, = [intent for intent in ctx.executor.intents.all(kind='OPEN') if intent['status'] == 'REJECTED']
+    assert add['payload']['error'] == REFUSAL
+    ctx.executor.manage_positions()
+    return add['payload']['proposal_id']
+
+
+def _native_exit(ctx, monkeypatch, exit_by):
+    conid = ctx.contract.conId
+    if exit_by == 'sell signal':
+        ctx.executor._process_signal(ctx.work(action=Action.SELL, bar_ts=ctx.clock.next_bar()))
+    elif exit_by == 'operator close':
+        ctx.clock.next_bar()
+        ctx.executor._worker, ctx.executor._started = threading.current_thread(), True  # this thread is the worker
+        assert ctx.executor.operator_close(ctx.owner, conid, 'flatten')['status'] == 'SUBMITTED'
+    elif exit_by == 'time exit':
+        ctx.executor._process_bar(BarWork(ctx.owner, conid, ctx.clock.next_bar(minutes=3), 3))
+    else:
+        assert exit_by == 'resumed close'
+        real, raised = ctx.server._place_expressive_order, []
+
+        @functools.wraps(real)
+        async def transient_once(*args, **kwargs):
+            if not raised:
+                raised.append(1)
+                raise RuntimeError('UNKNOWN: cancellation coordination pending; no order submitted')
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(ctx.server, '_place_expressive_order', transient_once)
+        ctx.executor._process_signal(ctx.work(action=Action.SELL, bar_ts=ctx.clock.next_bar()))
+        assert raised == [1]
+    for _pass in range(4):
+        ctx.executor.manage_positions()
+    closing = [trade for trade in ctx.server.placed
+               if trade.order.action == 'SELL' and trade.order.orderType == 'MKT'][-1]
+    ctx.fill(closing)
+    for _pass in range(2):
+        ctx.executor.manage_positions()
+
+
+def run_native_exit(tmp_path, monkeypatch, exit_by, protective_pct, *, bookkeeping=True):
+    """One exit after a refused add, through the real SDK and Trader. Returns what reached
+    the broker, what the executor and the proposal store hold afterwards, and the add's
+    proposal as it was left."""
+    with contextlib.ExitStack() as stack:
+        if not bookkeeping:
+            stack.enter_context(_the_bookkeeping_switched_off())
+        ctx = _native(tmp_path, monkeypatch, 'with' if bookkeeping else 'without', protective_pct)
+        try:
+            wire = record_the_wire(ctx.server)
+            abandoned = _holding_of_four_with_a_refused_add(ctx)
+            _native_exit(ctx, monkeypatch, exit_by)
+            position = ctx.executor.state.open_position(ctx.owner, ctx.contract.conId)
+            state = comparable(dict(
+                wire=wire,
+                intents=[[intent['kind'], intent['status'], intent['payload'].get('proposal_id'),
+                          intent['payload'].get('order_ids'), intent['payload'].get('error')]
+                         for intent in ctx.executor.intents.all(strategy=ctx.owner, conid=ctx.contract.conId)],
+                rows=[[row.id, row.action, row.quantity, row.status if row.id != abandoned else 'the abandoned add',
+                       row.order_ids] for row in sorted(ctx.proposals.query(), key=lambda row: row.id)],
+                inventory=float(ctx.server.inventory), holding=position['quantity'] if position else None,
+                protection_calls=[[call['action'], call['quantity'], call['order_type'], call['aux_price']]
+                                  for call in ctx.protection_calls],
+                cancels=list(ctx.cancel_calls)))
+            row = ctx.proposals.get(abandoned)
+            return state, (row.action, row.quantity, row.status, row.rejection_reason)
+        finally:
+            ctx.stop()
+
+
+NATIVE_WIRE = {
+    # (how the holding leaves, the stop percentage) -> every order and cancel the broker received
+    ('sell signal', '0'): [placed(1, 'BUY', 'MKT', 4, owner=EXECUTOR), placed(2, 'SELL', 'MKT', 4, owner=EXECUTOR)],
+    ('operator close', '0'): [placed(1, 'BUY', 'MKT', 4, owner=EXECUTOR),
+                              placed(2, 'SELL', 'MKT', 4, owner=EXECUTOR)],
+    ('time exit', '0'): [placed(1, 'BUY', 'MKT', 4, owner=EXECUTOR), placed(2, 'SELL', 'MKT', 4, owner=EXECUTOR)],
+    ('resumed close', '0'): [placed(1, 'BUY', 'MKT', 4, owner=EXECUTOR),
+                             placed(2, 'SELL', 'MKT', 4, owner=EXECUTOR)],
+    # Beside the strategy's own stop: placed for the 4, left alone by the refused add,
+    # cancelled by the close and by nothing else.
+    ('sell signal', '8'): [placed(1, 'BUY', 'MKT', 4, owner=EXECUTOR),
+                           placed(2, 'SELL', 'STP', 4, stop=9.2, tif='GTC', owner=EXECUTOR),
+                           cancelled(2), placed(3, 'SELL', 'MKT', 4, owner=EXECUTOR)],
+    ('operator close', '8'): [placed(1, 'BUY', 'MKT', 4, owner=EXECUTOR),
+                              placed(2, 'SELL', 'STP', 4, stop=9.2, tif='GTC', owner=EXECUTOR),
+                              cancelled(2), placed(3, 'SELL', 'MKT', 4, owner=EXECUTOR)],
+    ('time exit', '8'): [placed(1, 'BUY', 'MKT', 4, owner=EXECUTOR),
+                         placed(2, 'SELL', 'STP', 4, stop=9.2, tif='GTC', owner=EXECUTOR),
+                         cancelled(2), placed(3, 'SELL', 'MKT', 4, owner=EXECUTOR)],
+    ('resumed close', '8'): [placed(1, 'BUY', 'MKT', 4, owner=EXECUTOR),
+                             placed(2, 'SELL', 'STP', 4, stop=9.2, tif='GTC', owner=EXECUTOR),
+                             cancelled(2), placed(3, 'SELL', 'MKT', 4, owner=EXECUTOR)],
+}
+
+
+@pytest.mark.parametrize('exit_by,protective_pct', sorted(NATIVE_WIRE))
+def test_through_the_real_sdk_and_trader_the_exit_after_a_refused_add_is_the_same(
+        tmp_path, monkeypatch, exit_by, protective_pct):
+    done, abandoned = run_native_exit(tmp_path, monkeypatch, exit_by, protective_pct)
+    undone, abandoned_before = run_native_exit(tmp_path, monkeypatch, exit_by, protective_pct, bookkeeping=False)
+
+    assert done['wire'] == NATIVE_WIRE[(exit_by, protective_pct)]
+    assert done['holding'] is None and done['inventory'] == 100.0
+    # What the fix is: the add's proposal can no longer be approved...
+    assert abandoned == ('BUY', 4.0, 'REJECTED', REFUSAL) and abandoned_before == ('BUY', 4.0, 'PENDING', '')
+    # ...and nothing else: the same orders and cancels in the same order, the same intents
+    # and proposals, the same calls for protection.
+    assert done == undone
+
+
+# ---------------------------------------------------------------------------
+# What is newly refused in that state, and what is not.
+# ---------------------------------------------------------------------------
+
+def test_exits_still_go_out_beside_an_opening_whose_proposal_was_withdrawn(
+        native_submit_owner, monkeypatch):  # noqa: F811
+    """Real ``MMR.propose`` / ``MMR.approve``, the real proposal store and the coordinated
+    Trader with ``require_proposal_approval`` on. The strategy holds 4 of the account's 104
+    and an operator's SELL 10 waits for review. A pyramid add is refused between propose and
+    approve, and its proposal is withdrawn - the one thing that is newly refused is a later
+    approval of THAT proposal. The operator's close is approved and goes out; the strategy's
+    own SELL goes out for the 4 it holds."""
+    ctx = native_submit_owner
+    conid = ctx.contract.conId
+
+    def at(bar_ts):
+        monkeypatch.setattr(ctx.manager, '_now_utc',
+                            lambda: (bar_ts.tz_localize('UTC') + pd.Timedelta(seconds=10)).to_pydatetime())
+        return bar_ts
+
+    ctx.manager._process_signal(ctx.work(quantity=4, pyramid_max_adds=1, bar_ts=at(TS)))
+    opening, = ctx.server.placed
+    ctx.fill(opening)
+    ctx.manager.manage_positions()
+    assert ctx.manager.state.open_position(ctx.owner, conid)['quantity'] == 4
+    operators_close, _leverage, _snapshot = ctx.sdk.propose(
+        symbol=ctx.contract.symbol, action='SELL', quantity=10,
+        execution=ExecutionSpec(order_type='MARKET', exit_type='NONE'),
+        sec_type=ctx.contract.secType, exchange=ctx.contract.exchange, currency=ctx.contract.currency,
+        source='manual', reasoning='trim', metadata={'con_id': conid})
+
+    # The add: authority is there when it is decided and gone when it is to be approved.
+    answers = iter([True, False])
+    ctx.manager.authority_check = lambda strategy, generation: next(answers, False)
+    ctx.manager._process_signal(ctx.work(quantity=4, pyramid_max_adds=1, deployment_generation='generation-1',
+                                         bar_ts=at(TS + pd.Timedelta(minutes=1))))
+    add = next(intent for intent in ctx.manager.intents.all(kind='OPEN') if intent['status'] == 'REJECTED')
+    abandoned = add['payload']['proposal_id']
+    assert add['payload']['error'] == REFUSAL and len(ctx.server.placed) == 1
+    assert ctx.proposals.get(abandoned).status == 'REJECTED'
+    assert ctx.proposals.get(abandoned).rejection_reason == REFUSAL
+    assert ctx.proposals.get(operators_close).status == 'PENDING', "the operator's proposal is not the add's"
+
+    # Newly refused: the abandoned opening.
+    refused = ctx.sdk.approve(abandoned)
+    assert not refused.is_success() and refused.error == f'Proposal #{abandoned} is REJECTED, not PENDING'
+    assert len(ctx.server.placed) == 1
+    # Not refused: the operator's close, in the same store...
+    assert ctx.sdk.approve(operators_close).is_success()
+    # ...and the strategy's own exit, for exactly what it holds.
+    ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=at(TS + pd.Timedelta(minutes=2))))
+    _buy, trim, closing = ctx.server.placed
+    ctx.fill(closing)
+    ctx.manager.manage_positions()
+
+    assert [(trade.order.action, trade.order.orderType, float(trade.order.totalQuantity),
+             trade.order.orderRef.split('|')[0]) for trade in ctx.server.placed] == [
+        ('BUY', 'MKT', 4.0, ctx.owner), ('SELL', 'MKT', 10.0, 'proposal'), ('SELL', 'MKT', 4.0, ctx.owner)]
+    assert trim.order.orderRef == f'proposal|mmr:proposal:{operators_close}'
+    assert ctx.manager.state.open_position(ctx.owner, conid) is None
+    assert ctx.manager.intents.all(strategy=ctx.owner, conid=conid, active=True) == []
