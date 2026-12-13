@@ -646,6 +646,54 @@ def test_a_failure_the_server_gave_no_words_for_is_given_none(wordless, method):
     assert not told.error, f'the server gave no words ({wordless}) and the caller was told {told.error!r}'
 
 
+# Any words. The reasons drawn above are the wordings a refusal has today and
+# short runs of printable ASCII; a rule keyed on what the words ARE - the
+# status they open with, their length, a blank at either end, a character
+# outside ASCII - is not met by them. Text of any kind, alone and after each
+# word the server opens an error text with.
+_OPENING_WORDS = ['UNKNOWN: ', 'REJECTED: ', 'RETRYABLE: ', 'DEFERRED: ', 'PARTIAL: ', 'Order rejected - reason:',
+                  'Direct order rejected: ']
+_any_words = st.one_of(
+    st.text(max_size=400),
+    st.builds(lambda opening, rest: opening + rest, st.sampled_from(_OPENING_WORDS), st.text(max_size=120)))
+# The kinds of answer whose words are the reason as given (UNKNOWN: inside the server's own wording of it).
+_WORDED_KINDS = [REFUSED, REFUSED_NOTHING_SENT, UNKNOWN, RAISED]
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@pytest.mark.parametrize('kind', _WORDED_KINDS)
+@_SETTINGS
+@example(words='', displaced=[], quantity=7, price=(1.15, False), symbol='SPY', expiry=dt.date(2026, 6, 19),
+         strike=520.5, right='P', con_id=777, raised_as=RuntimeError)
+@example(words='  risk gate rejected: position concentration too high \n', displaced=_DISPLACED[1:], quantity=0.5,
+         price=(None, True), symbol='BRK B', expiry=dt.date(2027, 1, 15), strike=7.5, right='c', con_id=31337,
+         raised_as=ValueError)
+@example(words='REJECTED: intent simple:5f0c2a71: ' + 'the order would take the position above its cap; ' * 9,
+         displaced=[], quantity=12, price=(0.05, False), symbol='ES', expiry=dt.date(2031, 12, 19), strike=5125.0,
+         right='p', con_id=4242, raised_as=LookupError)
+# IB's own wording of an order it rejects for margin: it opens with no word of this system's.
+@example(words='Order rejected - reason:YOUR ORDER IS NOT ACCEPTED. IN ORDER TO OBTAIN THE DESIRED POSITION YOUR '
+               'EQUITY WITH LOAN VALUE [45123.41 USD] MUST EXCEED THE INITIAL MARGIN [61234.23 USD]',
+         displaced=_DISPLACED, quantity=100, price=(2.5, False), symbol='X', expiry=dt.date(2028, 3, 17),
+         strike=31.25, right='C', con_id=9001, raised_as=ConnectionError)
+# A dash and an arrow outside ASCII, as the real server's reasons have them.
+@example(words='NetLiquidation could not be read (or is not positive) — refusing to open new exposure without '
+               'the leverage check; new trades go through propose → approve',
+         displaced=[], quantity=3, price=(None, True), symbol='AAPL', expiry=dt.date(2026, 3, 20), strike=250.0,
+         right='P', con_id=4242, raised_as=TimeoutError)
+@given(words=_any_words, displaced=_displaced, quantity=_quantities, price=_prices, symbol=_symbols, expiry=_expiries,
+       strike=_strikes, right=_rights, con_id=_con_ids, raised_as=st.sampled_from(_RAISED_AS))
+def test_the_words_the_caller_is_told_are_the_server_s_whatever_they_are(
+        kind, method, words, displaced, quantity, price, symbol, expiry, strike, right, con_id, raised_as):
+    """HARM. As in the two named cases above - and the words a server refuses
+    in are not a list. An SDK that tells them as they are for every reason
+    it was tested on and "tidies" the rest - cuts a long one short, trims
+    it, puts UNKNOWN before a status it does not know - has changed what the
+    operator reads on the day the server says something new."""
+    _the_caller_is_told_the_answer(method, kind, words, displaced, quantity, price, symbol, expiry.isoformat(),
+                                   strike, right, con_id, raised_as=raised_as)
+
+
 # What a call whose reply never arrives can raise once the order has left:
 # the two timeouts the RPC client raises after a send, a link that drops, a
 # reply that cannot be decoded, and an error of the server's handler - which
