@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -129,6 +130,12 @@ class Holding:
     # and the portfolio item has not: the positions read lists the holding and
     # the portfolio summary does not.
     in_summary: bool = True
+    # The other two P&L columns of the portfolio table. Zero unless a test
+    # says otherwise - which a test about the ORDER of the table's rows has
+    # to: a column that is the same for every row cannot tell a table sorted
+    # by it from one that is not sorted at all.
+    unrealized_pnl: float = 0.0
+    realized_pnl: float = 0.0
 
     @property
     def market_value(self) -> float:
@@ -138,8 +145,8 @@ class Holding:
     def summary(self) -> PortfolioSummary:
         return PortfolioSummary(
             contract=self.listing.held_contract(), position=self.position, marketPrice=self.price,
-            marketValue=self.market_value, averageCost=self.price, unrealizedPNL=0.0,
-            realizedPNL=0.0, account=self.account, dailyPNL=self.daily_pnl)
+            marketValue=self.market_value, averageCost=self.price, unrealizedPNL=self.unrealized_pnl,
+            realizedPNL=self.realized_pnl, account=self.account, dailyPNL=self.daily_pnl)
 
 
 # --------------------------------------------------------------------------- the far side of the RPC
@@ -411,6 +418,43 @@ def run_cli(mmr, argv: list, *, json_mode: bool = True, interactive: bool = Fals
         return cli.dispatch(mmr, args)
     finally:
         cli._json_mode, cli._exit_code, cli._interactive = saved
+
+
+@contextlib.contextmanager
+def a_wide_screen(columns: int = 400, lines: int = 200):
+    """The CLI's console, for the duration, at a size at which a table is
+    drawn with every cell in full.
+
+    A table printed into a test's captured output is as wide as the console
+    believes the screen to be: 80 columns, or whatever ``COLUMNS`` said when
+    the console was BUILT (Rich reads it then and keeps it). At 80 the
+    thirteen columns of the portfolio table do not fit, and a cell that does
+    not fit is cut short. The size is set on the console itself and put back
+    as it was - unset, or the number it had.
+    """
+    console = _the_cli().console
+    saved = (console._width, console._height)
+    console._width, console._height = columns, lines
+    try:
+        yield
+    finally:
+        console._width, console._height = saved
+
+
+def rows_on_the_screen(text: str) -> list:
+    """The rows of a table as it was DRAWN: one ``{column: cell}`` per row, top
+    to bottom, every cell the text that is on the screen.
+
+    Read off the characters, not off the frame the table was drawn from: what
+    an operator types `close N` from is the number beside a row on the screen.
+    """
+    drawn = [[cell.strip() for cell in re.split('[│┃|]', re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', line))[1:-1]]
+             for line in text.splitlines()]
+    header = next((cells for cells in drawn if '#' in cells), None)
+    assert header is not None, f'no table with a "#" column was drawn:\n{text}'
+    numbered = header.index('#')
+    return [dict(zip(header, cells)) for cells in drawn
+            if cells is not header and len(cells) == len(header) and cells[numbered].isdigit()]
 
 
 @contextlib.contextmanager
