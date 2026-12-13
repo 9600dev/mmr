@@ -1183,9 +1183,11 @@ def test_whatever_ib_had_said_on_the_link_that_died_a_trader_told_326_asks_again
     message from a new one (``Trader._farm_epoch``, since 2026-12-11, when a
     new connection's own report - stated inside its handshake - stopped
     being wiped by ``connected_event``). So the first refusal empties the
-    list, before the loop has seen that attempt fail; read again in
-    mid-outage, two refusals in, the trader holds no farm broken - and the
-    cause it gives and the market data it holds lost are as they were."""
+    list, before the loop has seen that attempt fail - the FIRST, two
+    seconds into the outage, and no later one: read one refusal in, the
+    trader holds no farm broken, and read again two refusals in it holds
+    none still - and the cause it gives and the market data it holds lost
+    are as they were."""
     world = somebody
     gateway = world.gateway
     for what in said:
@@ -1194,10 +1196,14 @@ def test_whatever_ib_had_said_on_the_link_that_died_a_trader_told_326_asks_again
     dropped = _drop(world)
     world.settle()
     assert _what_the_trader_knows(world) == known_while_down    # the link has died; nothing has answered an attempt
+    cause, _the_dead_links_farms, market_data_lost = known_while_down
+    world.until(lambda: len(gateway.attempts) == 1 + 1)
+    world.settle()
+    assert gateway.attempt_outcomes[1:] == ['in_use']
+    assert _what_the_trader_knows(world) == (cause, [], market_data_lost)   # ONE refusal in: the first 326 ended it
     world.until(lambda: len(gateway.attempts) == 1 + 2)
     world.settle()
     assert gateway.attempt_outcomes[1:] == ['in_use'] * 2
-    cause, _the_dead_links_farms, market_data_lost = known_while_down
     assert _what_the_trader_knows(world) == (cause, [], market_data_lost)   # Trader._farm_epoch: gone at the first 326
     world.reconnected()
     assert _gaps(world, dropped) == [2, 4, 8, 16, 32]
