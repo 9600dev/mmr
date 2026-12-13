@@ -315,10 +315,12 @@ _last_close_local_or_massive = _last_close_local_or_remote
 # that ran beside the trading services (BUG-78; implied_move() reaches both
 # programs from text a model may have taken from a news item). Now such a string
 # is a ticker the vendor does not know, and a look-back or a limit that is not a
-# number is no data, as it always was. The program says so in a word of its own
-# (NOT_A_NUMBER) and not with Python's error, which quotes the text it could
-# not convert: the helper below takes the first list of numbers in the program's
-# output for the closes, and a look-back of "[90]" would come back as a close.
+# number is no data. (Until then one that was Python without being a number was
+# evaluated: '30+60' was 90 days, '0x10' was 16, True was one.) The program says
+# so in a word of its own (NOT_A_NUMBER) and not with Python's error, which
+# quotes the text it could not convert: the helper below takes the first list of
+# numbers in the program's output for the closes, and a look-back of "[90]"
+# would come back as a close.
 #
 # Never build one of these with an f-string, `%` or `.format`, and never paste a
 # value without repr(): tests/test_helper_vendor_programs.py reads this file and
