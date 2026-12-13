@@ -1396,17 +1396,21 @@ class TestWhatAStrategyThatHoldsIsHandedInEachState:
 
 # What a deployment holds when the first tick arrives, in the property below.
 # Three times in four a position in the first instrument its entry lists - so
-# that every example has stopped strategies that hold what they watch, as it has
-# a deployment of every fate. And, as often as not, a position in some other
-# instrument as well: one it declared, or one it did not (an entry edited while
-# the position was open leaves such a holding behind). Each was opened one to
-# three bars before the open - and either before the management loop last ran,
-# so that the loop has it from the first tick, or since. In production the loop
-# runs once a second; a tick can come sooner than that. Both kinds are dealt in
-# every example, for the reason the fates are: a runtime that is wrong about a
-# stopped strategy's holding is wrong on one side of the loop only. (In one
+# that an example all but always has stopped strategies that hold what they
+# watch (four of its eight deployments are stopped). And, as often as not, a
+# position in some other instrument as well: one it declared, or one it did not
+# (an entry edited while the position was open leaves such a holding behind).
+# Each was opened one to three bars before the open - and either before the
+# management loop last ran, so that the loop has it from the first tick, or
+# since. In production the loop runs once a second; a tick can come sooner than
+# that. Both kinds are dealt within one example, a coin for each deployment,
+# for the reason the fates are: a runtime that is wrong about a stopped
+# strategy's holding is wrong on one side of the loop only. (In about one
 # example in three the loop runs again half-way, after the instructions, and
-# has every holding from then on.)
+# has every holding from then on.) These are draws, not a guarantee: with
+# --hypothesis-show-statistics the events say how often each fate was met with
+# a holding the loop had, and with one it did not have. What is certain in
+# every run is in the examples above.
 _WHAT_IT_HOLDS = st.fixed_dictionaries({
     'the_first_it_lists': st.sampled_from([True, True, True, False]),
     'another': st.sampled_from((None, None, None) + CONIDS),
