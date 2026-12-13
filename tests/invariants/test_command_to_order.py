@@ -934,6 +934,20 @@ def _a_book_and_a_conid_none_of_its_positions_carries(draw):
     one_off = sorted({con_id + slip for con_id in held for slip in (1, -1)} - held)
     if one_off:
         numbers.append(st.sampled_from(one_off))
+    # Added 2026-12-14 (second round of the follow-up). "No OPEN position carries it" is true of three more
+    # kinds of number, none of which the lines above can draw. The conId of a position of the book that is
+    # FLAT: closed earlier, the row still reported, at zero - in half of the books one or more of the
+    # positions are. The number 0, the one number that "was a conId given?", asked as a test for truth, tells
+    # apart from every other. And the conId of a position of the book with a minus sign: the sign of a size
+    # is dropped (statement 2), a conId's is not.
+    if holdings and draw(st.booleans()):
+        closed_earlier = sorted(draw(st.sets(st.sampled_from(range(len(holdings))), min_size=1)))
+        for at in closed_earlier:
+            holdings[at].position = draw(st.sampled_from([0.0, -0.0]))
+        numbers.append(st.sampled_from(sorted(holdings[at].listing.con_id for at in closed_earlier)))
+    numbers.append(st.just(0))
+    if held:
+        numbers.append(st.sampled_from(sorted(-con_id for con_id in held)))
     tickers = sorted({holding.listing.local_symbol or holding.listing.symbol for holding in holdings}
                      | {listing.local_symbol or listing.symbol for listing in LISTINGS} | {'NOSUCH'})
     return holdings, draw(st.one_of(numbers)), draw(st.one_of(st.none(), st.sampled_from(tickers)))
@@ -971,6 +985,45 @@ class TestAConIdThatNoOpenPositionCarries:
     @example(case=([Holding(BHP_ADR, -20.0, 60.0), Holding(AMD, 11.0, 150.0)], BHP_ASX.con_id, 'BHP'),
              requested=None, warm=True, route='sdk', joined=False)
     @example(case=([Holding(BHP_ASX, 300.0, 45.0, in_summary=False)], BHP_ADR.con_id, 'BHP'),
+             requested=None, warm=False, route='command line', joined=False)
+    # Added 2026-12-14 (second round of the follow-up): the numbers the book of this property did not have.
+    # With the ticker's open row taken whenever the row the conId found was FLAT, or whenever the conId was 0,
+    # every test passed, and `close AMD --conid <SHOP's, flat>` and `close AMD --conid 0` each sold the 11 AMD.
+    #
+    # SHOP was closed earlier - its row is still reported, at zero - and AMD is long 11:
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, 0.0, 90.0)], SHOP.con_id, 'AMD'),
+             requested=None, warm=False, route='sdk', joined=False)
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, 0.0, 90.0)], SHOP.con_id, 'AMD'),
+             requested=None, warm=True, route='command line', joined=False)
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -0.0, 90.0)], SHOP.con_id, 'AMD'),
+             requested=5.0, warm=True, route='repl', joined=True)
+    # One ticker, two listings, one of them flat: BHP on the ASX was closed earlier and the ADR is short 20.
+    # The ticker beside the conId is right, and the position under it is not the one the conId names ...
+    @example(case=([Holding(BHP_ASX, 0.0, 45.0), Holding(BHP_ADR, -20.0, 60.0), Holding(AMD, 11.0, 150.0)],
+                   BHP_ASX.con_id, 'BHP'), requested=None, warm=False, route='sdk', joined=False)
+    @example(case=([Holding(BHP_ASX, 0.0, 45.0), Holding(BHP_ADR, -20.0, 60.0), Holding(AMD, 11.0, 150.0)],
+                   BHP_ASX.con_id, 'BHP'), requested=None, warm=True, route='command line', joined=False)
+    # ... nor is it with no ticker beside the conId at all: the flat row's own ticker is the ADR's as well.
+    @example(case=([Holding(BHP_ASX, 0.0, 45.0), Holding(BHP_ADR, -20.0, 60.0), Holding(AMD, 11.0, 150.0)],
+                   BHP_ASX.con_id, None), requested=None, warm=True, route='sdk', joined=False)
+    @example(case=([Holding(BHP_ASX, 0.0, 45.0), Holding(BHP_ADR, -20.0, 60.0), Holding(AMD, 11.0, 150.0)],
+                   BHP_ASX.con_id, None), requested=None, warm=False, route='command line', joined=False)
+    # The same when the flat row is one that only the positions read still lists.
+    @example(case=([Holding(BHP_ASX, 0.0, 45.0, in_summary=False), Holding(BHP_ADR, -20.0, 60.0)], BHP_ASX.con_id,
+                   'BHP'), requested=None, warm=False, route='command line', joined=False)
+    @example(case=([Holding(BHP_ASX, -0.0, 45.0, in_summary=False), Holding(BHP_ADR, -20.0, 60.0)], BHP_ASX.con_id,
+                   None), requested=3.0, warm=True, route='repl', joined=False)
+    # 0 beside a ticker that is held once: long, and short.
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0)], 0, 'AMD'),
+             requested=None, warm=False, route='sdk', joined=False)
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0)], 0, 'AMD'),
+             requested=None, warm=False, route='command line', joined=False)
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0)], 0, 'SHOP'),
+             requested=4.0, warm=True, route='repl', joined=True)
+    # AMD's own conId with a minus sign.
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0)], -AMD.con_id, 'AMD'),
+             requested=None, warm=True, route='sdk', joined=False)
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0)], -AMD.con_id, 'AMD'),
              requested=None, warm=False, route='command line', joined=False)
     @given(case=_a_book_and_a_conid_none_of_its_positions_carries(), requested=_requested_anything,
            warm=st.booleans(), route=st.sampled_from(['sdk', 'command line', 'repl']), joined=st.booleans())
