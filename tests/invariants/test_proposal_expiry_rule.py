@@ -27,6 +27,9 @@ listing and the sweep.
 (The section after that one does the same for an SDK that was never told a
 TTL at all, and for an approval that is asked to "resume" a row nobody ever
 claimed.)
+(Among the writers of those sections is the one caller that does ask to
+resume: a strategy's executor, with everything it attaches to a proposal and
+the way it signs the row.)
 
 This file is silent about HOW the module does it. The contracts the two
 functions carry, the exact wording of a refusal and the display helper
@@ -44,6 +47,7 @@ from hypothesis import HealthCheck, assume, example, given, settings, strategies
 from approve_pipeline_fakes import (
     AAPL_CALL, BHP, CATALOGUE, RecordingRpc, backdate, make_sdk, scratch_duckdb, sent,
 )
+from approve_pipeline_fakes import SHOP, executor_proposal
 from trader.data.proposal_expiry import (
     DEFAULT_PROPOSAL_TTL_HOURS, is_expired, proposal_ttl, proposal_ttl_from_config,
 )
@@ -351,6 +355,32 @@ def test_no_proposal_older_than_its_ttl_is_ever_placed(instrument, ttl_hours, ag
             assert len(sent(rpc)) == 1 and row.status == 'EXECUTED'
 
 
+class _TheExecutorsOwn:
+    """Stands for ALL a strategy's executor attaches to a proposal it writes
+    (``auto_executor.py::AutoExecutor._submit_intent``): not the two keys of
+    the strategy-written proposal below alone, but also that it is
+    auto-executed, the conId of its listing under both spellings, the signal's
+    risk level and bar, and the reason of a close. The listing is known only
+    once the proposal is: ``_as_written`` fills it in."""
+
+    def __repr__(self):
+        return "<the executor's own metadata>"
+
+
+_THE_EXECUTORS_OWN = _TheExecutorsOwn()
+
+
+def _as_written(writer, instrument, side):
+    """What ``writer`` attaches to a proposal to buy or sell ``instrument``.
+    The executor's own is built by the model of its ``propose`` call (which
+    ``tests/test_approve_pipeline_citations.py`` holds to the executor's
+    source): a BUY is its opening, a SELL its close, for a reason. Every
+    other writer's is what it is."""
+    if writer is _THE_EXECUTORS_OWN:
+        return executor_proposal(instrument, side, reason=None if side == 'BUY' else 'time exit')['metadata']
+    return writer
+
+
 # Who wrote the proposal. A strategy's carries the strategy's name (the owner
 # label of its order) and the intent id its executor journals the submission
 # under; any other writer may name itself, or attach a note, or say nothing.
@@ -359,6 +389,7 @@ _WRITERS = st.sampled_from([
     {'strategy': 'orb_bhp', 'client_intent_id': 'orb_bhp:open:7c1'},
     {'strategy': 'llm'},
     {'note': 'momentum screen', 'batch': 3},
+    _THE_EXECUTORS_OWN,
 ])
 _SIZES = st.one_of(st.integers(1, 900).map(lambda quantity: {'quantity': float(quantity)}),
                    st.integers(150_000, 900_000).map(lambda amount: {'amount': float(amount)}))
@@ -385,6 +416,11 @@ _STRATEGY_WRITTEN = {'strategy': 'orb_bhp', 'client_intent_id': 'orb_bhp:open:7c
          order_type='LIMIT', ttl_hours=24, age_fraction=35.0)
 @example(instrument=BHP, side='SELL', size={'amount': 300_000.0}, writer=_STRATEGY_WRITTEN, order_type='LIMIT',
          ttl_hours=24, age_fraction=0.5)
+# With everything a strategy's executor attaches: its opening, five weeks old; its close, thirty hours old.
+@example(instrument=BHP, side='BUY', size={'amount': 300_000.0}, writer=_THE_EXECUTORS_OWN, order_type='MARKET',
+         ttl_hours=24, age_fraction=35.0)
+@example(instrument=SHOP, side='SELL', size={'quantity': 12.0}, writer=_THE_EXECUTORS_OWN, order_type='MARKET',
+         ttl_hours=24, age_fraction=1.25)
 def test_the_age_rule_at_approval_holds_for_every_kind_of_proposal(
         instrument, side, size, writer, order_type, ttl_hours, age_fraction):
     """For ALL proposals - bought or sold; sized by a quantity or by an amount;
@@ -401,6 +437,7 @@ def test_the_age_rule_at_approval_holds_for_every_kind_of_proposal(
     age = ttl * age_fraction
     stale = age > ttl
     assume(abs(age - ttl) > _MARGIN)
+    writer = _as_written(writer, instrument, side)     # the executor's own names the listing and the side
     with scratch_duckdb() as path:
         rpc = RecordingRpc()
         sdk = make_sdk(path, rpc, proposal_ttl_hours=ttl_hours)
@@ -493,6 +530,8 @@ def _an_sdk_that_was_never_told_a_ttl(path: str, rpc: RecordingRpc, how: str) ->
 # The field incident's shape, and a strategy's amount: five weeks, thirty hours.
 @example(instrument=AAPL_CALL, side='SELL', size={'quantity': 2.0}, writer={'strategy': 'llm'}, age_hours=35 * 24.0)
 @example(instrument=BHP, side='BUY', size={'amount': 300_000.0}, writer=_STRATEGY_WRITTEN, age_hours=30.0)
+# With everything a strategy's executor attaches: its close, thirty hours old.
+@example(instrument=SHOP, side='SELL', size={'quantity': 12.0}, writer=_THE_EXECUTORS_OWN, age_hours=30.0)
 def test_an_installation_that_never_configured_a_ttl_has_the_24_hour_one(
         how, via, instrument, side, size, writer, age_hours):
     """For ALL the ways an SDK can have been told nothing about the TTL, ALL
@@ -506,6 +545,7 @@ def test_an_installation_that_never_configured_a_ttl_has_the_24_hour_one(
     """
     age = dt.timedelta(hours=age_hours)
     stale = age > DAY
+    writer = _as_written(writer, instrument, side)     # the executor's own names the listing and the side
     with scratch_duckdb() as path:
         rpc = RecordingRpc()
         sdk = _an_sdk_that_was_never_told_a_ttl(path, rpc, how)
@@ -584,6 +624,15 @@ def test_a_trader_yaml_older_than_the_setting_is_read_with_the_24_hour_rule(test
 # ... and the other way round: the flag does not get a fresh proposal refused.
 @example(instrument=BHP, side='SELL', size={'amount': 300_000.0}, writer=_STRATEGY_WRITTEN, order_type='LIMIT',
          ttl_hours=24, age_fraction=0.5, resume=True)
+# The caller that DOES ask to resume is a strategy's executor, for its own
+# proposals. With everything it attaches: its BUY of 40, three days old; its
+# close, thirty hours old; and its close of this morning, which is placed.
+@example(instrument=BHP, side='BUY', size={'quantity': 40.0}, writer=_THE_EXECUTORS_OWN, order_type='MARKET',
+         ttl_hours=24, age_fraction=3.0, resume=True)
+@example(instrument=SHOP, side='SELL', size={'quantity': 12.0}, writer=_THE_EXECUTORS_OWN, order_type='MARKET',
+         ttl_hours=24, age_fraction=1.25, resume=True)
+@example(instrument=SHOP, side='SELL', size={'quantity': 12.0}, writer=_THE_EXECUTORS_OWN, order_type='MARKET',
+         ttl_hours=24, age_fraction=0.25, resume=True)
 def test_asking_to_resume_exempts_no_proposal_that_was_never_claimed(
         instrument, side, size, writer, order_type, ttl_hours, age_fraction, resume):
     """For ALL proposals - as in the property above - ALL (ttl, age), and BOTH
@@ -595,11 +644,17 @@ def test_asking_to_resume_exempts_no_proposal_that_was_never_claimed(
     order at the broker - is exempt from ageing out. The word "resume" on a
     row nobody ever claimed is not a claim: it is a first approval, of a
     proposal whose prices and sizing are as old as the proposal is.
+
+    Whoever wrote it: the one caller that asks to resume in production is a
+    strategy's executor, for a proposal it wrote itself, so a rule that
+    exempted "the executor's own" would exempt every proposal the flag is
+    ever used on.
     """
     ttl = dt.timedelta(hours=float(ttl_hours))
     age = ttl * age_fraction
     stale = age > ttl
     assume(abs(age - ttl) > _MARGIN)
+    writer = _as_written(writer, instrument, side)     # the executor's own names the listing and the side
     with scratch_duckdb() as path:
         rpc = RecordingRpc()
         sdk = make_sdk(path, rpc, proposal_ttl_hours=ttl_hours)
@@ -621,3 +676,50 @@ def test_asking_to_resume_exempts_no_proposal_that_was_never_claimed(
         else:
             assert reply.is_success(), f'{asked}: {reply.error}'
             assert len(sent(rpc)) == 1 and row.status == 'EXECUTED'
+
+
+@pytest.mark.parametrize('asked', ['approve()', 'approve(resume=True)'])
+@pytest.mark.parametrize('age_hours', [30.0, 20.0], ids=['thirty hours old', 'twenty hours old'])
+@pytest.mark.parametrize('what', ['its opening', 'its close'])
+def test_the_executors_own_proposal_is_judged_by_its_age_however_approval_is_asked_for(
+        tmp_duckdb_path, what, age_hours, asked):
+    """The properties above tell a writer by the metadata it attaches. A
+    strategy's executor signs the ROW as well - its name as the source, the
+    way its reasoning begins, the signal's probability as the confidence -
+    and it is the one caller in production that asks to resume (both are read
+    out of its source by ``tests/test_approve_pipeline_citations.py``).
+    Written argument for argument the way the executor writes it, and still
+    PENDING: thirty hours old against the 24-hour rule its proposal is
+    EXPIRED and nothing is sent, whichever way approval is asked for; twenty
+    hours old it is placed, under the strategy's name and the executor's own
+    intent id.
+
+    An exemption for "the executor's own proposal, resumed" - however the
+    executor's own were recognised: by a metadata key, by its source, by its
+    reasoning - would be an exemption for every proposal the flag is ever
+    used on.
+    """
+    written = (executor_proposal(BHP, 'BUY', amount=300_000.0) if what == 'its opening'
+               else executor_proposal(SHOP, 'SELL', quantity=12.0, reason='time exit'))
+    rpc = RecordingRpc()
+    sdk = make_sdk(tmp_duckdb_path, rpc, proposal_ttl_hours=24)
+    proposal_id, _, _ = sdk.propose(**written)
+    row = sdk._proposal_store().get(proposal_id)
+    assert (row.source, row.metadata['auto_executed'], row.status) == ('strategy:orb_bhp', True, 'PENDING')
+    assert row.reasoning.startswith('auto-executed ') and row.confidence == 0.8
+    backdate(sdk._proposal_store(), proposal_id, dt.timedelta(hours=age_hours), fields=('created_at',))
+
+    reply = sdk.approve(proposal_id, resume=True) if asked == 'approve(resume=True)' else sdk.approve(proposal_id)
+
+    row = sdk._proposal_store().get(proposal_id)
+    if age_hours > 24:
+        assert sent(rpc) == [] and rpc.trader.orders == [], (
+            f"{asked} sent the executor's own proposal, {age_hours:g} hours old against a TTL of 24")
+        assert not reply.is_success()
+        assert row.status == 'EXPIRED' and row.order_ids == []
+    else:
+        assert reply.is_success(), f'{asked}: {reply.error}'
+        (request,) = sent(rpc)
+        assert (request['algo_name'], request['client_intent_id']) == (
+            'orb_bhp', written['metadata']['client_intent_id'])
+        assert row.status == 'EXECUTED'
