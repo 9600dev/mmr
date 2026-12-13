@@ -25,7 +25,10 @@ good as the order behind it, and the server can be told to move a limit
 price (its ``debug`` flag) without the reply saying so. The first section
 reads the price the fake broker received.
 """
+import contextlib
+import io
 import json
+import logging
 
 import pytest
 
@@ -226,6 +229,47 @@ def test_an_option_order_the_server_refuses_is_printed_in_the_server_s_words_and
     assert printed == [{'success': False, 'action': action, 'symbol': 'AUDIT 2026-12-18 210.0P',
                         'error': said['words'], 'message': said['words']}], (
         f'{state}: the server said {said["words"]!r} and the command printed {printed!r}')
+
+
+@pytest.fixture
+def server_logs_nothing():
+    """The server of these tests runs in the test's own process, and its log lines land on the stream
+    the command prints to. In production it is another process: the operator's terminal shows the
+    command's lines and no others. Logging is switched off for the test - and put back as it was -
+    so that what is read is what the COMMAND printed."""
+    switched_off_below = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    yield
+    logging.disable(switched_off_below)
+
+
+@pytest.mark.parametrize('state', REFUSED_OUTRIGHT)
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+def test_an_option_order_the_server_refuses_reads_in_the_server_s_words_and_no_others_without_json(
+        state, side, action, tmp_path, server_logs_nothing):
+    """The same for the text an operator at the prompt reads. The real server words eight of these
+    fourteen refusals on sixteen lines (some 700 to 800 characters: the reason, then the block
+    `trader_exception()` appends); the text views of tests/test_cli_options_dispatch.py were given
+    words on one line, and a command that adds a line of its own under such a block - "Nothing was
+    sent to the broker." - passed them. The text is the line that says which order failed and then
+    the server's words, every line of them: once, or twice when the answer carries them as its
+    exception too (on this path a gate's refusal does). Compared on one line - the console wraps."""
+    service = _refusing(tmp_path, state)
+    args = mmr_cli.build_parser().parse_args(
+        ['options', side, 'AUDIT', '-e', '2026-12-18', '-s', '210', '-r', 'P', '-q', '3', '--limit', '0.4'])
+    out, err = io.StringIO(), io.StringIO()
+
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        mmr_cli.dispatch(sdk_over(service), args)
+
+    said, = service.said
+    assert not said['success'] and said['words'] and placed_orders(service.trader) == []      # the case: refused
+    failed = f'{action} AUDIT 2026-12-18 210.0P: failed'
+    text = ' '.join(out.getvalue().split())
+    assert text in (' '.join(f'{failed} {said["words"]}'.split()),
+                    ' '.join(f'{failed} {said["words"]} {said["words"]}'.split())), (
+        f'{state}: the server said {said["words"]!r} and the operator reads {text!r}')
+    assert err.getvalue() == '', f'{state}: the command adds, on the other stream: {err.getvalue()!r}'
 
 
 # --------------------------------------------------------------------------
