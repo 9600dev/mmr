@@ -1910,6 +1910,63 @@ def test_today_a_ticker_typed_with_its_dot_and_no_exchange_is_traded_from_ibs_an
     assert set(service.asked_of_ib()) == {('BA.', 'STK', '', ''), ('RCI.B', 'STK', '', '')}
 
 
+@pytest.mark.parametrize('layout', ['BCE stored', 'BCE and BCE.PR.A stored', 'BCE held'])
+def test_a_ticker_with_two_dots_typed_with_no_exchange_is_never_ordered_as_the_ticker_before_its_first_dot(db, layout):
+    """The same for a text with TWO dots. `BCE.PR.A` is a preferred share and `BCE` the common stock; IB lists
+    both. `BCE` is in the catalogue - alone, or beside the preferred share - or is the one position held and
+    remembered. `BCE.PR.A` and `BCE.PR.` are typed with no exchange: a buy by quantity, a sell by amount and a
+    stop. Whatever the catalogue makes of a bare text with two dots - today an error about unpacking values,
+    the defect NEW-WP-27-2 names; after a fix the preferred share, IB's answer or a refusal that names the text
+    - no order typed as `BCE.PR.A` goes out for `BCE`: not from the catalogue row whose ticker stands before
+    the first dot, and not from the remembered contract of the held `BCE`. And IB is asked, if at all, for the
+    text as typed, never for `BCE` or `BCE.PR`. (A fix of NEW-WP-27-2 that cuts the text at its FIRST dot and
+    drops the rest would make it the defect NEW-WP-27-1 names: `buy BCE.PR.A` would buy the common stock.)"""
+    ib = listings(BCE, BCE_PR_A, AMD)
+    if layout == 'BCE held':
+        service, sdk = holding_sdk(accessor_for(db), BCE, ib=ib)
+    else:
+        accessor = accessor_for(db)
+        accessor.update(Universe('watch', [definition(**BCE), definition(**AMD)] + (
+            [definition(**BCE_PR_A)] if layout == 'BCE and BCE.PR.A stored' else [])))
+        service = ProtectingService(accessor, ib=ib)
+        sdk = sdk_for(service)
+    for typed in ('BCE.PR.A', 'BCE.PR.'):
+        for order in (lambda: sdk.buy(typed, quantity=140, market=True),
+                      lambda: sdk.sell(typed, amount=5250.0, limit_price=41.37)):
+            try:
+                order()
+            except ValueError:
+                pass                                               # a refusal is not the harm
+        sdk.place_protective_order(typed, 'SELL', quantity=140, order_type='STP', aux_price=37.25)
+    sent = [(order['contract'].conId, order['contract'].symbol) for order in service.orders]
+    assert set(sent) <= {(BCE_PR_A['con_id'], 'BCE.PR.A')}, f'an order typed with two dots went out for {sent}'
+    assert set(service.asked_of_ib()) <= {('BCE.PR.A', 'STK', '', ''), ('BCE.PR.', 'STK', '', '')}, (
+        f'IB was asked {service.asked_of_ib()}')
+
+
+@pytest.mark.xfail(strict=True, reason='NEW-WP-27-2: a ticker with two dots typed with no exchange - `buy BCE.PR.A`, a '
+                                       'Toronto preferred share as IB writes it - dies in the TICKER.EXCHANGE split '
+                                       'with "too many values to unpack (expected 2)": it is neither resolved - from '
+                                       'the catalogue or from IB - nor refused by name')
+@pytest.mark.parametrize('stored_too', [False, True], ids=['BCE.PR.A not stored', 'BCE.PR.A stored'])
+def test_an_order_for_a_ticker_with_two_dots_and_no_exchange_is_placed_or_refused_by_name(db, stored_too):
+    """NEW-WP-27-2 where it costs most: on the order path, for a ticker that HAS two dots. IB lists the
+    preferred share `BCE.PR.A`; the catalogue holds it, or does not. `buy BCE.PR.A --market --quantity 140`,
+    typed as IB writes the ticker and with no exchange, is an order for that share - from the catalogue's row
+    or from IB's answer - or it is refused in words that name the text typed. It is not an error about
+    unpacking values, which is what the SDK raises and the command shows today: a ticker with two dots cannot
+    be bought, sold or resolved unless its exchange is typed as well."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**AMD)] + ([definition(**BCE_PR_A)] if stored_too else [])))
+    service = Service(accessor, ib=listings(BCE_PR_A, BCE, AMD))
+    sdk = sdk_for(service)
+    try:
+        sdk.buy('BCE.PR.A', quantity=140, market=True)
+    except ValueError as refusal:
+        assert 'BCE.PR.A' in str(refusal), f'`buy BCE.PR.A` was refused with: {refusal}'
+    assert set(service.sent_conids()) <= {BCE_PR_A['con_id']}
+
+
 @pytest.mark.parametrize('held,typed,meant', [
     (BAE_SYSTEMS, 'BA', BOEING), (ROGERS_B, 'RCI', ROGERS_NYSE), (BT_GROUP, 'BT', None), (BT_GROUP, 'A', None),
     (BOEING, 'BA.', BAE_SYSTEMS), (ROGERS_NYSE, 'RCI.B', ROGERS_B)],
