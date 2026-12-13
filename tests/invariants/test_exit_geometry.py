@@ -31,6 +31,9 @@ WHAT IS PINNED
      as at propose.
      Where a MARKET entry is judged against a quote (at propose), every leg it
      has is: both legs of a bracket as the one of a lone stop.
+     An entry whose position cannot be read opens too, at the server as at
+     propose, whatever the instrument: a currency pair, which the size cap does
+     not cover, is refused for a leg that fires on arrival by this rule alone.
 
 Until 2026-12-10 section A had eight examples (every ``>=`` could be made
 strict, and the SELL inverted-bracket and trailing-amount rules deleted),
@@ -52,6 +55,7 @@ from pathlib import Path
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 from hypothesis import Phase
+from ib_async import Forex
 
 from staged_broker import audit, staged_stack
 from trader.sdk import MMR
@@ -993,6 +997,245 @@ def test_for_all_positions_on_the_entrys_own_side_the_server_sends_nothing_whose
             asyncio.run(place(Path(directory)))
 
     check()
+
+
+# ---- a position the server cannot read -------------------------------------------------
+#
+# An entry whose position cannot be read is an OPENING entry ("an order we can't prove
+# reduces exposure gets gated like an open"), so its legs are judged. For a STOCK nothing
+# shows whether they were: with the position unreadable the size cap cannot be evaluated
+# either, and the gate refuses the open whatever its legs say ('aggregate position could not
+# be valued'). A CURRENCY PAIR is exempt from the cap (`skipped:forex-cash`): there the
+# judgement of the legs is all that stands between a stop that fires on fill and the broker.
+# With `[] if self._signed_position(...) is None else spec.validate(action=...)` BUY 20,000
+# EURUSD LIMIT 1.10 with a stop at 1.50 was placed - entry and stop both working - with every
+# test of this file green (verification of 2026-12-13). This is the server's half of
+# `test_propose_treats_a_position_it_cannot_read_as_an_opening`, further down.
+
+def _eurusd():
+    """A currency pair: its own conId, its own quote, and no size cap."""
+    return Forex('EURUSD', conId=400)
+
+
+_LIMIT_AT_1_10 = {'order_type': 'LIMIT', 'limit_price': 1.10}
+
+# kind of leg -> side -> (a spec with a leg that fires on arrival, the same entry with its legs
+# the right way round). EURUSD is quoted 1.0998 / 1.1002, last 1.1001.
+_FIRES_AND_PROTECTS_A_CURRENCY_PAIR = {
+    'limit-stop': {
+        'BUY': ({**_LIMIT_AT_1_10, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 1.4975},
+                {**_LIMIT_AT_1_10, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 1.0525}),
+        'SELL': ({**_LIMIT_AT_1_10, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 1.0525},
+                 {**_LIMIT_AT_1_10, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 1.4975})},
+    'limit-bracket-target': {
+        'BUY': ({**_LIMIT_AT_1_10, 'exit_type': 'BRACKET', 'take_profit_price': 1.0875, 'stop_loss_price': 1.0525},
+                {**_LIMIT_AT_1_10, 'exit_type': 'BRACKET', 'take_profit_price': 1.1475, 'stop_loss_price': 1.0525}),
+        'SELL': ({**_LIMIT_AT_1_10, 'exit_type': 'BRACKET', 'take_profit_price': 1.1125, 'stop_loss_price': 1.1475},
+                 {**_LIMIT_AT_1_10, 'exit_type': 'BRACKET', 'take_profit_price': 1.0525, 'stop_loss_price': 1.1475})},
+    'market-bracket-inverted': {
+        'BUY': ({**_BRACKET_ON_A_MARKET_ENTRY, 'take_profit_price': 1.0525, 'stop_loss_price': 1.1475},
+                {**_BRACKET_ON_A_MARKET_ENTRY, 'take_profit_price': 1.1475, 'stop_loss_price': 1.0525}),
+        'SELL': ({**_BRACKET_ON_A_MARKET_ENTRY, 'take_profit_price': 1.1475, 'stop_loss_price': 1.0525},
+                 {**_BRACKET_ON_A_MARKET_ENTRY, 'take_profit_price': 1.0525, 'stop_loss_price': 1.1475})},
+    'trailing-percent': {
+        'BUY': ({**_LIMIT_AT_1_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 100.0},
+                {**_LIMIT_AT_1_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 5.5}),
+        'SELL': ({**_LIMIT_AT_1_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 250.0},
+                 {**_LIMIT_AT_1_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 5.5})},
+    'trailing-amount': {                                   # the amount rule is the long's
+        'BUY': ({**_LIMIT_AT_1_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_amount': 1.10},
+                {**_LIMIT_AT_1_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_amount': 0.0125})},
+}
+
+# The ways a position is not there to be read: the read fails (three kinds of failure), nothing
+# comes back, or what comes back for the instrument is not a number.
+_NO_POSITION_TO_READ = ['the-broker-does-not-answer', 'the-request-times-out', 'the-read-fails',
+                        'the-answer-is-not-a-list', 'the-position-is-not-a-number', 'the-position-is-infinite']
+
+
+def _the_server_cannot_read_the_position_of(stack, contract, how, really_held, cost):
+    """``really_held`` is what the account holds of ``contract`` - on the OTHER side of the entry
+    in every test below, so that the entry would be a close if the server could know it."""
+    if how == 'the-position-is-not-a-number':
+        stack.broker.hold(contract, float('nan'), cost)
+    elif how == 'the-position-is-infinite':
+        stack.broker.hold(contract, math.copysign(math.inf, really_held), cost)
+    else:
+        stack.broker.hold(contract, really_held, cost)
+        if how == 'the-answer-is-not-a-list':
+            stack.trader.get_positions = lambda: None
+        else:
+            error = {'the-broker-does-not-answer': ConnectionError, 'the-request-times-out': TimeoutError,
+                     'the-read-fails': RuntimeError}[how]
+
+            def no_answer():
+                raise error(how)
+
+            stack.trader.get_positions = no_answer
+
+
+async def _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out_for(
+        stack, contract, side, quantity, fires, protects):
+    """``_nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out`` for an
+    instrument that is named - both halves on one book - and every order that does go out is
+    an order for that instrument."""
+    broker = stack.broker
+    wrong = await stack.api.place_expressive_order(
+        contract, side, quantity, dict(fires), algo_name=OWNER, client_intent_id='fires')
+    assert not wrong.is_success()
+    assert broker.sent == [] and broker.cancels == []
+    row = stack.journal('fires')
+    assert row['status'] == 'REJECTED' and row['orders'] == [] and wrong.not_submitted is True
+
+    right = await stack.api.place_expressive_order(
+        contract, side, quantity, dict(protects), algo_name=OWNER, client_intent_id='protects')
+    assert right.is_success(), right.error
+    entry, legs = broker.sent[0], broker.sent[1:]
+    assert (entry.con_id, entry.action, entry.quantity, entry.parent_id) == (contract.conId, side, float(quantity), 0)
+    assert len(legs) == (2 if protects['exit_type'] == 'BRACKET' else 1)
+    other_side = 'SELL' if side == 'BUY' else 'BUY'
+    for leg in legs:
+        assert (leg.con_id, leg.action, leg.quantity, leg.parent_id) == (
+            contract.conId, other_side, float(quantity), entry.order_id)
+    assert [s.order_id for s in broker.working()] == [s.order_id for s in broker.sent] and broker.staged() == []
+
+
+def _a_currency_pair_at_the_server(states):
+    for state in states:
+        for side in ('BUY', 'SELL'):
+            for kind, by_side in _FIRES_AND_PROTECTS_A_CURRENCY_PAIR.items():
+                if side in by_side:
+                    yield pytest.param(state, side, *by_side[side], id=f'{state}-{side.lower()}-{kind}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how, side, fires, protects', list(_a_currency_pair_at_the_server(_NO_POSITION_TO_READ)))
+async def test_the_server_judges_the_legs_of_an_entry_whose_position_it_cannot_read(
+        tmp_path, how, side, fires, protects):
+    """20,000 EURUSD against 50,000 held on the other side: an entry that would be a close if
+    the server could read the position. It cannot - the read fails, times out, answers nothing,
+    or answers something that is not a number - so the entry opens, and for a currency pair
+    the size cap that refuses such an open for a stock does not apply. Nothing is sent,
+    cancelled or reserved for the entry whose leg fires on arrival, for every kind of leg, on
+    both sides; and it is the LEG that was refused: the same entry protected is placed, as the
+    entry and every leg of it. (AUDIT and OTHER hold positions this side would close: what
+    another instrument holds says nothing either.)"""
+    sign = 1 if side == 'BUY' else -1
+    stack = staged_stack(tmp_path, held=-sign * 100, other_held=-sign * 50, gate=True)
+    try:
+        pair = _eurusd()
+        stack.broker.quote(pair, bid=1.0998, ask=1.1002, last=1.1001)
+        _the_server_cannot_read_the_position_of(stack, pair, how, really_held=-sign * 50_000, cost=1.08)
+        await _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out_for(
+            stack, pair, side, 20_000, fires, protects)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state, side, fires, protects', list(_a_currency_pair_at_the_server(
+    ['flat', 'held-on-the-entrys-own-side', 'held-on-the-other-side'])))
+async def test_the_server_judges_a_currency_pair_whose_position_it_can_read_like_any_other_instrument(
+        tmp_path, state, side, fires, protects):
+    """The control of the test above, and the rule of this file for an instrument that is not
+    a stock: flat, or held on the entry's own side (20,000 more beside 50,000), the entry
+    opens - a leg that fires on arrival is refused and the same entry protected is placed.
+    Held on the other side it closes: ONE order goes out, with no legs, whatever they say."""
+    sign = 1 if side == 'BUY' else -1
+    stack = staged_stack(tmp_path, held=-sign * 100, other_held=-sign * 50, gate=True)
+    broker = stack.broker
+    try:
+        pair = _eurusd()
+        broker.quote(pair, bid=1.0998, ask=1.1002, last=1.1001)
+        if state != 'held-on-the-other-side':
+            if state == 'held-on-the-entrys-own-side':
+                broker.hold(pair, sign * 50_000, 1.08)
+            await _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out_for(
+                stack, pair, side, 20_000, fires, protects)
+            return
+        broker.hold(pair, -sign * 50_000, 1.08)
+        result = await stack.api.place_expressive_order(
+            pair, side, 20_000, dict(fires), algo_name=OWNER, client_intent_id='closes')
+        assert result.is_success(), result.error
+        (only,) = broker.sent
+        assert (only.con_id, only.action, only.quantity, only.parent_id, only.transmit) == (
+            pair.conId, side, 20_000.0, 0, True)
+        assert only.order_type == ('MKT' if fires['order_type'] == 'MARKET' else 'LMT')
+        assert broker.working() == [only] and broker.cancels == []
+        assert stack.journal('closes')['status'] == 'SUBMITTED'
+    finally:
+        stack.close()
+
+
+@pytest.mark.parametrize('side', ['BUY', 'SELL'])
+def test_for_all_legs_that_fire_on_arrival_the_server_sends_nothing_for_a_pair_whose_position_it_cannot_read(side):
+    """The table above has one price for each kind of leg. Here the legs are DRAWN: the two
+    properties' entries - a LIMIT entry with a leg at or through it (exactly AT included), a
+    MARKET entry whose bracket is inverted - for a second pair, quoted where AUDIT is (USDSEK,
+    9.98 / 10.02, so that the control is on the right side of every price it is quoted at),
+    with any size of order, any position really held on the other side, and each of the six
+    ways it cannot be read. Each example with its control: the same entry protected is placed."""
+    sign = 1 if side == 'BUY' else -1
+
+    # No shrinking, as for the positions drawn on the entry's own side: an example is a whole
+    # order stack, twice, and is printed as drawn.
+    @settings(max_examples=25, deadline=None, suppress_health_check=[HealthCheck.too_slow],
+              phases=[Phase.explicit, Phase.reuse, Phase.generate])
+    @given(request=st.one_of(_wrong_side_limit_spec(), _inverted_market_bracket()).filter(lambda r: r[0] == side),
+           how=st.sampled_from(_NO_POSITION_TO_READ), quantity=st.integers(min_value=1, max_value=50_000),
+           really_held=st.integers(min_value=1, max_value=80_000))
+    def check(request, how, quantity, really_held):
+        _side, fires = request
+
+        async def place(directory):
+            stack = staged_stack(directory, held=-sign * 100, other_held=-sign * 50, gate=True)
+            try:
+                pair = Forex('USDSEK', conId=401)
+                stack.broker.quote(pair, bid=9.98, ask=10.02, last=10.0)
+                _the_server_cannot_read_the_position_of(
+                    stack, pair, how, really_held=-sign * really_held, cost=9.75)
+                await _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out_for(
+                    stack, pair, side, quantity, fires, _the_same_entry_protected(side, fires))
+            finally:
+                stack.close()
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(place(Path(directory)))
+
+    check()
+
+
+def _a_stock_whose_position_cannot_be_read():
+    for how in _NO_POSITION_TO_READ:
+        for side in ('BUY', 'SELL'):
+            for kind, by_side in _FIRES_AND_PROTECTS.items():
+                if side in by_side:
+                    yield pytest.param(how, side, by_side[side][0], id=f'{how}-{side.lower()}-{kind}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how, side, fires', list(_a_stock_whose_position_cannot_be_read()))
+async def test_for_a_stock_too_nothing_is_sent_for_a_leg_that_fires_when_the_position_cannot_be_read(
+        tmp_path, how, side, fires):
+    """The statement for the instrument the size cap does apply to: 37 AUDIT against 100 held
+    on the other side, position unreadable in the same six ways - nothing is sent, cancelled
+    or reserved for the entry whose leg fires on arrival. (No control here: in five of the six
+    ways the gate refuses a stock's open whatever its legs say - 'aggregate position could not
+    be valued' - which is why a stock cannot show that its legs were judged and a currency
+    pair has to. In the sixth, nothing coming back at all, the server reads a flat account.)"""
+    sign = 1 if side == 'BUY' else -1
+    stack = staged_stack(tmp_path, held=-sign * 100, other_held=-sign * 50, gate=True)
+    broker = stack.broker
+    try:
+        _the_server_cannot_read_the_position_of(stack, audit(), how, really_held=-sign * 100, cost=10.0)
+        wrong = await stack.api.place_expressive_order(
+            audit(), side, 37, dict(fires), algo_name=OWNER, client_intent_id='fires')
+        assert not wrong.is_success()
+        assert broker.sent == [] and broker.cancels == []
+        row = stack.journal('fires')
+        assert row['status'] == 'REJECTED' and row['orders'] == [] and wrong.not_submitted is True
+    finally:
+        stack.close()
 
 
 # ---- propose ---------------------------------------------------------------------
