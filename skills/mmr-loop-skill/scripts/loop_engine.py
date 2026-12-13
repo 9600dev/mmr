@@ -530,7 +530,7 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
         # Build symbol → price lookup
         price_map = {}
         for snap in snapshots:
-            sym = snap.get("symbol")
+            sym = snap.get("symbol", "")
             price = _current_price(snap)
             if isinstance(sym, str) and sym and price is not None:
                 price_map[sym] = price
