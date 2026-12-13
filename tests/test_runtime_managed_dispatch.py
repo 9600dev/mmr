@@ -225,6 +225,12 @@ EVERY_STATE = [StrategyState.RUNNING, StrategyState.DISABLED, StrategyState.ERRO
                StrategyState.INSTALLED, StrategyState.WAITING_HISTORICAL_DATA]
 
 
+def _trades(runtime, conid, *clocks):
+    """A tick of ``conid`` at each of ``clocks``, at a price that is nobody's default."""
+    for clock in clocks:
+        _feed(runtime, conid, T(clock), price=37.25)
+
+
 class TestAHoldingWhoseStrategyIsDeployed:
     @pytest.mark.parametrize('state', EVERY_STATE)
     @pytest.mark.parametrize('refreshed', [False, True])
@@ -276,6 +282,121 @@ class TestAHoldingWhoseStrategyIsDeployed:
         for clock in ('14:00:10', '14:01:10', '14:02:10', '14:05:10', '14:06:10'):
             _feed(runtime, 11, T(clock))
         assert executor.told('alpha', 11) == [T('14:00')]
+
+    # The clock is the interval's twin, and until the six tests below it was not
+    # pinned for a holding whose strategy is deployed - the ordinary case in
+    # production. Every deployment in this file ran on America/New_York and so
+    # did every holding of a deployed strategy, so a runtime that stamped such a
+    # holding's bars on the DEPLOYMENT's clock (using the holding's recorded
+    # clock only when its strategy was gone) passed all of it. A close_by_time
+    # is then compared on the wrong wall clock for every holding whose strategy's
+    # SESSION_TZ was edited while it was held.
+
+    @pytest.mark.parametrize('state', EVERY_STATE, ids=lambda state: state.name)
+    def test_the_holding_keeps_its_recorded_session_clock_when_the_strategy_now_runs_on_another(self, runtime, state):
+        """Opened - and its close_by_time written - on Sydney's clock; its strategy
+        is deployed on London's now. Once the management loop has the holding,
+        every bar the executor is told about is stamped on Sydney's clock,
+        whatever state the deployed strategy is in."""
+        executor = runtime.auto_executor
+        strategy = _deploy(runtime, 'alpha', [11], session_tz='Europe/London')
+        strategy.state = state
+        executor.hold('alpha', 11, entry=T('13:59'), session_tz='Australia/Sydney')
+        runtime._refresh_management_contexts()
+
+        _trades(runtime, 11, '14:00:10', '14:01:10', '14:02:10')
+
+        told = executor.told('alpha', 11)
+        assert told == [T('14:00'), T('14:01')], 'the same two instants, whichever clock they are written on'
+        assert [str(stamp.tz) for stamp in told] == ['Australia/Sydney'] * 2, (
+            'a held bar was stamped on a clock other than the one recorded with the holding '
+            '(Europe/London is the deployment\'s, America/New_York the default)')
+        assert [stamp.strftime('%H:%M') for stamp in told] == ['00:00', '00:01'], (
+            'the wall clock a close_by_time is compared with: midnight in Sydney, 15:00 in London')
+
+    def test_an_edit_of_the_session_clock_does_not_move_a_holding_that_was_open(self, runtime):
+        """The same as it happens. Deployed on Sydney's clock, a position is
+        opened, and SESSION_TZ is then edited to London's: the reload retires the
+        Sydney deployment and loads a London one in its place. The holding stays
+        on the clock it was opened on - before the management loop's next pass,
+        and after it."""
+        executor = runtime.auto_executor
+        opened_under = _deploy(runtime, 'alpha', [11], session_tz='Australia/Sydney')
+        executor.hold('alpha', 11, entry=T('13:59'), session_tz='Australia/Sydney')
+        runtime._refresh_management_contexts()
+        _trades(runtime, 11, '14:00:10', '14:01:10')     # 14:00, while the Sydney deployment is the one loaded
+
+        runtime._retire_strategy(opened_under)           # what a reload does with the deployment it replaces
+        replacement = _deploy(runtime, 'alpha', [11], session_tz='Europe/London')
+        assert runtime.get_strategy('alpha') is replacement and opened_under in runtime._retired_strategies
+        _trades(runtime, 11, '14:02:10')                 # 14:01, before the management loop's next pass
+        runtime._refresh_management_contexts()
+        _trades(runtime, 11, '14:03:10')                 # 14:02, after it
+
+        told = executor.told('alpha', 11)
+        assert told == [T('14:00'), T('14:01'), T('14:02')]
+        assert [str(stamp.tz) for stamp in told] == ['Australia/Sydney'] * 3, (
+            'the edit moved the holding onto the new deployment\'s clock')
+
+    def test_nor_does_the_clock_of_a_deployment_that_has_since_been_retired_move_it(self, runtime):
+        """The London deployment is itself removed from the file while the Sydney
+        holding is still open. The runtime keeps the retired deployment, for the
+        sake of what it holds - and what it holds stays on its own recorded
+        clock, not on the clock of the last deployment that happened to own it."""
+        executor = runtime.auto_executor
+        strategy = _deploy(runtime, 'alpha', [11], session_tz='Europe/London')
+        executor.hold('alpha', 11, entry=T('13:59'), session_tz='Australia/Sydney')
+        runtime._retire_strategy(strategy)
+        assert runtime.get_strategy('alpha') is None and strategy in runtime._retired_strategies
+        runtime._refresh_management_contexts()
+
+        _trades(runtime, 11, '14:00:10', '14:01:10', '14:02:10')
+
+        told = executor.told('alpha', 11)
+        assert told == [T('14:00'), T('14:01')]
+        assert [str(stamp.tz) for stamp in told] == ['Australia/Sydney'] * 2, (
+            'a held bar was stamped on the clock of a retired deployment, not on the one recorded with the holding')
+
+    def test_before_the_management_loop_has_the_holding_its_bars_are_on_its_strategys_clock(self, runtime):
+        """A holding is opened on the clock its strategy runs on. For the second
+        or so before the management loop has picked it up, its bars are reported
+        by the strategy's own dispatch - on that same clock, not on a default."""
+        executor = runtime.auto_executor
+        _deploy(runtime, 'alpha', [11], session_tz='Asia/Hong_Kong')
+        executor.hold('alpha', 11, entry=T('13:59'), session_tz='Asia/Hong_Kong')
+
+        _trades(runtime, 11, '14:00:10', '14:01:10', '14:02:10')
+
+        told = executor.told('alpha', 11)
+        assert told == [T('14:00'), T('14:01')]
+        assert [str(stamp.tz) for stamp in told] == ['Asia/Hong_Kong'] * 2, 'not the default clock'
+
+    def test_a_holding_recorded_without_an_interval_or_a_clock_takes_its_deployed_strategys(self, runtime):
+        """The other direction, so that "the record, not the deployment" is not
+        read as "never the deployment". A holding opened before exit policies
+        were recorded carries neither; a default (one minute, New York) would
+        run a REAL exit at the wrong time, and the deployed strategy's own
+        interval and clock are the only ones there are."""
+        executor = runtime.auto_executor
+        _deploy(runtime, 'alpha', [11], bar_size=BarSize.Mins5, session_tz='Asia/Hong_Kong')
+        executor.hold('alpha', 11, entry=T('13:55'), seconds=None, session_tz=None)
+        runtime._refresh_management_contexts()
+
+        _trades(runtime, 11, '14:00:10', '14:01:10', '14:02:10', '14:05:10', '14:06:10')
+
+        told = executor.told('alpha', 11)
+        assert told == [T('14:00')], 'one five-minute bar, not four one-minute ones'
+        assert [str(stamp.tz) for stamp in told] == ['Asia/Hong_Kong'], 'not the default clock'
+
+    def test_and_with_no_strategy_deployed_either_its_time_exits_wait(self, runtime, caplog):
+        executor = runtime.auto_executor
+        executor.hold('gone', 11, entry=T('13:59'), seconds=None, session_tz=None)
+        with caplog.at_level(logging.ERROR):
+            runtime._refresh_management_contexts()
+            runtime._refresh_management_contexts()
+        _trades(runtime, 11, '14:00:10', '14:01:10', '14:02:10')
+        assert executor.bars == [], 'no bar is reported on an interval and a clock that nobody recorded'
+        assert caplog.text.count('time exits are deferred') == 1, 'said once, not once a second'
 
     def test_a_flat_strategy_reports_nothing(self, runtime):
         _deploy(runtime, 'alpha', [11])
@@ -493,9 +614,18 @@ class TestTheExitFeedOfAHoldingWhoseStrategyIsStillDeployed:
 
 # One recorded exit policy per (owner, instrument): a holding that is closed and
 # opened again within one management cycle keeps the interval it was recorded with.
+#
+# ('alpha', 22) is recorded on a clock that is NOT the one alpha is deployed on
+# (America/New_York, the default of ``_deploy``). While the two were the same,
+# "stamped on the holding's session clock" below could not fail for a holding
+# whose strategy is deployed: a runtime that took the DEPLOYMENT's clock for it
+# passed this machine. Only a holding the strategy's own dispatch never serves
+# can differ like this - one on an instrument its strategy does not watch. For
+# ('alpha', 11) the bars that complete before the management loop has picked the
+# holding up are reported by alpha's own dispatch, on alpha's clock.
 POLICIES = {
     ('alpha', 11): (60.0, 'America/New_York'),          # alpha is deployed on one-minute bars of 11
-    ('alpha', 22): (60.0, 'America/New_York'),          # ...and holds 22, which it no longer watches
+    ('alpha', 22): (60.0, 'Europe/London'),             # ...and holds 22, which it no longer watches
     ('ghost', 11): (300.0, 'Australia/Sydney'),         # ghost is in nobody's configuration
     ('ghost', 22): (60.0, 'Asia/Hong_Kong'),
 }
