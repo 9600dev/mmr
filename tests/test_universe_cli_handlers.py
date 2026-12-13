@@ -733,8 +733,10 @@ def test_for_every_dotted_ticker_of_any_size_remove_of_any_part_of_it_removes_no
 
     And the other way round, for every beginning of the ticker that ends before one of its dots: where the
     row held has THAT text as its ticker, `universe remove` of the dotted ticker removes nothing and says it
-    was not found. (The store is in memory, as in the sweeps below; every command goes through the real parser
-    and dispatch.) The test counts what it typed."""
+    was not found. And where BOTH are held, in either order, each command removes the one row whose whole
+    ticker was typed and leaves the other: removing `ABCDEF` does not take `ABCDEF.G` with it, whatever the
+    length. (The store is in memory, as in the sweeps below; every command goes through the real parser and
+    dispatch.) The test counts what it typed."""
     holder = {}
     monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: holder['store'])
     parser = mmr_cli.build_parser()
@@ -764,6 +766,17 @@ def test_for_every_dotted_ticker_of_any_size_remove_of_any_part_of_it_removes_no
                 f'`universe remove watch {ticker}` where only {stem!r} is held: {out}')
             assert out == f'Symbol "{ticker}" not found in watch'
             typed['only the text before a dot held'] += 1
+            # ... and BOTH held, in either order: each command removes the one row whose whole ticker was typed
+            stem_row = definition(**dict(spec, symbol=stem, con_id=spec['con_id'] + 3))
+            for both in ([before, stem_row, about, after], [before, about, stem_row, after]):
+                for text, goes in ((stem, stem_row), (ticker, about)):
+                    holder['store'] = store = MemoryStore({'watch': both})
+                    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text, parser=parser)
+                    assert store.rows('watch') == [row for row in both if row != goes], (
+                        f'`universe remove watch {text}` where {stem!r} and {ticker!r} are both held: {out}')
+                    assert out == f'Removed {text} from watch'
+                    typed['both held'] += 1
+    assert typed['both held'] == 4 * (4 + 51), typed
     assert roots_typed == set(range(1, 16)), sorted(roots_typed)                    # one character ... fifteen
     assert typed['a part'] == 104 + 2908 and typed['before a dot'] == 4 + 51, typed
     assert (typed[LONG_ROOT], typed[LONG_CLASS]) == (1 + 18, 1 + 16), typed
