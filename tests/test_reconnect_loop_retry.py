@@ -1210,6 +1210,91 @@ def test_whatever_ib_had_said_on_the_link_that_died_a_trader_told_326_asks_again
     _came_back_as_itself(world, 4)
 
 
+@pytest.mark.parametrize('silently', [
+    pytest.param('refuse', id='the port closed'),
+    pytest.param('oserror', id='the network unreachable'),
+    pytest.param('timeout', id='nobody answering'),
+    pytest.param('hangup', id='hung up on during the handshake'),
+])
+@pytest.mark.parametrize('said, known_while_down', [
+    pytest.param(['a farm is broken'], (SOCKET_GONE, ['usfarm'], False), id='one farm reported broken'),
+    pytest.param(['every farm is broken'], (SOCKET_GONE, ['secdefil', 'usfarm', 'ushmds'], False),
+                 id='every class of farm reported broken'),
+    pytest.param(['every farm is broken', '10197', '1100'], (IBKR_LOST, ['secdefil', 'usfarm', 'ushmds'], True),
+                 id='all of it at once: the farms, the market data, IBKR'),
+])
+def test_an_attempt_that_fails_without_a_word_leaves_the_trader_holding_the_farms_of_the_link_that_died(
+        somebody, caplog, said, known_while_down, silently):
+    """The other half of the rule of the test above (``Trader._farm_epoch``:
+    a farm report belongs to the connection that made it). What ends the
+    dead link's report is something the gateway SAYS to a new connection -
+    and nothing else that happens in an outage: not an attempt made, not an
+    attempt that failed, not a heartbeat that finds the socket down, not a
+    reading of the status, not time going by, not a sleep the loop detects.
+
+    The farms are reported broken and the socket drops. Four attempts fail
+    with nothing said to them - the port closed, the network unreachable,
+    nobody answering, hung up on before the handshake is over - and half a
+    minute or more into the outage, a heartbeat later, the trader holds the
+    farms as it did when the link died, and says of its link that it is
+    down. Then the process does not run for a thousand seconds. Awake, the
+    loop asks at once and starts its backoff again; that attempt fails
+    without a word as well, and the trader holds the farms still. The next
+    is told IB 326 - the first thing said since the link died - and it holds
+    none. The one after it is let in, as client 23.
+
+    In the outages above every failed attempt is TOLD something, so there
+    the list is rightly empty from the first of them on, and a trader that
+    ALSO forgot the report for a reason that says nothing - whenever an
+    attempt fails, whenever one is made, at a heartbeat with the socket
+    down, when its status is read, when it wakes - reads there exactly as
+    this one does. Here it does not."""
+    world = somebody
+    gateway = world.gateway
+    for what in said:
+        _ib_says(world, what)
+    gateway.connects.extend([silently] * 5 + ['in_use'])
+    took = 10 if silently == 'timeout' else 0                   # an attempt nobody answers costs its ten seconds
+    cause, _the_dead_links_farms, market_data_lost = known_while_down
+
+    def knows() -> tuple:
+        # read while the trader says it is down: what it holds, it holds of the link that died
+        assert world.trader.status()['ib_connected'] is False and world.reconnecting()
+        return _what_the_trader_knows(world)
+
+    def said_since_the_link_died() -> list:
+        return [message for session in gateway.sessions[1:] for message in session.told]
+
+    with caplog.at_level(logging.INFO):
+        dropped = _drop(world)
+        world.until(lambda: len(gateway.attempts) == 1 + 4)
+        world.advance(took)                                     # the fourth has failed as well: the 32 s wait has begun
+    assert gateway.attempt_outcomes[1:] == [silently] * 4 and said_since_the_link_died() == []
+    assert [r for r in caplog.records if r.getMessage().startswith('pulse ib_connected=False')], (
+        'no heartbeat has found the socket down yet')
+    assert knows() == known_while_down
+
+    world.loop.suspend(1000.0)                                  # asleep inside that wait; awake, the loop asks at once
+    world.until(lambda: len(gateway.attempts) == 1 + 5)
+    world.advance(took)
+    assert gateway.attempt_outcomes[1:] == [silently] * 5 and said_since_the_link_died() == []
+    assert knows() == known_while_down
+
+    world.until(lambda: len(gateway.attempts) == 1 + 6)
+    world.settle()
+    assert said_since_the_link_died() == [CLIENT_ID_IN_USE]
+    assert knows() == (cause, [], market_data_lost)
+
+    world.reconnected()
+    # the wait the process slept through took its thousand seconds, and the waits began again: 4 s, 8 s
+    assert _gaps(world, dropped) == [2, 4 + took, 8 + took, 16 + took, 1000 + took, 4 + took, 8]
+    hung_up_on = ME[:2] + (None, [])                            # it had not yet said who it was
+    assert world.connections() == [ME] + [hung_up_on] * (5 if silently == 'hangup' else 0) + [TOLD_IN_USE, ME]
+    assert set(gateway.attempt_addresses) == {ME[:2]}
+    assert world.set_up() and not world.reconnecting() and world.errors == []
+    _it_can_trade_and_its_history_client_has_not_moved(world, 23)
+
+
 def test_a_trader_that_was_let_in_and_lost_the_connection_during_setup_is_told_326_and_asks_again_as_itself(
         somebody):
     """Inside ONE outage. The socket drops; the first attempt is told 326;
