@@ -60,9 +60,11 @@ check reads): 3 of 5; nothing changed: 5 of 5 pass. Each of them fails a pinned 
 
 A sleeve also DECIDES more than once, and until the third review every sleeve here had one targets
 file: `propose` was typed again and again for the same decision, and the only earlier batch was one
-journaled before the first step. `Sleeve.decide_again` writes the sleeve's next targets file (the next
-session, the same weights unless told otherwise) - a new batch to everything that tells batches apart
-- and the machine has a rule for it.
+journaled before the first step. A journal check that looks at the newest batch only (sixty shares
+journaled last month hide forty bought this morning) failed no pinned sequence because of it - only
+the machine, in about half its runs. `Sleeve.decide_again` writes the sleeve's next targets file (the
+next session, the same weights unless told otherwise) - a new batch to everything that tells batches
+apart; the machine has a rule for it; and that defect has pinned sequences below.
 """
 from __future__ import annotations
 
@@ -210,6 +212,11 @@ class Sleeve:
         code, _ = self._run(['propose', str(self.path), '--today', self.today, '--band-pct', self.band,
                              *(['--sells-only'] if sells_only else [])])
         return code, self.gateway.proposals[before:]
+
+    def journal_is_current(self) -> bool | None:
+        """What `status --json` says of the journal: current, or not - None when the command fails."""
+        code, out = self._run(['status', self.name, '--targets-file', str(self.path), '--json'])
+        return bool(json.loads(out)['journal']['current']) if code == 0 else None
 
     def reconcile(self) -> int:
         return self._run(['reconcile', '--sleeve', self.name])[0]
@@ -749,6 +756,161 @@ def test_control_after_reconcile_the_outside_shares_change_nothing():
         sleeve.check()
     finally:
         sleeve.close()
+
+
+# ---------------------------------------------------------------------------
+# A sleeve decides again (1): what an earlier batch journaled does not hide what the newest bought
+# ---------------------------------------------------------------------------
+
+THE_SIXTY_CAME_FROM = ['an earlier decision typed at the command line', 'a batch that carries no rebalance metadata']
+
+
+def _topped_up_this_morning(stored_journal: bool = False, the_sixty_came_from: str = THE_SIXTY_CAME_FROM[0]) -> Sleeve:
+    """The sleeve's target is 100 AAA. It holds 60, journaled, from an earlier batch - and the newest
+    batch, BUY 40 AAA, was proposed, approved and FILLS. `reconcile` has not run since.
+
+    The sixty came from an earlier DECISION typed at the command line (BUY 100 proposed and approved, 60
+    filled, the DAY order expired, `reconcile`; then the next decision - a new targets file, the same
+    weights - is the batch of the forty), or from last month's batch as this harness seeds one: a
+    proposal with a source and NO `metadata['rebalance']`, as a row written by hand or by an older
+    version is (then the forty are the first decision's batch)."""
+    if the_sixty_came_from == THE_SIXTY_CAME_FROM[1]:
+        sleeve = Sleeve({'AAA': 0.5}, seed={'AAA': 60}, stored_journal=stored_journal)
+    else:
+        sleeve = Sleeve({'AAA': 0.5}, stored_journal=stored_journal)
+        _, (first,) = sleeve.propose()
+        order = sleeve.operator.approve(first)
+        sleeve.broker.fill(order.order_id, 60)
+        sleeve.broker.cancel(order.order_id)
+        assert sleeve.reconcile() == 0
+        sleeve.decide_again()
+    _, (second,) = sleeve.propose()
+    order = sleeve.operator.approve(second)
+    sleeve.broker.fill(order.order_id, 40)
+    return sleeve
+
+
+def test_the_scenario_two_decisions_are_two_batches_and_the_journal_holds_the_first():
+    """Both batches are written by the command line itself, so each proposal carries what production
+    stamps a batch with: the source and - in its metadata - the decision's as_of and targets file."""
+    sleeve = _topped_up_this_morning()
+    try:
+        first, second = sleeve.gateway.proposals
+        assert [(r.status, r.action, r.quantity, r.symbol, r.source, r.metadata['rebalance']['as_of'],
+                 Path(r.metadata['rebalance']['targets_file']).name) for r in (first, second)] == [
+            ('EXECUTED', 'BUY', 100.0, 'AAA', 'rebalance:s2p:2026-09-28', '2026-09-28', '2026-09-28.json'),
+            ('EXECUTED', 'BUY', 40.0, 'AAA', 'rebalance:s2p:2026-09-29', '2026-09-29', '2026-09-29.json')]
+        assert (sleeve.held('AAA'), sleeve.journal('AAA'), sleeve.broker.positions['AAA']) == (100.0, 60.0, 100.0)
+        assert sleeve.broker.working_orders() == [] and sleeve.journal_is_behind()
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+def test_the_scenario_the_sixty_can_also_be_a_batch_with_no_rebalance_metadata():
+    sleeve = _topped_up_this_morning(the_sixty_came_from=THE_SIXTY_CAME_FROM[1])
+    try:
+        first, second = sleeve.gateway.proposals
+        assert (first.status, first.quantity, first.source, dict(first.metadata)) == (
+            'EXECUTED', 60.0, 'rebalance:s2p:2026-08-31', {'submission_quantity': 60.0})
+        assert (second.status, second.quantity, second.source, second.metadata['rebalance']['as_of']) == (
+            'EXECUTED', 40.0, 'rebalance:s2p:2026-09-28', '2026-09-28')
+        assert (sleeve.held('AAA'), sleeve.journal('AAA'), sleeve.broker.positions['AAA']) == (100.0, 60.0, 100.0)
+        assert sleeve.broker.working_orders() == [] and sleeve.journal_is_behind()
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.parametrize('stored_journal', [False, True], ids=['the fake journal', 'the production journal'])
+@pytest.mark.parametrize('typed_for', ['the same decision', 'the next decision'])
+@pytest.mark.parametrize('the_sixty_came_from', THE_SIXTY_CAME_FROM)
+def test_sixty_shares_journaled_by_an_earlier_batch_do_not_hide_forty_the_newest_batch_bought(
+        the_sixty_came_from, typed_for, stored_journal):
+    """The sleeve holds 100 AAA and its journal says 60: read from that journal it is 40 short of its
+    target and would buy them again. `plan`, `propose` and `status` each say the journal is behind - by
+    the forty, whatever the sixty of the earlier batch add up to - and nothing is created; after
+    `reconcile` there is nothing to do. A journal check that sets the NEWEST batch's fills against the
+    journal of all of them finds 40 <= 60 and lets the plan through (third review; three such checks
+    failed no pinned sequence)."""
+    sleeve = _topped_up_this_morning(stored_journal, the_sixty_came_from)
+    try:
+        if typed_for == 'the next decision':
+            sleeve.decide_again()
+        assert sleeve.plan() == 1, 'planned on a journal that is 40 AAA behind the broker'
+        assert 'UNRECONCILED_EXECUTIONS' in sleeve.refusal and 'AAA +40' in sleeve.refusal
+        assert sleeve.journal_is_current() is False
+        code, created = sleeve.propose()
+        assert (code, created) == (1, []), f'proposed {[(r.action, r.quantity, r.symbol) for r in created]} again'
+        assert 'UNRECONCILED_EXECUTIONS' in sleeve.refusal and 'AAA +40' in sleeve.refusal
+        sleeve.check()
+
+        assert sleeve.newly_journaled() == 1 and sleeve.journal('AAA') == 100.0
+        assert sleeve.journal_is_current() is True
+        code, created = sleeve.propose()
+        assert (code, created) == (1, []) and 'NOTHING_TO_DO' in sleeve.refusal
+        assert (sleeve.held('AAA'), sleeve.broker.positions['AAA']) == (100.0, 100.0)
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+def test_on_the_real_stack_last_months_journal_does_not_hide_this_mornings_fill(tmp_path, tmp_duckdb_path, capsys):
+    """The same through the real ProposalStore, MMR.propose, SdkGateway and the production journal, a
+    month apart: the decision of 2026-08-31 bought 15 AAPL (journaled on 1 September); the decision of
+    2026-09-28 wants 25, so BUY 10 was approved and filled on the 29th. The store's rows are the batch
+    as production writes it - source, metadata, and a time of creation a month before the next."""
+    import datetime as dt
+
+    from test_rebalance_integration import GatewayWithFakedIB, _fill_everything, _shell_mmr
+    from trader.data.proposal_store import ProposalStore
+    from trader.rebalance.fills import SleeveFillsStore
+    gateway = GatewayWithFakedIB(_shell_mmr(tmp_duckdb_path), positions={}, prices={'AAPL': 200.0, 'MSFT': 400.0})
+    store, journal = ProposalStore(tmp_duckdb_path), SleeveFillsStore(tmp_duckdb_path)
+    targets_dir = tmp_path / 'targets'
+    sleeve = ['--sleeve', 's2p', '--targets-dir', str(targets_dir)]
+
+    def typed(*argv) -> tuple[int, str]:
+        out = io.StringIO()
+        return main(list(argv), gateway_factory=lambda: gateway, limits=PositionLimits(), out=out), out.getvalue()
+
+    write_targets(targets_dir, make_doc(as_of='2026-08-31', prices_as_of='2026-08-31', weights={'AAPL': 0.3},
+                                        generated_at='2026-08-31T21:05:00Z'), name='2026-08-31.json', sleeve_dir=True)
+    assert typed('propose', *sleeve, '--today', '2026-09-01')[0] == 0
+    _fill_everything(store, gateway._mmr, dt.datetime(2026, 9, 1, 14, 31, tzinfo=dt.timezone.utc))
+    gateway._positions = {'AAPL': 15.0}
+    assert typed('reconcile', *sleeve[:2])[0] == 0 and journal.holdings('s2p') == {'AAPL': 15.0}
+
+    def created(source: str, when: dt.datetime) -> None:
+        """The store stamps a row with the wall clock of this test: put it where the calendar says it was."""
+        store.db.execute('UPDATE trade_proposals SET created_at = ?, updated_at = ? WHERE source = ?',
+                         [when, when + dt.timedelta(minutes=1), source])
+
+    created('rebalance:s2p:2026-08-31', dt.datetime(2026, 9, 1, 9, 35))
+    write_targets(targets_dir, make_doc(weights={'AAPL': 0.5}), sleeve_dir=True)          # as of 2026-09-28
+    assert typed('propose', *sleeve, '--today', '2026-09-29')[0] == 0
+    _fill_everything(store, gateway._mmr, dt.datetime(2026, 9, 29, 13, 31, tzinfo=dt.timezone.utc))
+    created('rebalance:s2p:2026-09-28', dt.datetime(2026, 9, 29, 9, 35))
+    gateway._positions = {'AAPL': 25.0}
+    last_month, this_month = sorted(store.query(limit=50), key=lambda proposal: proposal.id)
+    assert [(p.status, p.action, p.quantity, p.symbol, p.source, p.metadata['rebalance']['as_of'], list(p.order_ids),
+             p.created_at) for p in (last_month, this_month)] == [
+        ('EXECUTED', 'BUY', 15.0, 'AAPL', 'rebalance:s2p:2026-08-31', '2026-08-31', [901], dt.datetime(2026, 9, 1, 9, 35)),
+        ('EXECUTED', 'BUY', 10.0, 'AAPL', 'rebalance:s2p:2026-09-28', '2026-09-28', [902], dt.datetime(2026, 9, 29, 9, 35))]
+    assert journal.holdings('s2p') == {'AAPL': 15.0}
+
+    capsys.readouterr()
+    for command in ('plan', 'propose'):
+        assert typed(command, *sleeve, '--today', '2026-09-29') == (1, '')
+        assert capsys.readouterr().err.startswith(
+            'refused (UNRECONCILED_EXECUTIONS): broker executions of sleeve s2p are not in the sleeve_fills '
+            'journal for 1 ticker(s): AAPL +10.')
+    code, out = typed('status', 's2p', '--targets-dir', str(targets_dir), '--json')
+    assert code == 0 and json.loads(out)['journal']['current'] is False
+    assert len(store.query(limit=50)) == 2 and journal.holdings('s2p') == {'AAPL': 15.0}     # nothing stored
+
+    assert typed('reconcile', *sleeve[:2])[0] == 0 and journal.holdings('s2p') == {'AAPL': 25.0}
+    assert typed('propose', *sleeve, '--today', '2026-09-29') == (1, '')
+    assert capsys.readouterr().err.startswith('refused (NOTHING_TO_DO)') and len(store.query(limit=50)) == 2
 
 
 # ---------------------------------------------------------------------------
