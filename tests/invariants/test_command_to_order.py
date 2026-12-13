@@ -37,9 +37,24 @@ WHAT IS PINNED
          The conId is the name. A close that names a conId which no open
          position carries sends nothing, whatever ticker is typed beside
          it and whether the number is another instrument or none at all.
+      5. At the REPL, `close N` names a row of the numbered table that was
+         shown last (`portfolio`, `positions`). What it sends, if
+         anything, is the one reducing order, in full, for the position
+         that row shows - in whatever order trader_service reported the
+         positions and whichever read lists them. A number the table does
+         not have sends nothing.           (NEW-WP-10-1, -2 and -3)
 
     3 and the second half of 4 do not hold today. They are stated as they
     must be and marked ``xfail(strict)``; the fix makes the marker fail.
+    Nor does 5, in three situations: a position of the book is flat (the
+    `portfolio` table leaves the row out and the row map counts it:
+    NEW-WP-10-1); something that reads the book was typed between the
+    table and the `close N` (every such read numbers the rows again:
+    NEW-WP-10-2); the row is in the positions read alone and its ticker is
+    also that of a position in the portfolio summary (the row map keeps
+    the ticker, not the conId: NEW-WP-10-3). 5 is held over the books and
+    sequences that have none of the three, and stated for each of the
+    three with the same marker.
 
 WHAT IS NOT SAID
     Nothing about how the SDK resolves a contract, which cache it reads or
@@ -71,11 +86,27 @@ WHAT IS NOT SAID
     all: they do not. For every one of them the harm is still said: what a
     close sends is one reducing order for a position the command named, for
     no more than that position holds.
+    Nothing, in 5, about what a row number should MEAN once its table is
+    no longer the last thing on the screen - keep the numbers of that
+    table, or refuse a number that has gone stale. That is the owner's to
+    decide. Under either answer no order goes out for a position another
+    row shows, and that is what 5 says of it. Nor does 5 say that a row is
+    closed when its ticker is the ticker of two positions (the number is
+    then refused like the bare ticker of 4, or meets the case set aside
+    just above), or when it is a derivative only the positions read lists.
+    Nothing about the cards `portfolio` draws for a person, which show no
+    numbers at all. Read as JSON, the same command lists numbered rows,
+    and 5 reads those; the table as it is DRAWN is read outside the spec
+    (tests/test_cli_buy_sell_dispatch.py::TestCloseSendsTheReducingOrder::
+    test_the_number_typed_is_the_number_on_the_screen).
 
 Everything on the near side of the RPC is production code
 (``tests/command_harness.py``): the parser, the dispatcher, the SDK, the
 catalogue resolver. The far side records.
 """
+import contextlib
+import io
+import json
 import math
 
 import pytest
@@ -91,6 +122,14 @@ BUG_24 = ('BUG-24: close decides the side with `pos_size > 0` and guards only `p
           'position whose size is not a number is sized and sent (NaN: as a BUY)')
 BUG_33 = ('BUG-33: protect, buy and sell take the symbol-keyed contract cache (or the first matching '
           'row) without an ambiguity check, so they act on one of two listings that share a ticker')
+NEW_WP_10_1 = ('NEW-WP-10-1: the `portfolio` table leaves a flat row out and numbers the rows it shows, while '
+               'the map `close N` reads numbers every row, so `close N` closes the position ANOTHER row shows')
+NEW_WP_10_2 = ('NEW-WP-10-2: every read of the portfolio or of the positions renumbers the rows `close N` '
+               'reads, also a read that shows no numbered table (the second read of a `close`, a close itself, '
+               'the card view), so a number read off the table on the screen closes another position')
+NEW_WP_10_3 = ('NEW-WP-10-3: the row map keeps a row\'s TICKER, not its conId, so `close N` of a `positions` '
+               'row whose ticker a second position shares closes that second position when the portfolio '
+               'summary lists it alone')
 
 
 @pytest.fixture(autouse=True)
@@ -954,3 +993,230 @@ class TestAConIdThatNoOpenPositionCarries:
             f'no position carries conId {con_id}; beside {beside!r} the {route} sent '
             f'{[(call.method, call.con_id, call.arguments.get("action")) for call in rpc.changes()]}')
         assert answer is None or not answer.is_success()
+
+
+# --------------------------------------------------------------------------- 5. a row number
+#
+# Added 2026-12-13 (the same two items). The numbers on a table and the row
+# map `close N` reads are written in two places. The one test that read a
+# number off the `portfolio` table and typed it had a book that trader_service
+# reported in the table's own order, and every close above names a ticker or
+# a conId: a row map numbered in order of ARRIVAL passed everything, and
+# `close 1` bought back a short where row 1 showed a long.
+
+_TABLES = (('portfolio', '--table'), ('portfolio',), ('positions',))
+_pnl = st.floats(min_value=-5000.0, max_value=5000.0)
+# Something else typed at the REPL after the table: a close that is refused, or one that is carried out.
+_TYPED_SINCE = ([('close', 'NOSUCH', '--yes'), ('close', '--conid', '1', '--yes')]
+                + [('close', '--conid', str(listing.con_id), '--quantity', '1', '--yes') for listing in LISTINGS])
+
+
+@st.composite
+def _books_on_a_table(draw, *, flat_rows=False, both_bhp=None):
+    """``_books_ib_has_partly_valued`` as a table shows them. The two P&L
+    columns every other book here leaves at zero are drawn, so that no column
+    a table could be ordered by is the same for every row. Two positions with
+    one ticker are listed by the SAME read (one in each read is NEW-WP-10-3,
+    which has its own property). ``flat_rows``: any of the positions may be
+    flat - closed earlier, and the row still reported."""
+    holdings = draw(_books_ib_has_partly_valued(both_bhp=both_bhp))
+    read_of = {}
+    for holding in holdings:
+        holding.unrealized_pnl, holding.realized_pnl = draw(_pnl), draw(_pnl)
+        ticker = holding.listing.local_symbol or holding.listing.symbol
+        holding.in_summary = read_of.setdefault(ticker, holding.in_summary)
+        if flat_rows and draw(st.booleans()):
+            holding.position = 0.0
+    return holdings
+
+
+def _rows_shown(mmr, table):
+    """Show a numbered table at the REPL: ``{number: row}``, as it was printed."""
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        run_cli(mmr, list(table), interactive=True)
+    return {row['#']: row for row in json.loads(printed.getvalue())['data']}
+
+
+def _close_by_number(holdings, tables, pick, warm, typed_since=()):
+    """At the REPL: show ``tables`` one after the other, type whatever
+    ``typed_since`` holds, then `close N` - N picked off the last table that
+    listed anything, or beside it (0, and one past its end). Returns the row
+    that table shows under N (None when it has none) and what `close N` sent
+    - or nothing at all when no table listed a row: there is no number to type."""
+    mmr, rpc = _sdk(holdings, warm)
+    shown = {}
+    for table in tables:
+        shown = _rows_shown(mmr, table) or shown            # a table without rows numbers nothing
+    if not shown:
+        return None
+    for argv in typed_since:
+        run_cli(mmr, list(argv), interactive=True)
+    already = len(rpc.changes())
+    n = pick % (len(shown) + 2)
+
+    run_cli(mmr, ['close', str(n), '--yes'], interactive=True)
+
+    return shown.get(n), rpc.changes()[already:]
+
+
+def _nothing_but_the_close_of(row, sent, holdings):
+    """5 as the harm: what `close N` sent is nothing, or the one reducing
+    order, in full, for the position the row shows. Returns that position
+    (None when the table has no open row under the number)."""
+    if row is None or row['position'] == 0:
+        assert sent == [], f'no open row under that number; sent {[(call.method, call.con_id) for call in sent]}'
+        return None
+    held = next(holding for holding in holdings if holding.listing.con_id == row['conId'])
+    assert len(sent) <= 1, [(call.method, call.con_id) for call in sent]
+    for order in sent:
+        assert order.method == 'place_order_simple' and order.con_id == row['conId'], (
+            f'row {row["#"]} shows conId {row["conId"]}; sent {order.method} for conId {order.con_id}')
+        _reduces(order, held.position, None)
+    return held
+
+
+def _is_closed_by_its_number(held, holdings):
+    """Where 5 also says that the order DOES go out: the row's ticker is the
+    ticker of that position alone, and the position is in the summary or is a
+    stock (the two cases WHAT IS NOT SAID leaves to a refusal)."""
+    ticker = held.listing.local_symbol or held.listing.symbol
+    named = [holding for holding in holdings if (holding.listing.local_symbol or holding.listing.symbol) == ticker]
+    return len(named) == 1 and (held.in_summary or held.listing.sec_type == 'STK')
+
+
+class TestARowNumberNamesTheRowThatWasShown:
+    """5. Each property is the same sentence over a wider set of books or of
+    things typed; the first holds today."""
+
+    @_SETTINGS
+    # The review's book: the table reads AMD, SHOP, the call, and trader_service reported SHOP, the call, AMD.
+    @example(holdings=[Holding(SHOP, -40.0, 90.0, daily_pnl=3.0), Holding(AMD_CALL, 2.0, 5.0, daily_pnl=1.0),
+                       Holding(AMD, 11.0, 150.0, daily_pnl=5.0)],
+             tables=[('portfolio', '--table')], pick=1, warm=False)
+    # The `positions` table, which is in currency order, shown after the other one: SHOP, Toyota, AMD.
+    @example(holdings=[Holding(AMD, 11.0, 150.0, daily_pnl=5.0), Holding(TOYOTA, 300.0, 2500.0, daily_pnl=-7.0),
+                       Holding(SHOP, -40.0, 90.0, daily_pnl=3.0)],
+             tables=[('portfolio', '--table'), ('positions',)], pick=1, warm=True)
+    # The same three on the portfolio table. Toyota lost more today than either of the others made: the table is
+    # in order of the day's P&L, not of its size, and the loss is last.
+    @example(holdings=[Holding(AMD, 11.0, 150.0, daily_pnl=5.0), Holding(TOYOTA, 300.0, 2500.0, daily_pnl=-7.0),
+                       Holding(SHOP, -40.0, 90.0, daily_pnl=3.0)],
+             tables=[('portfolio', '--table')], pick=1, warm=False)
+    # A book in which no column of the portfolio table but the day's P&L puts the rows in the table's order (the
+    # call, AMD, SHOP), up or down: conId, ticker, size, price, value, unrealized and realized P&L all differ
+    # from it in the first row or in the second.
+    @example(holdings=[Holding(AMD, 11.0, 150.0, daily_pnl=3.0, unrealized_pnl=640.0, realized_pnl=-15.0),
+                       Holding(SHOP, -40.0, 90.0, daily_pnl=1.0, unrealized_pnl=-200.0, realized_pnl=75.0),
+                       Holding(AMD_CALL, 2.0, 5.0, daily_pnl=5.0, unrealized_pnl=120.0, realized_pnl=30.0)],
+             tables=[('portfolio',)], pick=1, warm=False)
+    @example(holdings=[Holding(AMD, 11.0, 150.0, daily_pnl=3.0, unrealized_pnl=640.0, realized_pnl=-15.0),
+                       Holding(SHOP, -40.0, 90.0, daily_pnl=1.0, unrealized_pnl=-200.0, realized_pnl=75.0),
+                       Holding(AMD_CALL, 2.0, 5.0, daily_pnl=5.0, unrealized_pnl=120.0, realized_pnl=30.0)],
+             tables=[('positions',), ('portfolio', '--table')], pick=2, warm=True)
+    # The same book, one table after the other on an SDK that had read nothing: the numbers are those of the
+    # table shown LAST, whichever was shown first.
+    @example(holdings=[Holding(AMD, 11.0, 150.0, daily_pnl=3.0, unrealized_pnl=640.0, realized_pnl=-15.0),
+                       Holding(SHOP, -40.0, 90.0, daily_pnl=1.0, unrealized_pnl=-200.0, realized_pnl=75.0),
+                       Holding(AMD_CALL, 2.0, 5.0, daily_pnl=5.0, unrealized_pnl=120.0, realized_pnl=30.0)],
+             tables=[('positions',), ('portfolio', '--table')], pick=1, warm=False)
+    @example(holdings=[Holding(AMD, 11.0, 150.0, daily_pnl=3.0, unrealized_pnl=640.0, realized_pnl=-15.0),
+                       Holding(SHOP, -40.0, 90.0, daily_pnl=1.0, unrealized_pnl=-200.0, realized_pnl=75.0),
+                       Holding(AMD_CALL, 2.0, 5.0, daily_pnl=5.0, unrealized_pnl=120.0, realized_pnl=30.0)],
+             tables=[('portfolio',), ('positions',)], pick=1, warm=False)
+    @given(holdings=_books_on_a_table(), tables=st.lists(st.sampled_from(_TABLES), min_size=1, max_size=3),
+           pick=st.integers(min_value=0, max_value=20), warm=st.booleans())
+    def test_close_n_closes_the_position_row_n_of_the_last_table_shows(self, holdings, tables, pick, warm):
+        """Any book of open positions, reported in any order, each of them in
+        the summary or only in the positions read; one to three tables shown,
+        of which the last that listed anything counts; any number on it, and
+        the two beside it. What `close N` sends is the reducing order, in
+        full, for the position that row shows and for no other; where the
+        row's ticker names that position alone, it is sent."""
+        typed = _close_by_number(holdings, tables, pick, warm)
+        assume(typed is not None)
+        row, sent = typed
+
+        held = _nothing_but_the_close_of(row, sent, holdings)
+        if held is not None and _is_closed_by_its_number(held, holdings):
+            assert len(sent) == 1, f'`close {row["#"]}`, the row of {row["symbol"]}, sent nothing'
+
+    @pytest.mark.xfail(strict=True, reason=NEW_WP_10_1)
+    @_SETTINGS
+    # AMD was closed earlier today and made the most: its row sorts first and the table leaves it out. The table
+    # reads 1: SHOP, 2: the call - and `close 2` buys back the SHOP short.
+    @example(holdings=[Holding(AMD, 0.0, 150.0, daily_pnl=5.0), Holding(SHOP, -40.0, 90.0, daily_pnl=3.0),
+                       Holding(AMD_CALL, 2.0, 5.0, daily_pnl=1.0)], table=('portfolio', '--table'), pick=2, warm=False)
+    @given(holdings=_books_on_a_table(flat_rows=True), table=st.sampled_from(_TABLES),
+           pick=st.integers(min_value=0, max_value=20), warm=st.booleans())
+    def test_the_same_when_positions_of_the_book_are_flat(self, holdings, table, pick, warm):
+        """A flat row is no position: a table may leave it out, and `close N`
+        of one sends nothing. It does not move the numbers of the others."""
+        typed = _close_by_number(holdings, [table], pick, warm)
+        assume(typed is not None)
+        row, sent = typed
+
+        held = _nothing_but_the_close_of(row, sent, holdings)
+        if held is not None and _is_closed_by_its_number(held, holdings):
+            assert len(sent) == 1, f'`close {row["#"]}`, the row of {row["symbol"]}, sent nothing'
+
+    @pytest.mark.xfail(strict=True, reason=NEW_WP_10_2)
+    @_SETTINGS
+    # The table reads 1: AMD, 2: SHOP, 3: the call. `close NOSUCH` is refused - and has read the positions, in
+    # currency order, on its way to finding nothing. `close 1` then buys back the SHOP short.
+    @example(holdings=[Holding(AMD, 11.0, 150.0, daily_pnl=5.0), Holding(SHOP, -40.0, 90.0, daily_pnl=3.0),
+                       Holding(AMD_CALL, 2.0, 5.0, daily_pnl=1.0)],
+             tables=[('portfolio', '--table')], typed_since=[('close', 'NOSUCH', '--yes')], pick=1, warm=False)
+    @given(holdings=_books_on_a_table(), tables=st.lists(st.sampled_from(_TABLES), min_size=1, max_size=3),
+           typed_since=st.lists(st.sampled_from(_TYPED_SINCE), min_size=1, max_size=2),
+           pick=st.integers(min_value=0, max_value=20), warm=st.booleans())
+    def test_the_same_when_something_else_was_typed_since_the_table(self, holdings, tables, typed_since, pick, warm):
+        """A close of something else, carried out or refused, shows no table:
+        the numbers on the screen are still those of the table before it.
+        (Whether the number is then honoured or refused is not said; that no
+        other row's position is closed is.)"""
+        typed = _close_by_number(holdings, tables, pick, warm, typed_since)
+        assume(typed is not None)
+        row, sent = typed
+
+        _nothing_but_the_close_of(row, sent, holdings)
+
+    @pytest.mark.xfail(strict=True, reason=NEW_WP_10_3)
+    @_SETTINGS
+    # BHP on the ASX (long 300) is valued; the ADR (short 20) is so far a position only. The `positions` table
+    # shows both, and the number beside the ADR sells the 300 on the ASX.
+    @example(holdings=[Holding(BHP_ASX, 300.0, 45.0, daily_pnl=10.0), Holding(AMD, 11.0, 150.0, daily_pnl=5.0),
+                       Holding(BHP_ADR, -20.0, 60.0, daily_pnl=2.0)], valued=BHP_ASX, warm=False)
+    @given(holdings=_books_on_a_table(both_bhp=True), valued=st.sampled_from([BHP_ASX, BHP_ADR]), warm=st.booleans())
+    def test_the_same_for_a_row_whose_ticker_is_also_that_of_a_position_in_the_summary(self, holdings, valued, warm):
+        """Two positions with one ticker, one of them valued and the other in
+        the positions read alone: the row of the second names the second."""
+        for holding in holdings:
+            if holding.listing in (BHP_ASX, BHP_ADR):
+                holding.in_summary = holding.listing is valued
+        mmr, rpc = _sdk(holdings, warm)
+        row = next(row for row in _rows_shown(mmr, ('positions',)).values()
+                   if row['symbol'] == 'BHP' and row['conId'] != valued.con_id)
+
+        run_cli(mmr, ['close', str(row['#']), '--yes'], interactive=True)
+
+        _nothing_but_the_close_of(row, rpc.changes(), holdings)
+
+    def test_control_the_three_examples_fail_for_what_each_of_them_is_about(self):
+        """Not for their books, their tables or their numbers."""
+        # The first two: the same three positions, all of them open and nothing typed since the table - every
+        # number closes the row it is beside, after any of the tables.
+        for table in _TABLES:
+            for pick in (1, 2, 3):
+                holdings = [Holding(AMD, 11.0, 150.0, daily_pnl=5.0), Holding(SHOP, -40.0, 90.0, daily_pnl=3.0),
+                            Holding(AMD_CALL, 2.0, 5.0, daily_pnl=1.0)]
+                row, sent = _close_by_number(holdings, [table], pick, warm=False)
+                assert _nothing_but_the_close_of(row, sent, holdings) is not None and len(sent) == 1, (table, pick)
+
+        # The third: the same two BHP positions - the number beside the one that IS valued closes that one.
+        holdings = [Holding(BHP_ASX, 300.0, 45.0, daily_pnl=10.0), Holding(AMD, 11.0, 150.0, daily_pnl=5.0),
+                    Holding(BHP_ADR, -20.0, 60.0, daily_pnl=2.0, in_summary=False)]
+        mmr, rpc = _sdk(holdings, warm=False)
+        row = next(row for row in _rows_shown(mmr, ('positions',)).values() if row['conId'] == BHP_ASX.con_id)
+        run_cli(mmr, ['close', str(row['#']), '--yes'], interactive=True)
+        assert _nothing_but_the_close_of(row, rpc.changes(), holdings) is not None and len(rpc.changes()) == 1
