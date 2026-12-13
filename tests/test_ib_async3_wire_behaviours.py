@@ -26,11 +26,13 @@ emptied by an upgrade must fail a test, not shrink its parametrisation.
 The last class says what reaches the wire, order path by order path: for the
 orders MMR builds, driven through the real chokepoint and the real
 ``IB.placeOrder``, the quantity and the prices on the wire are the decimals
-decided, a time in force is stated, and the account is the pinned one. It is
-stated for the eight kinds of exit on each side, twice - as a property over
-the numbers, and as a table of numbers that a rounding would change, because
-a number rounded on one path is otherwise seen only by the run that happens
-to draw it there.
+decided, a time in force is stated, and the account is the pinned one. The
+orders are the eight kinds of exit on each side, the protective legs of an
+entry that opens a position, the server resize's trim and the stop that is put
+back after a rejected replacement. The exits are stated twice - as a property
+over the numbers, and as a table of numbers that a rounding would change,
+because a number rounded on one path is otherwise seen only by the run that
+happens to draw it there; the rest as tables of such numbers.
 """
 import asyncio
 import logging
@@ -497,10 +499,20 @@ _ROWS = {'typed': _TYPED, 'computed': _COMPUTED, 'large': _LARGE}
 _EVERY_PATH = [(kind, side, tif) for kind in _KINDS for side in _SIDES
                for tif in (_TIFS[:1] if kind.startswith('simple') else _TIFS)]
 
-# The table is kept out of the mutation oracle. It varies only the numbers
-# the order construction sites write - code in trading_runtime.py and
+# ... and the legs of an entry that opens: (shares, the entry's limit, a price
+# above it, a price below it, a trailing percent, a trailing amount). The gate
+# values an opening at shares x price, so these stay small.
+_LEG_ROWS = {
+    'typed': (37.1234, 12.3456, 14.5678, 9.8765, 7.25, 1.2345),
+    'computed': (100 - 33.3333, 1.1 * 3, 1.1 * 3 * 1.1, 0.1 + 0.2, 1.1 * 3, 0.1 + 0.2),
+}
+_LEG_KINDS = ('bracket', 'stop-loss leg', 'trailing leg %', 'trailing leg amount')
+_EVERY_LEG_PATH = [(kind, side, tif) for kind in _LEG_KINDS for side in _SIDES for tif in _TIFS]
+
+# The two tables are kept out of the mutation oracle. They vary only the
+# numbers the order construction sites write - code in trading_runtime.py and
 # executioner.py, none of it in the mutation scope - on sends the property
-# makes on every path anyway; under mutmut it would add its seconds to the
+# makes on every path anyway; under mutmut they would add their seconds to the
 # tests behind every surviving mutant of order_lifecycle, order_structure and
 # ib_compat and constrain none. The property keeps there the sixty examples
 # it had before kind and side became parameters: four on each of sixteen paths.
@@ -537,6 +549,28 @@ async def _send_one(tmp, kind, side, quantity, price, percent, tif):
                 None if kind == 'simple MKT' else price, kind == 'simple MKT', 0.0, client_intent_id='wire-1')
             trade = await asyncio.wait_for(observable, 5.0)
             result = type('Result', (), {'is_success': lambda self: True, 'error': None, 'obj': trade})()
+        assert result.is_success(), result.error
+        return gateway.place_requests(), ib.trades()
+    finally:
+        close_trader(trader)
+
+
+async def _send_opening(tmp, kind, side, quantity, entry, target, stop, percent, amount, tif):
+    """Place one LIMIT entry that OPENS a position, with the protective legs
+    of ``kind``, through the real stack; return the frames written for it."""
+    from trader.trading.risk_gate import RiskGate, RiskLimits
+    trader, ib, gateway = trader_on_real_ib(tmp, held=0)
+    trader.risk_gate = RiskGate(RiskLimits(), trader.event_store)       # an opening order needs a gate to say yes
+    gateway.acknowledge_orders('Submitted')
+    spec = {'order_type': 'LIMIT', 'limit_price': entry, 'tif': tif, **{
+        'bracket': dict(exit_type='BRACKET', take_profit_price=target, stop_loss_price=stop),
+        'stop-loss leg': dict(exit_type='STOP_LOSS', stop_loss_price=stop),
+        'trailing leg %': dict(exit_type='TRAILING_STOP', trailing_stop_percent=percent),
+        'trailing leg amount': dict(exit_type='TRAILING_STOP', trailing_stop_amount=amount),
+    }[kind]}
+    try:
+        result = await trader.place_expressive_order(
+            _stock(), side, quantity, spec, algo_name='orb_x', client_intent_id='wire-legs')
         assert result.is_success(), result.error
         return gateway.place_requests(), ib.trades()
     finally:
@@ -627,11 +661,117 @@ class TestWhatWasDecidedIsWhatWasSent:
         # and none of them rounds to nothing: a zero price or quantity is refused before the wire, which
         # would fail the table for another reason than the one it is there for
         assert all(round(number, 2) > 0 for row in _ROWS.values() for number in row)
+        # the legs' rows: a bracket that is a valid one (or the legs are refused, not sent), in which
+        # every number loses digits to cents and the percent to one place
+        for quantity, entry, above, below, percent, amount in _LEG_ROWS.values():
+            assert 0 < below < entry < above
+            assert all(0 < round(number, 2) != number for number in (quantity, entry, above, below, amount))
+            assert round(percent, 1) != percent
         # every path is in the table: each kind on both sides, and with both
         # times in force wherever the caller states one
         assert {(kind, side) for kind, side, _ in _EVERY_PATH} == {(kind, side) for kind in _KINDS for side in _SIDES}
         assert {(kind, tif) for kind, _, tif in _EVERY_PATH} == (
             {(kind, tif) for kind in _KINDS[:6] for tif in _TIFS} | {('simple MKT', 'DAY'), ('simple LMT', 'DAY')})
+
+    # The other orders MMR builds: the protective legs of an entry that OPENS (a take-profit and a
+    # stop, a stop alone, a trailing stop by percent or by amount). Each is a constructor of its own
+    # in the expressive path, with a price of its own.
+    @not_in_the_mutation_oracle
+    @pytest.mark.parametrize('numbers', list(_LEG_ROWS.values()), ids=list(_LEG_ROWS))
+    @pytest.mark.parametrize('kind, side, tif', _EVERY_LEG_PATH, ids=[' '.join(path) for path in _EVERY_LEG_PATH])
+    def test_the_legs_of_an_opening_order_carry_their_numbers_unchanged(self, tmp_path, kind, side, tif, numbers):
+        quantity, entry, above, below, percent, amount = numbers
+        target, stop = (above, below) if side == 'BUY' else (below, above)      # a short's bracket is mirrored
+        requests, trades = asyncio.run(_send_opening(tmp_path, kind, side, quantity, entry, target, stop, percent, amount, tif))
+
+        other_side = 'SELL' if side == 'BUY' else 'BUY'
+        expected = [('LMT', side, dict(lmtPrice=entry), tif)] + {
+            'bracket': [('LMT', other_side, dict(lmtPrice=target), 'GTC'), ('STP', other_side, dict(auxPrice=stop), 'GTC')],
+            'stop-loss leg': [('STP', other_side, dict(auxPrice=stop), 'GTC')],
+            'trailing leg %': [('TRAIL', other_side, dict(trailingPercent=percent), 'GTC')],
+            'trailing leg amount': [('TRAIL', other_side, dict(auxPrice=amount), 'GTC')],
+        }[kind]
+        assert [(r.order.orderType, r.order.action) for r in requests] == [(kind_, action) for kind_, action, _, _ in expected]
+        by_id = {trade.order.orderId: trade.order for trade in trades}
+        for position, (request, (_, _, prices, leg_tif)) in enumerate(zip(requests, expected)):
+            order = request.order
+            assert _PLAIN_NUMBER.match(order.totalQuantity), order.totalQuantity
+            assert Decimal(order.totalQuantity) == Decimal(repr(quantity)), (
+                f'{kind} {side}, order {position}: {quantity!r} was decided and {order.totalQuantity} is on the wire')
+            for field in ('lmtPrice', 'auxPrice', 'trailingPercent', 'trailStopPrice'):
+                if field in prices:
+                    assert order.HasField(field) and getattr(order, field) == prices[field], (
+                        f'{kind} {side}, order {position}: {field} {prices[field]!r} was decided and '
+                        f'{getattr(order, field)!r} is on the wire')
+                    held = getattr(by_id[request.orderId], field)
+                    assert type(held) is Decimal and held == Decimal(repr(prices[field])), (field, held)
+                else:
+                    assert not order.HasField(field), (position, field, getattr(order, field))
+            # a leg outlives the session whatever the entry asked for; the entry is what was asked for
+            assert order.tif == leg_tif
+            assert order.account == ACCOUNT and order.whatIf is False
+            # every order but the last is staged, and every leg hangs off the entry
+            assert order.transmit is (position == len(requests) - 1)
+            assert order.parentId == (0 if position == 0 else requests[0].orderId)
+
+    @pytest.mark.parametrize('held, target', [(100, 33.3333), (-250, -112.8766)], ids=['a long', 'a short'])
+    @pytest.mark.asyncio
+    async def test_a_resize_trim_goes_out_as_the_number_the_plan_computed(self, stack, held, target):
+        # The last order MMR builds itself: the server resize's market order for the difference between
+        # the position and the target. That difference is computed in floats (100 - 33.3333 is
+        # 66.66669999999999) and is what goes out, on the side that reduces, for the day.
+        trader, ib, gateway = stack(held=held)
+        gateway.acknowledge_orders('Submitted')
+
+        result = await trader.resize_position(_stock(), target)
+
+        assert result.is_success(), result.error
+        request, = gateway.place_requests()
+        order = request.order
+        trim = abs(float(held) - target)
+        assert round(trim, 2) != trim                           # a number a rounding would change
+        assert (order.orderType, order.action) == ('MKT', 'SELL' if held > 0 else 'BUY')
+        assert _PLAIN_NUMBER.match(order.totalQuantity), order.totalQuantity
+        assert Decimal(order.totalQuantity) == Decimal(repr(trim)), (
+            f'a trim of {trim!r} was decided and {order.totalQuantity} is on the wire')
+        assert not [field for field in ('lmtPrice', 'auxPrice', 'trailingPercent', 'trailStopPrice') if order.HasField(field)]
+        assert (order.tif, order.account, order.whatIf, order.transmit) == ('DAY', ACCOUNT, False, True)
+        assert result.obj['order_ids'] == [request.orderId]
+        trade, = ib.trades()
+        assert type(trade.order.totalQuantity) is Decimal and trade.order.totalQuantity == Decimal(repr(trim))
+
+    @pytest.mark.asyncio
+    async def test_a_stop_put_back_goes_out_for_what_remained_of_it_at_its_old_trigger(self, stack):
+        # ... and the one order MMR sends without building it: the stop it re-places when the order that
+        # displaced it is rejected - a copy of the old order with the quantity rewritten. A stop for
+        # 137.1234 shares at 8.3756 has filled 40.4321; what goes back is 96.6913 at 8.3756, to the digit.
+        trader, ib, gateway = stack(held=137.1234)
+
+        def answer(request):
+            if request.order.orderType == 'TRAIL':
+                gateway.error(request.orderId, 321, "Error validating request.-'bN' : cause - Missing order exchange")
+            else:
+                gateway.accept(request.orderId, 'PreSubmitted')
+        gateway.on_place = answer
+        stop = await trader.place_standalone_order(_stock(), 'SELL', 137.1234, 'STP', aux_price=8.3756)
+        assert stop.is_success(), stop.error
+        stop_id = stop.obj.order.orderId
+        gateway.status(stop_id, 'PreSubmitted', filled='40.4321', remaining='96.6913')
+        gateway.position(trader.ib_account, _stock(), '96.6913')
+        gateway.on_cancel = lambda order_id: gateway.status(order_id, 'Cancelled', filled='40.4321', remaining='96.6913')
+
+        result = await trader.place_standalone_order(_stock(), 'SELL', 96.6913, 'TRAIL', trailing_percent=4.25)
+
+        assert not result.is_success() and 're-placed' in result.error, result.error
+        sent = gateway.place_requests()
+        assert [request.order.orderType for request in sent] == ['STP', 'TRAIL', 'STP']
+        again = sent[2].order
+        assert _PLAIN_NUMBER.match(again.totalQuantity), again.totalQuantity
+        assert Decimal(again.totalQuantity) == Decimal('96.6913'), (
+            f'96.6913 shares remained of the stop and {again.totalQuantity} were put back')
+        assert again.auxPrice == 8.3756 and not again.HasField('lmtPrice') and not again.HasField('trailingPercent')
+        assert (again.action, again.tif, again.account, again.transmit) == ('SELL', 'GTC', ACCOUNT, True)
+        assert [(t.order.orderType, t.order.totalQuantity) for t in ib.openTrades()] == [('STP', Decimal('96.6913'))]
 
     @pytest.mark.parametrize('reserved', [40, 33.3333])
     @pytest.mark.asyncio
