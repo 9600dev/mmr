@@ -4982,6 +4982,51 @@ class MMR:
             return pair[:3], pair[3:]
         return pair, 'USD'
 
+    def _forex_pair_contract(self, base: str, quote_ccy: str) -> Contract:
+        """The CASH contract of exactly ``base``.``quote_ccy``, or ``ValueError``.
+
+        For the IB branches of ``forex_snapshot`` / ``forex_quote``, which
+        label their answer ``base/quote_ccy``. No order path calls it.
+
+        What trader_service's CATALOGUE is asked is what those two functions
+        always asked it: the base currency alone, through ``resolve()`` - its
+        numeric-symbol guard, the rows stored under the base, and IB's base.USD
+        when there are none. The defect (BUG-95) was never the question; it was
+        that the answer was quoted whatever pair it was. The question is kept
+        on purpose. The service remembers every catalogue answer until it
+        writes a universe itself (BUG-96), and orders and a strategy executor's
+        exact lookup read what it remembers - so a quote that put a NEW
+        question to the catalogue (the six-letter text, the conId six digits
+        spell) changed what a later exit resolved to once another process had
+        edited the catalogue. Do not replace the call below by a lookup of the
+        pair's own text.
+
+        What changed is what is done with the answer. The pair is taken from it
+        when it holds that pair - a CASH row whose symbol is ``base`` and whose
+        currency is ``quote_ccy``, compared whole - and is otherwise asked of
+        IB directly (contract details: nothing the service remembers). A row of
+        another pair, of another symbol or of another security type is never
+        returned, and two different contracts for one pair are refused.
+        """
+        def the_pair(definitions) -> List[int]:
+            return sorted({definition.conId for definition in (definitions or [])
+                           if type(definition.conId) is int and definition.conId > 0
+                           and definition.secType == 'CASH' and definition.symbol == base
+                           and definition.currency == quote_ccy})
+
+        con_ids = the_pair(self.resolve(base, sec_type='CASH'))
+        if not con_ids:
+            con_ids = the_pair(consume(
+                self._rpc.rpc(return_type=list[SecurityDefinition]).resolve_contract(
+                    Contract(symbol=base, secType='CASH', exchange='IDEALPRO', currency=quote_ccy))))
+        if not con_ids:
+            raise ValueError(f'Could not resolve symbol: {base}{quote_ccy}')
+        if len(con_ids) != 1:
+            raise ValueError(f'No quote for {base}/{quote_ccy}: more than one contract is listed for '
+                             f'that pair (conIds {con_ids})')
+        # Forex is always direct-routed on IDEALPRO (see _resolve_contract).
+        return Contract(conId=con_ids[0], symbol=base, secType='CASH', exchange='IDEALPRO', currency=quote_ccy)
+
     def forex_snapshot(self, pair: str, source: str = 'ib') -> dict:
         """Get a snapshot for a forex pair.
 
@@ -5000,9 +5045,9 @@ class MMR:
         is labelled with - a CASH contract whose (symbol, currency) is (base,
         quote) - or a ``ValueError`` is raised and nothing is quoted: a pair
         IDEALPRO does not list in that orientation (GBPEUR) is 'Could not
-        resolve symbol', never another pair's quote. The pair is always asked
-        of IB (one contract-details request per call), whatever the local
-        catalogue holds for its base currency.
+        resolve symbol', never another pair's quote. The pair comes from the
+        catalogue's rows for its base currency when one of them is that pair,
+        and from IB's contract details otherwise (``_forex_pair_contract``).
         """
         if source == 'twelvedata':
             base, quote_ccy = self._parse_forex_pair(pair)
@@ -5053,25 +5098,14 @@ class MMR:
                 result['change_pct'] = snap.todays_change_percent
             return result
         else:
-            # IB source. The contract is resolved from the PAIR, never from the
-            # base currency alone: a bare base is whichever pair of that base
-            # the catalogue holds, else its USD pair, so `forex snapshot EURGBP`
-            # came back with the EUR.USD quote under the label EUR/GBP and
-            # `USDJPY` asked for USD.USD and failed (BUG-95). The spelled pair
-            # takes the CASH branch of resolve() - IDEALPRO is asked for
-            # base.quote - and the currency hint makes _resolve_contract
-            # REQUIRE the quote currency of what comes back.
+            # IB source. The quote is the labelled PAIR's, or there is none. It
+            # used to be whatever the base currency alone resolved to - the
+            # pair of that base the catalogue holds, else its USD pair - so
+            # `forex snapshot EURGBP` came back with the EUR.USD quote under
+            # the label EUR/GBP and `USDJPY` asked for USD.USD and failed
+            # (BUG-95).
             base, quote_ccy = self._parse_forex_pair(pair)
-            contract = self._resolve_contract(f'{base}{quote_ccy}', sec_type='CASH', currency=quote_ccy)
-            # ... which compares the currency of a text request and never its
-            # symbol: a catalogue row filed under the six-letter text itself
-            # (the catalogue is asked for that text before IB is, as for any
-            # symbol) would pass. The quote is the labelled pair's, or there
-            # is none.
-            if contract.symbol != base or contract.currency != quote_ccy:
-                raise ValueError(
-                    f'No quote for {base}/{quote_ccy}: {base}{quote_ccy} resolved to '
-                    f'{contract.symbol}.{contract.currency} (conId {contract.conId}), which is not that pair')
+            contract = self._forex_pair_contract(base, quote_ccy)
             ticker_data: Ticker = consume(
                 self._rpc.rpc(return_type=Ticker).get_snapshot(contract, False)
             )
@@ -5130,16 +5164,12 @@ class MMR:
                 out['timestamp'] = result.last.timestamp
             return out
         else:
-            # IB source — use snapshot on CASH contract. Resolved from the
-            # pair, with the quote currency required and the symbol compared,
-            # exactly as in forex_snapshot (BUG-95: the quote currency was
-            # dropped, so EUR/GBP was answered with EUR.USD).
+            # IB source — use snapshot on CASH contract: the contract of the
+            # pair the answer is labelled with, exactly as in forex_snapshot
+            # (BUG-95: the quote currency was dropped, so EUR/GBP was answered
+            # with EUR.USD).
             base, quote_ccy = from_currency.upper(), to_currency.upper()
-            contract = self._resolve_contract(f'{base}{quote_ccy}', sec_type='CASH', currency=quote_ccy)
-            if contract.symbol != base or contract.currency != quote_ccy:
-                raise ValueError(
-                    f'No quote for {base}/{quote_ccy}: {base}{quote_ccy} resolved to '
-                    f'{contract.symbol}.{contract.currency} (conId {contract.conId}), which is not that pair')
+            contract = self._forex_pair_contract(base, quote_ccy)
             ticker_data: Ticker = consume(
                 self._rpc.rpc(return_type=Ticker).get_snapshot(contract, False)
             )

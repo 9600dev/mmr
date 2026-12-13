@@ -7,9 +7,10 @@ currency they resolved the BASE currency alone, which the resolver completes
 with USD - so `forex snapshot EURGBP` returned the EUR.USD quote under the
 label EUR/GBP, and `forex snapshot USDJPY` asked for USD.USD and failed
 (BUG-95: a quote, not an order, but shown under another pair's name). Those
-cases were ``xfail(strict)`` naming BUG-95 until the fix (unit U30: the two
-functions resolve the pair, require its quote currency and compare its
-symbol); the markers went with it and the assertions are as they were written.
+cases were ``xfail(strict)`` naming BUG-95 until the fix (unit U30: the quote
+is fetched for the contract whose symbol and currency are the pair's - found
+among the catalogue's rows for the base currency, else asked of IB - or not at
+all); the markers went with it and the assertions are as they were written.
 
 Stack: real SDK, real service methods, IDEALPRO scripted to answer for exactly
 the pair asked (``catalogue_harness.idealpro``); the quote itself is a real
