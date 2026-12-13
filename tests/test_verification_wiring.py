@@ -141,6 +141,8 @@ _ORACLE_EXCLUSIONS = {
     # the coverage pass of every mutation run.)
     # (Twenty-four since the second review of the package, which gave its books
     # positions that only the positions read lists; the reason stands.)
+    # (Twenty-nine since the two items the third review left open were closed:
+    # a conId no position carries, and the row a number names; it stands.)
     'tests/invariants/test_command_to_order.py',
     # WP-13: tick routing through StrategyRuntime.on_ticker_next / _reconcile_sync.
     # strategy_runtime.py is outside only_mutate, so no mutant is constrained by
