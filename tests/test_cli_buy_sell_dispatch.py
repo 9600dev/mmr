@@ -385,6 +385,15 @@ class TestCloseSendsTheReducingOrder:
         'close AMD --conid=-4391 --yes',
         'close SHOP --conid -100003 --quantity 4 --yes',
         'close SHOP --conid -1 --yes',
+        # (v) a ROW NUMBER beside the conId. Typed alone at the REPL a number is a row of the last table (after
+        # `portfolio`: 1 AMD, 2 SHOP, 3 the call); beside a conId it is not, and the conId is still the name.
+        # (With a conId that closes nothing replaced by the row typed beside it, `close 1 --conid 4392 --yes`
+        # at the REPL closed a position and every test passed. And with `--conid 0` taken for no conId from
+        # the handler's first line on, `close 2 --conid 0 --yes` there buys back the 40 SHOP.)
+        'close 2 --conid 0 --yes',
+        'close 1 --conid 4392 --yes',
+        'close 3 --conid -4391 --quantity 1 --yes',
+        'close 2 --conid 4036812 --yes',
     ]
 
     @pytest.mark.parametrize('repl', [False, True], ids=['one-shot', 'in the repl, after portfolio'])
@@ -514,6 +523,13 @@ class TestCloseSendsTheReducingOrder:
         # The ADR is flat (conId 4165466); BHP on the ASX is long 300.
         ('adr', 'close BHP --conid 4165466 --yes'),
         ('adr', 'close --conid 4165466 --quantity 25 --yes'),
+        # A ROW NUMBER beside the conId of the flat row: no more a second name than a ticker is. (After
+        # `portfolio` the numbers the row map has are 1 AMD, 2 SHOP, 3 the call - and 1 the flat ASX listing,
+        # 2 AMD, 3 the ADR.)
+        ('shop', 'close 1 --conid 100003 --yes'),
+        ('shop', 'close 3 --conid 100003 --quantity 1 --yes'),
+        ('asx', 'close 2 --conid 4036812 --yes'),
+        ('asx', 'close 3 --conid 4036812 --yes'),
     ]
 
     @pytest.mark.parametrize('repl', [False, True], ids=['one-shot', 'in the repl, after portfolio'])
