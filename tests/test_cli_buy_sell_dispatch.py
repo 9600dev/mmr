@@ -58,6 +58,27 @@ def _order(rpc):
     return order
 
 
+# What trader_service reports as the day's P&L of a position its P&L feed has not answered for.
+NAN = float('nan')
+
+# For each listing a price, a cost and a realized P&L of its own.
+_ITS_OWN = {AMD: (150.0, 120.0, -15.0), SHOP: (90.0, 104.0, 75.0), AMD_CALL: (5.0, 6.5, 30.0),
+            TOYOTA: (2500.0, 2380.0, -1200.0), BHP_ADR: (60.0, 55.5, 12.5)}
+
+
+def _held(listing, position, day):
+    """A holding that has nothing in common with its neighbours but what a
+    test gives it: its price, its cost, its realized P&L and with them its
+    value, its return and its unrealized P&L are its listing's own. In a book
+    of these no column of a table is the same for two rows - the account
+    apart, and the day's P&L or the currency where a test is about that - so
+    no other column could have put the rows in the order they are shown in."""
+    price, cost, realized = _ITS_OWN[listing]
+    unrealized = (price - cost) * position * float(listing.multiplier or 1)
+    return Holding(listing, position, price, daily_pnl=day, avg_cost=cost, unrealized_pnl=unrealized,
+                   realized_pnl=realized)
+
+
 # Found while the two open items of the third review were closed (2026-12-13). None is in the register;
 # each is stated as it must be and marked xfail(strict), with a control beside it.
 NEW_WP_10_1 = ('NEW-WP-10-1: the `portfolio` table leaves a flat row out and numbers the rows it shows, while '
@@ -427,6 +448,160 @@ class TestCloseSendsTheReducingOrder:
             assert (order.con_id, order['quantity']) == (row['conId'], abs(row['position'])), f'close {number}'
             assert order['action'] == ('SELL' if row['position'] > 0 else 'BUY')
 
+    # Books whose rows the table's own sort key does NOT put in an order: several rows share it, or have none.
+    # Three positions each, written in one order and reported, below, in all six.
+    #
+    # The `portfolio` table is ordered by the day's P&L. For a position its P&L feed has not answered for
+    # trader_service reports NaN - for the whole book, after a connect - and 0.0 for one that has not moved.
+    # The `positions` table is ordered by currency: every row of a one-currency account shares the key.
+    # Nothing else is the same for two rows of a book (``_held``): the size, the price, the cost, the value, the
+    # return, the unrealized and the realized P&L are each position's own.
+    THE_SORT_KEY_DOES_NOT_DECIDE = {
+        'one P&L for all three': lambda: [_held(SHOP, -40, 0.0), _held(AMD, 11, 0.0), _held(AMD_CALL, 2, 0.0)],
+        'no P&L known yet': lambda: [_held(SHOP, -40, NAN), _held(AMD, 11, NAN), _held(AMD_CALL, 2, NAN)],
+        'two share a P&L and the third made more': lambda: [
+            _held(SHOP, -40, 3.0), _held(AMD, 11, 3.0), _held(AMD_CALL, 2, 5.0)],
+        'one P&L not known, one a loss': lambda: [_held(AMD, 11, 5.0), _held(SHOP, -40, -2.0), _held(TOYOTA, 300, NAN)],
+        'two P&Ls not known, the third nothing': lambda: [
+            _held(TOYOTA, 300, NAN), _held(SHOP, -40, NAN), _held(AMD, 11, 0.0)],
+        'nothing, and minus nothing': lambda: [_held(SHOP, -40, -0.0), _held(AMD, 11, 0.0), _held(AMD_CALL, 2, -0.0)],
+        'every position in one currency': lambda: [
+            _held(AMD_CALL, 2, 1.0), _held(BHP_ADR, -20, 2.0), _held(AMD, 11, 5.0)],
+        'two of the three in one currency': lambda: [
+            _held(BHP_ADR, -20, 2.0), _held(AMD, 11, 5.0), _held(SHOP, -40, 3.0)],
+    }
+    IN_EVERY_ORDER = pytest.mark.parametrize('reported', list(itertools.permutations(range(3))), ids=lambda order: (
+        'reported ' + ', '.join(('first', 'second', 'third')[at] for at in order)))
+
+    @pytest.mark.parametrize('table', ['portfolio --table', 'positions'])
+    @IN_EVERY_ORDER
+    @pytest.mark.parametrize('book', sorted(THE_SORT_KEY_DOES_NOT_DECIDE))
+    def test_a_row_number_is_the_row_shown_where_the_sort_key_does_not_decide(self, book, reported, table, capsys):
+        """The test above with the one thing its book did not have: rows the
+        table's sort key does not tell apart. Its three P&Ls are 5.0, 3.0 and
+        1.0, so "numbered in the table's order" and "ranked by the day's P&L"
+        are one and the same there - and a row map ranked by the day's P&L
+        THROUGH A SORT OF ITS OWN passed it, and every other test: ties
+        broken by ticker where the table keeps them as they were reported, or
+        a P&L that is not known counted as zero where the table puts it last
+        (second round of the follow-up, 2026-12-14). With SHOP, AMD and the
+        call reported in that order and one P&L for all three - which is the
+        whole book until the P&L feed answers - the table read 1: SHOP,
+        2: AMD, 3: the call, and `close 1` sold the 11 AMD.
+
+        Each book is reported in all six orders and shown as both tables.
+        Whatever order a table gives rows it cannot tell apart, the row map
+        gives the same: every number closes the row it is beside. Nothing
+        but the order of ARRIVAL distinguishes the six, so a map ordered by
+        anything a row carries - ticker, conId, size, value - is wrong in
+        at least one of them."""
+        def desk():
+            holdings = self.THE_SORT_KEY_DOES_NOT_DECIDE[book]()
+            return Desk(holdings=[holdings[at] for at in reported])     # the order they are reported in
+
+        mmr, _ = sdk_over(desk())
+        run_cli(mmr, table.split(), interactive=True)
+        shown = {row['#']: row for row in json.loads(capsys.readouterr().out)['data']}
+        assert sorted(shown) == [1, 2, 3]
+        assert sorted(row['conId'] for row in shown.values()) == sorted(h.listing.con_id for h in desk().holdings)
+
+        for number, row in shown.items():
+            mmr, rpc = sdk_over(desk())
+            run_cli(mmr, table.split(), interactive=True)
+            run_cli(mmr, ['close', str(number), '--yes'], interactive=True)
+            order = _order(rpc)
+            assert (order.con_id, order['quantity']) == (row['conId'], abs(row['position'])), (
+                f'close {number} after `{table}`')
+            assert order['action'] == ('SELL' if row['position'] > 0 else 'BUY')
+
+    @pytest.mark.parametrize('table', ['portfolio --table', 'positions'])
+    @IN_EVERY_ORDER
+    @pytest.mark.parametrize('book', sorted(THE_SORT_KEY_DOES_NOT_DECIDE))
+    def test_today_rows_a_sort_key_does_not_tell_apart_are_shown_as_they_were_reported(
+            self, book, reported, table, capsys):
+        """What makes those books a test: the order the two tables give such
+        rows TODAY. The `portfolio` table: best day first, a P&L that is not
+        known last, and rows with the same P&L (or with none) in the order
+        trader_service reported them. The `positions` table: by currency,
+        rows of one currency as reported. So a book reported SHOP, AMD, the
+        call with one P&L is shown in that order - not the order of the
+        tickers, of the conIds or of the sizes - and in another order when
+        IB reports it in another. No document says so and no rule depends
+        on it (the rule is the test above, whatever the order is): recorded,
+        and pinned as it stands, so that a table that comes to order such
+        rows its own way is a change made on purpose."""
+        holdings = self.THE_SORT_KEY_DOES_NOT_DECIDE[book]()
+        holdings = [holdings[at] for at in reported]
+        if table == 'positions':
+            expected = sorted(holdings, key=lambda holding: holding.listing.currency)
+        else:
+            known = [holding for holding in holdings if not math.isnan(holding.daily_pnl)]
+            expected = (sorted(known, key=lambda holding: -holding.daily_pnl)
+                        + [holding for holding in holdings if math.isnan(holding.daily_pnl)])
+        mmr, _ = sdk_over(Desk(holdings=holdings))
+
+        run_cli(mmr, table.split(), interactive=True)
+
+        shown = {row['#']: row for row in json.loads(capsys.readouterr().out)['data']}
+        assert [shown[n]['conId'] for n in sorted(shown)] == [holding.listing.con_id for holding in expected]
+
+    # What the server reports before its P&L feed has answered: (which positions it has answered for, with what).
+    # None is an answer without a figure: ib_async 3 leaves a P&L that IBKR has not computed unset.
+    THE_PNL_FEED_HAS_ANSWERED_FOR = {
+        'none of them': {},
+        'SHOP alone, a loss': {SHOP.con_id: -2.0},
+        'SHOP and Toyota, the same loss': {SHOP.con_id: -2.0, TOYOTA.con_id: -2.0},
+        'AMD alone, without a figure': {AMD.con_id: None},
+        'all three, nothing has moved': {SHOP.con_id: 0.0, AMD.con_id: 0.0, TOYOTA.con_id: 0.0},
+    }
+
+    @pytest.mark.parametrize('answered', sorted(THE_PNL_FEED_HAS_ANSWERED_FOR))
+    def test_a_row_number_is_the_row_shown_before_the_pnl_feed_has_answered(self, answered, capsys):
+        """Where a P&L that is not known comes from, and that the books above
+        are not a fixture's invention: through the server's own portfolio
+        read. ``Trader._get_portfolio_summary_sync`` takes the day's P&L of
+        each position from the cache its per-position P&L subscriptions
+        fill, and reports NaN for a position that is not in it yet. After a
+        connect that is every position; then they come in one by one.
+
+        IB lists SHOP (short 40), AMD (long 11) and Toyota (long 300), in
+        that order - not the order of their tickers or of their conIds.
+        Whatever the feed has answered for so far, every number on the table
+        closes the row it is beside."""
+        from types import SimpleNamespace
+        from ib_async.objects import PnLSingle, PortfolioItem
+        from trader.common.dataclass_cache import DataClassCache
+        from trader.trading.trading_runtime import Trader
+        figures = self.THE_PNL_FEED_HAS_ANSWERED_FOR[answered]
+        book = [_held(SHOP, -40, NAN), _held(AMD, 11, NAN), _held(TOYOTA, 300, NAN)]   # no column the same for two
+        items = [PortfolioItem(contract=held.listing.held_contract(), position=held.position, marketPrice=held.price,
+                               marketValue=held.market_value, averageCost=held.cost, unrealizedPNL=held.unrealized_pnl,
+                               realizedPNL=held.realized_pnl, account=ACCOUNT) for held in book]
+        server = object.__new__(Trader)
+        server.ib_account = ACCOUNT
+        server.pnl = DataClassCache[PnLSingle](lambda pnl: str((pnl.account, pnl.conId)))   # as Trader.__init__ does
+        for con_id, figure in figures.items():                  # what IB's pnlSingle stream has delivered so far
+            server.pnl.update(PnLSingle(account=ACCOUNT, modelCode='', conId=con_id, dailyPnL=figure))
+        server.portfolio = SimpleNamespace(portfolio_items=[], get_portfolio_items=lambda: [])
+        server.client = SimpleNamespace(ib=SimpleNamespace(portfolio=lambda account=None: list(items)))
+        desk = Desk()
+        desk.get_portfolio_summary = server._get_portfolio_summary_sync
+
+        mmr, _ = sdk_over(desk)
+        run_cli(mmr, ['portfolio', '--table'], interactive=True)
+        shown = {row['#']: row for row in json.loads(capsys.readouterr().out)['data']}
+        # The server reported a figure for exactly the positions that have one, and "not known" for the rest.
+        assert {row['conId']: row['dailyPNL'] for row in shown.values()} == {
+            listing.con_id: figures.get(listing.con_id) for listing in (SHOP, AMD, TOYOTA)}
+
+        for number, row in shown.items():
+            mmr, rpc = sdk_over(desk)
+            run_cli(mmr, ['portfolio', '--table'], interactive=True)
+            run_cli(mmr, ['close', str(number), '--yes'], interactive=True)
+            order = _order(rpc)
+            assert (order.con_id, order['quantity']) == (row['conId'], abs(row['position'])), f'close {number}'
+            assert order['action'] == ('SELL' if row['position'] > 0 else 'BUY')
+
     @pytest.mark.parametrize('table', ['portfolio --table', 'positions'])
     def test_the_number_typed_is_the_number_on_the_screen(self, table, capsys):
         """The same, read as a person at the REPL reads it: off the table as it
@@ -459,6 +634,37 @@ class TestCloseSendsTheReducingOrder:
 
             for row in drawn:
                 mmr, rpc = sdk_over(book())
+                run_cli(mmr, table.split(), json_mode=False, interactive=True)
+                run_cli(mmr, ['close', row['#'], '--yes'], json_mode=False, interactive=True)
+                order = _order(rpc)
+                assert order.con_id == int(row['conId']), f'close {row["#"]} after `{table}`'
+                assert order['action'] == ('BUY' if row['position'].startswith('-') else 'SELL')
+
+    @pytest.mark.parametrize('table', ['portfolio --table', 'positions'])
+    @IN_EVERY_ORDER
+    @pytest.mark.parametrize('book', sorted(THE_SORT_KEY_DOES_NOT_DECIDE))
+    def test_the_number_typed_is_the_number_on_the_screen_where_the_sort_key_does_not_decide(
+            self, book, reported, table, capsys):
+        """The books whose rows the sort key does not tell apart, read as a
+        person reads them: off the table as it is DRAWN. The table drawn for
+        a person and the JSON a program gets are printed by two branches of
+        one function; a table that was put in ticker order for the eye
+        alone, among rows with one P&L, would pass the test that reads the
+        JSON and send a person's `close 1` to another row. (A P&L that is
+        not known is drawn as a dash.)"""
+        def desk():
+            holdings = self.THE_SORT_KEY_DOES_NOT_DECIDE[book]()
+            return Desk(holdings=[holdings[at] for at in reported])
+
+        with a_wide_screen():
+            mmr, _ = sdk_over(desk())
+            run_cli(mmr, table.split(), json_mode=False, interactive=True)
+            drawn = rows_on_the_screen(capsys.readouterr().out)
+            assert [row['#'] for row in drawn] == ['1', '2', '3']
+            assert sorted(int(row['conId']) for row in drawn) == sorted(h.listing.con_id for h in desk().holdings)
+
+            for row in drawn:
+                mmr, rpc = sdk_over(desk())
                 run_cli(mmr, table.split(), json_mode=False, interactive=True)
                 run_cli(mmr, ['close', row['#'], '--yes'], json_mode=False, interactive=True)
                 order = _order(rpc)
