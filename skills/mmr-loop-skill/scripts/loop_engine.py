@@ -507,22 +507,24 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
             result = await MMRHelpers.snapshots_batch(
                 symbols, exchange=exchange, currency=currency,
             )
-            data = result.get("data") if isinstance(result, dict) else None
+            snapshots = result.get("data", []) if isinstance(result, dict) else []
         except Exception:
             # Fall back to individual snapshots if batch fails
-            data = []
+            snapshots = []
             for sym in symbols:
                 try:
                     snap = await MMRHelpers.snapshot(sym, exchange=exchange, currency=currency)
-                    if isinstance(snap, dict):
-                        data.append(snap.get("data"))
+                    if isinstance(snap, dict) and "data" in snap:
+                        snapshots.append(snap["data"])
                 except Exception:
                     pass
 
         # Only a LIST holds quotes, and only its dicts are rows: the helper
         # answers a timeout with data=None and unparseable output with
         # data=<text>, and neither may be iterated as if it were quotes.
-        snapshots = [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+        if not isinstance(snapshots, list):
+            snapshots = []
+        snapshots = [row for row in snapshots if isinstance(row, dict)]
 
         # Build symbol → price lookup
         price_map = {}
