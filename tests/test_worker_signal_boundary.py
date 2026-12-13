@@ -571,6 +571,62 @@ class TestThroughARealWorker:
             f'the parent was handed close_by_time={delivered.close_by_time!r}')
 
 
+# What the child says of its STATE when it has started. The runtime holds the
+# strategy in whatever state this answer names (``_start_callback_worker``), and
+# the state decides what the strategy may do: RUNNING may open, anything else may
+# not. Every stand-in for the child in this suite echoed the state it was asked
+# to start in, so the one case in which the two differ - a strategy whose own
+# enable() answers "waiting for my history" - had never crossed a real pipe. A
+# child that reported the state it was ASKED to start in would have such a
+# strategy held RUNNING, with opening authority, by its parent.
+# (tests/invariants/test_tick_routing.py, "In whatever state", is the parent's
+# half: what a strategy the child reports as waiting is then handed.)
+
+_WAITS_FOR_ITS_HISTORY = '''
+    from trader.trading.strategy import Strategy, Signal, StrategyState
+    from trader.objects import Action
+
+    class Waits(Strategy):
+        """Its own enable() answers "waiting for my history", as the enable() of
+        strategies/smi_crossover.py does while bars are missing."""
+        def enable(self):
+            self.state = StrategyState.WAITING_HISTORICAL_DATA
+            return self.state
+
+        def on_prices(self, prices):
+            return Signal(self.name, Action.SELL, 0.5, 0.25, metadata={'state': int(self.state)})
+'''
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize('asked_to_start, answers', [
+    (StrategyState.RUNNING, StrategyState.WAITING_HISTORICAL_DATA),      # its enable() ran, and had its say
+    (StrategyState.INSTALLED, StrategyState.INSTALLED),                  # nobody enabled it: enable() did not run
+], ids=['enabled', 'not-enabled'])
+def test_a_real_child_answers_its_start_with_the_state_its_strategys_own_enable_left_it_in(
+        tmp_path, monkeypatch, asked_to_start, answers):
+    import trader.container as container
+    monkeypatch.setattr(container, 'MMR_CONFIG_DIR', tmp_path / 'config')
+    path = tmp_path / 'waits.py'
+    path.write_text(textwrap.dedent(_WAITS_FOR_ITS_HISTORY))
+    context = StrategyContext(
+        name='Waits', bar_size=BarSize.Mins1, conids=[123], universe=None, historical_days_prior=0,
+        paper_only=True, storage=SimpleNamespace(duckdb_path=str(tmp_path / 'history.duckdb')),
+        universe_accessor=None, logger=logging.getLogger('worker-boundary'),
+        params={}, deployment_generation='generation-1')
+    worker = StrategyCallbackWorker(str(path), hashlib.sha256(path.read_bytes()).hexdigest(), 'Waits', context,
+                                    initial_state=asked_to_start, callback_timeout_s=60, startup_timeout_s=240)
+    try:
+        assert worker.wait_ready()['state'] == int(answers), (
+            f'asked to start {asked_to_start.name}, the child said its strategy is '
+            f'{StrategyState(worker.ready_metadata["state"]).name}')
+        # ...and a child whose strategy is waiting still answers the bars it is sent.
+        answer = _answer(worker, 0)
+        assert (answer.action, answer.metadata) == (Action.SELL, {'state': int(answers)})
+    finally:
+        worker.stop()
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize('confidence', ["float('nan')", 'True'],
