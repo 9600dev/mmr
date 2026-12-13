@@ -976,4 +976,28 @@ pytest_add_cli_args_test_selection = [
     # would be re-run for every mutant of every kernel function an order
     # touches.
     "tests/test_opening_position.py",
+    # U29 (2026-12-14), BUG-13 and BUG-82: the executor's proposal bookkeeping
+    # in auto_executor.py. The first file constrains
+    # _withdraw_unapproved_proposals, _approval_proposal_store and the two
+    # places _submit_intent calls the withdrawal from (what is withdrawn, what
+    # is reported as left and in which words, which store is asked, proposal
+    # first and intent second). The second constrains
+    # _recorded_proposal_is_foreign and the branch of _submit_intent that drops
+    # a recorded number (the control: its own proposal is resumed with
+    # resume=True and nothing else). Both run a real AutoExecutor and a real
+    # ProposalStore over the suite's fake SDK: a third of a second a test.
+    # Two kinds of mutant of this code can be killed by no test: the case of
+    # the keywords and identifiers of the identity query (DuckDB reads
+    # `select id, status from trade_proposals` and `SELECT ID, STATUS FROM
+    # TRADE_PROPOSALS` as the statement that is written), and the value the
+    # local `proposal_id` is given before the `try` of _submit_intent (it is
+    # assigned again before anything can read it).
+    # NOT tests/test_executor_proposal_bookkeeping_exits.py: it drives every
+    # exit with the bookkeeping and with it switched off and compares the two,
+    # and its other half starts both real services; what it asserts about the
+    # two helpers is asserted in the two files above, and its eighty executor
+    # runs would be paid again by every surviving mutant of the executor
+    # functions an exit passes through.
+    "tests/test_executor_refused_opening_proposal.py",
+    "tests/test_executor_recorded_proposal_identity.py",
 ]
