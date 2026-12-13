@@ -101,6 +101,30 @@ def _database_files(directory: Path) -> list[Path]:
                   if path.is_file() and path.suffix in ('.duckdb', '.sqlite3'))
 
 
+# The log companions an engine looks for beside a database when it opens it,
+# by the suffix added to the database's name: SQLite replays "<name>-wal" and
+# rolls "<name>-journal" back into the file; DuckDB replays "<name>.wal" (and
+# cannot open the database at all when that log belongs to another file).
+_APPLIED_ON_OPEN = {'.sqlite3': ('-wal', '-journal'), '.duckdb': ('.wal',)}
+
+
+def _stale_companions(directory: Path, names: list[str]) -> list[Path]:
+    """What is in *directory* under the name of a log companion of a database
+    that would be published there as one of *names*.
+
+    The rule is by NAME - existence, as compaction's rule for a leftover
+    write-ahead log is (db_compact.py) - not by what the engine would make of
+    the content: an empty companion is listed like a full one. ``lexists``,
+    because the path is the one the engine opens: a dangling symlink or a
+    directory under that name is in its way too, and on a case-insensitive
+    volume the filesystem decides what the name matches.
+    """
+    return [directory / (name + suffix)
+            for name in names
+            for suffix in _APPLIED_ON_OPEN[Path(name).suffix]
+            if os.path.lexists(directory / (name + suffix))]
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open('rb') as source:
@@ -351,6 +375,20 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
 def restore_snapshot(snapshot_dir, data_dir) -> dict:
     """Restore a verified complete snapshot into an empty database directory.
 
+    "Empty" is judged by NAME. The target must hold no database file
+    (``*.duckdb`` / ``*.sqlite3``), no restore marker, and no log companion of
+    a database this snapshot would publish: ``<name>-wal`` or
+    ``<name>-journal`` beside a ``.sqlite3``, ``<name>.wal`` beside a
+    ``.duckdb``. An engine can apply such a companion to the restored file the
+    first time it is opened - SQLite replays the one and rolls the other back
+    in, DuckDB replays its log or cannot open the database - and what the
+    services then read is not the snapshot that was verified. A companion is
+    refused for being there, whatever it holds (an empty one included), with
+    ``FileExistsError`` naming it and nothing written. It is never moved or
+    removed here: it can hold the last commits of the database that was lost,
+    or belong to a process still running on files that were deleted under it.
+    Anything else in the target is left alone and does not stop a restore.
+
     This does not authorize trading. The marker survives restore and service
     restarts until the operator/runtime reconciles against complete broker
     truth. Each source file and staged copy is checked before publication.
@@ -376,6 +414,18 @@ def restore_snapshot(snapshot_dir, data_dir) -> dict:
         names.append(name)
     if set(names) != {path.name for path in _database_files(source)}:
         raise ValueError('backup database inventory does not match its manifest')
+    # After every check of the snapshot itself (so none of their errors changes
+    # precedence) and before anything is written into the target.
+    stale = _stale_companions(destination, names)
+    if stale:
+        raise FileExistsError(
+            'restore found the log of a database beside the place it would publish that database: '
+            + ', '.join(str(path) for path in stale)
+            + '. SQLite and DuckDB can apply such a file to the restored database the first time it is '
+              'opened, and what is read then is not the snapshot that was verified. Nothing was restored. '
+              'Stop any service still running on this directory before moving a file; then move or rename '
+              'these aside (keep them: they may hold the last commits of the database that was lost) and '
+              'restore again. Through docker.sh this directory is inside the database volume, not on the host.')
     marker = {
         'version': 1, 'snapshot_id': manifest['snapshot_id'], 'restored_at': _utcnow(),
         'snapshot_started_at': manifest['started_at'],

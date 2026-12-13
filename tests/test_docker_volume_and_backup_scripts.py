@@ -52,9 +52,6 @@ COMPOSE = ROOT / 'docker-compose.yml'
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32' or shutil.which('bash') is None, reason='bash scripts')
 
-BUG_84 = ('BUG-84: the seed\'s emptiness probe looks for *.duckdb / *.sqlite3 only, and restore_snapshot accepts the '
-          'target: a volume that still holds a lost database\'s WAL sidecars is seeded onto them')
-
 # ── the fake container runtime ───────────────────────────────────────────────
 
 FAKE_DOCKER = r'''#!__PYTHON__
@@ -487,7 +484,6 @@ def test_today_an_empty_volume_with_no_usable_snapshot_is_left_empty_without_a_w
     assert not [call for call in host.calls() if call[:1] == ['run']], 'the volume is not even looked at'
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_84)
 @pytest.mark.parametrize('sidecar', ['mmr.duckdb.execution.sqlite3-wal', 'mmr.duckdb.wal'])
 def test_a_volume_that_still_holds_a_lost_databases_log_is_not_seeded_onto_it(host, sidecar):
     _recovery_point(host)
@@ -498,6 +494,31 @@ def test_a_volume_that_still_holds_a_lost_databases_log_is_not_seeded_onto_it(ho
 
     restored = sorted(path.name for path in host.volume.iterdir() if path.suffix in ('.duckdb', '.sqlite3'))
     assert restored == [], f'databases were restored beside the stale {sidecar}: {restored}'
+
+
+@pytest.mark.parametrize('action', ['seed_db_if_empty', 'up'])
+@pytest.mark.parametrize('sidecar', ['mmr.duckdb.execution.sqlite3-wal', 'mmr.duckdb.execution.sqlite3-journal',
+                                     'mmr.duckdb.wal'])
+def test_a_seed_refused_for_a_lost_databases_log_stops_up_and_says_which_file_to_move(host, action, sidecar):
+    """BUG-84, through the shell. The probe still calls such a volume empty -
+    it has to: a volume it called populated would be started as it is, on no
+    journal at all, with a usable snapshot one line away. So the restore is
+    attempted, refuses, and `up` stops there: nothing is restored, nothing is
+    reported as done, no service is started, and the operator is told which
+    file is in the way."""
+    _recovery_point(host)
+    host.volume.mkdir(parents=True)
+    (host.volume / sidecar).write_bytes(b'left by an unclean stop')
+
+    status, output = host.run(action)
+
+    assert status != 0, output
+    assert 'is empty' in output and len(_restores(host)) == 1, 'the restore was not even attempted'
+    assert f'{host.volume / sidecar}' in output and 'Nothing was restored' in output
+    assert 'Seed complete' not in output and 'Containers started' not in output
+    assert not [call for call in host.calls() if call[:1] == ['compose'] and call[-2:] == ['up', '-d']], (
+        'the services were started on a volume the seed refused to fill')
+    assert host.files(host.volume) == {sidecar: b'left by an unclean stop'}, 'a refused seed changed the volume'
 
 
 def test_up_on_a_lost_volume_creates_it_seeds_it_and_only_then_starts_the_services(host):
