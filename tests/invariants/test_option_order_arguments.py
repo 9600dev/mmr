@@ -122,6 +122,13 @@ tests/test_option_reply_envelope.py).
      orders` before retrying", and to name what was asked for is to say
      nothing of what was sent: a fill, an order id, a status, "placed",
      "not sent" are no more part of it than of the other.
+     NOT stated: that this instruction is the right one. It is the wording
+     `MMR._place_option_order` gives, taken as it stands and held whole so
+     that nothing is added to it - not judged. `mmr orders` lists working
+     orders only: an order that has already FILLED is not among them
+     (`mmr trades` lists it), and whether the answer should send its
+     reader there as well is an open question, put to the owner with the
+     revision that allowed the request to be named.
      NOT stated: what an answer may carry OUTSIDE these fields - the typed
      path adds `notes` to a market order that IB holds for the open, and
      the fix of BUG-73 adds the intent id the order was sent under.
@@ -882,6 +889,15 @@ _OF_THE_ORDER_S_FATE = re.compile(
 # for, or it is not accepted. A side, a size, an option or a conId that is not
 # the request's, and any word more - a fill, an order id, a status, 'placed',
 # 'not sent' - make it another text.
+# TWO things are taken with it, and only the first was decided: the request
+# may be named. The instruction is that method's own wording, taken as it
+# stands (statement 2c, "NOT stated") - it is not the '; reconcile before
+# retrying' of the other shape, and the one check it names, `mmr orders`,
+# does not show an order that has filled. If it is reworded, what holds it
+# moves together: this constant and the sentences written out below, their
+# twins in tests/test_cli_options_dispatch.py, the sentence of 2c that quotes
+# it, and `_unknown` and the `endswith` of
+# tests/test_direct_order_reply_table.py.
 _CHECK_THE_ORDERS = '; it MAY have been placed - check `mmr orders` before retrying'
 
 
