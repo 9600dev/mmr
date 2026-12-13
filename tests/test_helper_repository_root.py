@@ -1,7 +1,7 @@
 """The skill helper knows where the repository is (BUG-102).
 
-``skills/mmr-skill/scripts/mmr_helpers.py`` has one constant for the repository
-and uses it three ways: it is the project ``uv run`` is pointed at, the working
+``skills/mmr-skill/scripts/mmr_helpers.py`` had one constant for the repository
+and used it three ways: it was the project ``uv run`` is pointed at, the working
 directory of every command a helper starts, and - in container mode - the prefix
 ``_translate_paths`` rewrites to the container's checkout (/home/trader/mmr).
 
@@ -11,14 +11,19 @@ kept working and nothing looked: a strategy file handed over as an absolute host
 path - the documented way - went to a path the container does not have, and
 ``strategy_create`` on the host wrote ``<repo>/skills/strategies/x.py``.
 
+The repair makes the constant the repository for the first use and the third.
+The second - the directory a command is STARTED in - is not moved: it has a
+constant of its own, which is what it was. Moving it is the owner's decision,
+and the last section of this file says why and pins both sides of it.
+
 The invariant of record is tests/invariants/test_sdk_script_is_one_program.py (a
 repository path names the same file in the container's checkout; a match is on a
 path boundary; only an argument that IS a path is translated). This file holds
 what the repair has to hold beside it:
 
 * the constant is held against the CHECKOUT - ``<root>/pyproject.toml`` and
-  ``<root>/trader/mmr_cli.py`` exist - and so is everything derived from it on
-  the host: the project ``uv`` is given and the directory a command is started in;
+  ``<root>/trader/mmr_cli.py`` exist - and so is the project ``uv`` is given on
+  the host;
 * the translation rule for hosts that are PARAMETERS: any checkout and any home
   directory, the one below, beside or above the other, where the spec states it
   for three fixed roots;
@@ -32,19 +37,26 @@ what the repair has to hold beside it:
   the fourth one's project: the fourth IS the repository and the third is no
   project of its own. For a copy anywhere else nothing raises, the root is what
   it was before the repair - three directories up - and an exit asked of the
-  copy is still the command it was.
+  copy is still the command it was;
+* a command is started where it always was, so on the host nothing an exit
+  meets is new: the project ``uv`` runs, the working directory, the environment
+  and the words are the ones before the repair. A relative path in the session's
+  environment is read against the directory it was always read against.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import importlib.util
 import inspect
 import itertools
 import os
+import subprocess
 import types
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 from hypothesis import assume, given, settings
@@ -53,8 +65,10 @@ from ib_async import Contract
 
 from agent_surface_harness import (HELPERS_PATH, NO_SUCH_MARKER, PLAUSIBLE_ARGUMENTS, REPO,  # noqa: F401
                                    STATE_CHANGING_HELPERS, AccountRpc, FakeSubprocess, Holding, InProcessMmr,
-                                   SentOrder, load_helpers, no_role_from_the_shell, sdk_over, sealed)
+                                   RecordingSdk, SentOrder, load_helpers, no_role_from_the_shell, run_mmr, sdk_over,
+                                   sealed)
 from agent_surface_harness import nothing_leaves_the_process  # noqa: F401 (fixture: a test starts no process)
+from trader.container import Container
 
 _SETTINGS = settings(max_examples=200, deadline=None)
 
@@ -101,6 +115,7 @@ def test_the_root_is_where_the_file_is_not_where_it_was_reached_from(tmp_path, m
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert module._MMR_ROOT == str(REPO)
+    assert module._STARTED_IN == str(REPO / 'skills')            # and so is the directory a command is started in
 
 
 # Every way a helper starts a command. The first three go through _invoke; the
@@ -114,29 +129,33 @@ ENTRY_POINTS = {
 }
 
 
+# Where every command is started: three directories up from the helper file, as
+# before the repair. (Why it is not the repository: the last section.)
+STARTED_IN = REPO / 'skills'
+
+
 @pytest.mark.parametrize('entry', ENTRY_POINTS)
-def test_on_the_host_a_command_runs_in_the_repository_under_uv_pointed_at_the_repository(entry):
-    """Host mode: `uv run --project <repo>` (the directory that holds pyproject.toml,
-    not one uv has to walk up from) and the repository as the working directory -
-    which is what a relative argument is resolved against and where
-    `strategies create` writes `strategies/<name>.py`."""
+def test_on_the_host_uv_is_pointed_at_the_repository_and_the_command_is_started_where_it_always_was(entry):
+    """Host mode: `uv run --project <repo>` - the directory that holds
+    pyproject.toml, not one uv has to walk up from - started in `<repo>/skills`,
+    the directory every helper command was started in before the repair."""
     module, fake = load_helpers('host')
     ENTRY_POINTS[entry](module)
     run = fake.last
     assert run.argv[:4] == ['uv', 'run', '--project', str(REPO)]
-    assert run.kwargs['cwd'] == str(REPO)
+    assert run.kwargs['cwd'] == str(STARTED_IN) == str(HELPERS_PATH.parent.parent.parent)
 
 
 @pytest.mark.parametrize('entry', ENTRY_POINTS)
 def test_in_container_mode_the_command_runs_in_the_containers_checkout(entry):
     """Container mode is unchanged by the constant: docker is told the container's
-    own checkout, and the docker client itself is started in a directory that
-    exists."""
+    own checkout, and the docker client itself is started where it always was -
+    a directory that exists."""
     module, fake = load_helpers('container')
     ENTRY_POINTS[entry](module)
     run = fake.last
     assert run.argv[:5] == ['docker', 'exec', '-i', '-w', CONTAINER_ROOT]
-    assert Path(run.kwargs['cwd']).is_dir()
+    assert run.kwargs['cwd'] == str(STARTED_IN) and STARTED_IN.is_dir()
 
 
 # --------------------------------------------------------------------------- the rule, for any host
@@ -352,11 +371,12 @@ CANCELS = {
 }
 
 
-def _session(mode: str, ask, load=load_helpers) -> tuple:
+def _session(mode: str, ask, load=load_helpers, child=InProcessMmr) -> tuple:
     """One agent session in ``mode`` on an account that holds BOOK: the helper's
     command is run by the real CLI and the real SDK. Returns trader_service as it
     was asked, and the words of each command the helper started. ``load`` is where
-    the helper module comes from: the checkout's file, unless a test says a copy."""
+    the helper module comes from: the checkout's file, unless a test says a copy.
+    ``child`` makes, from the SDK, what answers for the command a helper starts."""
     module, fake = load(mode)
     rpc = AccountRpc(BOOK)
     sdk = sdk_over(rpc)
@@ -372,7 +392,7 @@ def _session(mode: str, ask, load=load_helpers) -> tuple:
         conId=OPTION, symbol=str(symbol), secType='OPT', exchange='SMART', currency='USD',
         lastTradeDateOrContractMonth=str(expiration).replace('-', ''), strike=float(strike), right=str(right),
         multiplier='100')
-    fake.respond = InProcessMmr(sdk)
+    fake.respond = child(sdk)
     asyncio.run(ask(module.MMRHelpers))
     return rpc, [run.cli_argv for run in fake.runs]
 
@@ -501,6 +521,7 @@ def test_a_copy_in_no_repository_imports_and_has_the_root_it_always_had(copy):
     module, _ = _a_copy_at(place)
     assert module._MMR_ROOT == root == str(Path(place).parent.parent.parent)
     assert module._UV_PREFIX == ['uv', 'run', '--project', root]
+    assert module._STARTED_IN == root
 
 
 def test_the_shallow_copies_are_the_ones_an_index_into_the_directories_above_cannot_serve():
@@ -760,13 +781,28 @@ def test_close_asked_of_such_a_copy_is_the_command_it_was_before_the_repair(chec
     assert run.kwargs['cwd'] == root
 
 
+@pytest.mark.parametrize('where', [*IN_A_CHECKOUT, *IN_THE_INNER_CHECKOUT])
+def test_close_from_anywhere_in_a_checkout_is_started_three_directories_up_under_uv_pointed_at_the_root(
+        checkout, inner, where):
+    """Every place of the two tables, the ones whose root is the fourth directory
+    up included (where a checkout keeps the file, the outer one and the inner
+    one): `close` is `uv run --project <root>`, and it is started three
+    directories up from the file - where it was started before the repair."""
+    place, root = _place_and_root(where, checkout)
+    module, fake = _a_copy_at(place, 'host')
+    asyncio.run(module.MMRHelpers.cli('close F --yes'))
+    (run,) = fake.runs
+    assert run.argv == ['uv', 'run', '--project', root, 'python', '-m', 'trader.mmr_cli', 'close', 'F', '--yes']
+    assert run.kwargs['cwd'] == str(Path(place).parent.parent.parent)
+
+
 @pytest.mark.parametrize('way_out', WAYS_OUT)
 @pytest.mark.parametrize('copy', LOST_THROUGH)
 def test_on_the_host_such_a_copy_starts_the_repositorys_command_from_three_directories_up(
         checkout, inner, copy, way_out):
     """Host mode, every way out: the command is the one the repository's own file
     starts - the same words, stdin, budget and environment - with three
-    directories up from the copy in the two places the root stands in: the
+    directories up from the copy in the two places a directory stands in: the
     project `uv` is given and the directory the command is started in."""
     place, root = _place_and_root(copy, checkout)
     in_the_repository, theirs = load_helpers('host')
@@ -775,7 +811,8 @@ def test_on_the_host_such_a_copy_starts_the_repositorys_command_from_three_direc
     asyncio.run(WAYS_OUT[way_out](copied.MMRHelpers))
     assert len(mine.runs) == len(theirs.runs) >= 1
     for run, reference in zip(mine.runs, theirs.runs):
-        assert reference.argv[:4] == ['uv', 'run', '--project', str(REPO)] and reference.kwargs['cwd'] == str(REPO)
+        assert reference.argv[:4] == ['uv', 'run', '--project', str(REPO)]
+        assert reference.kwargs['cwd'] == str(STARTED_IN)
         assert run.argv == ['uv', 'run', '--project', root] + reference.argv[4:]
         assert run.kwargs == {**reference.kwargs, 'cwd': root}
 
@@ -830,4 +867,234 @@ def test_a_cancel_asked_of_such_a_copy_reaches_trader_service_in_both_modes(chec
     assert on_the_host.more_than_reads == [call]
     assert in_the_container.more_than_reads == [call]
     assert container_words == host_words and len(host_words) == 1
+
+
+# --------------------------------------------------------------------------- where a command is started
+
+# BUG-102 has a host half: the directory a helper's command is STARTED in is
+# <repo>/skills as well. `strategies create` writes
+# <repo>/skills/strategies/<name>.py, and a relative argument is read against
+# skills/. The repair moved that directory to the repository together with the
+# constant - and the second review of the unit asked for an exit, through the
+# real stack, in a session whose environment holds a RELATIVE path. The child
+# reads such a path against the directory it is started in, and before `mmr`
+# does anything a command asks for it reads its configuration (`MMR()` ->
+# `Container()`):
+#
+#   TRADER_CONFIG=../config_defaults/trader.yaml    written against <repo>/skills,
+#                                                   as a session that runs there has it
+#       started in <repo>/skills   found: `cancel-all` cancels, `close` cancels
+#                                  the stop and sends the order
+#       started in <repo>          "configuration_file is not found
+#                                  ../config_defaults/trader.yaml or TRADER_CONFIG
+#                                  set incorrectly": nothing cancelled, nothing sent
+#   TRADER_CONFIG=config_defaults/trader.yaml       written against the repository
+#       the other way round
+#
+# An exit that goes out today may not be lost to a repair, and which of the two
+# readings is the right one is a choice (every file of the project sets
+# TRADER_CONFIG absolute: start_mmr.sh, Dockerfile, docker-compose.yml). So the
+# move was taken out again and is the owner's to decide; until then a command is
+# started where it always was. The tests below hold that: the ways out of the
+# table above in such a session, with the configuration read by the real loader
+# in the directory the command is really started in. And they state the other
+# side as strict expected failures, so that on the day the directory moves both
+# sides are in front of whoever moves it.
+
+WRITTEN_AGAINST_SKILLS = '../config_defaults/trader.yaml'
+WRITTEN_AGAINST_THE_REPOSITORY = 'config_defaults/trader.yaml'
+THE_CONFIGURATION = REPO / 'config_defaults' / 'trader.yaml'
+
+
+@contextlib.contextmanager
+def _started_like(directory, trader_config: str):
+    """This process, for a moment, as the child begins: in the directory it is
+    started in, with TRADER_CONFIG as its environment has it."""
+    here = os.getcwd()
+    with mock.patch.dict(os.environ, {'TRADER_CONFIG': trader_config}):
+        os.chdir(directory)
+        try:
+            yield
+        finally:
+            os.chdir(here)
+
+
+def _the_configuration_read(directory, trader_config: str) -> Path:
+    """The file `mmr` reads its configuration from when it is started in
+    ``directory`` with that TRADER_CONFIG: the real loader, there. Raises what the
+    loader raises - ValueError, "configuration_file is not found ... or
+    TRADER_CONFIG set incorrectly" - which in the child ends the command before
+    anything is sent."""
+    with _started_like(directory, trader_config):
+        return Path(Container('not read: TRADER_CONFIG is set').config_file).resolve()
+
+
+def _the_configuration_the_child_reads(run) -> Path:
+    """The same, for a command a helper started: its working directory, and the
+    environment the helper handed it."""
+    return _the_configuration_read(run.kwargs['cwd'], run.env['TRADER_CONFIG'])
+
+
+class _ReadsItsConfigurationFirst:
+    """What answers for a command a helper starts, begun as the real child begins:
+    the configuration is read first, in the directory the command is started in.
+    Found: the command is run by the real CLI and the real SDK. Not found: it
+    ends there with the loader's words, as the real one does, and nothing is
+    run."""
+
+    def __init__(self, sdk):
+        self._found = InProcessMmr(sdk)
+
+    def __call__(self, run):
+        try:
+            _the_configuration_the_child_reads(run)
+        except ValueError as ex:
+            return subprocess.CompletedProcess(run.argv, 1, stdout='', stderr=f'ValueError: {ex}\n')
+        return self._found(run)
+
+
+@pytest.fixture
+def a_checkout_with_a_configuration(checkout):
+    """A checkout that has what the repository has for this: a skills/ directory
+    and a configuration file in a directory beside it."""
+    (checkout / 'skills').mkdir()
+    (checkout / 'config_defaults').mkdir()
+    (checkout / 'config_defaults' / 'trader.yaml').write_text(THE_CONFIGURATION.read_text())
+    return checkout
+
+
+@pytest.mark.parametrize('started_in,written,found', [
+    ('skills', WRITTEN_AGAINST_SKILLS, True),              # the review's R08 and R20, before the repair and now
+    ('.', WRITTEN_AGAINST_SKILLS, False),                  # the same, were the command started in the repository
+    ('skills', WRITTEN_AGAINST_THE_REPOSITORY, False),     # the review's R07, before the repair and now
+    ('.', WRITTEN_AGAINST_THE_REPOSITORY, True),           # the same, were the command started in the repository
+])
+def test_the_loader_reads_a_relative_trader_config_against_the_directory_it_is_started_in(
+        a_checkout_with_a_configuration, started_in, written, found):
+    """The mechanism, with the real loader on a checkout of its own: a relative
+    TRADER_CONFIG is a path from the working directory, so each of the two ways
+    to write it is found from one of the two directories and not from the other
+    - with the words the review's child ended in."""
+    checkout = a_checkout_with_a_configuration
+    if found:
+        assert _the_configuration_read(checkout / started_in, written) == checkout / 'config_defaults' / 'trader.yaml'
+    else:
+        with pytest.raises(ValueError, match='configuration_file is not found .* or TRADER_CONFIG set incorrectly'):
+            _the_configuration_read(checkout / started_in, written)
+
+
+@pytest.mark.parametrize('way_out', WAYS_OUT)
+def test_a_way_out_in_a_session_whose_trader_config_is_written_against_skills_finds_its_configuration(
+        monkeypatch, way_out):
+    """The repository's own helper file, on the host, in a session that has
+    TRADER_CONFIG=../config_defaults/trader.yaml: every command a way out starts
+    - the eight exits, the two cancels and the liquidation helper, which hands
+    over the live environment itself - is started in <repo>/skills with the
+    variable as it was written, and the real loader, there, finds the file. (The
+    review's R08 and R20: lost when the command was started in the repository.)"""
+    monkeypatch.setenv('TRADER_CONFIG', WRITTEN_AGAINST_SKILLS)
+    module, fake = load_helpers('host')
+    asyncio.run(WAYS_OUT[way_out](module.MMRHelpers))
+    assert fake.runs
+    for run in fake.runs:
+        assert run.kwargs['cwd'] == str(STARTED_IN)
+        assert run.env['TRADER_CONFIG'] == WRITTEN_AGAINST_SKILLS
+        assert _the_configuration_the_child_reads(run) == THE_CONFIGURATION
+
+
+@pytest.mark.parametrize('exit_', EXITS)
+def test_an_exit_in_such_a_session_reaches_the_order_entry(monkeypatch, exit_):
+    """The same session, the command begun as the real child begins: the
+    configuration is found and the one order arrives."""
+    monkeypatch.setenv('TRADER_CONFIG', WRITTEN_AGAINST_SKILLS)
+    ask, order = EXITS[exit_]
+    on_the_host, words = _session('host', ask, child=_ReadsItsConfigurationFirst)
+    assert on_the_host.orders == [order] and len(words) == 1
+
+
+def test_cancel_all_and_then_close_in_such_a_session_both_arrive(monkeypatch):
+    """The review's R20 as it was asked: every order cancelled, then the position
+    closed. Started in the repository, neither happened."""
+    monkeypatch.setenv('TRADER_CONFIG', WRITTEN_AGAINST_SKILLS)
+
+    async def ask(helpers):
+        await helpers.cancel_all()
+        await helpers.cli('close F --yes')
+
+    on_the_host, words = _session('host', ask, child=_ReadsItsConfigurationFirst)
+    assert on_the_host.more_than_reads == ['cancel_all', 'place_order_simple']
+    assert on_the_host.orders == [SentOrder(9599491, 'F', 'SELL', 100.0, True, None)]
+    assert words == [['cancel-all'], ['close', 'F', '--yes']]
+
+
+# The other side, which is the owner's to decide. It was repaired on 2026-12-13
+# (eabe934) and taken out again on 2026-12-14, after the second review: see the
+# head of this section. The question has no number in the decision list yet.
+THE_HOST_HALF = (
+    'decision needed: new, not yet numbered (second review of fix unit U17, 2026-12-14) - BUG-102, the host '
+    'half: a helper\'s command is started in <repo>/skills, not in the repository, so `strategies create` writes '
+    '<repo>/skills/strategies/<name>.py and a relative argument is read against skills/. Starting it in the '
+    'repository also moves what a relative path in the session\'s environment is read against: with '
+    'TRADER_CONFIG written against <repo>/skills, `cancel-all` and `close` work today and would end in '
+    '"configuration_file is not found" (nothing cancelled, nothing sent); written against the repository it is '
+    'the other way round. Move the directory and accept that, or leave it where it is')
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=THE_HOST_HALF)
+@pytest.mark.parametrize('entry', ENTRY_POINTS)
+def test_on_the_host_a_command_is_started_in_the_repository(entry):
+    module, fake = load_helpers('host')
+    ENTRY_POINTS[entry](module)
+    assert fake.last.kwargs['cwd'] == str(REPO)
+
+
+class _RunWhereItIsStarted:
+    """What answers for a command a helper starts: the real CLI, in this process,
+    in the directory the command is started in. (For a command that only writes
+    a file; the SDK it is handed is asked for nothing.)"""
+
+    def __call__(self, run):
+        here = os.getcwd()
+        os.chdir(run.kwargs['cwd'])
+        try:
+            result = run_mmr(run.cli_argv, RecordingSdk())
+        finally:
+            os.chdir(here)
+        return subprocess.CompletedProcess(run.argv, result.returncode, stdout=result.stdout, stderr=result.stderr)
+
+
+def _strategy_files(checkout) -> list:
+    """Every file `strategy_create('momentum_breakout')` left below ``checkout``,
+    as paths from its root - asked of the helper file where the checkout keeps
+    it, the command run by the real CLI where it is started."""
+    module, fake = _a_copy_at(checkout / 'skills' / 'mmr-skill' / 'scripts' / 'mmr_helpers.py', 'host')
+    fake.respond = _RunWhereItIsStarted()
+    asyncio.run(module.MMRHelpers.strategy_create('momentum_breakout'))
+    return sorted(str(found.relative_to(checkout)) for found in checkout.rglob('momentum_breakout.py'))
+
+
+def test_strategy_create_on_the_host_writes_one_template(a_checkout_with_a_configuration):
+    """What does not wait for the decision: the helper's command is the CLI's
+    `strategies create`, it runs, and it leaves exactly one file of that name."""
+    assert len(_strategy_files(a_checkout_with_a_configuration)) == 1
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=THE_HOST_HALF)
+def test_strategy_create_on_the_host_writes_into_the_strategies_directory_of_the_repository(
+        a_checkout_with_a_configuration):
+    """skills/mmr-skill/SKILL.md: "Create template strategy file in `strategies/`" -
+    the directory the strategy loader reads. Today the file is
+    skills/strategies/momentum_breakout.py."""
+    assert _strategy_files(a_checkout_with_a_configuration) == ['strategies/momentum_breakout.py']
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=THE_HOST_HALF)
+@pytest.mark.parametrize('way_out', ['the whole long is closed', 'every order is cancelled'])
+def test_a_way_out_in_a_session_whose_trader_config_is_written_against_the_repository_arrives(monkeypatch, way_out):
+    """The review's R07: TRADER_CONFIG=config_defaults/trader.yaml, as a session
+    that runs in the repository has it. Today the command ends in
+    "configuration_file is not found" and trader_service is asked for nothing."""
+    monkeypatch.setenv('TRADER_CONFIG', WRITTEN_AGAINST_THE_REPOSITORY)
+    on_the_host, _ = _session('host', WAYS_OUT[way_out], child=_ReadsItsConfigurationFirst)
+    assert len(on_the_host.more_than_reads) == 1
 

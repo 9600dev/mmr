@@ -20,13 +20,15 @@ def _three_directories_up(helper_file: str) -> Path:
 
 
 def _repository_root(helper_file: str) -> str:
-    """Where the repository is, for a helper file at ``helper_file``.
+    """Where the repository is, for a helper file at ``helper_file``: the
+    project `uv run` is pointed at and, in container mode, the prefix that is
+    rewritten to the container's checkout.
 
     This file is <repo>/skills/mmr-skill/scripts/mmr_helpers.py, so the repository
     is FOUR directories up. From the day the skills moved under skills/ until
     2026-12-13 the root was three up, <repo>/skills: `uv run --project` still
-    found pyproject.toml by walking up, but container-mode path translation and
-    the child's working directory were wrong.
+    found pyproject.toml by walking up, but container-mode path translation was
+    wrong.
 
     Four up is taken only where `uv`, pointed at three up, already ran four
     up's project:
@@ -66,6 +68,22 @@ def _repository_root(helper_file: str) -> str:
 _MMR_ROOT = _repository_root(__file__)
 # uv run --project handles dep resolution without a local .venv.
 _UV_PREFIX = ["uv", "run", "--project", _MMR_ROOT]
+# The directory every command is started in (on the host: the child's working
+# directory; in container mode only the docker client's - the command itself
+# runs under `-w`). It is three directories up from this file, <repo>/skills,
+# as it has been since the skills moved - NOT the repository root, although
+# that is where it belongs: on the host `strategies create` writes
+# <repo>/skills/strategies/<name>.py, and a relative argument is read against
+# skills/. Moving it is the host half of BUG-102 and is the owner's to decide,
+# because everything the child reads against its working directory moves with
+# it - and that includes a relative path in the session's ENVIRONMENT. Measured
+# through the real stack (2026-12-14, 100 held, a stop working): with a
+# TRADER_CONFIG written against this directory (../<dir>/trader.yaml)
+# `cancel-all` and `close` work from here; started in the repository root they
+# end in "configuration_file is not found", nothing cancelled and nothing sent.
+# For a path written against the repository root it is the other way round.
+# Until that is decided an exit is started where it always was.
+_STARTED_IN = str(_three_directories_up(__file__))
 
 # ---------------------------------------------------------------------------
 # Host vs container routing (2026-09-14).
@@ -194,7 +212,7 @@ def _invoke(cmd: List[str], timeout: int) -> subprocess.CompletedProcess:
         cmd = _translate_paths(cmd)
     return subprocess.run(
         cmd, capture_output=True, text=True,
-        cwd=_MMR_ROOT, timeout=timeout, env=_ENV,
+        cwd=_STARTED_IN, timeout=timeout, env=_ENV,
     )
 
 
@@ -1444,7 +1462,7 @@ class MMRHelpers:
             input="y\n",
             capture_output=True,
             text=True,
-            cwd=_MMR_ROOT,
+            cwd=_STARTED_IN,
             timeout=15,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"},
         )
@@ -3073,7 +3091,7 @@ class MMRHelpers:
         cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli", "close-all-positions"]
         result = subprocess.run(
             cmd, input="y\n", capture_output=True, text=True,
-            cwd=_MMR_ROOT, timeout=120,
+            cwd=_STARTED_IN, timeout=120,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"},
         )
         output = (result.stdout + result.stderr).strip()
