@@ -24,8 +24,10 @@ and short, exits come in through the approve and the direct door, and another
 owner's reduction works beside the caller's.
 
 At the bottom is the table of single broker events at each point where the
-coordinator is suspended. Three of its cells end with an exit sent in full
-against a position that is gone; they are strict xfails naming BUG-04.
+coordinator is suspended. Three combinations end with an exit sent in full
+against a position that is gone (BUG-04). That is decided -- an exit is placed
+as requested, the owner's decision 3 of 2026-12-13 -- so they are not cells
+of the table: they are a test of their own, of what IS sent.
 
 The owner's working exit is not always a stop: the displacement is run for a
 take-profit limit, a trailing stop and a market order that has not filled.
@@ -67,9 +69,9 @@ owners' and an unconfirmed claim at either read, exits for part of the
 position, and a position that reads infinite on the other side of flat.
 
 A test here scripts the broker, so each one checks that the broker did what
-was scripted. Those checks raise ``HarnessError``, never ``AssertionError``,
-and the strict xfails expect an ``AssertionError``: a cell whose event did
-not take place fails loudly instead of being counted as the expected failure.
+was scripted. Those checks raise ``HarnessError``, never ``AssertionError``:
+a test whose event did not take place fails as a script that did not run,
+not as a statement about the coordinator.
 """
 import asyncio
 import tempfile
@@ -1738,7 +1740,9 @@ async def test_what_is_reserved_on_another_instrument_holds_none_of_this_instrum
 
 
 # ---------------------------------------------------------------------------
-# One broker event, at every point where the exit is suspended (and BUG-04)
+# One broker event, at every point where the exit is suspended -- and the
+# three combinations in which the exit keeps the size it was asked for
+# (BUG-04: decided, placed as requested)
 # ---------------------------------------------------------------------------
 
 def _after_the_cancel_is_confirmed(trader, callback):
@@ -1771,35 +1775,32 @@ _EVENTS = {
 }
 
 
-def _bug_04(missing):
-    """BUG-04 has two halves and a cell needs one of them or both. An
-    AssertionError is the expected failure; anything else is not."""
-    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        f'BUG-04: an exit is sent in full against a position its own stop has just closed -- {missing}'))
-
-
-_NOT_READ_AGAIN = 'the position is not read again when nothing competes after the reservation read'
-_FILL_NOT_SUBTRACTED = ('a fill already reported on the order being cancelled is not subtracted while '
-                        'ib.positions() lags')
 _CELLS = [
-    # S06-B1: the stop fills while coordination awaits the reservation journal.
-    pytest.param('during the first reservation read', 'the stop fills', marks=_bug_04(_NOT_READ_AGAIN),
-                 id='reservation-read--stop-fills'),
-    # Both halves: a position read again here is still the one from before the fill.
-    pytest.param('during the first reservation read', 'the stop fills and the position feed lags',
-                 marks=_bug_04(f'{_NOT_READ_AGAIN}, and reading it again is not enough here: '
-                               'the fill already reported on the stop must be subtracted too, because '
-                               'ib.positions() lags'),
-                 id='reservation-read--stop-fills-position-lags'),
     pytest.param('during the first reservation read', 'the stop fills 40%', id='reservation-read--stop-fills-40pc'),
     pytest.param('during the first reservation read', '40% is sold elsewhere', id='reservation-read--sold-elsewhere'),
     pytest.param('while the cancel is pending', 'the stop fills', id='cancel-pending--stop-fills'),
-    # S06-B2: the stop answers its cancel with Filled before the position feed moves.
-    pytest.param('while the cancel is pending', 'the stop fills and the position feed lags',
-                 marks=_bug_04(_FILL_NOT_SUBTRACTED), id='cancel-pending--stop-fills-position-lags'),
     pytest.param('while the cancel is pending', 'the stop fills 40%', id='cancel-pending--stop-fills-40pc'),
     pytest.param('while the cancel is pending', '40% is sold elsewhere', id='cancel-pending--sold-elsewhere'),
     pytest.param('after the cancel is confirmed', '40% is sold elsewhere', id='cancel-confirmed--sold-elsewhere'),
+]
+
+# The three combinations the table leaves out. In each of them the stop fills
+# WHOLE at a moment the exit does not see, and the exit is placed as requested.
+_PLACED_AS_REQUESTED = [
+    # S06-B1: the stop fills while coordination awaits the reservation journal.
+    # When coordination then looks, nothing is working on the exit's side and
+    # no earlier send is unconfirmed: nothing competes for the shares, and the
+    # position is not read again.
+    pytest.param('during the first reservation read', 'the stop fills', id='reservation-read--stop-fills'),
+    # The same moment with the position feed behind the fill: a position read
+    # again here would still be the one from before it.
+    pytest.param('during the first reservation read', 'the stop fills and the position feed lags',
+                 id='reservation-read--stop-fills-position-lags'),
+    # S06-B2: the stop answers its cancel with Filled before the position feed
+    # moves. The recount sizes the exit from the position as it reads then; the
+    # fill the stop has just reported is not subtracted from it.
+    pytest.param('while the cancel is pending', 'the stop fills and the position feed lags',
+                 id='cancel-pending--stop-fills-position-lags'),
 ]
 
 
@@ -1818,13 +1819,11 @@ async def test_no_broker_event_around_the_cancel_gets_an_exit_sent_for_shares_th
     execute never exceeds the position the account really holds -- and the
     exit still closes exactly what is left.
 
-    Three cells are BUG-04; S06-B1 and S06-B2 are the reproduced ones.
-    Reached BEFORE the close is requested, the broker state of the first is
-    refused (the control below). The defect has two halves -- the position
-    is not read again when nothing competes; a fill already reported is not
-    subtracted while the position feed lags -- and each marker says which of
-    them its cell needs: reading the position again clears the first cell
-    only."""
+    Three combinations are not cells of this table, because that rule does
+    not hold in them and the owner has decided that it need not: the stop
+    fills whole while the reservations are read (the position feed caught up
+    or lagging), or in answer to its cancel while the position feed lags.
+    The exit then keeps the size it was asked for; that is the next test."""
     trader = make(held)
     size = abs(held)
     stop = await _protect(trader, size, owner='proposal')
@@ -1867,6 +1866,96 @@ async def test_no_broker_event_around_the_cancel_gets_an_exit_sent_for_shares_th
         + (f' beside a stop still working for {working:g}' if working else ''))
     assert all(side == _side(held)[0] for _type, side, _quantity in _sent_after(trader, 1))
     assert sent == left, f'{what} {when}: {left} left of {size}, the exit sent {sent:g}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('when,what', _PLACED_AS_REQUESTED)
+@pytest.mark.parametrize('door', DOORS)
+@pytest.mark.parametrize('held', [100, -60])
+async def test_as_decided_an_exit_keeps_the_size_it_was_asked_for_when_its_own_stop_fills_around_the_cancel(
+        make, door, held, when, what):
+    """Decided, not a defect waiting for a repair. The owner's stop covers
+    the whole position and the owner closes the whole position. The exit is
+    classified against that position, under the order lock; then the stop
+    FILLS, whole, at a moment the exit does not see:
+
+      * while coordination reads the reservation journal. When it then looks
+        at the book the stop is no longer working, so no order and no
+        unconfirmed send competes for the shares -- and an exit that nothing
+        competes with is not sized a second time. The position is not read
+        again, whether the position feed has caught up with the fill or not;
+      * in answer to its own cancel, while the position feed still shows the
+        shares. The recount sizes the exit from the position as it reads
+        then, and the fill the stop has just reported is not subtracted
+        from it.
+
+    Either way ONE order goes out, on the exit's side, for the full quantity
+    that was asked for. The owner's decision 3 of 2026-12-13, on "an exit
+    sent after its position has shrunk" (BUG-04): "PLACE AS REQUESTED (not
+    the recommendation): keep today's behaviour and spec property 1 of
+    reduction coordination; correct the execution contract's text instead;
+    BUG-04 stays pinned as accepted behaviour".
+
+    What follows from it, said plainly: the position is gone, so every share
+    of this order opens a position on the other side, and it does so as an
+    exit -- it has not faced the opening gates. (This harness has no risk
+    gate, so an order that had to face one is refused: the control below
+    reaches the broker state of the first combination BEFORE the close is
+    requested, and nothing is sent.)
+
+    A change that makes this fail has started to size an exit on a new
+    reading of the position: reading it where nothing competes, or
+    correcting it by a fill reported on the order being cancelled. That is
+    the recommendation the owner declined. It is the owner's to take up
+    again, not something to adjust here."""
+    trader = make(held)
+    size, (action, _) = abs(held), _side(held)
+    stop = await _protect(trader, size, owner='proposal')
+    happen, fifths_left, fifths_filled, feed_caught_up = _EVENTS[what]
+    _require((fifths_left, fifths_filled) == (0, 5), f'{what}: not an event in which the stop fills whole')
+    happened, watching, read_again = [], [], []
+    positions, place = trader.get_positions, trader.client.subscribe_place_order.side_effect
+
+    def event():
+        happened.append(what)
+        happen(trader, stop, size)
+        watching.append(True)               # from the stop's fill ...
+
+    def get_positions():
+        if watching:
+            read_again.append(True)
+        return positions()
+
+    async def send(contract, order):
+        watching.clear()                    # ... until the exit is handed to the broker
+        return await place(contract, order)
+
+    trader.get_positions = get_positions
+    trader.client.subscribe_place_order.side_effect = send
+    if when == 'during the first reservation read':
+        _during_the_reservation_read(trader, event)
+    else:
+        _require(when == 'while the cancel is pending', f'{when}: not a point this test scripts')
+        # The stop answers its cancel with Filled: nothing is left to confirm.
+        trader.client.ib.cancelOrder.side_effect = lambda order: event()
+
+    result = await _exit(trader, door, size)
+
+    # The broker did what this combination scripts: the event, once; the stop
+    # filled whole; the position feed where the combination says it is.
+    _require(happened == [what], f'{what} {when}: the event took place {len(happened)} time(s)')
+    _require(stop.orderStatus.status == 'Filled' and float(stop.orderStatus.filled) == size,
+             f'{what} {when}: the stop has filled {stop.orderStatus.filled} ({stop.orderStatus.status})')
+    _require(trader.inventory == (0 if feed_caught_up else held),
+             f'{what} {when}: the position feed reads {trader.inventory}')
+
+    assert result.is_success(), f'{what} {when}: the exit was not placed: {result.error}'
+    assert _sent_after(trader, 1) == [('MKT', action, size)], (
+        f'{what} {when}: {action} {size} was asked for and the exit sent {_sent_after(trader, 1)}')
+    if when == 'during the first reservation read':
+        assert not read_again, (
+            f'{what} {when}: the position was read again ({len(read_again)} time(s)) between the fill and the '
+            'send, although nothing competes with this exit for the shares')
 
 
 @pytest.mark.asyncio
