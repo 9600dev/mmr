@@ -55,6 +55,9 @@ every book it can meet -
    either, but the positions after that close are not sent at all, which is
    statement 3 failing - the finding at the end of this docstring, pinned there.
 
+   (The finding it points to is NEW-WP-29-1, which was the last of this
+   docstring when that was written; NEW-WP-29-3 has been added after it.)
+
    That paragraph speaks of the two properties it was written beside, and of
    words drawn at random. Random words do not hold "any words" - a second
    attempt keyed on 'Broken pipe' never meets it in forty random characters -
