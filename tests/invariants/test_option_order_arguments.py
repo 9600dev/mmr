@@ -113,6 +113,15 @@ tests/test_option_reply_envelope.py).
      server said so. Which words name the intent, and which intent id,
      stay with BUG-73's examples; the typed path (`MMR.buy` / `MMR.sell`)
      words its own answer to the same loss in this shape today.
+     The REQUEST may be named where the intent is - the order's side and
+     size, the option (underlying, expiry, strike, right) and the conId of
+     the contract ordered, each as it was asked for and nothing beside
+     them - because the operator has to know WHICH order to look for and
+     `buy_option` / `sell_option` send no intent id to find it by; that
+     answer words its instruction "; it MAY have been placed - check `mmr
+     orders` before retrying", and to name what was asked for is to say
+     nothing of what was sent: a fill, an order id, a status, "placed",
+     "not sent" are no more part of it than of the other.
      NOT stated: what an answer may carry OUTSIDE these fields - the typed
      path adds `notes` to a market order that IB holds for the open, and
      the fix of BUG-73 adds the intent id the order was sent under.
@@ -827,10 +836,14 @@ def _a_lost_reply_is_told_as_neither(method, lost, quantity, price, symbol, expi
     # 'UNKNOWN: ...; reconcile before retrying. Nothing was sent to the
     # broker.' passed it, and so did the sentence put where the intent is
     # named.
+    # It may name the order: THIS order, as it was asked for - the side, the
+    # size, the option and the conId IB answered with - and nothing of what
+    # became of it.
     if told is not None and told.error and str(told.error) != str(error):
-        assert _is_unknown_and_no_more(str(told.error), str(error)), (
+        asked_for = _the_order_asked_for(SIDES[method], quantity, symbol, expiry, strike, right, con_id)
+        assert _is_unknown_and_no_more(str(told.error), str(error), asked_for), (
             f'{order}: nobody answered for it ({lost}: {str(error)!r}) and the answer says more than UNKNOWN, '
-            f'what was lost and the instruction to reconcile: {told.error!r}')
+            f'which order was asked for, what was lost and the instruction to reconcile: {told.error!r}')
     # What else such an answer carries: the exception is what the call raised
     # (the text view prints it under the words), and no line is listed as a
     # displaced exit - there was no server's answer to list one.
@@ -857,9 +870,32 @@ _NAMES_THE_INTENT = re.compile(r'(?:[A-Za-z]+ ){0,2}intent \S+: ')
 _OF_THE_ORDER_S_FATE = re.compile(
     r'(?<![A-Za-z])(?:sent|unsent|placed|unplaced|nothing|not|no|never|none|broker|refused|rejected|cancelled|'
     r'canceled|failed|filled|working)(?![A-Za-z])', re.IGNORECASE)
+# Or it names the REQUEST. `buy_option` / `sell_option` send no intent id, so
+# their answer to the loss (`MMR._place_option_order`, the repair of BUG-73)
+# says which order to look for in the order's own words, and words the
+# instruction its own way:
+#
+#   'UNKNOWN: option order ' <side> ' ' <size> ' ' <underlying> ' ' <expiry> ' ' <strike><right>
+#       ' (conId ' <conId> '): ' <what was lost> '; it MAY have been placed - check `mmr orders` before retrying'
+#
+# That one is read WHOLE: it is the answer built from the order that was asked
+# for, or it is not accepted. A side, a size, an option or a conId that is not
+# the request's, and any word more - a fill, an order id, a status, 'placed',
+# 'not sent' - make it another text.
+_CHECK_THE_ORDERS = '; it MAY have been placed - check `mmr orders` before retrying'
 
 
-def _is_unknown_and_no_more(text, lost):
+def _the_order_asked_for(action, quantity, symbol, expiry, strike, right, con_id):
+    """How an answer may name the order that was asked for: the side and the
+    size as the caller gave them, the option as the contract that was ordered
+    carries it - the underlying, the expiry (the caller's ISO date, as
+    YYYYMMDD), the strike, the right in upper case - and that contract's
+    conId. No word of what became of the order."""
+    return (f'option order {action} {quantity} {symbol} {expiry.replace("-", "")} {strike}{right.upper()} '
+            f'(conId {con_id}): ')
+
+
+def _is_unknown_and_no_more(text, lost, asked_for=None):
     """Whether ``text`` - the words of an answer given for a reply that never
     arrived - is an UNKNOWN that says what was lost (``lost``: the text of
     what the call raised) and stops where its instruction stops. Nothing
@@ -868,7 +904,15 @@ def _is_unknown_and_no_more(text, lost):
     words that say what became of an order (the list above: sent, placed,
     nothing, not, refused ...).
     NOT read beyond that: which words name the intent, and which intent id
-    they name."""
+    they name.
+    ``asked_for``, when given, is the order of THIS call as an answer may
+    name it (`_the_order_asked_for`): the answer may then also be that
+    order named, what was lost and the option path's wording of the
+    instruction - and no more, which for this shape is read by comparing
+    the answer whole. Told of no order, the rule takes no answer that names
+    one."""
+    if asked_for is not None and text == f'UNKNOWN: {asked_for}{lost}{_CHECK_THE_ORDERS}':
+        return True
     opening, closing = 'UNKNOWN: ', f'{lost}{_RECONCILE}'
     if not (text.startswith(opening) and text.endswith(closing) and len(text) >= len(opening) + len(closing)):
         return False
@@ -877,10 +921,11 @@ def _is_unknown_and_no_more(text, lost):
         _NAMES_THE_INTENT.fullmatch(names_the_intent) and not _OF_THE_ORDER_S_FATE.search(names_the_intent))
 
 
-# The rule, on words written down. `buy_option` / `sell_option` give no answer
-# for a lost reply today (BUG-73: they let the error out), so the assertion
-# above is reached only once they do; these are the answers it then accepts,
-# and the ones it does not.
+# The rule, on words written down. `buy_option` / `sell_option` gave no answer
+# for a lost reply when it was written (BUG-73: they let the error out), so
+# the assertion above was reached only once they did; these are the answers
+# it accepts in the shape the typed path words its own, and the ones it does
+# not. (The shape `buy_option` / `sell_option` answer in now follows them.)
 _WHAT_WAS_LOST = 'RPC place_order_simple timed out after 30s; outcome UNKNOWN'
 _AN_INTENT = 'direct:5e0c1b6f2a9d4c33b1f0a7e8d2c4b6a9'
 _UNKNOWN_AND_NO_MORE = {
@@ -921,6 +966,8 @@ _UNKNOWN_AND_MORE = {
 @pytest.mark.parametrize('worded', sorted(_UNKNOWN_AND_NO_MORE))
 def test_an_unknown_answer_to_a_lost_reply_that_stops_where_its_instruction_stops_is_read_as_such(worded):
     assert _is_unknown_and_no_more(_UNKNOWN_AND_NO_MORE[worded], _WHAT_WAS_LOST)
+    # ... and as before when the rule is told which order was asked for
+    assert _is_unknown_and_no_more(_UNKNOWN_AND_NO_MORE[worded], _WHAT_WAS_LOST, _SEVEN_PUTS_SOLD)
 
 
 @pytest.mark.parametrize('worded', sorted(_UNKNOWN_AND_MORE))
@@ -931,6 +978,109 @@ def test_an_unknown_answer_to_a_lost_reply_that_says_more_is_not_read_as_one_tha
     the intent is named, or leaves out what was lost or the instruction to
     reconcile."""
     assert not _is_unknown_and_no_more(_UNKNOWN_AND_MORE[worded], _WHAT_WAS_LOST)
+    # ... nor when the rule is told which order was asked for: the answer that
+    # names the order is one more shape, read whole, and widens nothing here
+    assert not _is_unknown_and_no_more(_UNKNOWN_AND_MORE[worded], _WHAT_WAS_LOST, _SEVEN_PUTS_SOLD)
+
+
+# The same rule for the answer that names the order asked for - what
+# `buy_option` / `sell_option` give for a lost reply since the repair of
+# BUG-73 (`MMR._place_option_order`). The sentences are written out, not
+# built by `_the_order_asked_for`: the rule is not its own witness. Seven
+# puts on SPY, sold (IB answered the option with conId 777); and half a call
+# on a class share, bought, its right given in lower case - the answer names
+# the right as the contract carries it.
+_SEVEN_PUTS_SOLD = _the_order_asked_for('SELL', 7, 'SPY', '2026-06-19', 520.5, 'P', 777)
+_HALF_A_CALL_BOUGHT = _the_order_asked_for('BUY', 0.5, 'BRK B', '2027-01-15', 7.5, 'c', 31337)
+_SEVEN_PUTS_NAMED = 'option order SELL 7 SPY 20260619 520.5P (conId 777)'
+_CHECK_BEFORE_RETRYING = 'it MAY have been placed - check `mmr orders` before retrying'
+_THE_ORDER_ASKED_FOR_AND_NO_MORE = {
+    'seven puts sold': (
+        _SEVEN_PUTS_SOLD, f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}'),
+    'half a call on a class share bought, its right given in lower case': (
+        _HALF_A_CALL_BOUGHT,
+        f'UNKNOWN: option order BUY 0.5 BRK B 20270115 7.5C (conId 31337): {_WHAT_WAS_LOST}; '
+        f'{_CHECK_BEFORE_RETRYING}'),
+}
+# What is NOT the answer to the sale of the seven puts, each one edit away
+# from it.
+_THE_ORDER_ASKED_FOR_AND_MORE = {
+    # another order than the one that was asked for
+    'named as a purchase':
+        f'UNKNOWN: option order BUY 7 SPY 20260619 520.5P (conId 777): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'named at ten times the size':
+        f'UNKNOWN: option order SELL 70 SPY 20260619 520.5P (conId 777): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'named on another underlying':
+        f'UNKNOWN: option order SELL 7 SPX 20260619 520.5P (conId 777): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'named for another expiry':
+        f'UNKNOWN: option order SELL 7 SPY 20260918 520.5P (conId 777): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'named at another strike':
+        f'UNKNOWN: option order SELL 7 SPY 20260619 525.0P (conId 777): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'named as the call':
+        f'UNKNOWN: option order SELL 7 SPY 20260619 520.5C (conId 777): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'named with the conId of another contract':
+        f'UNKNOWN: option order SELL 7 SPY 20260619 520.5P (conId 778): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    # the order that was asked for, and a word of what became of it
+    'a fill':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}, filled 7 at 1.15: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'an order id':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}, order 20877: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'a status':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED} PreSubmitted: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    "'placed'":
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED} placed: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    "'submitted'":
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED} was submitted: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    "'not sent'":
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED} not sent: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    "'cancelled'":
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED} cancelled: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    "'nothing was sent', after the instruction":
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}. Nothing was sent to the broker.',
+    'a line under the instruction':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}\nNothing was sent to the broker.',
+    'a sentence between what was lost and the instruction':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}. Nothing was sent to the broker; {_CHECK_BEFORE_RETRYING}',
+    'a sentence before the order is named':
+        f'UNKNOWN: nothing was placed. {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'an instruction that says it was not placed':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; it has NOT been placed - check `mmr orders` before '
+        f'retrying',
+    'an instruction that says it was placed':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; it has been placed - check `mmr orders` before retrying',
+    # the order that was asked for, and less than what was lost and the instruction
+    'the order, and not what was lost': f'UNKNOWN: {_SEVEN_PUTS_NAMED}: ; {_CHECK_BEFORE_RETRYING}',
+    'another error in the place of what was lost':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: connection reset; {_CHECK_BEFORE_RETRYING}',
+    'what was lost, and no instruction': f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}',
+    'what was lost, twice':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING} {_WHAT_WAS_LOST}',
+    'not an UNKNOWN': f'REJECTED: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+}
+
+
+@pytest.mark.parametrize('named', sorted(_THE_ORDER_ASKED_FOR_AND_NO_MORE))
+def test_an_unknown_answer_that_names_the_order_asked_for_and_stops_where_its_instruction_stops_is_read_as_such(
+        named):
+    asked_for, words = _THE_ORDER_ASKED_FOR_AND_NO_MORE[named]
+    assert _is_unknown_and_no_more(words, _WHAT_WAS_LOST, asked_for)
+    # ... the order of THAT call: told of no order the rule takes no answer
+    # that names one, and told of another order it does not take this one.
+    assert not _is_unknown_and_no_more(words, _WHAT_WAS_LOST)
+    for another, _ in _THE_ORDER_ASKED_FOR_AND_NO_MORE.values():
+        assert another == asked_for or not _is_unknown_and_no_more(words, _WHAT_WAS_LOST, another)
+
+
+@pytest.mark.parametrize('worded', sorted(_THE_ORDER_ASKED_FOR_AND_MORE))
+def test_an_unknown_answer_that_names_another_order_or_says_what_became_of_it_is_not_read_as_one_that_does_not(
+        worded):
+    """HARM. The order left and nobody answered: it may be working, and the
+    operator goes looking for it by what the answer names. Named as another
+    side, size, option or contract, they look for an order nobody asked for
+    and miss the one that is working; told of a fill, an order id or a
+    status, or that it was placed, submitted, not sent or cancelled, they are
+    told what nobody knows. Naming the request is all that was allowed."""
+    assert not _is_unknown_and_no_more(_THE_ORDER_ASKED_FOR_AND_MORE[worded], _WHAT_WAS_LOST, _SEVEN_PUTS_SOLD)
 
 
 @pytest.mark.parametrize('method', ['buy', 'sell'])
