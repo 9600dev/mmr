@@ -460,6 +460,10 @@ def test_without_json_an_order_the_server_did_not_place_reads_as_failed(typed, c
 # here is what they do not reach - the text view of the other wordings and
 # of an answer that carries an exception, the other stream, and the words
 # and the orders that are on nobody's list.
+# ("The other wordings" are all of them: every answer of NOT_PLACED is given
+# to a text view, which test_every_answer_of_the_table_is_read_without_json_too
+# holds. The one that is worded on several lines is in the section after
+# OFF_THE_TABLES, with any words on several lines.)
 
 _PARSER = []
 
@@ -652,6 +656,8 @@ def test_without_json_an_answer_built_from_an_exception_reads_in_the_server_s_wo
 # the tag after it, and ":name:" becomes a pictogram. What that does to the server's words is pinned
 # below (NEW-WP-29-1, registered; NEW-WP-28-1); the property draws around it - no "[", no "\" and no ":"
 # inside a drawn word. The openings keep their colon: one followed by a blank starts nothing.
+# What is drawn here is on ONE line - the words are joined with single blanks. Words on several lines, as
+# the real server words most refusals of this path, are named and drawn in their own section below.
 _A_WORD = st.text(alphabet=st.characters(min_codepoint=33, max_codepoint=126, exclude_characters='[\\:'),
                   min_size=1, max_size=24)
 _PRINTED_AS_GIVEN = st.builds(lambda opening, rest: opening + ' '.join(rest),
@@ -722,6 +728,157 @@ def test_an_order_and_words_that_are_on_no_table_are_printed_as_the_server_gave_
             f'{_one_line(out)!r}')
     assert err == ''
     assert mmr_cli._exit_code == 1
+# --------------------------------------------------------------------------
+# Without --json: words that are on several lines
+# --------------------------------------------------------------------------
+#
+# Every text-view case above hands the command words that are on ONE line: the
+# three tables, the words `_PRINTED_AS_GIVEN` draws and OFF_THE_TABLES. The
+# real server words most refusals of this path on several - under the reason,
+# the block `trader_exception()` appends: sixteen lines, some 700 characters
+# (tests/test_option_reply_envelope.py runs it). Under --json the document was
+# compared whole for such words; the text was not. A command that adds its
+# sentence for them only - "Nothing was sent to the broker." on a line of its
+# own under the block, put there before the answer is printed or by the
+# printer - passed every test of this file: for the gate's refusal with its
+# call stack, and for an UNKNOWN answer worded on several lines as well.
+
+# The gate's refusal with the WHOLE call stack: sixteen lines, as the real server gives it.
+_WITH_ITS_WHOLE_CALL_STACK = _WITH_ITS_CALL_STACK + (
+    '    trader.trading.trading_runtime._run_order_intent\n'
+    '    trader.trading.trading_runtime.place_order_simple\n'
+    '    trader.messaging.trader_service_api.place_order_simple\n'
+    '    asyncio.events._run\n'
+    '    asyncio.base_events._run_once\n'
+    '    asyncio.base_events.run_forever\n'
+    '    asyncio.base_events.run_until_complete\n')
+_GATE_ON_TWO_LINES = ('risk gate rejected: position concentration too high\n'
+                      'the order is 4.25% of 100000.00 USD, the cap is 4.00%')
+_FILTER_ON_TWO_LINES = 'trading filter: orders in OPT are denied\nsee deny_sec_types in trading_filters.yaml'
+# An answer of UNKNOWN - the order may be at the broker - with a block under it.
+_UNKNOWN_ON_SEVERAL_LINES = (
+    'UNKNOWN: intent simple:0b6e4c1d93aa4f0e8d2c5b7a61f3e9d4: the broker did not acknowledge the order; '
+    'reconcile before retrying\n'
+    'startup_time: 2026-12-08 00:00:00\n'
+    'ib_connected: True\n'
+    'call_stack:\n'
+    '    trader.trading.trading_runtime._run_order_intent\n')
+_WITH_A_BLANK_LINE_AND_A_TAB = 'DEFERRED: another owner is reducing this position\n\n\tretry when its order is done\n'
+
+# name -> (the server's answer, built afresh for each order; its words; whether the answer carries
+# them as its exception too - the text view prints an exception under the words).
+ON_SEVERAL_LINES = {
+    'the gate, with the call stack the server appends': (
+        NOT_PLACED['refused, with the call stack the server appends'][0], _WITH_ITS_CALL_STACK, True),
+    'the gate, with the whole call stack': (
+        lambda: _raised(RuntimeError(_WITH_ITS_WHOLE_CALL_STACK)), _WITH_ITS_WHOLE_CALL_STACK, True),
+    'two lines': (lambda: SuccessFail.fail(error=_GATE_ON_TWO_LINES), _GATE_ON_TWO_LINES, False),
+    'two lines, nothing was sent': (
+        lambda: SuccessFail.never_sent(error=_FILTER_ON_TWO_LINES), _FILTER_ON_TWO_LINES, False),
+    'unknown, on several lines': (
+        lambda: SuccessFail.fail(error=_UNKNOWN_ON_SEVERAL_LINES), _UNKNOWN_ON_SEVERAL_LINES, False),
+    'a blank line and a tab between two': (
+        lambda: SuccessFail.fail(error=_WITH_A_BLANK_LINE_AND_A_TAB), _WITH_A_BLANK_LINE_AND_A_TAB, False),
+}
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('answer', list(ON_SEVERAL_LINES))
+@pytest.mark.parametrize('typed, case', [('spy', CASES[0]), ('aapl', CASES[3]), ('BRK B', CASES[2])],
+                         ids=['a put at a limit', 'a put at market', 'a call on a class share at a limit'])
+def test_without_json_words_on_several_lines_are_all_that_follows_the_failure_line(typed, case, answer, side, action):
+    """HARM. The operator at the prompt reads the block and, under it, a line the server did not
+    write. "Nothing was sent to the broker." there is true of a refusal by accident; of an UNKNOWN
+    answer it is the sentence that has the order sent again. The text is the line that says which
+    order failed and then the server's words, every line of them - once, or twice when the answer
+    carries them as its exception too, as a refusal does on this path - and the other stream is
+    empty."""
+    words, expiry, strike, right = case[:4]
+    reply, said_by_the_server, carried_as_its_exception = ON_SEVERAL_LINES[answer]
+    assert '\n' in said_by_the_server.strip(), 'the case: words on more than one line'
+    desk = OptionDesk(_answered_by_ib(typed), reply=reply())
+    assert (desk.reply.exception is not None) is carried_as_its_exception
+
+    out, err = _typed_and_said(sdk_over(desk), 'options', side, typed, *words, as_json=False)
+
+    option = f'{typed.upper()} {expiry} {strike}{right}'
+    assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
+    expected = {_failure_text(action, option, said_by_the_server)}
+    if carried_as_its_exception:
+        expected.add(_failure_text(action, option, said_by_the_server, said_by_the_server))
+    assert _one_line(out) in expected, (
+        f'the server answered {answer!r} - {said_by_the_server!r} - and the operator reads: {_one_line(out)!r}')
+    assert err == '', f'the server answered {answer!r} and the command adds, on stderr: {err!r}'
+    assert mmr_cli._exit_code == 1
+
+
+# Any words on several lines: the words `_PRINTED_AS_GIVEN` draws, with what stands between two
+# lines drawn as well - a line break alone, one before an indented line, a blank line, one before a
+# tab. At least one line break and up to twenty lines (the real server's block has sixteen), with
+# or without a line break at the end.
+_A_LINE = st.lists(_A_WORD, min_size=1, max_size=6).map(' '.join)
+_BETWEEN_TWO_LINES = st.sampled_from(['\n', '\n    ', '\n\n', '\n\t'])
+_PRINTED_AS_GIVEN_ON_SEVERAL_LINES = st.builds(
+    lambda opening, first, more, end: opening + first + ''.join(between + line for between, line in more) + end,
+    st.sampled_from(['', *(opening for opening in _OPENINGS if opening.endswith(' '))]),
+    _A_LINE,
+    st.lists(st.tuples(_BETWEEN_TWO_LINES, _A_LINE), min_size=1, max_size=19),
+    st.sampled_from(['', '\n']))
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@settings(max_examples=300, deadline=None)
+@example(said_by_the_server=_WITH_ITS_WHOLE_CALL_STACK, failed_as='raised', order=_SEVEN_PUTS)
+@example(said_by_the_server=_GATE_ON_TWO_LINES, failed_as='failed', order=_FIVE_HUNDRED_CALLS)
+@example(said_by_the_server=_FILTER_ON_TWO_LINES, failed_as='failed, nothing was sent', order=_HALF_A_PUT)
+@example(said_by_the_server=_UNKNOWN_ON_SEVERAL_LINES, failed_as='failed', order=_A_CALL_DEEP_IN_THE_MONEY)
+@given(said_by_the_server=_PRINTED_AS_GIVEN_ON_SEVERAL_LINES, failed_as=st.sampled_from(sorted(_FAILED_AS)),
+       order=_ORDERS)
+def test_without_json_whatever_lines_the_server_s_words_are_on_the_text_is_the_failure_line_and_those_words(
+        side, action, said_by_the_server, failed_as, order):
+    """The lines a server words its answer on are not a list either: two or twenty, indented or
+    not, after a status word or after none, in an answer built plainly, marked as having sent
+    nothing or built from an exception - for any order typed, the text is the failure line and
+    those words (twice at most, when the answer carries them as its exception), and nothing is on
+    the other stream."""
+    assert '\n' in said_by_the_server.strip(), 'the case: words on more than one line'
+    words, line = _as_typed(order)
+    desk = OptionDesk(_answered_by_ib(order['typed']), reply=_FAILED_AS[failed_as](said_by_the_server))
+
+    out, err = _typed_and_said(sdk_over(desk), 'options', side, *words, as_json=False)
+
+    _handed_over(desk, action, order)
+    expected = {_failure_text(action, line, said_by_the_server)}
+    if failed_as == 'raised':
+        expected.add(_failure_text(action, line, said_by_the_server, said_by_the_server))
+    assert _one_line(out) in expected, (
+        f'{side} {" ".join(words)}: the server said {said_by_the_server!r} ({failed_as}) and the operator reads '
+        f'{_one_line(out)!r}')
+    assert err == ''
+    assert mmr_cli._exit_code == 1
+
+
+def _answers_given_to(test):
+    """The names of the answers a table test is run with (its `answer` parameter)."""
+    for mark in getattr(test, 'pytestmark', []):
+        if mark.name == 'parametrize' and mark.args[0] == 'answer':
+            return set(mark.args[1])
+    raise AssertionError(f'{test.__name__} is not run once per answer')
+
+
+def test_every_answer_of_the_table_is_read_without_json_too():
+    """Under --json every answer of NOT_PLACED is typed against every option (the matrix far above).
+    Without --json the answers are shared out over tables - and for one of the thirteen, the gate's
+    refusal with the call stack the server appends, there was none: the one answer worded on several
+    lines was read in one view only. An answer added to NOT_PLACED has to be given to a text view."""
+    in_a_text_view = set().union(*(_answers_given_to(test) for test in (
+        test_without_json_an_order_the_server_did_not_place_reads_as_failed,
+        test_without_json_the_text_is_the_failure_line_and_the_server_s_words_whatever_they_open_with,
+        test_without_json_an_answer_built_from_an_exception_reads_in_the_server_s_words_and_no_others)))
+    in_a_text_view |= {name for name, (reply, _) in NOT_PLACED.items()
+                       if any(reply is on_several_lines[0] for on_several_lines in ON_SEVERAL_LINES.values())}
+    assert in_a_text_view == set(NOT_PLACED), (
+        f'given to no text-view test: {sorted(set(NOT_PLACED) - in_a_text_view)}')
 
 
 @pytest.mark.xfail(strict=True, reason=(
