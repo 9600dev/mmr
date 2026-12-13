@@ -392,12 +392,13 @@ def test_a_base_with_two_stored_pairs_is_answered_with_the_pair_asked_for(db):
 @pytest.mark.parametrize('row_currency', ['GBP', 'USD'])
 @pytest.mark.parametrize('function', ['snapshot', 'quote'])
 def test_a_row_filed_under_the_six_letter_text_is_never_quoted_under_the_pairs_label(db, function, row_currency):
-    """A catalogue row whose SYMBOL is `EURGBP` (a CSV import can file one; IB's own rows are
-    filed under the base currency). The catalogue answers the six-letter text with it before IB
-    is asked, and the resolver compares the currency of a text request and never its symbol -
-    so with the pair's own quote currency the row would be quoted under the label EUR/GBP.
-    It is not: the call names what was resolved and quotes nothing. (With another currency the
-    resolver's own currency requirement already refuses it.)"""
+    """A catalogue row whose SYMBOL is `EURGBP` and whose conId is an integer (IB's own rows are
+    filed under the base currency; this one only code that writes definitions directly can
+    store - the row `mmr universe import` files is the next test). The catalogue answers the
+    six-letter text with it before IB is asked, and the resolver compares the currency of a
+    text request and never its symbol - so with the pair's own quote currency the row would
+    be quoted under the label EUR/GBP. It is not: the call names what was resolved and quotes
+    nothing. (With another currency the resolver's own currency requirement already refuses it.)"""
     junk = dict(con_id=999001, symbol='EURGBP', exchange='IDEALPRO', primary='', currency=row_currency,
                 sec_type='CASH')
     service = service_for(db, portfolio=[EURGBP], imported=[junk])
@@ -409,6 +410,28 @@ def test_a_row_filed_under_the_six_letter_text_is_never_quoted_under_the_pairs_l
         said = str(refusal.value)
         assert said.startswith('No quote for EUR/GBP')
         assert 'EURGBP.GBP' in said and '999001' in said        # what WAS resolved, so it can be found
+
+
+@pytest.mark.parametrize('function', ['snapshot', 'quote'])
+def test_a_row_universe_import_filed_under_the_six_letter_text_is_never_quoted_either(db, function):
+    """The row `mmr universe import` really files for a CSV line `EURGBP,CASH,999001,...`: every
+    field text, the conId included (BUG-91). The catalogue answers the six-letter text with it,
+    the resolver never matches a conId that is not an int, and the call is refused there ('No
+    exact contract') - nothing is quoted, from the row or from IB. While such a row is stored
+    the pair has no IB-source quote (and `buy / sell EURGBP --sectype CASH` no order, on the
+    tree before the fix as well); before the fix the quote was answered by way of the base."""
+    service = service_for(db, portfolio=[EURGBP])
+    service.accessor.update_from_csv_str(
+        'imported', 'symbol,secType,conId,exchange,primaryExchange,currency\nEURGBP,CASH,999001,IDEALPRO,,GBP\n')
+    filed, = service.accessor.get('imported').security_definitions
+    assert (filed.symbol, filed.secType, filed.conId, filed.currency) == ('EURGBP', 'CASH', '999001', 'GBP')
+    sdk = sdk_for(service)
+    with pytest.raises(ValueError, match="No exact contract for 'EURGBP'"):
+        sdk.forex_snapshot('EURGBP') if function == 'snapshot' else sdk.forex_quote('EUR', 'GBP')
+    assert service.snapshots == []
+    with pytest.raises(ValueError, match="No exact contract for 'EURGBP'"):
+        sdk.sell('EURGBP', quantity=20_000, market=True, sec_type='CASH')
+    assert service.orders == []
 
 
 def test_the_catalogue_is_asked_for_the_pair_never_for_its_base_and_what_one_quote_costs(db, caplog):

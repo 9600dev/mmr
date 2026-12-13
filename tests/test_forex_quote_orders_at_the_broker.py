@@ -26,7 +26,9 @@ out, and the six runs that differed:
     the BASE currency and so kept a removed row of a held pair answering a
     later bare-base order; it no longer does (section 4). With the fix a quote
     asks for the six-letter text, so it keeps a removed row FILED UNDER THAT
-    TEXT answering (section 5) - pinned by name as today's behaviour.
+    TEXT answering (section 5) - pinned by name as today's behaviour, for a
+    row with an integer conId (the later order is for the row) and for the row
+    `mmr universe import` files (the later order is refused).
 
 Nothing here says a bare base currency should mean the stored pair, or that
 the service should go on answering with a row another process removed: those
@@ -63,8 +65,12 @@ def pair(base: str, quote: str) -> dict:
 
 USDJPY, GBPUSD = pair('USD', 'JPY'), pair('GBP', 'USD')
 AAPL_CALL = dict(AAPL_PUT, con_id=700011)
-# A row filed under the six-letter text itself: a CSV import can store one.
+# A row filed under the six-letter text itself, with an integer conId: only code that writes
+# definitions directly can store one ...
 SIX_LETTERS = dict(con_id=999001, symbol='EURGBP', exchange='IDEALPRO', primary='', currency='GBP', sec_type='CASH')
+# ... and the row `mmr universe import` files for the same line of a CSV: every field text, the
+# conId included (BUG-91), which the resolver never matches.
+SIX_LETTERS_CSV = 'symbol,secType,conId,exchange,primaryExchange,currency\nEURGBP,CASH,999001,IDEALPRO,,GBP\n'
 # What IB lists: every row that satisfies what a question states (the pairs one way round only).
 IB_ROWS = [BHP_ASX, BHP_ADR, ES_DEC, ES_MAR, ES_JUN, AAPL_PUT, AAPL_CALL, EURUSD, EURGBP, USDJPY, GBPUSD, AUDJPY]
 PAIR_QUOTES = [(EURUSD, 1.07), (EURGBP, 0.86), (USDJPY, 151.2), (GBPUSD, 1.25), (AUDJPY, 98.3)]
@@ -114,6 +120,16 @@ def quotes(world: World, sdk=None) -> list:
 def rows(orders) -> list:
     return [(o['conId'], o['exchange'], o['primaryExchange'], o['currency'], o['action'], o['quantity'], o['type'],
              o['limit'], o['stop'], o['tif'], o['owner']) for o in orders]
+
+
+def import_the_six_letter_row(world: World):
+    """`mmr universe import imported rows.csv`, as an operator types it: the row is filed under
+    `EURGBP` with the TEXT conId '999001'."""
+    csv_file = world.tmp_path / 'rows.csv'
+    csv_file.write_text(SIX_LETTERS_CSV)
+    typed(world, 'universe', 'import', 'imported', csv_file)
+    filed, = UniverseAccessor(world.db, LIBRARY).get('imported').security_definitions
+    assert (filed.symbol, filed.secType, filed.conId, filed.currency) == ('EURGBP', 'CASH', '999001', 'GBP')
 
 
 def a_world(tmp_path, monkeypatch, *, holdings, catalogue, quoted=(), gate=False) -> World:
@@ -417,6 +433,15 @@ NEWLY_REFUSED = {
         ('forex', 'quote', 'EUR', 'GBP', '--source', 'ib'), dict(portfolio=[EURGBP], imported=[SIX_LETTERS]),
         'No quote for EUR/GBP: EURGBP resolved to EURGBP.GBP (conId 999001)',
         ('sell', 'EUR', '--sectype', 'CASH', '--market', '--quantity', 20000)),
+    # the row `mmr universe import` files: its conId is text, so the resolver itself refuses it
+    'the pair, with the row a CSV import files under its six letters (snapshot)': (
+        ('forex', 'snapshot', 'EURGBP', '--source', 'ib'), 'import',
+        "No exact contract for 'EURGBP' with sec_type='CASH', exchange='', currency='GBP'",
+        ('close', '--conid', 12087807, '--yes')),
+    'the pair, with the row a CSV import files under its six letters (quote)': (
+        ('forex', 'quote', 'EUR', 'GBP', '--source', 'ib'), 'import',
+        "No exact contract for 'EURGBP' with sec_type='CASH', exchange='', currency='GBP'",
+        ('sell', 'EUR', '--sectype', 'CASH', '--market', '--quantity', 20000)),
 }
 
 
@@ -424,13 +449,18 @@ NEWLY_REFUSED = {
 @pytest.mark.parametrize('name', sorted(NEWLY_REFUSED))
 def test_an_exit_goes_out_right_after_a_quote_the_fix_newly_refuses(tmp_path, monkeypatch, name, gate):
     """The states in which the fix refuses where the old code answered (with another pair's
-    quote, or - with the six-letter row - with the right one by way of the base currency).
-    The refusal is a failed quote and nothing else: no order, no cancel. The exit of the held
-    pair typed right after it - spelled whole, by conId, or (today, BUG-71) as its base
-    currency - is placed, with the proposal gate on as well: it is a reduction."""
+    quote, or - with a row filed under the six letters - with the right one by way of the base
+    currency). The refusal is a failed quote and nothing else: no order, no cancel. The exit
+    of the held pair typed right after it - spelled whole, by conId, or (today, BUG-71) as its
+    base currency - is placed, with the proposal gate on as well: it is a reduction. (While a
+    row is filed under the six letters, the pair spelled whole is an order for that row, or -
+    the imported row - no order, on the tree before the fix as well: those two are exited by
+    conId or as the base.)"""
     quote, catalogue, refusal, exit_command = NEWLY_REFUSED[name]
-    world = a_world(tmp_path, monkeypatch, **fx(gate=gate, catalogue=catalogue))
+    world = a_world(tmp_path, monkeypatch, **fx(gate=gate, catalogue=None if catalogue == 'import' else catalogue))
     try:
+        if catalogue == 'import':
+            import_the_six_letter_row(world)
         refused = typed(world, *quote)
         assert refused['document'] == {} and refusal in refused['written'], refused
         assert refused['orders'] == [] and refused['cancels'] == []
@@ -554,5 +584,55 @@ def test_today_a_quote_keeps_a_removed_six_letter_row_answering_until_the_servic
         assert typed(world, 'close', '--conid', 12087807, '--quantity', 5000, '--yes')['success'] is True
         assert typed(world, *SELL_PAIR, '--quantity', 1000)['success'] is True
         assert rows(world.orders)[1:] == [(*EUR_GBP, 'SELL', 5000.0, *MARKET), (*EUR_GBP, 'SELL', 1000.0, *MARKET)]
+    finally:
+        world.close()
+
+
+@pytest.mark.parametrize('before_the_removal', ['nothing', 'a quote of the pair', 'an attempt to sell the pair'])
+def test_today_the_row_a_csv_import_files_keeps_the_spelled_exit_refused_after_it_is_removed(
+        tmp_path, monkeypatch, before_the_removal):
+    """TODAY's behaviour, pinned by name: the same sequence with the row `mmr universe import`
+    really files (a TEXT conId, BUG-91), where it ends in NO order instead of an order for the
+    row. While such a row is stored, `sell EURGBP --sectype CASH` is refused on either tree
+    ('No exact contract': the catalogue answers the text, the resolver never matches a conId
+    that is not an int). Another process removes the row:
+
+      * nothing typed before: the removal is seen, the pair is asked of IB, the holding is sold;
+      * an attempt to sell the pair typed before (refused): trader_service remembers the row,
+        and the sell is refused again - on the tree before the fix as well (BUG-96);
+      * a quote of the pair typed before (refused the same way): the same. THIS is what the fix
+        adds: before it a quote asked for `EUR`, was answered, and left nothing behind for
+        `EURGBP`, so the sell after the removal went out.
+
+    In all three `mmr close` places the exit, and the spelled sell is placed again once the
+    service has written a universe itself (or restarted). Decision 46 ends this; decision 28
+    (the catalogue stores IB-confirmed rows only) ends the row."""
+    world = a_world(tmp_path, monkeypatch, **fx())
+    sell = (*SELL_PAIR, '--quantity', 20000)
+    no_contract = "No exact contract for 'EURGBP'"
+    try:
+        import_the_six_letter_row(world)
+        if before_the_removal == 'a quote of the pair':
+            refused = typed(world, 'forex', 'snapshot', 'EURGBP', '--source', 'ib')
+            assert refused['document'] == {} and no_contract in refused['written']
+        elif before_the_removal == 'an attempt to sell the pair':
+            refused = typed(world, *sell)
+            assert refused['success'] is False and no_contract in refused['said']
+        another_process_removes(world, 'imported', 'EURGBP')
+        answer = typed(world, *sell)
+        if before_the_removal == 'nothing':
+            assert answer['success'] is True
+            assert rows(world.orders) == [(*EUR_GBP, 'SELL', 20000.0, *MARKET)]
+        else:
+            assert answer['success'] is False and no_contract in answer['said']
+            assert world.orders == []
+            # `mmr close` never asked the catalogue for the text ...
+            assert typed(world, 'close', '--conid', 12087807, '--quantity', 5000, '--yes')['success'] is True
+            # ... and the row stops answering when the service writes a universe itself
+            world.trader.universe_accessor.insert('portfolio', world.trader.universe_accessor.get('portfolio')
+                                                  .security_definitions[0])
+            assert typed(world, *SELL_PAIR, '--quantity', 1000)['success'] is True
+            assert rows(world.orders) == [(*EUR_GBP, 'SELL', 5000.0, *MARKET), (*EUR_GBP, 'SELL', 1000.0, *MARKET)]
+        assert world.broker.cancels == []
     finally:
         world.close()
