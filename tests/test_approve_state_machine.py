@@ -747,10 +747,17 @@ def test_a_request_the_client_gave_up_on_is_still_a_request_when_it_arrives(tmp_
     stays true under any repair of it: the request the approver timed out on
     is placed when the trader gets to it, whatever an operator did meanwhile
     (with ``require_proposal_approval`` off - the code default - the trader
-    consults no proposal), and the order is the one that was reviewed."""
-    answer, late, _row, at_broker, reviewed = _a_request_that_timed_out_arrives_after_an_operators_reject(
+    consults no proposal), and the order is the one that was reviewed.
+
+    What the operator's reject ANSWERED in between is not asked here: it is
+    the subject of the regression below. Today reject retires the claim and
+    answers True; a repair of BUG-36 refuses it - by raising, or by answering
+    False as reject does for a row it cannot reject - and this test is to
+    pass under each of those. (It asserted "True or a ValueError" for a
+    while, and a minimum age that answered False then failed two PASSING
+    tests beside the xfails it is meant to flip.)"""
+    _answer, late, _row, at_broker, reviewed = _a_request_that_timed_out_arrives_after_an_operators_reject(
         tmp_duckdb_path)
-    assert answer is True or isinstance(answer, ValueError)
     (order,) = at_broker
     assert late.is_success()
     assert (order['con_id'], order['action'], order['quantity']) == (BHP.con_id, 'BUY', 40.0)
@@ -800,10 +807,13 @@ def test_an_approval_of_a_proposal_written_hours_ago_places_its_order_whatever_a
     """The scenario of the regression below, as far as it is true today and
     stays true under any repair: the reject lands once, between the claim and
     the trader, and the order that was reviewed is placed - a proposal three
-    hours old is well inside its TTL."""
+    hours old is well inside its TTL.
+
+    What the reject answered is, again, the regression's subject and not this
+    test's: True today, a refusal - raised or returned - under a repair."""
     outcome, _row, at_broker, reviewed = _a_reject_during_the_approval_of_a_proposal_written_hours_ago(
         tmp_duckdb_path)
-    assert len(outcome) == 1 and (outcome[0] is True or isinstance(outcome[0], ValueError))
+    assert len(outcome) == 1, 'the reject lands once: it came back with an answer or with a refusal'
     (order,) = at_broker
     assert (order['con_id'], order['action'], order['quantity']) == (SHOP.con_id, 'SELL', 12.0)
     assert order['execution_spec'] == reviewed.to_dict() and order['execution_spec']['tif'] == 'GTD'
