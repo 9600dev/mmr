@@ -1361,6 +1361,78 @@ def test_the_kinds_of_thread_a_seal_holds_are_told_apart_by_what_a_seal_could_te
     assert f"name={_THE_SUPERVISOR!r}, daemon=True" in inspect.getsource(callback_worker.StrategyCallbackWorker.start)
 
 
+@pytest.mark.parametrize('by', HELD)
+@pytest.mark.parametrize('beside', BESIDE)
+@pytest.mark.parametrize('attempt', OWN)
+def test_a_stand_in_refuses_in_front_of_the_interpreters_own_function_at_every_attempt_and_in_a_seal_within_a_seal(
+        monkeypatch, attempt, beside, by):
+    """A seal within a seal is what a command is in when ``run_mmr`` runs it in a
+    sealed module: the autouse seal of the test, and ``run_mmr``'s own. And a
+    seal is not for its first attempt: a strict xfail tries, is refused, and
+    its test goes on. (A seal whose stand-ins, in front of the interpreter's
+    own function, refused the FIRST attempt of a seal and no later one passed
+    every test of this file.) The interpreter's own function under the name,
+    tried four times: inside the inner seal, by each kind of thread a seal
+    holds; again there, after an attempt on a route the interpreter announces;
+    when the inner seal is over and the outer one is not; and once more. Each
+    is refused by the stand-in of the name it was made through, nothing is
+    reached, the inner seal kept what was tried inside it and the outer one
+    kept everything."""
+    tried, action, _ = OWN[attempt]
+    box = _the_interpreters_own_under(monkeypatch, tried, beside)
+    with sealed() as outer:
+        with sealed() as inner:
+            first = HELD[by](lambda: _ends_in(action))
+            announced = _ends_in(lambda: _audited('subprocess.Popen'))
+            second = HELD[by](lambda: _ends_in(action))
+        third, fourth = _ends_in(action), HELD[by](lambda: _ends_in(action))
+    for ended in (first, announced, second, third, fourth):
+        assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+    assert box.reached == []
+    route = ROUTE_OF[tried]
+    assert [kept.split(': ')[0] for kept in inner] == [route, 'subprocess.Popen', route]
+    assert [kept.split(': ')[0] for kept in outer] == [route, 'subprocess.Popen', route, route, route]
+    assert harness._seals == [] and harness._stood_in == [] and box.now() == box.recorders
+
+
+@pytest.mark.parametrize('swallow', [False, True], ids=['the refusal propagates', 'the refusal is swallowed'])
+@pytest.mark.parametrize('attempt', OWN)
+def test_in_a_sealed_module_a_command_cannot_start_a_child_through_the_interpreters_own_function(
+        monkeypatch, attempt, swallow):
+    """The configuration of each of the fifteen sealed modules, put together by
+    hand: the autouse seal around the test (the fixture, driven as pytest
+    drives it), ``run_mmr``'s own seal inside it, and under the five names
+    nothing but the interpreter's own functions. A capability of the command
+    tries each of the five: the call raises - also when the code on the way
+    caught the refusal and reported success - nothing the interpreter's
+    function goes on to was reached, and the session ends at teardown with
+    the route in its reason."""
+    tried, action, _ = OWN[attempt]
+    box = _the_interpreters_own_under(monkeypatch, tried, "the interpreter's own under all five")
+
+    def capability(*args, **kwargs):
+        try:
+            action()
+        except BaseException:
+            if not swallow:
+                raise
+        return SuccessFail.success()
+
+    session = SimpleNamespace(shouldfail=False)
+    one_test = harness._one_sealed_test(SimpleNamespace(session=session))
+    try:
+        next(one_test)                                   # set up: the autouse seal
+        ended = _ends_in(lambda: run_mmr(['cancel-all'], RecordingSdk(cancel_all=capability)))
+        torn_down = _ends_in(lambda: next(one_test))     # torn down: the session ends
+    finally:
+        one_test.close()
+    assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+    assert f'{ROUTE_OF[tried]}: ' in str(ended) and box.reached == []
+    assert isinstance(torn_down, pytest.exit.Exception), f'the session was not ended: teardown ended in {torn_down!r}'
+    assert torn_down.returncode == 1 and f'{ROUTE_OF[tried]}: ' in torn_down.msg and session.shouldfail == torn_down.msg
+    assert harness._seals == [] and harness._stood_in == [] and box.now() == box.recorders
+
+
 @pytest.mark.parametrize('swallow', [False, True], ids=['the refusal propagates', 'the refusal is swallowed'])
 @pytest.mark.parametrize('method', ['spawn', 'forkserver'])
 def test_a_command_run_in_process_that_starts_a_multiprocessing_child_fails_whoever_catches_what(
