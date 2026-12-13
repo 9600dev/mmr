@@ -261,6 +261,63 @@ class TestCloseSendsTheReducingOrder:
         assert rpc.changes() == []
         assert json.loads(capsys.readouterr().out)['success'] is False
 
+    # A conId that no open position carries, typed beside a ticker that one does. The book holds AMD
+    # (long 11, conId 4391), SHOP (short 40, 100003) and the AMD call (700001).
+    NOT_HELD_BESIDE_A_TICKER = [
+        # (i) a number that is no instrument at all: one off AMD's own conId
+        'close AMD --conid 4392 --yes',
+        'close SHOP --conid 4392 --yes',                    # beside a SHORT: falling back to the ticker would buy
+        'close AMD --conid 4392 --quantity 5 --yes',
+        'close NOSUCH --conid 4392 --yes',                  # and beside a ticker nobody holds
+        # (ii) a real listing that is not held
+        'close AMD --conid 4036812 --yes',                  # BHP on the ASX
+        'close SHOP --conid 27270915 --yes',                # Toyota
+        'close SHOP --conid 4165466 --quantity 4 --yes',    # the BHP ADR
+        'close amd --conid 4036812 --yes',                  # typed in lower case
+        'c AMD --conid 4036812 -y',                         # the alias
+    ]
+
+    @pytest.mark.parametrize('repl', [False, True], ids=['one-shot', 'in the repl, after portfolio'])
+    @pytest.mark.parametrize('argv', NOT_HELD_BESIDE_A_TICKER)
+    def test_a_conid_no_open_position_carries_closes_nothing_whatever_ticker_is_beside_it(self, argv, repl, capsys):
+        """`close AMD --conid 4036812`: AMD is held, 4036812 is not (it is BHP
+        on the ASX). The conId is the name - `close AMD --conid 100003`
+        closes SHOP, below - so a conId that names nothing closes nothing. It
+        does not fall back to the ticker typed beside it: that is an order
+        for a position the conId did not name (register G54).
+
+        Until the third review the only unheld conIds tried at the command
+        line had no ticker beside them, and a handler with that fallback
+        passed every test: `close AMD --conid 4036812 --yes` sold the 11 AMD.
+
+        What is asserted of the reply is that it is the handler's refusal
+        for a name that found no position - not an order that got further
+        and failed (a handler that keeps the conId and takes the size from
+        the ticker's row is answered "Could not resolve conId 4392" by the
+        SDK, and for a real listing places an order in an instrument that
+        is not held at all)."""
+        mmr, rpc = sdk_over(_book())
+        if repl:
+            run_cli(mmr, ['portfolio'], interactive=True)       # the SDK has read the book and cached its contracts
+            capsys.readouterr()
+
+        run_cli(mmr, argv.split(), interactive=repl)
+
+        assert rpc.changes() == []
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is False and 'nothing to close' in reply['message']
+
+    def test_control_the_tickers_beside_those_conids_are_open_positions(self):
+        """The test above fails for the conId, not because nothing was there
+        to fall back to: each ticker, without the conId, is closed."""
+        for argv, expected in (('close AMD --yes', ('SELL', 11.0, AMD.con_id)),
+                               ('close SHOP --yes', ('BUY', 40.0, SHOP.con_id)),
+                               ('close amd --quantity 5 --yes', ('SELL', 5.0, AMD.con_id))):
+            mmr, rpc = sdk_over(_book())
+            run_cli(mmr, argv.split())
+            order = _order(rpc)
+            assert (order['action'], order['quantity'], order.con_id) == expected
+
     @pytest.mark.parametrize('flat', [0.0, -0.0])
     def test_a_flat_position_is_not_closed(self, flat, capsys):
         desk = _book()
@@ -940,6 +997,30 @@ class TestCloseOfAPositionOnlyThePositionsReadLists:
         assert rpc.changes() == []
         assert json.loads(capsys.readouterr().out)['success'] is False
 
+    @pytest.mark.parametrize('argv', [
+        'close SHOP --conid 4392 --yes',            # SHOP is short 40, and only the positions read lists it;
+        'close SHOP --conid 100004 --yes',          #   4392 and 100004 are no instruments (one off AMD's, SHOP's)
+        'close SHOP --conid 4036812 --yes',         # a real listing that is not held
+        'close shop --conid 4165466 --quantity 4 --yes',
+        'close 7203 --conid 4392 --yes',            # Toyota: long 300, only in the positions read, a ticker of digits
+        'close AMD --conid 4392 --yes',             # AMD is the one position the summary lists
+        'close AMD --conid 700001 --yes',           # a real listing of the SAME name - the call - and it is not held
+    ])
+    def test_a_conid_neither_read_lists_closes_nothing_whatever_ticker_is_beside_it(self, argv, capsys):
+        """The second read is a second place to look for the conId that was
+        typed. It is not a place to look for the ticker instead - whichever
+        of the two reads lists that ticker. (With that fallback through the
+        positions read `close SHOP --conid 4392 --yes` bought 40 SHOP and
+        every test passed: the only unheld conId tried on this book had no
+        ticker beside it.)"""
+        mmr, rpc = sdk_over(_half_reported_book())
+
+        run_cli(mmr, argv.split())
+
+        assert rpc.changes() == []
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is False and 'nothing to close' in reply['message']
+
     # -- one ticker, two listings, neither valued yet ---------------------------
 
     @staticmethod
@@ -1524,6 +1605,22 @@ class TestTheCloseHandlerItself:
         assert sdk.closes == []
         assert 'nothing to close' in json.loads(capsys.readouterr().out)['message']
 
+    @pytest.mark.parametrize('argv', [
+        'close AMD --conid 999 --yes',                  # a ticker with one row, a conId with none
+        'close SHOP --conid 4392 --quantity 4 --yes',
+        'close FLAT --conid 999 --yes',
+        'close --conid 999 --yes',
+    ])
+    def test_a_conid_no_row_carries_never_reaches_the_sdk(self, argv, capsys):
+        """Whatever ticker is typed beside it. Behind the real SDK a handler
+        that takes the size from the ticker's row and hands the typed conId
+        on is hidden for a conId that names no instrument (the SDK cannot
+        resolve it and nothing is sent); here the hand-over itself is read."""
+        sdk = self._Sdk(self.ROWS)
+        run_cli(sdk, argv.split())
+        assert sdk.closes == []
+        assert 'nothing to close' in json.loads(capsys.readouterr().out)['message']
+
 
 class TestTheCloseHandlerOnItsSecondRead:
     """The same decisions when the row comes from the positions read. Behind the
@@ -1577,6 +1674,21 @@ class TestTheCloseHandlerOnItsSecondRead:
     def test_a_flat_row_never_reaches_the_sdk(self, capsys):
         sdk = self._Sdk(self.SUMMARY, self.POSITIONS)
         run_cli(sdk, 'close FLAT --quantity 5 --yes'.split())
+        assert sdk.closes == []
+        assert 'nothing to close' in json.loads(capsys.readouterr().out)['message']
+
+    @pytest.mark.parametrize('summary', [SUMMARY, []], ids=['a summary without the row', 'an empty summary'])
+    @pytest.mark.parametrize('argv', [
+        'close SHOP --conid 999 --yes',                 # SHOP: one row, in the positions read alone
+        'close SHOP --conid 100004 --quantity 4 --yes',
+        'close AMD --conid 999 --yes',                  # AMD: a row in both reads (in one, under the empty summary)
+        'close --conid 999 --yes',
+    ])
+    def test_a_conid_neither_read_has_never_reaches_the_sdk(self, argv, summary, capsys):
+        """The second read is asked for the conId as well, not for the ticker
+        in its place."""
+        sdk = self._Sdk(summary, self.POSITIONS)
+        run_cli(sdk, argv.split())
         assert sdk.closes == []
         assert 'nothing to close' in json.loads(capsys.readouterr().out)['message']
 
@@ -1703,6 +1815,20 @@ class TestWhatIsAnsweredAtThePrompt:
         mmr, rpc = sdk_over(_book())
         run_cli(mmr, 'close SHOP --yes'.split(), json_mode=False)
         assert prompts == [] and _order(rpc)['quantity'] == 40.0
+
+    @pytest.mark.parametrize('argv', ['close AMD --conid 4392', 'close SHOP --conid 4036812 --quantity 4',
+                                      'close --conid 4392'])
+    def test_nothing_is_asked_about_a_conid_no_open_position_carries(self, argv, terminal, capsys):
+        """There is nothing to say yes to. (A handler that falls back to the
+        ticker typed beside the conId asks "Close AMD (11 shares) at market?"
+        - and a `y` then sells a position the conId did not name.)"""
+        prompts = terminal()                                # no answer is ready: a question fails the test
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, argv.split(), json_mode=False)
+
+        assert prompts == [] and rpc.changes() == []
+        assert 'nothing to close' in capsys.readouterr().out
 
     def test_nothing_is_asked_and_nothing_is_closed_in_json_mode(self, terminal, capsys):
         """A caller that asked for JSON is a program: a prompt would block it.

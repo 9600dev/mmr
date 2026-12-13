@@ -30,6 +30,7 @@ import pytest
 
 from command_harness import (AMD, AMD_CALL, AMD_CFD, BHP_ADR, BHP_ASX, LISTINGS, SHOP, Desk, Holding,
                              no_role_and_no_key, run_cli, sdk_over)
+from command_harness import TOYOTA
 from trader.sdk import MMR
 
 BUG_33 = ('BUG-33: protect, buy and sell take the symbol-keyed contract cache (or the first matching '
@@ -59,6 +60,8 @@ def _book(first=BHP_ASX, top=BHP_ASX):
 
 
 both_orders = pytest.mark.parametrize('first', [BHP_ASX, BHP_ADR], ids=['asx-reported-first', 'adr-reported-first'])
+# One BHP listing is a position and the other is not: the ids of the two ways round.
+ONE_BHP_LISTING = ['the adr is held, the asx listing is named', 'the asx listing is held, the adr is named']
 
 
 def _attempt(command):
@@ -137,6 +140,75 @@ class TestSdkClose:
         mmr, rpc = sdk_over(_book())
         refused = mmr.close_position('BHP', con_id=AMD.con_id + 1)
         assert not refused.is_success() and rpc.changes() == []
+        # ... and for THAT reason. BHP is two positions in this book, so an SDK that falls back to the ticker
+        # when the conId is not held is refused here as well - for the ambiguity (third review).
+        assert 'No position for' in refused.error and str(AMD.con_id + 1) in refused.error
+
+    # A conId that no open position carries, beside a ticker that exactly one does. In this book AMD is
+    # long 11 and SHOP is short 40; Toyota and the AMD call are instruments of the catalogue that are not held.
+    NOT_HELD = [
+        ('AMD', AMD.con_id + 1, 'no such instrument: one off the conId of AMD itself'),
+        ('SHOP', AMD.con_id + 1, 'the same, beside a short: a fallback to the ticker would BUY'),
+        ('SHOP', SHOP.con_id * 10, 'no such instrument: a digit too many'),
+        ('AMD', TOYOTA.con_id, 'a real listing that is not held'),
+        ('SHOP', TOYOTA.con_id, 'the same, beside the short'),
+        ('AMD', AMD_CALL.con_id, 'a real listing of the same NAME, the call on AMD, that is not held'),
+    ]
+
+    @pytest.mark.parametrize('requested', [None, 5, -5], ids=['all of it', 'five', 'minus five'])
+    @pytest.mark.parametrize('warm', [False, True], ids=['fresh-sdk', 'after-portfolio'])
+    @pytest.mark.parametrize(('ticker', 'con_id'), [case[:2] for case in NOT_HELD], ids=[case[2] for case in NOT_HELD])
+    def test_a_conid_that_is_not_held_closes_nothing_beside_a_ticker_that_is_held_once(
+            self, ticker, con_id, warm, requested):
+        """The conId is the name (the comment in ``MMR.close_position``: "The
+        contract must be the one for THIS position"). When no position carries
+        it, the ticker passed beside it is not a second name to try: closing
+        that position is an order for a conId the caller did not name.
+
+        The test above could not tell: its ticker is BHP, which is refused
+        whichever way it is looked up. With a fallback to the ticker in the
+        SDK every test passed in most runs (in the others one property of
+        the spec happened on it), ``close_position('AMD', con_id=4392)`` sold
+        the 11 AMD and ``close_position('SHOP', con_id=<an instrument that
+        is not held>)`` bought 40 SHOP (third review).
+
+        The refusal is the one about the conId. That is asserted, because a
+        fallback that keeps the conId for the CONTRACT and takes the ticker's
+        row for the size sends nothing either when the number is no
+        instrument - it fails to resolve it - and for a real listing places
+        an order in an instrument that is not held at all."""
+        mmr, rpc = sdk_over(_book())
+        if warm:
+            mmr.portfolio()
+
+        refused = mmr.close_position(ticker, quantity=requested, con_id=con_id)
+
+        assert rpc.changes() == []
+        assert not refused.is_success()
+        assert 'No position for' in refused.error and str(con_id) in refused.error
+
+    @pytest.mark.parametrize('warm', [False, True], ids=['fresh-sdk', 'after-portfolio'])
+    @pytest.mark.parametrize(('held', 'named'), [(BHP_ADR, BHP_ASX), (BHP_ASX, BHP_ADR)], ids=ONE_BHP_LISTING)
+    def test_the_other_listing_of_a_ticker_that_is_held_once_is_not_closed_in_its_place(self, held, named, warm):
+        """The slip this file is about, with one listing gone: BHP is ONE
+        position here, and the caller names the conId of the listing that is
+        not held. The ticker and the conId agree on the name, which is what
+        makes a fallback to the ticker look harmless - and it closes the
+        listing the caller did not name."""
+        desk = _book()
+        desk.holdings = [holding for holding in desk.holdings if holding.listing is not named]
+        mmr, rpc = sdk_over(desk)
+        if warm:
+            mmr.portfolio()
+
+        refused = mmr.close_position('BHP', con_id=named.con_id)
+
+        assert rpc.changes() == []
+        assert not refused.is_success()
+        assert 'No position for' in refused.error and str(named.con_id) in refused.error
+
+        closed = mmr.close_position('BHP', con_id=held.con_id)     # control: the listing that is held, by ITS conId
+        assert closed.is_success() and rpc.only('place_order_simple').con_id == held.con_id
 
     def test_a_ticker_held_once_is_closed_by_name(self):
         """The refusal is about ambiguity, not about BHP's neighbours."""
@@ -188,6 +260,49 @@ class TestCliClose:
         order = rpc.only('place_order_simple')
         assert (order.con_id, order['quantity'], order['action']) == (con_id, quantity, 'SELL')
         assert rpc.orders() == [order]
+
+    @both_orders
+    @pytest.mark.parametrize('argv', [
+        f'close AMD --conid {AMD.con_id + 1} --yes',            # no such instrument, beside a ticker held once
+        f'close SHOP --conid {AMD.con_id + 1} --quantity 5 --yes',
+        f'close AMD --conid {TOYOTA.con_id} --yes',             # a real listing that is not held
+        f'close SHOP --conid {AMD_CALL.con_id} --yes',
+        f'close BHP --conid {AMD.con_id + 1} --yes',            # beside the ticker that is two positions
+        f'close BHP --conid {TOYOTA.con_id} --yes',
+    ])
+    def test_a_conid_that_is_not_held_closes_nothing_whatever_ticker_is_beside_it(self, first, argv, capsys):
+        """`close AMD --conid <not held>` does not close AMD, and `close BHP
+        --conid <not held>` is not the ambiguity either: the conId was looked
+        up, found no position, and that is the whole answer."""
+        mmr, rpc = sdk_over(_book(first))
+
+        run_cli(mmr, argv.split())
+
+        assert rpc.changes() == []
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is False and 'nothing to close' in reply['message']
+        assert 'more than one open position' not in reply['message']
+
+    @pytest.mark.parametrize(('held', 'named'), [(BHP_ADR, BHP_ASX), (BHP_ASX, BHP_ADR)], ids=ONE_BHP_LISTING)
+    @pytest.mark.parametrize('typed', ['close BHP --conid {} --yes', 'close --conid {} --yes',
+                                       'close bhp --conid {} --quantity 7 --yes'])
+    def test_the_other_listing_of_a_ticker_that_is_held_once_is_not_closed_in_its_place(
+            self, typed, held, named, capsys):
+        """One BHP listing is held and the conId typed is the other one's. The
+        ticker beside it is right and the conId is not held: nothing is sent.
+        (The held listing by its own conId is closed: the control.)"""
+        desk = _book()
+        desk.holdings = [holding for holding in desk.holdings if holding.listing is not named]
+        mmr, rpc = sdk_over(desk)
+
+        run_cli(mmr, typed.format(named.con_id).split())
+
+        assert rpc.changes() == []
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is False and 'nothing to close' in reply['message']
+
+        run_cli(mmr, f'close BHP --conid {held.con_id} --yes'.split())
+        assert rpc.only('place_order_simple').con_id == held.con_id
 
     @both_orders
     def test_close_all_closes_each_listing_under_its_own_conid(self, first):
