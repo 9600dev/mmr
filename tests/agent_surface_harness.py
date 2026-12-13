@@ -1570,6 +1570,60 @@ ANSWERS = {
 }
 
 
+# --------------------------------------------------------------------------- what the far side answers a cancel-all with
+
+# The cancel-all of a liquidation was answered, in the tests, with the kinds an
+# ORDER is answered with, and by the account fake with ``success(obj=[])`` -
+# never with what trader_service answers when there WERE working orders (and a
+# liquidation of positions that have stops finds some): a success that carries
+# their ids. A handler that asked for the cancel-all again when the first
+# answer named orders - "until nothing is left" - passed every test.
+#
+# What it is answered with is not written down here either: it is what the
+# service's own ``Trader.cancel_all`` answers over a book of working orders.
+
+class WorkingOrders:
+    """trader_service's working orders, as its cancel-all finds them.
+    :meth:`cancel_all` is the real ``Trader.cancel_all`` over this book: a
+    success that carries the ids of what it cancelled, or - when an order could
+    not be cancelled - its own failure, which names those.
+
+    The book is kept. An order that was cancelled is gone when the cancel-all
+    is asked for AGAIN, and one that was ``in_the_way`` (not cancellable) is so
+    once: a caller that asks "until nothing is left", or "until it works", is
+    answered differently the second time and stops - having asked twice."""
+
+    def __init__(self, *order_ids: int, in_the_way=()):
+        self.working = list(order_ids)
+        self.in_the_way = set(in_the_way)
+        self.asked = 0
+
+    def _cancel(self, order_id: int):
+        if order_id in self.in_the_way:
+            self.in_the_way.discard(order_id)
+            return None                                  # what Trader.cancel_order answers for one it could not cancel
+        self.working.remove(order_id)
+        return SimpleNamespace(order=SimpleNamespace(orderId=order_id))
+
+    def cancel_all(self) -> SuccessFail:
+        from trader.trading.trading_runtime import Trader
+        self.asked += 1
+        service = SimpleNamespace(book=SimpleNamespace(get_orders=lambda: dict.fromkeys(list(self.working))),
+                                  cancel_order=self._cancel)
+        return Trader.cancel_all(service)
+
+
+# The kinds of answer trader_service has for a cancel-all, each a new book of
+# working orders whose ``cancel_all`` a test hands the account fake.
+CANCEL_ALL_ANSWERS = {
+    'nothing was working': lambda: WorkingOrders().cancel_all,
+    'the orders it cancelled, by their ids': lambda: WorkingOrders(1088, 1090).cancel_all,
+    'the one order it cancelled': lambda: WorkingOrders(1090).cancel_all,
+    'one it could not cancel, named in its own words': lambda: WorkingOrders(1088, 1090, in_the_way={1090}).cancel_all,
+    'none of them could be cancelled': lambda: WorkingOrders(1088, 1090, in_the_way={1088, 1090}).cancel_all,
+}
+
+
 @dataclass(frozen=True)
 class OrderRequest:
     """One request as it reached trader_service's direct order entry, in the words
