@@ -5,7 +5,11 @@
     the set it declared - its integer ``conids`` and the members of its
     ``universe`` - with that instrument's own bars, each completed bar exactly
     once, and the ``SignalWork`` the executor is handed carries that conId and
-    the deployment's name. A strategy that is not running is handed nothing.
+    the deployment's name. A strategy that is not enabled - never enabled,
+    disabled, failed, or retired by an edit of the file - is handed nothing,
+    from the moment it stops being enabled. One that was enabled and is
+    waiting for its history is handed its bars as a running one is, and
+    nothing of its reaches the executor as a running strategy's.
 
 The harm is an order on the wrong instrument (H6). Nothing downstream checks the
 conId of a signal against the deployment unless a manifest declares
@@ -29,6 +33,19 @@ and a quoted conId in the configuration is looked up as a TICKER. Both wait for
 a decision. (A repair was built in the 2026-12 remediation and taken out again:
 the wrong subscription is also what asks for a feed that time exits depend on
 today. tests/test_runtime_conid_exits.py states those exits.)
+
+"Not enabled" is said with care. The last sentence of the property used to read
+"a strategy that is not running is handed nothing", and that is not what the
+runtime does: a strategy whose own ``enable()`` answered WAITING_HISTORICAL_DATA
+is not RUNNING, and it is handed every bar (``on_ticker_next`` names that state
+beside RUNNING; ``_note_dropped_buy`` says what becomes of its BUYs). That is
+what keeps its SELL - an exit - being computed while it waits. Nor was the
+sentence tested: of the six states a strategy can be in, a tick found one in two
+(RUNNING, and INSTALLED - never enabled), so the check on the state could be
+widened to every state but INSTALLED, or narrowed to RUNNING alone, and nothing
+failed. The last section of this file ("In whatever state") puts a strategy in
+each state by the instruction or the failure that leads there, and says what
+each is handed.
 """
 import dataclasses
 import os
@@ -43,6 +60,7 @@ import pandas as pd
 import pytest
 import yaml
 from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import event
 from ib_async import Contract, Ticker
 
 import trader.strategy.callback_worker as callback_worker_module
@@ -50,6 +68,7 @@ from trader.data.data_access import SecurityDefinition
 from trader.data.duckdb_store import DuckDBConnection
 from trader.data.universe import Universe, UniverseAccessor
 from trader.strategy.callback_worker import CallbackResult
+from trader.strategy.callback_worker import CallbackFailure
 from trader.strategy.strategy_runtime import StrategyRuntime
 from trader.trading.strategy import Signal, StrategyState
 from trader.objects import Action
@@ -518,3 +537,491 @@ class TestASignalThatNamesAnotherInstrument:
         for minute in range(2):
             _tick(runtime, 11, OPEN + pd.Timedelta(minutes=minute, seconds=5), 1000 + minute)
         assert [(work.strategy_name, work.conid) for work in runtime.handed] == [('a', 11)]
+
+
+# ---------------------------------------------------------------------------
+# In whatever state.
+# ---------------------------------------------------------------------------
+#
+# Every strategy above is in one of two states when a tick arrives: RUNNING, or
+# INSTALLED because nobody enabled it. The rule can be wrong in two directions,
+# and no test noticed either:
+#
+# * bars handed to a strategy that is no longer enabled - one the operator
+#   disabled, one whose code failed, a deployment that an edit of the file
+#   retired. Its code goes on running, and what it answers is published and
+#   handed to the executor in the name of a strategy that was stopped;
+# * no bars handed to a strategy that was enabled and is waiting for its
+#   history. Its SELL is then never computed.
+#
+# Below, each state is reached the way the service reaches it: by
+# ``enable_strategy`` and ``disable_strategy``, by an edit of the file, by the
+# strategy's own ``enable()`` answering "waiting for my history", by its own
+# code raising, by its child process dying. Only the last test sets the state by
+# hand: every state there is, NOT_INSTALLED included, which no instruction
+# leads to.
+
+_IN_ANY_STATE = '''
+from trader.trading.strategy import Strategy, Signal, StrategyState
+from trader.objects import Action
+
+class InAnyState(Strategy):
+    """Answers every bar it is shown, and says which bar that was and which
+    prices it saw. Its deployment can tell it to answer enable() with "waiting
+    for my history" - as strategies/smi_crossover.py does while bars are
+    missing - and to sell instead of buy; REVISION is there to be edited.
+    ``fails_next`` is set from outside: its next callback raises, once."""
+    WAITS = False
+    SELLS = False
+    REVISION = 0
+
+    def __init__(self):
+        super().__init__()
+        self.fails_next = False
+
+    def enable(self):
+        self.state = StrategyState.WAITING_HISTORICAL_DATA if self.WAITS else StrategyState.RUNNING
+        return self.state
+
+    def on_prices(self, prices):
+        if self.fails_next:
+            self.fails_next = False
+            raise RuntimeError('raised by the strategy on this bar')
+        return Signal(self.name, Action.SELL if self.SELLS else Action.BUY, 0.6, 0.4,
+                      metadata={'bar': prices.index[-1].isoformat(),
+                                'closes': sorted({float(value) for value in prices['close']})})
+'''
+
+
+class ChildOfAStrategyInAnyState(RecordingChild):
+    """The child process of an ``InAnyState`` strategy. Like the real child it
+    answers its start with the state its strategy's own ``enable()`` left it in,
+    and it keeps the callback through which the runtime hears that it died."""
+    seen = []
+
+    def __init__(self, *, context, initial_state, on_fatal=None, **_):
+        super().__init__(context=context, initial_state=initial_state)
+        self.on_fatal, self.generation = on_fatal, str(context.deployment_generation)
+        self.sells = bool(context.params.get('SELLS'))
+        if int(initial_state) == int(StrategyState.RUNNING) and context.params.get('WAITS'):
+            self._ready['state'] = int(StrategyState.WAITING_HISTORICAL_DATA)
+
+    def submit(self, conid, frame, bar_ts, generation, on_result, on_error, max_pending=None):
+        type(self).seen.append((self.name, conid, bar_ts, sorted({float(value) for value in frame['close']})))
+        on_result(CallbackResult(conid, bar_ts, generation,
+                                 Signal(self.name, Action.SELL if self.sells else Action.BUY, 0.6, 0.4)))
+        return True
+
+    def dies(self):
+        """The process exits between two bars; this is what its supervisor reports."""
+        self.on_fatal(CallbackFailure(None, None, self.generation, 'CallbackWorkerError',
+                                      'strategy process exited while idle'))
+
+
+def _service_in_any_state(directory, isolated):
+    runtime = _service(directory, TraderService(), isolated=isolated)
+    (Path(directory) / 'strategies' / 'in_any_state.py').write_text(_IN_ANY_STATE)
+    return runtime
+
+
+def _entry_in_any_state(name, conids, universe=None, waits=False, sells=False, revision=0):
+    entry = _entry(name, conids, universe)
+    entry.update(module='in_any_state.py', class_name='InAnyState',
+                 params={'WAITS': waits, 'SELLS': sells, 'REVISION': revision})
+    return entry
+
+
+def _fails(runtime, strategy, isolated):
+    """The strategy's code fails. With a child process, the process dies between
+    two bars and the runtime is told at once; in-process, the strategy raises on
+    the next bar it is shown."""
+    if isolated:
+        runtime._callback_workers[strategy.name].dies()
+    else:
+        strategy.fails_next = True
+
+
+def _bars_shown(runtime, isolated):
+    """(strategy, instrument, bar, the prices in the frame) for every bar a
+    strategy's code was shown and answered: what the child process was asked to
+    compute, or what the in-process strategy says it saw."""
+    if isolated:
+        return [(name, conid, pd.Timestamp(bar).tz_convert('UTC'), closes)
+                for name, conid, bar, closes in ChildOfAStrategyInAnyState.seen]
+    return [(call.args[1].source_name, call.args[1].conid,
+             pd.Timestamp(call.args[1].metadata['bar']).tz_convert('UTC'), call.args[1].metadata['closes'])
+            for call in runtime.zmq_messagebus_client.write.call_args_list]
+
+
+class Market:
+    """Ticks into a runtime, and the model's account of which bars they completed."""
+
+    def __init__(self, runtime):
+        self.runtime, self.clock = runtime, OPEN
+        self.volume, self.ticks = dict.fromkeys(CONIDS, 1000), {conid: [] for conid in CONIDS}
+
+    def trades(self, steps):
+        for conid, seconds in steps:
+            self.clock += pd.Timedelta(seconds=seconds)
+            self.volume[conid] += 5
+            self.ticks[conid].append(self.clock)
+            _tick(self.runtime, conid, self.clock, self.volume[conid])
+
+    def completed(self):
+        """Per instrument: every bar that a LATER tick of the same instrument completed."""
+        return {conid: sorted({stamp.floor('min') for stamp in stamps} - {stamps[-1].floor('min')}) if stamps else []
+                for conid, stamps in self.ticks.items()}
+
+
+# What becomes of a deployment in the course of one example. Half-way through
+# the ticks something happens to it, or nothing does:
+#
+# * 'never enabled', 'running', 'waiting for its history' are in one state from
+#   the first tick to the last;
+# * 'disabled and enabled again' and 'edited' are enabled before and after: the
+#   operator toggles the first, and an edit of the second's entry retires the
+#   deployment and loads its replacement under the same name. Neither loses a
+#   bar, and neither is shown one twice;
+# * 'disabled', 'failed' and 'removed from the file' are enabled, trade, and
+#   are stopped.
+#
+# Every example has one deployment of EACH fate, named for it: a wrong runtime
+# shows under one or two of these fates only, and an example that happens not
+# to deal that fate says nothing.
+NAMED_FOR_ITS_FATE = {
+    'idle': 'never enabled', 'runs': 'running', 'waits': 'waiting for its history',
+    'toggled': 'disabled and enabled again', 'edited': 'edited',
+    'disabled': 'disabled', 'failed': 'failed', 'removed': 'removed from the file',
+}
+ENABLED_THROUGHOUT = ('running', 'waiting for its history', 'disabled and enabled again', 'edited')
+STOPPED_HALF_WAY = ('disabled', 'failed', 'removed from the file')
+# The state of the deployment that was there at the first tick, at the last.
+IN_THE_END = {
+    'never enabled': StrategyState.INSTALLED, 'running': StrategyState.RUNNING,
+    'waiting for its history': StrategyState.WAITING_HISTORICAL_DATA,
+    'disabled and enabled again': StrategyState.RUNNING, 'edited': StrategyState.DISABLED,
+    'disabled': StrategyState.DISABLED, 'failed': StrategyState.ERROR,
+    'removed from the file': StrategyState.DISABLED,
+}
+
+# Every deployment here declares at least one instrument, and the market always
+# trades on after the half-way point, a tick every minute or so: a fate says
+# nothing about a strategy that watches nothing, or after whose stop no bar
+# completes. (``before`` may be empty: the state is then the one the very first
+# tick finds.) The two variants of the runtime are two tests and not a coin
+# tossed per example, for the reason the fates are all dealt every time: most of
+# these fates show a wrong runtime in one variant only. With
+# --hypothesis-show-statistics the events say how often each fate was really met.
+_WHAT_IT_DECLARES = st.fixed_dictionaries({
+    'conids': st.lists(st.sampled_from(CONIDS), unique=True, min_size=1, max_size=3),
+    'universe': st.sampled_from([None, None, 'left', 'right']),
+    'sells': st.booleans(),
+})
+_A_TICK = st.tuples(st.sampled_from(CONIDS), st.integers(min_value=1, max_value=90))
+
+
+# Twenty examples of a real runtime with eight deployments and up to forty ticks
+# each: a few seconds on a quiet machine, and no business of the suite's default
+# per-test budget (60 s) on a loaded one. The budget here also has to cover what
+# Hypothesis does when the property FAILS: it shrinks the example for up to five
+# minutes before it reports it, and a test that is killed meanwhile is reported
+# as a timeout, with no example and none of the messages below.
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize('isolated', [False, True], ids=['in-process', 'child-process'])
+@settings(max_examples=20, deadline=None, suppress_health_check=list(HealthCheck))
+@given(declares=st.fixed_dictionaries({name: _WHAT_IT_DECLARES for name in NAMED_FOR_ITS_FATE}),
+       before=st.lists(_A_TICK, max_size=16), after=st.lists(_A_TICK, min_size=12, max_size=24))
+def test_a_strategy_is_handed_its_bars_while_it_is_enabled_and_none_once_it_is_not(
+        isolated, declares, before, after):
+    deployments = {name: dict(declares[name], fate=fate) for name, fate in NAMED_FOR_ITS_FATE.items()}
+    directory = tempfile.mkdtemp(prefix='wp13-states-')
+    ChildOfAStrategyInAnyState.seen = []
+    installed = callback_worker_module.StrategyCallbackWorker
+    callback_worker_module.StrategyCallbackWorker = ChildOfAStrategyInAnyState
+    try:
+        runtime = _service_in_any_state(directory, isolated)
+        entries = {name: _entry_in_any_state(name, d['conids'], d['universe'], sells=d['sells'],
+                                             waits=d['fate'] == 'waiting for its history')
+                   for name, d in deployments.items()}
+        _configure(runtime, list(entries.values()))
+        declared = {name: set(d['conids']) | set(UNIVERSES.get(d['universe'], ())) for name, d in deployments.items()}
+        deployed = {name: runtime.get_strategy(name) for name in deployments}
+        for name, d in deployments.items():
+            if d['fate'] != 'never enabled':
+                assert runtime.enable_strategy(name) == (
+                    StrategyState.WAITING_HISTORICAL_DATA if d['fate'] == 'waiting for its history'
+                    else StrategyState.RUNNING)
+
+        market = Market(runtime)
+        market.trades(before)
+        completed_before = market.completed()
+
+        # Half-way: the instruction, the edit or the failure of each deployment's fate.
+        file_changed = False
+        for name, d in deployments.items():
+            if d['fate'] in ('disabled', 'disabled and enabled again'):
+                assert runtime.disable_strategy(name) == StrategyState.DISABLED
+            if d['fate'] == 'disabled and enabled again':
+                assert runtime.enable_strategy(name) == StrategyState.RUNNING
+            elif d['fate'] == 'failed':
+                _fails(runtime, deployed[name], isolated)
+            elif d['fate'] == 'edited':
+                entries[name] = _entry_in_any_state(name, d['conids'], d['universe'], sells=d['sells'], revision=1)
+                file_changed = True
+            elif d['fate'] == 'removed from the file':
+                del entries[name]
+                file_changed = True
+        if file_changed:
+            _configure(runtime, list(entries.values()))
+
+        market.trades(after)
+        completed = market.completed()
+
+        # The model. A bar of an instrument is shown, once, to every strategy
+        # that declared the instrument and was enabled - running, or waiting
+        # for its history - when the tick that completed the bar arrived: to
+        # the last tick for a strategy that stayed enabled, up to the
+        # instruction for one that was stopped half-way, never for one that
+        # nobody enabled.
+        def bars_of(name):
+            fate = deployments[name]['fate']
+            while_enabled = (completed if fate in ENABLED_THROUGHOUT
+                             else completed_before if fate in STOPPED_HALF_WAY else {})
+            return Counter((name, conid, bar) for conid in declared[name] for bar in while_enabled.get(conid, []))
+
+        expected = sum((bars_of(name) for name in deployments), Counter())
+
+        # What this example can tell (for --hypothesis-show-statistics): the
+        # rule is only tested where a bar of a declared instrument completed
+        # while the strategy was in the state in question.
+        for name, d in deployments.items():
+            if any(completed[conid] != completed_before[conid] for conid in declared[name]):
+                event(f'a bar completed on an instrument of a strategy that was by then: {d["fate"]}')
+
+        shown = _bars_shown(runtime, isolated)
+        for name, conid, _, closes in shown:
+            assert conid in declared[name], f'{name} declared {sorted(declared[name])} and was shown conId {conid}'
+            assert closes == [float(conid)], f'{name} was shown prices {closes} as the bars of conId {conid}'
+        assert Counter((name, conid, bar) for name, conid, bar, _ in shown) == expected, (
+            'a strategy that is not enabled was shown a bar, or one that is enabled - running, or waiting '
+            'for its history - was not shown a bar of an instrument it declared')
+
+        # What reaches the executor. Whatever a strategy answered while it was
+        # enabled, and nothing else - with one latitude, for the BUY of a
+        # strategy that is waiting for its history: with a child process the
+        # runtime drops it, in-process it is handed on marked "not running" and
+        # the executor skips it. Neither opens anything; both are accepted.
+        handed = Counter((work.strategy_name, work.conid, pd.Timestamp(work.bar_ts).tz_convert('UTC'))
+                         for work in runtime.handed)
+        for name, d in deployments.items():
+            mine = Counter({key: count for key, count in handed.items() if key[0] == name})
+            if d['fate'] == 'waiting for its history' and not d['sells']:
+                assert not mine - bars_of(name), f'{name}: a BUY was handed over for a bar the strategy was not shown'
+            else:
+                assert mine == bars_of(name), (
+                    f'{name} ({d["fate"]}): the executor was handed something other than what the strategy '
+                    f'answered while it was enabled - a SELL is never dropped, a stopped strategy never heard')
+        for work in runtime.handed:
+            d = deployments[work.strategy_name]
+            assert work.action == (Action.SELL if d['sells'] else Action.BUY)
+            assert work.state_running is (d['fate'] != 'waiting for its history'), (
+                f'{work.strategy_name} ({d["fate"]}) was handed to the executor with state_running='
+                f'{work.state_running}')
+
+        # ...and each deployment did end where its fate says. A strategy that
+        # fails in-process fails ON a bar: the first one it is shown after the
+        # fault, if any bar of its instruments completed after it.
+        for name, d in deployments.items():
+            strategy, fate, current = deployed[name], d['fate'], runtime.get_strategy(name)
+            if fate == 'failed' and not isolated:
+                raised = any(completed[conid] != completed_before[conid] for conid in declared[name])
+                assert strategy.state == (StrategyState.ERROR if raised else StrategyState.RUNNING)
+            else:
+                assert strategy.state == IN_THE_END[fate]
+            if fate == 'removed from the file':
+                assert current is None and strategy in runtime._retired_strategies
+            elif fate == 'edited':
+                assert current is not strategy and strategy in runtime._retired_strategies
+                assert current.state == StrategyState.RUNNING, 'the operator had enabled it: its replacement runs'
+            else:
+                assert current is strategy
+    finally:
+        callback_worker_module.StrategyCallbackWorker = installed
+        DuckDBConnection._instances.clear()
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _one_strategy(directory, isolated, monkeypatch, conids=(11,), **told):
+    """'a', deployed on instrument 11 and on nothing else; nobody has enabled it."""
+    ChildOfAStrategyInAnyState.seen = []
+    monkeypatch.setattr(callback_worker_module, 'StrategyCallbackWorker', ChildOfAStrategyInAnyState)
+    runtime = _service_in_any_state(directory, isolated)
+    _configure(runtime, [_entry_in_any_state('a', list(conids), **told)])
+    return runtime, runtime.get_strategy('a')
+
+
+def _a_minute_each(runtime, minutes, conids=(11,)):
+    """One tick of each instrument in each of ``minutes`` (counted from the
+    open). A tick in minute m completes the instrument's bar of the minute
+    before it that had a tick."""
+    for minute in minutes:
+        for offset, conid in enumerate(conids):
+            _tick(runtime, conid, OPEN + pd.Timedelta(minutes=minute, seconds=5 + 2 * offset), 1000 + minute)
+
+
+def _minute(stamp):
+    return int((pd.Timestamp(stamp).tz_convert('UTC') - OPEN).total_seconds() // 60)
+
+
+def _shown_to_a(runtime, isolated):
+    """(instrument, minute of the bar) for every bar the code of 'a' was shown and answered."""
+    return [(conid, _minute(bar)) for name, conid, bar, _ in _bars_shown(runtime, isolated) if name == 'a']
+
+
+def _handed_for_a(runtime):
+    """(instrument, minute of the bar) for everything of 'a' the executor was handed."""
+    return [(work.conid, _minute(work.bar_ts)) for work in runtime.handed if work.strategy_name == 'a']
+
+
+_BOTH = pytest.mark.parametrize('isolated', [False, True], ids=['in-process', 'child-process'])
+
+
+class TestWhatAStrategyIsHandedInEachState:
+    """One at a time. 'a' watches instrument 11, which trades once a minute: the
+    tick of minute 1 completes the bar of minute 0 while 'a' is enabled, and the
+    ticks of minutes 2, 3 and 4 complete three more bars after whatever happens."""
+
+    @_BOTH
+    def test_disabled_it_is_handed_nothing_more(self, tmp_path, monkeypatch, isolated):
+        runtime, strategy = _one_strategy(tmp_path, isolated, monkeypatch)
+        assert runtime.enable_strategy('a') == StrategyState.RUNNING
+        _a_minute_each(runtime, [0, 1])
+        assert _shown_to_a(runtime, isolated) == [(11, 0)], 'while it was running'
+
+        assert runtime.disable_strategy('a') == StrategyState.DISABLED
+        _a_minute_each(runtime, [2, 3, 4])
+
+        assert _shown_to_a(runtime, isolated) == [(11, 0)], 'a disabled strategy was shown a bar'
+        assert _handed_for_a(runtime) == [(11, 0)], 'a signal of a disabled strategy reached the executor'
+
+    @_BOTH
+    def test_enabled_again_it_is_handed_bars_again(self, tmp_path, monkeypatch, isolated):
+        runtime, strategy = _one_strategy(tmp_path, isolated, monkeypatch)
+        assert runtime.enable_strategy('a') == StrategyState.RUNNING
+        _a_minute_each(runtime, [0, 1])
+        assert runtime.disable_strategy('a') == StrategyState.DISABLED
+
+        assert runtime.enable_strategy('a') == StrategyState.RUNNING
+        _a_minute_each(runtime, [2, 3])
+
+        assert _shown_to_a(runtime, isolated) == [(11, 0), (11, 1), (11, 2)]
+        assert _handed_for_a(runtime) == [(11, 0), (11, 1), (11, 2)]
+        assert all(work.state_running for work in runtime.handed)
+
+    @_BOTH
+    def test_failed_it_is_handed_nothing_more(self, tmp_path, monkeypatch, isolated):
+        """Its code raised on a bar (in-process) or its child process died
+        (isolated). It is in ERROR, and it stays unheard until somebody enables
+        it again - also when its code would have answered the next bar."""
+        runtime, strategy = _one_strategy(tmp_path, isolated, monkeypatch)
+        assert runtime.enable_strategy('a') == StrategyState.RUNNING
+        _a_minute_each(runtime, [0, 1])
+
+        _fails(runtime, strategy, isolated)
+        _a_minute_each(runtime, [2, 3, 4])
+
+        assert strategy.state == StrategyState.ERROR
+        assert isolated or strategy.fails_next is False, 'in-process, it did raise: on the bar of minute 1'
+        assert _shown_to_a(runtime, isolated) == [(11, 0)], 'a failed strategy was shown a bar'
+        assert _handed_for_a(runtime) == [(11, 0)], 'a signal of a failed strategy reached the executor'
+
+    @_BOTH
+    @pytest.mark.parametrize('sells', [False, True], ids=['its-code-answers-BUY', 'its-code-answers-SELL'])
+    def test_waiting_for_its_history_it_is_handed_every_bar(self, tmp_path, monkeypatch, isolated, sells):
+        """Enabled, and its own enable() answered WAITING_HISTORICAL_DATA. It is
+        not RUNNING and it is shown every bar all the same: that is how its exit
+        is still computed. Nothing it answers reaches the executor as a running
+        strategy's, and its SELL always reaches it."""
+        runtime, strategy = _one_strategy(tmp_path, isolated, monkeypatch, waits=True, sells=sells)
+        assert runtime.enable_strategy('a') == StrategyState.WAITING_HISTORICAL_DATA
+
+        _a_minute_each(runtime, [0, 1, 2, 3])
+
+        assert strategy.state == StrategyState.WAITING_HISTORICAL_DATA
+        assert _shown_to_a(runtime, isolated) == [(11, 0), (11, 1), (11, 2)], (
+            'a strategy that is waiting for its history was not shown the bars of its instrument')
+        assert all(work.state_running is False for work in runtime.handed), 'waiting is not running'
+        if sells:
+            assert _handed_for_a(runtime) == [(11, 0), (11, 1), (11, 2)], 'an exit is never dropped'
+        else:
+            assert set(_handed_for_a(runtime)) <= {(11, 0), (11, 1), (11, 2)}
+
+    @_BOTH
+    def test_removed_from_the_file_it_is_handed_nothing_more(self, tmp_path, monkeypatch, isolated):
+        runtime, strategy = _one_strategy(tmp_path, isolated, monkeypatch)
+        assert runtime.enable_strategy('a') == StrategyState.RUNNING
+        _a_minute_each(runtime, [0, 1])
+
+        _configure(runtime, [])
+        assert runtime.get_strategy('a') is None and strategy in runtime._retired_strategies
+        _a_minute_each(runtime, [2, 3, 4])
+
+        assert _shown_to_a(runtime, isolated) == [(11, 0)], 'a deployment that was removed was shown a bar'
+        assert _handed_for_a(runtime) == [(11, 0)], 'a signal of a removed deployment reached the executor'
+
+    @_BOTH
+    def test_edited_to_watch_another_instrument_the_deployment_it_replaced_is_handed_nothing_more(
+            self, tmp_path, monkeypatch, isolated):
+        """An edit retires the deployment and loads another under the same name.
+        The retired one stays known to the runtime for the sake of what it holds;
+        it is not shown the bars of the instrument it used to watch, and the new
+        one is shown those of the instrument it watches now."""
+        runtime, retired = _one_strategy(tmp_path, isolated, monkeypatch)
+        assert runtime.enable_strategy('a') == StrategyState.RUNNING
+        _a_minute_each(runtime, [0, 1], conids=(11, 22))
+
+        _configure(runtime, [_entry_in_any_state('a', [22])])
+        current = runtime.get_strategy('a')
+        assert current is not retired and retired in runtime._retired_strategies
+        assert (retired.state, current.state) == (StrategyState.DISABLED, StrategyState.RUNNING)
+        assert (_routed(runtime, 'a'), retired.conids) == ([22], [11]), (
+            'the replacement is routed what its own entry declares, not what the deployment it replaced watched')
+        _a_minute_each(runtime, [2, 3, 4], conids=(11, 22))
+
+        expected = [(11, 0), (22, 1), (22, 2), (22, 3)]
+        assert _shown_to_a(runtime, isolated) == expected, (
+            'the retired deployment was shown a bar of 11, or its replacement was not shown the bars of 22')
+        assert _handed_for_a(runtime) == expected
+
+    # Every state there is, each with what it is handed. The examples above
+    # reach four of them and the properties a fifth (INSTALLED: nobody enabled
+    # it); NOT_INSTALLED is where a strategy is before the loader has installed
+    # it, and nothing the service does leads back there.
+    HANDED_ITS_BARS = {
+        StrategyState.NOT_INSTALLED: False,
+        StrategyState.INSTALLED: False,
+        StrategyState.WAITING_HISTORICAL_DATA: True,
+        StrategyState.RUNNING: True,
+        StrategyState.DISABLED: False,
+        StrategyState.ERROR: False,
+    }
+
+    def test_the_table_names_every_state_there_is(self):
+        assert set(self.HANDED_ITS_BARS) == set(StrategyState), 'a new state needs a line: is it handed bars?'
+
+    @_BOTH
+    @pytest.mark.parametrize('state', sorted(StrategyState), ids=lambda state: state.name)
+    def test_for_every_state_there_is(self, tmp_path, monkeypatch, isolated, state):
+        """The state set by hand on an enabled strategy - so that with a child
+        process there is always a child to hand a bar to, also in the states in
+        which the service would have stopped it."""
+        runtime, strategy = _one_strategy(tmp_path, isolated, monkeypatch)
+        assert runtime.enable_strategy('a') == StrategyState.RUNNING
+        strategy.state = state
+
+        _a_minute_each(runtime, [0, 1, 2])
+
+        assert strategy.state == state
+        assert _shown_to_a(runtime, isolated) == ([(11, 0), (11, 1)] if self.HANDED_ITS_BARS[state] else []), (
+            f'a strategy that is {state.name} was ' + ('not shown its bars' if self.HANDED_ITS_BARS[state]
+                                                       else 'shown a bar'))
