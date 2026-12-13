@@ -7,7 +7,7 @@ Consider closing"). It places no order itself - but an agent running unattended
 acts on what it is told, and on what it is NOT told.
 
 Three ways it went wrong (BUG-100), each a strict xfail here until fix unit U18
-repaired the monitor, and each a plain test since:
+repaired the monitor:
 
 * the quote helper's own timeout answer, ``{"data": None, "timed_out": True}``, was
   iterated: TypeError out of the check and out of the hook, no "MONITORING
@@ -17,12 +17,24 @@ repaired the monitor, and each a plain test since:
 * any side but the exact string LONG was a short: `track_position("BHP", "buy", ...)`
   reported a 4% rise as STOP-LOSS and a 4% fall as "TARGET-HIT ... adding".
 
+The first two are plain tests since. Of the third, the MONITOR's half is repaired
+and stated in tests/test_loop_engine_judgement.py: a record whose side is not LONG
+or SHORT is never judged - every check names it in a MONITORING DEGRADED alert,
+with the reason - so no advice is the wrong way round any more. What the two pins
+here ask for beyond that - that `track_position` REFUSES such a position when it
+is tracked - is still a strict xfail, and is not work that is waiting to be done:
+it was built, reviewed and taken out again, because refusing means raising, and
+an exception ends the helpers block the call is written in. An order statement
+after it in that block - a cover, a partial exit, a protective stop - is then not
+sent, where today it is (tests/test_loop_engine_exits.py, part 4). Whether that
+is acceptable is the owner's decision (DECISION_TRACK_POSITION below).
+
 (A batch that IS a list, but of entries the check cannot read - nulls, text, a
 price that is not a number - raised the same way. That is not the trigger BUG-100
 registers; it was xfail(strict) under a marker of its own, so that repairing the
 registered crash expired exactly the registered xfails. The one repair closed both.)
 
-What is still a strict xfail is the part of BUG-100 that is not the monitor's: which
+Also still a strict xfail is the part of BUG-100 that is not the monitor's: which
 source answers a batch that names none (the snapshot helpers' default; owner
 decision 22e). It is at the end of this file.
 
@@ -60,6 +72,17 @@ DECISION_22E = pytest.mark.xfail(strict=True, reason=(
     'the snapshot helpers declare source="ib" and state a source to the CLI only when it is NOT ib, so a batch '
     'that names no venue is answered by the configured source (TwelveData as shipped). Whether the helpers\' '
     'default means IB or the configured source is the owner\'s, and is settled in the helpers, not in the loop'))
+
+DECISION_TRACK_POSITION = pytest.mark.xfail(strict=True, reason=(
+    'decision needed: new, not yet numbered (review of fix unit U18, 2026-12-14) - BUG-100, the track_position '
+    'half: track_position stores a position that is outside its documented domain (a side that is not LONG or '
+    'SHORT, an entry or a quantity that is not above 0, a stop that is not negative, a target that is not '
+    'positive). Refusing it there means raising, and an exception ends the helpers block the call is written '
+    'in: an order statement after it in that block - a cover, a partial exit, a protective stop - is then not '
+    'sent, where today it is (tests/test_loop_engine_exits.py, part 4). The monitor itself no longer misreads '
+    'such a record: every check names it in MONITORING DEGRADED instead of guessing its side or dividing by its '
+    'entry (tests/test_loop_engine_judgement.py). Accept the refusal with that consequence, or leave the call '
+    'as it is'))
 
 _SETTINGS = settings(max_examples=200, deadline=None)
 
@@ -614,6 +637,7 @@ def test_a_long_or_a_short_with_sound_numbers_is_tracked(side):
     assert _tracks('PLS', side, 4.58, 3800)
 
 
+@DECISION_TRACK_POSITION
 @pytest.mark.parametrize('position', [
     ('BHP', 'buy', 50.0, 350), ('BHP', 'sell', 50.0, 350), ('BHP', 'B', 50.0, 350), ('BHP', '', 50.0, 350),
     ('BHP', 'LONGS', 50.0, 350),
@@ -625,12 +649,16 @@ def test_a_long_or_a_short_with_sound_numbers_is_tracked(side):
 ], ids=lambda position: ' '.join(str(part) for part in position[1:]))
 def test_a_position_outside_the_domain_is_refused(position):
     """track_position documents LONG or SHORT, an entry price, a quantity, a negative
-    stop and a positive target. Anything else is refused there - not stored and
-    mis-read on every later check (BUG-100: a side that is neither was treated as a
-    short; an entry of 0 raised ZeroDivisionError out of the monitor)."""
+    stop and a positive target. Anything else is refused there - not stored. Today
+    it IS stored, and whether it may be refused is the owner's to decide
+    (DECISION_TRACK_POSITION). What the monitor made of such a record is repaired
+    whatever the answer: a side that is neither was treated as a short and an entry
+    of 0 raised ZeroDivisionError out of the monitor (BUG-100); every check now
+    names the record instead (tests/test_loop_engine_judgement.py)."""
     assert not _tracks(*position)
 
 
+@DECISION_TRACK_POSITION
 @_SETTINGS
 @given(side=st.one_of(st.text(max_size=8), st.sampled_from(['buy', 'sell', 'long ', ' LONG', 'short\n', 'L O N G',
                                                              'Long ', 'LONG', 'SHORT', 'short'])),
@@ -639,7 +667,12 @@ def test_whatever_is_given_as_the_side_the_advice_is_never_the_wrong_way_round(s
     """For EVERY string: either the position is refused, or the string means LONG or
     SHORT (ignoring case and blanks around it) and the monitor reads it that way. A
     4% move against the position is never called a target, nor one in its favour a
-    stop."""
+    stop.
+
+    (A strict xfail for what it says about the CALL: a string that is no side is
+    accepted today, and a side with blanks around it is stored with them. What it
+    says about the ADVICE holds since the monitor was repaired, for every string
+    the call accepts: tests/test_loop_engine_judgement.py.)"""
     engine = load_loop_engine(helpers=_Quotes({'data': [{'symbol': 'BHP', 'last': 50.0 * (1 + move)}]}))
     try:
         asyncio.run(engine.track_position('BHP', side, 50.0, 350, -1.5, 2.0))

@@ -56,18 +56,17 @@ DEFAULT_CONFIG = {
 
 # ---------------------------------------------------------------------------
 # Position monitor: what is a number, a current price, a record that can be
-# evaluated, a position that may be tracked
+# evaluated
 # ---------------------------------------------------------------------------
 
 def _finite_number(value):
     """``value`` as a float when it is a finite number, else None.
 
-    A number is what ``float()`` reads - an int, a float, numeric text
-    (``track_position("BHP", "LONG", "50.15", "350")`` has always worked) -
-    with one exception: a bool. ``float(True)`` is 1.0, and neither a quote
-    whose ``last`` is ``true`` nor an entry of ``True`` is a price of 1.00.
-    None, NaN, the infinities, text that is not a number and containers are
-    not finite numbers.
+    A number is what ``float()`` reads - an int, a float, numeric text - with
+    one exception: a bool. ``float(True)`` is 1.0, and neither a quote whose
+    ``last`` is ``true`` nor a record whose ``entry`` is ``True`` is a price of
+    1.00. None, NaN, the infinities, text that is not a number and containers
+    are not finite numbers.
     """
     if isinstance(value, bool):
         return None
@@ -102,10 +101,12 @@ def _position_problem(pos):
     not exactly LONG or SHORT (anything else used to be read as a short), an
     entry that is not a finite number above zero (0 divides by zero), a
     threshold that is not a finite number. The SIGN of a threshold is not
-    judged here: ``track_position`` refuses a stop that is not negative, but a
-    record that already holds ``stop_pct`` 0 has an alert that can be computed,
-    and keeps it. Records can be written straight into ``_state``, which is why
-    this is asked at every check and not only when a position is tracked.
+    judged: a record that holds ``stop_pct`` 0 (a break-even alert) has an
+    alert that can be computed, and keeps it.
+
+    This is asked at every check because nothing is asked before it:
+    ``track_position`` stores what it is given (``"BUY"`` for a side, an entry
+    of 0), and a record can be written straight into ``_state``.
     """
     if not isinstance(pos, dict):
         return "the record is not a dict"
@@ -119,50 +120,6 @@ def _position_problem(pos):
         if _finite_number(pos.get(name)) is None:
             return f"{name} {pos.get(name)!r} is not a finite number"
     return None
-
-
-def _validated_position(symbol, side, entry, qty, stop_pct, add_pct):
-    """The record ``track_position`` stores - or ValueError, naming the value
-    that is outside the documented domain: a symbol, LONG or SHORT, an entry
-    price, a quantity, a stop that is a loss and a target that is a gain.
-
-    What is stored for a position inside the domain is what was stored before:
-    the side upper-cased, the numbers as floats, whole shares truncated. Less
-    than one share is kept as it is (truncated it would read ``0``).
-    """
-    if not isinstance(symbol, str) or not symbol:
-        raise ValueError(f"track_position: symbol must be a non-empty string, got {symbol!r}")
-    stored_side = side.upper() if isinstance(side, str) else None
-    if stored_side not in ("LONG", "SHORT"):
-        raise ValueError(f"track_position: side must be 'LONG' or 'SHORT', got {side!r}")
-    entry_price = _finite_number(entry)
-    if entry_price is None or entry_price <= 0:
-        raise ValueError(f"track_position: entry must be a finite number above 0, got {entry!r}")
-    quantity = _finite_number(qty)
-    if quantity is None or quantity <= 0:
-        raise ValueError(f"track_position: qty must be a finite number above 0, got {qty!r}")
-    stop = _finite_number(stop_pct)
-    if stop is None or stop >= 0:
-        raise ValueError("track_position: stop_pct must be a finite number below 0 "
-                         f"(a loss in percent, e.g. -1.5), got {stop_pct!r}")
-    add = _finite_number(add_pct)
-    if add is None or add <= 0:
-        raise ValueError("track_position: add_pct must be a finite number above 0 "
-                         f"(a gain in percent, e.g. 2.0), got {add_pct!r}")
-    if quantity < 1:
-        stored_qty = quantity
-    else:
-        try:
-            stored_qty = int(qty)           # whole shares, exactly as before
-        except (TypeError, ValueError, OverflowError):
-            stored_qty = int(quantity)      # numeric text with a fraction: int() does not read "350.9"
-    return {
-        "side": stored_side,
-        "entry": entry_price,
-        "qty": stored_qty,
-        "stop_pct": stop,
-        "add_pct": add,
-    }
 
 
 class TradingLoop:
@@ -472,25 +429,40 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
     async def track_position(cls, symbol, side, entry, qty, stop_pct=None, add_pct=None):
         """Add a position to the monitor watchlist.
 
-        :param symbol: Ticker symbol (e.g. "AAPL"): a non-empty string
-        :param side: "LONG" or "SHORT", in any case - and nothing else ("BUY" and
-            "SELL" are order sides; a side that was neither used to be stored
-            and read as a short on every check)
-        :param entry: Entry price: a finite number above 0
-        :param qty: Position quantity: a finite number above 0. Whole shares are
-            stored truncated (350.9 is 350); less than one share is kept as it is
+        :param symbol: Ticker symbol (e.g. "AAPL")
+        :param side: "LONG" or "SHORT"
+        :param entry: Entry price
+        :param qty: Position quantity
         :param stop_pct: Stop-loss threshold as negative % (default from config)
         :param add_pct: Add-to-position threshold as positive % (default from config)
-        :raises ValueError: for anything else, naming the value. Nothing is
-            stored then, and a position already tracked under the symbol stays
-            as it was.
+
+        What is given is stored, whether or not it is one of the above: the
+        side upper-cased, the numbers through ``float()`` / ``int()``. The
+        only errors raised here are those conversions' own (``int()`` does
+        not read the text "100.0"; a side that is not text has no
+        ``upper()``). A record the monitor cannot evaluate (a side that is
+        not LONG or SHORT, such as "BUY"; an entry that is not a finite
+        number above 0; a threshold that is not a finite number) is not
+        judged: every check names it in a MONITORING DEGRADED alert instead
+        (``_position_problem``).
+
+        Whether a position outside the above should be REFUSED here is
+        undecided, and not an oversight: refusing means raising, and an
+        exception ends the helpers block this call is written in - an order
+        statement after it in that block is then not run
+        (tests/test_loop_engine_exits.py, part 4).
         """
         if stop_pct is None:
             stop_pct = cls.config.get("monitor_stop_pct", -1.5)
         if add_pct is None:
             add_pct = cls.config.get("monitor_add_pct", 2.0)
-        cls._state["tracked_positions"][symbol] = _validated_position(
-            symbol, side, entry, qty, stop_pct, add_pct)
+        cls._state["tracked_positions"][symbol] = {
+            "side": side.upper(),
+            "entry": float(entry),
+            "qty": int(qty),
+            "stop_pct": float(stop_pct),
+            "add_pct": float(add_pct),
+        }
         print(f"[Position Monitor] Tracking {symbol} {side} {qty}@{entry} "
               f"(stop: {stop_pct}%, add: {add_pct}%)")
 
@@ -565,10 +537,10 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
         for symbol, pos in cls._state["tracked_positions"].items():
             problem = _position_problem(pos)
             if problem:
-                # The record cannot be evaluated whatever the price is (it was
-                # written into _state by hand, or predates track_position's
-                # checks). Say so instead of guessing a side or dividing by a
-                # zero entry.
+                # The record cannot be evaluated whatever the price is
+                # (track_position stores what it is given, and a record can be
+                # written into _state by hand). Say so instead of guessing a
+                # side or dividing by a zero entry.
                 unusable_records.append(f"{symbol} ({problem})")
                 continue
 
@@ -655,11 +627,6 @@ async def track_position(symbol, side, entry, qty, stop_pct=None, add_pct=None):
 
     Example:
         await track_position("AAPL", "LONG", 185.50, 100, stop_pct=-2.0, add_pct=3.0)
-
-    Raises ValueError, and tracks nothing, for a side that is not LONG or
-    SHORT, an entry or a quantity that is not a finite number above 0, a stop
-    that is not negative or a target that is not positive
-    (see TradingLoop.track_position).
     """
     await TradingLoop.track_position(symbol, side, entry, qty, stop_pct, add_pct)
 

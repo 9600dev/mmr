@@ -2,9 +2,9 @@
 
 Fix unit U18 changed what the position monitor SAYS: it names a position it cannot
 price where it used to raise, it no longer takes yesterday's close for a price, and
-``track_position`` refuses what it used to store. The monitor places no order - it
-injects a message for the model - so the unit's exit-safety claim has three parts,
-each measured here:
+it names a record it cannot evaluate where it used to guess its side or divide by
+its entry. The monitor places no order - it injects a message for the model - so
+the unit's exit-safety claim has four parts, each measured here:
 
 1. THE MONITOR SENDS NOTHING. Read from its source: the only helpers its code
    calls are the two quote helpers. Run through the real helper layer: in every
@@ -19,11 +19,11 @@ each measured here:
    partial close, a cover of a short, a partial cover, a limit exit, the reduction
    half of a position-crossing sell whose opening half is refused, ``close`` by
    name, an exit beside a working stop, a currency pair, a future, an option - are
-   each sent in eleven states of the monitor (a refused ``track_position``, a
-   blind monitor, a failing check and a record that cannot be evaluated among
-   them), with a monitor pass before and after. What reaches the broker is the
-   order written down for that exit, the same in every state, and the monitor adds
-   no command of its own to it.
+   each sent in twelve states of the monitor (a blind monitor, a failing check and
+   a record that cannot be evaluated - written by hand, or stored by
+   ``track_position`` - among them), with a monitor pass before and after. What
+   reaches the broker is the order written down for that exit, the same in every
+   state, and the monitor adds no command of its own to it.
 
 3. WHAT THE MONITOR SAYS IS UNCHANGED WHERE THE REPAIR DID NOT MEAN TO CHANGE IT.
    The check as it was before the repair is kept here, transcribed, as the
@@ -39,14 +39,34 @@ each measured here:
    each of the 908 they answered differently had a row with a last trade that is
    no price, a previous close in the way or a bid that is no price - or ``data``
    that is not a list.)
+
+4. AN ORDER WRITTEN AFTER A ``track_position`` CALL, IN THE SAME HELPERS BLOCK,
+   IS SENT AS IT WAS. The one way this unit could have changed what reaches the
+   broker is not in the monitor at all. A block the model writes is one cell of
+   Python: an exception out of a statement ends the cell, and the statements
+   after it are not run. A version of this unit made ``track_position`` raise
+   ValueError for a position outside its documented domain - "SELL" for a side,
+   a stop of 0 - which until then was stored. Its review (2026-12-14) drove a
+   cover, a partial exit and a protective stop, each written after such a call,
+   through the real stack in both trees: sent before the change, not sent after
+   it. The refusal was taken out and is the owner's decision
+   (DECISION_TRACK_POSITION in tests/test_loop_engine_monitor.py);
+   ``track_position`` stores what it is given, as it did. Those blocks are here,
+   as the model writes them, with what is at the broker afterwards - which is
+   what was there before the unit, measured in a tree of the commit it started
+   from.
 """
 from __future__ import annotations
 
 import ast
 import asyncio
+import inspect
 import json
 import re
 import subprocess
+import textwrap
+from decimal import Decimal
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
@@ -133,7 +153,8 @@ class Session:
     Scripted, and nothing else: what the quote commands print (that is the state a
     test puts the monitor in); the catalogue (a symbol the agent names resolves to
     the session's instrument); and the three reads `close` makes before it sends
-    (the portfolio row of the holding, the link state, who else holds it).
+    (the portfolio row of the holding - `protect` reads it too -, the link state,
+    who else holds it).
     """
 
     def __init__(self, tmp_path, contract, held: float, *, approval_required: bool = False):
@@ -141,8 +162,10 @@ class Session:
         self.trader = coordinated_trader(tmp_path, contract, held=held)
         self.trader.require_proposal_approval = approval_required
         self.api = TraderServiceApi(self.trader)
-        self.rpc = AccountRpc([Holding(contract.symbol, int(contract.conId), float(held), price=10.0)],
-                              place_order_simple=lambda *args, **order: run(self.api.place_order_simple(*args, **order)))
+        self.rpc = AccountRpc(
+            [Holding(contract.symbol, int(contract.conId), float(held), price=10.0)],
+            place_order_simple=lambda *args, **order: run(self.api.place_order_simple(*args, **order)),
+            place_standalone_order=lambda *args, **order: run(self.api.place_standalone_order(*args, **order)))
         sdk = sdk_over(self.rpc)
         sdk._resolve_contract = lambda asked, sec_type='STK', exchange='', currency='': contract   # the catalogue
         sdk._resolve_option_contract = lambda symbol, expiration, strike, right: contract
@@ -314,18 +337,30 @@ def _no_last_trade_and_a_bid_through_the_stop(session):
     session.quotes = _row(session.contract.symbol, last=None, bid=_against(session, 9.0, 11.0), close=10.0)
 
 
-def _an_order_side_for_a_side(session):
-    """"BUY" for a long, "SELL" for a short: refused now. (It used to be stored and
-    read as a short.)"""
+def _tracked_with_an_order_side_for_a_side(session):
+    """"BUY" for a long, "SELL" for a short - the side of the order that opened the
+    position. ``track_position`` stores it as given. The old monitor read either as
+    a short (for the long: 10% down was "TARGET-HIT ... adding"); the repaired one
+    names the record."""
     symbol, side, *rest = _position(session)
     session.track(symbol, 'BUY' if side == 'LONG' else 'SELL', *rest)
+    session.quotes = _row(symbol, last=_against(session, 9.0, 11.0))
 
 
-def _a_break_even_stop_a_zero_entry_and_a_zero_quantity(session):
+def _tracked_with_an_entry_of_zero(session):
+    """An entry of 0, stored as given. The old check divided by it
+    (ZeroDivisionError out of the hook); the repaired one names the record."""
+    symbol, side, _, quantity, stop_pct, add_pct = _position(session)
+    session.track(symbol, side, 0, quantity, stop_pct, add_pct)
+    session.quotes = _row(symbol, last=_against(session, 9.0, 11.0))
+
+
+def _tracked_with_a_break_even_stop(session):
+    """A stop of 0 - the stop moved to break-even - stored as given, and judged as
+    it always was: a tick under the entry (over it, for a short) is a STOP-LOSS."""
     symbol, side, entry, quantity, _, add_pct = _position(session)
     session.track(symbol, side, entry, quantity, 0, add_pct)
-    session.track(symbol, side, 0, quantity)
-    session.track(symbol, side, entry, 0)
+    session.quotes = _row(symbol, last=_against(session, 9.99, 10.01))
 
 
 def _a_record_that_cannot_be_evaluated(session):
@@ -356,9 +391,10 @@ STATES = {
     "only yesterday's close": (_only_yesterdays_close, NO_PRICE_LINE, [True]),
     'no last trade and a bid through the stop': (_no_last_trade_and_a_bid_through_the_stop, 'STOP-LOSS {symbol}: ',
                                                  [True]),
-    'track_position refused an order side': (_an_order_side_for_a_side, None, [False]),
-    'track_position refused a break-even stop, a zero entry and a zero quantity': (
-        _a_break_even_stop_a_zero_entry_and_a_zero_quantity, None, [False, False, False]),
+    'tracked with an order side for a side': (_tracked_with_an_order_side_for_a_side, NO_RECORD_LINE, [True]),
+    'tracked with an entry of zero': (_tracked_with_an_entry_of_zero, NO_RECORD_LINE, [True]),
+    'tracked with a break-even stop, a tick through it': (_tracked_with_a_break_even_stop, 'STOP-LOSS {symbol}: ',
+                                                          [True]),
     'a record that cannot be evaluated': (_a_record_that_cannot_be_evaluated, NO_RECORD_LINE, []),
     'the check itself fails': (_the_check_itself_fails, FAILED_LINE, [True]),
 }
@@ -390,7 +426,7 @@ def exit_in_state(tmp_path, exit_name: str, state_name: str) -> dict:
 @pytest.mark.parametrize('state_name', list(STATES))
 @pytest.mark.parametrize('exit_name', list(EXITS))
 def test_an_exit_reaches_the_broker_as_written_whatever_state_the_monitor_is_in(tmp_path, exit_name, state_name):
-    """Eleven exits in eleven states. In each: the broker holds exactly the orders
+    """Eleven exits in twelve states. In each: the broker holds exactly the orders
     written down for the exit - no more, no fewer, no other size or type - the
     only command that changes anything is the exit's own, the order entry was
     called once, and the monitor (asked before the exit and after it) said what
@@ -416,16 +452,20 @@ def test_an_exit_reaches_the_broker_as_written_whatever_state_the_monitor_is_in(
 
 def test_the_two_tables_cover_four_instrument_types_both_sides_and_the_states_the_repair_touched():
     """What the tables above span, so that a row lost from either is noticed: eleven
-    exits on four instrument types, of long and of short holdings; eleven states -
-    five the repair created (the monitor is blind and now says so; ``track_position``
-    refused), three whose answer it changed, three it left alone."""
-    assert len(STATES) == 11 and len(EXITS) == 11
+    exits on four instrument types, of long and of short holdings; twelve states -
+    seven in which the monitor cannot judge and says so (no price: three; a record
+    it cannot evaluate: three, two of them stored by ``track_position`` itself;
+    the check failing: one) and five in which it judges or has nothing to judge.
+    In none of them is a ``track_position`` call refused: it stores what it is
+    given."""
+    assert len(STATES) == 12 and len(EXITS) == 11
     assert {make().secType for make, *_ in EXITS.values()} == {'STK', 'CASH', 'FUT', 'OPT'}
     assert {held > 0 for _, held, *_ in EXITS.values()} == {True, False}
     assert all(order[0] in ('SELL', 'BUY') for _, _, _, _, orders, _, _ in EXITS.values() for order in orders)
-    refused = [name for name, (_, _, accepted) in STATES.items() if accepted and not any(accepted)]
-    blind = [name for name, (_, alert, _) in STATES.items() if alert in (NO_PRICE_LINE, NO_RECORD_LINE, FAILED_LINE)]
-    assert len(refused) == 2 and len(blind) == 5
+    by_alert = {line: [name for name, (_, alert, _) in STATES.items() if alert == line]
+                for line in (NO_PRICE_LINE, NO_RECORD_LINE, FAILED_LINE)}
+    assert [len(by_alert[line]) for line in (NO_PRICE_LINE, NO_RECORD_LINE, FAILED_LINE)] == [3, 3, 1]
+    assert all(all(accepted) for _, _, accepted in STATES.values())
 
 
 @pytest.mark.parametrize('state_name', list(STATES))
@@ -651,7 +691,7 @@ CHANGED = [
      _quote(last=None, close=float('nan'), bid=45.0), None, [BLIND], [_stop('45.00', '-10.00')]),
     # -- "data" that is not a list prices nothing, a tuple included
     ('a tuple of quotes', LONG, {'data': ({'symbol': 'BHP', 'last': 48.0},)}, None, [_stop('48.00', '-4.00')], [BLIND]),
-    # -- records: what could be stored before, and what the check made of it
+    # -- records: what a watchlist can hold (track_position stores what it is given), and what the check made of it
     ("a side of 'SELL' was a short by accident", {**LONG, 'side': 'SELL'}, _quote(last=52.0), None,
      [_stop('52.00', '-4.00', 'SELL 350')], [f"{NO_RECORD_LINE}BHP (side 'SELL' is not LONG or SHORT){CANNOT}"]),
     ("a side of 'long' was a short: a 4% fall was a target", {**LONG, 'side': 'long'}, _quote(last=48.0), None,
@@ -681,9 +721,243 @@ def test_where_the_monitor_says_something_else_now_it_is_one_of_these(record, ba
 
 
 def test_a_stored_stop_of_zero_is_not_on_that_list():
-    """``track_position`` no longer creates a break-even stop (stop_pct 0) - but a
-    record that holds one is judged exactly as before."""
+    """A break-even stop (stop_pct 0: ``track_position`` stores one as it always
+    did) is judged exactly as before."""
     record, batch = {**LONG, 'stop_pct': 0}, _quote(last=49.99)
     engine = load_loop_engine(helpers=Quotes(batch))
     engine.TradingLoop._state['tracked_positions']['BHP'] = record
     assert check(engine) == the_check_as_it_was({'BHP': record}, batch) == [_stop('49.99', '-0.02', threshold='0')]
+
+
+# =========================================================================== 4. a track_position call and an order in one block
+
+async def _the_cell(code, names):
+    result = eval(code, names)                    # a cell with a top-level await compiles to a coroutine
+    if inspect.isawaitable(result):
+        await result
+
+
+def run_block(session, source: str):
+    """One helpers block, run as the runtime runs what the model wrote: ONE cell of
+    Python with the names a block has (``MMRHelpers``, ``TradingLoop``,
+    ``track_position``), its statements in order and nothing caught between them.
+    Returns None when the block ran to its end - else the exception that ended it,
+    after which the statements below the one that raised were not run."""
+    names = {'MMRHelpers': session.module.MMRHelpers, 'TradingLoop': session.loop,
+             'track_position': session.engine.track_position}
+    code = compile(textwrap.dedent(source), '<helpers block>', 'exec', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    try:
+        asyncio.run(_the_cell(code, names))
+    except Exception as error:
+        return error
+    return None
+
+
+COVER_50 = [('BUY', 50.0, 'MKT', None, 'DAY', 'global|mmr:direct', 'STK', 'Submitted')]
+SELL_50 = [('SELL', 50.0, 'MKT', None, 'DAY', 'global|mmr:direct', 'STK', 'Submitted')]
+STOP_AT_9 = [('SELL', 100.0, 'STP', 9.0, 'GTC', '|mmr:protective', 'STK', 'Submitted')]
+TRACKED_LONG_100 = ('AUDIT', 'LONG', 10.0, 100, -1.5, 2.0)
+
+# name -> (the signed holding, what was tracked before, the blocks, how each ended (None: it ran to its end; else
+#          the words of the exception that ended it), what is at the broker afterwards, the order entries called,
+#          the one command that changed anything, the watchlist afterwards)
+#
+# Every row is what the tree this unit STARTED from (4bbe2ef) does with the same blocks: the scenarios r01, r02,
+# r20, r04, r21 and r03 of the review of 2026-12-14, run there through the same stack. The first three are the
+# ones in which a `track_position` that raises for what it used to store kept an order from the broker.
+BLOCKS = {
+    'a short tracked by the side of the order that opened it, then covered': (
+        -50, None,
+        ['''
+         await track_position("AUDIT", "SELL", 10.0, 50)
+         await MMRHelpers.buy("AUDIT", market=True, quantity=50)
+         '''],
+        [None], COVER_50, ['place_order_simple'], ('buy', None),
+        {'AUDIT': {'side': 'SELL', 'entry': 10.0, 'qty': 50, 'stop_pct': -1.5, 'add_pct': 2.0}}),
+    'the stop of what is kept moved to break-even, then half sold': (
+        100, TRACKED_LONG_100,
+        ['''
+         await track_position("AUDIT", "LONG", 10.0, 50, stop_pct=0, add_pct=4.0)
+         await MMRHelpers.sell("AUDIT", market=True, quantity=50)
+         '''],
+        [None], SELL_50, ['place_order_simple'], ('sell', None),
+        {'AUDIT': {'side': 'LONG', 'entry': 10.0, 'qty': 50, 'stop_pct': 0.0, 'add_pct': 4.0}}),
+    'a long tracked by the side of the order that opened it, then protected': (
+        100, None,
+        ['''
+         await track_position("AUDIT", "BUY", 10.0, 100)
+         await MMRHelpers.cli("protect AUDIT --stop 9.0")
+         '''],
+        [None], STOP_AT_9, ['place_standalone_order'], ('protect', None),
+        {'AUDIT': {'side': 'BUY', 'entry': 10.0, 'qty': 100, 'stop_pct': -1.5, 'add_pct': 2.0}}),
+    # The same statements where an exception could not reach the order: the order first; a block each.
+    'half sold first, then the stop moved to break-even': (
+        100, TRACKED_LONG_100,
+        ['''
+         await MMRHelpers.sell("AUDIT", market=True, quantity=50)
+         await track_position("AUDIT", "LONG", 10.0, 50, stop_pct=0, add_pct=4.0)
+         '''],
+        [None], SELL_50, ['place_order_simple'], ('sell', None),
+        {'AUDIT': {'side': 'LONG', 'entry': 10.0, 'qty': 50, 'stop_pct': 0.0, 'add_pct': 4.0}}),
+    'a short tracked by the side of the order that opened it in one block, covered in the next': (
+        -50, None,
+        ['await track_position("AUDIT", "SELL", 10.0, 50)',
+         'await MMRHelpers.buy("AUDIT", market=True, quantity=50)'],
+        [None, None], COVER_50, ['place_order_simple'], ('buy', None),
+        {'AUDIT': {'side': 'SELL', 'entry': 10.0, 'qty': 50, 'stop_pct': -1.5, 'add_pct': 2.0}}),
+    # TODAY, as found and not endorsed: a call track_position has ALWAYS raised on (its int() does not read
+    # "100.0") ends its block in the same way, and the close written after it is not sent. It is here because it
+    # is the mechanism: what a refusal by exception costs is what this call has always cost.
+    'TODAY: a quantity typed as text with a fraction ends the block, and the close after it is not sent': (
+        100, None,
+        ['''
+         await track_position("AUDIT", "LONG", 10.0, "100.0")
+         await MMRHelpers.cli("close AUDIT --yes")
+         '''],
+        ["ValueError: invalid literal for int() with base 10: '100.0'"], [], [], None, {}),
+}
+
+
+@pytest.mark.parametrize('name', list(BLOCKS))
+def test_an_order_written_after_a_track_position_call_in_one_block_is_at_the_broker_as_before(tmp_path, name):
+    """The blocks of the review, as the model writes them. In each: every block
+    ended as written down, the broker holds exactly the orders written down - the
+    cover, the partial exit, the protective stop - nothing was cancelled there, the
+    order entry was called for that order and for nothing else, and the watchlist
+    holds what ``track_position`` was given."""
+    held, before, blocks, endings, orders, entries, command, watchlist = BLOCKS[name]
+    session = Session(tmp_path, stock(), held)
+    if before:
+        session.track(*before)
+    ended = [run_block(session, source) for source in blocks]
+
+    assert [None if error is None else f'{type(error).__name__}: {error}' for error in ended] == endings
+    assert session.at_the_broker() == orders and session.cancelled_at_the_broker() == []
+    assert session.rpc.more_than_reads == entries
+    assert session.commands() == ([command] if command else [])
+    assert session.loop._state['tracked_positions'] == watchlist
+
+
+def what_track_position_did(config: dict, watchlist: dict, symbol, side, entry, qty, stop_pct=None, add_pct=None):
+    """``TradingLoop.track_position`` as it stood before fix unit U18 (base commit
+    4bbe2ef), transcribed statement for statement, over ``watchlist``. Raises
+    where it raised."""
+    if stop_pct is None:
+        stop_pct = config.get("monitor_stop_pct", -1.5)
+    if add_pct is None:
+        add_pct = config.get("monitor_add_pct", 2.0)
+    watchlist[symbol] = {
+        "side": side.upper(),
+        "entry": float(entry),
+        "qty": int(qty),
+        "stop_pct": float(stop_pct),
+        "add_pct": float(add_pct),
+    }
+
+
+def _how_it_ended(call) -> tuple:
+    try:
+        call()
+    except Exception as error:
+        return 'raised', type(error).__name__, str(error)
+    return ('returned',)
+
+
+_a_number = st.one_of(
+    st.floats(min_value=-1e6, max_value=1e6), st.integers(min_value=-10 ** 6, max_value=10 ** 6),
+    st.floats(min_value=-1e6, max_value=1e6).map(repr), st.integers(min_value=-10 ** 6, max_value=10 ** 6).map(str),
+    st.sampled_from([0, 0.0, -0.0, 0.4, 1, 350, 350.9, -1.5, 2.0, float('nan'), float('inf'), float('-inf'), True, False,
+                     '100.0', '350.9', '1e3', ' 50.15 ', '0', 'nan', 'inf', '', 'n/a', 'lots', [], [350], {}, b'350',
+                     10 ** 400, 2 ** 70, Decimal('350.9'), Fraction(201, 4), None]))
+_calls = st.fixed_dictionaries({
+    'symbol': st.sampled_from(['BHP', 'PLS', 'BRK B', '0700', 'bhp', '', None, 265598, 4.5, True, ('BHP',), ['BHP']]),
+    'side': st.one_of(st.sampled_from(['LONG', 'SHORT', 'long', 'Short', 'buy', 'SELL', 'BUY', 'long ', ' LONG', '',
+                                       'LONGS', None, 1, True, ['LONG'], b'long']), st.text(max_size=6)),
+    'entry': _a_number,
+    'qty': _a_number,
+    'stop_pct': st.one_of(_a_number, st.none()),              # None: the configured default
+    'add_pct': st.one_of(_a_number, st.none()),
+})
+
+
+def test_the_calls_drawn_below_return_and_raise_in_numbers():
+    """A property that says "raises exactly when ..." is worth its strategy only if
+    that draws calls that return AND calls that raise, in numbers. Counted on the
+    transcription, over a fixed sample of the same strategy."""
+    ended = []
+
+    @settings(max_examples=300, deadline=None, database=None, derandomize=True)
+    @given(call=_calls)
+    def sample(call):
+        ended.append(_how_it_ended(lambda: what_track_position_did({}, {}, **call))[0])
+
+    sample()
+    assert ended.count('returned') >= 60 and ended.count('raised') >= 60, (ended.count('returned'),
+                                                                          ended.count('raised'))
+
+
+@_SETTINGS
+@given(call=_calls, by_its_class=st.booleans(), configured=st.sampled_from([{}, {'monitor_stop_pct': 0},
+                                                                             {'monitor_add_pct': -2.0},
+                                                                             {'monitor_stop_pct': 'tight'}]))
+def test_track_position_returns_or_raises_exactly_as_it_did_before_the_unit(call, by_its_class, configured):
+    """The general statement, of which the blocks above are instances. For EVERY
+    call - any symbol, any side, any numbers, typed or left to the configured
+    defaults, through the class or through the module's function: it raises
+    exactly when the call as it stood before the unit raised, with the same
+    exception, and otherwise the watchlist is exactly what that call left. A block
+    ends at a ``track_position`` call where it always ended, and nowhere else."""
+    engine = load_loop_engine()
+    engine.TradingLoop.config.update(configured)
+    held = {'BHP': {'side': 'SHORT', 'entry': 51.0, 'qty': 200, 'stop_pct': -3.0, 'add_pct': 4.0}}
+    engine.TradingLoop._state['tracked_positions'].update({symbol: dict(record) for symbol, record in held.items()})
+    reference = {symbol: dict(record) for symbol, record in held.items()}
+    track = engine.TradingLoop.track_position if by_its_class else engine.track_position
+
+    now = _how_it_ended(lambda: asyncio.run(track(**call)))
+    then = _how_it_ended(lambda: what_track_position_did(engine.TradingLoop.config, reference, **call))
+
+    assert now == then
+    assert repr(engine.TradingLoop._state['tracked_positions']) == repr(reference)     # repr: a NaN equals itself
+
+
+# What the documented domain of ``track_position`` excludes and the call has always stored: (what it is, the
+# arguments after the symbol, for a position of 100 from 10.00 on the given side). Each of them was refused by
+# exception in the version of this unit that was reviewed.
+STORED_ALL_THE_SAME = {
+    'the side of the order that opened it': lambda side: ('BUY' if side == 'LONG' else 'SELL', 10.0, 100),
+    'a side with a blank after it': lambda side: (side + ' ', 10.0, 100),
+    'an entry of zero': lambda side: (side, 0, 100),
+    'a quantity of zero': lambda side: (side, 10.0, 0),
+    'a break-even stop': lambda side: (side, 10.0, 100, 0, 4.0),
+    'a target that is not a gain': lambda side: (side, 10.0, 100, -1.5, 0),
+}
+
+
+@pytest.mark.parametrize('call_name', list(STORED_ALL_THE_SAME))
+@pytest.mark.parametrize('exit_name', list(EXITS))
+def test_every_exit_written_after_such_a_call_in_the_same_block_reaches_the_broker_as_written(tmp_path, exit_name,
+                                                                                            call_name):
+    """The same for every exit of the table - on four instrument types, of longs and
+    of shorts, the reduction half of a sell that crosses zero and an exit that
+    cancels a working stop among them - each written directly after a
+    ``track_position`` call the documented domain excludes, in ONE block (one
+    coroutine, nothing caught between the two statements): the call returns, the
+    position is on the watchlist, and the exit is at the broker exactly as it is
+    written down for that exit on its own."""
+    make, held, ask, command, orders, cancelled, options = EXITS[exit_name]
+    contract = make()
+    session = Session(tmp_path, contract, held, approval_required=options.get('approval_required', False))
+    if 'before' in options:
+        options['before'](session)
+    call = (contract.symbol, *STORED_ALL_THE_SAME[call_name]('LONG' if held > 0 else 'SHORT'))
+
+    async def block():
+        await session.engine.track_position(*call)
+        await ask(session.module.MMRHelpers, contract)
+
+    asyncio.run(block())
+
+    assert session.at_the_broker() == orders and session.cancelled_at_the_broker() == cancelled
+    assert session.commands() == [command] and session.rpc.more_than_reads == ['place_order_simple']
+    assert list(session.loop._state['tracked_positions']) == [contract.symbol]

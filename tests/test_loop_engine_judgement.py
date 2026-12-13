@@ -13,11 +13,12 @@ statement the repair was written to, over everything the monitor can be handed:
   MONITORING DEGRADED alert and is not judged. ``close`` - the PREVIOUS session's
   close - is never the price, whatever else the quote lacks;
 * the same when the batch raises and the monitor asks symbol by symbol;
-* a tracked record that cannot be evaluated (it was written into ``_state`` by
-  hand, or is older than ``track_position``'s checks) is named in a second
-  MONITORING DEGRADED alert - only for what makes the arithmetic meaningless: the
-  SIGN of a threshold is not judged at a check, so a record that already holds a
-  stop of 0 keeps the alert that can be computed for it;
+* a tracked record that cannot be evaluated is named in a second MONITORING
+  DEGRADED alert and is never judged - whether it was written into ``_state`` by
+  hand or stored by ``track_position``, which stores what it is given ("BUY" for
+  a side, an entry of 0). Only what makes the arithmetic meaningless counts: the
+  SIGN of a threshold is not judged, so a stop of 0 (a break-even alert) keeps
+  the alert that can be computed for it;
 * the hook: whatever the check does - also if it raises, which it is written not
   to - the model is told, in one message, and the hook returns. Cancellation is
   not swallowed.
@@ -392,7 +393,8 @@ def _record(**changes) -> dict:
 
 def _engine_holding(records: dict, batch):
     """An engine whose tracked records were written straight into its state - as an
-    agent can do, and as every record was before ``track_position`` checked."""
+    agent can do. (What ``track_position`` itself stores, and what the monitor
+    makes of that, is at the end of this file.)"""
     engine = load_loop_engine(helpers=Quotes(batch))
     engine.TradingLoop._state['tracked_positions'].update(records)
     return engine
@@ -450,7 +452,7 @@ def test_a_record_that_cannot_be_evaluated_is_named_with_the_reason_and_the_othe
 
 
 @pytest.mark.parametrize('record,expected', [
-    # the SIGN of a threshold is track_position's to refuse, not the check's
+    # the SIGN of a threshold is not the check's to judge
     (_record(stop_pct=0), 'STOP-LOSS BHP: LONG 350@50.00, now 48.00 (-4.00%). Threshold: 0%. Consider closing.'),
     (_record(stop_pct=0.0), 'STOP-LOSS BHP: LONG 350@50.00, now 48.00 (-4.00%). Threshold: 0.0%. Consider closing.'),
     (_record(stop_pct=1.5), 'STOP-LOSS BHP: LONG 350@50.00, now 48.00 (-4.00%). Threshold: 1.5%. Consider closing.'),
@@ -476,9 +478,9 @@ def test_a_record_that_cannot_be_evaluated_is_named_with_the_reason_and_the_othe
 ], ids=lambda value: None if value is None or isinstance(value, str) else repr(value)[:70])
 def test_a_record_whose_arithmetic_has_a_meaning_keeps_its_alert(record, expected):
     """Only what makes the arithmetic meaningless stops a record from being
-    evaluated. A stop of 0 (a break-even alert, which ``track_position`` now
-    refuses to CREATE) still fires for a record that holds one; a threshold of the
-    wrong sign is compared as it stands; an odd quantity is printed as it is."""
+    evaluated. A stop of 0 (a break-even alert) fires as it always did; a
+    threshold of the wrong sign is compared as it stands; an odd quantity is
+    printed as it is."""
     engine = _engine_holding({'BHP': record}, {'data': [{'symbol': 'BHP', 'last': 48.0}]})
     assert check(engine) == ([expected] if expected else [])
 
@@ -726,3 +728,136 @@ def test_every_combination_of_the_three_degraded_alerts_and_a_judgement_reaches_
     assert f"\n{NO_RECORD_LINE}RIO (side 'BUY' is not LONG or SHORT) — " in message
     assert message.count('MONITORING DEGRADED') == 2 and message.count('MMRHelpers.') == 1
     assert (message.count(STOP_AT_48), message.count(NO_PRICE_LINE), message.count(NO_RECORD_LINE)) == (1, 1, 1)
+
+
+# --------------------------------------------------------------------------- what track_position stores
+
+# ``track_position`` checks nothing: it stores the side in capitals and the numbers through float() and int(),
+# whatever they are. So a position can be on the watchlist that its documentation does not describe - tracked
+# with the side of the order that opened it, with a blank after the side, with an entry of 0. Whether the CALL
+# should refuse such a position is the owner's decision (tests/test_loop_engine_monitor.py,
+# DECISION_TRACK_POSITION: refusing means raising, and an exception ends the block the call is written in).
+# What the MONITOR makes of the record does not wait for that decision, and is stated here through the call
+# itself: (the call, why the record it leaves cannot be evaluated).
+TRACKED_AND_NOT_EVALUABLE = [
+    (('BHP', 'buy', 50.0, 350), "side 'BUY' is not LONG or SHORT"),
+    (('BHP', 'sell', 50.0, 350), "side 'SELL' is not LONG or SHORT"),
+    (('BHP', 'SELL', 50.0, 350), "side 'SELL' is not LONG or SHORT"),
+    (('BHP', 'long ', 50.0, 350), "side 'LONG ' is not LONG or SHORT"),
+    (('BHP', ' short', 50.0, 350), "side ' SHORT' is not LONG or SHORT"),
+    (('BHP', 'B', 50.0, 350), "side 'B' is not LONG or SHORT"),
+    (('BHP', '', 50.0, 350), "side '' is not LONG or SHORT"),
+    (('BHP', 'LONGS', 50.0, 350), "side 'LONGS' is not LONG or SHORT"),
+    (('BHP', 'LONG', 0, 350), 'entry 0.0 is not a finite number above 0'),
+    (('BHP', 'SHORT', '0', 350), 'entry 0.0 is not a finite number above 0'),
+    (('BHP', 'LONG', -50.0, 350), 'entry -50.0 is not a finite number above 0'),
+    (('BHP', 'LONG', float('nan'), 350), 'entry nan is not a finite number above 0'),
+    (('BHP', 'LONG', float('inf'), 350), 'entry inf is not a finite number above 0'),
+    (('BHP', 'LONG', 50.0, 350, float('nan'), 2.0), 'stop_pct nan is not a finite number'),
+    (('BHP', 'LONG', 50.0, 350, float('-inf'), 2.0), 'stop_pct -inf is not a finite number'),
+    (('BHP', 'LONG', 50.0, 350, -1.5, float('inf')), 'add_pct inf is not a finite number'),
+    (('BHP', 'SHORT', 50.0, 350, -1.5, 'nan'), 'add_pct nan is not a finite number'),
+]
+
+
+@pytest.mark.parametrize('move', [-0.04, 0.04], ids=['4% down', '4% up'])
+@pytest.mark.parametrize('position,reason', TRACKED_AND_NOT_EVALUABLE,
+                         ids=[' '.join(repr(part) for part in position[1:]) for position, _ in TRACKED_AND_NOT_EVALUABLE])
+def test_a_position_tracked_with_what_the_monitor_cannot_evaluate_is_named_at_every_check_and_never_judged(
+        position, reason, move):
+    """Before the repair `track_position("BHP", "buy", 50, 350)` was read as a SHORT:
+    a 4% rise was "STOP-LOSS ... Consider closing" and a 4% fall "TARGET-HIT ...
+    Consider taking profit or adding" - on a long that was 4% down. 'long ' (a
+    blank after it) the same; an entry of 0 raised ZeroDivisionError out of the
+    check and out of the hook. Now, 4% up or 4% down: no STOP-LOSS and no
+    TARGET-HIT for the position at all - one alert that names it, with what is
+    wrong with what was tracked and what to do about it - on every check, while
+    the position beside it is judged as ever."""
+    quotes = {'data': [{'symbol': 'BHP', 'last': 50.0 * (1 + move)}, {'symbol': 'CBA', 'last': 97.0}]}
+    engine, _ = engine_tracking([position, ('CBA', 'LONG', 100.0, 350, -1.5, 2.0)], quotes)
+    expected = [
+        'STOP-LOSS CBA: LONG 350@100.00, now 97.00 (-3.00%). Threshold: -1.5%. Consider closing.',
+        f'{NO_RECORD_LINE}BHP ({reason}) — stop-loss/target checks were SKIPPED for these positions this cycle. '
+        'Untrack them and track them again with valid values (track_position).']
+    assert check(engine) == expected
+    assert check(engine) == expected                              # and again at the next check
+
+
+@_SETTINGS
+@given(side=st.one_of(st.text(max_size=8), st.sampled_from(['buy', 'sell', 'BUY', 'SELL', 'long ', ' LONG', 'short\n',
+                                                             'L O N G', 'Long ', 'LONG', 'SHORT', 'short', 'Long',
+                                                             'sHoRt'])),
+       move=st.sampled_from([-0.04, 0.04]))
+def test_whatever_text_is_tracked_as_the_side_the_advice_is_never_the_wrong_way_round(side, move):
+    """For EVERY string - ``track_position`` takes them all: when its capitals spell
+    LONG or SHORT, a 4% move against the position is a STOP-LOSS and one in its
+    favour a TARGET-HIT; when they do not, the position gets no judgement at all
+    and is named with the side it holds. Never a stop for a gain, never a target
+    for a loss - the half of BUG-100's third behaviour that is the monitor's."""
+    engine, _ = engine_tracking([('BHP', side, 50.0, 350, -1.5, 2.0)],
+                                {'data': [{'symbol': 'BHP', 'last': 50.0 * (1 + move)}]})
+    (alert,) = check(engine)
+    stored = side.upper()
+    if stored in ('LONG', 'SHORT'):
+        against = (move < 0) if stored == 'LONG' else (move > 0)
+        assert alert.startswith(f"{'STOP-LOSS' if against else 'TARGET-HIT'} BHP: {stored} 350@50.00, ")
+    else:
+        assert alert.startswith(f'{NO_RECORD_LINE}BHP (side {stored!r} is not LONG or SHORT) — ')
+        assert 'STOP-LOSS' not in alert and 'TARGET-HIT' not in alert
+
+
+def test_a_position_tracked_with_an_order_side_reaches_the_model_through_the_hook_on_every_pass():
+    """What the model is told is what the hook injects: the position it tracked as
+    "BUY" is named in the one message of each monitor pass, beside the stop of the
+    position next to it - until it is untracked and tracked again as a LONG, after
+    which it is judged."""
+    loop = Loop([('BHP', 'BUY', 50.0, 350), ('PLS', 'SHORT', 4.58, 3800, -3.0, 3.5)],
+                {'data': [{'symbol': 'BHP', 'last': 48.0}, {'symbol': 'PLS', 'last': 4.80}]})
+    interval = loop.engine.TradingLoop.config['monitor_interval_seconds']
+    named = (f"{NO_RECORD_LINE}BHP (side 'BUY' is not LONG or SHORT) — stop-loss/target checks were SKIPPED for these "
+             'positions this cycle. Untrack them and track them again with valid values (track_position).')
+    stop_of_the_short = 'STOP-LOSS PLS: SHORT 3800@4.58, now 4.80 (-4.80%). Threshold: -3.0%. Consider closing.'
+    for _ in range(2):
+        assert loop.pass_().inject == [message_of([stop_of_the_short, named])]
+        loop.clock.now += interval
+        loop.state['last_cycle_time'] = loop.clock.now - 1
+    asyncio.run(loop.engine.untrack_position('BHP'))
+    asyncio.run(loop.engine.track_position('BHP', 'LONG', 50.0, 350))
+    assert loop.pass_().inject == [message_of([stop_of_the_short, STOP_AT_48])]
+
+
+# What the documentation of ``track_position`` does not describe either, and the monitor CAN evaluate: the
+# arithmetic has a meaning, so the position is judged on the numbers as they stand - exactly as before the
+# repair. Nothing here is repaired, and nothing here is endorsed: these are the positions only a refusal at the
+# call could keep off the watchlist, and that is the decision. (the call, the last trade, the one alert)
+TRACKED_AND_JUDGED_AS_GIVEN = [
+    # a stop that is not a loss: break-even alerts at the entry; a stop of +1.5 alerts on a GAIN below 1.5%
+    (('BHP', 'LONG', 50.0, 350, 0, 2.0), 49.99,
+     'STOP-LOSS BHP: LONG 350@50.00, now 49.99 (-0.02%). Threshold: 0.0%. Consider closing.'),
+    (('BHP', 'LONG', 50.0, 350, 1.5, 2.0), 50.50,
+     'STOP-LOSS BHP: LONG 350@50.00, now 50.50 (+1.00%). Threshold: 1.5%. Consider closing.'),
+    # a target that is not a gain: reached at the entry, and on a loss smaller than it
+    (('BHP', 'LONG', 50.0, 350, -1.5, 0), 50.00,
+     'TARGET-HIT BHP: LONG 350@50.00, now 50.00 (+0.00%). Threshold: +0.0%. Consider taking profit or adding.'),
+    (('BHP', 'LONG', 50.0, 350, -1.5, -2.0), 49.50,
+     'TARGET-HIT BHP: LONG 350@50.00, now 49.50 (-1.00%). Threshold: +-2.0%. Consider taking profit or adding.'),
+    # a quantity that is not a number of shares held: it is only printed (and truncated: 0.4 reads 0)
+    (('BHP', 'LONG', 50.0, 0), 48.00,
+     'STOP-LOSS BHP: LONG 0@50.00, now 48.00 (-4.00%). Threshold: -1.5%. Consider closing.'),
+    (('BHP', 'LONG', 50.0, 0.4), 48.00,
+     'STOP-LOSS BHP: LONG 0@50.00, now 48.00 (-4.00%). Threshold: -1.5%. Consider closing.'),
+    (('BHP', 'SHORT', 50.0, -350), 52.00,
+     'STOP-LOSS BHP: SHORT -350@50.00, now 52.00 (-4.00%). Threshold: -1.5%. Consider closing.'),
+]
+
+
+@pytest.mark.parametrize('position,last,alert', TRACKED_AND_JUDGED_AS_GIVEN,
+                         ids=[' '.join(repr(part) for part in position[1:]) for position, _, _ in
+                              TRACKED_AND_JUDGED_AS_GIVEN])
+def test_today_a_threshold_of_the_wrong_sign_and_a_quantity_that_is_not_held_are_judged_as_they_stand(
+        position, last, alert):
+    """TODAY, as it was before the repair and not endorsed: a stop that is not
+    negative, a target that is not positive and a quantity of zero or less are
+    stored by ``track_position`` and the position is judged on them as given."""
+    engine, _ = engine_tracking([position], {'data': [{'symbol': 'BHP', 'last': last}]})
+    assert check(engine) == [alert]
