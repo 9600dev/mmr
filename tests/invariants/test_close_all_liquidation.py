@@ -79,6 +79,12 @@ every book it can meet -
    inside another sentence - for a word that is in none of the sentences
    above. Words are walked, drawn and made to answer; they are not all words.
 
+   "Whatever IT is answered with" is, for the cancel-all, also what the real
+   one answers: a success that carries the ids of the orders it cancelled - a
+   liquidation of positions that have stops finds some - and its own failure,
+   which names the ones it could not cancel (``CANCEL_ALL_ANSWERS`` in the
+   harness: trader_service's own cancel-all, over a book of working orders).
+
 HOW the command words its report is not part of this: the lines it prints today
 are pinned in tests/test_helper_argv_contract.py, where rewording them is not a
 revision of the spec.
@@ -145,6 +151,7 @@ from agent_surface_harness import ANSWERS
 from agent_surface_harness import (OS_SAYS, WordsThatAnswer, a_receipt_that_never_came, in_words_that_answer,
                                    the_answer_to_an_intent)
 from agent_surface_harness import NOT_AN_ANSWER, Replied
+from agent_surface_harness import CANCEL_ALL_ANSWERS, WorkingOrders
 import errno
 import os
 from hypothesis import event
@@ -609,6 +616,34 @@ class TestAnAnswerIsFinal:
             not answer.is_success() and not answer.error for answer in answers)
         for carried in ('not_submitted', 'obj', 'warnings', 'exception', 'execution_outcome'):
             assert any(getattr(answer, carried, None) for answer in answers), f'no kind carries {carried}'
+
+    @pytest.mark.parametrize('answer', CANCEL_ALL_ANSWERS)
+    def test_the_cancel_all_answered_as_trader_service_answers_one_is_asked_for_once(self, answer):
+        """The kinds above are what an ORDER is answered with. What the cancel-all is
+        answered with by the real service is its own: a success that carries the
+        ids of what it cancelled (none; two; one), and a failure that names the
+        orders it could not cancel. A liquidation that asks again when the first
+        answer names orders - "until nothing is left" - or when it names orders
+        that are still working, has asked twice: the second cancel-all can arrive
+        after the closes have gone out, and cancel them. Asked for ONCE; the
+        closes go out after it, each once; exit status 0."""
+        rpc = AccountRpc(_READABLE, cancel_all=CANCEL_ALL_ANSWERS[answer]())
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, _READABLE)
+        assert result.returncode == 0
+
+    @_SETTINGS
+    @given(book=_books(min_open=1), working=st.lists(st.integers(min_value=1, max_value=99_999), unique=True,
+                                                     max_size=6), data=st.data())
+    def test_whatever_was_working_the_cancel_all_is_asked_for_once(self, book, working, data):
+        """Any book, any working orders, any of them not cancellable just now: the
+        real service's answer to the cancel-all, whatever it is, is final."""
+        in_the_way = data.draw(st.sets(st.sampled_from(working))) if working else set()
+        orders = WorkingOrders(*working, in_the_way=in_the_way)
+        rpc = AccountRpc(book, cancel_all=orders.cancel_all)
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, book)
+        assert orders.asked == 1 and result.returncode == 0
 
 
 # --------------------------------------------------------------------------- statements 4 and 5: the words
@@ -1233,3 +1268,38 @@ class TestPinnedRegressions:
         result = _liquidate(rpc, '--yes')
         assert rpc.more_than_reads.count('cancel_all') == 1
         _nothing_twice_and_nothing_else(rpc, book, result)
+
+    def test_a_cancel_all_that_names_the_orders_it_cancelled_is_not_asked_for_again(self):
+        """The wrong implementation the cancel-all's own answers were written against:
+        a handler that asks for the cancel-all again when the first answer names
+        orders - "until nothing is left". The fractional long in Sydney has a stop
+        (1088) and the short a trailing stop (1090); the real cancel-all answers
+        with a success that carries both ids. It was asked for ONCE, the two
+        closes went out after it, each once, and the exit status is 0."""
+        book = [Holding('WDS', 500001, 7.5, currency='AUD', exchange='ASX', primary='ASX', price=24.1, daily_pnl=6.0),
+                Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', price=41.6,
+                        daily_pnl=-9.0)]
+        stops = WorkingOrders(1088, 1090)
+        rpc = AccountRpc(book, cancel_all=stops.cancel_all)
+        result = _liquidate(rpc, '--yes')
+        assert stops.asked == 1 and stops.working == []
+        assert rpc.more_than_reads == ['cancel_all', 'place_order_simple', 'place_order_simple']
+        assert rpc.orders == [SentOrder(500001, 'WDS', 'SELL', 7.5, True, None),
+                              SentOrder(4036812, 'BHP', 'BUY', 340.0, True, None)]
+        assert result.returncode == 0
+
+    def test_nor_is_one_that_names_an_order_it_could_not_cancel(self):
+        """The same book; the trailing stop cannot be cancelled just now, and the real
+        cancel-all says so in its own words ("Failed to cancel: [1090]"). Asked
+        again, it would cancel it - after the closes had gone out. It was asked
+        for once; the stop that could not be cancelled is still working, which
+        is what the warning is for; the closes went out, each once."""
+        book = [Holding('WDS', 500001, 7.5, currency='AUD', exchange='ASX', primary='ASX', price=24.1, daily_pnl=6.0),
+                Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', price=41.6,
+                        daily_pnl=-9.0)]
+        stops = WorkingOrders(1088, 1090, in_the_way={1090})
+        rpc = AccountRpc(book, cancel_all=stops.cancel_all)
+        result = _liquidate(rpc, '--yes')
+        assert stops.asked == 1 and stops.working == [1090]
+        assert rpc.more_than_reads == ['cancel_all', 'place_order_simple', 'place_order_simple']
+        assert 'Failed to cancel: [1090]' in result.flat and result.returncode == 0
