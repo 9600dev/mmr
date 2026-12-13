@@ -1505,6 +1505,129 @@ def test_the_stand_ins_stay_while_the_seal_of_any_thread_is_in_force(underneath)
     assert underneath.now() == underneath.recorders and harness._seals == [] and harness._stood_in == []
 
 
+# --------------------------------------------------------------------------- whoever entered the seal, whoever tries
+
+# In every test above of a seal that a thread other than the main one enters
+# first, the attempt is made by the thread that entered it, and in front of a
+# recorder. Two seals passed all of them - and every other test of the package -
+# that are not the seal the harness describes:
+#
+# * one that, entered by a thread other than the main one, held THAT thread
+#   only and none started inside it. ``sealed()`` says "by this thread or by
+#   one started inside it"; and what a command starts from a thread of its own
+#   inside ``run_mmr``, called in a helper's worker with no seal around it, is
+#   exactly a thread started inside such a seal (the callback worker starts
+#   its child from one);
+# * one whose stand-ins, when a thread other than the main one put them in
+#   place, refused in front of a double and let the interpreter's own function
+#   through.
+#
+# With real spawn children each let one run to exit code 0 inside the seal,
+# nothing kept (measured 2026-12-13 on a copy of the tree). Both are two things
+# a seal can be told apart by, taken TOGETHER: who entered it and who tries;
+# who entered it and what is under the name. So the three are walked together
+# below and not one at a time: who enters the seal first (the main thread, and
+# each kind of thread that is not it), who makes the attempt (each kind of
+# thread a seal holds: HELD), and what the attempt is made in front of - a
+# recorder, the interpreter's own function, or nothing but the announcement
+# the interpreter makes itself.
+
+# Who enters the seal first.
+ENTERED_BY = {'the main thread': lambda work: work(), **NOT_THE_MAIN_THREAD}
+
+
+@pytest.mark.parametrize('route', MULTIPROCESSING)
+@pytest.mark.parametrize('by', HELD)
+@pytest.mark.parametrize('entered_by', ENTERED_BY)
+def test_whoever_entered_the_seal_and_whichever_thread_it_holds_tries_multiprocessing_starts_nothing(
+        underneath, entered_by, by, route):
+    """Every row of MULTIPROCESSING, tried by each kind of thread a seal holds -
+    the one that entered it, and each kind started inside it - in a seal that
+    each kind of thread enters first, with nothing sealed before it. Refused
+    where it is made and before the recorder under the name is reached; kept
+    on the seal; and when the seal ends the names are what they were."""
+    action, named, to_start = MULTIPROCESSING[route]
+
+    def seals_and_has_it_tried():
+        with sealed() as attempts:
+            return HELD[by](lambda: _ends_in(action)), list(attempts)
+
+    assert harness._seals == [] and harness._stood_in == []
+    ended, attempts = ENTERED_BY[entered_by](seals_and_has_it_tried)
+    assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+    assert underneath.reached == []
+    assert len(attempts) == 1, attempts
+    assert attempts[0].startswith(f'{named}: ') and to_start in attempts[0] and attempts[0] in str(ended)
+    assert harness._seals == [] and harness._stood_in == [] and underneath.now() == underneath.recorders
+
+
+@pytest.mark.parametrize('by', HELD)
+@pytest.mark.parametrize('entered_by', NOT_THE_MAIN_THREAD)
+@pytest.mark.parametrize('beside', BESIDE)
+@pytest.mark.parametrize('attempt', OWN)
+def test_a_stand_in_refuses_in_front_of_the_interpreters_own_function_in_a_seal_the_main_thread_does_not_enter(
+        monkeypatch, attempt, beside, entered_by, by):
+    """The interpreter's own function under the name that is tried (the test of
+    that, further up, seals on the main thread), inside a seal that each kind
+    of thread other than the main one enters first - as a helper's worker
+    enters ``run_mmr``'s. The attempt is made by that thread, and by each kind
+    of thread started inside its seal. The stand-ins that thread put in place
+    are in front of all five names; the attempt is refused by the one it was
+    made through, before the interpreter's function is reached; it is kept;
+    and when the seal ends the interpreter's own function is under the name
+    again."""
+    tried, action, _ = OWN[attempt]
+    box = _the_interpreters_own_under(monkeypatch, tried, beside)
+    where, name = Underneath.NAMES[tried]
+
+    def seals_and_has_it_tried():
+        with sealed() as attempts:
+            in_front = box.now()
+            bare = [called for called in Underneath.NAMES
+                    if in_front[called] is box.recorders[called] or in_front[called].__module__ != harness.__name__]
+            return threading.current_thread(), bare, HELD[by](lambda: _ends_in(action)), list(attempts)
+
+    assert harness._seals == [] and harness._stood_in == []
+    thread, bare, ended, attempts = NOT_THE_MAIN_THREAD[entered_by](seals_and_has_it_tried)
+    assert thread is not threading.main_thread()
+    assert bare == [], f'while sealed there is no stand-in in front of {bare}'
+    assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+    assert box.reached == []
+    assert len(attempts) == 1 and attempts[0].startswith(f'{ROUTE_OF[tried]}: '), attempts
+    assert attempts[0] in str(ended)
+    assert harness._seals == [] and harness._stood_in == []
+    assert box.now() == box.recorders and getattr(where, name) is box.own[tried]
+
+
+@pytest.mark.parametrize('by', HELD)
+@pytest.mark.parametrize('entered_by', ENTERED_BY)
+def test_whoever_entered_the_seal_every_announced_start_is_refused_for_each_kind_of_thread_it_holds(entered_by, by):
+    """The routes the interpreter announces, by the same walk: every event that
+    precedes a process, raised by each kind of thread a seal holds, in a seal
+    that each kind of thread enters first. Each is refused where it is raised
+    and kept, in the order they were raised; an event that starts no process
+    is nobody's business; and once the seal is over the thread that entered it
+    raises them all unhindered."""
+    events = sorted(harness._STARTS_A_PROCESS)
+
+    def raises_each():
+        return [_ends_in(lambda: _audited(event)) for event in events], _ends_in(lambda: _audited('open'))
+
+    def seals_and_has_them_raised():
+        with sealed() as attempts:
+            ended, harmless = HELD[by](raises_each)
+            kept = list(attempts)
+        return ended, harmless, kept, raises_each()      # ... and once more, the seal over
+
+    assert harness._seals == []
+    ended, harmless, kept, unsealed = ENTERED_BY[entered_by](seals_and_has_them_raised)
+    assert len(events) == 9 and [type(end) for end in ended] == [LeftTheProcess] * 9, f'not refused: {ended!r}'
+    assert harmless is None
+    assert [attempt.split(': ')[0] for attempt in kept] == events
+    assert unsealed == ([None] * 9, None)
+    assert harness._seals == []
+
+
 def test_the_autouse_fixture_ends_the_session_after_a_multiprocessing_attempt_as_well(underneath):
     """The fixture every module of the package imports, driven by hand: a child the
     test tried to start - and caught the refusal of, as a strict xfail does - ends
