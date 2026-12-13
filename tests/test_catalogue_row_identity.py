@@ -51,11 +51,12 @@ That is shown for a ticker with a dot of these sizes, and of no other:
   - generated ones (``dotted_tickers``) of seven shapes, none longer than
     sixteen characters and none with more than two dots.
 And for the text before a dot typed in these ways: bare; and WITH the dotted
-ticker's own exchange - at the accessor, at trader_service, through the SDK
-and the order RPC, in dispatched commands and beside a held position (`buy BA
---exchange LSE` beside a stored or a held `BA.` is not an order for BAE
-Systems); and, for the named ones, through the SDK also with that exchange
-and the dotted ticker's currency, and with its currency alone.
+ticker's own exchange - its listing venue, and its route where it is routed
+through SMART - at the accessor, at trader_service, through the SDK and the
+order RPC, in dispatched commands and (on the venue it is held on) beside a
+held position: `buy BA --exchange LSE` beside a stored or a held `BA.` is not
+an order for BAE Systems. For the named ones, through the SDK also with the
+listing venue and the dotted ticker's currency, and with its currency alone.
 NOT shown: a ticker with a dot of more than sixteen characters, or with four
 dots; one that also holds a space or another mark; one that is not a stock.
 On the order path and for the SDK's memory of held positions the constructed
@@ -1888,6 +1889,44 @@ def test_the_text_before_a_dot_typed_on_the_dotted_tickers_exchange_is_not_order
             f'for the two texts typed')
 
 
+ON_THE_ROUTE = [(ROGERS_B, 'RCI', ROGERS_NYSE), (BCE_PR_A, 'BCE', BCE), (BCE_PR_A, 'BCE.PR', None)]
+
+
+@pytest.mark.parametrize('held,typed,meant', ON_THE_ROUTE,
+                         ids=[f'{typed} on SMART beside {held["symbol"]}' for held, typed, _ in ON_THE_ROUTE])
+def test_the_text_before_a_dot_typed_on_the_dotted_tickers_route_is_the_listing_ib_has_there_or_nothing(db, held,
+                                                                                                        typed, meant):
+    """... and typed on the dotted ticker's ROUTE. `RCI.B` and `BCE.PR.A` are routed through SMART and listed
+    in Toronto, so SMART too is an exchange the stored row answers on - and there IB does list something under
+    the text before the dot: the New York `RCI`, the New York `BCE`. `RCI --exchange SMART` beside a stored
+    `RCI.B` is that New York listing, from IB: trader_service has no row for it, the SDK resolves the listing
+    IB has, and the order goes out for ITS conId and carries the text typed - never for the class B share,
+    which is the one stored row SMART leaves. `BCE --exchange SMART` likewise; `BCE.PR --exchange SMART`, which
+    IB does not list, is refused and nothing is sent. The catalogue and IB are asked for the text as typed, on
+    SMART, and for nothing else."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**spec) for spec in (*DOTTED, *LONGER_DOTTED)] + [definition(**AMD)]))
+    service = Service(accessor, ib=listings(*DOTTED, *LONGER_DOTTED, AMD, BOEING, ROGERS_NYSE, BCE))
+    sdk = sdk_for(service)
+    whole, route, beside = held['symbol'], held['exchange'], f'beside a stored {held["symbol"]}'
+    assert route == 'SMART' != held['primary'] and venues_of(held) == ['SMART', held['primary']]
+    assert sdk.resolve(whole, exchange=route) == [definition(**held)] and service.ib_requests == []   # remembered
+    served = service.resolve_symbol(typed, exchange=route, sec_type='STK')
+    assert served == [], (
+        f'trader_service answered {typed} on SMART {beside} with {[(row.conId, row.symbol) for row in served]}')
+    resolved = sdk.resolve(typed, exchange=route)
+    assert resolved == ([definition(**meant)] if meant else []), (
+        f'the SDK resolved {typed} on SMART {beside} to {[(row.conId, row.symbol) for row in resolved]}')
+    refusal = refused(lambda: sdk.buy(typed, quantity=140, market=True, exchange=route))
+    sent = [(order['contract'].conId, order['contract'].symbol) for order in service.orders]
+    assert sent == ([(meant['con_id'], typed)] if meant else []), (
+        f'`buy {typed} --exchange SMART` {beside} sent an order for {sent}')
+    assert refusal == (None if meant else f'Could not resolve symbol: {typed}')
+    assert set(service.asked_of_ib()) == {(typed, 'STK', route, '')}, f'IB was asked {service.asked_of_ib()}'
+    assert set(service.local_questions) == {(whole, route, '', 'STK'), (typed, route, '', 'STK')}, (
+        f'the catalogue was asked {sorted(set(service.local_questions))} - not only for the two texts typed')
+
+
 @pytest.mark.parametrize('stored_too', [False, True],
                          ids=['the dotted tickers not stored', 'the dotted tickers stored'])
 def test_a_ticker_typed_with_its_dot_and_no_exchange_is_never_ordered_as_the_text_before_the_dot(db, stored_too):
@@ -2451,6 +2490,35 @@ def test_no_dispatched_command_takes_the_text_before_a_dot_on_the_dotted_tickers
     assert set(service.asked_of_ib()) == {(typed, 'STK', exchange, currency)}, service.asked_of_ib()
     assert set(service.local_questions) == {(typed, exchange, '', 'STK')}, (
         f'{command}: the catalogue was asked {sorted(set(service.local_questions))} - not only for the text typed')
+    assert stored(db, 'watch') == [definition(**spec) for spec in DOTTED] + [definition(**AMD)]
+
+
+@pytest.mark.parametrize('argv', [
+    ('resolve', 'RCI', '--exchange', 'SMART'),
+    ('buy', 'RCI', '--market', '--quantity', '140', '--exchange', 'SMART'),
+    ('sell', 'RCI', '--limit', '41.37', '--quantity', '140', '--exchange', 'SMART'),
+    ('universe', 'add', 'us_watch', 'RCI', '--exchange', 'SMART', '--currency', 'USD'),
+], ids=lambda argv: ' '.join(argv))
+def test_a_dispatched_command_for_the_text_before_a_dot_on_the_dotted_tickers_route_is_for_the_listing_ib_has(
+        dotted_stack, capsys, argv):
+    """Through the real parser and dispatch, on the ROUTE of the stored `RCI.B` - SMART - where IB lists the New
+    York `RCI`: each command does what it does to that listing, conId 11017 - shown, ordered, filed - and
+    nothing to the class B share, the one stored row SMART leaves, which the answer never shows. IB is asked
+    for `RCI` on SMART as typed."""
+    out = run_cli(dotted_stack.sdk, capsys, *argv)
+    service, db = dotted_stack.service, dotted_stack.db
+    command = f'`{" ".join(argv)}` beside a stored RCI.B'
+    assert 'RCI.B' not in out and str(ROGERS_B['con_id']) not in out, out
+    assert service.sent_conids() == ([ROGERS_NYSE['con_id']] if argv[0] in ('buy', 'sell') else []), (
+        f'{command} sent an order for conId {service.sent_conids()}')
+    assert all(order['contract'].symbol == 'RCI' for order in service.orders)
+    assert stored(db, 'us_watch') == ([definition(**ROGERS_NYSE)] if argv[0] == 'universe' else []), (
+        f'{command} stored {stored_ids(db, "us_watch")}')
+    if argv[0] == 'resolve':
+        assert str(ROGERS_NYSE['con_id']) in out
+    currency = 'USD' if argv[0] == 'universe' else ''
+    assert set(service.asked_of_ib()) == {('RCI', 'STK', 'SMART', currency)}, service.asked_of_ib()
+    assert set(service.local_questions) == {('RCI', 'SMART', '', 'STK')}, service.local_questions
     assert stored(db, 'watch') == [definition(**spec) for spec in DOTTED] + [definition(**AMD)]
 
 
