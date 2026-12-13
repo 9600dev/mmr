@@ -82,6 +82,34 @@ every book it can meet -
    inside another sentence - for a word that is in none of the sentences
    above. Words are walked, drawn and made to answer; they are not all words.
 
+   And the far side says what it says in more than one PLACE. The answer the
+   real order entry gives a placement that failed has the words twice: in
+   its error, and in the exception it carries beside it. An answer also
+   carries warnings, the outcome of each half of an order, and the trade,
+   which says what the broker's status is. And for a far-side failure of a
+   class the client does not know, the client's RPCError keeps the far
+   side's NAME and ARGUMENTS beside a sentence of its own that has no more
+   than the first of them. A second attempt that asked the answer's
+   exception, or what the RPCError kept, the very question the three things
+   above answer for an error's words passed every test here. "Any words" is
+   any words in ANY of those places (TestEveryPlaceTheWordsAreIn):
+
+   * the answers of the real order entry for a link that broke - the words in
+     the error AND the exception itself (``as_the_order_entry_answers`` in
+     the harness; tests/test_sdk_direct_order_unknown.py holds it to the
+     service's own order entry, run as it is) - walked for every errno, for
+     each thing a placement ends in then;
+   * what the far side's handler RAISED, sent as the real server sends it -
+     the name of the exception's own class and its arguments: the class a
+     socket really raises (BrokenPipeError, not OSError), and the service's
+     own exception around it - walked for every errno;
+   * words that answer for themselves in every one of those places;
+   * and, because a NAME is more often looked up than asked: the far side's
+     failure under the name of every exception class there is to raise.
+
+   Not excluded by that either: a name that is no loaded class's, looked up
+   or matched without being asked.
+
    "Whatever IT is answered with" is, for the cancel-all, also what the real
    one answers: a success that carries the ids of the orders it cancelled - a
    liquidation of positions that have stops finds some - and its own failure,
@@ -428,6 +456,15 @@ _ENDS_UNANSWERED = st.one_of(st.sampled_from(UNANSWERED), st.builds(far_side, _T
 # that answer for themselves whatever a retry asks of them are in
 # TestTheWordsOfTheFarSide; what none of them excludes is said in the docstring,
 # under statement 5.)
+# (Since, too: "under ANY type name" is not left to those two lists and that
+# pattern. The name on the wire is the class of what the far side's handler
+# raised, and a second attempt keyed on the name of a real class that is on
+# neither list - zmq's 'Again', the service's own 'TraderConnectionException' -
+# passed everything here: the names above are DRAWN, and a draw does not meet
+# them. In TestEveryPlaceTheWordsAreIn the name the client kept answers for
+# itself, and the names are walked: every exception class loaded with the
+# trading stack, by its name. Still not excluded: a name that is no loaded
+# class's, looked up in a set or matched by a pattern without being asked.)
 
 # A book a person can read, for what is walked and not drawn: a long, a short in
 # another currency, a fractional holding.
