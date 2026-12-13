@@ -1416,6 +1416,128 @@ def test_what_the_service_says_of_its_link_afterwards_is_no_reason_to_send_again
     assert len(_AFTER_THE_REQUEST_HAD_LEFT) == 3 and all(ending.left for ending in _AFTER_THE_REQUEST_HAD_LEFT)
 
 
+# --------------------------------------------------------------------------- whatever the far side's exception is called
+
+# A far-side failure reaches the SDK under a NAME: the class of what the handler
+# raised. "Under any type name", above, is names from two lists and names drawn
+# from a pattern - and a ``close_position`` that sent the close again when the
+# name was 'Again' (zmq's class for "try again") or 'TraderConnectionException'
+# (the service's own) passed every test: neither is on the lists, and the
+# pattern does not draw them. Names that answer for themselves (above) settle a
+# second attempt that ASKS the name - is it this, does it end in that. A name
+# is more often looked up - in a set, in a mapping - and that does not ask it.
+# So the names are walked as well: every exception class this process has
+# loaded, the trading stack's and those of everything it depends on, each by
+# its name (``every_exception_class_there_is``). These are the names a reply
+# of this stack can carry. What stays outside: a name that is no loaded
+# class's, looked up or matched without being asked.
+
+_THE_SERVICES_SENTENCE = a_receipt_that_never_came(OS_SAYS['EPIPE'])
+
+
+def _under_each_name_in_turn(what_went_wrong) -> dict:
+    """``what_went_wrong(lost)`` for each name there is, in turn - ``lost(method)``
+    being what the real client makes, anew each time it is called, of a
+    far-side exception of that name around the service's sentence for a pipe
+    that broke: the names for which it says something, with what it says."""
+    wrong = {}
+    for name in every_exception_class_there_is():
+        said = what_went_wrong(lambda method='place_order_simple', name=name: far_side(
+            name, _THE_SERVICES_SENTENCE).of(method))
+        if said:
+            wrong[name] = said
+    return wrong
+
+
+def test_a_close_is_sent_once_whatever_the_far_sides_exception_is_called():
+    """`close X --yes`, its order ended by a far-side failure under the name of
+    every exception class there is: for none of them did anything but ONE
+    order reach the order entry, and under every one the command failed."""
+    def close(lost):
+        rpc = AccountRpc(BOOK, place_order_simple=_never_answers(lost()))
+        result = _through_the_console(_THE_SHORT, sdk_over(rpc))
+        if rpc.orders != [_ITS_ORDER] or rpc.more_than_reads != ['place_order_simple'] or (
+                result is not None and result.returncode != 1):
+            return rpc.more_than_reads, result and result.returncode
+
+    assert _under_each_name_in_turn(close) == {}
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_a_direct_order_is_handed_over_once_whatever_the_far_sides_exception_is_called(side):
+    """`buy` / `sell` likewise: handed over ONCE under every name, and the command
+    failed."""
+    def order(lost):
+        sdk, rpc = _sdk(_never_answers(lost()))
+        result = _through_the_console([side, *_A_DIRECT_ORDER], sdk)
+        if rpc.more_than_reads != ['place_order_simple'] or (result is not None and result.returncode != 1):
+            return rpc.more_than_reads, result and result.returncode
+
+    assert _under_each_name_in_turn(order) == {}
+
+
+def test_the_sdk_makes_one_attempt_whatever_the_far_sides_exception_is_called():
+    """The SDK itself, where a second attempt keyed on the kept name would be:
+    ``MMR.close_position`` (a long and a short), ``MMR.place_protective_order``
+    and ``MMR.cancel_all``, each ended under every name there is. ONE call of
+    the entry it uses, and nothing else."""
+    def sdk_calls(lost):
+        said = []
+        for held in (7.5, -340.0):
+            rpc = AccountRpc([Holding('BHP', 4036812, held, currency='AUD', exchange='ASX', primary='ASX', price=41.6)],
+                             place_order_simple=_never_answers(lost()))
+            try:
+                sdk_over(rpc).close_position('BHP', con_id=4036812)
+            except Exception:
+                pass
+            if rpc.orders != [SentOrder(4036812, 'BHP', 'SELL' if held > 0 else 'BUY', abs(held), True, None)] or (
+                    rpc.more_than_reads != ['place_order_simple']):
+                said.append(('close_position', held, rpc.more_than_reads))
+        rpc = RecordingRpc(place_standalone_order=_never_answers(lost('place_standalone_order')))
+        sdk = sdk_over(rpc)
+        sdk._resolve_contract = lambda symbol, sec_type='STK', exchange='', currency='': Contract(
+            conId=4036812, symbol='BHP', secType=sec_type, exchange=exchange or 'SMART', primaryExchange='ASX',
+            currency=currency or 'AUD')
+        try:
+            sdk.place_protective_order('BHP', 'BUY', 340, 'STP', aux_price=44.5, exchange='ASX', currency='AUD',
+                                       con_id=4036812)
+        except Exception:
+            pass
+        if rpc.more_than_reads != ['place_standalone_order']:
+            said.append(('place_protective_order', rpc.more_than_reads))
+        rpc = AccountRpc(BOOK, cancel_all=_never_answers(lost('cancel_all')))
+        try:
+            sdk_over(rpc).cancel_all()
+        except Exception:
+            pass
+        if rpc.more_than_reads != ['cancel_all']:
+            said.append(('cancel_all', rpc.more_than_reads))
+        return said
+
+    assert _under_each_name_in_turn(sdk_calls) == {}
+
+
+def test_the_names_that_are_walked_are_the_names_a_reply_of_this_stack_can_carry():
+    """``every_exception_class_there_is``: each name once, in order; every class the
+    client rebuilds by name; what a socket really raises; the service's own;
+    zmq's; the store's - and the two names the walk was written for. Each is
+    the name of a class that is loaded and can be raised, which is why the
+    real server can send it."""
+    names = every_exception_class_there_is()
+    assert names == sorted(set(names)) and len(names) > 300
+    assert set(REBUILT_BY_NAME) <= set(names)
+    assert {'Again', 'TraderConnectionException'} <= set(names)                      # ... the two that got through
+    assert {'TraderException', 'ZMQError', 'ContextTerminated', 'IOException', 'TransactionException',
+            'BrokenPipeError', 'ConnectionResetError', 'BlockingIOError', 'InterruptedError', 'InvalidStateError',
+            'BrokenExecutor', 'SequenceContainsNoElementsError', 'RPCError', 'DillDeserializationError'} <= set(names)
+    import trader.common.exceptions
+    assert type(zmq.Again()).__name__ == 'Again' and issubclass(zmq.Again, Exception)
+    assert issubclass(trader.common.exceptions.TraderConnectionException, Exception)
+    lost = far_side('Again', _THE_SERVICES_SENTENCE).of('place_order_simple')
+    assert type(lost) is clientserver.RPCError and lost.exc_type == 'Again'
+    assert lost.exc_args == (_THE_SERVICES_SENTENCE,) and 'Broken pipe' in lost.exc_args[0]
+
+
 # --------------------------------------------------------------------------- UNANSWERED is the client's own
 
 def _raises_of(function) -> list:
