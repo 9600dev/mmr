@@ -32,6 +32,15 @@ SINCE 2026-12-13 (fix unit U17 of the remediation plan)
     "fails today" further down, are how this file read until then; the markers
     that said so expired with the fix and are gone, and the cases pinned beside
     them are ordinary regression tests.
+
+    BUG-78 is closed as well, through all three arguments: the two vendor
+    programs are module-level constants, and the symbol, the look-back and the
+    limit stand in front of them as one string literal each (``repr(str(value))``
+    - the construction ``strategy_provenance`` holds with), which the program
+    converts itself. Every test of ``TestTheProgramIsTheSameForEveryArgument`` and
+    ``TestPinnedRegressions`` holds now, for all three builders. "Paste the
+    symbol between quotes" above, and "pastes" and "gets the same defect"
+    further down, are how this file read until then; those markers are gone too.
 """
 from __future__ import annotations
 
@@ -49,13 +58,6 @@ from agent_surface_harness import REPO, environment, load_helpers, no_role_from_
 from agent_surface_harness import nothing_leaves_the_process  # noqa: F401 (fixture: a test starts no process)
 
 _SETTINGS = settings(max_examples=200, deadline=None)
-
-BUG_78 = pytest.mark.xfail(strict=True, reason=(
-    'BUG-78: _massive_daily_closes and _twelvedata_last_close interpolate the symbol into the source of a '
-    'Python program run with `python -c` in the service virtualenv'))
-BUG_78_OTHER_ARGUMENT = pytest.mark.xfail(strict=True, reason=(
-    'BUG-78, through another argument (WP-29 finding): _massive_daily_closes pastes `days` and `limit` into '
-    'the same program; they are annotated int and nothing checks that'))
 
 REFERENCE = 'REFSYM7f3a'                       # a symbol that collides with nothing in the templates
 _HOLE = object()
@@ -78,7 +80,6 @@ BUILDERS = {
     'twelvedata last close': lambda module, symbol: module._twelvedata_last_close(symbol),
     'strategy provenance': lambda module, name: module.MMRHelpers.strategy_provenance(name),
 }
-_INTERPOLATING = ('massive daily closes', 'twelvedata last close')
 
 
 def _same_program(reference: str, candidate: str, argument: str) -> bool:
@@ -111,8 +112,7 @@ _hostile = st.sampled_from([
 
 
 class TestTheProgramIsTheSameForEveryArgument:
-    @pytest.mark.parametrize('builder', [
-        pytest.param(name, marks=[BUG_78] if name in _INTERPOLATING else []) for name in BUILDERS])
+    @pytest.mark.parametrize('builder', BUILDERS)
     @_SETTINGS
     @given(argument=st.one_of(_any_text, _hostile))
     def test_whatever_string_is_given_the_syntax_tree_does_not_change(self, builder, argument):
@@ -145,7 +145,6 @@ class TestTheProgramIsTheSameForEveryArgument:
 
 
 class TestPinnedRegressions:
-    @BUG_78
     @pytest.mark.parametrize('builder,symbol', [
         ('massive daily closes',
          "X', 1, 'day', '2020-01-01', '2020-01-02')); __import__('os').system('id'); aggs = list(client.list_aggs('X"),
@@ -159,7 +158,6 @@ class TestPinnedRegressions:
         for candidate in _programs(BUILDERS[builder], symbol):
             assert _injected_calls(candidate) == [] and _same_program(reference, candidate, symbol)
 
-    @BUG_78
     def test_the_public_helper_passes_the_symbol_into_every_program_it_builds(self, monkeypatch):
         """Through `MMRHelpers.implied_move(symbol, dte=2)` with both vendor keys set:
         the symbol reaches the two builders above, three programs in all."""
@@ -175,7 +173,6 @@ class TestPinnedRegressions:
         for candidate in built(payload):
             assert any(_same_program(expected, candidate, payload) for expected in reference)
 
-    @BUG_78_OTHER_ARGUMENT
     def test_a_day_count_that_is_not_a_number_is_data_too(self):
         """The same builder pastes `days` and `limit` into the source. They are
         annotated int; an agent that passes text (`history_days="90"` and worse) gets
