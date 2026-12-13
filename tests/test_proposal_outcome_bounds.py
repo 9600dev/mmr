@@ -354,17 +354,18 @@ def _tracked_rows(tmp_path):
 
 
 def test_the_tracker_writes_a_fill_it_cannot_price_as_unproven(tmp_path):
-    """The precondition of the defect below, pinned so the xfail cannot turn
-    green because the rows changed."""
+    """The precondition of the test below, pinned so that it cannot pass
+    because the rows changed."""
     fills = [(e.quantity, e.price, e.metadata.get('price_evaluable'), e.metadata.get('cumulative_filled'))
              for e in _tracked_rows(tmp_path) if e.event_type is EventType.ORDER_FILLED]
     assert fills == [(40.0, 0.0, False, 40.0), (20.0, 12.0, True, 60.0)]
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-45: fill_outcome divides the notional of the priced fill '
-                                       'deltas by all the shares filled: 40 shares the tracker could '
-                                       'not price and 20 @ 12.00 are reported "filled 60 @ 4"')
 def test_an_unpriced_fill_delta_does_not_drag_the_average_below_every_fill(tmp_path):
+    """BUG-45, the average: fill_outcome divided the notional of the priced
+    fill deltas by all the shares filled - 40 shares the tracker could not
+    price and 20 @ 12.00 were reported "filled 60 @ 4". (What it reports now,
+    for every sequence of fills: tests/test_fill_outcome_average_rule.py.)"""
     from trader.trading.proposal_outcome import fill_outcome
 
     result = fill_outcome(_tracked_rows(tmp_path), [17], 100, action='BUY')

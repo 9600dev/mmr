@@ -12,6 +12,8 @@ the broker status). Pure function — no I/O.
 """
 from typing import Any, Iterable, Optional
 
+from trader.data.fill_pairing import fill_price_or_none
+
 FILLED = 'filled'
 PARTIAL = 'partially_filled'
 CANCELLED_UNFILLED = 'cancelled_unfilled'
@@ -64,13 +66,28 @@ def fill_outcome(events: Iterable[Any], order_ids: Iterable[int],
     Returns:
         dict with ``outcome`` (filled | partially_filled | cancelled_unfilled |
         rejected | working | unknown), ``filled_quantity``, ``avg_fill_price``
-        (None when nothing filled), ``exit_filled_quantity``,
-        ``exit_avg_fill_price`` (None when no exit leg filled) and per-order
-        ``orders`` detail (``filled_quantity``, ``state``, ``role``:
+        (None when nothing filled, or when a fill row has no proven price),
+        ``exit_filled_quantity``, ``exit_avg_fill_price`` (None when no exit
+        leg filled, or when one of its fill rows has no proven price) and
+        per-order ``orders`` detail (``filled_quantity``, ``state``, ``role``:
         entry | exit).
+
+    The average is the volume-weighted price of the fill rows read for that
+    side, and it is a number only when EVERY one of them has a proven price -
+    the ledger's rule for what a fill price is (``fill_price_or_none``:
+    positive, finite, below IB's unset sentinel, not marked
+    ``price_evaluable: False``). A replay can prove that shares filled without
+    proving what they cost; such shares count in ``filled_quantity`` and make
+    the average unknown. It used to be the notional of the PRICED rows divided
+    by ALL the shares: 40 unpriced + 20 @ 12.00 read "filled 60 @ 4" (BUG-45).
+
+    Not decided here (decision 13e): shares the broker's cumulative figure
+    reports beyond the rows read (an early row outside the window the journal
+    is read through) have no price either, and the average is still that of
+    the rows read - tests/test_proposal_outcome_table.py pins it.
     """
     ids = [int(o) for o in (order_ids or [])]
-    per: dict = {oid: {'filled': 0.0, 'cum': 0.0, 'notional': 0.0, 'terminal': None,
+    per: dict = {oid: {'filled': 0.0, 'cum': 0.0, 'priced': 0.0, 'notional': 0.0, 'terminal': None,
                        'remaining': None, 'events': 0, 'side': ''} for oid in ids}
     for ev in sorted(events, key=lambda e: (getattr(e, 'timestamp', None) is None,
                                             getattr(e, 'timestamp', None) or 0,
@@ -85,10 +102,12 @@ def fill_outcome(events: Iterable[Any], order_ids: Iterable[int],
         kind = _etype(ev)
         if kind == 'ORDER_FILLED':
             q = float(getattr(ev, 'quantity', 0) or 0)
-            px = float(getattr(ev, 'price', 0) or 0)
             if q > 0:
                 o['filled'] += q
-                if px > 0:
+                px = fill_price_or_none(getattr(ev, 'price', None),
+                                        price_evaluable=md.get('price_evaluable', True))
+                if px is not None:
+                    o['priced'] += q
                     o['notional'] += q * px
             cum = md.get('cumulative_filled')
             if isinstance(cum, (int, float)):
@@ -134,9 +153,16 @@ def fill_outcome(events: Iterable[Any], order_ids: Iterable[int],
             outcome = WORKING
 
     def average_price(oids: list) -> Optional[float]:
-        priced = [per[oid] for oid in oids if per[oid]['notional'] > 0]
-        quantity = sum(o['filled'] for o in priced)
-        return (sum(o['notional'] for o in priced) / quantity) if quantity > _EPS else None
+        # Every share of the fill rows read, and those of them with a proven
+        # price. Unless the two are the same shares there is no average: what
+        # the priced rows cost divided by all the shares is a price nobody
+        # traded at, and divided by their own shares it is the price of a part
+        # printed beside the quantity of the whole.
+        counted = sum(per[oid]['filled'] for oid in oids)
+        priced = sum(per[oid]['priced'] for oid in oids)
+        if priced <= _EPS or counted - priced > _EPS:
+            return None
+        return sum(per[oid]['notional'] for oid in oids) / priced
 
     return {
         'outcome': outcome,
