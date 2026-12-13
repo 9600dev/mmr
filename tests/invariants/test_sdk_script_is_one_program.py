@@ -22,6 +22,16 @@ from text a model may have taken from a news item. ``strategy_provenance`` uses
 
 BUG-102: the helper's root constant is ``<repo>/skills``, not the repository, so a
 strategy file's path is not translated to the container's checkout.
+
+SINCE 2026-12-13 (fix unit U17 of the remediation plan)
+    BUG-102 is closed, and with it the path-boundary finding stated beside it
+    (X08-D04): the constant is the repository, and an argument is under it only
+    when it IS the root or goes on from it after a path separator. The class
+    ``TestTheRootIsTheRepository`` and the two path-boundary tests hold now.
+    "The root constant is ``<repo>/skills``" above, and "today's constant" and
+    "fails today" further down, are how this file read until then; the markers
+    that said so expired with the fix and are gone, and the cases pinned beside
+    them are ordinary regression tests.
 """
 from __future__ import annotations
 
@@ -43,15 +53,9 @@ _SETTINGS = settings(max_examples=200, deadline=None)
 BUG_78 = pytest.mark.xfail(strict=True, reason=(
     'BUG-78: _massive_daily_closes and _twelvedata_last_close interpolate the symbol into the source of a '
     'Python program run with `python -c` in the service virtualenv'))
-BUG_102 = pytest.mark.xfail(strict=True, reason=(
-    'BUG-102: the helper\'s root constant is <repo>/skills, so container-mode path translation maps a '
-    'repository path through the $HOME rule (or not at all) instead of to /home/trader/mmr'))
 BUG_78_OTHER_ARGUMENT = pytest.mark.xfail(strict=True, reason=(
     'BUG-78, through another argument (WP-29 finding): _massive_daily_closes pastes `days` and `limit` into '
     'the same program; they are annotated int and nothing checks that'))
-BOUNDARY = pytest.mark.xfail(strict=True, reason=(
-    'WP-29 finding (X08-D04, no BUG id): _translate_paths matches the repository root as a string prefix, '
-    'not on a path boundary - <root>-verify/x is rewritten as if it were inside the repository'))
 
 REFERENCE = 'REFSYM7f3a'                       # a symbol that collides with nothing in the templates
 _HOLE = object()
@@ -309,7 +313,6 @@ class TestContainerPathTranslation:
         once = module._translate_paths(list(arguments))
         assert module._translate_paths(list(once)) == once
 
-    @BOUNDARY
     @_SETTINGS
     @given(root=_roots, tail=_tail.filter(lambda tail: tail and not tail.startswith('/')))
     def test_a_match_is_on_a_path_boundary(self, root, tail):
@@ -320,7 +323,6 @@ class TestContainerPathTranslation:
         argument = root + tail
         assert module._translate_paths([argument]) == [_expected(argument, root)]
 
-    @BOUNDARY
     @pytest.mark.parametrize('root,argument,expected', [
         ('/Users/agent/dev/mmr', '/Users/agent/dev/mmr-verify/strategies/orb.py',
          '/home/trader/dev/mmr-verify/strategies/orb.py'),
@@ -348,7 +350,6 @@ class TestTheRootIsTheRepository:
     two levels above the checkout (as ~/dev/mmr is), so that the answer does not
     depend on where this test happens to run."""
 
-    @BUG_102
     @pytest.mark.parametrize('relative', ['strategies/smi_crossover.py', 'skills/mmr-skill/SKILL.md',
                                           'config_defaults/trader.yaml', ''])
     def test_a_path_in_the_repository_becomes_the_same_path_in_the_containers_checkout(self, relative):
@@ -359,7 +360,6 @@ class TestTheRootIsTheRepository:
         host_path = str(REPO / relative) if relative else str(REPO)
         assert module._translate_paths([host_path]) == [CONTAINER_ROOT + ('/' + relative if relative else '')]
 
-    @BUG_102
     def test_a_strategy_path_reaches_docker_as_the_containers_path(self):
         """The same, through a helper: `strategies_inspect(strategy=<repo>/strategies/...)`
         in container mode."""
