@@ -632,8 +632,11 @@ async def test_control_the_same_order_with_an_order_id_defers_a_strategy_exit(de
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-10: working_trades de-duplicates on (clientId, orderId); every manual order is (0, 0), '
-    'so several of them on one instrument collapse into one row and the rest are not counted'))
+    'decision needed: 3 (the undecided part of BUG-10) - working_trades de-duplicates on (clientId, orderId); '
+    'every manual order is (0, 0), so several of them on one instrument collapse into one row. That list is '
+    'what reduction coordination reads, and what an exit does about orders this client did not place is the '
+    "owner's. The concentration check no longer takes its count from it alone (Trader.every_working_order, "
+    '2026-12: tests/test_every_working_order.py)'))
 @pytest.mark.asyncio
 async def test_two_manual_orders_on_one_instrument_are_two_working_orders(desk):
     """probe_manual_orders_collapse / repro_working_trades_key: ib_async keeps

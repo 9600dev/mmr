@@ -1810,9 +1810,40 @@ class Trader():
         The arithmetic - and "unreadable is NaN, not flat" - is the pure,
         contracted ``gate_valuation.aggregate_exposure``; this method reads
         the position and the working-order book for it.
+
+        The book is read twice and the gate is handed the LARGER exposure.
+
+        ``working_trades`` is the list reduction coordination reads. It holds
+        ONE row for all the orders of a client that carry no API order id,
+        and an order placed by hand in TWS or the mobile app carries none: of
+        N such orders on one instrument, N - 1 were not counted here. Flat,
+        two manual BUY 400 working, a BUY 100 at 10.00 was judged as 5,000
+        where the book holds 9,000 (BUG-10). ``every_working_order`` holds one
+        row per order, and its count is the one that says what the position
+        can become.
+
+        Why the first reading is kept beside it. Counting more same-side
+        orders raises the figure whenever the order ADDS to the position read
+        here - every opening order while that read is current. It LOWERS the
+        figure when the position read here is on the other side of the order:
+        the opening half of a position-crossing order whose reduction has
+        already left the working set while the position still shows it, or a
+        position that moved after the order was classified. The orders are
+        then netted against shares, and the more of them are counted, the less
+        is left (100 long read, SELL 10 to open, manual SELL 30 + 30: 60
+        shares counting one of them, 30 counting both). Whatever the first
+        reading says in that state, an order it refuses stays refused: the
+        gate never gets less than it got before the second reading existed.
+
+        An order whose quantity cannot be read is never counted as nothing.
+        One the first list holds raises the coordinator's UNKNOWN, as it
+        always did; one that only the second list holds is raised as
+        ``WorkingOrdersUnreadableError``, the unreadable book both order
+        paths refuse an open on.
         """
         held = self._signed_position(int(contract.conId or 0))
         pending = 0.0
+        every = 0.0
         # The book is only read for an exposure that can be computed: with the
         # position unreadable the answer is NaN whatever is working.
         if exposure_readable(held, quantity):
@@ -1824,7 +1855,87 @@ class Trader():
                     # just-submitted same-direction open as no exposure at all.
                     # Same treatment as the reduction coordinator.
                     pending += _working_reduction_quantity(trade)
-        return aggregate_exposure(held, action, quantity, pending, order_value)
+            for trade in self.every_working_order(contract):
+                if str(trade.order.action).upper() == str(action).upper():
+                    try:
+                        # The same reading of each order as above.
+                        every += _working_reduction_quantity(trade)
+                    except RuntimeError as ex:
+                        # An order whose quantity cannot be read is never
+                        # counted as nothing. Only an order the first list does
+                        # not hold can end here (the loop above has just read
+                        # the others), and it is reported as what it is for
+                        # this check: a book that cannot be read, which both
+                        # order paths catch and refuse the open on. Let through
+                        # as the coordinator's RuntimeError it would leave the
+                        # expressive path's flip split by the back door, after
+                        # the reduction had been placed, and the reply and the
+                        # journal would say UNKNOWN and nothing of the
+                        # reduction.
+                        raise WorkingOrdersUnreadableError(
+                            'UNKNOWN: working orders unreadable: the quantity of a working order on '
+                            f'this side cannot be read (order id {trade.order.orderId}, '
+                            f'permId {getattr(trade.order, "permId", None)})') from ex
+        as_before = aggregate_exposure(held, action, quantity, pending, order_value)
+        every_order = aggregate_exposure(held, action, quantity, every, order_value)
+        if math.isnan(as_before) or math.isnan(every_order):
+            # Not a number is "unevaluable", which the gate refuses. It is
+            # never replaced by a number (max() of a NaN and a number is
+            # whichever came first).
+            return float('nan')
+        return max(as_before, every_order)
+
+    def every_working_order(self, contract: Contract) -> list:
+        """Every working order on ``contract`` in the pinned account, one row
+        per order: the book as the concentration check has to count it.
+
+        ``working_trades`` (below) keys its rows ``(clientId, orderId)``. An
+        order placed by hand in TWS or the mobile app has no API order id -
+        IB reports it with ``orderId`` 0, and ib_async files it under its
+        ``permId`` - so every such order of one client is the SAME row there
+        and only the last one read survives. That list is what reduction
+        coordination reads, and what an exit does about orders this client
+        did not place is the owner's decision; it is left exactly as it is.
+        This reader exists so that ``aggregate_position_value`` does not
+        inherit the collapse.
+
+        A row is an order:
+
+          * ``(clientId, orderId)`` for an order that has an API order id -
+            the key ``working_trades`` uses, so a locally captured trade and
+            the session's record of the same order are still one row;
+          * ``('permId', permId)`` for one that has none: IB's permanent id
+            of the order, whoever placed it;
+          * the ``Trade`` object itself when it has neither. Nothing is known
+            that could make two such records one order, and a record dropped
+            here is an order the check does not count.
+
+        The candidates, the instrument / account / finished-status filter and
+        the ``WorkingOrdersUnreadableError`` are those of ``working_trades``.
+        """
+        candidates = list(self._live_submitted_trades())
+        try:
+            candidates.extend(self.client.ib.openTrades())
+        except Exception as ex:
+            raise WorkingOrdersUnreadableError(
+                f'UNKNOWN: working orders unreadable: {type(ex).__name__}: {ex}') from ex
+        rows: dict = {}
+        for trade in candidates:
+            order = trade.order
+            if (getattr(trade.contract, 'conId', None) != contract.conId
+                    or getattr(order, 'account', '') != self.ib_account
+                    or trade.orderStatus.status in self._TERMINAL_STATUSES):
+                continue
+            if order.orderId:
+                key: tuple = (getattr(order, 'clientId', 0), order.orderId)
+            else:
+                perm_id = getattr(order, 'permId', 0)
+                # Only a whole number other than zero names an order. Anything
+                # else (unset, a stand-in) leaves the record a row of its own.
+                names_an_order = isinstance(perm_id, int) and not isinstance(perm_id, bool) and perm_id != 0
+                key = ('permId', perm_id) if names_an_order else ('trade', id(trade))
+            rows[key] = trade
+        return list(rows.values())
 
     def _live_submitted_trades(self) -> list:
         """Locally submitted trades that can still be believed.
