@@ -69,6 +69,7 @@ import concurrent.futures
 import dataclasses
 import functools
 import hashlib
+import inspect
 import logging
 import multiprocessing
 import multiprocessing.context
@@ -77,6 +78,7 @@ import multiprocessing.process
 import multiprocessing.resource_tracker
 import multiprocessing.util
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -85,6 +87,7 @@ import types
 from pathlib import Path
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 import agent_surface_harness as harness
@@ -729,6 +732,74 @@ MULTIPROCESSING = {
 # The route as an attempt names it -> what the recorder under that name calls itself.
 RECORDER_OF = {route: called for (_, _, route, _), called in zip(harness._UNANNOUNCED, Underneath.NAMES)}
 
+# A fork server that is ALREADY RUNNING, as this process sees one: the server
+# object has the server's pid, the address of its socket and the descriptor that
+# keeps it alive (``ForkServer.ensure_running`` sets the three together). That is
+# the state in which a request is all it takes - the server forks the child and
+# this process starts nothing - and every request in the rows above is made in
+# the other one: with no server running, where the launch would have to start
+# the server first and the primitive's stand-in refuses that anyway. A seal
+# whose two stand-ins for the request refused it only while no server was
+# running - "a server that is already running is older than the seal, somebody
+# else's, like a thread that is older" - passed every test of the package; with
+# a real server started before the seal, a child asked of it below the door ran
+# to exit code 0 inside the seal and nothing was kept (measured 2026-12-13 on a
+# copy of the tree).
+#
+# No process is that server here, and nothing listens at the address: a request
+# that got as far as connecting would end in FileNotFoundError. The pid is one
+# no process has - or the pid of a process that IS alive (this one: nothing in
+# the standard library signals a fork server's pid), for a seal that asks
+# whether the server still lives before it lets the request through. The state
+# is there for the length of the request and is taken away with it, whatever
+# was there before.
+_NO_SUCH_SOCKET = '/nonexistent/wp29/forkserver.sock'
+_RUNNING_UNDER = {'a pid no process has': lambda: NOBODYS_CHILD, 'the pid of a live process': os.getpid}
+
+
+def _asked_while_it_runs(ask, pid, the_modules_own: bool = True):
+    """``ask(server)`` - a request for a child - made while ``server`` is a fork
+    server that is already running, under the pid ``pid()``: the module's own
+    server object, or one of the caller's."""
+    def request():
+        server = (multiprocessing.forkserver._forkserver if the_modules_own
+                  else multiprocessing.forkserver.ForkServer())
+        kept_alive_by = os.pipe()
+        try:
+            with pytest.MonkeyPatch.context() as running:
+                running.setattr(server, '_forkserver_pid', pid())
+                running.setattr(server, '_forkserver_address', _NO_SUCH_SOCKET)
+                running.setattr(server, '_forkserver_alive_fd', kept_alive_by[1])
+                return ask(server)
+        finally:
+            for descriptor in kept_alive_by:
+                os.close(descriptor)
+    return request
+
+
+# The three ways a child is asked of a fork server: how, the name it is asked
+# through (as ``Underneath.NAMES`` calls it), the request, and whether the server
+# is the module's own.
+_ASKED = (
+    ("by the module's name", 'connect_to_new_process',
+     lambda server: multiprocessing.forkserver.connect_to_new_process([]), True),
+    ("on the module's own server object", 'ForkServer.connect_to_new_process',
+     lambda server: server.connect_to_new_process([]), True),
+    ("on a server object of the caller's", 'ForkServer.connect_to_new_process',
+     lambda server: server.connect_to_new_process([]), False),
+)
+
+# Each of the three, of a server that is running under each kind of pid:
+# what the row is called -> (the name the request is made through, the request).
+OF_A_RUNNING_FORK_SERVER = {
+    f'of a running server ({under}), {how}': (through, _asked_while_it_runs(ask, pid, own))
+    for under, pid in _RUNNING_UNDER.items() for how, through, ask, own in _ASKED}
+
+MULTIPROCESSING.update({
+    f'a child asked {row}': (request, route, 'a child of the fork server')
+    for row, (through, request) in OF_A_RUNNING_FORK_SERVER.items()
+    for route, called in RECORDER_OF.items() if called == through})
+
 
 @pytest.mark.parametrize('route', MULTIPROCESSING)
 def test_inside_a_seal_nothing_of_multiprocessing_starts_a_process(underneath, route):
@@ -841,6 +912,85 @@ def test_a_forkserver_child_started_below_the_door_ends_at_the_request_to_the_se
     assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
     assert underneath.reached == [] and child.pid is None
     assert attempts == ['multiprocessing.forkserver.connect_to_new_process: a child of the fork server']
+
+
+@pytest.mark.parametrize('handed', ['nothing', 'a pipe'])
+@pytest.mark.parametrize('under', _RUNNING_UNDER)
+def test_a_forkserver_child_started_below_the_door_is_refused_at_the_request_to_a_server_that_is_running(
+        underneath, under, handed):
+    """"Running or not" (above), for the state that sentence is about. The same
+    launch below the door - a reference to ``Process.start`` that somebody took
+    before the seal - while a fork server IS running: the request is all it
+    takes then, and it is what multiprocessing's own launch ends in. The child
+    is handed nothing, and then a pipe - so that the request multiprocessing
+    makes carries a descriptor, as it does for a pool's worker and for the
+    callback worker's child (the control, first: unsealed, the launch reaches
+    the request with none, and with one). Refused there, by the name the
+    launch makes it through; nothing reached; no child."""
+    context = multiprocessing.get_context('forkserver')
+    pipe = context.Pipe() if handed == 'a pipe' else ()
+
+    def a_child():
+        return context.Process(target=repr if pipe else os.getpid, args=pipe[1:], name='wp29-child')
+
+    def launch_of(child):
+        return _asked_while_it_runs(lambda server: underneath.own['start'](child), _RUNNING_UNDER[under])
+
+    try:
+        unsealed = _ends_in(launch_of(a_child()))
+        ((reached, (descriptors,), _),) = underneath.reached
+        assert isinstance(unsealed, ReachedTheInterpreter) and reached == 'connect_to_new_process'
+        assert len(descriptors) == len(pipe[1:])
+        underneath.reached.clear()
+
+        child = a_child()
+        with sealed() as attempts:
+            ended = _ends_in(launch_of(child))
+    finally:
+        for end in pipe:
+            end.close()
+    assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+    assert underneath.reached == [] and child.pid is None
+    assert attempts == ['multiprocessing.forkserver.connect_to_new_process: a child of the fork server']
+    server = multiprocessing.forkserver._forkserver      # ... and the server object is as it was found
+    assert server._forkserver_address != _NO_SUCH_SOCKET and server._forkserver_pid not in (NOBODYS_CHILD, os.getpid())
+
+
+def test_a_fork_server_that_is_running_is_one_by_everything_the_interpreter_sets_for_one():
+    """The scaffolding of the rows "of a server that is already running": while the
+    request is made the server object has all three things ``ensure_running``
+    gives a server it started - and no others exist: read from the interpreter's
+    own source, those three are every attribute ``ensure_running`` sets. Before
+    and after the request the object is what it was."""
+    set_by_the_interpreter = set(re.findall(r'self\.(_forkserver_\w+) = (?!None)',
+                                            inspect.getsource(multiprocessing.forkserver.ForkServer.ensure_running)))
+    assert set_by_the_interpreter == {'_forkserver_pid', '_forkserver_address', '_forkserver_alive_fd'}
+    seen: dict = {}
+
+    def looks(server):
+        seen.update({name: getattr(server, name) for name in set_by_the_interpreter}, server=server)
+        os.fstat(server._forkserver_alive_fd)            # a descriptor that is open, as a running server's is
+
+    the_modules = multiprocessing.forkserver._forkserver
+    for pid in _RUNNING_UNDER.values():
+        for the_modules_own in (True, False):
+            before = {name: getattr(the_modules, name) for name in set_by_the_interpreter}
+            _asked_while_it_runs(looks, pid, the_modules_own)()
+            server = seen.pop('server')
+            assert (server is the_modules) == the_modules_own
+            assert None not in seen.values()
+            assert seen['_forkserver_pid'] == pid() and seen['_forkserver_address'] == _NO_SUCH_SOCKET
+            assert not os.path.exists(seen['_forkserver_address'])
+            assert not any(getattr(server, name) == was for name, was in seen.items())       # taken away again
+            assert {name: getattr(the_modules, name) for name in set_by_the_interpreter} == before
+            assert the_modules_own or not any(getattr(server, name) for name in set_by_the_interpreter)
+            with pytest.raises(OSError):
+                os.fstat(seen['_forkserver_alive_fd'])   # ... and its descriptor is closed
+    assert not psutil.pid_exists(_RUNNING_UNDER['a pid no process has']())
+    assert psutil.pid_exists(_RUNNING_UNDER['the pid of a live process']())
+    assert len(OF_A_RUNNING_FORK_SERVER) == len(_ASKED) * len(_RUNNING_UNDER) == 6
+    assert {through for through, _ in OF_A_RUNNING_FORK_SERVER.values()} == {
+        'connect_to_new_process', 'ForkServer.connect_to_new_process'}     # both names the request has
 
 
 def test_the_fork_server_itself_is_not_started(underneath, monkeypatch):
@@ -1069,6 +1219,12 @@ OWN = {
     # not a descriptor, which the builtin refuses by itself (ValueError) before it forks anything.
     'the primitive, as multiprocessing calls it': (
         'fork_exec', lambda: multiprocessing.util.spawnv_passfds(Docker.BINARY, DOCKER_ARGV, (-1,)), ValueError),
+    # ... and the request once more, each way it is made, of a fork server that is ALREADY RUNNING: the
+    # state in which nothing else stands between the request and a child (OF_A_RUNNING_FORK_SERVER,
+    # above). Let through, the interpreter's own function first asks whether its server still runs -
+    # ``ensure_running``, where the recorder is.
+    **{f'the request {row}': (through, request, 'ForkServer.ensure_running')
+       for row, (through, request) in OF_A_RUNNING_FORK_SERVER.items()},
 }
 
 # What is under the OTHER four names meanwhile: recorders - or the interpreter's
