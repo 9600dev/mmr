@@ -22,6 +22,12 @@ spelling of the switch other than the exact string ``1`` leaves enforcement off
 say so. The third part of BUG-48 - that the log then called a switch that was
 set 'unset' - is fixed: the line names the value the switch holds
 (tests/test_runtime_gauntlet_switch_text.py).
+
+An enable that FAILED - refused by the gauntlet, or its worker could not start -
+is answered ERROR, and it must also leave nothing behind for a restart or a
+reload to carry out later (``TestAnEnableThatFailedIsNotCarriedOutLater``). The
+in-process half of the same rule, and what is stored for a disable, are in
+tests/test_runtime_authority_lifecycle.py.
 """
 import asyncio
 import logging
@@ -339,6 +345,140 @@ class TestAWorkerThatCannotStartAtEnable:
         assert deployment.strategy.state == StrategyState.ERROR
         assert not deployment.may_open()
         assert deployment.NAME not in deployment.runtime._callback_workers
+
+
+# ---------------------------------------------------------------------------
+# An enable that failed is not stored.
+# ---------------------------------------------------------------------------
+#
+# The class above says what a failed enable leaves behind in THIS process. What
+# it leaves in the store was pinned by nothing: a runtime that stores the enable
+# before the worker is known to have started, or before the gauntlet has
+# answered, passed every test - and then the next restart of the service, or
+# the next edit of the entry, carries out the enable the operator was told had
+# failed. The strategy runs, armed, and may open.
+#
+# "Nothing stored" is checked by what reads the store, not by reading the table:
+# a restart (a new runtime over the same files and the same trading database)
+# and a reload of an edited entry in the same process, each after whatever had
+# stopped the enable is out of the way.
+
+def _a_restart_of(deployment):
+    """A new strategy service over the same strategies directory and the same
+    trading database, loading the same entry: what follows a crash or a deploy."""
+    runtime = _make_runtime(deployment.strategies.parent, deployment.strategies)
+    runtime.duckdb_path = deployment.runtime.duckdb_path
+    if getattr(deployment.runtime, '_isolate_callbacks', False):
+        runtime._isolate_callbacks = True
+    runtime.load_strategy(**deployment.arguments)
+    return runtime
+
+
+def _what_reads_the_store(deployment, afterwards):
+    """(the deployment now loaded, whether it may open) after a restart or after
+    a reload of the edited entry."""
+    if afterwards == 'a restart':
+        runtime = _a_restart_of(deployment)
+    else:
+        deployment.load(params={'THRESHOLD': 6})
+        runtime = deployment.runtime
+    strategy = runtime.get_strategy(deployment.NAME)
+    assert strategy is not None, 'the deployment did not load'
+    return strategy, runtime._opening_authorized(deployment.NAME, strategy.ctx.deployment_generation)
+
+
+PREVIOUSLY = {'nobody had enabled or disabled it': StrategyState.INSTALLED,
+              'the operator had disabled it': StrategyState.DISABLED}
+AFTERWARDS = ['a restart', 'an edit of its entry']
+
+
+class TestAnEnableThatFailedIsNotCarriedOutLater:
+    @pytest.fixture
+    def child_processes(self, deployment, monkeypatch):
+        """The process-isolated runtime, with a child that starts when asked to."""
+        monkeypatch.setattr(_Worker, 'refuse', False)
+        monkeypatch.setattr(callback_worker_module, 'StrategyCallbackWorker', _Worker)
+        deployment.runtime._isolate_callbacks = True
+        return deployment
+
+    def _as_it_was(self, deployment, previously):
+        deployment.load()
+        if previously == 'the operator had disabled it':
+            assert deployment.enable() == StrategyState.RUNNING and deployment.may_open()
+            assert deployment.runtime.disable_strategy(deployment.NAME) == StrategyState.DISABLED
+        assert deployment.strategy.state == PREVIOUSLY[previously]
+
+    @pytest.mark.parametrize('afterwards', AFTERWARDS)
+    @pytest.mark.parametrize('previously', sorted(PREVIOUSLY))
+    def test_an_enable_whose_worker_could_not_start(self, child_processes, monkeypatch, previously, afterwards):
+        deployment = child_processes
+        self._as_it_was(deployment, previously)
+
+        monkeypatch.setattr(_Worker, 'refuse', True)
+        answer = asyncio.run(StrategyServiceApi(deployment.runtime).enable_strategy(deployment.NAME))
+        assert not answer.is_success(), 'the operator was told it failed'
+        assert deployment.strategy.state == StrategyState.ERROR and not deployment.may_open()
+        monkeypatch.setattr(_Worker, 'refuse', False)    # the child can start again; nobody asks it to
+
+        strategy, reopened = _what_reads_the_store(deployment, afterwards)
+
+        assert strategy.ctx.auto_execute is True, 'armed: only its state keeps it from opening'
+        assert strategy.state == PREVIOUSLY[previously] and not reopened, (
+            f'{previously}, then an enable failed because its worker could not start; after {afterwards} '
+            f'the strategy is {strategy.state.name}, authorized to open: {reopened}')
+
+    @pytest.mark.parametrize('afterwards', AFTERWARDS)
+    @pytest.mark.parametrize('previously', sorted(PREVIOUSLY))
+    def test_an_enable_the_gauntlet_refused(self, deployment, previously, afterwards):
+        """Refused for want of a PASS. The gauntlet is then run and passes - which
+        arms the strategy, and is not the operator enabling it."""
+        self._as_it_was(deployment, previously)          # armed, before enforcement was switched on
+
+        deployment.enforce()
+        answer = asyncio.run(StrategyServiceApi(deployment.runtime).enable_strategy(deployment.NAME))
+        assert not answer.is_success(), 'the operator was told it failed'
+        assert deployment.strategy.state == PREVIOUSLY[previously] and not deployment.may_open()
+        deployment.record()                              # a PASS for this exact source and class
+
+        strategy, reopened = _what_reads_the_store(deployment, afterwards)
+
+        assert strategy.ctx.auto_execute is True, 'armed: the PASS is there now'
+        assert strategy.state == PREVIOUSLY[previously] and not reopened, (
+            f'{previously}, then an enable was refused by the gauntlet; after {afterwards} the strategy is '
+            f'{strategy.state.name}, authorized to open: {reopened}')
+
+    @pytest.mark.parametrize('afterwards', AFTERWARDS)
+    def test_control_the_same_enable_when_it_succeeds_is_carried_out(self, child_processes, afterwards):
+        deployment = child_processes
+        deployment.load()
+        answer = asyncio.run(StrategyServiceApi(deployment.runtime).enable_strategy(deployment.NAME))
+        assert answer.is_success() and answer.obj == StrategyState.RUNNING
+
+        strategy, reopened = _what_reads_the_store(deployment, afterwards)
+
+        assert strategy.state == StrategyState.RUNNING and reopened
+
+    @pytest.mark.parametrize('afterwards', AFTERWARDS)
+    def test_a_disable_given_after_an_enable_that_failed_is_stored(self, child_processes, monkeypatch, afterwards):
+        """The strategy was running; its child died and could not be started
+        again (the second enable answers ERROR). The store still says ENABLED,
+        from the first. The operator's disable has to replace that - a disable
+        stored only for a RUNNING strategy would leave it, and the strategy
+        would be started by whatever reads the store next."""
+        deployment = child_processes
+        deployment.load()
+        assert deployment.enable() == StrategyState.RUNNING and deployment.may_open()
+        monkeypatch.setattr(_Worker, 'refuse', True)
+        assert deployment.enable() == StrategyState.ERROR and deployment.strategy.state == StrategyState.ERROR
+
+        assert deployment.runtime.disable_strategy(deployment.NAME) == StrategyState.DISABLED
+        monkeypatch.setattr(_Worker, 'refuse', False)    # by now its child could start again
+
+        strategy, reopened = _what_reads_the_store(deployment, afterwards)
+
+        assert strategy.state == StrategyState.DISABLED and not reopened, (
+            f'disabled after an enable that failed; after {afterwards} the strategy is {strategy.state.name}, '
+            f'authorized to open: {reopened}')
 
 
 # ---------------------------------------------------------------------------
