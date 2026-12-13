@@ -11,7 +11,8 @@ what the position cost. Two harms:
     row fell outside the window the journal is read through.
 
 The properties name those harms and are silent on how `fill_outcome` gets
-there. One of them does not hold today and is marked: BUG-45.
+there. One of them did not hold until 2026-12-14 (BUG-45: 40 unpriced + 20 @
+12.00 read "filled 60 @ 4") and was marked until then.
 """
 import datetime as dt
 import sys
@@ -109,9 +110,6 @@ class TestTheAverageIsAPriceThatWasTraded:
         assert result['filled_quantity'] == sum(quantity for fills in orders for quantity, _p in fills)
         assert result['avg_fill_price'] is None
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'BUG-45: fill_outcome divides the notional of the PRICED fills by ALL the shares filled, '
-        'and takes any positive price column as a price: 40 unpriced + 20 @ 12.00 reads 4.00'))
     @_SETTINGS
     @given(orders=st.lists(_order_fills(st.one_of(_PRICE, _NO_PRICE)), min_size=1, max_size=3))
     @example(orders=[[(40.0, 0.0), (20.0, 12.0)]])                 # the tracker's own rows: 4.00
@@ -130,9 +128,6 @@ class TestTheAverageIsAPriceThatWasTraded:
         else:
             assert average is None or _between(average, proven)
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'BUG-45: 40 shares proven filled with no price, then 20 @ 12.00, is reported '
-        '"filled 60 @ 4" - the only shares with a price traded at 12.00'))
     def test_forty_unpriced_and_twenty_at_twelve_is_not_sixty_at_four(self):
         result = fill_outcome(_events([[(40.0, 0.0), (20.0, 12.0)]]), [1], 100, action='BUY')
         assert result['filled_quantity'] == 60.0
