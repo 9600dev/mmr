@@ -35,6 +35,7 @@ import pytest
 from command_harness import (ACCOUNT, AMD, AMD_CALL, BHP_ADR, BHP_ASX, SHOP, TOYOTA, Desk, Holding, Listing,
                              catalogue, no_role_and_no_key, run_cli, sdk_over)
 from command_harness import a_wide_screen, rows_on_the_screen
+from command_harness import names_the_number as _names_the_number
 from trader.common.reactivex import SuccessFail
 
 
@@ -92,6 +93,50 @@ NEW_WP_10_3 = ('NEW-WP-10-3: the row map keeps a row\'s TICKER, not its conId, s
 NEW_WP_10_4 = ('NEW-WP-10-4: `mmr close AMD --conid <a conId that is not held>` answers "AMD: no open '
                'position — nothing to close" although AMD is open: the refusal names the ticker typed beside '
                'the conId, not the conId that found nothing')
+
+
+# Books in which one row is FLAT: a position that was closed earlier and that trader_service still reports,
+# at zero. (IB lists such rows in-session - the `portfolio` table has a filter for them - and the server's own
+# cache keeps one for good: BUG-23.) Each is given the zero it is reported with: 0.0, or -0.0.
+A_ROW_IS_FLAT = {
+    # AMD (long 11) and the call (long 2) are open; SHOP is the flat row.
+    'shop': lambda flat: Desk(holdings=[
+        Holding(AMD, 11, 150.0, daily_pnl=5.0), Holding(SHOP, flat, 90.0, daily_pnl=3.0),
+        Holding(AMD_CALL, 2, 5.0, daily_pnl=1.0)]),
+    # One ticker, two listings: BHP on the ASX is the flat row, and its New York ADR is SHORT 20.
+    'asx': lambda flat: Desk(holdings=[
+        Holding(BHP_ASX, flat, 45.0, daily_pnl=10.0), Holding(BHP_ADR, -20, 60.0, daily_pnl=2.0),
+        Holding(AMD, 11, 150.0, daily_pnl=5.0)]),
+    # The same, and the flat row is one that only the positions read still lists.
+    'asx, in the positions read alone': lambda flat: Desk(holdings=[
+        Holding(BHP_ASX, flat, 45.0, daily_pnl=10.0, in_summary=False), Holding(BHP_ADR, -20, 60.0, daily_pnl=2.0),
+        Holding(AMD, 11, 150.0, daily_pnl=5.0)]),
+    # The other way round: the ADR is the flat row, and the listing on the ASX is long 300.
+    'adr': lambda flat: Desk(holdings=[
+        Holding(BHP_ASX, 300, 45.0, daily_pnl=10.0), Holding(AMD, 11, 150.0, daily_pnl=5.0),
+        Holding(BHP_ADR, flat, 60.0, daily_pnl=2.0)]),
+}
+
+
+@pytest.mark.parametrize(('reply', 'number', 'named'), [
+    ('0: no open position — nothing to close', 0, True),
+    ('No position for 0', 0, True),
+    ('AMD: no open position — nothing to close', 0, False),
+    ('conId 100003: no open position', 0, False),               # the zeros of another number
+    ('-4391: no open position — nothing to close', -4391, True),
+    ('-4391: no open position — nothing to close', 4391, False),    # a sign is part of the number
+    ('BHP names more than one open position: conId 4036812 (AUD, 0), conId 4165466 (USD, -20).', 4165466, True),
+    ('BHP names more than one open position: conId 4036812 (AUD, 0), conId 4165466 (USD, -20).', 20, False),
+    ('No position for 4392.', '4392', True),                    # the full stop of a sentence is not a decimal point
+    ('14391.5 shares of 43915', 4391, False),
+])
+def test_what_it_is_for_a_reply_to_name_a_number(reply, number, named):
+    """The reading that the strict xfails about what a refusal SAYS, and
+    their controls, rest on: a number is named when it stands in the reply
+    as a number of its own. Too loose, an xfail would pass for the 0 in
+    "100003"; too tight, a control would fail for a conId at the end of a
+    sentence."""
+    assert _names_the_number(reply, number) is named
 
 
 # --------------------------------------------------------------------------- buy / sell
@@ -278,6 +323,8 @@ class TestCloseSendsTheReducingOrder:
         'close --conid 4036812 --yes',  # a real listing that is not held
         'close 1 --yes',                # a row number outside the REPL
         'close --yes',                  # nothing named
+        'close --conid 0 --yes',        # a number that is no conId, and nothing beside it
+        'close --conid -4391 --yes',    # AMD's conId with a minus sign
     ])
     def test_a_close_that_names_no_open_position_sends_nothing(self, argv, capsys):
         mmr, rpc = sdk_over(_book())
@@ -299,6 +346,19 @@ class TestCloseSendsTheReducingOrder:
         'close SHOP --conid 4165466 --quantity 4 --yes',    # the BHP ADR
         'close amd --conid 4036812 --yes',                  # typed in lower case
         'c AMD --conid 4036812 -y',                         # the alias
+        # (iii) 0 - the one number that a test for truth ("was a conId given?") tells apart from every other.
+        # Read as "no conId", `close AMD --conid 0 --yes` sold the 11 AMD and every test passed (second round
+        # of the follow-up, 2026-12-14). It is a conId that no position carries, like 4392.
+        'close AMD --conid 0 --yes',
+        'close SHOP --conid 0 --quantity 4 --yes',          # beside the short: read as "no conId" this BUYS
+        'close amd --conid 0 --yes',
+        'c SHOP --conid 0 -y',
+        # (iv) a conId with a minus sign. The sign of a SIZE is dropped (`--quantity -40` asks for 40 shares);
+        # a conId's is not: -4391 is not AMD, and it is not "no conId" either.
+        'close AMD --conid -4391 --yes',
+        'close AMD --conid=-4391 --yes',
+        'close SHOP --conid -100003 --quantity 4 --yes',
+        'close SHOP --conid -1 --yes',
     ]
 
     @pytest.mark.parametrize('repl', [False, True], ids=['one-shot', 'in the repl, after portfolio'])
@@ -379,6 +439,99 @@ class TestCloseSendsTheReducingOrder:
         run_cli(mmr, 'close AMD --quantity 5 --yes'.split())
         assert rpc.changes() == []
         assert 'nothing to close' in json.loads(capsys.readouterr().out)['message']
+
+    # The conId of a FLAT row, typed beside the ticker of a position that is open - or beside nothing, where
+    # the row's own ticker is also that of a position that is open. (book of ``A_ROW_IS_FLAT``, what is typed)
+    THE_CONID_OF_A_FLAT_ROW = [
+        # SHOP is flat (conId 100003); AMD is long 11.
+        ('shop', 'close AMD --conid 100003 --yes'),
+        ('shop', 'close amd --conid 100003 --quantity 5 --yes'),
+        ('shop', 'c AMD --conid 100003 -y'),
+        ('shop', 'close NOSUCH --conid 100003 --yes'),
+        ('shop', 'close SHOP --conid 100003 --yes'),            # beside its own ticker
+        ('shop', 'close --conid 100003 --yes'),                 # and beside none
+        # BHP on the ASX is flat (conId 4036812); the New York ADR, also "BHP", is short 20; AMD is long 11.
+        ('asx', 'close BHP --conid 4036812 --yes'),             # the ticker is right - and it is the ADR's too
+        ('asx', 'close bhp --conid 4036812 --quantity 7 --yes'),
+        ('asx', 'close --conid 4036812 --yes'),                 # no ticker typed: the ROW's ticker is the ADR's
+        ('asx', 'close AMD --conid 4036812 --yes'),
+        ('asx, in the positions read alone', 'close BHP --conid 4036812 --yes'),
+        ('asx, in the positions read alone', 'close bhp --conid 4036812 --quantity 7 --yes'),
+        ('asx, in the positions read alone', 'close --conid 4036812 --yes'),
+        ('asx, in the positions read alone', 'close AMD --conid 4036812 --yes'),
+        # The ADR is flat (conId 4165466); BHP on the ASX is long 300.
+        ('adr', 'close BHP --conid 4165466 --yes'),
+        ('adr', 'close --conid 4165466 --quantity 25 --yes'),
+    ]
+
+    @pytest.mark.parametrize('repl', [False, True], ids=['one-shot', 'in the repl, after portfolio'])
+    @pytest.mark.parametrize('flat', [0.0, -0.0])
+    @pytest.mark.parametrize(('book', 'argv'), THE_CONID_OF_A_FLAT_ROW)
+    def test_the_conid_of_a_flat_row_closes_nothing_whatever_ticker_is_beside_it(self, book, argv, flat, repl, capsys):
+        """`close AMD --conid 100003`, and 100003 is SHOP, which was closed
+        earlier: the row is still reported, at zero. The conId is the name,
+        and what it names is no open position, so nothing is closed - not
+        the AMD typed beside it, and not, for `close --conid 4036812`, the
+        other listing that shares the flat row's ticker.
+
+        "A conId that no open position carries" was tried, until the second
+        round of the follow-up, only with conIds that are not in the book at
+        all. A handler that took the open row of the ticker whenever the row
+        its conId found was flat passed every test: `close AMD --conid
+        100003 --yes` sold the 11 AMD, and `close BHP --conid 4036812 --yes`
+        bought 20 of the ADR. (Over all books: the spec, statement 4.)"""
+        mmr, rpc = sdk_over(A_ROW_IS_FLAT[book](flat))
+        if repl:
+            run_cli(mmr, ['portfolio'], interactive=True)       # the SDK has read the book and cached its contracts
+            capsys.readouterr()
+
+        run_cli(mmr, argv.split(), interactive=repl)
+
+        assert rpc.changes() == [], [(call.method, call.con_id, call.arguments.get('action')) for call in rpc.changes()]
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is False and 'nothing to close' in reply['message']
+
+    @pytest.mark.parametrize(('book', 'argv', 'expected'), [
+        ('shop', 'close AMD --yes', ('SELL', 11.0, AMD.con_id)),
+        ('shop', 'close amd --quantity 5 --yes', ('SELL', 5.0, AMD.con_id)),
+        ('asx', 'close --conid 4165466 --yes', ('BUY', 20.0, BHP_ADR.con_id)),
+        ('asx', 'close AMD --yes', ('SELL', 11.0, AMD.con_id)),
+        ('asx, in the positions read alone', 'close BHP --conid 4165466 --quantity 7 --yes',
+         ('BUY', 7.0, BHP_ADR.con_id)),
+        ('asx, in the positions read alone', 'close AMD --quantity 5 --yes', ('SELL', 5.0, AMD.con_id)),
+        ('adr', 'close --conid 4036812 --quantity 25 --yes', ('SELL', 25.0, BHP_ASX.con_id)),
+    ])
+    def test_control_the_positions_beside_those_flat_rows_are_open(self, book, argv, expected):
+        """The test above fails for the flat row, not because nothing was
+        there to close in its place: named for themselves, the positions
+        beside it are closed."""
+        mmr, rpc = sdk_over(A_ROW_IS_FLAT[book](0.0))
+        run_cli(mmr, argv.split())
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == expected
+
+    @pytest.mark.parametrize('flat', [0.0, -0.0])
+    @pytest.mark.parametrize('book', ['asx', 'adr'])
+    @pytest.mark.parametrize('argv', ['close BHP --yes', 'close bhp --quantity 5 --yes'])
+    def test_today_a_flat_listing_in_the_summary_still_makes_its_ticker_two_listings(self, argv, book, flat, capsys):
+        """Why the control above closes the open BHP listing by its conId.
+        Typed as `close BHP`, the bare ticker finds two rows in the portfolio
+        summary - the flat one and the open one - and is refused as two
+        listings are: nothing is sent, and both conIds are named, so that
+        the operator can pass one. Recorded for the owner and pinned as it
+        stands. Whether a ticker that names ONE open position and one flat
+        row should be closed is not decided anywhere, and the refusal is the
+        side that sends nothing; a flat row can also be a stale one (BUG-23),
+        which is a reason not to wave it through."""
+        mmr, rpc = sdk_over(A_ROW_IS_FLAT[book](flat))
+
+        run_cli(mmr, argv.split())
+
+        assert rpc.changes() == []
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is False
+        assert all(_names_the_number(reply['message'], listing.con_id) for listing in (BHP_ASX, BHP_ADR)), (
+            reply['message'])
 
     def test_a_row_number_closes_that_row_inside_the_repl(self):
         mmr, rpc = sdk_over(_book())
@@ -1848,6 +2001,11 @@ class TestTheCloseHandlerItself:
         'close SHOP --conid 4392 --quantity 4 --yes',
         'close FLAT --conid 999 --yes',
         'close --conid 999 --yes',
+        'close AMD --conid 0 --yes',                    # 0 is a conId no row carries, not "no conId"
+        'close SHOP --conid 0 --quantity 4 --yes',
+        'close --conid 0 --yes',
+        'close AMD --conid -4391 --yes',                # and AMD's conId with a minus sign is not AMD's
+        'close SHOP --conid -1 --yes',
     ])
     def test_a_conid_no_row_carries_never_reaches_the_sdk(self, argv, capsys):
         """Whatever ticker is typed beside it. Behind the real SDK a handler
@@ -1858,6 +2016,41 @@ class TestTheCloseHandlerItself:
         run_cli(sdk, argv.split())
         assert sdk.closes == []
         assert 'nothing to close' in json.loads(capsys.readouterr().out)['message']
+
+    @pytest.mark.parametrize('argv', [
+        'close AMD --conid 555 --yes',                  # 555 is the FLAT row; AMD is long 11
+        'close SHOP --conid 555 --quantity 4 --yes',    # and SHOP is short 40
+        'close amd --conid 555 --yes',
+        'close NOSUCH --conid 555 --yes',
+        'close FLAT --conid 555 --yes',
+        'close --conid 555 --yes',
+    ])
+    def test_the_conid_of_a_flat_row_never_reaches_the_sdk_whatever_ticker_is_beside_it(self, argv, capsys):
+        """The conId finds a row and the row is flat: there is nothing to
+        hand over - not the row of the ticker typed beside it. (A handler
+        that then took the ticker's row handed the SDK `AMD`, conId 4391
+        and a size of 11: a close of a position the conId did not name.)"""
+        sdk = self._Sdk(self.ROWS)
+        run_cli(sdk, argv.split())
+        assert sdk.closes == []
+        assert 'nothing to close' in json.loads(capsys.readouterr().out)['message']
+
+    @pytest.mark.parametrize('argv', ['close BHP --conid 4036812 --yes', 'close --conid 4036812 --yes',
+                                      'close bhp --conid 4036812 --quantity 7 --yes'])
+    def test_the_conid_of_a_flat_row_does_not_reach_the_sdk_as_the_open_row_of_the_same_ticker(self, argv, capsys):
+        """Two rows called BHP, one flat and one open. The conId of the flat
+        one is not a way to the other, with the ticker typed or without it
+        (without it, the only ticker in play is the flat row's own)."""
+        rows = self.ROWS + [{'symbol': 'BHP', 'conId': 4036812, 'position': 0.0, 'currency': 'AUD', 'mktPrice': 45.0},
+                            {'symbol': 'BHP', 'conId': 4165466, 'position': -20.0, 'currency': 'USD',
+                             'mktPrice': 60.0}]
+        sdk = self._Sdk(rows)
+        run_cli(sdk, argv.split())
+        assert sdk.closes == []
+        assert 'nothing to close' in json.loads(capsys.readouterr().out)['message']
+
+        run_cli(sdk, 'close BHP --conid 4165466 --yes'.split())         # control: the open row, by ITS conId
+        assert sdk.closes == [('BHP', dict(quantity=20.0, con_id=4165466, _pos_size=-20.0))]
 
 
 class TestTheCloseHandlerOnItsSecondRead:
@@ -1921,10 +2114,29 @@ class TestTheCloseHandlerOnItsSecondRead:
         'close SHOP --conid 100004 --quantity 4 --yes',
         'close AMD --conid 999 --yes',                  # AMD: a row in both reads (in one, under the empty summary)
         'close --conid 999 --yes',
+        'close SHOP --conid 0 --yes',                   # 0 is a conId neither read has, not "no conId"
+        'close AMD --conid 0 --quantity 4 --yes',
+        'close SHOP --conid -100003 --yes',             # SHOP's conId with a minus sign is not SHOP's
     ])
     def test_a_conid_neither_read_has_never_reaches_the_sdk(self, argv, summary, capsys):
         """The second read is asked for the conId as well, not for the ticker
         in its place."""
+        sdk = self._Sdk(summary, self.POSITIONS)
+        run_cli(sdk, argv.split())
+        assert sdk.closes == []
+        assert 'nothing to close' in json.loads(capsys.readouterr().out)['message']
+
+    @pytest.mark.parametrize('summary', [SUMMARY, []], ids=['a summary without the row', 'an empty summary'])
+    @pytest.mark.parametrize('argv', [
+        'close SHOP --conid 555 --yes',                 # 555 is flat, and in the positions read alone - as SHOP is
+        'close SHOP --conid 555 --quantity 4 --yes',
+        'close AMD --conid 555 --yes',                  # AMD: a row in both reads (in one, under the empty summary)
+        'close FLAT --conid 555 --yes',
+        'close --conid 555 --yes',
+    ])
+    def test_the_conid_of_a_flat_row_of_the_second_read_never_reaches_the_sdk(self, argv, summary, capsys):
+        """The flat row is found in the positions read, and that is the
+        answer: neither read is then asked for the ticker typed beside it."""
         sdk = self._Sdk(summary, self.POSITIONS)
         run_cli(sdk, argv.split())
         assert sdk.closes == []
@@ -2062,6 +2274,25 @@ class TestWhatIsAnsweredAtThePrompt:
         - and a `y` then sells a position the conId did not name.)"""
         prompts = terminal()                                # no answer is ready: a question fails the test
         mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, argv.split(), json_mode=False)
+
+        assert prompts == [] and rpc.changes() == []
+        assert 'nothing to close' in capsys.readouterr().out
+
+    @pytest.mark.parametrize(('book', 'argv'), [
+        (_book, 'close AMD --conid 0'),                     # 0, and a conId with a minus sign: no conId of a position
+        (_book, 'close SHOP --conid -100003 --quantity 4'),
+        (lambda: A_ROW_IS_FLAT['shop'](0.0), 'close AMD --conid 100003'),       # the conId of a flat row
+        (lambda: A_ROW_IS_FLAT['asx'](0.0), 'close BHP --conid 4036812'),
+        (lambda: A_ROW_IS_FLAT['asx'](0.0), 'close --conid 4036812'),
+    ], ids=['conid 0', 'a minus sign', 'shop is flat', 'the asx listing is flat', 'the same, no ticker typed'])
+    def test_nothing_is_asked_about_a_conid_that_is_zero_or_whose_row_is_flat(self, book, argv, terminal, capsys):
+        """Nor here. (Taken for "no conId", or with the flat row replaced by
+        the open row of its ticker, the question is "Close AMD (11 shares) at
+        market?" - or, of the ADR, "Close BHP (20 shares) at market?")"""
+        prompts = terminal()
+        mmr, rpc = sdk_over(book())
 
         run_cli(mmr, argv.split(), json_mode=False)
 
