@@ -16,7 +16,16 @@ Nothing here starts docker, a container, a service or a child process:
 * where a call to trader_service is to go UNANSWERED, what the fake raises is
   what the real client raises: each ending is made by one call through that
   client over a scripted wire, on no socket (:data:`UNANSWERED`,
-  :func:`far_side`);
+  :func:`far_side`); where it is to come back with something that is NOT an
+  answer, what comes back is what that client hands on unread
+  (:data:`NOT_AN_ANSWER`, :class:`Replied`);
+* what trader_service SAYS and answers is its own, not written down for the
+  occasion: its sentences for a link that broke under an order around what the
+  operating system says of the failed call (:data:`OS_SAYS`), what its own
+  cancel-all answers over a book of working orders
+  (:data:`CANCEL_ALL_ANSWERS`) - and, for "whatever the words", words that
+  answer for themselves whatever a retry asks of them
+  (:class:`WordsThatAnswer`);
 * the loop engine is imported with two stub modules standing in for its runtime
   (:func:`load_loop_engine`);
 * where a command needs more than an SDK - a proposal to approve, a roster to
