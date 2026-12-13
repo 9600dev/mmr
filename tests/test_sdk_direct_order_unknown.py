@@ -56,6 +56,19 @@ code it speaks of:
 * how the command RUNS: JSON or text, consent typed or given with --yes, a call
   that is interrupted, a link the service reports down afterwards ("in whatever
   way the command runs").
+
+And the far side's words are in more PLACES than those sections put them in.
+The answer the real order entry gives a placement that failed has them twice -
+in its error and in the exception it carries beside it; an answer also carries
+warnings, the outcome of each half and the trade with the broker's status; the
+client's RPCError keeps the far side's name and arguments beside a sentence
+that has no more than the first of them; and that name is the class of what
+the far side's handler raised - a class a socket really raises, the service's
+own, any class there is. A second attempt keyed on each of those - what the
+answer's exception says, or is; what the RPCError kept; the name 'Again' -
+passed every test of this file. "Every place the far side's words are in" and
+"whatever the far side's exception is called" are about them, and the last
+sections hold what they use to the service's own order entry, run as it is.
 """
 from __future__ import annotations
 
