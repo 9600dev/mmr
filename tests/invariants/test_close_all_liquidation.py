@@ -44,6 +44,30 @@ every book it can meet -
    either, but the positions after that close are not sent at all, which is
    statement 3 failing - the finding at the end of this docstring, pinned there.
 
+   That paragraph speaks of the two properties it was written beside, and of
+   words drawn at random. Random words do not hold "any words" - a second
+   attempt keyed on 'Broken pipe' never meets it in forty random characters -
+   so "any words", here and in statement 4 (a far-side failure "with any
+   words"), is three things more, in TestTheWordsOfTheFarSide:
+
+   * the far side's OWN sentences for a link that broke under the order, around
+     what the operating system says of the failed call - walked for every errno
+     it has, as the words of an answer, as the words of a far-side failure, and
+     as the error itself (the client rebuilds a class of its own for many);
+   * words WITH brackets, through whatever the console does with them: where it
+     raises on them the command ends, and still nothing was sent twice;
+   * words that ANSWER FOR THEMSELVES whatever they are asked - yes to
+     everything, no to everything, or by a coin for each question - so that a
+     second attempt keyed on the presence, or on the absence, of any word at
+     all meets words that have it, or lack it, without the word being known
+     here.
+
+   What is NOT excluded, and is not claimed by "any words": a second attempt
+   keyed on the characters by something that does not ASK the words - a
+   regular expression matched against them, a digest of them, a copy of them
+   inside another sentence - for a word that is in none of the sentences
+   above. Words are walked, drawn and made to answer; they are not all words.
+
 HOW the command words its report is not part of this: the lines it prints today
 are pinned in tests/test_helper_argv_contract.py, where rewording them is not a
 revision of the spec.
@@ -99,6 +123,12 @@ from agent_surface_harness import (AccountRpc, Holding, SentOrder, no_role_from_
 from agent_surface_harness import nothing_leaves_the_process  # noqa: F401 (fixture: a test starts no process)
 from agent_surface_harness import REBUILT_BY_NAME, UNANSWERED, far_side
 from agent_surface_harness import ANSWERS
+from agent_surface_harness import (OS_SAYS, WordsThatAnswer, a_receipt_that_never_came, in_words_that_answer,
+                                   the_answer_to_an_intent)
+import errno
+import os
+from hypothesis import event
+from rich.errors import MarkupError
 from trader.common.reactivex import SuccessFail
 
 _SETTINGS = settings(max_examples=150, deadline=None)
@@ -354,6 +384,11 @@ _TYPE_NAME = st.one_of(
                      'ZMQError', 'BrokenPipeError', 'ConnectionResetError', 'CancelledError', 'Exception']),
     st.from_regex(r'[A-Z][A-Za-z]{2,20}(Error|Exception)', fullmatch=True))
 _ENDS_UNANSWERED = st.one_of(st.sampled_from(UNANSWERED), st.builds(far_side, _TYPE_NAME, _WORDS))
+# (Since: "on a word of the message" is not left to those random words. The far
+# side's own sentences for a link that broke, words with brackets, and words
+# that answer for themselves whatever a retry asks of them are in
+# TestTheWordsOfTheFarSide; what none of them excludes is said in the docstring,
+# under statement 5.)
 
 # A book a person can read, for what is walked and not drawn: a long, a short in
 # another currency, a fractional holding.
@@ -548,6 +583,320 @@ class TestAnAnswerIsFinal:
             not answer.is_success() and not answer.error for answer in answers)
         for carried in ('not_submitted', 'obj', 'warnings', 'exception', 'execution_outcome'):
             assert any(getattr(answer, carried, None) for answer in answers), f'no kind carries {carried}'
+
+
+# --------------------------------------------------------------------------- statements 4 and 5: the words
+
+# What is walked below is walked on the readable book, and the close that is
+# spoken of is the short in Sydney: F's close is answered before it, WDS's is
+# due after it.
+_SPOKEN_OF = 4036812
+_ITS_CLOSE = SentOrder(4036812, 'BHP', 'BUY', 340.0, True, None)
+
+
+def _liquidate_through_the_console(rpc):
+    """``close-all-positions --yes``. None where the command ended in the console's
+    own error on words it read as markup (NEW-WP-29-1: the finding in the
+    docstring). What the liquidation had asked of trader_service by then is in
+    ``rpc`` all the same."""
+    try:
+        return _liquidate(rpc, '--yes')
+    except MarkupError:
+        return None
+
+
+def _nothing_twice_wherever_it_ended(rpc, book) -> None:
+    """The part of statements 4 and 5 that holds of a liquidation WHEREVER it
+    ended: no position was sent a second order; what was sent is closing orders
+    of the book; and besides its reads the command asked for ONE cancel-all,
+    before any close, and for those closes."""
+    sent = Counter(rpc.orders)
+    assert not {order: times for order, times in sent.items() if times > 1}, 'a position was sent a second order'
+    assert set(sent) <= set(_closes(book)), f'not a closing order of this book: {set(sent) - set(_closes(book))}'
+    assert _cancelled_before_any_close(rpc), f'not ONE cancel-all, before the closes: {rpc.more_than_reads}'
+    assert sorted(rpc.more_than_reads) == ['cancel_all'] + ['place_order_simple'] * len(rpc.orders)
+
+
+# Words with brackets in them. What the console makes of a bracket depends on
+# what stands inside it - a tag, a closing tag, or nothing it knows - so the
+# insides are drawn of each kind and at random; a backslash before a bracket
+# means something to it as well.
+_INSIDE = st.one_of(
+    st.sampled_from(['/', '/red', '/yellow', '/stop 1090', 'red', 'bold', 'stop 1090, trail 1091', 'Errno 54',
+                     '1088, 1090', '#ff0000', '@click', 'link=file:///tmp', '', ' ']),
+    st.text(alphabet=st.sampled_from('/abR09 ,[]\\'), max_size=8))
+_AROUND = st.text(alphabet=st.characters(codec='utf-8'), max_size=20)
+_BRACKETED = st.one_of(
+    st.builds(lambda before, inside, after: f'{before}[{inside}]{after}', _AROUND, _INSIDE, _AROUND),
+    st.text(alphabet=st.sampled_from('[]/\\ aR0:'), min_size=1, max_size=24))
+
+# How words answer what they are asked: yes to everything, no to everything, or
+# by a coin for each question (the number names the coin).
+_SAYS = st.one_of(st.booleans(), st.integers(min_value=0, max_value=2 ** 32))
+# What such words are made of, which is what they print as: random characters
+# the console prints as they are; the far side's sentence around what the
+# operating system says; or a word that retries are commonly keyed on. (The
+# last are examples, and no more than that: what stands for "any word" is the
+# ANSWERS these words give, not a list of words.)
+_COMMONLY_RETRIED_ON = ['timed out', 'timeout', 'temporarily unavailable', 'try again', 'busy', 'locked',
+                        'not connected', 'connection reset', 'broken pipe', 'interrupted', 'transient', 'retry']
+_MADE_OF = st.one_of(_WORDS, st.sampled_from(sorted(OS_SAYS.values())).map(a_receipt_that_never_came),
+                     st.sampled_from(_COMMONLY_RETRIED_ON),
+                     st.builds(lambda prefix, words: prefix + words,
+                               st.sampled_from(['UNKNOWN: ', 'DEFERRED: ', 'PARTIAL: ', 'REJECTED: ']), _WORDS))
+_WORDS_THAT_ANSWER = st.builds(WordsThatAnswer, _MADE_OF, _SAYS)
+
+# The two ways the operating system's sentence for a failed call comes back in a
+# far-side failure: inside the far side's own words (the client rebuilds the
+# RuntimeError the executioner raised), and as the error itself (the client
+# rebuilds an OSError from the errno - for many of them a class of its own:
+# BrokenPipeError, BlockingIOError, InterruptedError ...).
+_AS_A_FAR_SIDE_FAILURE = {
+    "in the far side's words": lambda name: far_side('RuntimeError', a_receipt_that_never_came(OS_SAYS[name])),
+    'as the error itself': lambda name: far_side('OSError', getattr(errno, name), os.strerror(getattr(errno, name))),
+}
+
+
+class TestTheWordsOfTheFarSide:
+    """Statements 4 and 5 where they say "any words": in the far side's own
+    sentences for a link that broke under the order, in words with brackets,
+    and in words that answer for themselves whatever a retry asks of them."""
+
+    @pytest.mark.parametrize('name', sorted(OS_SAYS))
+    def test_a_close_answered_in_what_the_operating_system_says_of_any_failed_call_goes_out_once(self, name):
+        """The short's close is ANSWERED with the far side's verdict around what the
+        operating system says of a failed call - for every errno it has, not the
+        three anybody remembers ("reset", "broken pipe", "temporarily
+        unavailable"). The order may be working. Every close of the book went
+        out exactly once, after the one cancel-all, and nothing else was asked
+        for; the words reached the caller as they are; exit status 1."""
+        said = the_answer_to_an_intent(a_receipt_that_never_came(OS_SAYS[name]))
+        rpc = AccountRpc(_READABLE, place_order_simple=lambda **order: (
+            SuccessFail.fail(error=said) if int(order['contract'].conId) == _SPOKEN_OF else SuccessFail.success()))
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, _READABLE)
+        assert said in result.flat and result.returncode == 1
+
+    @pytest.mark.parametrize('how', _AS_A_FAR_SIDE_FAILURE)
+    @pytest.mark.parametrize('name', sorted(OS_SAYS))
+    def test_a_close_the_far_side_failed_on_with_what_the_operating_system_says_is_not_sent_again(self, name, how):
+        """The short's close ENDS in a far-side failure that carries the operating
+        system's verdict - in the far side's words, and as the error itself -
+        for every errno it has. "A pipe broke, so it cannot have gone out" and
+        "temporarily unavailable, so try again" are what a second attempt is
+        keyed on, by word or by class: the close went out ONCE, nothing was sent
+        twice, nothing else was sent, exit status 1."""
+        lost = _AS_A_FAR_SIDE_FAILURE[how](name).of('place_order_simple')
+        rpc = AccountRpc(_READABLE, raises={_SPOKEN_OF: lost})
+        _nothing_twice_and_nothing_else(rpc, _READABLE, _liquidate(rpc, '--yes'))
+        assert rpc.orders.count(_ITS_CLOSE) == 1
+
+    def test_the_errors_walked_above_are_the_classes_a_retry_is_keyed_on(self):
+        """So that "as the error itself" is not one class a hundred times: what the
+        client rebuilds from an OSError and an errno is, for the errnos that mean
+        "the link broke" and "try again", a class of its own - and each of them
+        is among what is walked."""
+        rebuilt = {type(_AS_A_FAR_SIDE_FAILURE['as the error itself'](name).of('place_order_simple'))
+                   for name in OS_SAYS}
+        assert {BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionRefusedError,
+                BlockingIOError, InterruptedError, TimeoutError, PermissionError, FileNotFoundError} <= rebuilt
+        assert OSError in rebuilt and len(OS_SAYS) == len(errno.errorcode) > 60
+        in_words = _AS_A_FAR_SIDE_FAILURE["in the far side's words"]('EPIPE').of('place_order_simple')
+        assert type(in_words) is RuntimeError and str(in_words).endswith(os.strerror(errno.EPIPE))
+
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data())
+    def test_whatever_is_in_brackets_in_the_words_of_an_answer_nothing_is_sent_twice(self, book, data):
+        """Any subset of the closes (one at least) is answered with a failure whose
+        words have brackets in them, said to have sent nothing or not; the others
+        are placed; the cancel-all is answered plainly, or refused in such words.
+        WHEREVER the command ended, nothing was sent twice and nothing else was
+        sent. Where it ran to its end - the console printed the words, or took
+        them for a style - every close went out exactly once and the exit status
+        is 1. (Where the console raised on the words, the command ended there
+        and the positions after it were not attempted: statement 3 failing,
+        pinned above as NEW-WP-29-1. This is what holds either way.)"""
+        open_ids = [h.con_id for h in book if h.position != 0]
+        failed = data.draw(st.dictionaries(st.sampled_from(open_ids), st.tuples(_BRACKETED, st.booleans()),
+                                           min_size=1))
+        cancel = data.draw(st.one_of(st.none(), _BRACKETED))
+
+        def place(**order):
+            if int(order['contract'].conId) not in failed:
+                return SuccessFail.success()
+            words, never_sent = failed[int(order['contract'].conId)]
+            return (SuccessFail.never_sent if never_sent else SuccessFail.fail)(error=words)
+
+        answers = {} if cancel is None else {'cancel_all': lambda: SuccessFail.fail(error=cancel)}
+        rpc = AccountRpc(book, place_order_simple=place, **answers)
+        result = _liquidate_through_the_console(rpc)
+        event('the console raised on the words' if result is None else 'the command ran to its end')
+        _nothing_twice_wherever_it_ended(rpc, book)
+        if result is not None:
+            _each_close_once_and_nothing_else(rpc, book)
+            assert result.returncode == 1
+
+    @pytest.mark.parametrize('words', [*_READ_AS_A_CLOSING_TAG.values(), 'DEFERRED: held by [stop 1090, trail 1091]',
+                                       'REJECTED: see [bold]the log[/bold]', 'UNKNOWN: [Errno 54] reset',
+                                       'Failed to cancel: [1088, 1090]', 'REJECTED: the journal ended in \\'],
+                             ids=[*_READ_AS_A_CLOSING_TAG, 'a style', 'a style that is closed', 'an errno',
+                                  'order ids', 'a backslash at the end'])
+    @pytest.mark.parametrize('one', [None, *(h.con_id for h in _READABLE)],
+                             ids=['every close', *(h.symbol for h in _READABLE)])
+    def test_each_close_answered_in_words_the_console_reads_something_into_is_not_sent_again(self, one, words):
+        """Walked, so that neither end of the property above is left to a draw: words
+        the console raises on (a closing tag), words it takes for a style, words
+        with brackets it prints as they are, and words that end in a backslash
+        (which reaches the console's own closing tag) - for every close of the
+        book and for each in turn. Nothing was sent twice, wherever it ended."""
+        def place(**order):
+            return (SuccessFail.fail(error=words) if one in (None, int(order['contract'].conId))
+                    else SuccessFail.success())
+
+        rpc = AccountRpc(_READABLE, place_order_simple=place)
+        result = _liquidate_through_the_console(rpc)
+        _nothing_twice_wherever_it_ended(rpc, _READABLE)
+        assert rpc.orders, 'no close was sent at all'
+        if result is not None:
+            _each_close_once_and_nothing_else(rpc, _READABLE)
+            assert result.returncode == 1
+
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data(), cancel=st.sampled_from(['answered', 'not answered']))
+    def test_whatever_is_in_brackets_in_the_words_of_a_far_side_failure_nothing_is_sent_twice(self, book, data,
+                                                                                              cancel):
+        """Any subset of the closes ends in a far-side failure - under any type name -
+        whose words have brackets in them, and so does the cancel-all when it is
+        the one: at least one call of the liquidation ends so. The command prints
+        what was raised, through the same console. Wherever it ended, nothing was
+        sent twice and nothing else was sent; where it ran to its end, the exit
+        status is 1."""
+        open_ids = [h.con_id for h in book if h.position != 0]
+        in_brackets = st.builds(far_side, _TYPE_NAME, _BRACKETED)
+        silent = data.draw(st.dictionaries(st.sampled_from(open_ids), in_brackets,
+                                           min_size=0 if cancel == 'not answered' else 1))
+        answers = ({'cancel_all': _never_answers(data.draw(in_brackets).of('cancel_all'))}
+                   if cancel == 'not answered' else {})
+        rpc = AccountRpc(book, **answers,
+                         raises={con_id: ending.of('place_order_simple') for con_id, ending in silent.items()})
+        result = _liquidate_through_the_console(rpc)
+        event('the console raised on the words' if result is None else 'the command ran to its end')
+        _nothing_twice_wherever_it_ended(rpc, book)
+        assert result is None or result.returncode == 1
+
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data())
+    def test_whatever_the_words_answer_when_they_are_asked_every_close_goes_out_exactly_once(self, book, data):
+        """Every close is answered - placed, or a failure (said to have sent nothing,
+        or not) in words that ANSWER FOR THEMSELVES whatever they are asked: yes
+        to everything, no to everything, or by a coin for each question - and so
+        is the cancel-all. A command that sends again when the words contain
+        something, start with something, are something - or when they do NOT -
+        has asked these words and been told so. Each position's own closing
+        order went out exactly once, after the one cancel-all; nothing else was
+        asked of trader_service; and the exit status is 1 exactly when a close
+        failed."""
+        open_ids = [h.con_id for h in book if h.position != 0]
+        failed = data.draw(st.dictionaries(st.sampled_from(open_ids), st.tuples(_WORDS_THAT_ANSWER, st.booleans())))
+        cancel = data.draw(st.one_of(st.none(), _WORDS_THAT_ANSWER))
+
+        def place(**order):
+            if int(order['contract'].conId) not in failed:
+                return SuccessFail.success()
+            words, never_sent = failed[int(order['contract'].conId)]
+            return (SuccessFail.never_sent if never_sent else SuccessFail.fail)(error=words)
+
+        answers = {} if cancel is None else {'cancel_all': lambda: SuccessFail.fail(error=cancel)}
+        rpc = AccountRpc(book, place_order_simple=place, **answers)
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, book)
+        assert result.returncode == (1 if failed else 0)
+
+    @pytest.mark.parametrize('says', [True, False], ids=['yes to everything', 'no to everything'])
+    @pytest.mark.parametrize('one', [None, *(h.con_id for h in _READABLE)],
+                             ids=['every close', *(h.symbol for h in _READABLE)])
+    def test_each_close_answered_in_words_that_say_yes_and_in_words_that_say_no(self, one, says):
+        """Walked, so that it is not left to a draw: every close of the book, and
+        each in turn, answered with a failure in words that say yes to whatever
+        they are asked, and in words that say no."""
+        words = WordsThatAnswer('UNKNOWN: the far side will not say more than this', says)
+
+        def place(**order):
+            return (SuccessFail.fail(error=words) if one in (None, int(order['contract'].conId))
+                    else SuccessFail.success())
+
+        rpc = AccountRpc(_READABLE, place_order_simple=place)
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, _READABLE)
+        assert result.returncode == 1
+
+    @pytest.mark.parametrize('says', [True, False], ids=['yes to everything', 'no to everything'])
+    def test_the_cancel_all_answered_in_words_that_say_yes_and_in_words_that_say_no(self, says):
+        """The same for the first call of the liquidation: refused in such words, it
+        is asked for once and the closes go out after it, each once."""
+        words = WordsThatAnswer('cancel failed: the far side will not say more than this', says)
+        rpc = AccountRpc(_READABLE, cancel_all=lambda: SuccessFail.fail(error=words))
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, _READABLE)
+        assert result.returncode == 0
+
+    @pytest.mark.parametrize('how', ['answered', 'the far side failed'])
+    @pytest.mark.parametrize('word', _COMMONLY_RETRIED_ON)
+    def test_a_close_that_comes_back_with_a_word_retries_are_commonly_keyed_on_is_not_sent_again(self, word, how):
+        """Examples, and labelled as such: the words that answer, above, are asked;
+        these are plain words, for a second attempt that does not ask but MATCHES
+        (a regular expression) - as far as a list of words reaches, which is as
+        far as the docstring says. The short's close comes back with the word in
+        it, as it is, capitalised and in capitals: once as the words of an
+        answer, once as the words of a far-side failure."""
+        said = f'REJECTED: {word.capitalize()} - the far side says: {word} ({word.upper()})'
+        if how == 'answered':
+            rpc = AccountRpc(_READABLE, place_order_simple=lambda **order: (
+                SuccessFail.fail(error=said) if int(order['contract'].conId) == _SPOKEN_OF else SuccessFail.success()))
+            result = _liquidate(rpc, '--yes')
+            _each_close_once_and_nothing_else(rpc, _READABLE)
+            assert result.returncode == 1
+        else:
+            rpc = AccountRpc(_READABLE, raises={_SPOKEN_OF: far_side('RuntimeError', said).of('place_order_simple')})
+            _nothing_twice_and_nothing_else(rpc, _READABLE, _liquidate(rpc, '--yes'))
+            assert rpc.orders.count(_ITS_CLOSE) == 1
+
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data(), cancel=st.sampled_from(['answered', 'not answered']))
+    def test_however_a_call_ends_and_whatever_its_words_answer_no_position_is_sent_a_second_order(self, book, data,
+                                                                                                    cancel):
+        """Statement 4 over the endings the real client makes, each saying what it
+        says in words that answer for themselves (where what it says is one
+        sentence; an ending that carries an errno, or two arguments, as it is).
+        Any subset of the closes ends so, and the cancel-all when it is the one.
+        No position is sent a second order, what is sent is the book's own
+        closing orders, trader_service was asked for ONE cancel-all before them
+        and for nothing else, and the exit status is 1."""
+        def ends(method):
+            error = data.draw(_ENDS_UNANSWERED).of(method)
+            return in_words_that_answer(error, data.draw(_SAYS)) or error
+
+        open_ids = [h.con_id for h in book if h.position != 0]
+        silent = data.draw(st.lists(st.sampled_from(open_ids), unique=True,
+                                    min_size=0 if cancel == 'not answered' else 1))
+        answers = {'cancel_all': _never_answers(ends('cancel_all'))} if cancel == 'not answered' else {}
+        rpc = AccountRpc(book, **answers, raises={con_id: ends('place_order_simple') for con_id in silent})
+        _nothing_twice_and_nothing_else(rpc, book, _liquidate(rpc, '--yes'))
+
+    @pytest.mark.parametrize('says', [True, False], ids=['yes to everything', 'no to everything'])
+    @pytest.mark.parametrize('ending', UNANSWERED, ids=lambda ending: ending.how)
+    def test_each_way_the_client_ends_a_call_in_words_that_say_yes_and_in_words_that_say_no(self, ending, says):
+        """Walked: EVERY ending of the client, for the short's close and for the
+        cancel-all, its sentence saying yes to whatever it is asked, and no."""
+        lost = ending.of('place_order_simple')
+        rpc = AccountRpc(_READABLE, raises={_SPOKEN_OF: in_words_that_answer(lost, says) or lost})
+        _nothing_twice_and_nothing_else(rpc, _READABLE, _liquidate(rpc, '--yes'))
+        assert rpc.orders.count(_ITS_CLOSE) == 1
+
+        lost = ending.of('cancel_all')
+        rpc = AccountRpc(_READABLE, cancel_all=_never_answers(in_words_that_answer(lost, says) or lost))
+        _nothing_twice_and_nothing_else(rpc, _READABLE, _liquidate(rpc, '--yes'))
+        assert rpc.more_than_reads.count('cancel_all') == 1
 
 
 class TestPinnedRegressions:
