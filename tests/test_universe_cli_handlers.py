@@ -34,11 +34,13 @@ import pytest
 from hypothesis import event, given, settings, strategies as st
 
 from catalogue_harness import (
-    AAPL_PUT, AMD, BAE_SYSTEMS, BHP_ADR, BHP_ASX, BOEING, DOTTED, ES_DEC, EURGBP, EVERY_PART, LIBRARY, LONG_TICKERS,
-    MARKED_TICKERS, MAX_TICKER, NEAR_TICKERS, ROGERS_B, ROGERS_NYSE, STM_MILAN, STM_PARIS, TOKYO_4391, MemoryStore,
-    Service, after_the_dot, before_the_dot, catalogue_config, cuts, definition, dotted_tickers, first_word, idealpro,
-    json_cli, kinds_of_part, listings, long_pool, marked_pool, near_changes, near_instruments, near_parts, near_pool,
-    near_texts, proper_prefixes, run_cli, sdk_for, sixteen_characters, stored, stored_ids,
+    AAPL_PUT, AMD, BAE_SYSTEMS, BCE, BCE_PR_A, BEFORE_FIRST_OF_TWO, BEFORE_LAST_OF_TWO, BHP_ADR, BHP_ASX, BOEING,
+    DOTTED, ES_DEC, EURGBP, EVERY_PART, KINDS_IN_EVERY_DRAW, LIBRARY, LONGER_DOTTED, LONG_CLASS, LONG_ROOT,
+    LONG_TICKERS, MAERSK_B, MARKED_TICKERS, MAX_TICKER, NEAR_TICKERS, ROGERS_B, ROGERS_NYSE, STM_MILAN, STM_PARIS,
+    TOKYO_4391, MemoryStore, Service, after_the_dot, before_the_dot, catalogue_config, cuts, definition, dot_pieces,
+    dotted_pool, dotted_tickers, first_word, idealpro, json_cli, kinds_of_dotted_part, kinds_of_part, listings,
+    long_pool, marked_pool, near_changes, near_instruments, near_parts, near_pool, near_texts, proper_prefixes,
+    run_cli, sdk_for, sixteen_characters, stems, stored, stored_ids,
 )
 from trader import mmr_cli
 from trader.data import universe as universe_module
@@ -640,20 +642,133 @@ def test_remove_of_a_ticker_or_of_the_same_text_with_a_dot_leaves_the_other(db, 
 
 
 @pytest.mark.parametrize('held,text', [(BOEING, 'BA.'), (ROGERS_NYSE, 'RCI.B'), (ROGERS_NYSE, 'RCI.'),
-                                       (BOEING, 'BA.LSE')],
+                                       (BOEING, 'BA.LSE'), (BCE, 'BCE.PR.A'), (BCE, 'BCE.PR'), (BCE, 'BCE.'),
+                                       (BCE, 'BCE.PR.'), (BCE, 'BCE.TSE')],
                          ids=['BA. where BA is held', 'RCI.B where RCI is held', 'RCI. where RCI is held',
-                              'BA.LSE where BA is held'])
+                              'BA.LSE where BA is held', 'BCE.PR.A where BCE is held', 'BCE.PR where BCE is held',
+                              'BCE. where BCE is held', 'BCE.PR. where BCE is held', 'BCE.TSE where BCE is held'])
 def test_remove_of_a_text_with_a_dot_does_not_remove_the_ticker_before_the_dot(db, capsys, held, text):
     """The other way round. `watch` holds Boeing's `BA` and no BAE Systems: `universe remove watch
     BA.` removes nothing and says `BA.` was not found - a held ticker is not the text without ITS
     dot. Nor does `RCI.B` or `RCI.` remove a held `RCI`, and `BA.LSE` - BAE Systems in the
     catalogue's `TICKER.EXCHANGE` notation - does not remove Boeing, which is not listed in
-    London."""
+    London. Nor does a text with TWO dots remove the ticker before its first: `BCE.PR.A`, a
+    preferred share, does not remove a held `BCE`, and neither do `BCE.PR`, `BCE.`, `BCE.PR.` or
+    `BCE.TSE`."""
     rows = [definition(**AMD), definition(**held), definition(**STM_PARIS)]
     seed(db, watch=rows)
     out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text)
     assert stored(db, 'watch') == rows, f'`universe remove watch {text}` removed {held["symbol"]}: {out}'
     assert out == f'Symbol "{text}" not found in watch'
+
+
+# ... and for a ticker with a dot of ANY size. `BA.`, `BT.A` and `RCI.B` have at most three characters before
+# the dot, one after it, and one dot; `MAERSK.B` has six before it, `ALIV.SDB` three after it, `BCE.PR.A` two dots.
+
+PARTS_OF_THE_LONGER_DOTTED = ['MAERSK', 'ALIV', 'BCE', 'BCE.PR', 'PR', 'PR.A', 'B', 'SDB', 'A', 'MAERSK.', 'ALIV.SD',
+                              'BCE.PR.', '.PR.A', 'AERSK.B']
+
+
+@pytest.mark.parametrize('text', PARTS_OF_THE_LONGER_DOTTED)
+def test_remove_of_the_text_before_a_dot_of_a_longer_stored_ticker_removes_nothing(db, capsys, text):
+    """`universe remove watch MAERSK` where `watch` holds `MAERSK.B`: nothing goes - six characters before a
+    dot are not the ticker any more than two are. Nor does `ALIV` remove `ALIV.SDB`, which has three characters
+    after its dot, or `BCE` the preferred share `BCE.PR.A`, which has two dots; nor does the text before its
+    LAST dot (`BCE.PR`), the piece between its dots, what follows a dot, or a text that keeps a dot at one
+    end. The answer says the text was not found and every row is still there, in its place, here and in the
+    other universe that holds two of them."""
+    rows = [definition(**AMD)] + [definition(**spec) for spec in LONGER_DOTTED]
+    seed(db, watch=rows, other=[definition(**MAERSK_B), definition(**BCE_PR_A)])
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text)
+    assert stored(db, 'watch') == rows, f'`universe remove watch {text}` removed a row: {out}'
+    assert out == f'Symbol "{text}" not found in watch'
+    assert stored(db, 'other') == [definition(**MAERSK_B), definition(**BCE_PR_A)]
+
+
+def test_the_texts_removed_beside_the_longer_dotted_tickers_are_the_pieces_their_dots_cut_them_into():
+    """The parameters of the test above are a list of texts, so what it can type is pinned: the text before
+    the first dot of each of the three tickers, the text before the last dot of the one with two, and every
+    other piece their dots cut them into - each a proper part of one of the three."""
+    typed = set(PARTS_OF_THE_LONGER_DOTTED)
+    assert len(typed) == len(PARTS_OF_THE_LONGER_DOTTED) == 14
+    assert typed <= {part for spec in LONGER_DOTTED for part in near_parts(spec['symbol'])}
+    for spec in LONGER_DOTTED:
+        assert set(dot_pieces(spec['symbol'])) <= typed, spec['symbol']
+    assert {stem for spec in LONGER_DOTTED for stem in stems(spec['symbol'])} == {'MAERSK', 'ALIV', 'BCE', 'BCE.PR'}
+    assert [before_the_dot(spec['symbol']) for spec in LONGER_DOTTED] == ['MAERSK', 'ALIV', 'BCE']
+    assert [after_the_dot(spec['symbol']) for spec in LONGER_DOTTED] == ['B', 'SDB', 'A']
+
+
+@pytest.mark.parametrize('held', [(BCE, BCE_PR_A), (BCE_PR_A, BCE)],
+                         ids=['the dot-free stored first', 'the one with two dots stored first'])
+@pytest.mark.parametrize('removed', ['BCE', 'BCE.PR.A'])
+def test_remove_of_a_ticker_or_of_a_longer_text_with_dots_that_starts_with_it_leaves_the_other(db, capsys, held,
+                                                                                              removed):
+    """`BCE` beside its preferred share `BCE.PR.A`, stored in either order: `universe remove watch BCE` takes
+    out the common stock and leaves the preferred share, whose ticker starts with it; `remove watch BCE.PR.A`
+    takes out the preferred share and leaves `BCE`. And `remove watch BCE.PR` - the text before the last dot -
+    removes neither, before and after."""
+    rows = [definition(**AMD)] + [definition(**spec) for spec in held] + [definition(**STM_PARIS)]
+    seed(db, watch=rows)
+    assert run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', 'BCE.PR') == (
+        'Symbol "BCE.PR" not found in watch')
+    assert stored(db, 'watch') == rows
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', removed)
+    kept = [row for row in rows if row.symbol != removed]
+    assert stored(db, 'watch') == kept and len(kept) == 3, f'`universe remove watch {removed}`: {out}'
+    assert out == f'Removed {removed} from watch'
+    assert run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', 'BCE.PR') == (
+        'Symbol "BCE.PR" not found in watch')
+    assert stored(db, 'watch') == kept
+
+
+def test_for_every_dotted_ticker_of_any_size_remove_of_any_part_of_it_removes_nothing(db, capsys, monkeypatch):
+    """Nothing drawn, and past three characters before the dot, one after it and one dot: `MAERSK.B`,
+    `ALIV.SDB`, `BCE.PR.A` and the 41 constructed tickers of ``DOTTED_TICKERS`` - a root of every length from
+    one character to fifteen, every number of characters after the dot from none to fourteen, two dots and
+    three; none longer than sixteen characters. Each is held between two bystanders, and `universe remove
+    watch PART` for EVERY proper part of it removes nothing and says the part was not found: not the text
+    before the first dot, whatever its length, and not the text before the second or the third. The whole
+    ticker, typed last, removes its own row and no other.
+
+    And the other way round, for every beginning of the ticker that ends before one of its dots: where the
+    row held has THAT text as its ticker, `universe remove` of the dotted ticker removes nothing and says it
+    was not found. (The store is in memory, as in the sweeps above; every command goes through the real parser
+    and dispatch.) The test counts what it typed."""
+    holder = {}
+    monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: holder['store'])
+    parser = mmr_cli.build_parser()
+    before, after = definition(**AIG_SMART), definition(**STM_PARIS)
+    typed, roots_typed = collections.Counter(), set()
+    for spec in list(LONGER_DOTTED) + dotted_pool():
+        about, ticker = definition(**spec), spec['symbol']
+        rows = [before, about, after]
+        for part in near_parts(ticker):
+            holder['store'] = store = MemoryStore({'watch': rows})
+            out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', part, parser=parser)
+            assert store.rows('watch') == rows, f'`universe remove watch {part}` beside {ticker!r}: {out}'
+            assert out == f'Symbol "{part}" not found in watch'
+            typed['a part'] += 1
+            typed['before a dot'] += part in stems(ticker)
+            for kind in kinds_of_dotted_part(part, ticker):
+                typed[kind] += 1
+        roots_typed.add(len(before_the_dot(ticker)))
+        holder['store'] = store = MemoryStore({'watch': rows})
+        out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', ticker, parser=parser)
+        assert store.rows('watch') == [before, after] and out == f'Removed {ticker} from watch'
+        for stem in stems(ticker):
+            only_the_stem = [before, definition(**dict(spec, symbol=stem)), after]
+            holder['store'] = store = MemoryStore({'watch': only_the_stem})
+            out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', ticker, parser=parser)
+            assert store.rows('watch') == only_the_stem, (
+                f'`universe remove watch {ticker}` where only {stem!r} is held: {out}')
+            assert out == f'Symbol "{ticker}" not found in watch'
+            typed['only the text before a dot held'] += 1
+    assert roots_typed == set(range(1, 16)), sorted(roots_typed)                    # one character ... fifteen
+    assert typed['a part'] == 104 + 2908 and typed['before a dot'] == 4 + 51, typed
+    assert (typed[LONG_ROOT], typed[LONG_CLASS]) == (1 + 18, 1 + 16), typed
+    assert typed[BEFORE_FIRST_OF_TWO] == typed[BEFORE_LAST_OF_TWO] == 1 + 6, typed
+    assert typed['only the text before a dot held'] == 4 + 51, typed
 
 
 def test_for_every_ticker_with_a_dot_remove_of_any_part_of_it_removes_nothing(db, capsys, monkeypatch):
@@ -981,11 +1096,23 @@ def test_for_all_tickers_of_up_to_sixteen_characters_remove_of_any_part_removes_
 
 
 def test_for_all_tickers_with_a_dot_remove_of_any_part_removes_nothing(db, capsys, monkeypatch):
-    """`universe remove` for ALL tickers of the two dotted shapes - a root of one to four letters
-    with a dot after it, and the same root with a class after the dot - each held between two
+    """`universe remove` for ALL tickers of SEVEN dotted shapes (``dotted_tickers``) - a root of one to
+    four letters with a dot after it, and the same root with a class after the dot: the two shapes
+    this property once drew and no other, when a handler that removed the row whose ticker before
+    its dot was the text typed, from FIVE characters on, passed it; and a root of five to thirteen
+    letters with a dot after it and with a class (`MAERSK.B`), three to eleven characters after
+    the dot (`ALIV.SDB`), both long, and two dots (`BCE.PR.A`) - each held between two
     bystanders: every proper part typed removes nothing and says it was not found (or removes
     the bystander whose whole ticker it happens to be); the whole ticker removes its own row.
-    Both shapes in every example."""
+    All seven shapes in every example.
+
+    And the other way round, for every ticker drawn: where the row held has the text before one
+    of its dots as its ticker, `universe remove` of the dotted ticker removes nothing.
+
+    The test counts, and asserts for EVERY example: a text of five or more characters before the
+    dot (three times), the text before the dot of a ticker with three or more characters after it
+    (twice), and the text before the first and before the last dot of the ticker with two. No
+    drawn ticker is longer than sixteen characters; every length is the sweep above."""
     holder = {}
     monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: holder['store'])
     parser = mmr_cli.build_parser()
@@ -995,6 +1122,10 @@ def test_for_all_tickers_with_a_dot_remove_of_any_part_removes_nothing(db, capsy
     @settings(max_examples=examples, deadline=None)
     @given(tickers=dotted_tickers())
     def check(tickers):
+        assert len(tickers) == 7 and max(len(ticker) for ticker in tickers) <= MAX_TICKER
+        assert collections.Counter(kind for ticker in tickers for part in near_parts(ticker)
+                                   for kind in kinds_of_dotted_part(part, ticker)) == KINDS_IN_EVERY_DRAW, (
+            f'not the seven shapes: {tickers}')                    # ... in THIS example
         for index, ticker in enumerate(tickers):
             about = definition(46681391 + index, ticker, 'LSE', 'LSE', 'GBP', valid='LSE,SMART')
             rows = [before, about, after]
@@ -1008,9 +1139,24 @@ def test_for_all_tickers_with_a_dot_remove_of_any_part_removes_nothing(db, capsy
                 assert out == (f'Removed {part} from watch' if named else f'Symbol "{part}" not found in watch')
                 assert (about in named) == (part == ticker)
                 typed['before the dot'] += part == before_the_dot(ticker)
+                for kind in kinds_of_dotted_part(part, ticker):
+                    typed[kind] += 1
+            for stem in stems(ticker):
+                stem_row = definition(46681391 + index, stem, 'LSE', 'LSE', 'GBP', valid='LSE,SMART')
+                only_the_stem = [before, stem_row, after]
+                holder['store'] = store = MemoryStore({'watch': only_the_stem})
+                out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', ticker, parser=parser)
+                assert store.rows('watch') == only_the_stem, (
+                    f'`universe remove watch {ticker}` where only {stem!r} is held: {out}')
+                assert out == f'Symbol "{ticker}" not found in watch'
+                typed['only the text before a dot held'] += 1
 
     check()
     assert typed['before the dot'] >= 2 * examples, typed
+    assert typed['before the dot'] >= 7 * examples, typed                        # one for each of the seven tickers
+    for kind, in_every_example in KINDS_IN_EVERY_DRAW.items():
+        assert typed[kind] >= in_every_example * examples, (kind, typed)
+    assert typed['only the text before a dot held'] >= 8 * examples, typed       # a stem per dot: 6 + 2
 
 
 def test_remove_of_a_ticker_the_universe_does_not_hold_changes_nothing(db, capsys):
