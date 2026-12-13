@@ -1538,6 +1538,28 @@ def test_the_link_state_afterwards_is_no_reason_to_send_again_what_the_client_ga
     _the_link_is_down_afterwards(_never_answers(ending.of('place_order_simple')))
 
 
+# And the liquidation's first call, in each way the command is told to go ahead.
+# The cancel-all was answered as the real service answers one - with the ids it
+# cancelled - under --yes alone: a handler that asked for it again when the
+# answer named orders, only when consent had been TYPED, passed every test of
+# the package.
+
+@_RUNS
+@pytest.mark.parametrize('answer', CANCEL_ALL_ANSWERS)
+def test_however_the_command_runs_the_cancel_all_is_asked_for_once_whatever_the_real_service_answers(answer, runs):
+    """`close-all-positions`, told to go ahead with --yes in text and in JSON mode
+    and by a y typed at a terminal, its cancel-all answered by the real
+    service's own over a book of working orders: asked for ONCE; every close
+    went out after it, each once; and the command succeeded."""
+    cancel_all = CANCEL_ALL_ANSWERS[answer]()
+    rpc = AccountRpc(BOOK, cancel_all=cancel_all)
+    result = _run(['close-all-positions'], runs, rpc)
+    _nothing_twice_in_the_liquidation(rpc)
+    assert sorted(rpc.orders, key=lambda order: order.con_id) == sorted(EVERY_CLOSE, key=lambda order: order.con_id)
+    assert cancel_all.__self__.asked == 1 and rpc.more_than_reads.count('cancel_all') == 1
+    assert result.returncode == 0
+
+
 # --------------------------------------------------------------------------- whatever the far side's exception is called
 
 # A far-side failure reaches the SDK under a NAME: the class of what the handler
