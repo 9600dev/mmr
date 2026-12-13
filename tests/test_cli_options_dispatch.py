@@ -800,6 +800,12 @@ def test_what_the_server_says_about_a_placed_order_is_printed_whichever_option_w
     assert said.get('symbol') == f'{typed.upper()} {expiry} {strike}{right}'
     assert (said.get('orderId'), said.get('status')) == (20877, 'PreSubmitted')
     assert said.get('replaced') == [_WITHDRAWN]
+    # ... and nothing the server's answer does not hold: the document whole. A note the command made
+    # up for a placed order ("UNKNOWN: reconcile before retrying") is printed with the answer and was
+    # looked at by nothing. (The answer here carries no note and no message of IB's: none is printed.)
+    assert said == {'success': True, 'action': action, 'symbol': f'{typed.upper()} {expiry} {strike}{right}',
+                    'orderId': 20877, 'status': 'PreSubmitted', 'replaced': [_WITHDRAWN], 'ib_messages': []}, (
+        f'{side} {typed} {" ".join(words)}: the server placed the order and the command printed {said!r}')
     assert mmr_cli._exit_code == 0
 
 
@@ -820,6 +826,8 @@ def test_without_json_a_placed_order_reads_as_placed_with_its_id_and_the_exit_it
     assert 'failed' not in text
     assert '20877' in text and 'PreSubmitted' in text
     assert f'replaced: {_WITHDRAWN}' in text
+    assert text.endswith(f'replaced: {_WITHDRAWN}'), (
+        f'something is said after the exit the order replaced - a note the answer does not carry: {text!r}')
     assert mmr_cli._exit_code == 0
 
 
