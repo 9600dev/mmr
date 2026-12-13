@@ -61,6 +61,7 @@ the check).
 import ast
 import asyncio
 import datetime as dt
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -582,3 +583,38 @@ def test_where_the_key_excluded_is_spelled_under_trader():
             and isinstance(node.slice, ast.Constant) and node.slice.value == 'excluded']
     assert len(uses) == holders['trader/sdk.py'] == 1
     assert isinstance(uses[0].value, ast.Attribute) and uses[0].value.attr == 'attrs'
+
+
+# ---------------------------------------------------------------------------
+# The scenarios were in the states the repairs changed. Each test below arrived with its
+# repair and fails on the tree before it; the orders above are the same either way.
+# ---------------------------------------------------------------------------
+
+def _excluded(floor):
+    return sorted(event.id for event in EventStore(floor.trader.duckdb_path).list_fills()
+                  if event.metadata.get('excluded'))
+
+
+@pytest.mark.parametrize('name, refused, accepted, left_excluded', [
+    # the first four are the states BUG-57's repair changed: before it they left 1, 1, 1 and 0 excluded
+    ('ledger: a refused exclusion batch, then the executor\'s close', 1, 0, 0),
+    ('ledger: a refused batch, then an emergency close and a resize trim', 1, 0, 0),
+    ('ledger: a refused batch, then a close beside the operator\'s stop and a sell through zero', 2, 0, 0),
+    ('ledger: a refused inclusion, then the cover of a short', 1, 1, 1),
+    ('ledger: the order-rate limit counts submissions, whatever is annotated', 1, 1, 2),
+    ('ledger: the daily turnover cap counts what was opened, whatever is annotated', 1, 1, 1),
+    ('ledger: a batch refused while an exit is working, and the exit then fills', 1, 1, 1),
+    ('ledger: an accepted exclusion, then the operator\'s close', 0, 1, 1),
+])
+def test_the_batches_the_exits_followed_were_refused_whole_or_applied_whole(tmp_path, monkeypatch, capsys, name,
+                                                                            refused, accepted, left_excluded):
+    """BUG-57. Every `exclude-fill` / `include-fill` of the ledger scenarios either said it
+    failed and changed nothing, or said how many fills it annotated and annotated them: the
+    exits above went out beside a ledger that held exactly what the commands had reported."""
+    floor, *_ = _run(name, tmp_path, monkeypatch)
+    said = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith('{"success"')]
+
+    failures = [reply['message'] for reply in said if not reply['success']]
+    assert len(failures) == refused and all(str(NO_SUCH_ID) in message for message in failures)
+    assert len(said) - len(failures) == accepted
+    assert len(_excluded(floor)) == left_excluded

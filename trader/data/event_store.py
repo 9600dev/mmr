@@ -347,27 +347,58 @@ class EventStore:
                            reason: str = '') -> int:
         """Annotate fills as excluded-from-ledger (or re-include them).
 
-        Metadata merge runs atomically per event under one connection —
-        same discipline as ProposalStore.update_metadata. Returns the number
-        of events actually updated. Raises ValueError if any id is not an
-        ORDER_FILLED event: silently annotating the wrong event type would
-        hide the mistake this feature exists to make auditable.
+        The whole batch is ONE transaction, and a refused batch annotates
+        nothing: every id is read and checked, and its merged metadata worked
+        out, before anything is written. (It was one transaction per id:
+        ``[buy_id, 424242, sell_id]`` raised on the unknown id with the BUY
+        already excluded — the half-annotated round trip
+        ``realized_pnl_by_strategy`` warns about, left by a call that reported
+        failure, and which ids were annotated depended on their order.) The
+        metadata merge keeps the discipline of ProposalStore.update_metadata:
+        read, merge and write under one connection.
+
+        The ids are taken as given. An id named twice ends with the one
+        annotation and is counted twice, as it always was. Returns the number
+        of ids annotated. Raises ValueError if any id is not an ORDER_FILLED
+        event: silently annotating the wrong event type would hide the
+        mistake this feature exists to make auditable.
+
+        The transaction is one read and one write, whatever the size of the
+        batch, so that it holds the store's file for about as long as a
+        single id used to (some 10 ms; of the order of 0.1 s for 5,000 ids).
+        The file is shared with trader_service, whose order tracker delivers
+        every submission's audit row through it while the placement waits
+        (``TradeExecutioner.AUDIT_TIMEOUT_S``): with a statement per id inside
+        the transaction a batch of thousands held the file for seconds, and an
+        exit placed in that moment waited for it. Only an id that is not a
+        plain integer - nothing the command line or ``list_fills`` hands over
+        - is still read with a statement of its own, so that the database
+        compares it exactly as it always did.
         """
-        updated = 0
-        for event_id in event_ids:
-            def _annotate(conn, _id=event_id):
-                nonlocal updated
-                row = conn.execute(
-                    "SELECT event_type, metadata FROM trading_events WHERE id = ?",
-                    [_id]).fetchone()
+        ids = list(event_ids)
+        if not ids:
+            return 0        # nothing to annotate: the store is not opened, as before
+        plain = all(type(event_id) is int and -2 ** 63 <= event_id < 2 ** 63 for event_id in ids)
+
+        def _annotate(conn) -> int:
+            found = None
+            if plain:
+                found = {row[0]: row for row in conn.execute(
+                    "SELECT id, event_type, metadata FROM trading_events "
+                    "WHERE id IN (SELECT unnest(?))", [ids]).fetchall()}
+            merged: Dict[int, str] = {}
+            for event_id in ids:
+                row = (found.get(event_id) if found is not None else conn.execute(
+                    "SELECT id, event_type, metadata FROM trading_events WHERE id = ?",
+                    [event_id]).fetchone())
                 if row is None:
-                    raise ValueError(f'no trading event with id {_id}')
-                if row[0] != EventType.ORDER_FILLED.value:
+                    raise ValueError(f'no trading event with id {event_id}')
+                if row[1] != EventType.ORDER_FILLED.value:
                     raise ValueError(
-                        f'event {_id} is {row[0]!r}, not ORDER_FILLED — '
+                        f'event {event_id} is {row[1]!r}, not ORDER_FILLED — '
                         'only fills can be excluded from the PnL ledger')
                 try:
-                    meta = json.loads(row[1]) if row[1] else {}
+                    meta = json.loads(row[2]) if row[2] else {}
                 except (TypeError, ValueError):
                     meta = {}
                 if excluded:
@@ -376,8 +407,13 @@ class EventStore:
                 else:
                     meta.pop('excluded', None)
                     meta.pop('exclude_reason', None)
-                conn.execute("UPDATE trading_events SET metadata = ? WHERE id = ?",
-                             [json.dumps(meta), _id])
-                updated += 1
-            self.db.execute_atomic(_annotate)
-        return updated
+                merged[row[0]] = json.dumps(meta)
+            # Every id has passed: only now is anything written, in one statement.
+            conn.execute(
+                "UPDATE trading_events SET metadata = batch.metadata "
+                "FROM (SELECT unnest(?) AS id, unnest(?) AS metadata) AS batch "
+                "WHERE trading_events.id = batch.id",
+                [list(merged), list(merged.values())])
+            return len(ids)
+
+        return self.db.execute_atomic(_annotate)

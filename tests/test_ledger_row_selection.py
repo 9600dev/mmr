@@ -1094,9 +1094,6 @@ def test_an_exclusion_with_no_reason_given_is_an_exclusion(store):
     assert report['closed_trades'] == [] and report['unmatched_sells'] == 0
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-57: a batch of exclusions is one transaction per id, '
-                                       'so a batch that fails on a later id has already excluded '
-                                       'the earlier ones')
 @pytest.mark.parametrize('bad', ['unknown id', 'not a fill'])
 def test_a_refused_batch_of_exclusions_changes_nothing(store, bad):
     buy_id, sell_id = _round_trip(store)
@@ -1520,8 +1517,6 @@ def test_exclude_fill_and_include_fill_do_what_they_are_called(ledger_cli):
         {'conid': 1, 'quantity': 10.0, 'entry_price': 100.0}]
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-57: `strategies exclude-fill` reports failure for a '
-                                       'batch with a bad id after excluding the ids before it')
 def test_an_exclude_fill_command_that_reports_failure_has_excluded_nothing(ledger_cli):
     ledger, _rendered, said, cli = ledger_cli
     buy_id, sell_id = _round_trip(ledger)
