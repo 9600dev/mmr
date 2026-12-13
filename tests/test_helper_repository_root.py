@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import importlib.util
 import inspect
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,6 +63,24 @@ def test_the_root_is_the_checkout_the_helper_file_is_in():
     assert (root / 'trader' / 'mmr_cli.py').is_file()
     assert root / 'skills' / 'mmr-skill' / 'scripts' / 'mmr_helpers.py' == HELPERS_PATH
     assert root == REPO
+
+
+def test_the_root_is_where_the_file_is_not_where_it_was_reached_from(tmp_path, monkeypatch):
+    """A skill directory is often LINKED into the place an agent loads skills from
+    (~/.claude/skills/mmr-skill -> <repo>/skills/mmr-skill), and the process that
+    loads it runs somewhere else again. The root is the checkout the file is
+    really in - not three directories above the link, and not the working
+    directory."""
+    link = tmp_path / 'skills' / 'mmr-skill'
+    link.parent.mkdir()
+    link.symlink_to(HELPERS_PATH.parent.parent, target_is_directory=True)
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    spec = importlib.util.spec_from_file_location('mmr_helpers_through_a_link', link / 'scripts' / 'mmr_helpers.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._MMR_ROOT == str(REPO)
 
 
 # Every way a helper starts a command. The first three go through _invoke; the
