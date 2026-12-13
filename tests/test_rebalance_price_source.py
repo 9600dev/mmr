@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import json
 import math
 import sys
 from decimal import Decimal
@@ -508,6 +509,17 @@ LOOKS_SETTLED = {
     'the fill is unreadable and there is no receipt': (None, []),
     'the whole order is reported filled, with no receipt': (25.0, []),
     'the whole order is reported filled and its receipt is there': (25.0, [('e1', 901, 25.0, 200.0)]),
+    # Until the verifier of the follow-up, no row of this table - and no row of any test - carried an
+    # `avgFillPrice` other than the 0.0 `order_row` writes, and `known = flag or avgFillPrice > 0` passed
+    # everything. A price is what the tracker's own "I cannot vouch for this quantity" rows carry (they are
+    # built by the real tracker further down): a LOWER BOUND of the fill with the price it was seen at, or
+    # a `Filled` that came with a price and no quantity. The third element is what else the row says.
+    'a lower bound of the fill is reported at a price, and the receipt for that much is there': (
+        10.0, [('e1', 901, 10.0, 200.0)], {'avgFillPrice': 200.0, 'brokerStatus': 'Filled', 'remaining': None}),
+    'nothing filled is reported, at a price, and there is no receipt': (
+        0.0, [], {'avgFillPrice': 200.0, 'brokerStatus': 'Filled', 'remaining': None}),
+    'the whole order is reported filled at a price and its receipt is there': (
+        25.0, [('e1', 901, 25.0, 200.0)], {'avgFillPrice': 200.0}),
 }
 
 
@@ -541,10 +553,12 @@ def test_a_row_that_does_not_vouch_for_its_fill_quantity_settles_nothing_whateve
     can say beside it. For each: the observation is `fill_quantity_known is False`; reconcile refuses and
     journals nothing; the journal check does not call the sleeve current; and `propose` - which under an
     inferred "known" finds an empty journal beside 25 AAPL at the broker and buys them again - creates
-    nothing."""
+    nothing. (Seven things since the second round of the follow-up: three of them with a PRICE on the
+    row - see LOOKS_SETTLED. `Unknown` x "the flag is False" x the first of those three is, key for key,
+    the row the tracker restores from a checkpoint.)"""
     targets = write_targets(tmp_path, make_doc(weights={'AAPL': 0.5}))                # 25 AAPL of $10,000
-    for looks, (filled, receipts) in LOOKS_SETTLED.items():
-        reply = snapshot_reply(orders=[_order_row_that(status, DOES_NOT_VOUCH[vouching], filled)],
+    for looks, (filled, receipts, *also) in LOOKS_SETTLED.items():
+        reply = snapshot_reply(orders=[_order_row_that(status, DOES_NOT_VOUCH[vouching], filled, **dict(*also))],
                                executions=[receipt_row(*receipt) for receipt in receipts])
         (observation,) = evidence_from_snapshot(reply, [901]).orders
         assert observation.fill_quantity_known is False, looks
@@ -583,6 +597,132 @@ def test_control_the_same_rows_settle_once_the_tracker_vouches_for_the_quantity(
     assert report.inserted == len(receipts) and gateway.sleeve_holdings('s2p') == journaled
 
 
+# ---------------------------------------------------------------------------
+# ... and the rows the REAL tracker writes when it cannot vouch: they carry a price
+# ---------------------------------------------------------------------------
+#
+# The rows of the table above are written by hand (`order_row`). These are written by production: the
+# order tracker itself, fed ib_async's own objects, in each way it ends up holding a fill quantity it
+# does not vouch for. Every one of them has `fillQuantityKnown: False` beside an `avgFillPrice` above
+# zero - a number that says "something filled at this price", and exactly what an adapter must not turn
+# into "and I know how much". With `known = flag or avgFillPrice > 0` the restored row below journals
+# ten of twenty-five shares, reconcile does not refuse, and `propose` buys fifteen of them again; the
+# `Filled` that came with a price and no quantity reads as "0 filled, known", nothing is journaled, and
+# the whole order is bought again.
+
+def _the_tracker_saw(*observations, restored=None) -> dict:
+    """Order 901 - BUY 25 AAPL - as the real ``OrderLifecycleTracker`` holds it after ``observations``:
+    (status, filled, average price), each as ib_async's ``OrderStatus`` reports it, in turn. With
+    ``restored`` - the (cumulative quantity, notional) of the tracker's durable checkpoint - the row is
+    what the tracker restores at its next start over the JSON it last wrote (``_restore_checkpoint``)."""
+    from ib_async import Contract, Order, OrderStatus, Trade
+
+    from trader.trading.order_lifecycle import OrderLifecycleTracker
+    trade = Trade(contract=Contract(conId=265598, symbol='AAPL', secType='STK', exchange='SMART', currency='USD'),
+                  order=Order(orderId=901, permId=9010, action='BUY', totalQuantity=25.0, orderType='MKT', tif='DAY',
+                              account=ACCOUNT, orderRef='proposal'),
+                  orderStatus=OrderStatus(orderId=901, status='PreSubmitted'), fills=[], log=[])
+    tracker = OrderLifecycleTracker()
+    try:
+        for status, filled, average in observations:
+            trade.orderStatus = OrderStatus(orderId=901, permId=9010, status=status, filled=filled,
+                                            avgFillPrice=average)
+            tracker.on_trade(trade)
+        (row,) = tracker.snapshot()
+    finally:
+        tracker.close(timeout=0)
+    return row if restored is None else OrderLifecycleTracker._restore_checkpoint(*restored, json.dumps(row))
+
+
+def _unvouched(broker_status: str, filled: float) -> dict:
+    """What every such row says, in the keys that matter here: a price, and no word for the quantity."""
+    return dict(orderId=901, symbol='AAPL', action='BUY', account=ACCOUNT, status='Unknown', brokerStatus=broker_status,
+                filled=filled, fillQuantityKnown=False, remaining=None, totalQuantity=25.0, avgFillPrice=200.0)
+
+
+# how the tracker came to the row -> (what it observed, the checkpoint it restored, the row)
+ROWS_THE_TRACKER_DOES_NOT_VOUCH_FOR = {
+    # in one run of the tracker: a partial fill is seen, then a final status that reports LESS than it
+    'ten filled at 200, then Filled with no quantity': (
+        [('Submitted', 10.0, 200.0), ('Filled', None, None)], None, _unvouched('Filled', 10.0)),
+    'ten filled at 200, then Cancelled reporting none': (
+        [('Submitted', 10.0, 200.0), ('Cancelled', 0.0, 0.0)], None, _unvouched('Cancelled', 10.0)),
+    'ten filled at 200, then Inactive reporting four': (
+        [('Submitted', 10.0, 200.0), ('Inactive', 4.0, 199.0)], None, _unvouched('Inactive', 10.0)),
+    # a final status that came with a price and no quantity at all
+    'Filled at 200 with no quantity': ([('Filled', None, 200.0)], None, _unvouched('Filled', 0.0)),
+    # across a restart: the durable checkpoint says ten at 200, the JSON beside it says less
+    'a checkpoint of ten at 200 restored over a row written before any fill': (
+        [('Submitted', 0.0, 0.0)], (10.0, 2000.0), _unvouched('Submitted', 10.0)),
+    'a checkpoint of ten at 200 restored over a Filled row that says nothing filled': (      # the verifier's row
+        [('Filled', None, None)], (10.0, 2000.0), _unvouched('Filled', 10.0)),
+}
+RECEIPTS_BESIDE_IT = {
+    'no receipt': lambda filled: [],
+    'the receipt for what the row says filled': lambda filled: [('e1', 901, filled, 200.0)],
+    'receipts for the whole order': lambda filled: [('e1', 901, 10.0, 200.0), ('e2', 901, 15.0, 200.5, 25.0)],
+}
+# every row with every kind of receipt - less "the receipt for what the row says filled" where it says none
+UNVOUCHED_WITH_RECEIPTS = [(how, receipts) for how, (_, _, row) in ROWS_THE_TRACKER_DOES_NOT_VOUCH_FOR.items()
+                           for receipts in RECEIPTS_BESIDE_IT if row['filled'] or 'what the row says' not in receipts]
+
+
+@pytest.mark.parametrize('how', list(ROWS_THE_TRACKER_DOES_NOT_VOUCH_FOR))
+def test_the_rows_are_what_the_real_tracker_writes_a_price_and_no_word_for_the_quantity(how):
+    """The fixture, before what is asked of it: built by the tracker, not by this file."""
+    observations, restored, expected = ROWS_THE_TRACKER_DOES_NOT_VOUCH_FOR[how]
+    row = _the_tracker_saw(*observations, restored=restored)
+    assert {key: row[key] for key in expected} == expected
+    assert row['avgFillPrice'] > 0 and row['fillQuantityKnown'] is False and row['permId'] == 9010
+
+
+@pytest.mark.parametrize('how, receipts', UNVOUCHED_WITH_RECEIPTS)
+def test_a_row_the_tracker_does_not_vouch_for_settles_nothing_whatever_price_it_carries(
+        tmp_path, tmp_duckdb_path, how, receipts):
+    """IB holds the 25 AAPL the order bought; the journal holds none. Whatever the row's price, lower
+    bound and receipts add up to: the observation is `fill_quantity_known is False`, reconcile refuses
+    and journals nothing, the journal check does not call the sleeve current, and `propose` creates
+    nothing - it does not buy the difference between a lower bound and the target."""
+    observations, restored, expected = ROWS_THE_TRACKER_DOES_NOT_VOUCH_FOR[how]
+    beside = RECEIPTS_BESIDE_IT[receipts](expected['filled'])
+    reply = snapshot_reply(orders=[_the_tracker_saw(*observations, restored=restored)],
+                           executions=[receipt_row(*receipt) for receipt in beside])
+    (observation,) = evidence_from_snapshot(reply, [901]).orders
+    assert observation.fill_quantity_known is False, 'a price on the row was read as a known fill quantity'
+    assert (observation.status, observation.filled, observation.total_quantity) == ('Unknown', expected['filled'], 25.0)
+    gateway = _sleeve(tmp_duckdb_path, reply)
+    with pytest.raises(Refusal) as refusal:
+        reconcile_sleeve('s2p', gateway)
+    assert refusal.value.code == 'EXECUTIONS_INCOMPLETE'
+    assert 'cannot establish the fill quantity' in refusal.value.message
+    with pytest.raises(Refusal) as refusal:
+        check_journal_current('s2p', gateway)
+    assert refusal.value.code == 'JOURNAL_UNCONFIRMED'
+    targets = write_targets(tmp_path, make_doc(weights={'AAPL': 0.5}))                # 25 AAPL of $10,000
+    code = main(['propose', str(targets), '--today', '2026-09-29'], gateway_factory=lambda: gateway,
+                limits=PositionLimits(), out=io.StringIO())
+    assert code == 1 and 'propose' not in gateway._mmr.calls, (
+        f'proposed {getattr(gateway._mmr, "last_propose", {}).get("quantity")} AAPL beside the 25 the account holds')
+    assert gateway.sleeve_holdings('s2p') == {}
+
+
+@pytest.mark.parametrize('observations, receipts, journaled', [
+    ([('Filled', 25.0, 200.0)], [('e1', 901, 25.0, 200.0)], {'AAPL': 25.0}),
+    ([('Submitted', 10.0, 200.0)], [('e1', 901, 10.0, 200.0)], {'AAPL': 10.0}),           # ten of 25, still working
+    ([('Submitted', 10.0, 200.0), ('Cancelled', 10.0, 200.0)], [('e1', 901, 10.0, 200.0)], {'AAPL': 10.0}),
+])
+def test_control_a_row_the_tracker_vouches_for_settles_at_the_same_price(
+        tmp_duckdb_path, observations, receipts, journaled):
+    """The same order, the same price, and the tracker's word for the quantity: journaled - so what
+    refuses above is the missing word and not the price, the lower bound or the tracker's rows."""
+    row = _the_tracker_saw(*observations)
+    assert row['fillQuantityKnown'] is True and row['avgFillPrice'] == 200.0
+    reply = snapshot_reply(orders=[row], executions=[receipt_row(*receipt) for receipt in receipts])
+    assert evidence_from_snapshot(reply, [901]).orders[0].fill_quantity_known is True
+    gateway = _sleeve(tmp_duckdb_path, reply)
+    assert reconcile_sleeve('s2p', gateway).inserted == len(receipts) and gateway.sleeve_holdings('s2p') == journaled
+
+
 _what_a_flag_can_be = st.sampled_from([MISSING, False, None, True])
 _what_a_quantity_can_be = st.one_of(st.sampled_from(UNREADABLE + [0.0, 7.0, 25.0, UNSET]),
                                     st.floats(min_value=0.0, max_value=1e6))
@@ -602,33 +742,104 @@ def _with(mapping: dict, **said) -> dict:
     return changed
 
 
+# "For ALL order rows" (the property below) was not true until the verifier of the follow-up: every row
+# was `order_row`'s with five of its keys drawn, so no row carried an `avgFillPrice` other than 0.0, a
+# `permId` other than 9010, an `orderType` other than MKT - and an adapter that reads the fill as known
+# off a price passed. What a row and a snapshot say BESIDE the keys the evidence is made of is now
+# drawn too. The row's other keys are read off a row the real tracker built, so that a key it starts
+# writing is drawn from the day it does; the snapshot's off the reply the runtime's shape is kept in.
+WHICH_ORDER = {'orderId', 'account', 'symbol', 'action', 'conId'}             # identity: not varied here
+DRAWN_BY_NAME = {'status', 'brokerStatus', 'filled', 'totalQuantity', 'remaining', 'fillQuantityKnown',
+                 'identityAmbiguous'}                                         # the property's own arguments
+KEYS_BESIDE = sorted((set(_the_tracker_saw(('Filled', 25.0, 200.0))) | set(order_row(901, 'AAPL', 'BUY'))
+                      | {'execution'}) - WHICH_ORDER - DRAWN_BY_NAME)
+WHAT_THE_EVIDENCE_IS_MADE_OF = {'account', 'account_confirmed', 'execution_receipts_available',
+                                'executions_complete', 'orders_complete', 'complete', 'observed_at',
+                                'execution_replay', 'orders', 'executions'}
+KEYS_ELSEWHERE = sorted(set(snapshot_reply()) - WHAT_THE_EVIDENCE_IS_MADE_OF)
+NOTHING_ELSE: dict = {}
+_ITS_OWN_EXECUTION = {'execId': 'e1', 'orderId': 901, 'shares': 10.0, 'cumQty': 10.0, 'price': 200.0,
+                      'account': ACCOUNT, 'permId': 9010, 'time': '2026-09-29T14:31:05+00:00'}
+_THE_ACCOUNTS_BOOK = [{'symbol': 'AAPL', 'position': 25.0, 'conId': 265598, 'account': ACCOUNT, 'avgCost': 200.0}]
+_anything_else = st.one_of(
+    st.sampled_from([MISSING, None, True, False, 0, 0.0, -1.0, 1, 7.0, 10.0, 25.0, 200.0, 9010, UNSET, NAN, INF, '',
+                     'x', 'Filled', 'MKT', 'proposal', _ITS_OWN_EXECUTION, _THE_ACCOUNTS_BOOK, []]),
+    st.floats(min_value=0.0, max_value=1e6))
+# a price is always among them (it is the key the verifier's wrong adapter read), the rest half the time
+_beside = st.fixed_dictionaries({'avgFillPrice': _anything_else},
+                                optional={key: _anything_else for key in KEYS_BESIDE if key != 'avgFillPrice'})
+_elsewhere = st.fixed_dictionaries({}, optional={key: _anything_else for key in KEYS_ELSEWHERE})
+# every flag of the snapshot says yes in half the examples: only then is a row that does not vouch asked
+# whether it settles anything (drawn independently, all five say yes once in a thousand)
+_flags = st.one_of(st.just((True, True, True, True, True)), st.tuples(*[_what_a_flag_can_be] * 5))
+
+
+def test_the_keys_drawn_beside_the_evidence_are_the_trackers_and_the_runtimes():
+    """What `beside` and `elsewhere` range over, said once: at least these - whatever is added later."""
+    assert {'avgFillPrice', 'permId', 'orderType', 'orderRef', 'brokerOrderRef', 'clientIntentId', 'clientId',
+            'identity', 'observed_at', 'execution'} <= set(KEYS_BESIDE)
+    assert not set(KEYS_BESIDE) & (WHICH_ORDER | DRAWN_BY_NAME)
+    assert {'positions', 'positions_complete', 'journal_healthy', 'retry_safe', 'intent_outcome',
+            'client_id'} <= set(KEYS_ELSEWHERE)
+    assert not set(KEYS_ELSEWHERE) & (WHAT_THE_EVIDENCE_IS_MADE_OF | set(SNAPSHOT_FLAGS))
+
+
 @settings(max_examples=400, deadline=None)
 @example(status='Filled', broker_status='Filled', known=MISSING, ambiguous=MISSING, filled=None, total=25.0,
-         remaining=0.0, receipts='none', flags=(True, True, True, True, True))              # the review's row
+         remaining=0.0, receipts='none', flags=(True, True, True, True, True),              # the review's row
+         beside=NOTHING_ELSE, elsewhere=NOTHING_ELSE)
 @example(status='Filled', broker_status='Filled', known=False, ambiguous=False, filled=25.0, total=25.0,
-         remaining=0.0, receipts='cover what the row says filled', flags=(True, True, True, True, True))
+         remaining=0.0, receipts='cover what the row says filled', flags=(True, True, True, True, True),
+         beside=NOTHING_ELSE, elsewhere=NOTHING_ELSE)
 @example(status='Cancelled', broker_status='Cancelled', known=MISSING, ambiguous=True, filled=0.0, total=25.0,
-         remaining=0.0, receipts='none', flags=(True, True, True, True, MISSING))
+         remaining=0.0, receipts='none', flags=(True, True, True, True, MISSING),
+         beside=NOTHING_ELSE, elsewhere=NOTHING_ELSE)
 @example(status='Filled', broker_status='Filled', known=True, ambiguous=True, filled=25.0, total=25.0,
-         remaining=0.0, receipts='cover the whole order', flags=(MISSING, True, True, True, True))
+         remaining=0.0, receipts='cover the whole order', flags=(MISSING, True, True, True, True),
+         beside=NOTHING_ELSE, elsewhere=NOTHING_ELSE)
 @example(status='Submitted', broker_status='Filled', known=None, ambiguous=None, filled=25.0, total=25.0,
-         remaining=0.0, receipts='cover the whole order', flags=(True, MISSING, False, MISSING, True))
+         remaining=0.0, receipts='cover the whole order', flags=(True, MISSING, False, MISSING, True),
+         beside=NOTHING_ELSE, elsewhere=NOTHING_ELSE)
+# the verifier's row - what the tracker restores from a checkpoint: a lower bound of ten, at a price
+@example(status='Unknown', broker_status='Filled', known=False, ambiguous=MISSING, filled=10.0, total=25.0,
+         remaining=None, receipts='cover what the row says filled', flags=(True, True, True, True, True),
+         beside={'avgFillPrice': 200.0}, elsewhere=NOTHING_ELSE)
+# ... a Filled that came with a price and no quantity: read as "0 filled, known" it is bought again whole
+@example(status='Unknown', broker_status='Filled', known=False, ambiguous=MISSING, filled=0.0, total=25.0,
+         remaining=None, receipts='none', flags=(True, True, True, True, True),
+         beside={'avgFillPrice': 200.0}, elsewhere=NOTHING_ELSE)
+# ... the row's own execution and the account's book both say 25 AAPL filled; the tracker does not
+@example(status='Filled', broker_status='Filled', known=False, ambiguous=MISSING, filled=25.0, total=25.0,
+         remaining=0.0, receipts='cover the whole order', flags=(True, True, True, True, True),
+         beside={'avgFillPrice': 200.0, 'execution': dict(_ITS_OWN_EXECUTION, shares=25.0, cumQty=25.0)},
+         elsewhere={'positions': _THE_ACCOUNTS_BOOK, 'positions_complete': True})
+# ... an order with no permanent id and no price: "it never reached the broker" is not "0 filled, known"
+@example(status='PendingSubmit', broker_status='PendingSubmit', known=MISSING, ambiguous=MISSING, filled=None,
+         total=25.0, remaining=25.0, receipts='none', flags=(True, True, True, True, True),
+         beside={'avgFillPrice': MISSING, 'permId': 0}, elsewhere=NOTHING_ELSE)
 @given(status=st.sampled_from(ORDER_STATUSES), broker_status=st.sampled_from(ORDER_STATUSES),
        known=_what_a_flag_can_be, ambiguous=_what_a_flag_can_be, filled=_what_a_quantity_can_be,
        total=_what_a_quantity_can_be, remaining=_what_a_quantity_can_be,
        receipts=st.sampled_from(['none', 'cover what the row says filled', 'cover the whole order']),
-       flags=st.tuples(*[_what_a_flag_can_be] * 5))
+       flags=_flags, beside=_beside, elsewhere=_elsewhere)
 def test_every_flag_of_the_evidence_is_its_own_key_of_the_snapshot_and_nothing_else(
-        status, broker_status, known, ambiguous, filled, total, remaining, receipts, flags):
+        status, broker_status, known, ambiguous, filled, total, remaining, receipts, flags, beside, elsewhere):
     """For ALL order rows and snapshots: a flag of the evidence is True exactly when the snapshot says
     True under that flag's own key - not when the status is terminal, not when the numbers add up, not
-    when the receipts cover the fill, not when the other flags or the overall verdict say so."""
-    row = _with(order_row(901, 'AAPL', 'BUY', status, filled=filled, totalQuantity=total, remaining=remaining,
-                          brokerStatus=broker_status), fillQuantityKnown=known, identityAmbiguous=ambiguous)
+    when the receipts cover the fill, not when the other flags or the overall verdict say so - and not
+    when anything ELSE in the row or the snapshot says so: a price, a permanent id, the row's own
+    execution, the account's book. The evidence read off a row and a snapshot is the evidence read off
+    them with everything beside the keys it is made of taken away."""
+    plain = _with(order_row(901, 'AAPL', 'BUY', status, filled=filled, totalQuantity=total),
+                  fillQuantityKnown=known, identityAmbiguous=ambiguous)
+    row = _with(plain, remaining=remaining, brokerStatus=broker_status, **beside)
     covered = {'none': None, 'cover what the row says filled': filled, 'cover the whole order': 25.0}[receipts]
     executions = [] if covered is None else [receipt_row('e1', 901, covered, 200.0)]
-    reply = _with(snapshot_reply(orders=[row], executions=executions), **dict(zip(SNAPSHOT_FLAGS, flags)))
+    said = dict(zip(SNAPSHOT_FLAGS, flags))
+    reply = _with(snapshot_reply(orders=[row], executions=executions), **said, **elsewhere)
     evidence = evidence_from_snapshot(reply, [901])
+    assert evidence == evidence_from_snapshot(_with(snapshot_reply(orders=[plain], executions=executions), **said),
+                                              [901]), 'something beside the keys the evidence is made of was read'
     (observation,) = evidence.orders
     assert observation.fill_quantity_known is (known is True)
     assert observation.identity_ambiguous is (ambiguous is True)
