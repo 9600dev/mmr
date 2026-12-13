@@ -1260,10 +1260,6 @@ async def test_on_the_first_connection_one_broker_message_is_one_book_update(tmp
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW-WP07-E: IBAIORx copies the book\'s handlers onto every fresh IB and setup_subscriptions subscribes '
-    'the book again without a disconnect, so after a reconnect each newOrder / openOrder / orderModify / '
-    'cancelOrder event is entered in the book and published twice'))
 async def test_after_a_reconnect_one_broker_message_is_still_one_book_update(tmp_path):
     """The tracker's two feeds are disconnected before they are connected; the
     book's five are not."""

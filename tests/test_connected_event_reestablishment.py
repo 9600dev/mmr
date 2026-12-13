@@ -741,10 +741,6 @@ def test_before_any_reconnect_the_book_hears_each_order_event_once(world):
     assert _publications_of_one_new_order(world) == 2
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-105: setup_subscriptions is not idempotent - after ANY reconnect the book is attached twice to '
-    'newOrderEvent, openOrderEvent, orderModifyEvent and cancelOrderEvent (connect_async carries its handler '
-    'to the new IB object and setup then adds it again), so a new order reaches the book\'s observers twice.'))
 @pytest.mark.parametrize('reconnects', [1, 2])
 def test_after_a_reconnect_the_book_hears_each_order_event_once(world, reconnects):
     world.start()
@@ -754,10 +750,6 @@ def test_after_a_reconnect_the_book_hears_each_order_event_once(world, reconnect
     assert _publications_of_one_new_order(world) == 2
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-105: a setup the reconnect loop runs a second time on the SAME connection (the first try timed out) '
-    'adds the book\'s handler to all five order events again; one orderStatusEvent then reaches the book\'s '
-    'observers twice.'))
 def test_a_setup_retried_on_one_connection_leaves_the_book_attached_once(world):
     world.start()
     world.gateway.unanswered['allOpenOrders'] = 1           # the reconnect's first setup times out (30 s) ...
@@ -767,17 +759,28 @@ def test_a_setup_retried_on_one_connection_leaves_the_book_attached_once(world):
     assert _publications_of_one_new_order(world) == 2
 
 
-def test_today_the_book_is_on_the_order_status_event_once_after_a_reconnect_by_way_of_two_wrongs(world):
-    """Pinned by name, not endorsed: why the status stream is the one order
-    event the book is NOT doubled on after a reconnect. The carry-over drops
-    the book's listener there (it de-duplicates by function, and the wrapper's
-    own trade stream shares the method - see test_connect_async_replacement),
-    and setup_subscriptions then attaches it again. Fix either half alone and
-    the book is attached twice, or not at all."""
+def test_after_a_reconnect_the_book_is_on_each_order_event_once_and_the_trade_stream_keeps_its_slot(world):
+    """The status stream is the one order event with TWO EventSubjects on it:
+    the wrapper's own trade stream and the trader's order book, both by way
+    of ``EventSubject.on_eventkit_update``. The carry-over de-duplicates by
+    function (see test_connect_async_replacement), so on every reconnect it
+    takes the trade stream to the new IB object and drops the book from that
+    event - while on the four other order events, where the book is alone, it
+    takes the book across. setup_subscriptions then attaches the book where
+    it is not attached: the status event, and no other. One slot each.
+
+    Both halves are needed, and each alone is wrong in its own way. Leave the
+    attaching to the carry-over and the book hears no order status after the
+    first reconnect. Ask "is it attached already?" by function, as the
+    carry-over does, and the trade stream's slot answers for the book, which
+    is then never on the status event at all. (Until 2026-12 setup attached
+    the book without asking, and this test pinned the result by name: once on
+    the status event - dropped, then added - and twice on the other four -
+    carried, then added again. BUG-105.)"""
     world.start()
     _reconnect(world)
-    assert _book_handlers(world) == {'orderStatusEvent': 1, 'newOrderEvent': 2, 'openOrderEvent': 2,
-                                     'orderModifyEvent': 2, 'cancelOrderEvent': 2}
+    assert _book_handlers(world) == {name: 1 for name in ORDER_EVENTS}
+    assert world.handlers(world.ib.orderStatusEvent, world.client.trades_subject.on_eventkit_update) == 1
 
 
 def test_a_setup_retried_on_one_connection_keeps_one_order_tracker_and_one_heartbeat(world):

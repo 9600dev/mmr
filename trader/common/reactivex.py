@@ -175,13 +175,39 @@ class EventSubject(Subject[TSource]):
             e += self.on_eventkit_update
 
     async def subscribe_to_eventkit_event(self, eventkit: Union[List[Event], Event]) -> None:
+        """Connect this subject to an eventkit event, or to each event of a
+        list - ONCE: an event this subject is already connected to is left as
+        it is.
+
+        eventkit invokes a listener as many times as it was connected, and
+        Trader.setup_subscriptions calls this for the order book on every
+        (re)connect. The book is on the events of the current IB object
+        before that call in two cases: after a reconnect, because
+        IBAIORx.connect_async carries the old object's handlers to the new
+        one, and when the reconnect loop runs a failed setup again on the
+        same connection. Connected unconditionally, the book was then on
+        newOrderEvent, openOrderEvent, orderModifyEvent and cancelOrderEvent
+        twice after every reconnect and once more for every retried setup,
+        and each such event was entered in the book and published that often.
+
+        "Already connected" is eventkit's own membership test: this OBJECT
+        with this function. It must not be narrowed to the function alone.
+        The wrapper's trade stream is another EventSubject on
+        orderStatusEvent with the same function, and the carry-over, which
+        does de-duplicate by function, drops the book from that event on
+        every reconnect: this call is what puts it back. For the same reason
+        the call in setup_subscriptions cannot be removed in favour of the
+        carry-over.
+        """
         if type(eventkit) is Event:
             self.eventkit_event += [eventkit]
             eventkit = cast(Event, eventkit)
-            eventkit += self.on_eventkit_update
+            if self.on_eventkit_update not in eventkit:
+                eventkit += self.on_eventkit_update
         elif type(eventkit) is list:
             for e in eventkit:
-                e += self.on_eventkit_update
+                if self.on_eventkit_update not in e:
+                    e += self.on_eventkit_update
 
     async def call_event_subscriber(self, awaitable_event_subscriber: Awaitable[TSource], asend_result: bool = True):
         result = await awaitable_event_subscriber
