@@ -867,10 +867,11 @@ def test_whatever_its_words_answer_a_direct_order_whose_rpc_raises_is_unknown_af
 # command failed and did not say "submitted".
 
 NEW_WP_29_3 = pytest.mark.xfail(strict=True, reason=(
-    "NEW-WP-29-3: MMR._place_order takes whatever the RPC client hands back for an answer - a direct order that "
-    "comes back with no answer object (None when the handler returned nothing, a mapping, a word) raises "
-    "AttributeError after the order was handed over, outside the try that makes an UNKNOWN of an exception, so the "
-    "intent id - the only handle to find the order by - never reaches the caller"))
+    "NEW-WP-29-3: MMR._place_order (and MMR.place_protective_order, which has the same line) takes whatever the "
+    "RPC client hands back for an answer - an order that comes back with no answer object (None when the handler "
+    "returned nothing, a mapping, a word) raises AttributeError after the order was handed over, outside the try "
+    "that makes an UNKNOWN of an exception, so the intent id - the only handle to find the order by - never "
+    "reaches the caller"))
 
 _CAME_BACK = pytest.mark.parametrize('came_back', NOT_AN_ANSWER, ids=lambda came_back: came_back.how)
 
@@ -984,6 +985,48 @@ def test_an_order_that_comes_back_with_no_answer_object_is_unknown_and_names_its
     assert intent in result.error and 'reconcile before retrying' in result.error
     assert result.client_intent_id == intent and result.not_submitted is False
     assert not _says_nothing_was_sent(result.error)
+
+
+def _a_protective_stop(came_back):
+    """``MMR.place_protective_order`` for a stop over the short in Sydney, its RPC
+    coming back with ``came_back``: (what the SDK made of it - the answer, or what
+    it raised - and the RPC fake)."""
+    rpc = RecordingRpc(place_standalone_order=came_back.to('place_standalone_order'))
+    sdk = sdk_over(rpc)
+    sdk._resolve_contract = lambda symbol, sec_type='STK', exchange='', currency='': Contract(
+        conId=4036812, symbol='BHP', secType=sec_type, exchange=exchange or 'SMART', primaryExchange='ASX',
+        currency=currency or 'AUD')
+    try:
+        return sdk.place_protective_order('BHP', 'BUY', 340, 'STP', aux_price=44.5, exchange='ASX', currency='AUD',
+                                          con_id=4036812), rpc
+    except Exception as raised:
+        return raised, rpc
+
+
+@_CAME_BACK
+def test_a_protective_order_that_comes_back_with_no_answer_object_is_handed_over_once(came_back):
+    """The protective placement - `protect`, and the stop the executor places - has
+    the same shape as a direct order: its call may come back with something that
+    is not an answer. The stop was handed over ONCE, nothing else was asked
+    for, and what the SDK made of it is not a success."""
+    outcome, rpc = _a_protective_stop(came_back)
+    assert rpc.more_than_reads == ['place_standalone_order']
+    assert isinstance(outcome, Exception) or not outcome.is_success()
+
+
+@NEW_WP_29_3
+@pytest.mark.parametrize('came_back', [NOT_AN_ANSWER[0], NOT_AN_ANSWER[2], NOT_AN_ANSWER[3]],
+                         ids=lambda came_back: came_back.how)
+def test_a_protective_order_that_comes_back_with_no_answer_object_is_unknown_and_names_its_intent(came_back):
+    """... and, as for a direct order: the stop may be working, so the SDK answers
+    UNKNOWN, names the protective intent that was sent and hands it back - as it
+    does when that call raises."""
+    result, rpc = _a_protective_stop(came_back)
+    (sent,) = rpc.made('place_standalone_order')
+    intent = sent.kwargs['client_intent_id']
+    assert intent.startswith('protective:') and not isinstance(result, Exception), f'the SDK raised {result!r}'
+    assert not result.is_success() and result.error.startswith('UNKNOWN') and intent in result.error
+    assert result.client_intent_id == intent and result.not_submitted is False
 
 
 # --------------------------------------------------------------------------- in whatever way the command runs
