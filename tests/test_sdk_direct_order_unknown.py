@@ -951,6 +951,125 @@ def test_whatever_its_words_answer_a_direct_order_whose_rpc_raises_is_unknown_af
     assert result.client_intent_id == sent.kwargs['client_intent_id'] and result.not_submitted is False
 
 
+# --------------------------------------------------------------------------- every place the far side's words are in
+
+# The words of an answer are not only in its ``error``. The order entry answers
+# a placement that failed with the words AND the exception beside them; a
+# placement that replaced a working exit says which in a warning; a
+# position-crossing order says what became of each half; the trade says what
+# the broker's status is. And a call that RAISED the client's RPCError has the
+# far side's name and arguments kept beside its sentence. In the tests above
+# words answer for themselves in ``error`` alone, and in the one sentence of
+# what was raised - and a second attempt that asked the SAME question of the
+# answer's exception, or of what the RPCError kept, passed every one of them.
+# ``answer_in_words_that_answer`` and ``in_words_that_answer`` (the harness)
+# put them into every one of those places: whatever a second attempt asks of
+# ANY of it, the answer is yes - or no, or a coin's.
+
+@_YES_AND_NO
+@pytest.mark.parametrize('answer', ANSWERS)
+@pytest.mark.parametrize('named', CLOSES)
+def test_wherever_an_answer_says_it_and_whatever_that_answers_when_asked_a_close_is_sent_once(named, answer, says):
+    """`close`, its order answered with each kind of answer the far side has, every
+    word the answer carries - its error, its exception's, a warning's, the
+    outcome's, the intent's, the broker's status - saying yes to whatever it is
+    asked, and no. ONE order reached the order entry, nothing else was asked
+    of trader_service, and the command failed exactly when the answer was a
+    failure."""
+    argv, closing_order = CLOSES[named]
+    rpc = AccountRpc(BOOK, place_order_simple=lambda **order: answer_in_words_that_answer(ANSWERS[answer](), says))
+    result = run_mmr(argv, sdk_over(rpc))
+    assert rpc.orders == [closing_order]
+    assert rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == (0 if ANSWERS[answer]().is_success() else 1)
+
+
+@_YES_AND_NO
+@pytest.mark.parametrize('answer', ANSWERS)
+@pytest.mark.parametrize('json_mode', [False, True], ids=['text', 'json'])
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_wherever_an_answer_says_it_and_whatever_that_answers_a_direct_order_is_handed_over_once(side, json_mode,
+                                                                                                answer, says):
+    """`buy` / `sell` likewise, in text and in JSON mode."""
+    sdk, rpc = _sdk(lambda **order: answer_in_words_that_answer(ANSWERS[answer](), says))
+    result = run_mmr((['--json'] if json_mode else []) + [side, *_A_DIRECT_ORDER], sdk)
+    assert len(rpc.made('place_order_simple')) == 1 and rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == (0 if ANSWERS[answer]().is_success() else 1)
+
+
+@settings(max_examples=150, deadline=None)
+@given(size=_held, short=st.booleans(), answer=st.sampled_from(sorted(ANSWERS)), says=_SAYS)
+def test_whatever_everything_an_answer_carries_answers_the_sdk_makes_one_attempt_at_a_close(size, short, answer,
+                                                                                           says):
+    """``MMR.close_position`` itself, for a long or a short of any size: its order
+    answered with any kind of answer, every word in it answering by any coin
+    (or yes, or no). ONE attempt, on the reducing side, for the size held,
+    nothing through any other entry - and the verdict the caller gets is the
+    far side's."""
+    held = -size if short else size
+    rpc = AccountRpc([Holding('BHP', 4036812, held, currency='AUD', exchange='ASX', primary='ASX', price=41.6)],
+                     place_order_simple=lambda **order: answer_in_words_that_answer(ANSWERS[answer](), says))
+    outcome = sdk_over(rpc).close_position('BHP', con_id=4036812)
+    assert rpc.orders == [SentOrder(4036812, 'BHP', 'SELL' if held > 0 else 'BUY', abs(held), True, None)]
+    assert rpc.more_than_reads == ['place_order_simple']
+    assert outcome.is_success() == ANSWERS[answer]().is_success()
+
+
+@settings(max_examples=150, deadline=None)
+@given(side=st.sampled_from(['buy', 'sell']), answer=st.sampled_from(sorted(ANSWERS)), says=_SAYS,
+       size=st.one_of(st.fixed_dictionaries({'quantity': st.floats(min_value=0.01, max_value=1e6)}),
+                      st.fixed_dictionaries({'amount': st.floats(min_value=1.0, max_value=1e7)})))
+def test_whatever_everything_an_answer_carries_answers_the_sdk_makes_one_attempt_at_a_direct_order(side, answer,
+                                                                                                  says, size):
+    """``MMR.buy`` / ``MMR.sell`` likewise: ONE attempt, and a failure stays one."""
+    sdk, rpc = _sdk(lambda **order: answer_in_words_that_answer(ANSWERS[answer](), says))
+    outcome = getattr(sdk, side)('BHP', limit_price=41.5, **size)
+    assert len(rpc.made('place_order_simple')) == 1, 'the order was handed over a second time'
+    assert ANSWERS[answer]().is_success() or not outcome.is_success()
+
+
+@_YES_AND_NO
+@pytest.mark.parametrize('says_it_in', ['the error alone', 'the exception alone', 'both'])
+@pytest.mark.parametrize('named', CLOSES)
+def test_a_close_whose_answer_says_it_in_its_exception_is_sent_once_whatever_the_exception_answers(named,
+                                                                                                    says_it_in, says):
+    """The one field, by itself: a failure whose words are in its ``error``, in the
+    EXCEPTION it carries, or in both - as the order entry puts them - saying
+    yes to whatever they are asked, and no. A second attempt that asks the
+    exception what the tests above ask the error has asked these."""
+    argv, closing_order = CLOSES[named]
+    words = WordsThatAnswer('UNKNOWN: the far side will not say more than this', says)
+
+    def place(**order):
+        return SuccessFail.fail(error=None if says_it_in == 'the exception alone' else words,
+                                exception=None if says_it_in == 'the error alone' else RuntimeError(words))
+
+    rpc = AccountRpc(BOOK, place_order_simple=place)
+    result = run_mmr(argv, sdk_over(rpc))
+    assert rpc.orders == [closing_order]
+    assert rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 1
+
+
+@_YES_AND_NO
+@pytest.mark.parametrize('says_it_in', ['the error alone', 'the exception alone', 'both'])
+@pytest.mark.parametrize('json_mode', [False, True], ids=['text', 'json'])
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_a_direct_order_whose_answer_says_it_in_its_exception_is_handed_over_once(side, json_mode, says_it_in, says):
+    """`buy` / `sell` likewise: the failure's words in its error, in its exception,
+    or in both, saying yes to whatever they are asked, and no."""
+    words = WordsThatAnswer('UNKNOWN: the far side will not say more than this', says)
+
+    def place(**order):
+        return SuccessFail.fail(error=None if says_it_in == 'the exception alone' else words,
+                                exception=None if says_it_in == 'the error alone' else RuntimeError(words))
+
+    sdk, rpc = _sdk(place)
+    result = run_mmr((['--json'] if json_mode else []) + [side, *_A_DIRECT_ORDER], sdk)
+    assert len(rpc.made('place_order_simple')) == 1 and rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 1
+
+
 # --------------------------------------------------------------------------- a call that comes back with no answer
 
 # The third way an order's RPC ends (the harness: "a call that comes back with
@@ -1630,6 +1749,82 @@ def test_an_ending_in_words_that_answer_is_the_clients_own_exception_saying_the_
         put_into.append(type(made).__name__)
     assert {'RPCError', 'TimeoutError', 'ConnectionError', 'RuntimeError'} <= set(put_into)
     assert left_alone == ['ZMQError', 'KeyError', 'ConnectionResetError'] and len(put_into) == len(UNANSWERED) - 3
+
+
+def test_what_the_client_kept_of_a_far_side_failure_answers_for_itself_as_its_sentence_does():
+    """The client's RPCError has the far side's words in three places: its sentence,
+    the NAME it kept and the ARGUMENTS it kept. ``in_words_that_answer`` puts
+    all three into words that answer - also an argument that is an exception
+    (the service's own carries the operating system's error so), whose words
+    and whose ``strerror`` answer too - and changes nothing else: the same
+    class, the same characters, the same numbers, the same errno."""
+    for says in (True, False):
+        made = raised_on_the_far_side(the_os_error('EPIPE')).of('place_order_simple')
+        error = in_words_that_answer(raised_on_the_far_side(the_os_error('EPIPE')).of('place_order_simple'), says)
+        assert type(error) is clientserver.RPCError and ''.join(str(error)) == str(made)
+        assert ''.join(error.exc_type) == made.exc_type == 'BrokenPipeError'
+        assert error.exc_args[0] == made.exc_args[0] == errno.EPIPE and type(error.exc_args[0]) is int
+        assert ''.join(error.exc_args[1]) == made.exc_args[1] == os.strerror(errno.EPIPE)
+        asked = ['no such name' in error.exc_type, error.exc_type == 'Again', error.exc_type in ('Again', 'ZMQError'),
+                 error.exc_type.endswith('Exception'), 'no such words' in error.exc_args[1],
+                 any('reset' in str(kept) for kept in error.exc_args[1:]), error.exc_args[1].startswith('Connection')]
+        assert asked == [says] * len(asked), asked
+
+        own = in_words_that_answer(raised_on_the_far_side(the_services_own_exception(the_os_error('ECONNRESET')))
+                                   .of('place_order_simple'), says)
+        (inner,) = [kept for kept in own.exc_args if isinstance(kept, Exception)]
+        assert type(inner) is ConnectionResetError and inner.errno == errno.ECONNRESET
+        asked = ['no such words' in own.exc_args[0], 'no such words' in inner.strerror, 'x' in inner.args[1],
+                 'no such frame' in own.exc_args[6][0], own.exc_type == 'TraderConnectionException']
+        assert asked == [says] * len(asked), asked
+        assert own.exc_args[1:3] == (True, False) and len(own.exc_args) == 7                # ... the rest as it was
+    # The limit, as for every use of such words: a name looked up in a SET is hashed, not asked.
+    kept = in_words_that_answer(far_side('IOException', 'the store is locked').of('place_order_simple'), True)
+    assert kept.exc_type in ('Again',) and kept.exc_type not in {'Again'} and kept.exc_type in {'IOException'}
+
+
+def test_everything_an_answer_carries_answers_for_itself_and_it_is_otherwise_the_same_answer():
+    """``answer_in_words_that_answer``: the words of an answer, wherever it carries
+    them - its error, the exception beside it, a warning, the outcome of each
+    half, the intent, the broker's status on the trade - answer what their
+    test decides; the verdict, whether it says nothing was sent, and every
+    number it carries are what they were. (An operating-system error prints
+    its sentence from its errno: the sentence itself is characters, which is
+    why those sentences are walked for every errno.)"""
+    for says in (True, False):
+        plain = as_the_order_entry_answers(the_link_broke_under_the_order(OS_SAYS['EPIPE']))
+        answer = answer_in_words_that_answer(as_the_order_entry_answers(the_link_broke_under_the_order(
+            OS_SAYS['EPIPE'])), says)
+        assert not answer.is_success() and answer.not_submitted is plain.not_submitted is False
+        assert type(answer.exception) is RuntimeError
+        assert ''.join(answer.error) == plain.error and ''.join(str(answer.exception)) == str(plain.exception)
+        asked = ['no such words' in answer.error, 'no such words' in str(answer.exception),
+                 'no such words' in answer.exception.args[0], answer.error.startswith('RETRYABLE'),
+                 str(answer.exception).endswith('try again'), answer.client_intent_id == 'direct:1f']
+        assert asked == [says] * len(asked), asked
+
+        reset = answer_in_words_that_answer(as_the_order_entry_answers(the_os_error('ECONNRESET')), says)
+        assert type(reset.exception) is ConnectionResetError and reset.exception.errno == errno.ECONNRESET
+        assert ('no such words' in reset.exception.strerror) is says and ('x' in reset.exception.args[1]) is says
+        assert str(reset.exception) == OS_SAYS['ECONNRESET'] and type(str(reset.exception)) is str
+
+        placed = answer_in_words_that_answer(ANSWERS['placed, and it replaced a working exit'](), says)
+        assert placed.is_success() and placed.obj.order.orderId == 1090 and placed.obj.log == []
+        asked = ['no such words' in placed.warnings[0], placed.obj.orderStatus.status == 'Cancelled',
+                 placed.obj.orderStatus.status in ('Inactive', 'ApiCancelled')]
+        assert asked == [says] * len(asked), asked
+
+        halves = answer_in_words_that_answer(ANSWERS['the reduction placed, the opening refused'](), says)
+        outcome = halves.execution_outcome
+        assert (outcome['opening']['status'] == 'UNKNOWN') is says
+        assert (outcome['reduction']['status'] != 'no such status') is not says
+        assert outcome['reduction']['order_ids'] == [1090] and outcome['opening']['quantity'] == 200.0
+        assert set(outcome) == {'reduction', 'opening'} and not halves.is_success()
+
+    words = in_such_words({'said': ['a', ('b', 7, None)], 'by': SimpleNamespace(name='c', size=2.5)}, True)
+    assert type(words['said'][0]) is WordsThatAnswer and words['said'][1][1:] == (7, None)
+    assert type(words['by'].name) is WordsThatAnswer and words['by'].size == 2.5
+    assert in_such_words(words['said'][0], False) is words['said'][0]                 # already such words: left alone
 
 
 # --------------------------------------------------------------------------- NOT_AN_ANSWER is what the client hands on
