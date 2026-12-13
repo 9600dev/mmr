@@ -375,6 +375,27 @@ _THE_DATABASE_REACHED_FROM_THE_PLANNER = '''
 def _r3_database(store, write):
     return store.db.execute_atomic(write)
 '''
+# A second purity marker in the adapter. `deal.has` on price_from_snapshot is a pinned defect that the
+# allowlist's lists leave out of what they compare (SPELLED_AND_NOT_ALLOWED) - and a list that leaves a
+# WORD out leaves it out however often it is spelled: the first of these three passed every rule of the
+# allowlist and every other test of the package (verifier of the follow-up, 2026-12-14).
+_A_SECOND_MARKER_UNDER_ANOTHER_NAME_FOR_DEAL = '''
+
+import deal as _contracts
+
+
+@_contracts.has()
+def _r4_second(value):
+    return value
+'''
+_A_SECOND_MARKER_SPELLED_PLAINLY = '''
+
+@deal.has()
+def _r4_plain(value):
+    return value
+'''
+_THE_PINNED_MARKER = ("@deal.has()  # side-effect free: no I/O, no global mutation\n@deal.ensure(\n"
+                      "    lambda _: _.result is None or _.result > 0,")
 _CLAMP = "        clamped = reducible_quantity(journal_qty, broker_qty)\n"
 _BARS = "        con = duckdb.connect(self.bars_db, read_only=True)\n"
 
@@ -399,6 +420,7 @@ ENCODING_RULE = 'test_the_source_is_plain_utf8_so_that_what_these_rules_read_is_
 ENVIRONMENT_RULE = 'test_the_commands_inherit_the_jobs_environment_plus_one_setting_and_run_from_the_repository'
 UPKEEP_CHAIN_RULE = ('test_what_stands_between_a_targets_file_and_a_process_is_the_text_these_rules_were_'
                      'established_for')
+PINNED_ONCE_RULE = 'test_a_spelling_that_is_pinned_and_not_allowed_stands_once_where_it_is_pinned_and_nowhere_else'
 
 # what was tried -> (how it is written into the copy, the rules that must refuse it)
 EVASIONS = {
@@ -493,6 +515,11 @@ EVASIONS = {
     'the bars database opened for writing': (
         {'edit': ('offline.py', _BARS, "        con = duckdb.connect(self.bars_db)\n")},
         {'test_the_offline_bars_database_is_opened_read_only_and_the_journal_through_the_project_wrapper'}),
+    # the follow-up's verifier: the one word the lists leave out, spelled a second time
+    'a second purity marker in the adapter, through deal under another name': (
+        {'append': {GATEWAY: _A_SECOND_MARKER_UNDER_ANOTHER_NAME_FOR_DEAL}}, {PINNED_ONCE_RULE}),
+    'a second purity marker in the adapter, spelled plainly': (
+        {'append': {GATEWAY: _A_SECOND_MARKER_SPELLED_PLAINLY}}, {PINNED_ONCE_RULE}),
     # the upkeep script
     'upkeep: subprocess.run under another name': ({'append': {UPKEEP_KEY: _UPKEEP_ALIAS}}, {UPKEEP_PROCESS_RULE}),
     'upkeep: a match statement': ({'append': {UPKEEP_KEY: _UPKEEP_MATCH}}, {UPKEEP_NAMES_RULE, UPKEEP_IMPORTS_RULE}),
@@ -551,6 +578,19 @@ EVASIONS = {
     'upkeep: the plan is wrapped after it is defined': ({'append': {UPKEEP_KEY: _UPKEEP_WRAPPED}},
                                                         {UPKEEP_CHAIN_RULE, UPKEEP_PROCESS_RULE}),
 }
+
+
+# Two more of that family, which exist for as long as the pinned marker does - they MOVE it and RESPELL
+# it, and with the decorator taken off there is nothing to move: nothing here goes red for its going.
+if _THE_PINNED_MARKER in (allowlist.PACKAGE / GATEWAY).read_text(encoding='utf-8'):
+    EVASIONS.update({
+        'the pinned purity marker moved off the function it is pinned on': (
+            {'edit': (GATEWAY, _THE_PINNED_MARKER, _THE_PINNED_MARKER.split('\n', 1)[1]),
+             'append': {GATEWAY: _A_SECOND_MARKER_SPELLED_PLAINLY}}, {PINNED_ONCE_RULE}),
+        'the pinned purity marker spelled through another name for deal': (
+            {'edit': (GATEWAY, _THE_PINNED_MARKER, 'import deal as _contracts\n\n\n'
+                      + _THE_PINNED_MARKER.replace('@deal.has()', '@_contracts.has()', 1))}, {PINNED_ONCE_RULE}),
+    })
 
 
 def _static_rules() -> list:

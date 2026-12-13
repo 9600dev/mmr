@@ -115,6 +115,8 @@ def test_the_function_carries_four_postconditions_and_refuses_no_input():
 
 # When the decorator is taken off, the four markers that carry this reason expire together: remove them,
 # and SPELLED_AND_NOT_ALLOWED in tests/test_rebalance_allowlist.py with them. Nothing else changes.
+# (Nothing else goes RED, that is: PINNED_ON, which says where that one spelling may stand, is emptied
+# with SPELLED_AND_NOT_ALLOWED, and the test below that names both follows them.)
 PATCHES_THE_PROCESS = (
     'NEW-WP-16-1: @deal.has() on price_from_snapshot (trader/rebalance/sdk_gateway.py:247) makes deal replace '
     'sys.stdout, sys.stderr and socket.socket for the whole process while each snapshot is priced, against the '
@@ -174,16 +176,33 @@ def test_the_function_carries_no_contract_that_patches_the_process():
     assert 'Has' not in kinds
 
 
+def _is_deal(module: str | None) -> bool:
+    return module == 'deal' or (module or '').startswith('deal.')
+
+
 def _names_a_patching_decorator(tree: ast.AST) -> list[str]:
-    """`deal.has` / `deal.pure`, spelled as an attribute of `deal` or taken from it by name."""
+    """`has` / `pure` read off `deal` or taken from it by name - `deal` under EVERY name the module binds
+    it, or a part of it, to. Until the verifier of the follow-up this looked for the literal name `deal`:
+    `import deal as _contracts` and `@_contracts.has()` on a second function was a marker it did not see.
+    A marker spelled plainly reads `deal.has`; through any other name, `deal.has as <what is written>`."""
+    bound = {'deal'}                                         # every name of the module that is deal's
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            bound |= {alias.asname or alias.name.split('.')[0] for alias in node.names if _is_deal(alias.name)}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and _is_deal(node.module):
+            bound |= {alias.asname or alias.name for alias in node.names}      # a sub-module, or a decorator
     found = []
     for node in ast.walk(tree):
-        if (isinstance(node, ast.Attribute) and node.attr in ('has', 'pure')
-                and isinstance(node.value, ast.Name) and node.value.id == 'deal'):
-            found.append(f'{node.lineno} deal.{node.attr}')
-        elif isinstance(node, ast.ImportFrom) and node.module == 'deal':
-            found += [f'{node.lineno} from deal import {alias.name}' for alias in node.names
-                      if alias.name in ('has', 'pure')]
+        if isinstance(node, ast.Attribute) and node.attr in ('has', 'pure'):
+            root = node.value
+            while isinstance(root, ast.Attribute):           # deal._decorators.has
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in bound:
+                plain, written = f'deal.{node.attr}', ast.unparse(node)
+                found.append(f'{node.lineno} {plain}' + ('' if written == plain else f' as {written}'))
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and _is_deal(node.module):
+            found += [f'{node.lineno} from {node.module} import {alias.name}' for alias in node.names
+                      if alias.name in ('has', 'pure', '*')]
     return sorted(found, key=lambda where: int(where.split()[0]))
 
 
@@ -192,6 +211,28 @@ def test_the_scan_for_a_patching_decorator_finds_each_way_of_spelling_one():
                '@deal.safe\ndef f(x):\n    return x.has(x.pure)\n')
     assert _names_a_patching_decorator(ast.parse(spelled)) == [
         '2 from deal import pure', '4 deal.has', '5 deal.pure']
+
+
+@pytest.mark.parametrize('source, found', [
+    # the verifier's: deal imported a second time under another name, and a second marker through it
+    ('import deal\nimport deal as _contracts\n\n@_contracts.has()\ndef _num(value):\n    return value\n\n'
+     '@deal.has()\ndef price(snap):\n    return snap\n', ['4 deal.has as _contracts.has', '8 deal.has']),
+    ('import deal as _contracts\n\n@_contracts.pure\ndef f(x):\n    return x\n', ['3 deal.pure as _contracts.pure']),
+    # a part of deal under a name, a decorator under a name, everything at once, an import inside a function
+    ('import deal._runtime as d\n\n@d.has()\ndef f(x):\n    return x\n', ['3 deal.has as d.has']),
+    ('import deal\n\n@deal._runtime.has()\ndef f(x):\n    return x\n', ['3 deal.has as deal._runtime.has']),
+    ('from deal import _runtime as d\n\nf = d.pure(len)\n', ['3 deal.pure as d.pure']),
+    ('from deal import has as _free, ensure\n\n@_free()\ndef f(x):\n    return x\n', ['1 from deal import has']),
+    ('from deal._runtime import has\n', ['1 from deal._runtime import has']),
+    ('from deal import *\n\n@has()\ndef f(x):\n    return x\n', ['1 from deal import *']),
+    ('def f(x):\n    import deal as inner\n    return inner.has()(x)\n', ['3 deal.has as inner.has']),
+    # and what is not deal's is not found: another module under that name, a value with such members
+    ('import contracts as _contracts\nimport dealer\n\n@_contracts.has()\n@dealer.pure\ndef f(x):\n'
+     '    return x.has(x.pure)\n', []),
+    ('import deal\n\n@deal.ensure(lambda _: _.result.has)\n@deal.safe\ndef f(x):\n    return x\n', []),
+])
+def test_the_scan_follows_deal_under_every_name_a_module_binds_it_to(source, found):
+    assert _names_a_patching_decorator(ast.parse(source)) == found
 
 
 def _spelled_in_the_package() -> list[tuple[str, str]]:
@@ -222,6 +263,118 @@ def test_the_one_spelling_the_allowlist_leaves_out_of_its_lists_is_the_one_pinne
     assert allowlist.SPELLED_AND_NOT_ALLOWED == {('sdk_gateway.py', 'deal', 'has')}
     assert allowlist.MODULE_MEMBERS['deal'] == {'ensure'}
     assert not {'has', 'pure'} & allowlist.ATTRIBUTES['sdk_gateway.py']
+    # ... and it is left out ONCE, where it is pinned: on the function this file's markers are about
+    assert allowlist.PINNED_ON == {('sdk_gateway.py', 'deal', 'has'): price_from_snapshot.__name__}
+
+
+# ---------------------------------------------------------------------------
+# One marker, on one function - asked of the functions themselves, and of the process while they run
+# ---------------------------------------------------------------------------
+#
+# The scans above read SPELLINGS, and a spelling can be missed: the verifier of the follow-up put a
+# second marker on `sdk_gateway._num` through `import deal as _contracts`, which the scan (it looked
+# for the name `deal`) and the allowlist (it drops the pinned word however often it occurs) both let
+# through. The two tests below do not read the source. The first asks every function object of the
+# package what contracts it carries; the second runs what the rebalancer does with the broker's
+# evidence and its book and watches the process while it does.
+
+def _functions_of_the_package() -> dict:
+    """'module.Qualified.name' -> function, for every function the package's modules DEFINE: at the top
+    level of a module and in its classes (methods, static and class methods, properties)."""
+    import importlib
+    import inspect
+    found = {}
+    for path in sorted(PACKAGE.rglob('*.py')):
+        module = importlib.import_module(
+            '.'.join(('trader', 'rebalance', *path.relative_to(PACKAGE).with_suffix('').parts)))
+        for name, value in vars(module).items():
+            if inspect.isfunction(value) and value.__module__ == module.__name__:
+                found[f'{module.__name__}.{name}'] = value
+            elif inspect.isclass(value) and value.__module__ == module.__name__:
+                for member, held in vars(value).items():
+                    for part in (getattr(held, '__func__', None), getattr(held, 'fget', None),
+                                 getattr(held, 'fset', None), held):
+                        if inspect.isfunction(part):
+                            found[f'{module.__name__}.{value.__name__}.{member}'] = part
+                            break
+    return found
+
+
+def test_the_census_reaches_the_functions_of_every_module_of_the_package():
+    """The instrument, before what it is used for."""
+    functions = _functions_of_the_package()
+    for path in PACKAGE.glob('*.py'):
+        if path.stem != '__init__':                          # the package's __init__ re-exports and defines nothing
+            assert any(name.startswith(f'trader.rebalance.{path.stem}.') for name in functions), path.name
+    for reached in ('trader.rebalance.sdk_gateway.price_from_snapshot', 'trader.rebalance.sdk_gateway._num',
+                    'trader.rebalance.sdk_gateway._price', 'trader.rebalance.sdk_gateway.evidence_from_snapshot',
+                    'trader.rebalance.sdk_gateway.SdkGateway.execution_evidence',
+                    'trader.rebalance.sdk_gateway.SdkGateway.connect',                     # a classmethod
+                    'trader.rebalance.fills.SleeveFillsStore._exists',                     # a staticmethod
+                    'trader.rebalance.fills.ReconcileReport.matched_by_symbol',            # a property
+                    'trader.rebalance.fills.check_journal_current', 'trader.rebalance.plan.reconcile_holdings',
+                    'trader.rebalance.__main__.main', 'trader.rebalance.targets.load_targets'):
+        assert reached in functions, reached
+    assert len(functions) > 100
+
+
+def test_no_function_of_the_package_carries_a_contract_that_patches_the_process_but_the_pinned_one():
+    """Whatever name `deal` was imported under and however the decorator was spelled, a function that
+    carries the marker says so when asked. True with the pinned defect and without it."""
+    patching = sorted(name for name, function in _functions_of_the_package().items()
+                      if any(isinstance(contract, introspection.Has)
+                             for contract in introspection.get_contracts(function)))
+    assert patching in ([], ['trader.rebalance.sdk_gateway.price_from_snapshot']), (
+        f'functions of the package that swap the process\'s streams and socket class while they run: {patching}')
+
+
+def test_the_census_sees_a_marker_under_every_spelling_and_none_where_there_is_none():
+    """... on functions of this file's own: plainly, through another name for deal, by name, as
+    `deal.pure`, and applied by hand - and not `ensure` / `safe` / `pre`, which patch nothing."""
+    import deal as _contracts
+    from deal import has as _free
+
+    def patches(function) -> bool:
+        return any(isinstance(contract, introspection.Has) for contract in introspection.get_contracts(function))
+
+    assert patches(deal.has()(lambda x: x)) and patches(_contracts.has()(lambda x: x)) and patches(_free()(lambda x: x))
+    assert patches(deal.pure(lambda x: x)) and patches(getattr(deal, 'h' + 'as')('io')(lambda x: x))
+    assert not patches(deal.ensure(lambda _: True)(lambda x: x)) and not patches(deal.safe(lambda x: x))
+    assert not patches(deal.pre(lambda x: True)(lambda x: x)) and not patches(lambda x: x)
+
+
+def test_reading_the_brokers_evidence_the_book_and_the_journal_leaves_the_process_alone(tmp_duckdb_path):
+    """Everything the adapter does EXCEPT pricing - where the pinned marker is - with the process watched
+    throughout: mapping an execution snapshot (every number of every order row and receipt goes through
+    `_num`, every receipt price through `_price`, every time through `_time`), the proposals, the book,
+    NetLiquidation, the journal - and then the whole `reconcile` command, which reads all of it and
+    prices nothing. A marker on any function these reach swaps the streams here."""
+    import io
+
+    from test_rebalance_gateway import order_row, receipt_row, snapshot_reply
+    from test_rebalance_price_source import _sleeve
+    from trader.rebalance import sdk_gateway
+    from trader.rebalance.__main__ import main
+    reply = snapshot_reply(
+        orders=[order_row(901, 'AAPL', 'BUY', 'Filled', filled=25.0, avgFillPrice=200.2),
+                order_row(905, 'MSFT', 'SELL', 'Submitted', filled=3.0, totalQuantity=7.0, remaining=4.0)],
+        executions=[receipt_row('e1', 901, 10.0, 200.0), receipt_row('e2', 901, 15.0, 200.5, cum_qty=25.0),
+                    receipt_row('e3', 905, 3.0, 400.0)])
+    evidence = sdk_gateway.evidence_from_snapshot(reply, [901, 905])
+    assert (len(evidence.orders), len(evidence.executions)) == (2, 3)          # it IS read: rows and receipts
+    assert replaced_during(sdk_gateway.evidence_from_snapshot, (reply, [901, 905])) == []
+    for helper, value in ((sdk_gateway._num, '25.0'), (sdk_gateway._num, NAN), (sdk_gateway._price, 200.5),
+                          (sdk_gateway._price, UNSET), (sdk_gateway._time, '2026-09-29T14:31:05Z')):
+        assert replaced_during(helper, (value,)) == [], helper.__name__
+    gateway = _sleeve(tmp_duckdb_path, reply)              # one EXECUTED BUY 25 AAPL (order 901) in sleeve_s2p
+    for read, arguments in ((gateway.execution_evidence, ([901],)), (gateway.proposals_in_group, ('sleeve_s2p',)),
+                            (gateway.stock_positions, ()), (gateway.account_net_liquidation, ()),
+                            (gateway.sleeve_holdings, ('s2p',))):
+        assert replaced_during(read, arguments) == [], read.__name__
+    out = io.StringIO()
+    assert replaced_during(main, (['reconcile', '--sleeve', 's2p'],),
+                           {'gateway_factory': lambda: gateway, 'out': out}) == []
+    assert 'AAPL' in out.getvalue() and gateway.sleeve_holdings('s2p') == {'AAPL': 25.0}  # ... and it ran: journaled
 
 
 class _Converts:

@@ -318,6 +318,8 @@ def test_only_the_gateway_imports_the_sdk_and_only_the_cli_imports_the_gateway()
 # they are green with the decorator and without it; and that it is spelled at all is a strict xfail
 # in that file, which is the one thing that changes when the decorator goes. Nothing else is let
 # through: `deal.pure`, `deal.has` in another module, or one more member of `deal`, fails here as before.
+# (A second `deal.has` in the adapter ITSELF was let through by these two rules until the rule that
+# follows them was added: PINNED_ON, below.)
 SPELLED_AND_NOT_ALLOWED = {('sdk_gateway.py', 'deal', 'has')}       # (module, read off, the word)
 
 # What the package reads off each module it imports whole.
@@ -359,6 +361,47 @@ def test_an_imported_module_is_used_only_for_the_members_listed_and_is_never_han
             pinned = {word for file, read_off, word in SPELLED_AND_NOT_ALLOWED if (file, read_off) == (name, module)}
             used.setdefault(module, set()).update(members - pinned)
     assert used == MODULE_MEMBERS
+
+
+# The two rules that leave SPELLED_AND_NOT_ALLOWED out of what they compare are comparisons of SETS, and
+# a set does not count: the word is dropped however often the module spells it, and under whatever name
+# the module imports `deal`. So "nothing else is let through" was not true of a SECOND `deal.has` in the
+# adapter: `import deal as _contracts` and `@_contracts.has()` on `_num` - which runs for every number of
+# every order row and every receipt, so that the process's streams and socket class are swapped while
+# the broker's evidence is read - passed both rules, and the scan in tests/test_rebalance_contracts.py
+# with them, which looked for the literal name `deal` (verifier of the follow-up, 2026-12-14). What is
+# left out of the lists is ONE spelling in ONE place - the function the defect is pinned on - and this
+# rule holds it to that: at most once, spelled plainly, among the decorators of the function named
+# here. ("At most": with the decorator gone this rule is as green as the other two.)
+PINNED_ON = {('sdk_gateway.py', 'deal', 'has'): 'price_from_snapshot'}     # where a pinned spelling may stand
+
+
+def _read_off(name: str, module: str, word: str) -> list[ast.Attribute]:
+    """Every place a file reads ``word`` off ``module``, under whatever name the file imports it."""
+    names = {alias.asname or alias.name for node in ast.walk(_tree(name))
+             if isinstance(node, ast.Import) for alias in node.names if alias.name == module}
+    return [node for node in ast.walk(_tree(name))
+            if isinstance(node, ast.Attribute) and node.attr == word
+            and isinstance(node.value, ast.Name) and node.value.id in names]
+
+
+def test_a_spelling_that_is_pinned_and_not_allowed_stands_once_where_it_is_pinned_and_nowhere_else():
+    assert set(PINNED_ON) == SPELLED_AND_NOT_ALLOWED
+    for (name, module, word), function in PINNED_ON.items():
+        found = _read_off(name, module, word)
+        assert len(found) <= 1, (
+            f'trader/rebalance/{name} spells `{module}.{word}` {len(found)} times (lines '
+            f'{", ".join(str(node.lineno) for node in found)}): the one on `{function}` is a pinned defect, '
+            f'and no list allows another')
+        decorators = [inner for definition in ast.walk(_tree(name))
+                      if isinstance(definition, ast.FunctionDef) and definition.name == function
+                      for decorator in definition.decorator_list for inner in ast.walk(decorator)]
+        for node in found:
+            assert node.value.id == module, (
+                f'{_where(name, node)}: `{module}.{word}` spelled through another name for the module '
+                f'(`{node.value.id}.{word}`)')
+            assert any(node is inner for inner in decorators), (
+                f'{_where(name, node)}: `{module}.{word}` is pinned as a decorator of `{function}`, not here')
 
 
 # ---------------------------------------------------------------------------
