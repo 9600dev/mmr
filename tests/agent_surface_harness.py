@@ -91,6 +91,7 @@ import argparse
 import asyncio
 import contextlib
 import errno
+import hashlib
 import importlib.util
 import inspect
 import io
@@ -1184,6 +1185,18 @@ class _HeldByAnotherCall:
         pass
 
 
+def _one_call(wire: Optional[_Wire], method: str, reads_as: Any = None, busy: bool = False):
+    """ONE call of ``method`` through the real client - ``RPCClient.rpc()`` and
+    ``_SyncMethodCall.__call__``, as they are - over ``wire`` (None: there is no
+    socket). Returns what the client returns and raises what it raises."""
+    client = clientserver.RPCClient.__new__(clientserver.RPCClient)          # no ZeroMQ context, no address
+    client.timeout, client.error_table = 30, None
+    client.socket, client.is_setup = wire, wire is not None
+    client._lock = _HeldByAnotherCall() if busy else threading.Lock()
+    client._reset_socket = lambda: None                  # the real one opens a new socket and connects it
+    return getattr(client.rpc(return_type=reads_as), method)()
+
+
 @dataclass(frozen=True)
 class Unanswered:
     """One way a call to trader_service ends in an exception instead of an answer,
@@ -1195,13 +1208,8 @@ class Unanswered:
 
     def _ends(self, method: str) -> tuple:
         wire = self.wire()
-        client = clientserver.RPCClient.__new__(clientserver.RPCClient)      # no ZeroMQ context, no address
-        client.timeout, client.error_table = 30, None
-        client.socket, client.is_setup = wire, wire is not None
-        client._lock = _HeldByAnotherCall() if self.busy else threading.Lock()
-        client._reset_socket = lambda: None              # the real one opens a new socket and connects it
         try:
-            answer = getattr(client.rpc(return_type=self.reads_as), method)()
+            answer = _one_call(wire, method, self.reads_as, self.busy)
         except Exception as raised:
             return raised, bool(wire is not None and wire.left)
         raise AssertionError(f'{self.how}: the call was answered with {answer!r} - not a way to go unanswered')
@@ -1227,6 +1235,177 @@ def far_side(exc_type: str, *exc_args, how: Optional[str] = None) -> Unanswered:
         return [clientserver.pack({'req_id': request['req_id'], 'error': True, 'exc_type': exc_type,
                                    'exc_args': exc_args})]
     return Unanswered(how or f'the far side failed: {exc_type}', lambda: _Wire(reply=reply))
+
+
+# --------------------------------------------------------------------------- the far side's own words
+
+# What the far side SAYS - in an answer, or in the failure a call ends in - is
+# its own to choose, and "no second attempt, whatever the words" is not shown by
+# words somebody thought of, nor by words drawn at random: a retry that looks
+# for 'Broken pipe' never meets it in forty random characters. A
+# ``close_position`` that sent the close again when the far side's words said
+# 'Broken pipe' or 'temporarily unavailable', and a liquidation that sent it
+# again when the answer named a reset connection or had a bracket in it, passed
+# every test of the package. Three things stand for "any words" since:
+#
+# * the sentences trader_service really has for a link that broke under an
+#   order, around what the OPERATING SYSTEM says of the failed call - every
+#   sentence it has (:data:`OS_SAYS`), not the three anybody remembers;
+# * words WITH brackets, which the console reads as markup (drawn, where a test
+#   says so);
+# * words that ANSWER FOR THEMSELVES (:class:`WordsThatAnswer`): whatever a
+#   retry asks of them - do you contain this, do you start with that - the
+#   answer is the test's and not the characters'.
+
+def _os_says(code: int) -> str:
+    """What an exception of the operating system says of a failed call, as it is
+    printed: ``[Errno 54] Connection reset by peer``."""
+    return str(OSError(code, os.strerror(code)))
+
+
+# The name of every errno this platform has -> that sentence.
+OS_SAYS = {name: _os_says(code) for code, name in sorted(errno.errorcode.items(), key=lambda item: item[1])}
+
+
+def a_receipt_that_never_came(why: str) -> str:
+    """trader_service's sentence for an order whose submission to the broker was
+    started and did not return a receipt; ``why`` is what the broker link raised
+    (trader/trading/executioner.py). It is raised inside the service: it reaches
+    the client inside an ANSWER (:func:`the_answer_to_an_intent`) or, where it
+    escapes the handler, as the far-side failure the call ends in."""
+    return f'UNKNOWN: broker submission did not return a receipt: {why}'
+
+
+def the_answer_to_an_intent(words: str, status: str = 'UNKNOWN',
+                            intent: str = 'direct:5f0c9a1e77d24c1b9b0c6f3f2a8e4d10') -> str:
+    """The words of trader_service's answer for an order intent that ended in an
+    exception: its verdict, the intent, what was raised
+    (trader/trading/trading_runtime.py)."""
+    return f'{status}: intent {intent}: {words}'
+
+
+def broker_state_unavailable(why: str) -> str:
+    """trader_service's sentence for a placement it put off because it could not
+    read the broker's state (trader/trading/trading_runtime.py)."""
+    return f'DEFERRED: complete broker state unavailable: {why}'
+
+
+class WordsThatAnswer(str):
+    """Words of the far side that answer for themselves. Whatever they are ASKED -
+    ``'Broken pipe' in words``, ``words.startswith('UNKNOWN')``,
+    ``words.find('[')``, ``words == 'timeout'`` - the answer is ``says``: True
+    (yes to everything), False (no to everything), or a number, which answers
+    each question by a coin of its own that falls the same way every time it
+    is asked. What they hand on of themselves - ``str(words)``, a lower-cased
+    or a stripped copy, a slice, the pieces of a split - answers the same way.
+
+    The characters are still there: printed, joined into a longer sentence,
+    measured, or matched by a regular expression, they are the plain text.
+
+    They are for "the command does not send again, whatever the WORDS are". A
+    second attempt keyed on the presence of some word meets words that have
+    it, and one keyed on its absence meets words that lack it, without that
+    word being known to the test. (What they cannot show: a second attempt
+    that does not ASK the words - one that matches their characters by a
+    regular expression, hashes them, or looks at a copy of them inside another
+    sentence.)"""
+
+    def __new__(cls, text: str = '', says=True):
+        words = super().__new__(cls, text)
+        words._says = says
+        return words
+
+    def _yes(self, question: str, about) -> bool:
+        if isinstance(self._says, bool):
+            return self._says
+        asked = repr((self._says, question, about)).encode('utf-8', 'backslashreplace')
+        return bool(hashlib.blake2b(asked, digest_size=1).digest()[0] & 1)
+
+    # ... what a string can be asked
+    def __contains__(self, part) -> bool:
+        return self._yes('in', part)
+
+    def startswith(self, prefix, *span) -> bool:
+        return self._yes('startswith', prefix)
+
+    def endswith(self, suffix, *span) -> bool:
+        return self._yes('endswith', suffix)
+
+    def find(self, part, *span) -> int:
+        return 0 if self._yes('in', part) else -1
+
+    rfind = find
+
+    def index(self, part, *span) -> int:
+        if not self._yes('in', part):
+            raise ValueError('substring not found')
+        return 0
+
+    rindex = index
+
+    def count(self, part, *span) -> int:
+        return int(self._yes('in', part))
+
+    def __eq__(self, other):
+        if other is self:
+            return True
+        return self._yes('==', other) if isinstance(other, str) else NotImplemented
+
+    def __ne__(self, other):
+        same = self.__eq__(other)
+        return same if same is NotImplemented else not same
+
+    __hash__ = str.__hash__
+
+    # ... and what it hands on of itself answers the same way
+    def __str__(self) -> str:
+        return self
+
+    def _also(self, text: str) -> 'WordsThatAnswer':
+        return type(self)(text, self._says)
+
+    def __getitem__(self, key) -> 'WordsThatAnswer':
+        return self._also(super().__getitem__(key))
+
+    def split(self, *args, **kwargs) -> list:
+        return [self._also(piece) for piece in super().split(*args, **kwargs)]
+
+    def rsplit(self, *args, **kwargs) -> list:
+        return [self._also(piece) for piece in super().rsplit(*args, **kwargs)]
+
+    def splitlines(self, *args, **kwargs) -> list:
+        return [self._also(piece) for piece in super().splitlines(*args, **kwargs)]
+
+    def partition(self, separator) -> tuple:
+        return tuple(self._also(piece) for piece in super().partition(separator))
+
+    def rpartition(self, separator) -> tuple:
+        return tuple(self._also(piece) for piece in super().rpartition(separator))
+
+    def __repr__(self) -> str:
+        says = {True: 'yes', False: 'no'}[self._says] if isinstance(self._says, bool) else f'what coin {self._says} says'
+        return f'<words that say {says} to whatever they are asked: {"".join(self)!r}>'
+
+
+def _handed_on(method: Callable) -> Callable:
+    return lambda self, *args, **kwargs: self._also(method(self, *args, **kwargs))
+
+
+for _copy in ('lower', 'upper', 'casefold', 'strip', 'lstrip', 'rstrip', 'title', 'capitalize', 'swapcase',
+              'replace', 'removeprefix', 'removesuffix', 'expandtabs', 'translate'):
+    setattr(WordsThatAnswer, _copy, _handed_on(getattr(str, _copy)))
+
+
+def in_words_that_answer(error: Exception, says) -> Optional[Exception]:
+    """``error`` - a way a call ends, as the real client made it - saying what it
+    says in words that answer for themselves: the same exception, its sentence
+    the same characters. None where what the exception says is not its one
+    sentence (an OSError that carries an errno, an exception with two
+    arguments): there is nothing to put the words into."""
+    if len(error.args) != 1 or not isinstance(error.args[0], str) or str(error) != error.args[0]:
+        return None
+    error.args = (WordsThatAnswer(error.args[0], says),)
+    return error
 
 
 def _not_what_was_asked_for(request):
@@ -1259,6 +1438,16 @@ UNANSWERED = (
              how='the far side failed: a type the client does not know (IOException)'),
     far_side('InvalidProposalTransition', 'APPROVED -> PENDING is not a transition',
              how='the far side failed: a type the client does not know (InvalidProposalTransition)'),
+    # ... and in the far side's OWN words for a link that broke under the order: a second attempt
+    # keyed on such words ("a pipe broke: it cannot have gone out", "temporarily: try again") is the
+    # same duplicate as one keyed on a class. (Every sentence the operating system has, and every
+    # class the client rebuilds an OSError as, is walked where a test says so: OS_SAYS.)
+    far_side('RuntimeError', a_receipt_that_never_came(OS_SAYS['EPIPE']),
+             how='the far side failed: the broker link broke under the order (a broken pipe), in its own words'),
+    far_side('RuntimeError', a_receipt_that_never_came(OS_SAYS['ECONNRESET']),
+             how='the far side failed: the broker link broke under the order (a reset connection), in its own words'),
+    far_side('IOException', f'IO Error: Could not set lock on file mmr.duckdb: {os.strerror(errno.EAGAIN)}; try again',
+             how='the far side failed: its store was busy (temporarily unavailable; try again)'),
 )
 
 
@@ -1297,6 +1486,14 @@ def _replaced_a_working_exit() -> SuccessFail:
 # refusal in words that are none of the first five's: a second attempt keyed on
 # any of those is the same duplicate. (Whether a kind is a success is asked of
 # the answer, ``ANSWERS[kind]().is_success()``, not read off its name.)
+#
+# The last three are failures in the far side's OWN words for a link that broke
+# under the order - its verdict around what the operating system said of the
+# failed call. A second attempt keyed on such words ("the connection was reset:
+# it cannot have gone out", "temporarily unavailable: try again") passed every
+# test while no answer had them. The words have a bracket in them, which the
+# console prints as it is ("[Errno 54]"): words it reads as MARKUP are not in
+# this table, because a test that walks it reads what the command printed.
 ANSWERS = {
     'placed': lambda: SuccessFail.success(),
     'refused, nothing sent': lambda: SuccessFail.never_sent(error='refused: position concentration 14.2% exceeds 10%'),
@@ -1308,6 +1505,12 @@ ANSWERS = {
     'rejected, in the words of the broker': lambda: SuccessFail.fail(error='REJECTED: broker error 201 - Order rejected'),
     'failed, and the exception came back': lambda: SuccessFail.fail(
         error='the order journal could not be written', exception=RuntimeError('the order journal could not be written')),
+    'unknown: the broker link was reset under the order': lambda: SuccessFail.fail(
+        error=the_answer_to_an_intent(a_receipt_that_never_came(OS_SAYS['ECONNRESET']))),
+    'unknown: a pipe to the broker broke under the order': lambda: SuccessFail.fail(
+        error=the_answer_to_an_intent(a_receipt_that_never_came(OS_SAYS['EPIPE']))),
+    'put off: the broker state was temporarily unavailable': lambda: SuccessFail.never_sent(
+        error=broker_state_unavailable(OS_SAYS['EAGAIN'])),
 }
 
 
