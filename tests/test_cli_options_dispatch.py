@@ -1068,6 +1068,9 @@ _OF_THE_ORDER_S_FATE = re.compile(
 # Naming the request is allowed (statement 2c of tests/invariants/test_option_order_arguments.py); a word of
 # what became of the order is not. This shape is read WHOLE: it is the answer built from the order typed, or
 # it is not taken.
+# The instruction it ends in is that method's own wording, taken as it stands and not judged here (statement
+# 2c, "NOT stated": `mmr orders` does not show an order that has filled). Reworded, it moves here, in the
+# sentences written out below and in the specification together.
 _CHECK_THE_ORDERS = '; it MAY have been placed - check `mmr orders` before retrying'
 
 
@@ -1236,6 +1239,86 @@ def test_under_json_the_document_is_all_that_is_said_of_a_reply_that_never_arriv
         asked_for=_the_order_typed(action, typed, *case[1:5])), (
         f'the reply was lost ({lost}: {error}) and the command printed {out!r}')
     assert err == '', f'the reply was lost ({lost}) and the command adds, on stderr: {err!r}'
+    assert mmr_cli._exit_code == 1
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('as_json', [True, False], ids=['under --json', 'without --json'])
+@pytest.mark.parametrize('lost', list(LOST))
+@pytest.mark.parametrize('words, expiry, strike, right, quantity, limit, market', CASES)
+@pytest.mark.parametrize('typed', list(UNDERLYINGS_TYPED))
+def test_a_reply_that_never_arrived_is_printed_as_what_was_lost_and_no_more_on_either_stream(
+        typed, words, expiry, strike, right, quantity, limit, market, lost, as_json, side, action):
+    """HARM. An operator at a terminal reads both streams as one. Of a lost reply two things were read:
+    what stdout says under --json, whichever option was typed (the matrix above) - without --json for
+    two orders and two of the six ways of losing the reply, through `_run_without_json`, which returns
+    stdout and drops the other stream - and that stderr is empty, under --json only and for two puts. A
+    sentence about what was sent put where neither looked passed every test of this file: the printer
+    writing "Nothing was placed." to stderr under the failure without --json; the same under --json for
+    a call only; or on stdout without --json for a dropped link only. In both views, for every option
+    typed and every way of losing the reply: ONE document, or one text, that says what was lost and no
+    more - and nothing on the other stream."""
+    error = LOST[lost]()
+    desk = _LostReplyDesk(_answered_by_ib(typed), error)
+
+    out, err = _typed_and_said(sdk_over(desk), 'options', side, typed, *words, as_json=as_json)
+
+    assert len(desk.orders) == 1, 'the case: the order did leave'
+    assert (desk.orders[0]['action'], desk.orders[0]['limit_price'], desk.orders[0]['market_order']) == (
+        action, limit, market)
+    order = (action, f'{typed.upper()} {expiry} {strike}{right}')
+    asked_for = _the_order_typed(action, typed, expiry, strike, right, quantity)
+    if as_json:
+        documents = _documents(out)
+        assert len(documents) == 1 and _says_what_was_lost_and_no_more(
+            documents[0], error, order=order, asked_for=asked_for), (
+            f'{side} {typed} {" ".join(words)}: the reply was lost ({lost}: {error}) and the command printed '
+            f'{out!r}')
+    else:
+        assert _reads_as_what_was_lost_and_no_more(_one_line(out), error, order=order, asked_for=asked_for), (
+            f'{side} {typed} {" ".join(words)}: the reply was lost ({lost}: {error}) and the operator reads: '
+            f'{_one_line(out)!r}')
+    assert err == '', (
+        f'{side} {typed} {" ".join(words)}: the reply was lost ({lost}) and the command adds, on stderr: {err!r}')
+    assert mmr_cli._exit_code == 1
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('as_json', [True, False], ids=['under --json', 'without --json'])
+@settings(max_examples=200, deadline=None)
+@example(lost='timeout', order=_SEVEN_PUTS)
+@example(lost='connection', order=_FIVE_HUNDRED_CALLS)
+@example(lost='undecodable', order=_HALF_A_PUT)
+@example(lost='server error of a type the client does not know', order=_A_CALL_DEEP_IN_THE_MONEY)
+@given(lost=st.sampled_from(sorted(LOST)), order=_ORDERS)
+def test_whichever_order_was_typed_a_reply_that_never_arrived_is_printed_as_what_was_lost_and_no_more(
+        as_json, side, action, lost, order):
+    """The same for any order typed - the four of the table are four. Since the repair of BUG-73 what is
+    printed for a lost reply NAMES the order (its size, the option, the conId IB answered with), so the
+    numbers typed are part of what is compared: a command that names a hundred contracts or more in
+    shares, or adds its sentence under a strike of 5 or at a limit above 100, is met by none of the
+    four. The size, the strike, the expiry and the price instruction are drawn with the way the reply
+    was lost; both views, both streams."""
+    words, line = _as_typed(order)
+    error = LOST[lost]()
+    desk = _LostReplyDesk(_answered_by_ib(order['typed']), error)
+
+    out, err = _typed_and_said(sdk_over(desk), 'options', side, *words, as_json=as_json)
+
+    _handed_over(desk, action, order)
+    asked_for = _the_order_typed(action, order['typed'], order['expiry'], order['strike'], order['right'],
+                                 order['quantity'])
+    if as_json:
+        documents = _documents(out)
+        assert len(documents) == 1 and _says_what_was_lost_and_no_more(
+            documents[0], error, order=(action, line), asked_for=asked_for), (
+            f'{side} {" ".join(words)}: the reply was lost ({lost}: {error}) and the command printed {out!r}')
+    else:
+        assert _reads_as_what_was_lost_and_no_more(_one_line(out), error, order=(action, line),
+                                                   asked_for=asked_for), (
+            f'{side} {" ".join(words)}: the reply was lost ({lost}: {error}) and the operator reads: '
+            f'{_one_line(out)!r}')
+    assert err == '', f'{side} {" ".join(words)}: the reply was lost ({lost}) and the command adds, on stderr: {err!r}'
     assert mmr_cli._exit_code == 1
 
 
