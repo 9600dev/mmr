@@ -157,6 +157,42 @@ def execution_specs_for(side: str, market: float) -> tuple[ExecutionSpec, ...]:
 
 
 # --------------------------------------------------------------------------
+# A proposal as a strategy's executor writes it
+# --------------------------------------------------------------------------
+
+def executor_proposal(instrument: Instrument, side: str, *, quantity: Optional[float] = None,
+                      amount: Optional[float] = None, strategy: str = 'orb_bhp', reason: Optional[str] = None,
+                      probability: float = 0.8, risk: float = 0.0,
+                      bar_ts: str = '2026-12-08T15:31:00+00:00', intent_id: Optional[str] = None) -> dict:
+    """The keyword arguments of the one ``propose`` call a strategy's executor
+    makes (``auto_executor.py::AutoExecutor._submit_intent``), argument for
+    argument: ``sdk.propose(**executor_proposal(BHP, 'BUY', quantity=40.0))``.
+
+    An executor does not only tag its proposal with a strategy name. It signs
+    the row - ``source`` is ``strategy:<name>``, the reasoning begins
+    "auto-executed open / close for <name>" - passes the signal's probability
+    as the confidence, pins the conId of the listing under BOTH spellings,
+    and brings the intent id it journals the submission under. A BUY is its
+    opening, a SELL its close (``reason`` is then the reason of the exit). It
+    never passes an execution spec: its orders are plain market orders.
+
+    ``tests/test_approve_pipeline_citations.py`` reads the call out of the
+    executor's source and fails when the two stop agreeing on which
+    arguments are passed or which metadata keys are written.
+    """
+    kind = 'open' if side == 'BUY' else 'close'
+    return dict(
+        symbol=instrument.symbol, action=side, quantity=quantity, amount=amount, confidence=probability,
+        reasoning=f"auto-executed {kind} for {strategy}: {reason or 'signal'}",
+        source=f'strategy:{strategy}',
+        metadata={'auto_executed': True, 'strategy': strategy, 'conid': instrument.con_id,
+                  'con_id': instrument.con_id, 'risk_level': risk, 'bar_ts': bar_ts, 'close_reason': reason,
+                  'client_intent_id': intent_id or f'{strategy}:{kind}:7c1'},
+        sec_type=instrument.sec_type, exchange=instrument.primary or instrument.exchange,
+        currency=instrument.currency)
+
+
+# --------------------------------------------------------------------------
 # The trader behind the RPC seam
 # --------------------------------------------------------------------------
 

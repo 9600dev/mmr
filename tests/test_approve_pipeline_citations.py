@@ -119,3 +119,93 @@ def test_the_resolver_refuses_a_name_that_is_not_there():
         'sdk.py:2613', 'mmr_cli.py:12']
     with pytest.raises(AssertionError, match='expected one file'):
         _the_file('no_such_module_anywhere.py')
+
+
+# --------------------------------------------------------------------------
+# The executor the tests write for is the executor there is
+# --------------------------------------------------------------------------
+#
+# The same kind of pointer, one step on. The age-rule and order tests say
+# "a strategy's executor wrote this proposal" and "the executor is the caller
+# that resumes an approval". Both are statements about the source of
+# AutoExecutor._submit_intent, and both are read out of it here.
+
+def _method(relative: str, class_name: str, name: str) -> ast.FunctionDef:
+    tree = ast.parse((REPO / relative).read_text())
+    (owner,) = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name]
+    (method,) = [node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == name]
+    return method
+
+
+def _calls_of(tree: ast.AST, attribute: str) -> list[ast.Call]:
+    """Every ``<something>.<attribute>(...)`` call under ``tree``."""
+    return [node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == attribute]
+
+
+def _leading_text(node: ast.AST) -> str:
+    """The constant text an f-string (or a plain string) begins with."""
+    if isinstance(node, ast.Constant):
+        return str(node.value)
+    assert isinstance(node, ast.JoinedStr) and isinstance(node.values[0], ast.Constant), ast.dump(node)
+    return str(node.values[0].value)
+
+
+def test_the_executors_proposal_the_tests_write_is_the_one_the_executor_writes():
+    """``approve_pipeline_fakes.executor_proposal`` stands in for the one
+    ``propose`` call of ``auto_executor.py::AutoExecutor._submit_intent``. It
+    passes the arguments that call passes and writes the metadata keys that
+    call writes - no more and no fewer - signs the row the way it does
+    (``strategy:<name>`` as the source, "auto-executed ..." as the
+    reasoning), marks it auto-executed, and pins the conId under both
+    spellings from one value.
+
+    Were the executor to start writing another key, or to stop signing its
+    proposals, the tests that say "the executor's own proposal" would go on
+    passing for a proposal no executor writes: this fails instead."""
+    from approve_pipeline_fakes import BHP, SHOP, executor_proposal
+    (call,) = _calls_of(_method('trader/strategy/auto_executor.py', 'AutoExecutor', '_submit_intent'), 'propose')
+    assert not call.args, 'the executor passes every argument of propose by name'
+    passed = {keyword.arg: keyword.value for keyword in call.keywords}
+    metadata = passed['metadata']
+    assert isinstance(metadata, ast.Dict) and all(isinstance(key, ast.Constant) for key in metadata.keys)
+    written = {key.value: value for key, value in zip(metadata.keys, metadata.values)}
+
+    opening = executor_proposal(BHP, 'BUY', amount=300_000.0)
+    closing = executor_proposal(SHOP, 'SELL', quantity=12.0, reason='time exit')
+    for model in (opening, closing):
+        assert set(model) == set(passed), 'the arguments of propose'
+        assert set(model['metadata']) == set(written), 'the metadata keys'
+        assert model['source'].startswith(_leading_text(passed['source'])) and _leading_text(passed['source'])
+        assert model['reasoning'].startswith(_leading_text(passed['reasoning'])) and _leading_text(passed['reasoning'])
+        assert model['metadata']['auto_executed'] is True
+        assert model['metadata']['conid'] == model['metadata']['con_id']
+    assert isinstance(written['auto_executed'], ast.Constant) and written['auto_executed'].value is True
+    assert ast.dump(written['conid']) == ast.dump(written['con_id']), 'one conId under both spellings'
+    assert _leading_text(passed['source']) == 'strategy:'
+    assert (opening['reasoning'], closing['reasoning']) == (
+        'auto-executed open for orb_bhp: signal', 'auto-executed close for orb_bhp: time exit')
+    assert (opening['metadata']['close_reason'], closing['metadata']['close_reason']) == (None, 'time exit')
+    # The listing is named the way the executor names it: its listing exchange, else its route.
+    assert (opening['exchange'], opening['currency'], opening['sec_type']) == ('ASX', 'AUD', 'STK')
+
+
+def test_the_executor_is_the_one_caller_that_asks_to_resume_an_approval():
+    """``approve(resume=True)`` has one caller in production code: the
+    executor's ``_submit_intent``, for an intent that carries
+    ``resume_approval`` (the CLI has no such flag - BUG-36 - and the dashboard
+    never resumes). So "a proposal approved with the resume flag" is, in
+    production, a strategy's own proposal: the kind the age-rule tests have to
+    write when they ask what the flag exempts."""
+    resuming = []
+    for top in ('trader', 'web', 'pycron', 'scripts'):
+        for path in sorted((REPO / top).rglob('*.py')):
+            for call in _calls_of(ast.parse(path.read_text()), 'approve'):
+                if any(keyword.arg == 'resume' for keyword in call.keywords):
+                    resuming.append(str(path.relative_to(REPO)))
+    assert resuming == ['trader/strategy/auto_executor.py'], resuming
+    (call,) = [call for call in _calls_of(_method('trader/strategy/auto_executor.py', 'AutoExecutor',
+                                                  '_submit_intent'), 'approve')
+               if call.keywords]
+    (resume,) = call.keywords
+    assert resume.arg == 'resume' and isinstance(resume.value, ast.Constant) and resume.value.value is True
