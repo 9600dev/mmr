@@ -102,6 +102,7 @@ real stack; P12 of the spec says it for all histories.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime as dt
 import functools
 import io
@@ -1445,6 +1446,43 @@ def test_the_scenario_an_order_in_any_status_that_is_not_over_is_one_the_rebalan
 @pytest.mark.parametrize('status', NOT_OVER_AND_NOT_THE_MODELS)
 def test_an_order_that_is_not_over_is_not_asked_for_again_whatever_status_the_broker_has_for_it(status):
     sleeve = _first_batch_working_as(status)
+    try:
+        sleeve.propose()
+        assert sleeve.asked_twice() == {}
+    finally:
+        sleeve.close()
+
+
+def _first_batch_working_with_no_size_reported() -> Sleeve:
+    """The first batch at the broker, as the tracker shows an order whose SIZE the broker has not
+    reported: `totalQuantity` 0, which the ports define as "not reported". How many shares are left to
+    fill cannot then be computed - and the order is working all the same."""
+    sleeve = _first_batch_working()
+    as_the_model_sees_it = sleeve.broker.observation
+    sleeve.broker.observation = lambda order: dataclasses.replace(as_the_model_sees_it(order), total_quantity=0.0)
+    return sleeve
+
+
+def test_the_scenario_an_order_whose_size_the_broker_did_not_report_is_one_the_rebalancer_reads_as_working():
+    sleeve = _first_batch_working_with_no_size_reported()
+    try:
+        code, out = sleeve._run(['reconcile', '--sleeve', 's2p', '--json'])
+        assert code == 0, sleeve.refusal
+        assert sorted((order['broker_status'], order['filled'], order['total_quantity'])
+                      for order in json.loads(out)['working']) == [('PreSubmitted', 0.0, 0.0)] * 2
+        assert (sleeve.working('AAA'), sleeve.working('BBB')) == (100.0, 125.0)
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: an order whose size the broker has not reported (totalQuantity 0: "not '
+                          'reported") is working like any other, and the batch is created again beside it. A '
+                          'fix that refuses only while a working order has shares LEFT - its size less what it '
+                          'filled - computes none left and leaves this open')
+def test_an_order_whose_size_the_broker_did_not_report_is_not_asked_for_again():
+    sleeve = _first_batch_working_with_no_size_reported()
     try:
         sleeve.propose()
         assert sleeve.asked_twice() == {}
