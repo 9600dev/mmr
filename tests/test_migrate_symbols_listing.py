@@ -173,3 +173,51 @@ def test_bars_of_a_ticker_with_two_stored_listings_are_not_filed_under_either(st
     migrate(stores, monkeypatch, capsys, listings(BHP_ADR, BHP_ASX), accessor=accessor)
     assert bar_keys(stores.history) == {'BHP': 3}
     assert stored(stores.main, 'downloads') == []
+
+
+# ---------------------------------------------------------------------------
+# A row with no conId: no bar may be lost, or filed under a key that names nothing
+# ---------------------------------------------------------------------------
+
+def keys_that_name_nothing(keys, tickers) -> list:
+    """Storage keys that are neither a ticker the bars came from nor a positive conId."""
+    return sorted(key for key in keys if key not in tickers and not (key.isdigit() and int(key) > 0))
+
+
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what a catalogue writer may store; BUG-70, handed back by '
+                                       'fix unit U23) - `data migrate-symbols` takes resolved[0] whatever its conId '
+                                       'is: a row with none sends the bars to the empty symbol, and the bars of the '
+                                       'next such ticker are deleted against them')
+def test_bars_of_tickers_whose_catalogue_rows_have_no_conid_are_not_lost(stores, monkeypatch, capsys):
+    """Found while the repair of this command was planned (the triage of BUG-70), and the worst
+    it does. Two tickers whose catalogue rows an import stored from a file with no conId column;
+    three daily bars each. Today the first ticker's bars are re-keyed to the EMPTY symbol, the
+    second's are DELETED against them (same dates, same bar size: the fold that protects a
+    conId's own bars) and the answer is `{"success": true, "migrated": 2}` - of six stored bars
+    three are left, all under ''. Stated as the harm and nothing more: every bar is still
+    stored, and none under a key that is neither its ticker nor a positive conId. (Whether the
+    bars then stay under the ticker, or follow the listing IB names, is the repair's to say.)"""
+    UniverseAccessor(stores.main, LIBRARY).update_from_csv_str(
+        'imported', 'symbol,exchange,secType,primaryExchange,currency\n'
+                    'AMD,SMART,STK,NASDAQ,USD\nZZZ,SMART,STK,NYSE,USD\n')
+    ticker_keyed_bars(stores.history, 'AMD', tz='America/New_York')
+    ticker_keyed_bars(stores.history, 'ZZZ', tz='America/New_York')
+    migrate(stores, monkeypatch, capsys, listings(AMD))
+    keys = bar_keys(stores.history)
+    assert sum(keys.values()) == 6, f'bars were deleted: {keys}'
+    assert keys_that_name_nothing(keys, {'AMD', 'ZZZ'}) == [], f'bars were filed under {keys}'
+
+
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what a catalogue writer may store; BUG-70, handed back by '
+                                       'fix unit U23) - `data migrate-symbols` files the bars under str(conId) of '
+                                       'resolved[0] whatever that is: `0`, `-1`, a word')
+@pytest.mark.parametrize('con_id', [0, -1, 'n/a'], ids=['zero', 'minus one', 'a word'])
+def test_bars_are_never_filed_under_a_conid_that_names_no_instrument(stores, monkeypatch, capsys, con_id):
+    """The other shapes of 'no conId' a stored row can have. Today the bars are filed under `0`,
+    `-1` or `n/a`, where no reader of bars looks for them."""
+    UniverseAccessor(stores.main, LIBRARY).update(Universe('imported', [
+        definition(con_id, 'AMD', 'SMART', 'NASDAQ', 'USD')]))
+    ticker_keyed_bars(stores.history, 'AMD', tz='America/New_York')
+    migrate(stores, monkeypatch, capsys, listings(AMD))
+    keys = bar_keys(stores.history)
+    assert sum(keys.values()) == 3 and keys_that_name_nothing(keys, {'AMD'}) == [], f'bars were filed under {keys}'

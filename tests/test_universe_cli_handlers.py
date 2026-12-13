@@ -35,9 +35,9 @@ from hypothesis import event, given, settings, strategies as st
 
 from catalogue_harness import (
     AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, EVERY_PART, LIBRARY, NEAR_TICKERS, STM_MILAN, STM_PARIS,
-    TOKYO_4391, MemoryStore, Service, catalogue_config, definition, first_word, json_cli, kinds_of_part, listings,
-    near_changes, near_instruments, near_parts, near_pool, near_texts, proper_prefixes, run_cli, sdk_for, stored,
-    stored_ids,
+    TOKYO_4391, MemoryStore, Service, catalogue_config, definition, first_word, idealpro, json_cli, kinds_of_part,
+    listings, near_changes, near_instruments, near_parts, near_pool, near_texts, proper_prefixes, run_cli, sdk_for,
+    stored, stored_ids,
 )
 from trader import mmr_cli
 from trader.data import universe as universe_module
@@ -427,6 +427,20 @@ def test_add_of_a_future_with_several_contract_months_stores_none_of_them(db, ca
     out = run_cli(sdk_for(service), capsys, 'universe', 'add', 'fut', 'ES', '--sectype', 'FUT')
     assert stored_ids(db, 'fut') == []
     assert all(str(month['con_id']) in out for month in months)
+
+
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what a catalogue writer may store; BUG-70, handed back by '
+                                       'fix unit U23) - resolve() completes a bare base currency with USD whatever '
+                                       '--currency says, so `universe add fx EUR --sectype CASH --currency GBP` '
+                                       'stores EUR.USD')
+def test_add_of_a_bare_base_currency_never_stores_a_pair_in_another_quote_currency(db, capsys):
+    """Found while the repair of this handler was planned (the triage of BUG-70): on an EMPTY
+    catalogue `universe add fx EUR --sectype CASH --currency GBP` stores EUR.USD and says
+    `Added`. Stated as the harm: whatever is stored for that request is EUR against GBP."""
+    service = Service(UniverseAccessor(db, LIBRARY), ib=idealpro)
+    run_cli(sdk_for(service), capsys, 'universe', 'add', 'fx', 'EUR', '--sectype', 'CASH', '--currency', 'GBP')
+    assert all(row.currency == 'GBP' for row in stored(db, 'fx')), \
+        'a pair in another quote currency was stored for --currency GBP'
 
 
 # ---------------------------------------------------------------------------
