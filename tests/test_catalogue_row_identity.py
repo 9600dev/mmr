@@ -62,7 +62,8 @@ dots; one that also holds a space or another mark; one that is not a stock.
 On the order path and for the SDK's memory of held positions the constructed
 tickers are typed by every piece their dots cut them into and every beginning
 and end, not by every inner part (the accessor, ``Universe.find_symbol`` and
-`universe remove` are asked every part). And the rule itself is stated for a
+`universe remove` are asked every part); and a stop, `close` and `protect` on
+a held one by the texts before its dots only. And the rule itself is stated for a
 dotted ticker - or a part of one that holds a dot - asked of the catalogue
 WITH an exchange: asked bare, a text with a dot is `TICKER.EXCHANGE`, pinned
 as today's behaviour, and the two NEW-WP-27 defects.
@@ -3970,6 +3971,70 @@ def test_no_piece_beginning_or_end_of_a_held_dotted_ticker_of_any_size_is_traded
     assert (asked['with its exchange'], asked['bare']) == (43 + 810, 19 + 377), asked
     assert (asked[('before a dot', 'with its exchange')], asked[('before a dot', 'bare')]) == (4 + 51, 3 + 41), asked
     assert asked['only the text before a dot held'] == 4 + 51, asked
+
+
+def test_no_text_before_a_dot_of_a_held_dotted_ticker_of_any_size_is_stopped_closed_or_protected_as_it(db, capsys):
+    """The three OTHER readers of a holding by its ticker, swept for a ticker with a dot of any size:
+    ``place_protective_order`` (the SDK's memory of held positions), ``close_position`` / `mmr close` and `mmr
+    protect` (the rows ``portfolio()`` shows). The examples above ask them for `MAERSK`, six characters; a
+    reader that takes the text before the dot for the holding from SEVEN characters on is not told apart by
+    those. So: the same 44 tickers, each held alone beside AMD - 140 shares - with the catalogue empty and IB
+    listing nothing; and for EVERY beginning of the held ticker that ends before one of its dots - one
+    character to fifteen before the first dot, and the text before the second dot and the third:
+      - a stop for it, bare (where it has no dot) and on the exchange the position is held on, is not sent,
+        and the answer says it never was;
+      - ``close_position`` finds no position for it, and `mmr close TEXT --yes` no open position;
+      - `mmr protect TEXT --stop 64.5` finds no open position;
+    and nothing reaches an order RPC: not a stop on, and not a sale of, the neighbour's 140 shares. The held
+    ticker, typed whole last, is closed - one market SELL of all 140 on the held contract.
+
+    And the other way round: where the position held is one whose ticker is that beginning, the dotted ticker
+    typed on its exchange gets no stop, and is not closed or protected as that holding. Nothing is drawn."""
+    from trader import mmr_cli
+    parser = mmr_cli.build_parser()
+    accessor = accessor_for(db)
+    accessor.library = MemoryStore({})
+    asked, lengths = collections.Counter(), set()
+
+    def nothing_is_stopped_closed_or_protected(service, sdk, text, exchanges, beside):
+        for exchange in exchanges:
+            stop = sdk.place_protective_order(text, 'SELL', quantity=140, order_type='STP', aux_price=37.25,
+                                              exchange=exchange)
+            assert service.orders == [], (
+                f'a stop for {text!r} on {exchange!r} {beside} was placed on conId {service.sent_conids()}')
+            assert not stop.is_success() and stop.not_submitted and f'Could not resolve symbol {text}' in stop.error
+        closed = sdk.close_position(text)
+        assert service.orders == [], (
+            f'close_position({text!r}) {beside} sold '
+            f'{[(order["contract"].symbol, order["quantity"]) for order in service.orders]}')
+        assert not closed.is_success() and closed.error == f'No position for {text}'
+        for argv, said in ((('close', text, '--yes'), f'{text}: no open position'),
+                           (('protect', text, '--stop', '64.5'), f'{text}: no open position found')):
+            out = run_cli(sdk, capsys, *argv, parser=parser)
+            assert service.orders == [], (
+                f'`mmr {" ".join(argv)}` {beside} sent '
+                f'{[(order["contract"].symbol, order["quantity"]) for order in service.orders]}')
+            assert said in out, out
+
+    with quiet_logs():                                             # the service logs every question it is put
+        for about in list(LONGER_DOTTED) + dotted_pool():
+            ticker, held_on = about['symbol'], venues_of(about)[-1]
+            service, sdk = holding_sdk(accessor, dict(about, primary=held_on))           # an IB that lists nothing
+            for stem in stems(ticker):
+                nothing_is_stopped_closed_or_protected(
+                    service, sdk, stem, ([''] if '.' not in stem else []) + [held_on], f'beside a held {ticker!r}')
+                asked['the text before a dot'] += 1
+                lengths.add(len(stem))
+            run_cli(sdk, capsys, 'close', ticker, '--yes', parser=parser)
+            assert [(order['contract'].conId, order['contract'].symbol, order['action'], order['quantity'],
+                     order['market_order']) for order in service.orders] == [
+                (about['con_id'], ticker, 'SELL', 140.0, True)], f'`mmr close {ticker} --yes`'
+            for stem in stems(ticker):
+                service, sdk = holding_sdk(accessor, dict(about, symbol=stem, primary=held_on))
+                nothing_is_stopped_closed_or_protected(service, sdk, ticker, [held_on], f'beside a held {stem!r}')
+                asked['only the text before a dot held'] += 1
+    assert asked['the text before a dot'] == asked['only the text before a dot held'] == 4 + 51, asked
+    assert lengths >= set(range(1, 16)), sorted(lengths)                            # one character ... fifteen
 
 
 def test_for_all_tickers_of_up_to_sixteen_characters_no_proper_part_names_the_row(db):
