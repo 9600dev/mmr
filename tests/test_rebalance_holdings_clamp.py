@@ -171,3 +171,57 @@ def test_control_the_same_name_with_a_readable_size_is_sold_in_full():
     gateway = FakeGateway(fills=held(AAPL=25, MSFT=7), positions={'AAPL': 25, 'MSFT': 7}, prices=PRICES)
     plan = make_plan(validate_targets(make_doc(weights={'MSFT': 0.3})), gateway, today=TODAY)
     assert [(o.action, o.symbol, o.quantity) for o in plan.orders] == [('SELL', 'AAPL', 25)]
+
+
+# ---------------------------------------------------------------------------
+# NEW-WP-16-2: what the kernel's purity markers do to the process while a sleeve is reconciled
+# ---------------------------------------------------------------------------
+#
+# Handing the clamp to ``order_math.reducible_quantity`` was right, for the reason at the top of this
+# file, and it was not free. On this branch that function carries ``@deal.has()`` and ``@deal.pure``,
+# and deal enforces them by replacing ``sys.stdout``, ``sys.stderr`` and ``socket.socket`` for the whole
+# PROCESS while the call runs; the inline ``min()`` it replaced did nothing of the kind. ``plan`` and
+# ``propose`` therefore now swap the three once for every name the journal holds (measured 2026-12-14:
+# 0, 1, 3 and 12 held names - 0, 1, 3 and 12 swaps), on top of the swaps for every name they size, which
+# ``order_math.whole_shares_for_notional`` and ``_floor_shares_for_notional`` (``@deal.has()`` each) made
+# before this package. The defect is the kernel's markers and not the planner's call - the branch
+# ``verify/checkpoint-1`` has removed them, and the two markers below expire when that reaches this one:
+# the first with ``reducible_quantity``'s alone, the second only with the sizing functions' as well.
+# What bounds the harm meanwhile is pinned in tests/test_rebalance_contracts.py: the process the
+# rebalancer runs in has one Python thread.
+
+from test_rebalance_contracts import replaced_during    # noqa: E402 - the instrument; it is tested there
+
+THE_CLAMP_PATCHES_THE_PROCESS = (
+    'NEW-WP-16-2: plan.reconcile_holdings (trader/rebalance/plan.py:206) calls order_math.reducible_quantity, '
+    'whose @deal.has() and @deal.pure (trader/trading/order_math.py:50-51) make `plan` and `propose` replace '
+    'sys.stdout, sys.stderr and socket.socket for the whole process once for every name the journal holds, where '
+    'the inline min() this call replaced did not - until the kernel\'s markers go, as on verify/checkpoint-1')
+A_PLAN_PATCHES_THE_PROCESS = (
+    'NEW-WP-16-2: a whole plan replaces sys.stdout, sys.stderr and socket.socket for the whole process for every '
+    'name it reconciles (order_math.reducible_quantity, order_math.py:50-51, since this package) and for every '
+    'name it sizes (whole_shares_for_notional and _floor_shares_for_notional, order_math.py:140 and :84, before '
+    'it) - until the purity markers of all three go, as on verify/checkpoint-1')
+
+
+def test_a_journal_that_holds_nothing_reaches_no_contracted_call_and_nothing_is_swapped():
+    """The control for the two markers below: no held name, no call of the kernel, and the watcher is
+    quiet - so what it reports there is the kernel's doing and not the planner's own."""
+    assert replaced_during(reconcile_holdings, ({'AAPL': 0.0, 'MSFT': -5.0}, {'AAPL': 25.0, 'MSFT': 7.0})) == []
+    assert replaced_during(reconcile_holdings, ({}, {'AAPL': 25.0})) == []
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=THE_CLAMP_PATCHES_THE_PROCESS)
+def test_reconciling_a_sleeves_holdings_leaves_the_process_streams_and_the_socket_class_alone():
+    journal, book = {'AAPL': 25.0, 'MSFT': 7.0, 'NVDA': 4.0}, {'AAPL': 30.0, 'MSFT': 5.0}
+    assert reconcile_holdings(journal, book)[0] == {'AAPL': 25, 'MSFT': 5}
+    assert replaced_during(reconcile_holdings, (journal, book)) == []
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=A_PLAN_PATCHES_THE_PROCESS)
+def test_a_whole_plan_leaves_the_process_streams_and_the_socket_class_alone():
+    """The clamp and the sizing together, as `plan` runs them (prices from a fake: the adapter's own
+    marker is NEW-WP-16-1, pinned with the adapter)."""
+    gateway = FakeGateway(fills=held(AAPL=25, MSFT=7), positions={'AAPL': 25, 'MSFT': 7}, prices=PRICES)
+    targets = validate_targets(make_doc(weights={'MSFT': 0.3}))
+    assert replaced_during(make_plan, (targets, gateway), {'today': targets.as_of}) == []
