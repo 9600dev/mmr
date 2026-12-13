@@ -23,13 +23,18 @@ library's tables in memory, as the 2026-12 assessment ran) fails a test here.
 The codes are written out, not read from ib_async at collection time: a table
 emptied by an upgrade must fail a test, not shrink its parametrisation.
 
-The last class is a property: for the orders MMR builds, driven through the
-real chokepoint and the real ``IB.placeOrder``, the quantity and the prices on
-the wire are the decimals decided, a time in force is stated, and the account
-is the pinned one.
+The last class says what reaches the wire, order path by order path: for the
+orders MMR builds, driven through the real chokepoint and the real
+``IB.placeOrder``, the quantity and the prices on the wire are the decimals
+decided, a time in force is stated, and the account is the pinned one. It is
+stated for the eight kinds of exit on each side, twice - as a property over
+the numbers, and as a table of numbers that a rounding would change, because
+a number rounded on one path is otherwise seen only by the run that happens
+to draw it there.
 """
 import asyncio
 import logging
+import os
 import re
 import tempfile
 from decimal import Decimal
@@ -462,11 +467,46 @@ _QUANTITY = st.one_of(
 _PRICE = st.one_of(
     st.decimals(min_value=Decimal('0.01'), max_value=Decimal('99999'), places=2).map(float),
     st.decimals(min_value=Decimal('0.0001'), max_value=Decimal('500'), places=4).map(float),
+    st.floats(min_value=0.0001, max_value=99_999, allow_nan=False, allow_infinity=False),
 )
-_PERCENT = st.decimals(min_value=Decimal('0.1'), max_value=Decimal('50'), places=2).map(float)
-_KIND = st.sampled_from(['STP', 'TRAIL %', 'TRAIL amount', 'LMT', 'expressive MKT', 'expressive LMT',
-                         'simple MKT', 'simple LMT'])
+_PERCENT = st.one_of(
+    st.decimals(min_value=Decimal('0.1'), max_value=Decimal('50'), places=2).map(float),
+    st.floats(min_value=0.1, max_value=50, allow_nan=False, allow_infinity=False),
+)
+# The eight ways MMR sends an exit: the standalone protective orders (a stop,
+# a trail by percent or by amount, a limit), the expressive path and the
+# direct ("simple") path, each as a market and as a limit order.
+_KINDS = ('STP', 'TRAIL %', 'TRAIL amount', 'LMT', 'expressive MKT', 'expressive LMT', 'simple MKT', 'simple LMT')
+_SIDES = ('SELL', 'BUY')
+_TIFS = ('DAY', 'GTC')
 _PLAIN_NUMBER = re.compile(r'^\d+(\.\d+)?$')
+
+# What no run leaves to chance. A number rounded on ONE order path is seen
+# only by an example that is on that path AND carries a number the rounding
+# changes, and whether sixty draws hold one is luck: a price with two decimals
+# passes through `round(price, 2)` unharmed, and a limit price rounded to
+# cents on the direct path alone passed seven seeded runs in twenty while kind
+# and side were draws too. So every path - kind, side and, where the caller
+# chooses it, the time in force - is sent with three rows of numbers:
+_TYPED = (137.1234, 12.3456, 7.25)                  # as typed: shares; a price or a trail amount; a trailing percent
+_COMPUTED = (100 - 33.3333, 0.1 + 0.2, 1.1 * 3)     # as arithmetic leaves them: 66.66669999999999, 0.30000000000000004,
+#                                                     3.3000000000000003
+_LARGE = (12345.678, 4321.0987, 37.125)             # the same digits behind four and five figures
+_ROWS = {'typed': _TYPED, 'computed': _COMPUTED, 'large': _LARGE}
+# The direct path takes no time in force from its caller (it states DAY).
+_EVERY_PATH = [(kind, side, tif) for kind in _KINDS for side in _SIDES
+               for tif in (_TIFS[:1] if kind.startswith('simple') else _TIFS)]
+
+# The table is kept out of the mutation oracle. It varies only the numbers
+# the order construction sites write - code in trading_runtime.py and
+# executioner.py, none of it in the mutation scope - on sends the property
+# makes on every path anyway; under mutmut it would add its seconds to the
+# tests behind every surviving mutant of order_lifecycle, order_structure and
+# ib_compat and constrain none. The property keeps there the sixty examples
+# it had before kind and side became parameters: four on each of sixteen paths.
+_UNDER_MUTMUT = 'MUTANT_UNDER_TEST' in os.environ
+not_in_the_mutation_oracle = pytest.mark.skipif(
+    _UNDER_MUTMUT, reason='order construction sites outside the mutation scope; not under mutmut')
 
 
 async def _send_one(tmp, kind, side, quantity, price, percent, tif):
@@ -503,44 +543,95 @@ async def _send_one(tmp, kind, side, quantity, price, percent, tif):
         close_trader(trader)
 
 
+def _assert_sent_as_decided(requests, trades, kind, side, quantity, price, percent, tif):
+    """The frames written for one exit of ``kind`` are ONE order, and it says
+    what was decided: the side, the quantity and the prices to the digit, the
+    time in force asked for and the pinned account."""
+    request, = requests
+    order = request.order
+    # the instrument and the side
+    assert request.contract.conId == 100 and request.contract.exchange == 'SMART'
+    assert order.action == side
+    # the quantity, to the digit: the float through its printed form, never its binary expansion
+    assert _PLAIN_NUMBER.match(order.totalQuantity), order.totalQuantity
+    assert Decimal(order.totalQuantity) == Decimal(repr(quantity)), (
+        f'{kind} {side}: {quantity!r} was decided and {order.totalQuantity} is on the wire')
+    # the prices: exactly the float decided, in the field its order type reads, and no other
+    expected = {
+        'STP': dict(auxPrice=price), 'TRAIL %': dict(trailingPercent=percent), 'TRAIL amount': dict(auxPrice=price),
+        'LMT': dict(lmtPrice=price), 'expressive MKT': {}, 'expressive LMT': dict(lmtPrice=price),
+        'simple MKT': {}, 'simple LMT': dict(lmtPrice=price),
+    }[kind]
+    for field in ('lmtPrice', 'auxPrice', 'trailingPercent', 'trailStopPrice'):
+        if field in expected:
+            assert order.HasField(field) and getattr(order, field) == expected[field], (
+                f'{kind} {side}: {field} {expected[field]!r} was decided and {getattr(order, field)!r} is on the wire')
+        else:
+            assert not order.HasField(field), (field, getattr(order, field))
+    assert order.orderType == {'STP': 'STP', 'TRAIL %': 'TRAIL', 'TRAIL amount': 'TRAIL', 'LMT': 'LMT',
+                               'expressive MKT': 'MKT', 'expressive LMT': 'LMT',
+                               'simple MKT': 'MKT', 'simple LMT': 'LMT'}[kind]
+    # a time in force is stated (TWS rejects an order without one: 10052), and it is the one asked for
+    assert order.tif == ('DAY' if kind.startswith('simple') else tif)
+    # the account is the pinned one, and this is an order, not a preview
+    assert order.account == ACCOUNT
+    assert order.whatIf is False and order.transmit is True
+    # what ib_async holds for the order agrees with what it wrote: the quantity ...
+    trade, = trades
+    assert type(trade.order.totalQuantity) is Decimal and trade.order.totalQuantity == Decimal(order.totalQuantity)
+    # ... and each price, as the Decimal of the float decided (a restore re-sends a copy of this record)
+    for field, decided in expected.items():
+        held = getattr(trade.order, field)
+        assert type(held) is Decimal and held == Decimal(repr(decided)), (field, held, decided)
+
+
 class TestWhatWasDecidedIsWhatWasSent:
-    @settings(max_examples=60, deadline=None)
-    @given(kind=_KIND, side=st.sampled_from(['SELL', 'BUY']), quantity=_QUANTITY, price=_PRICE, percent=_PERCENT,
-           tif=st.sampled_from(['DAY', 'GTC']))
+    """Stated per order path. The kind of order and its side are pytest
+    parameters, so every run sends every path; Hypothesis draws only the
+    numbers and the time in force. The table under it is the part no run
+    leaves to chance (see ``_ROWS`` above)."""
+
+    @pytest.mark.parametrize('side', _SIDES)
+    @pytest.mark.parametrize('kind', _KINDS)
+    @settings(max_examples=4 if _UNDER_MUTMUT else 15, deadline=None)
+    @given(quantity=_QUANTITY, price=_PRICE, percent=_PERCENT, tif=st.sampled_from(_TIFS))
     def test_quantity_prices_time_in_force_and_account_reach_the_wire_as_decided(
             self, kind, side, quantity, price, percent, tif):
         with tempfile.TemporaryDirectory() as tmp:
             requests, trades = asyncio.run(_send_one(Path(tmp), kind, side, quantity, price, percent, tif))
-        request, = requests
-        order = request.order
-        # the instrument and the side
-        assert request.contract.conId == 100 and request.contract.exchange == 'SMART'
-        assert order.action == side
-        # the quantity, to the digit: the float through its printed form, never its binary expansion
-        assert _PLAIN_NUMBER.match(order.totalQuantity), order.totalQuantity
-        assert Decimal(order.totalQuantity) == Decimal(repr(quantity))
-        # the prices: exactly the float decided, in the field its order type reads, and no other
-        expected = {
-            'STP': dict(auxPrice=price), 'TRAIL %': dict(trailingPercent=percent), 'TRAIL amount': dict(auxPrice=price),
-            'LMT': dict(lmtPrice=price), 'expressive MKT': {}, 'expressive LMT': dict(lmtPrice=price),
-            'simple MKT': {}, 'simple LMT': dict(lmtPrice=price),
-        }[kind]
-        for field in ('lmtPrice', 'auxPrice', 'trailingPercent', 'trailStopPrice'):
-            if field in expected:
-                assert order.HasField(field) and getattr(order, field) == expected[field], (field, getattr(order, field))
-            else:
-                assert not order.HasField(field), (field, getattr(order, field))
-        assert order.orderType == {'STP': 'STP', 'TRAIL %': 'TRAIL', 'TRAIL amount': 'TRAIL', 'LMT': 'LMT',
-                                   'expressive MKT': 'MKT', 'expressive LMT': 'LMT',
-                                   'simple MKT': 'MKT', 'simple LMT': 'LMT'}[kind]
-        # a time in force is stated (TWS rejects an order without one: 10052), and it is the one asked for
-        assert order.tif == ('DAY' if kind.startswith('simple') else tif)
-        # the account is the pinned one, and this is an order, not a preview
-        assert order.account == ACCOUNT
-        assert order.whatIf is False and order.transmit is True
-        # what ib_async holds for the order agrees with what it wrote
-        trade, = trades
-        assert type(trade.order.totalQuantity) is Decimal and trade.order.totalQuantity == Decimal(order.totalQuantity)
+        _assert_sent_as_decided(requests, trades, kind, side, quantity, price, percent, tif)
+
+    @not_in_the_mutation_oracle
+    @pytest.mark.parametrize('quantity, price, percent', list(_ROWS.values()), ids=list(_ROWS))
+    @pytest.mark.parametrize('kind, side, tif', _EVERY_PATH, ids=[' '.join(path) for path in _EVERY_PATH])
+    def test_on_every_path_a_number_that_rounding_would_change_goes_out_unchanged(
+            self, tmp_path, kind, side, tif, quantity, price, percent):
+        requests, trades = asyncio.run(_send_one(tmp_path, kind, side, quantity, price, percent, tif))
+        _assert_sent_as_decided(requests, trades, kind, side, quantity, price, percent, tif)
+
+    def test_the_rows_are_numbers_that_rounding_changes(self):
+        # What makes the table above an answer to "rounded on one path": the
+        # typed and the large row lose digits to cents (a percent: to one
+        # place; a quantity: to whole shares) ...
+        for quantity, price, percent in (_TYPED, _LARGE):
+            assert round(quantity, 2) != quantity and round(price, 2) != price and round(percent, 1) != percent
+            assert int(quantity) != quantity
+        assert all(number >= 1000 for number in _LARGE[:2]) and all(number < 1000 for number in _TYPED)
+        # ... and the computed row to any rounding short of the float itself:
+        # to any number of places up to thirteen, to six significant digits
+        # (`:g`, how MMR prints a quantity), to a fixed four places, down to a cent.
+        for number in _COMPUTED:
+            assert all(round(number, places) != number for places in range(14)), number
+            assert float(f'{number:g}') != number and float(f'{number:.4f}') != number
+            assert int(number * 100) / 100 != number
+        # and none of them rounds to nothing: a zero price or quantity is refused before the wire, which
+        # would fail the table for another reason than the one it is there for
+        assert all(round(number, 2) > 0 for row in _ROWS.values() for number in row)
+        # every path is in the table: each kind on both sides, and with both
+        # times in force wherever the caller states one
+        assert {(kind, side) for kind, side, _ in _EVERY_PATH} == {(kind, side) for kind in _KINDS for side in _SIDES}
+        assert {(kind, tif) for kind, _, tif in _EVERY_PATH} == (
+            {(kind, tif) for kind in _KINDS[:6] for tif in _TIFS} | {('simple MKT', 'DAY'), ('simple LMT', 'DAY')})
 
     @pytest.mark.parametrize('reserved', [40, 33.3333])
     @pytest.mark.asyncio
