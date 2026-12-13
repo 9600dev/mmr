@@ -533,7 +533,8 @@ def test_at_a_price_of_cents_the_machine_proposes_the_plain_market_order():
 
 @pytest.mark.xfail(strict=True, reason=(
     'BUG-35: approve(resume=True) files an unresolved submission FAILED / never sent when the '
-    'resume itself fails before placement (sdk.py:2771-2774), beside the order the first attempt placed'))
+    'resume itself fails before placement (the last branch of sdk.py::MMR.approve), beside the order the '
+    'first attempt placed'))
 def test_nor_does_a_resume_while_the_catalogue_is_unreachable():
     run_state_machine_as_test(_WithAResumeWhileTheCatalogueIsDown, settings=settings(**_KNOWN_TO_FAIL))
 
@@ -652,7 +653,7 @@ def _never_traded(row) -> bool:
 
 @pytest.mark.xfail(strict=True, reason=(
     'BUG-35: a resume whose contract resolution fails is filed FAILED / never sent although the '
-    'first attempt placed the order (sdk.py:2771-2774)'))
+    'first attempt placed the order (the last branch of sdk.py::MMR.approve)'))
 def test_a_resume_that_fails_before_placement_does_not_disown_the_first_order(tmp_duckdb_path):
     sdk, rpc = _client(tmp_duckdb_path)
     proposal_id, _, _ = sdk.propose('BHP', 'BUY', quantity=40.0, **BHP.hints)
@@ -854,7 +855,7 @@ def test_real_server_a_resume_the_trader_refuses_outright_is_failed_and_never_se
 
 @pytest.mark.xfail(strict=True, reason=(
     'BUG-35: with the catalogue unreachable a resume is filed FAILED / never sent beside the '
-    'order the real server placed (sdk.py:2771-2774)'))
+    'order the real server placed (the last branch of sdk.py::MMR.approve)'))
 def test_real_server_a_resume_with_resolution_unavailable_keeps_the_claim(receipt_owner, monkeypatch):
     ctx = receipt_owner
     proposal_id = _first_attempt_placed_and_lost_its_reply(ctx, monkeypatch)
@@ -873,8 +874,9 @@ def test_real_server_a_resume_with_resolution_unavailable_keeps_the_claim(receip
 
 @pytest.mark.xfail(strict=True, reason=(
     'BUG-35: a resume past proposal_ttl_hours with approval required is refused by the server '
-    '("Opening authorization refused", trader_service_api.py:571-587) and the SDK files that '
-    'refusal FAILED / never sent beside the order the first attempt placed (sdk.py:2749-2752)'))
+    '("Opening authorization refused", trader_service_api.py::TraderServiceApi.place_expressive_order) '
+    'and the SDK files that refusal FAILED / never sent beside the order the first attempt placed '
+    '(sdk.py::MMR.approve, where a clean refusal is answered)'))
 def test_real_server_a_resume_refused_for_age_keeps_the_claim(receipt_owner, monkeypatch):
     ctx = receipt_owner
     ctx.server.proposal_ttl = dt.timedelta(hours=TTL_HOURS)

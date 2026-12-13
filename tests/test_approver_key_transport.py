@@ -447,10 +447,11 @@ def _passes_an_empty_key(call: ast.Call) -> bool:
     pytest.param('trader/strategy/auto_executor.py', 2, id='auto_executor', marks=pytest.mark.xfail(
         strict=True, reason=(
             'BUG-29: AutoExecutor calls sdk.approve(proposal_id) with no approver_key '
-            '(auto_executor.py:2069-2071), so it inherits MMR_APPROVER_KEY from the process environment'))),
+            '(auto_executor.py::AutoExecutor._submit_intent), so it inherits MMR_APPROVER_KEY from the '
+            'process environment'))),
     pytest.param('web/app.py', 1, id='dashboard', marks=pytest.mark.xfail(
         strict=True, reason=(
-            'BUG-29: the dashboard calls m.approve(pid) with no approver_key (web/app.py:380), '
+            'BUG-29: the dashboard calls m.approve(pid) with no approver_key (web/app.py::approve), '
             'so every click is a keyed approval when the process environment holds the key'))),
 ])
 def test_an_automated_approval_states_that_it_carries_no_key(relative_path, expected_calls):
@@ -503,8 +504,8 @@ def test_control_the_same_auto_open_is_placed_when_the_tier_does_not_apply(
 
 @pytest.mark.xfail(strict=True, reason=(
     'BUG-29: sdk.approve sends the process environment\'s MMR_APPROVER_KEY with the '
-    'AutoExecutor\'s own approval (sdk.py:2682-2684, auto_executor.py:2069-2071), so a strategy open '
-    'above the approver threshold passes the tier with no human involved'))
+    'AutoExecutor\'s own approval (sdk.py::MMR.approve, auto_executor.py::AutoExecutor._submit_intent), '
+    'so a strategy open above the approver threshold passes the tier with no human involved'))
 def test_an_auto_open_above_the_threshold_is_refused_whatever_the_environment_holds(
         native_submit_owner, monkeypatch):
     """The same signal in a service whose environment holds the server's key -

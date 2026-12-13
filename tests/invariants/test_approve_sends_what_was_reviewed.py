@@ -438,7 +438,7 @@ def test_a_conid_of_a_listing_on_another_venue_in_another_currency_or_of_another
 
 @pytest.mark.xfail(strict=True, reason=(
     "BUG-07: approve trades metadata['con_id'] and never compares it with the reviewed symbol "
-    '(sdk.py:2607-2610; propose skips resolution when the caller supplies a conId, sdk.py:2041)'))
+    '(sdk.py::MMR.approve; propose skips resolution when the caller supplies a conId, sdk.py::MMR.propose)'))
 @_SETTINGS
 @example(reviewed=AMD, other=NVDA, side='BUY', key='con_id', when='at propose')
 @example(reviewed=NVDA, other=AMD, side='SELL', key='con_id', when='merged while PENDING')
@@ -506,7 +506,7 @@ def test_a_metadata_dict_is_not_a_channel_between_two_proposals(store_path, firs
 
 @pytest.mark.xfail(strict=True, reason=(
     'BUG-07: the TRUSTED block omits allow_overnight - whether an opening limit may trade in '
-    'the thin overnight session - although approve sends it (sdk.py:2461-2482)'))
+    'the thin overnight session - although approve sends it (sdk.py::MMR.proposal_detail)'))
 @_SETTINGS
 @example(instrument=AMD, sided_spec=('BUY', ExecutionSpec(order_type='LIMIT', limit_price=41.5,
                                                          allow_overnight=True)))
@@ -531,7 +531,7 @@ def test_every_execution_field_that_is_sent_was_shown_for_review(store_path, ins
 
 @pytest.mark.xfail(strict=True, reason=(
     'BUG-07: the TRUSTED block has no conId field, so a reviewer cannot see which listing '
-    'approval will trade (sdk.py:2461-2482)'))
+    'approval will trade (sdk.py::MMR.proposal_detail)'))
 @_SETTINGS
 @example(instrument=BHP_ADR, side='SELL')
 @given(instrument=instruments, side=sides)
@@ -610,7 +610,7 @@ def test_a_retry_after_a_lost_reply_sends_the_order_that_was_first_sent(
     'resume path): a RETRY is rebuilt from the metadata blob, which any writer may change while the '
     'row is APPROVED. A merged client_intent_id makes the retry a NEW intent and the trader places '
     'a SECOND order; a merged strategy / submission_quantity / con_id makes it a different payload, '
-    'whose refusal is filed FAILED / never sent beside the first order (sdk.py:2607-2613, 2681, 2699)'))
+    'whose refusal is filed FAILED / never sent beside the first order (sdk.py::MMR.approve)'))
 @_SETTINGS
 @example(instrument=BHP, merged={'client_intent_id': 'orb_bhp:open:other'})
 @example(instrument=BHP, merged={'strategy': 'someone_else'})

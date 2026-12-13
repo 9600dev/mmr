@@ -3,7 +3,7 @@
 ``mmr propose X BUY --confidence 0.7`` (and every strategy without a
 ``trade_amount``) lets the position sizer choose the amount. The sizer itself
 is specified in ``tests/invariants/test_sizing_properties.py``. Everything it
-is FED is assembled inline in ``MMR.propose`` (sdk.py:2061-2165): the quote
+is FED is assembled inline in ``MMR.propose`` (sdk.py::MMR.propose): the quote
 becomes a ``LiquidityInfo``, sixty days of daily bars - read from the history
 database under the instrument's conId - become a 20-day average volume and an
 ATR, and the account and portfolio RPCs become the ``PortfolioState``. Before
