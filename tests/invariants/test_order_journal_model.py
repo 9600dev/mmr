@@ -87,6 +87,7 @@ from ib_async import Option, Order, OrderStatus, Position, Stock, Trade
 
 import trader.data.server_order_journal as journal_module
 from review.test_review_order_contract import _coordinated_trader
+from trader.common.ib_compat import OrderNotSent
 from trader.data.server_order_journal import EmergencyOrderJournal, ServerOrderJournal
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading import trading_runtime
@@ -826,6 +827,11 @@ class _Broker:
         self.opening = False            # the request in flight opens exposure
         self.station = None
         self.breaches: list[str] = []
+        # Orders ib_async refused to send because its socket was not connected
+        # (wire mode 'refused by a closed socket'). Kept apart from `sends`:
+        # such an order was never handed to the wire, so nothing that counts
+        # what may still execute, or what is on the books, may find it there.
+        self.refused: list[_Send] = []
 
     def allocate(self):
         order_id, self.next_order_id = self.next_order_id, self.next_order_id + 1
@@ -851,6 +857,15 @@ class _Broker:
             self.breaches.append(f'{what} OPENS exposure and went to the wire with no durable reservation')
         if any(send.order_id == order.orderId for send in self.sends):
             self.breaches.append(f'{what} re-used order id {order.orderId}')
+        if self.wire == _CLOSED_SOCKET:
+            # The socket was not connected when the order was handed to
+            # ib_async, which refuses that itself: no frame is written and no
+            # Trade recorded. The adapter says so by the TYPE it raises - the
+            # one failure of a send that proves nothing left the process
+            # (owner decision 17b). Everything above was still checked: the
+            # order had been reserved, exactly, when it was handed over.
+            self.refused.append(_Send(intent, contract, order, False, durable is not None, station.number))
+            raise OrderNotSent('Not connected')
         send = _Send(intent, contract, order, self.wire != 'never reached the wire', durable is not None,
                      station.number)
         self.sends.append(send)
@@ -1034,6 +1049,8 @@ _EVERY_SITUATION = (
     'a request claimed only in memory was asked again after a restart',
     'an exit reserved only in memory was asked again after a restart',
     'a request whose send did not report back was asked again after a restart',
+    'a send was refused by a closed socket',
+    'a request whose send a closed socket refused was asked again after a restart',
 )
 _SEEN: collections.Counter = collections.Counter()
 
@@ -1046,6 +1063,11 @@ _WIRE = st.sampled_from(['acknowledged', 'acknowledged', 'acknowledged', 'no rec
 _STORAGE = st.sampled_from(('healthy', 'healthy') + _Station.STORAGE)
 _OUTAGES_THAT_HIDE_A_DURABLE_CLAIM = ('the journal cannot be reached', 'the claim cannot be written')
 _MOST_RESTARTS = 4                          # trader processes per history; each costs a real startup
+# A fourth thing a send can meet, beside the three of _WIRE. It is not drawn
+# with them: a request whose send met it ends with NOTHING reserved, which is
+# the opposite of what `IntentMachine._new` holds for every send that may be at
+# the broker. It has rules of its own (below `_again`).
+_CLOSED_SOCKET = 'refused by a closed socket'
 
 
 class IntentMachine(RuleBasedStateMachine):
@@ -1246,6 +1268,72 @@ class IntentMachine(RuleBasedStateMachine):
         elif holder is None and self.forgotten[intent]:
             _SEEN['a request claimed only in memory was asked again after a restart'] += 1
 
+    # -- a send ib_async refused on a closed socket ---------------------------------
+    # Owner decision 17b (2026-12-13): "a synchronous Not-connected from the
+    # send proves nothing left the process". The order was reserved and handed
+    # to ib_async, which refused it before a frame was queued. The server
+    # gives the reservation back and answers "not sent". Harm 3 is not
+    # touched by that: what is reserved is still exactly what may still
+    # execute, and this order cannot - the invariants after every step never
+    # find it on the wire or on the books. Harm 1 holds as for any request
+    # refused for good: the id is spent.
+
+    def _refused_by_a_closed_socket(self, kind, path, quantity, owner, storage):
+        if kind == 'open' and path == 'standalone':
+            path = 'expressive'                 # a protective order never opens
+        intent = f'request-{len(self.made) + 1}'
+        request = self.made[intent] = _Request(kind, path, quantity, owner)
+        already = len(self.broker.refused)
+        asked = self._ask(intent, request, _CLOSED_SOCKET, storage)
+        refused = self.broker.refused[already:]
+
+        assert not asked.result.is_success()
+        assert not asked.new, f'{intent}: an order ib_async refused to send counts as handed to the wire'
+        assert not asked.reserved, f'{intent}: an order ib_async refused to send is still reserved'
+        if request.opens and storage != 'healthy':
+            # An opening order needs a durable claim AND a durable
+            # reservation: refused before its send was tried.
+            assert not refused
+            return intent
+        send, = refused
+        assert (send.intent, send.contract.conId, send.action, send.quantity) == (
+            intent, request.contract.conId, request.action, quantity)
+        assert send.durable is (storage == 'healthy')
+        # The caller is told that nothing was sent - by every door but the
+        # direct one after its reservation had fallen back to memory: the
+        # branch that answers there never says so (PART III, 4, is about that
+        # branch; this history is not one of its defect's).
+        fell_back = path == 'simple' and storage == 'the reservation cannot be written'
+        assert asked.told_nothing_was_sent is not fell_back, f'{intent}: {asked.result.error}'
+        _SEEN['a send was refused by a closed socket'] += 1
+        return intent
+
+    @rule(target=requests, kind=_KINDS, path=_PATHS, quantity=_QUANTITIES, owner=_OWNERS, storage=_STORAGE,
+          again=_WIRE, later=_STORAGE)
+    def a_send_is_refused_by_a_closed_socket_and_the_request_asked_again(
+            self, kind, path, quantity, owner, storage, again, later):
+        """Whatever the wire and the journal do when it is asked again, the
+        same process sends nothing under that id (``_again`` holds it)."""
+        intent = self._refused_by_a_closed_socket(kind, path, quantity, owner, storage)
+        self._again(intent, again, later)
+        return intent
+
+    @precondition(lambda self: self.station.number < _MOST_RESTARTS)
+    @rule(target=requests, kind=_KINDS, path=_PATHS, quantity=_QUANTITIES, owner=_OWNERS,
+          storage=st.sampled_from(['healthy', 'the reservation cannot be written']), again=_WIRE)
+    def a_send_is_refused_by_a_closed_socket_and_the_request_asked_again_after_a_restart(
+            self, kind, path, quantity, owner, storage, again):
+        """The claim was written durably, so the next process finds it and
+        sends nothing either - also where the reservation had been held in
+        memory and is gone with the process that held it."""
+        intent = self._refused_by_a_closed_socket(kind, path, quantity, owner, storage)
+        self._restart()
+        sends = len(self.broker.sends)
+        self._again(intent, again, 'healthy')
+        assert len(self.broker.sends) == sends, f'{intent} was sent by the process after the one that refused it'
+        _SEEN['a request whose send a closed socket refused was asked again after a restart'] += 1
+        return intent
+
     @rule(intent=requests, wire=_WIRE)
     def another_request_is_made_under_a_used_id(self, intent, wire):
         before = self.station.claims(intent)
@@ -1338,6 +1426,47 @@ def test_no_request_is_sent_twice_or_unrecorded_through_restarts_and_journal_out
     run_state_machine_as_test(IntentMachine, settings=_INTENT_SETTINGS)
     thin = {situation: _SEEN[situation] for situation in _EVERY_SITUATION if _SEEN[situation] < 3}
     assert not thin, f'situations the generated histories barely reached: {thin}'
+
+
+# -- a send refused by a closed socket, stated by itself -------------------------
+# The machine above meets this among everything else; here it is the whole
+# history, for ALL requests: nothing on the wire, nothing reserved, the
+# caller told so where the door can say it, and the id never sent - asked
+# again by the process that refused it and by every process after it.
+
+@settings(max_examples=40, deadline=None, derandomize=True, database=None, suppress_health_check=_EVERY_CHECK_OFF)
+@given(kind=st.sampled_from(['exit-long', 'exit-short', 'open']), path=_PATHS, quantity=st.integers(1, 3000),
+       storage=st.sampled_from(['healthy', 'the reservation cannot be written']),
+       asked_before_the_restart=st.booleans(), restarts=st.integers(0, 2), again=_WIRE)
+def test_a_send_refused_by_a_closed_socket_is_neither_reserved_nor_counted_and_its_id_is_never_sent(
+        kind, path, quantity, storage, asked_before_the_restart, restarts, again):
+    if kind == 'open':
+        path, storage = ('expressive' if path == 'standalone' else path), 'healthy'
+    request = _Request(kind, path, quantity, 'orb_one')
+    with _traders() as (station, broker, run, restart):
+        broker.wire, broker.opening = _CLOSED_SOCKET, request.opens
+        with station.storage(storage):
+            first = run(station.ask('the-request', request))
+        refused, = broker.refused
+        assert (refused.contract.conId, refused.action, refused.quantity) == (
+            request.contract.conId, request.action, quantity)
+        assert not broker.breaches, broker.breaches         # it had been reserved, exactly, when it was handed over
+        assert not first.is_success() and broker.sends == []
+        durable, memory = station.claims('the-request')
+        assert not (durable and durable['orders']) and not (memory and memory['orders'])
+        fell_back = path == 'simple' and storage == 'the reservation cannot be written'
+        assert bool(getattr(first, 'not_submitted', False)) is not fell_back
+        if not request.opens:
+            assert run(station.reserved(request.contract, request.action)) == 0
+        assert run(station.trader.list_order_reservations()) == []
+
+        broker.wire = again
+        retries = [run(station.ask('the-request', request))] if asked_before_the_restart else []
+        for _ in range(restarts):
+            station = restart()
+            retries.append(run(station.ask('the-request', request)))
+        assert broker.sends == [] and len(broker.refused) == 1, 'the request was handed to the wire again'
+        assert not any(retry.is_success() for retry in retries), 'the same intent was granted again'
 
 
 # ===========================================================================
