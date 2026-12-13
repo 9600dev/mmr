@@ -497,9 +497,13 @@ def test_a_record_that_cannot_be_evaluated_is_named_once_even_without_a_price():
 
 
 def test_a_position_tracked_under_a_key_that_is_not_text_is_named_not_raised():
-    """A key written by hand (a conId as a number): no quote row can name it, so it
-    has no price - and saying so does not raise (the names are joined as text)."""
-    engine = _engine_holding({265598: _record(), 'BHP': _record()}, {'data': [{'symbol': 'BHP', 'last': 50.1}]})
+    """A key that is not text (a conId as a number: written by hand, or given to
+    ``track_position``, which stores it). A quote row names a symbol in text or it
+    names nothing - a row whose symbol is that NUMBER prices nothing either - so
+    the position has no price, and saying so does not raise (the names are joined
+    as text)."""
+    engine = _engine_holding({265598: _record(), 'BHP': _record()},
+                             {'data': [{'symbol': 265598, 'last': 48.0}, {'symbol': 'BHP', 'last': 50.1}]})
     (alert,) = check(engine)
     assert alert.startswith(NO_PRICE_LINE + '265598 — ')
 
@@ -671,6 +675,28 @@ def test_the_failure_alert_names_positions_whatever_their_keys_are():
     loop.engine.TradingLoop._check_tracked_positions = classmethod(broken)
     (message,) = loop.pass_().inject
     assert 'SKIPPED for BHP, 265598 this cycle' in message
+
+
+@pytest.mark.parametrize('empties_the_watchlist', [False, True],
+                         ids=['the only position is tracked under an empty name',
+                              'the watchlist is emptied while the check runs'])
+def test_the_failure_alert_says_every_tracked_position_when_it_has_no_name_to_give(empties_the_watchlist):
+    """The two ways the names of the watchlist join to nothing when a check fails:
+    the one position is tracked under "" (``track_position`` stores that like any
+    other symbol), or the watchlist is empty by the time the hook reads it. The
+    alert then says "every tracked position" where the names would stand - not
+    "SKIPPED for  this cycle", which names nothing and reads as a typing error."""
+    loop = Loop([('BHP' if empties_the_watchlist else '', 'LONG', 50.00, 350, -1.5, 2.0)], {'data': []})
+
+    async def broken(cls):
+        if empties_the_watchlist:
+            cls._state['tracked_positions'].clear()
+        raise RuntimeError('boom')
+
+    loop.engine.TradingLoop._check_tracked_positions = classmethod(broken)
+    alert = (f'{FAILED_LINE}(RuntimeError: boom) — stop-loss/target checks were SKIPPED for every tracked position '
+             'this cycle. Verify prices manually.')
+    assert loop.pass_().inject == [message_of([alert])]
 
 
 @pytest.mark.parametrize('stop', [asyncio.CancelledError(), _Stop()], ids=['cancelled', 'a BaseException'])

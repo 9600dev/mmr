@@ -734,6 +734,36 @@ def test_a_stored_stop_of_zero_is_not_on_that_list():
     assert check(engine) == the_check_as_it_was({'BHP': record}, batch) == [_stop('49.99', '-0.02', threshold='0')]
 
 
+def test_a_row_with_an_empty_symbol_is_not_on_that_list_either():
+    """``track_position("", ...)`` is stored like any other call, so a position can
+    be on the watchlist under an empty name - and a row can carry an empty symbol.
+    Such a row is a quote that does not say what it quotes: it priced nothing in
+    the old check and prices nothing now. The position is named (by the nothing
+    it is tracked under) and is not judged on that row's 48.00 - word for word as
+    before."""
+    batch = {'data': [{'symbol': '', 'last': 48.0}]}
+    engine = load_loop_engine(helpers=Quotes(batch))
+    asyncio.run(engine.track_position('', 'LONG', 50.0, 350, -1.5, 2.0))
+    assert engine.TradingLoop._state['tracked_positions'] == {'': LONG}
+    assert check(engine) == the_check_as_it_was({'': LONG}, batch) == [BLIND.replace('BHP', '')]
+
+
+def test_one_more_difference_needs_a_watchlist_key_that_is_not_text():
+    """Not among the cases above, which all track BHP: a position tracked under the
+    NUMBER 265598 (``track_position`` stores what it is given for a symbol) and a
+    row that names its symbol with that number. The old check judged the position
+    on that row. A row names a symbol in text or it names nothing, so now the
+    position is named as unpriced. No quote command prints such a row - the CLI's
+    JSON carries a symbol as text - and none can be started for a number at all
+    (an argv is text), so through the real helper nothing changed: a position
+    tracked under a number was never priced."""
+    batch = {'data': [{'symbol': 265598, 'last': 48.0}]}
+    assert _was({265598: LONG}, batch) == [_stop('48.00', '-4.00').replace('BHP', '265598')]
+    engine = load_loop_engine(helpers=Quotes(batch))
+    asyncio.run(engine.track_position(265598, 'LONG', 50.0, 350, -1.5, 2.0))
+    assert check(engine) == [BLIND.replace('BHP', '265598')]
+
+
 # =========================================================================== 4. a track_position call and an order in one block
 
 async def _the_cell(code, names):
