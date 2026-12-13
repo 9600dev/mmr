@@ -18,11 +18,12 @@ tickers, venues, types and conIds are parts of one another. The SDK's listing
 predicate never looks at the symbol, so on the order path the catalogue's
 ticker comparison is the only thing between a mistyped ticker and an order for
 its neighbour. (The one place where a whole value is NOT compared - a text with
-a dot - is the defect the two NEW-WP-27 xfails name.)
+a dot and no exchange - is the two defects the NEW-WP-27 xfails name.)
 
 However LONG the part is - shown for tickers of up to SIXTEEN characters, the
-longest any test here stores (the LONG TICKERS section; the pool the generated
-catalogues draw from stops at seven), and for conIds of up to ten digits, as
+longest any test here stores, without a dot (the LONG TICKERS section) and
+with one (``DOTTED_TICKERS``); the pool the generated catalogues draw from
+stops at seven and holds no dot - and for conIds of up to ten digits, as
 many as a conId can have; a lookup that changes its mind only for a longer
 ticker is not told apart - and whether or not it is a word: `BRK` is the first
 word of `BRK B` and not that share, `GOOG` is four of GOOGL's five characters
@@ -39,6 +40,31 @@ Systems, and `BA` - the text before its dot - is Boeing, as `BRK` is not
 `BRK B`. The dotted tickers have examples of their own, which ask them with
 their exchange stated and their dot-free parts bare (the generated catalogues
 ask every name bare and hold none).
+That is shown for a ticker with a dot of these sizes, and of no other:
+  - named ones: `BA.`, `BT.A`, `RCI.B`, and - longer on one count each -
+    `MAERSK.B` (six characters before the dot), `ALIV.SDB` (three after it) and
+    `BCE.PR.A` (two dots; `BCE.PR`, the text before its LAST dot, is not it
+    either);
+  - constructed ones (``DOTTED_TICKERS``) of up to sixteen characters: every
+    number of characters before the dot from one to fifteen, every number
+    after it from none to fourteen, two dots, and three;
+  - generated ones (``dotted_tickers``) of seven shapes, none longer than
+    sixteen characters and none with more than two dots.
+And for the text before a dot typed in these ways: bare; and WITH the dotted
+ticker's own exchange - at the accessor, at trader_service, through the SDK
+and the order RPC, in dispatched commands and beside a held position (`buy BA
+--exchange LSE` beside a stored or a held `BA.` is not an order for BAE
+Systems); and, for the named ones, through the SDK also with that exchange
+and the dotted ticker's currency, and with its currency alone.
+NOT shown: a ticker with a dot of more than sixteen characters, or with four
+dots; one that also holds a space or another mark; one that is not a stock.
+On the order path and for the SDK's memory of held positions the constructed
+tickers are typed by every piece their dots cut them into and every beginning
+and end, not by every inner part (the accessor, ``Universe.find_symbol`` and
+`universe remove` are asked every part). And the rule itself is stated for a
+dotted ticker - or a part of one that holds a dot - asked of the catalogue
+WITH an exchange: asked bare, a text with a dot is `TICKER.EXCHANGE`, pinned
+as today's behaviour, and the two NEW-WP-27 defects.
 
 An exchange names a row's route or its listing venue, never a venue the row is
 merely VALID on: Apple, routed through SMART and listed on NASDAQ, is not
