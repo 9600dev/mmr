@@ -1146,6 +1146,7 @@ def _is_closed_by_its_number(held, holdings):
 # ties broken by ticker, or a P&L that is not known counted as zero - numbered them exactly as the table did
 # and passed every test. Where the key does not decide, the two part: the table shows such rows as they were
 # reported, and `close 1` sold the 11 AMD where row 1 showed the SHOP short.
+# (As they were reported in a book of up to sixteen positions; how a bigger one is shown is the twenty below.)
 #
 # That is no corner. trader_service reports NaN as the day's P&L of a position its P&L feed has not answered
 # for - of every position, after a connect - and 0.0 for one that has not moved. And the `positions` table is
