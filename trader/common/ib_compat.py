@@ -375,6 +375,88 @@ def new_stop_limit_order(action: str, totalQuantity: Any, lmtPrice: Any, stopPri
 
 
 # ---------------------------------------------------------------------------
+# Handing an order to ib_async.
+# ---------------------------------------------------------------------------
+
+class OrderNotSent(ConnectionError):
+    """ib_async refused to send an order because its socket was not connected:
+    nothing left this process for that hand-over (``place_order_checked``).
+
+    A ``ConnectionError`` still, for every reader that only asks whether the
+    link failed. Its text is ib_async's own (``Not connected``), and nothing
+    may take the proof from that text: a plain ``ConnectionError`` carries the
+    same words and proves nothing.
+    """
+
+
+def _refused_before_the_send(ib: Any, order: Any) -> bool:
+    """Do the client and the session say that the ``ConnectionError``
+    ``IB.placeOrder`` has just raised came from BEFORE anything was sent?
+
+    Two facts, and both are needed. The client reports not connected: its
+    send (``Client.sendProto``) checks exactly that, first, and raises before
+    the frame is queued - as does the id allocation that precedes it for an
+    order with no id. And the session holds no Trade under the order's key:
+    ``IB.placeOrder`` records the Trade only after the client's send has
+    returned, so a Trade under that key means the raise came from something
+    later than the send, or that this id has been handed over before and is at
+    the gateway.
+
+    The second fact is the session's, and a session forgets: ib_async wipes
+    its Trades when the teardown of a closed socket completes (inside the
+    teardown's own event handlers they are still on record). So what is
+    proved is that nothing was written for THIS hand-over. That is "the order
+    was not sent" for an order whose id is handed over once - which is every
+    order the placement chokepoint places: each order object is given an id
+    of its own when it is reserved, and none is handed over twice.
+
+    Whatever cannot be read is no proof: False.
+    """
+    try:
+        if ib.client.isConnected() is not False:
+            return False
+        wrapper = ib.wrapper
+        key = wrapper.orderKey(wrapper.clientId, order.orderId, order.permId)
+        return wrapper.trades.get(key) is None
+    except Exception:
+        return False
+
+
+def place_order_checked(ib: Any, contract: Any, order: Any, place: Any) -> Any:
+    """Hand ``order`` to ib_async and return the Trade made for it.
+
+    ``place`` is the hand-over itself: ``ib.placeOrder``, bound, passed in by
+    its one holder (``IBAIORx.subscribe_place_order``). It is an argument, not
+    looked up here, so that this module holds no way of its own to the broker:
+    the call that sends an order stays in the one place the suite pins it to
+    (tests/test_single_broker_path.py).
+
+    Every failure of the hand-over leaves as it was raised, except one, which
+    is a proof and is told apart by TYPE: ``IB.placeOrder`` raised ib_async's
+    own ``ConnectionError`` while the client reports not connected and the
+    session recorded no Trade under the order's key. ib_async 3.1 checks the
+    socket in ``Client.sendProto`` before the frame is queued, and records the
+    Trade only after ``client.placeOrder`` has returned (both pinned against
+    the library in tests/test_ib_async3_port.py), so in that state no frame
+    was written by this hand-over: ``OrderNotSent``.
+
+    Anything else says nothing about what reached the gateway and is re-raised
+    unchanged, to be filed as it always was (the outcome is not known): a
+    ``ConnectionError`` while the client reports connected or cannot say, one
+    raised with a Trade on record, any other exception - and a SUBCLASS of
+    ``ConnectionError`` (a reset, a broken pipe). The library raises the plain
+    type before it sends; an operating-system error is raised by a write, and
+    a write is not "before the frame was queued".
+    """
+    try:
+        return place(contract, order)
+    except ConnectionError as refused:
+        if type(refused) is ConnectionError and _refused_before_the_send(ib, order):
+            raise OrderNotSent(str(refused)) from refused
+        raise
+
+
+# ---------------------------------------------------------------------------
 # Routing.
 # ---------------------------------------------------------------------------
 

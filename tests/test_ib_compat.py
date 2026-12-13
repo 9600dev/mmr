@@ -17,10 +17,10 @@ from ib_async import IB, AccountValue, Contract, IBDefaults, Order, OrderStatus,
 
 from trader.common import ib_compat
 from trader.common.ib_compat import (
-    DEFAULT_TIF, IB_DEFAULTS, UNSET_DOUBLE, account_money, ensure_tif, forget_unanswered,
+    DEFAULT_TIF, IB_DEFAULTS, UNSET_DOUBLE, OrderNotSent, account_money, ensure_tif, forget_unanswered,
     is_inventory_listing_route, is_unset, new_ib,
     new_limit_order, new_market_order, new_order, new_stop_limit_order, new_stop_order, new_ticker,
-    num, num_or_none, plain, reported, set_order_number,
+    num, num_or_none, place_order_checked, plain, reported, set_order_number,
 )
 from trader.trading.order_structure import rejection_for_order
 
@@ -545,6 +545,224 @@ class TestSetOrderNumber:
         set_order_number(order, 'lmtPrice', 10.25)
         proto = createOrderProto(order)
         assert (proto.totalQuantity, proto.lmtPrice) == ('7', 10.25)
+
+
+# ---------------------------------------------------------------------------
+# Handing an order to ib_async
+# ---------------------------------------------------------------------------
+#
+# place_order_checked turns ONE failure of the hand-over into OrderNotSent: the
+# library's own ConnectionError, on a client that reports not connected, with
+# no Trade on record under the order's key. That is a proof that no frame was
+# written for the order, and the placement chokepoint releases the order's
+# reservation on it - so every other cell of the table below must leave as it
+# was raised. (That ib_async really behaves as the proof assumes is pinned
+# against the library in tests/test_ib_async3_port.py.)
+
+_CLIENT, _ORDER_ID, _PERM_ID = 7, 41, 900_041
+
+
+class _Session:
+    """What place_order_checked reads of an ``IB``: whether the client is
+    connected, and the Trades the session has on record, under ib_async's own
+    key rule."""
+
+    def __init__(self, connected, recorded=(), client_id=_CLIENT):
+        self.client = _Client(connected)
+        self.wrapper = _Wrapper(client_id, recorded)
+
+
+class _Client:
+    def __init__(self, connected):
+        self._connected = connected
+
+    def isConnected(self):
+        if isinstance(self._connected, BaseException):
+            raise self._connected
+        return self._connected
+
+
+class _Wrapper:
+    def __init__(self, client_id, recorded):
+        self.clientId = client_id
+        self.trades = {key: f'the Trade under {key}' for key in recorded}
+
+    def orderKey(self, client_id, order_id, perm_id):      # ib_async's Wrapper.orderKey, word for word
+        return perm_id if order_id <= 0 else (client_id, order_id)
+
+
+def _an_order(order_id=_ORDER_ID, perm_id=0):
+    return new_market_order('SELL', 25, orderId=order_id, permId=perm_id, account='DU_FAKE', tif='DAY')
+
+
+def _handed(session, order, outcome, contract='the contract'):
+    """Hand ``order`` over to a ``place`` that returns or raises ``outcome``;
+    returns (what came back or was raised, how ``place`` was called)."""
+    calls = []
+
+    def place(*args, **kwargs):
+        calls.append((args, kwargs))
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    try:
+        return place_order_checked(session, contract, order, place), calls
+    except BaseException as raised:      # noqa: BLE001 - the table reads whatever leaves
+        return raised, calls
+
+
+# What a hand-over can raise. The first two are the library's own: a plain
+# ConnectionError (its text is not what makes it the proof). The rest are not.
+_LIBRARY_REFUSALS = [ConnectionError('Not connected'), ConnectionError('')]
+_OTHER_FAILURES = [
+    ConnectionResetError(54, 'Connection reset by peer'), BrokenPipeError(32, 'Broken pipe'),
+    ConnectionAbortedError('aborted'), ConnectionRefusedError('refused'),
+    OSError('the network is unreachable'), TimeoutError('no receipt'), RuntimeError('Not connected'),
+    ValueError('server version 178 has no field for includeEarly'), KeyError('Not connected'),
+    asyncio.CancelledError(),
+]
+_CONNECTED = [False, True, None, 0, '', 'no', object()]
+_RECORDED = [False, True]
+
+
+class TestPlaceOrderChecked:
+    @pytest.mark.parametrize('recorded', _RECORDED)
+    @pytest.mark.parametrize('connected', _CONNECTED, ids=repr)
+    def test_a_hand_over_that_returns_is_passed_on_untouched(self, connected, recorded):
+        trade = object()
+        order = _an_order()
+        session = _Session(connected, [(_CLIENT, _ORDER_ID)] if recorded else [])
+        came_back, calls = _handed(session, order, trade, contract='AAPL')
+        assert came_back is trade
+        assert calls == [(('AAPL', order), {})], 'the hand-over is made once, with the contract and the order'
+
+    @pytest.mark.parametrize('recorded', _RECORDED)
+    @pytest.mark.parametrize('connected', _CONNECTED, ids=repr)
+    @pytest.mark.parametrize('failure', _LIBRARY_REFUSALS + _OTHER_FAILURES, ids=lambda e: type(e).__name__)
+    def test_the_whole_table_has_one_cell_that_is_not_sent(self, failure, connected, recorded):
+        """(what the hand-over raised) x (what the client says) x (a Trade on
+        record or not): OrderNotSent exactly where the library's own
+        ConnectionError met a client that says False and no Trade - and in
+        every other cell the SAME exception object that was raised."""
+        order = _an_order()
+        session = _Session(connected, [(_CLIENT, _ORDER_ID)] if recorded else [])
+        raised, calls = _handed(session, order, failure)
+        proof = type(failure) is ConnectionError and connected is False and not recorded
+        assert len(calls) == 1
+        if proof:
+            assert type(raised) is OrderNotSent
+            assert raised.__cause__ is failure, 'the library error it was read from stays attached'
+            assert str(raised) == str(failure)
+        else:
+            assert raised is failure, f'{type(failure).__name__} left as {type(raised).__name__}'
+
+    def test_the_one_cell_is_reached_by_exactly_two_of_the_168(self):
+        """The table above is not vacuous: the proof is in it, twice (the two
+        texts of the library's refusal), and nowhere else."""
+        cells = [(failure, connected, recorded) for failure in _LIBRARY_REFUSALS + _OTHER_FAILURES
+                 for connected in _CONNECTED for recorded in _RECORDED]
+        proofs = [cell for cell in cells
+                  if type(_handed(_Session(cell[1], [(_CLIENT, _ORDER_ID)] if cell[2] else []),
+                                  _an_order(), cell[0])[0]) is OrderNotSent]
+        assert len(cells) == 168 and len(proofs) == 2
+        assert {(type(failure), connected, recorded) for failure, connected, recorded in proofs} == {
+            (ConnectionError, False, False)}
+
+    def test_it_is_still_a_connection_error_and_says_what_the_library_said(self):
+        raised, _ = _handed(_Session(False), _an_order(), ConnectionError('Not connected'))
+        assert isinstance(raised, ConnectionError) and issubclass(OrderNotSent, ConnectionError)
+        assert str(raised) == 'Not connected'
+
+    def test_the_proof_is_not_taken_from_the_words(self):
+        # the library's words on a client that says it is connected: no proof ...
+        words = ConnectionError('Not connected')
+        assert _handed(_Session(True), _an_order(), words)[0] is words
+        # ... and other words on a client that says it is not: the proof all the same
+        raised, _ = _handed(_Session(False), _an_order(), ConnectionError('the socket is gone'))
+        assert type(raised) is OrderNotSent and str(raised) == 'the socket is gone'
+
+    @pytest.mark.parametrize('order_id, perm_id, recorded, proof', [
+        # an order with an id of its own is looked up under (this client, its id) ...
+        (_ORDER_ID, 0, [], True),
+        (_ORDER_ID, 0, [(_CLIENT, _ORDER_ID)], False),
+        (_ORDER_ID, _PERM_ID, [(_CLIENT, _ORDER_ID)], False),
+        # ... so a Trade of another client, of another order, or under the permanent id is not it
+        (_ORDER_ID, 0, [(_CLIENT + 1, _ORDER_ID)], True),
+        (_ORDER_ID, 0, [(_CLIENT, _ORDER_ID + 1)], True),
+        (_ORDER_ID, _PERM_ID, [_PERM_ID], True),
+        (_ORDER_ID, 0, [None], True),
+        (_ORDER_ID, 0, [(None, _ORDER_ID)], True),
+        (_ORDER_ID, 0, [(_CLIENT, None)], True),
+        # an order with no id of its own is known by its permanent id alone
+        (0, _PERM_ID, [], True),
+        (0, _PERM_ID, [_PERM_ID], False),
+        (0, _PERM_ID, [(_CLIENT, 0)], True),
+        (0, 0, [], True),
+        (0, 0, [0], False),
+        (-1, _PERM_ID, [_PERM_ID], False),
+    ])
+    def test_the_trade_is_looked_up_under_the_key_ib_async_records_it_under(
+            self, order_id, perm_id, recorded, proof):
+        """wrapper.orderKey(the session's client id, the order's id, its
+        permanent id) - the key IB.placeOrder itself uses. A Trade on record
+        there means the order is at the broker already (a modification) or
+        that the raise came after the send: never 'not sent'."""
+        refusal = ConnectionError('Not connected')
+        raised, _ = _handed(_Session(False, recorded), _an_order(order_id, perm_id), refusal)
+        assert (type(raised) is OrderNotSent) is proof
+        assert proof or raised is refusal
+
+    def test_the_client_id_of_the_key_is_the_sessions_own(self):
+        refusal = ConnectionError('Not connected')
+        other_session = _Session(False, [(_CLIENT, _ORDER_ID)], client_id=_CLIENT + 1)
+        assert type(_handed(other_session, _an_order(), refusal)[0]) is OrderNotSent
+        same_session = _Session(False, [(_CLIENT + 1, _ORDER_ID)], client_id=_CLIENT + 1)
+        assert _handed(same_session, _an_order(), refusal)[0] is refusal
+
+    @pytest.mark.parametrize('broken', [
+        'no client', 'isConnected raises', 'no wrapper', 'orderKey raises', 'trades is not a mapping',
+        'an order with no id', 'an order with no permanent id', 'an order id that is not a number',
+    ])
+    def test_what_cannot_be_read_is_no_proof(self, broken):
+        """The proof needs both facts read. A session or an order that cannot
+        answer leaves the library's error as it was raised: the caller files
+        that as it always did (the outcome is not known)."""
+        from types import SimpleNamespace
+        session, order = _Session(False), _an_order()
+        if broken == 'no client':
+            del session.client
+        elif broken == 'isConnected raises':
+            session = _Session(RuntimeError('the client is being torn down'))
+        elif broken == 'no wrapper':
+            del session.wrapper
+        elif broken == 'orderKey raises':
+            session.wrapper.orderKey = lambda *args: (_ for _ in ()).throw(TypeError('not a key'))
+        elif broken == 'trades is not a mapping':
+            session.wrapper.trades = None
+        elif broken == 'an order with no id':
+            order = SimpleNamespace(permId=0)
+        elif broken == 'an order with no permanent id':
+            order = SimpleNamespace(orderId=_ORDER_ID)
+        else:
+            order = SimpleNamespace(orderId=None, permId=0)
+        refusal = ConnectionError('Not connected')
+        assert _handed(session, order, refusal)[0] is refusal
+
+    def test_a_trade_on_record_that_is_falsy_is_still_on_record(self):
+        """Only the absence of an entry is "no Trade". (ib_async never stores
+        a falsy Trade; a session double might.)"""
+        session = _Session(False)
+        session.wrapper.trades[(_CLIENT, _ORDER_ID)] = 0
+        refusal = ConnectionError('Not connected')
+        assert _handed(session, _an_order(), refusal)[0] is refusal
+
+    def test_a_fake_session_made_of_mocks_proves_nothing(self):
+        """A MagicMock answers every question with another MagicMock: 'not
+        connected' has to be the boolean False, not something falsy-looking."""
+        from unittest.mock import MagicMock
+        refusal = ConnectionError('Not connected')
+        assert _handed(MagicMock(), _an_order(), refusal)[0] is refusal
 
 
 # ---------------------------------------------------------------------------

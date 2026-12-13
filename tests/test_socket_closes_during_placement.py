@@ -20,8 +20,14 @@ frames on the wire. Three statements of the form "for ALL instants":
 
 * at most one order is sent for one intent, however often it is retried;
 * an answer that says "nothing was sent" is true;
-* a later exit is not deferred behind a send that never left the process -
-  which today's contract does not promise (UNSURE-02, owner decision 21).
+* a later exit is not deferred behind a send that never left the process.
+
+The third was not promised until 2026-12-13 (the register's UNSURE-02): a
+send ib_async refused on a closed socket was answered UNKNOWN and kept its
+reservation until an operator settled it. The owner's decision 17b - "a
+synchronous Not-connected from the send proves nothing left the process" -
+made it a statement like the other two: such a send is answered "not sent",
+its reservation is released, and the next exit of the same shares goes out.
 """
 import asyncio
 
@@ -139,57 +145,50 @@ def _closer(world, how):
 
 @pytest.mark.parametrize('how', CLOSERS)
 @pytest.mark.parametrize('contract, action, quantity', EXITS)
-def test_UNSURE_02_an_exit_cut_between_reservation_and_send_holds_its_shares_until_an_operator_settles(
+def test_UNSURE_02_an_exit_cut_between_reservation_and_send_is_told_it_was_not_sent_and_holds_no_shares(
         world, contract, action, quantity, how):
-    """Today's documented contract, pinned by name (docs/STRATEGY_EXECUTION_
-    CONTRACT.md, 'Operator release of a deferred state'): an unconfirmed send
-    keeps its capacity, and a claim older than the current session's replay is
-    never released by absence. A send cut by the reconnect always predates the
-    next replay - so the next exit of those shares waits for an operator,
-    although no frame ever left the process."""
+    """The owner's decision 17b (2026-12-13): "a synchronous Not-connected
+    from the send proves nothing left the process". ib_async refuses a send
+    on a closed socket before the frame is queued and before it records the
+    Trade, so the exit that met one is answered as what it is - not sent -
+    and leaves nothing reserved.
+
+    Until then this test pinned the contract of that day by name (UNSURE-02):
+    the answer was UNKNOWN, the reservation stayed, and because a claim older
+    than the next session's replay is never released by absence, the next
+    exit of those shares was DEFERRED until an operator ran `mmr reservations
+    settle` - although no frame had ever left the process."""
     cut = _cut_after_the_reservation(world, contract, action, quantity, 'exit-cut', _closer(world, how))
 
     assert not cut.is_success()
-    assert 'UNKNOWN' in cut.error and 'did not return a receipt: Not connected' in cut.error
-    status, order_ids = _journal(world, 'exit-cut')
-    assert status == 'UNKNOWN' and len(order_ids) == 1
+    assert cut.not_submitted is True
+    assert 'UNKNOWN' not in cut.error and 'DEFERRED' not in cut.error
+    assert _journal(world, 'exit-cut') == ('REJECTED', [])
     assert _sent(world) == [], 'nothing left the process'
     assert world.ib.trades() == []                          # ib_async records a Trade only after its send
 
     world.reconnected()
     assert world.set_up()
-    assert _reserved(world, contract, action) == quantity
-    # the same intent is never sent twice, and a new one for the same shares is deferred
-    assert not _exit(world, contract, action, quantity, 'exit-cut').is_success()
-    world.advance(300)                                      # well past the phantom rule's 30 s grace
+    assert _reserved(world, contract, action) == 0.0, 'a send that never left still holds its shares'
+    # the same intent replays its refusal and is never sent ...
+    again = _exit(world, contract, action, quantity, 'exit-cut')
+    assert not again.is_success() and again.error == cut.error, 'a REJECTED intent replays its refusal'
+    assert _journal(world, 'exit-cut') == ('REJECTED', []) and _sent(world) == []
+    # ... and a new exit of the same shares goes out, once, on the live connection
     later = _exit(world, contract, action, quantity, 'exit-next-bar')
-    assert not later.is_success() and later.error.startswith('DEFERRED:')
-    assert later.not_submitted is True
-    assert f'exit-cut/{CLIENT_ID}/{order_ids[0]}' in later.error and 'mmr reservations' in later.error
-    assert _sent(world) == []
-
-    # the documented way out
-    settled = world.run(world.trader.settle_order_reservation(
-        'exit-cut', CLIENT_ID, order_ids[0], 'the send raised Not connected: nothing reached IB'))
-    assert settled['settled'] is True
-    after = _exit(world, contract, action, quantity, 'exit-after-settle')
-    assert after.is_success()
+    assert later.is_success(), later.error
     assert [connection for connection, _ in _sent(world)] == [1], 'exactly one order, on the live connection'
+    assert len(_sent(world, 'exit-next-bar')) == 1 and _sent(world, 'exit-cut') == []
+    # No settlement was needed: the cut send is on nobody's list.
+    assert [row['intent_id'] for row in world.run(world.trader.list_order_reservations())] == ['exit-next-bar']
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'decision needed: 21 (UNSURE-02) - ib_async 3 sends before it records the Trade, so a synchronous '
-    '"Not connected" from placeOrder proves nothing left the process; today the answer is UNKNOWN and '
-    'never says so.'))
 def test_an_exit_whose_send_was_refused_by_a_closed_socket_is_told_nothing_was_sent(world):
     cut = _cut_after_the_reservation(world, AAPL, 'SELL', 100, 'exit-cut', world.drop)
     assert _sent(world) == []
     assert cut.not_submitted is True
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'decision needed: 21 (UNSURE-02) - after a routine reconnect the next exit of the same shares is '
-    'DEFERRED behind a send that never left the process, until an operator runs `mmr reservations settle`.'))
 def test_after_the_reconnect_the_next_exit_is_not_deferred_behind_a_send_that_never_left(world):
     _cut_after_the_reservation(world, BHP, 'BUY', 40, 'exit-cut', world.drop)
     world.reconnected()
@@ -345,7 +344,9 @@ def test_a_placement_held_across_a_whole_reconnect_sends_one_order_on_the_new_co
 
 @pytest.mark.parametrize('where, reply, journal', [
     ('before an order id is allocated', 'refused, nothing sent', ('REJECTED', 0)),
-    ('between the reservation and the send', 'UNKNOWN', ('UNKNOWN', 1)),
+    # Until decision 17b this cell read ('UNKNOWN', ('UNKNOWN', 1)): the send met the closed socket
+    # with its order reserved, and the reservation stayed.
+    ('between the reservation and the send', 'refused, nothing sent', ('REJECTED', 0)),
 ])
 def test_a_placement_that_goes_on_while_the_socket_is_still_down_sends_nothing(world, where, reply, journal):
     trader = world.trader
@@ -363,9 +364,9 @@ def test_a_placement_that_goes_on_while_the_socket_is_still_down_sends_nothing(w
 
     assert not result.is_success()
     if reply == 'refused, nothing sent':
-        assert result.not_submitted is True, 'no order id was allocated: this answer can say so'
-    # (What the answer to the CUT send should say about itself is the strict
-    # expected failure above, decision 21: nothing is pinned about it here.)
+        # No order id was allocated, or ib_async refused the send and the
+        # reservation was given back: either way this answer can say so.
+        assert result.not_submitted is True, 'nothing was sent, and the answer does not say so'
     assert ('UNKNOWN' in result.error) is (reply == 'UNKNOWN')
     status, order_ids = _journal(world, 'exit-held')
     assert (status, len(order_ids)) == journal

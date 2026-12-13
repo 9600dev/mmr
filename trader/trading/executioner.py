@@ -11,8 +11,8 @@ from reactivex.disposable import Disposable
 from reactivex.subject import Subject
 from trader.common.exceptions import trader_exception, TraderException
 from trader.common.ib_compat import (
-    DEFAULT_TIF, ensure_tif, is_inventory_listing_route, new_limit_order, new_market_order, new_ticker,
-    num, num_or_none, reported, set_order_number,
+    DEFAULT_TIF, OrderNotSent, ensure_tif, is_inventory_listing_route, new_limit_order, new_market_order,
+    new_ticker, num, num_or_none, reported, set_order_number,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging
 from trader.data.event_store import EventStore, EventType, TradingEvent
@@ -96,6 +96,38 @@ class WorkingOrdersUnreadableError(RuntimeError):
     under-count; "unreadable" is a different fact and callers must treat it
     as unevaluable: an open is refused, a reduction is deferred.
     """
+
+
+class OrderNotSentRefusal(RuntimeError):
+    """The placement chokepoint's answer for an order that provably was not
+    sent: ib_async refused the hand-over on a socket that was not connected
+    (``ib_compat.OrderNotSent``) and the order's reservation has been released.
+
+    It has a type of its own because its text carries none of the words a
+    failure of the chokepoint is filed by, and three readers on the server
+    file one by the word UNKNOWN. They tell this refusal apart by its type,
+    never by its wording:
+
+    * ``Trader._place_standalone_order`` re-places the exits coordination
+      cancelled unless the failure reads UNKNOWN. This one does not read
+      UNKNOWN, and nothing may be placed on a link that has just refused a
+      send: it reports them, as it does for an UNKNOWN.
+    * ``Trader._place_expressive_order`` answers "rejected; entry rolled
+      back" for a protective leg whose failure does not read UNKNOWN. For a
+      leg cut AFTER its entry was handed over that would be false: the entry
+      may be at the gateway, and no cancel can be sent for it.
+    * the two flip paths label an opening half UNKNOWN by that word, and
+      REJECTED otherwise - which is what a half that was never sent is.
+    """
+
+
+# The text of OrderNotSentRefusal. Fixed, and free of every word a caller
+# files a reply by (UNKNOWN, DEFERRED, PARTIAL, 'reject', 'refus', 'timeout',
+# 'timed out', 'connection', 'risk gate', 'margin', 'leverage'): what this
+# attempt was is said by the trader's journal - REJECTED with no order - and
+# by the reply's not_submitted, not by its wording.
+ORDER_NOT_SENT = ('order not sent: the IB socket was not connected when the order was handed to it; '
+                  'nothing left this process and its reservation was released')
 
 
 # What an operator does about an unconfirmed earlier send. Named in the
@@ -617,6 +649,44 @@ class TradeExecutioner():
                 self.trader._submitted_trades = []
             self.trader._submitted_trades.append(trade)
         except Exception as ex:
+            if submission_started and isinstance(ex, OrderNotSent):
+                # A PROOF that nothing left this process for this order: the
+                # hand-over itself raised, on a socket ib_async reports not
+                # connected, with no Trade on record (ib_compat.
+                # place_order_checked; the type is raised nowhere else, and a
+                # plain ConnectionError - a lost receipt, a fake's - is not
+                # it). So this is the one place where a reservation is given
+                # back after the submission began. Without that an order that
+                # was never sent kept its shares spoken for until an operator
+                # settled it: the next exit of the same shares was DEFERRED
+                # behind it after every reconnect that cut a send, and the
+                # executor neither retried its close nor re-placed its stop.
+                #
+                # The release decides the answer. Only once the reservation
+                # is gone is the refusal "not sent" - a text with none of the
+                # words a reply is filed by, under a type the server's own
+                # readers recognise - and the intent then holds no order, so
+                # the journal files it REJECTED and the reply says that
+                # nothing was sent. A reservation that cannot be released
+                # (the journal write failed) stays, and the answer is then
+                # the unconfirmed send it always was: UNKNOWN, below.
+                try:
+                    await self.trader.unreserve_broker_order(order)
+                except Exception as kept:
+                    logging.error(
+                        'order %s %s %s (order id %s) was not sent - the IB socket was not connected - but '
+                        'its reservation could not be released (%s: %s): it stays reserved and the '
+                        'placement is answered as an unconfirmed send',
+                        getattr(order, 'action', '?'), getattr(order, 'totalQuantity', '?'),
+                        getattr(contract, 'symbol', '?'), getattr(order, 'orderId', '?'),
+                        type(kept).__name__, kept)
+                else:
+                    logging.warning(
+                        'order %s %s %s (order id %s) was not sent: the IB socket was not connected when '
+                        'it was handed over. Nothing left this process; its reservation was released',
+                        getattr(order, 'action', '?'), getattr(order, 'totalQuantity', '?'),
+                        getattr(contract, 'symbol', '?'), getattr(order, 'orderId', '?'))
+                    return rx.throw(OrderNotSentRefusal(ORDER_NOT_SENT))
             if 'UNKNOWN:' in str(ex) or 'DEFERRED:' in str(ex):
                 # Coordination verdicts carry their own actionable text (what
                 # reserves the shares, who owns it); wrapping them in the

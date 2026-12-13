@@ -28,7 +28,9 @@ from ib_async import (
 from ib_async.contract import ContractDetails
 from ib_async.order import OrderState
 
-from trader.common.ib_compat import listing_lookup, new_limit_order, new_market_order, new_stop_order
+from trader.common.ib_compat import (
+    OrderNotSent, listing_lookup, new_limit_order, new_market_order, new_stop_order, place_order_checked,
+)
 from trader.data.data_access import PortfolioSummary, SecurityDefinition
 from trader.listeners.ib_history_worker import IBHistoryWorker, bars_to_frame
 from trader.objects import BarSize, WhatToShow
@@ -571,3 +573,207 @@ class TestOrdersCarryATimeInForce:
         from trader.trading.proposal import ExecutionSpec
         assert ExecutionSpec.from_dict({'order_type': 'MARKET'}).tif == 'DAY'
         assert ExecutionSpec(order_type='LIMIT', limit_price=1.0).tif == 'DAY'
+
+
+# ---------------------------------------------------------------------------
+# A send the library refuses on a closed socket: nothing left the process
+# ---------------------------------------------------------------------------
+#
+# ib_compat.place_order_checked reads ONE failure of the hand-over as a proof
+# that no frame was written for the order, and the placement chokepoint gives
+# the order's reservation back on it. The proof rests on two things ib_async
+# 3.1 does, neither of which is MMR's: its client checks the socket BEFORE the
+# frame is queued, and IB.placeOrder records the Trade only AFTER the client's
+# send returned. Both are pinned here on a real IB (tests/ib3_harness.py), so
+# an upgrade that changes either fails here by name - and not as a reservation
+# released for an order that is at the gateway.
+
+def _ready(next_valid_id=40):
+    from ib_async import IB
+
+    from ib3_harness import make_ready
+    ib = IB()
+    ib.frames = make_ready(ib, next_valid_id=next_valid_id)
+    return ib
+
+
+def _this_side_closes(ib):
+    ib.disconnect()
+
+
+def _the_gateway_closes(ib):
+    ib.client.conn.connection_lost(None)
+
+
+_ENDINGS = [pytest.param(_this_side_closes, id='this side closes it'),
+            pytest.param(_the_gateway_closes, id='the gateway closes it')]
+_BHP = Contract(secType='STK', conId=4036818, symbol='BHP', exchange='ASX', currency='AUD')
+
+
+def _exit_order(order_id=41):
+    return new_market_order('SELL', 25, orderId=order_id, account='DU_FAKE', tif='DAY')
+
+
+def _order_frames(ib, since=0):
+    from ib3_harness import order_ids_sent
+    return order_ids_sent(ib.frames[since:])
+
+
+class TestAnOrderRefusedByAClosedSocket:
+    @pytest.mark.parametrize('end', _ENDINGS)
+    def test_a_socket_closed_before_the_hand_over_writes_no_frame_records_no_trade_and_raises(self, end):
+        ib, order = _ready(), _exit_order()
+        end(ib)
+        before = len(ib.frames)
+
+        with pytest.raises(OrderNotSent) as refused:
+            place_order_checked(ib, _BHP, order, ib.placeOrder)
+
+        assert type(refused.value.__cause__) is ConnectionError, 'the library raises the plain type'
+        assert str(refused.value) == 'Not connected'
+        assert ib.frames[before:] == [], 'a frame was written to the socket'
+        assert list(ib.client._msgQ) == [], 'a frame was queued for a later write'
+        assert ib.trades() == [] and ib.openTrades() == [] and ib.wrapper.trades == {}
+        assert ib.client.isConnected() is False
+
+    @pytest.mark.parametrize('end', _ENDINGS)
+    def test_an_order_with_no_id_of_its_own_is_refused_where_it_asks_for_one(self, end):
+        """IB.placeOrder allocates the id first, and a closed client refuses
+        that too - before anything could be sent."""
+        ib, order = _ready(), _exit_order(order_id=0)
+        end(ib)
+        before = len(ib.frames)
+        with pytest.raises(OrderNotSent):
+            place_order_checked(ib, _BHP, order, ib.placeOrder)
+        assert ib.frames[before:] == [] and ib.wrapper.trades == {} and order.orderId == 0
+
+    @pytest.mark.parametrize('end', _ENDINGS)
+    def test_a_socket_closed_after_the_frame_was_written_does_not_raise(self, end):
+        """The other side of the proof: once the frame is written the
+        hand-over has RETURNED, with the Trade on record. Nothing raises for
+        that order afterwards; the session marks it Disconnected, which is a
+        fact about the transport and not about the order."""
+        ib, order = _ready(), _exit_order()
+        before = len(ib.frames)
+
+        trade = place_order_checked(ib, _BHP, order, ib.placeOrder)
+
+        assert _order_frames(ib, before) == [41], 'the order frame was not written'
+        assert ib.trades() == [trade] and trade.order is order
+        end(ib)
+        assert trade.orderStatus.status == OrderStatus.Disconnected
+
+    def test_the_trade_is_on_record_under_the_key_the_proof_looks_under(self):
+        ib, order = _ready(), _exit_order()
+        trade = place_order_checked(ib, _BHP, order, ib.placeOrder)
+        wrapper = ib.wrapper
+        assert wrapper.trades[wrapper.orderKey(wrapper.clientId, order.orderId, order.permId)] is trade
+        assert (order.clientId, wrapper.clientId) == (7, 7)
+
+    @pytest.mark.parametrize('end', _ENDINGS)
+    def test_inside_the_teardown_a_refused_resend_of_a_live_order_is_not_the_proof(self, end):
+        """The Trade clause of the proof, on the real library. While a closed
+        socket is being torn down the client already reports not connected and
+        the session still has its Trades - that is where ib_async tells every
+        listener that an order is Disconnected. A hand-over of the SAME id
+        made there is refused like any other, and the Trade on record is what
+        keeps that refusal from reading "nothing was ever sent under this id":
+        the order is at the gateway."""
+        ib, order = _ready(), _exit_order()
+        place_order_checked(ib, _BHP, order, ib.placeOrder)
+        seen = []
+
+        def resend(trade):
+            wrapper = ib.wrapper
+            seen.append((ib.client.isConnected(),
+                         wrapper.orderKey(wrapper.clientId, order.orderId, order.permId) in wrapper.trades))
+            try:
+                place_order_checked(ib, _BHP, order, ib.placeOrder)
+            except ConnectionError as refused:
+                seen.append(refused)
+
+        ib.orderStatusEvent += resend
+        before = len(ib.frames)
+        end(ib)
+
+        assert seen[0] == (False, True), 'the client is closed and the Trade is still on record'
+        assert type(seen[1]) is ConnectionError and str(seen[1]) == 'Not connected'
+        assert ib.frames[before:] == []
+
+    @pytest.mark.parametrize('end', _ENDINGS)
+    def test_a_session_that_has_closed_has_forgotten_what_it_sent(self, end):
+        """What the proof does NOT say, pinned so that nobody leans on it. Once
+        the teardown is over ib_async has wiped the session's Trades and its
+        client id, so an id handed over a SECOND time after that reads as not
+        sent although its first hand-over went out. The proof is about one
+        hand-over; it is "this order was never sent" only because MMR hands
+        an order id over once (tests/test_send_refused_by_a_closed_socket.py
+        holds that for every order path)."""
+        ib, order = _ready(), _exit_order()
+        place_order_checked(ib, _BHP, order, ib.placeOrder)
+        assert _order_frames(ib) == [41]
+        end(ib)
+        assert ib.trades() == [] and ib.wrapper.trades == {} and ib.wrapper.clientId == -1
+        with pytest.raises(OrderNotSent):
+            place_order_checked(ib, _BHP, order, ib.placeOrder)
+        assert _order_frames(ib) == [41], 'the second hand-over wrote a frame'
+
+    @pytest.mark.parametrize('failure', [ConnectionError('Not connected'), BrokenPipeError(32, 'Broken pipe'),
+                                         RuntimeError('the transport is closing')],
+                             ids=lambda e: type(e).__name__)
+    def test_a_write_that_fails_while_the_client_reports_connected_is_not_the_proof(self, failure):
+        """With the socket up the library's check has passed and the frame is
+        on its way to the transport: whatever is raised from there on - in the
+        library's own words, even - says nothing about what was written."""
+        ib, order = _ready(), _exit_order()
+
+        def write(frame):
+            raise failure
+
+        ib.client.conn.sendMsg = write
+        with pytest.raises(type(failure)) as raised:
+            place_order_checked(ib, _BHP, order, ib.placeOrder)
+        assert raised.value is failure and not isinstance(raised.value, OrderNotSent)
+        assert ib.client.isConnected() is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('end', _ENDINGS)
+    async def test_the_adapter_lets_the_proof_through_as_it_is(self, end):
+        """IBAIORx.subscribe_place_order - the one caller - raises OrderNotSent
+        itself (it is not turned into a failed observable), and publishes no
+        Trade for an order that was not sent."""
+        from trader.common.reactivex import EventSubject
+        from trader.listeners.ibreactive import IBAIORx
+        ib, order = _ready(), _exit_order()
+        adapter = IBAIORx.__new__(IBAIORx)
+        adapter.ib = ib
+        adapter.trades_subject = EventSubject(ib.orderStatusEvent)
+        published = []
+        adapter.trades_subject.subscribe(on_next=published.append)
+        try:
+            end(ib)
+            before = len(ib.frames)
+            with pytest.raises(OrderNotSent):
+                await adapter.subscribe_place_order(_BHP, order)
+            assert published == [] and ib.frames[before:] == [] and ib.trades() == []
+        finally:
+            adapter.trades_subject.dispose()
+
+    @pytest.mark.asyncio
+    async def test_the_adapter_hands_the_order_to_the_ib_object_it_holds_when_it_is_called(self):
+        """A reconnect replaces the adapter's IB object. The hand-over and the
+        check read ONE object: an order handed to the new, connected session
+        goes out on it, whatever the old one would have said."""
+        from trader.common.reactivex import EventSubject
+        from trader.listeners.ibreactive import IBAIORx
+        old, new, order = _ready(), _ready(next_valid_id=90), _exit_order()
+        old.disconnect()
+        adapter = IBAIORx.__new__(IBAIORx)
+        adapter.ib = new
+        adapter.trades_subject = EventSubject(new.orderStatusEvent)
+        try:
+            observable = await adapter.subscribe_place_order(_BHP, order)
+            trade = await observable
+            assert _order_frames(new) == [41] and new.trades() == [trade] and old.trades() == []
+        finally:
+            adapter.trades_subject.dispose()

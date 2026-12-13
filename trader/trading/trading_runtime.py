@@ -43,7 +43,9 @@ from trader.listeners.ibreactive import IBAIORx, IBAIORxError, single_flight
 from trader.messaging.clientserver import MessageBusServer, MultithreadedTopicPubSub, RPCClient, RPCServer
 from trader.objects import Action, ContractOrderPair, ExecutorCondition
 from trader.trading.book import BookSubject
-from trader.trading.executioner import TradeExecutioner, WorkingOrdersUnreadableError, _working_reduction_quantity
+from trader.trading.executioner import (
+    OrderNotSentRefusal, TradeExecutioner, WorkingOrdersUnreadableError, _working_reduction_quantity,
+)
 from trader.trading.portfolio import Portfolio
 from trader.trading.strategy import Strategy, StrategyConfig, StrategyState
 from typing import Any, Callable, cast, Dict, List, NamedTuple, Optional, Tuple, Union
@@ -3455,7 +3457,16 @@ class Trader():
             order.orderRef = prefix + suffix
 
     async def unreserve_broker_order(self, order: Order) -> None:
-        """Release a preallocated ID only before any call that can send it."""
+        """Release a preallocated ID only before any call that can send it,
+        or after a send that provably sent nothing.
+
+        The second case is one state, named by a type: ib_async refused the
+        hand-over on a socket that was not connected (``ib_compat.
+        OrderNotSent``). The placement chokepoint is its only caller for it;
+        no other failure of a send - a lost receipt, a timeout, any other
+        exception - may come here, because an order that MAY be at the broker
+        keeps its reservation until broker evidence or an operator ends it.
+        """
         intent_id = _CURRENT_INTENT.get()
         journal = _CURRENT_JOURNAL.get()
         if intent_id and journal is not None:
@@ -4045,6 +4056,24 @@ class Trader():
                 raise RuntimeError('UNKNOWN: broker submission did not return a receipt') from ex
             finally:
                 disposable.dispose()
+            if errors and trades and isinstance(errors[0], OrderNotSentRefusal):
+                # This leg met a closed socket AFTER an earlier order of the
+                # same placement was handed to ib_async. The proof is about
+                # ONE order: this leg was not sent and its own reservation is
+                # released. The placement is not thereby "nothing was sent" -
+                # the entry is reserved and may be at the gateway, and no
+                # cancel can be sent for it on a closed socket. The refusal
+                # does not read UNKNOWN, so without this it would fall to
+                # the `return None` below, and the caller would answer "order
+                # rejected; entry rolled back" and try the cancel anyway. It
+                # is raised as what the placement is: an unconfirmed send,
+                # as it was before the chokepoint could tell this leg apart.
+                raise RuntimeError(
+                    f'UNKNOWN: broker submission did not return a receipt: order {getattr(o, "orderId", "?")} '
+                    'of this placement was not sent (the IB socket was not connected when it was handed '
+                    f'over), after order(s) {[getattr(t.order, "orderId", "?") for t in trades]} of the same '
+                    'placement had been handed to IB; those may be at the gateway and no cancel was sent '
+                    'for them')
             if errors and ('UNKNOWN:' in str(errors[0]) or leg_reason is ExitReason.POSITION_CLASSIFIED):
                 raise RuntimeError(str(errors[0]))
             return result['trade']
@@ -4476,9 +4505,29 @@ class Trader():
                 # order was to replace. Returning the bare error left the
                 # position unprotected without saying so (AUDIT_2026-11-14 B1.9).
                 failure = str(errors[0]) if errors else 'Failed to place standalone order'
-                note = await self._account_for_displaced(
-                    displaced, getattr(contract, 'symbol', '?'),
-                    restore=not failure.startswith('UNKNOWN'))
+                if errors and isinstance(errors[0], OrderNotSentRefusal):
+                    # The chokepoint's not-sent refusal: ib_async refused the
+                    # send on a socket that was not connected. It does not
+                    # read UNKNOWN - nothing left this process, and the reply
+                    # says so - and it is no licence to restore either. A
+                    # re-placement would go out on the link that has just
+                    # refused a send (and end "COULD NOT BE RESTORED"); when
+                    # the reconnect has completed meanwhile it would be the
+                    # old stop at its old size, with no position read. So it
+                    # is told by its TYPE and handled as an UNKNOWN is:
+                    # nothing is re-placed and the cancelled order ids are
+                    # named. The sentence gives no reason for it - "its
+                    # outcome is unknown" would be false of an order that
+                    # was not sent, and 'unknown' is a word a reader files a
+                    # reply by. Whether these exits are put back once the
+                    # link is up is the owner's decision (decision 4 speaks
+                    # of an IB rejection).
+                    note = await self._account_for_displaced(
+                        displaced, getattr(contract, 'symbol', '?'), restore=False, outcome_known=True)
+                else:
+                    note = await self._account_for_displaced(
+                        displaced, getattr(contract, 'symbol', '?'),
+                        restore=not failure.startswith('UNKNOWN'))
                 return SuccessFail.fail(error=(failure.rstrip('.') + '.' + note) if note else failure)
 
             # A receipt is not acceptance: wait for IB's verdict before

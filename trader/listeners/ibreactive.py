@@ -13,7 +13,7 @@ from reactivex.abc import DisposableBase, ObserverBase
 from reactivex.observable import Observable
 from reactivex.observer import AutoDetachObserver, Observer
 from reactivex.subject import Subject
-from trader.common.ib_compat import forget_unanswered, new_ib, num
+from trader.common.ib_compat import forget_unanswered, new_ib, num, place_order_checked
 from trader.common.listener_helpers import Helpers
 from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import EventSubject
@@ -733,7 +733,17 @@ class IBAIORx():
         # This API returns a submission receipt. Lifecycle updates are consumed
         # once by OrderLifecycleTracker, rather than leaving a symbol-filtered
         # hot subscription behind for every order ever placed.
-        trade_result = self.trades_subject.call_event_subscriber_sync(lambda: self.ib.placeOrder(contract, order))
+        #
+        # The hand-over goes through place_order_checked, which turns ONE of
+        # its failures into OrderNotSent: the library refused the send on a
+        # socket that reports not connected, and recorded no Trade - nothing
+        # left this process for this order. That, like every other failure of
+        # the hand-over, is left to propagate; the placement chokepoint tells
+        # it apart by its type. One IB object is read for the call and for
+        # the check (a reconnect replaces self.ib).
+        ib = self.ib
+        trade_result = self.trades_subject.call_event_subscriber_sync(
+            lambda: place_order_checked(ib, contract, order, ib.placeOrder))
 
         if trade_result:
             return rx.of(cast(Trade, trade_result))
