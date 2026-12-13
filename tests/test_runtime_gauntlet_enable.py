@@ -14,14 +14,19 @@ store. The LOAD-time check was tested. These were not:
 The matrix below is exhaustive over the three entry points (load, reload,
 enable) and seven states of the gauntlet evidence. Real ``StrategyRuntime``, real
 ``GauntletStore`` over a temporary DuckDB, real hashing of a real source file.
+It is stated for the switch at ``1`` and repeated for values that are not
+exactly ``1``: every value but unset, empty and ``0`` enforces (owner decision
+15, part 13c, 2026-12-13: "a misspelt gauntlet switch counts as ON").
 
-Two ``xfail(strict)`` regressions are what is left of BUG-48: a PASS recorded
-after a disarmed load never re-arms without a restart (decision N13), and every
-spelling of the switch other than the exact string ``1`` leaves enforcement off
-(decision 13c). Both are policy and are the owner's to decide; their markers
-say so. The third part of BUG-48 - that the log then called a switch that was
-set 'unset' - is fixed: the line names the value the switch holds
-(tests/test_runtime_gauntlet_switch_text.py).
+One ``xfail(strict)`` regression is what is left of BUG-48: a PASS recorded
+after a disarmed load never re-arms without a restart. Its marker names the
+decision it waits for (N13). The spellings of the switch were the second such
+regression until decision 13c was built: ``true``, ``1`` followed by a space
+and every other value that was not the exact string ``1`` left enforcement off
+and armed a strategy with no PASS. Its tests are plain tests now. The third
+part of BUG-48 - that the log then called a switch that was set 'unset' - was
+fixed before either: what the lines say about the switch is in
+tests/test_runtime_gauntlet_switch_text.py.
 
 An enable that FAILED - refused by the gauntlet, or its worker could not start -
 is answered ERROR, and it must also leave nothing behind for a restart or a
@@ -152,23 +157,23 @@ def deployment(tmp_path, monkeypatch):
     return Deployment(tmp_path, monkeypatch)
 
 
-def _through(deployment, entry_point, evidence):
+def _through(deployment, entry_point, evidence, switch='1'):
     """Bring the strategy to ``entry_point`` with ``evidence`` in force under
-    enforcement, then ask for it to be enabled."""
+    enforcement - the switch set to ``switch`` - then ask for it to be enabled."""
     if entry_point == 'load':
-        deployment.enforce()
+        deployment.enforce(switch)
         deployment.establish(evidence)
         deployment.load()
     elif entry_point == 'reload':
         deployment.load()                                # loaded and armed before enforcement was on
         assert deployment.enable() == StrategyState.RUNNING and deployment.may_open()
-        deployment.enforce()
+        deployment.enforce(switch)
         deployment.establish(evidence)
         deployment.load(params={'THRESHOLD': 6})         # an edited entry: a new deployment
     else:
         deployment.load()
         assert deployment.strategy.ctx.auto_execute is True
-        deployment.enforce()
+        deployment.enforce(switch)
         deployment.establish(evidence)
     return deployment.enable()
 
@@ -211,6 +216,73 @@ class TestNoPassNoArmingAtEveryEntryPoint:
         deployment.record()
         assert deployment.runtime._gauntlet_allows_arming(
             deployment.NAME, str(tmp_path / 'strategies' / 'deleted.py'), 'V1') is False
+
+
+# Values that are not the exact string '1' and enforce all the same (decision
+# 13c). A word, and the documented value with a space in front of it; then the
+# two a reader would bet are off - 'false', and a variable that holds one space.
+ENFORCING_SPELLINGS = ['true', ' 1', 'false', ' ']
+
+
+@pytest.mark.parametrize('switch', ENFORCING_SPELLINGS, ids=repr)
+class TestTheSameMatrixUnderASwitchThatIsNotExactlyOne:
+    """What ON does is what it does under '1' - at every entry point, for every
+    state of the evidence - whichever value switched it on. The class above,
+    with nothing changed but the value of the variable."""
+
+    @pytest.mark.parametrize('entry_point', ENTRY_POINTS)
+    @pytest.mark.parametrize('evidence', sorted(EVIDENCE))
+    def test_opening_authority_needs_a_pass_for_the_exact_source_and_class(self, deployment, switch, entry_point,
+                                                                           evidence):
+        state = _through(deployment, entry_point, evidence, switch)
+        assert deployment.may_open() is EVIDENCE[evidence], (switch, entry_point, evidence, state)
+        if EVIDENCE[evidence]:
+            assert state == StrategyState.RUNNING and deployment.strategy.ctx.auto_execute is True
+
+    @pytest.mark.parametrize('evidence', sorted(name for name, armed in EVIDENCE.items() if not armed))
+    def test_a_refused_enable_answers_error(self, deployment, switch, evidence):
+        assert _through(deployment, 'enable', evidence, switch) == StrategyState.ERROR
+
+    @pytest.mark.parametrize('entry_point', ['load', 'reload'])
+    @pytest.mark.parametrize('evidence', sorted(name for name, armed in EVIDENCE.items() if not armed))
+    def test_a_refused_load_keeps_the_strategy_but_disarmed(self, deployment, switch, entry_point, evidence):
+        """Loaded, so the executor can still close what it holds; never armed."""
+        state = _through(deployment, entry_point, evidence, switch)
+        assert deployment.strategy is not None and deployment.strategy.ctx.auto_execute is False
+        assert state == StrategyState.RUNNING
+
+    def test_no_store_path_refuses_to_arm(self, deployment, switch):
+        deployment.enforce(switch)
+        deployment.record()
+        assert deployment.runtime._gauntlet_allows_arming(deployment.NAME, str(deployment.module), 'V1') is True
+        stored = deployment.runtime.duckdb_path
+        deployment.runtime.duckdb_path = ''
+        try:
+            allowed = deployment.runtime._gauntlet_allows_arming(deployment.NAME, str(deployment.module), 'V1')
+        finally:
+            deployment.runtime.duckdb_path = stored
+        assert allowed is False
+
+    def test_a_source_file_that_is_gone_refuses_to_arm(self, deployment, switch, tmp_path):
+        deployment.enforce(switch)
+        deployment.record()
+        assert deployment.runtime._gauntlet_allows_arming(
+            deployment.NAME, str(tmp_path / 'strategies' / 'deleted.py'), 'V1') is False
+
+    def test_the_rpc_reports_a_refused_enable_as_a_failure(self, deployment, switch):
+        deployment.load()
+        deployment.enforce(switch)                       # no PASS was ever recorded
+        answer = asyncio.run(StrategyServiceApi(deployment.runtime).enable_strategy(deployment.NAME))
+        assert not answer.is_success()
+        assert 'could not be enabled' in str(answer.error)
+        assert not deployment.may_open()
+
+    def test_the_gate_is_about_arming_only(self, deployment, switch):
+        """A strategy that is not auto_execute needs no PASS to run - and cannot open."""
+        deployment.enforce(switch)
+        deployment.load(auto_execute=False)
+        assert deployment.enable() == StrategyState.RUNNING
+        assert not deployment.may_open()
 
 
 class TestEnableRechecksTheSourceThatIsOnDiskNow:
@@ -732,9 +804,6 @@ class TestBug48:
 
     OTHER_SPELLINGS = ['true', 'TRUE', 'yes', 'on', '1 ', ' 1', 'enforce']
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'decision needed: 13c (the spellings of MMR_GAUNTLET_ENFORCE; the rest of BUG-48) - the switch '
-        "enforces only for the exact string '1'; any other spelling arms a strategy that has no PASS"))
     @pytest.mark.parametrize('value', OTHER_SPELLINGS)
     def test_a_switch_that_is_set_is_never_read_as_off(self, deployment, value):
         """Enforce, or refuse to load: a set switch must not arm a strategy with no PASS."""

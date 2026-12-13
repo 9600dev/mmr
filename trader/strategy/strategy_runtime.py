@@ -131,6 +131,30 @@ def _serialized_deployment(method):
     return serialized
 
 
+def gauntlet_enforced(raw: str) -> bool:
+    """Is the 'no hash, no live' arm gate ENFORCING? ``MMR_GAUNTLET_ENFORCE``.
+
+    ``raw`` is the variable's value, '' when it is unset. OFF for exactly two
+    values, '' and '0'. ON for EVERY other value: '1', and just as much 'true',
+    'yes', '1 ' with its trailing space, 'false', ' 0' and a lone space.
+
+    Loose on purpose, and loose in the direction that opens nothing: a switch
+    somebody SET must never be read as off by a spelling rule. Until 2026-12-14
+    only the exact string '1' enforced, so ``MMR_GAUNTLET_ENFORCE=true`` armed
+    a strategy that had no PASS (owner decision 15, 13c: "a misspelt gauntlet
+    switch counts as ON"). Nothing is stripped and nothing is lower-cased
+    before the comparison - there is no third spelling of off to remember, and
+    ' 0' or 'false' is not one.
+
+    The same shape as ``auto_executor.kill_switch_enabled`` (a pure function of
+    the raw value, so a test can read it as a table) and the opposite rule to
+    ``auto_executor.live_arm_enabled``: that switch PERMITS real-money opens,
+    so only one spelling may switch it on; this one REFUSES arming, so only one
+    spelling, and silence, may switch it off.
+    """
+    return raw not in ('', '0')
+
+
 # The auto-executor is long-only by construction (decide_signal has no
 # short-open path); only 'long' is an honourable declaration. 'short'/'both'
 # describe an executor that does not exist, so declaring them is a config
@@ -1812,16 +1836,18 @@ class StrategyRuntime():
 
         Default is warn-only (the strategy still arms) so the live roster
         doesn't silently disarm on a restart before gauntlet records exist
-        in this host's DB. Set ``MMR_GAUNTLET_ENFORCE=1`` (strict '1') to
-        refuse arming — the strategy then loads DISARMED (auto_execute
-        off), which keeps the executor able to close attributed positions
-        but never open new ones.
+        in this host's DB. Set ``MMR_GAUNTLET_ENFORCE=1`` to refuse arming
+        — the strategy then loads DISARMED (auto_execute off), which keeps
+        the executor able to close attributed positions but never open new
+        ones. Every value other than unset, empty and '0' enforces
+        (``gauntlet_enforced``); one that is not exactly '1' is also named,
+        once per process, in an ERROR that says it was read as ON.
         """
         from trader.data.backtest_store import compute_strategy_hash
         from trader.data.gauntlet_store import GauntletStore
 
         switch = os.environ.get('MMR_GAUNTLET_ENFORCE', '')
-        enforce = switch == '1'
+        enforce = gauntlet_enforced(switch)
         code_hash = compute_strategy_hash(filepath)
         problem = ''
         last_pass_hash = None
@@ -1847,14 +1873,32 @@ class StrategyRuntime():
                      f'last_pass={last_pass_hash or "<none>"}')
         hint = f'run: mmr strategies gauntlet {filepath} --class {class_name}'
         if enforce:
+            if switch != '1':
+                # ON, by a value other than the documented '1': 'true', '1 ',
+                # 'false', a lone space. It enforces exactly as '1' does. What it
+                # gets on top is this line, once per process for a value: whoever
+                # wrote 'false' and meant off reads here why arming was refused,
+                # and whoever meant on reads the spelling that says so. It is
+                # said where the reading of the switch decides something - a
+                # strategy that has its PASS was armed above, whatever the
+                # switch holds, and nothing is said about the switch there.
+                said = self.__dict__.setdefault('_gauntlet_switch_said', set())
+                if switch not in said:
+                    said.add(switch)
+                    logging.error(
+                        "MMR_GAUNTLET_ENFORCE=%r is read as ON: gauntlet enforcement is off only "
+                        "when the variable is missing, empty or exactly '0', and every other value "
+                        "enforces. Write exactly '1' to enforce without this line, or '0' for "
+                        "warn-only (said once per process)", switch)
             logging.error(
                 'refusing to arm auto_execute strategy %s: %s (%s) — loading '
                 'DISARMED; %s', name, problem, hash_pair, hint)
             return False
-        # Say what the switch HOLDS. Only the exact string '1' enforces; 'true',
-        # '1 ' or 'TRUE' arm exactly like an unset switch, and this line used to
-        # call every one of them 'unset' - sending whoever read it to look for a
-        # variable that was set all along. What arms is not decided here.
+        # Say what the switch HOLDS. Only '' (unset or empty) and '0' reach this
+        # line: every other value enforces and has returned above. '0' is named,
+        # as every set value was before the others began to enforce - this line
+        # used to call a set switch 'unset', sending whoever read it to look for
+        # a variable that was set all along.
         why = ('MMR_GAUNTLET_ENFORCE unset' if switch == '' else
                f"MMR_GAUNTLET_ENFORCE={switch!r} is not the exact string '1', so enforcement is OFF")
         logging.warning(
