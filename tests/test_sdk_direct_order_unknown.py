@@ -690,10 +690,12 @@ _WHAT_THE_OS_SAID_COMES_BACK = {
 # 'Broken pipe', one that did so when that exception was a ConnectionError, and
 # one that did so when the KEPT arguments said it, passed every test of this
 # file. So, walked with the three, for every errno: what the order entry
-# answers when its placement ends in the service's verdict on the intent, in
-# the operating system's error itself, and in the service's own exception
-# around that; and the service's sentence under the name of a class the client
-# does not know.
+# answers when its placement ends in the service's verdict on the intent (each
+# of the three verdicts it has: a liquidation that sent the close again when
+# the answer began with RETRYABLE passed every test while UNKNOWN was the only
+# one walked), in the operating system's error itself, and in the service's
+# own exception around that; and the service's sentence under the name of a
+# class the client does not know.
 _WHAT_THE_OS_SAID_COMES_BACK.update({
     f'in an answer of the order entry, handed {what}': (
         lambda name, ended_in=ended_in: lambda **order: as_the_order_entry_answers(ended_in(name)))
@@ -1870,6 +1872,34 @@ def test_what_the_placement_hands_the_order_entry_when_the_link_broke_is_the_ser
     assert ours.args[:6] == theirs.args[:6] and ours.args[5] is inner
     assert ours.args[6][0] == theirs.args[6][0] == 'trader.common.exceptions.trader_exception'
     assert str(ours).endswith(f"inner_exception:\n    <class 'BrokenPipeError'>: {OS_SAYS['EPIPE']}")
+
+
+def test_the_verdicts_on_an_intent_that_ended_in_an_exception_are_the_three_the_service_has():
+    """THE_LINK_BROKE has the service's verdict on the intent three times - UNKNOWN,
+    RETRYABLE, REJECTED - and not one. Read from the service's source, those
+    are the verdicts it has for an intent that ended in an exception; and
+    which words get which is the service's own rule, asked of it for every
+    errno: its sentence for a receipt that never came is something it could
+    not know (UNKNOWN where the intent had reserved a broker order, RETRYABLE
+    where it had reserved none), and what the operating system says by itself
+    is not (REJECTED, with no order reserved)."""
+    from trader.trading import trading_runtime
+    source = inspect.getsource(trading_runtime.Trader._run_order_intent)
+    assert re.search(r"status = \('UNKNOWN' if reserved and reserved\['orders'\] else\s+"
+                     r"'RETRYABLE' if _is_transient_refusal\(ex\) else 'REJECTED'\)", source)
+    assert "return SuccessFail.fail(error=f'{status}: intent {intent_id}: {ex}')" in source
+    for name in OS_SAYS:
+        assert trading_runtime._is_transient_refusal(RuntimeError(a_receipt_that_never_came(OS_SAYS[name])))
+        assert not trading_runtime._is_transient_refusal(the_os_error(name))
+    said = {what: str(ended_in('ECONNRESET')) for what, ended_in in THE_LINK_BROKE.items() if 'verdict' in what}
+    a_receipt = re.escape(a_receipt_that_never_came(OS_SAYS['ECONNRESET']))
+    assert re.fullmatch(r'UNKNOWN: intent simple:[0-9a-f]{32}: ' + a_receipt,
+                        said["the service's verdict on the intent"])
+    assert re.fullmatch(r'RETRYABLE: intent simple:[0-9a-f]{32}: ' + a_receipt,
+                        said['its verdict that the intent can be tried again'])
+    assert re.fullmatch(r'REJECTED: intent simple:[0-9a-f]{32}: ' + re.escape(OS_SAYS['ECONNRESET']),
+                        said['its verdict that the intent was rejected'])
+    assert len(said) == 3
 
 
 def test_words_that_answer_say_what_their_test_decides_whatever_they_are_made_of():
