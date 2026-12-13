@@ -11802,11 +11802,20 @@ def _handle_data_download(args: argparse.Namespace):
 def _handle_data_backup(args: argparse.Namespace):
     """Clean, consistent snapshot of the DuckDB files to the host-mounted backups
     dir. `data/` is a Docker named volume (not host-visible), but `backups/` is a
-    host bind-mount, so snapshots written here survive volume loss / rebuilds."""
+    host bind-mount, so snapshots written here survive volume loss / rebuilds.
+
+    Refuses a data directory the stores themselves refuse: the host-side shadow
+    of that volume (``duckdb_store._assert_not_shadowed``). The copy does not go
+    through a store, so nothing else stops it there, and its snapshot of the
+    HOST database would become ``backups/latest`` - what an empty volume is
+    seeded from - and prune the volume's own recovery points. The container
+    proxy keeps a one-shot command away from here only while the container is
+    running and docker answers; the REPL never asks it."""
     import os as _os
     from pathlib import Path as _Path
     from trader.container import Container
     from trader.data.db_backup import run_backup
+    from trader.data.duckdb_store import SHADOWED_DB_MARKER, ShadowedDatabaseError, _assert_not_shadowed
 
     cfg = Container.instance().config()
     duckdb_path = _os.path.expanduser(cfg.get('duckdb_path', '') or '')
@@ -11818,6 +11827,21 @@ def _handle_data_backup(args: argparse.Namespace):
     backup_dir = data_dir.parent / 'backups'
     keep = getattr(args, 'keep', 7)
     name = getattr(args, 'name', None)
+
+    try:
+        # ONE definition of "shadowed": the marker beside the path, and the
+        # store's own override (under which this command is unchanged).
+        _assert_not_shadowed(duckdb_path)
+    except ShadowedDatabaseError:
+        print_status(
+            f'{data_dir} carries the shadow marker {data_dir / SHADOWED_DB_MARKER}: the live databases are in '
+            f'the container volume that covers this path, not in this directory. Nothing was backed up and '
+            f'{backup_dir} was not touched. On a Docker install take the snapshot with `./docker.sh -B` (add a '
+            f'name for a named one). Remove the marker only if this machine no longer runs the container at all.',
+            success=False)
+        if _interactive:
+            return      # a SystemExit from a handler would end the operator's REPL session
+        raise SystemExit(1)
 
     summary = run_backup(data_dir, backup_dir, keep=keep, name=name)
 

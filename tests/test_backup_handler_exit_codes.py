@@ -20,13 +20,18 @@ whole, one at a time), what the two copy functions do when the source is held,
 damaged, missing or slow, and the module run as the offline tool.
 
 Pinned as strict expected failures, stating the correct behaviour:
-  * BUG-108 - on a Docker host the data directory is a shadow of the container
-    volume. The stores refuse to open a database there; the backup handler
-    does not, so a host-side run snapshots the HOST database, moves `latest`
-    to it and prunes a real recovery point.
   * BUG-109 - a snapshot that did not complete is never removed: every failing
     night leaves one more directory holding a full copy of every database
     that did copy.
+
+Was pinned that way here and is fixed (the handler refuses what the stores
+refuse; tests/test_backup_refuses_host_shadow.py has every way the command
+reaches the handler, and tests/test_backup_under_host_db_override.py the part
+that is the owner's):
+  * BUG-108 - on a Docker host the data directory is a shadow of the container
+    volume. The stores refuse to open a database there; the backup handler
+    did not, so a host-side run snapshotted the HOST database, moved `latest`
+    to it and pruned a real recovery point.
 """
 import argparse
 import ast
@@ -54,8 +59,6 @@ from trader.data import db_backup
 from trader.data.db_backup import MANIFEST, backup_sqlite_database, restore_snapshot, run_backup
 from trader.data.duckdb_store import SHADOWED_DB_MARKER, DuckDBConnection, ShadowedDatabaseError
 
-BUG_108 = ('BUG-108: a host-side `mmr data backup` has no shadow-directory guard: it snapshots the host database, '
-           'moves `latest` to it and prunes a recovery point of the live container volume')
 BUG_109 = ('BUG-109: incomplete snapshots are never pruned - every failing night leaves another directory holding '
            'a full copy of every database that did copy')
 
@@ -292,7 +295,6 @@ def test_the_stores_refuse_the_directory_the_backup_handler_reads(docker_host, m
         DuckDBConnection(str(docker_host.data / 'mmr.duckdb'))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_108)
 def test_a_backup_run_on_the_hosts_shadow_directory_does_not_replace_the_volumes_recovery_points(docker_host,
                                                                                                monkeypatch):
     """What the proxy leaves to the handler when the container is down or
