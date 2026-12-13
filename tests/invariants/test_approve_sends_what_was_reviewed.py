@@ -44,11 +44,14 @@ from fractions import Fraction
 
 import pytest
 from hypothesis import HealthCheck, example, given, settings, strategies as st
+from hypothesis import assume
 
 from approve_pipeline_fakes import (
     AAPL_CALL, AMD, BHP, BHP_ADR, CATALOGUE, ES_FUTURE, FX, NVDA, SHOP, Instrument, Quote, RecordingRpc, make_sdk,
     quote_each_listing, sent,
 )
+from trader import sdk as sdk_module
+from trader.trading.position_sizing import PositionSizingConfig
 from trader.trading.proposal import ExecutionSpec
 
 LAST = Quote().last            # the quote every instrument trades at in this file
@@ -676,3 +679,289 @@ def test_the_catalogue_is_not_a_unit_fixture():
     assert BHP.symbol == BHP_ADR.symbol and BHP.con_id != BHP_ADR.con_id
     assert {AAPL_CALL.sec_type, ES_FUTURE.sec_type, SHOP.sec_type} == {'OPT', 'FUT', 'STK'}
     assert Quote().bid < Quote().last < Quote().ask
+
+
+# --------------------------------------------------------------------------
+# 6. The ORDER that was reviewed, for every kind of proposal (true today)
+# --------------------------------------------------------------------------
+#
+# Section 1 draws an execution spec for ONE kind of proposal: sized by a
+# quantity, written by an operator, approved once. The other kinds pass through
+# other lines of approve - an amount is turned into a size there, a strategy's
+# proposal gets its owner label and its intent id there, a resume skips the
+# claim - and at each of them the order could stop being the one that was
+# reviewed without section 1 noticing: an amount proposal that leaves as a
+# naked entry, a strategy's limit order that goes out at the market, a retry
+# without its stop. The default spec cannot show any of it: with nothing to
+# drop, it is the same dict whatever was dropped.
+
+@pytest.fixture(scope='module')
+def a_sizer_that_reads_no_local_configuration():
+    """A proposal that states neither a quantity nor an amount lets the
+    position sizer choose the amount when it is written. The sizer's two
+    configuration loaders read ``~/.config/mmr``; for this module they answer
+    with fixed values, large enough for one contract of anything in the
+    catalogue at any price drawn below."""
+    config = PositionSizingConfig(base_position_usd=2_000_000.0, min_position_usd=1.0,
+                                  max_position_usd=50_000_000.0)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(PositionSizingConfig, 'load', staticmethod(lambda path=None: config))
+        patch.setattr(sdk_module, '_gate_daily_loss_limit', lambda: 2_000.0)
+        yield config
+
+
+# How a proposal says how much: a quantity; an amount in the account's
+# currency; both (the quantity is then the size); or neither, and then the
+# position sizer chooses the amount (what `mmr propose X BUY --confidence 0.7`
+# and a strategy without a trade_amount do).
+_AMOUNTS = st.floats(min_value=200_000, max_value=5_000_000).map(_cents)
+_SIZES = st.one_of(
+    quantities.map(lambda quantity: {'quantity': quantity}),
+    _AMOUNTS.map(lambda amount: {'amount': amount}),
+    st.tuples(quantities, _AMOUNTS).map(lambda both: {'quantity': both[0], 'amount': both[1]}),
+    st.floats(min_value=0.05, max_value=1.0).map(lambda confidence: {'confidence': confidence}))
+
+# Who wrote it. Approval takes the order's owner label and the intent id it is
+# journalled under from the proposal's metadata, so each writer is another way
+# through it.
+_WRITERS = st.sampled_from(['an operator', "a strategy's executor", 'a writer that names itself', 'the rebalancer'])
+
+
+def _as_written_by(writer: str, instrument):
+    """``(metadata, owner label, intent id or None)``: the metadata such a
+    writer attaches, the label its order has to carry, and the intent id the
+    order is journalled under when the writer brought its own."""
+    if writer == "a strategy's executor":       # trader/strategy/auto_executor.py: the conId pinned, its own intent id
+        return ({'auto_executed': True, 'strategy': 'orb_bhp', 'conid': instrument.con_id,
+                 'con_id': instrument.con_id, 'risk_level': 0.0, 'bar_ts': '2026-12-08T15:31:00+00:00',
+                 'close_reason': None, 'client_intent_id': 'orb_bhp:open:7c1'}, 'orb_bhp', 'orb_bhp:open:7c1')
+    if writer == 'a writer that names itself':
+        return {'strategy': 'llm', 'note': 'momentum screen'}, 'llm', None
+    if writer == 'the rebalancer':              # trader/rebalance/propose.py: everything under one key of its own
+        return ({'rebalance': {'sleeve': 's2p', 'strategy': {'name': 'sales_to_price', 'params': {}},
+                               'target_weight': 0.0125}}, 'proposal', None)
+    return None, 'proposal', None
+
+
+def _the_block_shows_the_order(trusted: dict, spec: ExecutionSpec, where: str) -> None:
+    for name in _SHOWN_EXECUTION_FIELDS:
+        assert trusted[name] == getattr(spec, name), (
+            f'{where}: the TRUSTED block shows {name} = {trusted[name]!r}, proposed was {getattr(spec, name)!r}')
+
+
+def _is_the_order_that_was_reviewed(request: dict, spec: ExecutionSpec, trusted: dict, where: str) -> None:
+    assert request['execution_spec'] == spec.to_dict(), (
+        f'{where}: the order that left is not the one that was proposed - sent {request["execution_spec"]}, '
+        f'proposed {spec.to_dict()}')
+    for name in _SHOWN_EXECUTION_FIELDS:
+        assert request['execution_spec'].get(name) == trusted[name], (
+            f'{where}: {name} on the wire is not what the TRUSTED block showed')
+
+
+def _is_sized_from(request: dict, budget: float, instrument, quote: Quote, where: str) -> None:
+    """At the last trade of ``quote`` the order costs no more than ``budget``
+    in the account's currency, and one more share or contract would not have
+    fit at its ask: this budget, at this price, is what it was sized from."""
+    assert request['quantity'] >= 1, where
+    assert _base_cost(request, instrument, quote.last) <= Fraction(budget) * _SLACK, (
+        f'{where}: the order costs more than the amount shown')
+    one_more = dict(request, quantity=request['quantity'] + 1)
+    assert Fraction(budget) < _base_cost(one_more, instrument, quote.ask) * _SLACK, (
+        f'{where}: the order is not sized from the amount shown at this price')
+
+
+@st.composite
+def _a_market_and_an_order_for_it(draw):
+    """``(market, side, spec)``: a price a listing trades at, and one of
+    ``sided_specs`` - written for a market of LAST - with every price in it
+    moved in proportion, so that it is an order ``propose`` accepts THERE."""
+    market = _cents(draw(st.floats(min_value=20, max_value=400)))
+    side, spec = draw(sided_specs)
+    prices = ('limit_price', 'take_profit_price', 'stop_loss_price', 'trailing_stop_amount')
+    spec = dataclasses.replace(spec, **{name: _cents(getattr(spec, name) * market / LAST) for name in prices
+                                        if getattr(spec, name) is not None})
+    assume(spec.validate(action=side, reference_price=market) == [])
+    return market, side, spec
+
+
+def _a_quote_at(market: float) -> Quote:
+    return Quote(last=market, ask=_cents(market * 1.01), bid=_cents(market * 0.99))
+
+
+@_SETTINGS
+# An amount-sized LIMIT BUY reviewed with a take-profit and a stop does not leave as a naked entry.
+@example(instrument=BHP, size={'amount': 300_000.0}, writer='an operator',
+         priced_order=(41.37, 'BUY', ExecutionSpec(order_type='LIMIT', limit_price=40.9, exit_type='BRACKET',
+                                                   take_profit_price=52.0, stop_loss_price=36.5)))
+# A strategy's limit order leaves at its limit, not at the market.
+@example(instrument=BHP_ADR, size={'quantity': 15.0}, writer="a strategy's executor",
+         priced_order=(55.2, 'SELL', ExecutionSpec(order_type='LIMIT', limit_price=56.75, tif='GTC',
+                                                   outside_rth=False)))
+# Sized by the sizer; an option; a stop.
+@example(instrument=AAPL_CALL, size={'confidence': 0.7}, writer='a writer that names itself',
+         priced_order=(5.35, 'BUY', ExecutionSpec(exit_type='STOP_LOSS', stop_loss_price=3.2)))
+# A future, sold at a limit with a trail stated as an amount, good till a date, overnight allowed.
+@example(instrument=ES_FUTURE, size={'amount': 1_000_000.0}, writer='the rebalancer',
+         priced_order=(6012.25, 'SELL', ExecutionSpec(order_type='LIMIT', limit_price=6030.0,
+                                                      exit_type='TRAILING_STOP', trailing_stop_amount=37.5,
+                                                      tif='GTD', good_till_date='20261231 16:00:00',
+                                                      allow_overnight=True)))
+@given(instrument=instruments, priced_order=_a_market_and_an_order_for_it(), size=_SIZES, writer=_WRITERS)
+def test_the_order_that_leaves_is_the_one_reviewed_however_it_is_sized_and_whoever_wrote_it(
+        store_path, a_sizer_that_reads_no_local_configuration, instrument, priced_order, size, writer):
+    """For ALL execution specs, prices and kinds of proposal - sized by a
+    quantity, by an amount, by both or by the position sizer; written by an
+    operator, by a strategy's executor, by a writer that names itself or by
+    the rebalancer; a stock, an option or a future; bought or sold: the
+    TRUSTED block shows the order that was proposed, and the order approval
+    sends is that order, field for field - its type and its limit, its exit
+    legs, its time in force.
+
+    Beside it, what section 1 states for the one kind: where the size is an
+    amount the block shows it and the order is sized from it; the order
+    carries its writer's name, and the writer's own intent id if it has one.
+    """
+    market, side, spec = priced_order
+    metadata, owner, own_intent = _as_written_by(writer, instrument)
+    quote = _a_quote_at(market)
+    rpc = RecordingRpc()
+    quote_each_listing(rpc, instrument, quote)             # this listing's price, and no other's
+    sdk = make_sdk(store_path, rpc)
+    proposal_id, _, _ = sdk.propose(instrument.symbol, side, execution=spec, metadata=metadata, **size,
+                                    **instrument.hints)
+    where = f'{writer}; {side} {instrument.symbol} ({instrument.sec_type}) sized by {sorted(size)}'
+    trusted = sdk.proposal_detail(proposal_id)['trusted']
+    _the_block_shows_the_order(trusted, spec, where)
+    # ... and the size that was proposed; where neither a quantity nor an
+    # amount was, the amount the sizer chose.
+    assert trusted['quantity'] == size.get('quantity'), where
+    if 'amount' in size:
+        assert trusted['amount'] == size['amount'], where
+    if 'quantity' not in size:
+        assert trusted['amount'] is not None and trusted['amount'] > 0, f'{where}: no amount is shown'
+
+    reply = sdk.approve(proposal_id)
+
+    assert reply.is_success(), reply.error
+    (request,) = sent(rpc)
+    _is_the_order_that_was_reviewed(request, spec, trusted, where)
+    assert (request['contract'].conId, request['action']) == (instrument.con_id, side), where
+    if 'quantity' in size:
+        assert request['quantity'] == size['quantity'], where
+    else:
+        _is_sized_from(request, trusted['amount'], instrument, quote, where)
+    assert request['algo_name'] == owner, where
+    assert request['client_intent_id'] == (own_intent or f'proposal:{proposal_id}'), where
+    (order,) = rpc.trader.orders_for(proposal_id)
+    assert order['execution_spec'] == spec.to_dict(), f'{where}: the order at the broker'
+
+
+# What became of the first attempt. In the first two the approver got no
+# answer; in the third it stopped after claiming the row, before it had sized
+# or sent anything.
+_FIRST_ATTEMPTS = ['the reply is lost after the trader placed', 'the request never arrives',
+                   'the approver stops between its claim and the wire']
+
+
+@_SETTINGS
+# BUY 40 BHP with a stop at 30; the first request never arrives: the resume places BUY 40 WITH its stop.
+@example(instrument=BHP, size={'quantity': 40.0}, writer='an operator', lost='the request never arrives', move=1.5,
+         notes={}, priced_order=(41.37, 'BUY', ExecutionSpec(exit_type='STOP_LOSS', stop_loss_price=30.0)))
+# A strategy's amount, a bracket at a limit, the reply lost, the price down by more than half.
+@example(instrument=SHOP, size={'amount': 400_000.0}, writer="a strategy's executor",
+         lost='the reply is lost after the trader placed', move=0.4, notes={'note': 'looked at it again'},
+         priced_order=(117.4, 'SELL', ExecutionSpec(order_type='LIMIT', limit_price=121.0, exit_type='BRACKET',
+                                                    take_profit_price=96.0, stop_loss_price=140.0, tif='GTC')))
+# Claimed and never sent; sized by the sizer; the resume is the first to build the request.
+@example(instrument=AAPL_CALL, size={'confidence': 0.6}, writer='a writer that names itself',
+         lost='the approver stops between its claim and the wire', move=2.0, notes={},
+         priced_order=(5.35, 'BUY', ExecutionSpec(order_type='LIMIT', limit_price=5.1, exit_type='TRAILING_STOP',
+                                                  trailing_stop_percent=12.5, allow_overnight=True)))
+@given(instrument=instruments, priced_order=_a_market_and_an_order_for_it(), size=_SIZES, writer=_WRITERS,
+       lost=st.sampled_from(_FIRST_ATTEMPTS),
+       move=st.one_of(st.floats(min_value=0.3, max_value=0.7), st.floats(min_value=1.5, max_value=3.0)),
+       notes=_NOTES)
+def test_a_resume_sends_the_order_that_was_reviewed(
+        store_path, a_sizer_that_reads_no_local_configuration, instrument, priced_order, size, writer, lost, move,
+        notes):
+    """For ALL execution specs, kinds of proposal and prices, and ALL three
+    ways a first attempt can leave a claim behind: after the market has moved
+    and a writer has added a note to the row, the proposal still SHOWS the
+    order that was reviewed, and every request that leaves for it - the first
+    attempt's and the resume's - IS that order: the same type and limit, the
+    same exit legs, the same time in force, the same instrument, side, size,
+    owner label and intent id. One order reaches the broker, and it is that
+    one.
+
+    The harm: BUY 40 with a stop is reviewed, the first request is lost, and
+    the retry places BUY 40 with no stop - or the retry is another payload
+    than the first, which a trader that had placed the first one refuses, and
+    the refusal is filed "never sent" beside the live order.
+
+    (A note is a key approval does not read. What a key it DOES read changes
+    about a retry is the last property of section 5.)
+    """
+    market, side, spec = priced_order
+    metadata, owner, own_intent = _as_written_by(writer, instrument)
+    first_quote = _a_quote_at(market)
+    rpc = RecordingRpc()
+    quote_each_listing(rpc, instrument, first_quote)
+    sdk = make_sdk(store_path, rpc)
+    proposal_id, _, _ = sdk.propose(instrument.symbol, side, execution=spec, metadata=metadata, **size,
+                                    **instrument.hints)
+    store = sdk._proposal_store()
+    where = f'{writer}; {side} {instrument.symbol} ({instrument.sec_type}) sized by {sorted(size)}; {lost}'
+    trusted = sdk.proposal_detail(proposal_id)['trusted']
+    _the_block_shows_the_order(trusted, spec, where)
+
+    if lost == 'the approver stops between its claim and the wire':
+        assert store.try_transition(proposal_id, 'PENDING', 'APPROVED')
+    else:
+        if lost == 'the reply is lost after the trader placed':
+            rpc.lose_replies.append(TimeoutError('no reply within the RPC timeout'))
+        else:
+            rpc.faults['place_expressive_order'] = TimeoutError('no reply within the RPC timeout')
+        first = sdk.approve(proposal_id)
+        rpc.faults.clear()
+        assert not first.is_success() and not first.not_submitted, where
+    sized_at_the_first_price = bool(sent(rpc))
+
+    # Meanwhile the market moves and a writer adds a note. Whoever resumes
+    # looks at the proposal again: it still shows the order that was reviewed.
+    moved_quote = _a_quote_at(_cents(market * move))
+    quote_each_listing(rpc, instrument, moved_quote)
+    if notes:
+        store.update_metadata(proposal_id, copy.deepcopy(notes))
+    shown_again = sdk.proposal_detail(proposal_id)['trusted']
+    _the_block_shows_the_order(shown_again, spec, f'{where}; before the resume')
+    assert shown_again['status'] == 'APPROVED', where
+    for name in ('symbol', 'action', 'quantity', 'amount', 'sec_type', 'exchange', 'currency'):
+        assert shown_again[name] == trusted[name], f'{where}: {name} shown before the resume'
+
+    resumed = sdk.approve(proposal_id, resume=True)
+
+    requests = sent(rpc)
+    assert len(requests) == (2 if sized_at_the_first_price else 1), where
+    for number, request in enumerate(requests, start=1):
+        which = f'{where}; request {number} of {len(requests)}'
+        _is_the_order_that_was_reviewed(request, spec, trusted, which)
+        assert (request['contract'].conId, request['action']) == (instrument.con_id, side), which
+        assert (request['algo_name'], request['client_intent_id'], request['proposal_id']) == (
+            owner, own_intent or f'proposal:{proposal_id}', proposal_id), which
+        assert request['quantity'] == requests[0]['quantity'], f'{which}: the retry was sized again'
+    if 'quantity' in size:
+        assert requests[0]['quantity'] == size['quantity'], where
+    else:
+        _is_sized_from(requests[0], trusted['amount'], instrument,
+                       first_quote if sized_at_the_first_price else moved_quote, where)
+    (order,) = rpc.trader.orders_for(proposal_id)
+    assert order['execution_spec'] == spec.to_dict(), f'{where}: the order at the broker'
+    assert order['quantity'] == requests[0]['quantity'], where
+    row = store.get(proposal_id)
+    if lost == 'the reply is lost after the trader placed':
+        # The trader had placed the first request: it answers the retry UNKNOWN, and the claim is kept.
+        assert not resumed.is_success() and resumed.not_submitted is False, where
+        assert row.status == 'APPROVED', where
+    else:
+        assert resumed.is_success(), resumed.error
+        assert row.status == 'EXECUTED' and row.order_ids == [order['order_id']], where
