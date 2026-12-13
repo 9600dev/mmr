@@ -671,6 +671,39 @@ class TestTheWriteIsTheLastThingAPassDoesAndWaitsForNothing:
         stack.runtime._reconcile_sync()
         assert _stored(stack.database) is False and _unsaved(stack.runtime) == []
 
+    @pytest.mark.parametrize('outcome', ['it lands', 'the write fails'])
+    def test_both_locks_are_asked_for_without_waiting_and_given_back(self, stack, monkeypatch, elsewhere, outcome):
+        """Not "briefly": not at all. The two tests above hold a lock for as
+        long as the pass could possibly wait; this one says how each lock was
+        ASKED for, so that a wait of a second or two is not let through either.
+        And both are free again when the pass has ended, whatever became of the
+        write: an enable or a disable on another thread needs the first, every
+        other user of the store the second."""
+        _unsaved_disable(stack, monkeypatch, elsewhere)
+        if outcome == 'the write fails':
+            _a_table_the_write_does_not_fit(stack.database)
+        manager = DuckDBConnection.get_instance(stack.database)
+        store_lock = manager._lock = _AskedFor(manager._lock)
+        deployment_lock = stack.runtime._config_lock = _AskedFor(stack.runtime._config_lock)
+
+        stack.runtime._reconcile_sync()
+
+        assert deployment_lock.asked == ['without waiting'] and store_lock.asked == ['without waiting']
+        assert (deployment_lock.held, store_lock.held) == (0, 0), 'a lock was kept'
+        assert _unsaved(stack.runtime) == ([] if outcome == 'it lands' else ['alpha'])
+
+    def test_the_operators_own_instruction_still_waits_for_both_locks(self, stack, monkeypatch, elsewhere):
+        _armed_and_running(stack)
+        manager = DuckDBConnection.get_instance(stack.database)
+        store_lock = manager._lock = _AskedFor(manager._lock)
+        deployment_lock = stack.runtime._config_lock = _AskedFor(stack.runtime._config_lock)
+
+        assert stack.runtime.disable_strategy('alpha') == DISABLED
+
+        assert deployment_lock.asked == ['for as long as it takes']
+        assert store_lock.asked == ['for as long as it takes']
+        assert (deployment_lock.held, store_lock.held) == (0, 0)
+
     @pytest.mark.parametrize('outcome', ['it lands', 'the open fails', 'the write fails'])
     def test_the_one_attempt_is_made_under_the_stores_lock_and_gives_it_back(
             self, stack, store, monkeypatch, elsewhere, outcome):
@@ -706,6 +739,35 @@ class TestTheWriteIsTheLastThingAPassDoesAndWaitsForNothing:
 
         assert _stored(stack.database) is True, 'the old row was deleted and nothing put in its place'
         assert _unsaved(stack.runtime) == ['alpha']
+
+
+class _AskedFor:
+    """A lock that writes down how it was asked for, and is otherwise the lock
+    it stands in front of."""
+
+    def __init__(self, lock):
+        self.lock, self.asked, self.held = lock, [], 0
+
+    def acquire(self, blocking=True, timeout=-1):
+        self.asked.append('without waiting' if not blocking else
+                          'for as long as it takes' if timeout == -1 else f'for up to {timeout} s')
+        got = self.lock.acquire(blocking, timeout)
+        self.held += bool(got)
+        return got
+
+    def release(self):
+        self.lock.release()
+        self.held -= 1
+
+    def locked(self):
+        return self.lock.locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *raised):
+        self.release()
 
 
 def _a_table_the_write_does_not_fit(database):
@@ -1043,6 +1105,21 @@ class TestWhatIsSaid:
         stack.runtime._retry_pending_disables()
 
         assert saves == [] and stack.runtime.runtime_status()['unsaved_disables'] == []
+
+    def test_a_runtime_built_without_its_constructor_can_still_be_asked_to_write_one(self, tmp_path_factory):
+        """The lock the write is made under is created where it is first
+        needed, as the deployment decorator creates it."""
+        from trader.strategy.strategy_runtime import StrategyRuntime
+        runtime = StrategyRuntime.__new__(StrategyRuntime)
+        runtime.duckdb_path = str(tmp_path_factory.mktemp('bare') / 'trading.duckdb')
+        runtime._pending_disables = {'alpha'}
+        assert not hasattr(runtime, '_config_lock')
+        try:
+            runtime._retry_pending_disables()
+
+            assert runtime._pending_disables == set() and _stored(runtime.duckdb_path) is False
+        finally:
+            DuckDBConnection._instances.clear()
 
     def test_a_service_built_by_its_constructor_starts_with_nothing_waiting_and_does_the_same(
             self, tmp_path_factory, monkeypatch):
