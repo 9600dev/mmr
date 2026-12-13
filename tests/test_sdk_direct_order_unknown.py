@@ -1925,18 +1925,68 @@ def test_the_exception_an_answer_of_the_order_entry_carries_is_the_class_that_wa
     assert again.error == os.strerror(errno.EAGAIN)
 
 
-def test_what_the_placement_hands_the_order_entry_when_the_link_broke_is_the_services_own():
+def test_what_the_placement_hands_the_order_entry_when_the_link_broke_is_the_services_own(tmp_path):
     """``the_link_broke_under_the_order`` and ``the_services_own_exception`` are the
-    service's. Read from its source: a placement whose intent failed is handed
-    on as ``RuntimeError(result.error)``, where the error is the verdict on the
-    intent; an intent the caller did not name is named ``<operation>:<32 hex
-    digits>``; and the executioner makes its own exception for a failed
+    service's. Asked of the service itself - its own Trader, intent journal and
+    placement chokepoint, run as they are over a broker link that raises under
+    the order (tests/staged_broker.py): a placement whose intent failed is
+    handed on as a RuntimeError of the verdict on the intent - the one the
+    harness makes for that intent, word for word - and an intent the caller
+    did not name is named ``<operation>:<32 hex digits>``, as its source says.
+    Read from its source: the executioner makes its own exception for a failed
     placement with ``trader_exception``, which - called as it is - makes one
-    of the same class, with arguments of the same kinds in the same places."""
+    of the same class, with arguments of the same kinds in the same places.
+
+    The exception is not all the order entry is handed. The observable that
+    throws it carries what the service states about the intent: its id - also
+    where the caller named none - whether nothing was sent (not here: an order
+    was reserved and may be at the broker) and the working exits left to
+    account for (none). So the real order entry answers this placement as
+    ``as_the_order_entry_answers`` says once it is told the intent; with the
+    '' it has for an order that named none it is the answer to a placement
+    that hands on the exception and nothing else, as the stand-in above does.
+
+    (The first of these was read from the source - ``return
+    rx.throw(RuntimeError(result.error))`` - until fix unit U19 (BUG-30)
+    rewrote that statement; what the observable carries is U19's. Since then a
+    close that had cancelled working exits to make room is handed on with one
+    sentence that names them after the verdict:
+    tests/test_direct_close_accounting.py. The close here cancelled none.)"""
+    from staged_broker import audit, staged_stack
     from trader.common.exceptions import TraderException, trader_exception
     from trader.trading import executioner
     from trader.trading.trading_runtime import Trader
-    assert 'return rx.throw(RuntimeError(result.error))' in inspect.getsource(Trader.place_order_simple)
+
+    async def the_link_breaks_under_the_shorts_close(name):
+        """Through the real order entry: what the real placement handed it, and its answer."""
+        stack = staged_stack(tmp_path, held=-340)
+        placement, handed_on = stack.trader.place_order_simple, []
+
+        async def watched(**order):
+            handed_on.append(await placement(**order))
+            return handed_on[-1]
+
+        stack.trader.place_order_simple = watched
+        stack.broker.lose_receipt(lambda sent: True, error=the_os_error(name))
+        try:
+            answer = await stack.api.place_order_simple(audit(), 'BUY', equity_amount=None, quantity=340.0,
+                                                        limit_price=None, market_order=True)
+        finally:
+            stack.close()
+        (observable,) = handed_on
+        return observable, answer
+
+    observable, answer = asyncio.run(the_link_breaks_under_the_shorts_close('ECONNRESET'))
+    thrown: list = []
+    observable.subscribe(on_error=thrown.append)
+    (raised,) = thrown
+    intent = observable.client_intent_id
+    assert re.fullmatch(r'simple:[0-9a-f]{32}', intent)
+    for_that_intent = the_link_broke_under_the_order(OS_SAYS['ECONNRESET'], intent=intent)
+    assert type(raised) is type(for_that_intent) is RuntimeError and raised.args == for_that_intent.args
+    assert (observable.not_submitted, observable.displaced) == (False, [])
+    read = Replied('the real order entry, over the real placement', answer).of('place_order_simple')
+    assert _as_it_reads(read) == _as_it_reads(as_the_order_entry_answers(for_that_intent, intent=intent))
     assert "intent_id = f'{operation}:{uuid.uuid4().hex}'" in inspect.getsource(Trader._run_order_intent)
     handed = the_link_broke_under_the_order(OS_SAYS['ECONNRESET'])
     assert type(handed) is RuntimeError and re.fullmatch(
