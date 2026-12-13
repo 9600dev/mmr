@@ -29,6 +29,17 @@ every book it can meet -
    own verdicts for a request that never left and for one that got no reply,
    every class it rebuilds by name from a failure on the far side, and its
    RPCError for a failure of a type it does not know.
+
+   There is a third way for a call to end, between "answered" and "not
+   answered": it RETURNS, and what it returns is not an answer. The client
+   reads a reply's result only when it is a list; whatever else the reply
+   carries it hands on unread - None when the handler returned nothing, a
+   mapping, a word, a number (``NOT_AN_ANSWER`` in the harness, each made by
+   that client). The request was received, so the order may be working:
+   statement 4 holds of such a call as of one that raised - nothing is sent
+   twice, nothing else is sent, the exit status is 1
+   (TestACallThatComesBackWithNoAnswer). Statement 3 does not hold of it: the
+   last finding of this docstring.
 5. *An answer is final.* Whatever a close is ANSWERED with - placed; refused with
    nothing sent; the reduction placed and the opening refused; UNKNOWN, in the
    server's own words (the order may be working); a failure with no reason, or
@@ -108,6 +119,14 @@ that WAS answered); in the cancel-all's refusal they end it before any close.
 And words in [lower-case brackets] are dropped from the reason the caller
 reads. The properties of statements 4 and 5 draw their words without "[" for
 that reason, and say so where they do.
+
+Found while writing statement 4 for a call that comes back with no answer, and
+xfail(strict) under its own marker (NEW-WP-29-3): ``MMR.close_position`` and
+the handler take whatever the client hands back for an answer. A close that
+comes back with something that is not one ends the liquidation where it is
+read (AttributeError), and the positions after it are never attempted although
+their stops were cancelled - the outcome of BUG-76, reached by a call that
+RETURNED; a cancel-all that comes back so ends it before any close is sent.
 """
 from __future__ import annotations
 
@@ -125,6 +144,7 @@ from agent_surface_harness import REBUILT_BY_NAME, UNANSWERED, far_side
 from agent_surface_harness import ANSWERS
 from agent_surface_harness import (OS_SAYS, WordsThatAnswer, a_receipt_that_never_came, in_words_that_answer,
                                    the_answer_to_an_intent)
+from agent_surface_harness import NOT_AN_ANSWER, Replied
 import errno
 import os
 from hypothesis import event
@@ -147,6 +167,12 @@ MARKUP_IN_THE_WORDS = pytest.mark.xfail(strict=True, reason=(
     "positions after that close are never attempted although their stops were cancelled, and no close is sent at "
     "all when they are the words of the cancel-all's refusal - and words in [lower-case brackets] are dropped from "
     "the reason the caller reads"))
+
+NO_ANSWER_OBJECT = pytest.mark.xfail(strict=True, reason=(
+    "NEW-WP-29-3: close-all-positions takes whatever the RPC client hands back for an answer - a close that comes "
+    "back with no answer object (None when the handler returned nothing, a mapping, a word) raises AttributeError "
+    "where MMR.close_position reads it, the liquidation ends there and the positions after it are never attempted "
+    "although their stops were cancelled; a cancel-all that comes back so ends it before any close is sent"))
 
 # Words of a refusal that the console reads as a closing tag.
 _READ_AS_A_CLOSING_TAG = {
@@ -899,6 +925,134 @@ class TestTheWordsOfTheFarSide:
         assert rpc.more_than_reads.count('cancel_all') == 1
 
 
+# --------------------------------------------------------------------------- statement 4: a call that comes back with no answer
+
+# Whatever a reply can carry as its result: nothing, a truth value, a number, a
+# word, bytes, and lists and mappings of those. (No "[" in the words or the
+# bytes: what the console makes of brackets is the class above's business.)
+# What the caller is handed for it is the real client's doing - unread, if it
+# is not a list; an answer made of its items, if it is a list of one to five
+# (which reads as a failure); TypeError, if it is an empty list or a longer one.
+_CARRIED = st.recursive(
+    st.one_of(st.none(), st.booleans(), st.integers(min_value=-2 ** 63, max_value=2 ** 63 - 1),
+              st.floats(allow_nan=False, allow_infinity=False), _WORDS,
+              st.binary(max_size=8).filter(lambda carried: b'[' not in carried)),
+    lambda inner: st.one_of(st.lists(inner, max_size=7), st.dictionaries(_WORDS, inner, max_size=3)),
+    max_leaves=6)
+
+# Three of the things that are not an answer, for what is pinned: nothing at
+# all, a mapping that says it went well, a word.
+_NOT_AN_ANSWER_FOR_EXAMPLE = [NOT_AN_ANSWER[0], NOT_AN_ANSWER[2], NOT_AN_ANSWER[3]]
+
+
+class TestACallThatComesBackWithNoAnswer:
+    """Statement 4 for the third way a call ends: it returns, and what it returns
+    is not an answer. The wrong implementation this was written against: a
+    ``close_position`` that sends the close again ``if result is None`` -
+    "nothing came back, so nothing happened". Something did: the reply came
+    back, so the request was received, and the order may be working."""
+
+    @pytest.mark.parametrize('came_back', NOT_AN_ANSWER, ids=lambda came_back: came_back.how)
+    @pytest.mark.parametrize('one', [h.con_id for h in _READABLE], ids=[h.symbol for h in _READABLE])
+    def test_each_close_in_turn_comes_back_with_each_thing_that_is_not_an_answer(self, one, came_back):
+        """Walked: each close of the book in turn, with each thing the real client
+        hands on unread. That close went out ONCE; nothing was sent twice and
+        nothing else was sent; the exit status is 1."""
+        def place(**order):
+            if int(order['contract'].conId) == one:
+                return came_back.of('place_order_simple')
+            return SuccessFail.success()
+
+        rpc = AccountRpc(_READABLE, place_order_simple=place)
+        _nothing_twice_and_nothing_else(rpc, _READABLE, _liquidate(rpc, '--yes'))
+        (lost,) = [order for order in _closes(_READABLE) if order.con_id == one]
+        assert rpc.orders.count(lost) == 1
+
+    @pytest.mark.parametrize('came_back', NOT_AN_ANSWER, ids=lambda came_back: came_back.how)
+    def test_the_cancel_all_comes_back_with_each_thing_that_is_not_an_answer(self, came_back):
+        """The same walk for the first call of the liquidation: asked for ONCE, and
+        whatever goes out after it (nothing, today: the finding at the end of the
+        docstring) is closing orders, each once."""
+        rpc = AccountRpc(_READABLE, cancel_all=came_back.to('cancel_all'))
+        _nothing_twice_and_nothing_else(rpc, _READABLE, _liquidate(rpc, '--yes'))
+        assert rpc.more_than_reads.count('cancel_all') == 1
+
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data(), cancel=st.sampled_from(['answered', 'refused', 'no answer']))
+    def test_whatever_a_reply_carries_no_position_is_sent_a_second_order(self, book, data, cancel):
+        """Any subset of the closes comes back with WHATEVER a reply can carry - and
+        the real client makes of it what it makes: something it hands on unread,
+        an answer made of a list's items, or its TypeError - any of the others
+        is refused, and the cancel-all is answered, refused, or comes back with
+        something that is not an answer: at least one call of the liquidation
+        does. No position is sent a second order; what is sent is the book's own
+        closing orders; trader_service was asked for ONE cancel-all before them
+        and for nothing else; and the exit status is 1."""
+        open_ids = [h.con_id for h in book if h.position != 0]
+        carried = data.draw(st.dictionaries(st.sampled_from(open_ids), _CARRIED,
+                                            min_size=0 if cancel == 'no answer' else 1))
+        refused = set(data.draw(st.lists(st.sampled_from(open_ids), unique=True))) - set(carried)
+        answers = {}
+        if cancel == 'refused':
+            answers['cancel_all'] = lambda: SuccessFail.fail(error='cancel failed: not connected')
+        elif cancel == 'no answer':
+            answers['cancel_all'] = data.draw(st.sampled_from(NOT_AN_ANSWER)).to('cancel_all')
+        rpc = AccountRpc(book, refuses=refused, **answers)
+        answered = rpc.answers['place_order_simple']
+
+        def place(**order):
+            con_id = int(order['contract'].conId)
+            return Replied('drawn', carried[con_id]).of('place_order_simple') if con_id in carried else answered(**order)
+
+        rpc.answers['place_order_simple'] = place
+        _nothing_twice_and_nothing_else(rpc, book, _liquidate(rpc, '--yes'))
+
+    @pytest.mark.parametrize('items', [[0], [1090, 'Submitted'], [True, None, None, {'orderId': 1090}, None]],
+                             ids=['one thing', 'two things', 'five things'])
+    def test_a_close_whose_reply_carries_a_short_list_reads_as_a_failure_and_is_not_sent_again(self, items):
+        """The one thing the client does READ is a list: one of one to five items
+        comes back as an answer made of them, whose verdict is neither of the two
+        there are - so not a success. Walked, where the property above draws it:
+        the liquidation treats it as it treats any failure. The short's close
+        went out once, the others went out, each once, and the exit status is 1."""
+        came_back = Replied('a short list', items)
+        assert type(came_back.of('place_order_simple')) is SuccessFail
+        rpc = AccountRpc(_READABLE, place_order_simple=lambda **order: (
+            came_back.of('place_order_simple') if int(order['contract'].conId) == _SPOKEN_OF
+            else SuccessFail.success()))
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, _READABLE)
+        assert result.returncode == 1
+
+    @NO_ANSWER_OBJECT
+    @pytest.mark.parametrize('came_back', _NOT_AN_ANSWER_FOR_EXAMPLE, ids=lambda came_back: came_back.how)
+    def test_a_close_that_comes_back_with_no_answer_object_stops_nothing(self, came_back):
+        """Statement 3: "whatever happens to one close". The BUG-76 book; F's close
+        comes back with something that is not an answer, T's is placed. T is
+        still closed, and the exit status says the liquidation is incomplete."""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', price=28.4, daily_pnl=-5.0)]
+        rpc = AccountRpc(book, place_order_simple=lambda **order: (
+            came_back.of('place_order_simple') if order['contract'].conId == 9599491 else SuccessFail.success()))
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(book), f'attempted {[order.symbol for order in rpc.orders]}'
+        assert result.returncode == 1
+
+    @NO_ANSWER_OBJECT
+    @pytest.mark.parametrize('came_back', _NOT_AN_ANSWER_FOR_EXAMPLE, ids=lambda came_back: came_back.how)
+    def test_a_cancel_all_that_comes_back_with_no_answer_object_does_not_end_the_liquidation(self, came_back):
+        """The first call of the liquidation comes back so. Whether the working orders
+        were cancelled is then unknown - one more reason to send the closes, as
+        for a cancel-all that never answers (above): every position is still
+        closed, and the exit status says the liquidation is incomplete."""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', price=28.4, daily_pnl=-5.0)]
+        rpc = AccountRpc(book, cancel_all=came_back.to('cancel_all'))
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(book), f'attempted {[order.symbol for order in rpc.orders]}'
+        assert result.returncode == 1
+
+
 class TestPinnedRegressions:
     @BUG_76
     def test_the_first_close_times_out_and_the_short_behind_it_is_never_attempted(self):
@@ -1048,3 +1202,34 @@ class TestPinnedRegressions:
                               SentOrder(4036812, 'BHP', 'BUY', 340.0, True, None)]
         assert rpc.more_than_reads == ['cancel_all', 'place_order_simple', 'place_order_simple']
         assert result.returncode == 1
+
+    def test_a_close_that_came_back_with_nothing_is_not_sent_a_second_time(self):
+        """The wrong implementation the third ending of a call was written against:
+        a ``close_position`` that sends the close again when the first call came
+        back with None - "nothing came back, so nothing happened". The handler of
+        trader_service returned nothing; it HAD the request. The BUG-76 book:
+        SELL 100 F went out ONCE. (Whether T is attempted after it is
+        NEW-WP-29-3, above.)"""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', price=28.4, daily_pnl=-5.0)]
+        nothing = NOT_AN_ANSWER[0]
+        assert nothing.of('place_order_simple') is None
+        rpc = AccountRpc(book, place_order_simple=lambda **order: (
+            nothing.of('place_order_simple') if order['contract'].conId == 9599491 else SuccessFail.success()))
+        result = _liquidate(rpc, '--yes')
+        assert rpc.orders.count(SentOrder(9599491, 'F', 'SELL', 100.0, True, None)) == 1
+        _nothing_twice_and_nothing_else(rpc, book, result)
+
+    def test_nor_is_a_cancel_all_that_came_back_with_a_word(self):
+        """The first call of the liquidation comes back with "ok" - a word, not an
+        answer: it is not asked for a second time, and whatever goes out after it
+        (nothing, today) is closing orders, each once."""
+        book = [Holding('WDS', 500001, 7.5, currency='AUD', exchange='ASX', primary='ASX', price=24.1, daily_pnl=6.0),
+                Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', price=41.6,
+                        daily_pnl=-9.0)]
+        a_word = NOT_AN_ANSWER[3]
+        assert a_word.of('cancel_all') == 'ok'
+        rpc = AccountRpc(book, cancel_all=a_word.to('cancel_all'))
+        result = _liquidate(rpc, '--yes')
+        assert rpc.more_than_reads.count('cancel_all') == 1
+        _nothing_twice_and_nothing_else(rpc, book, result)
