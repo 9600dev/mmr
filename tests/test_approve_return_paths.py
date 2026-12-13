@@ -785,6 +785,18 @@ def _(ctx):
     return _approve(ctx, ctx.quantity_proposal(), resume=True)
 
 
+@path('resume flag on a stale pending row', success=False, flagged=True, status='EXPIRED', requests=0, orders=0,
+      **_BUG_51)
+def _(ctx):
+    # The flag does not make a resume: only an APPROVED row - a claim somebody
+    # holds - is exempt from the age rule. A row nobody ever claimed, three
+    # days old, is expired like every other stale PENDING proposal, whatever
+    # the caller asked for; nothing is claimed and nothing is sent.
+    proposal_id = ctx.quantity_proposal(BHP_ADR, 'BUY', 300.0)
+    backdate(ctx.store, proposal_id, THREE_DAYS)
+    return _approve(ctx, proposal_id, resume=True)
+
+
 @path('resume flag on an executed row', success=False, flagged=False, status='EXECUTED', requests=0, orders=1)
 def _(ctx):
     proposal_id = ctx.quantity_proposal()
@@ -914,6 +926,7 @@ def test_the_defect_rows_are_the_ones_this_file_knows():
         'pending past its ttl': 'BUG-51',
         "pending past its ttl: a strategy's amount-sized BUY": 'BUG-51',
         'already expired': 'BUG-51',
+        'resume flag on a stale pending row': 'BUG-51',
         'final transition lost to another writer': 'BUG-36',
         'resume: the resumed request is placed, final transition lost to another writer': 'BUG-36',
         'resume: reply was lost, catalogue now unreachable': 'BUG-35',
