@@ -26,7 +26,9 @@ and the second.
 
 Deliberately NOT generated, because each is a known defect pinned elsewhere as
 ``xfail(strict)``: an entry without module / class_name and an emptied file
-(BUG-15), and a failing persistence write (BUG-14).
+(BUG-15), a failing persistence write (BUG-14), and a strategy whose own
+enable() ANSWERS a state that is not enabled instead of raising (NEW-WP-13-1:
+``ChildProcess`` below always reports the state it was asked to start in).
 
 What the machine reaches. "For ALL sequences" is the property it states; thirty
 examples of thirty steps are a sample of them, drawn with a weight on signals
@@ -53,10 +55,22 @@ before its worker is known to have started: 0 runs of 8, although ``enable``
 below states the rule - it needs a disabled strategy edited into an entry only
 its child can refuse, the enable that then fails, and a restart or a sound edit
 after it. They are pinned as examples for every state a disable can find a
-strategy in and every way an enable can fail: "What is stored is the operator's
-last instruction" in tests/test_runtime_authority_lifecycle.py, and
+strategy in, and for three of the four ways in which an enable is reported as
+failed - the strategy's own enable() raises, its worker cannot start, the
+gauntlet refuses it: "What is stored is the operator's last instruction" in
+tests/test_runtime_authority_lifecycle.py, and
 ``TestAnEnableThatFailedIsNotCarriedOutLater`` in
 tests/test_runtime_gauntlet_enable.py.
+
+The fourth way is not an example of the rule. It is a defect of the runtime,
+NEW-WP-13-1, pinned in those same two places as ``xfail(strict)``: an enable
+that the strategy's own enable() - in-process, or in its child - ANSWERS with a
+state that is not enabled, without raising. The operator is told that it
+failed; it is stored as enabled all the same, and the next restart or the next
+edit starts the strategy, RUNNING and authorized to open. This machine cannot
+reach it (see "Deliberately NOT generated" above), so "an enable that fails is
+not stored" in ``enable`` below is the rule the service does keep for every
+enable generated here, and says nothing about that one.
 """
 import os
 import shutil
