@@ -38,6 +38,14 @@ What is stated here does not mention that variable, except to take it away:
   or, as in every sealed module, the interpreter's own function - and whichever
   thread entered the seal: the main one, or the worker a helper's command runs
   in (which is who enters ``run_mmr``'s);
+* and whichever thread a seal holds makes the attempt - the one that entered it,
+  or one started inside it: a plain thread, a daemon (the one place production
+  code starts a child does it from one), a thread somebody named, a worker of
+  the event loop or of a pool of threads - at its first attempt and at every
+  later one, inside one seal or inside a seal within a seal (which is what a
+  command run by ``run_mmr`` in a sealed module is in), and whether or not a
+  fork server is already running (a running one forks the child itself: the
+  request is all it takes);
 * that holds for the helpers as well - also where a helper reaches past the
   recorder the harness puts under it, while its module is being loaded, and in
   the one place where helpers are called before any fixture exists (a sweep over
