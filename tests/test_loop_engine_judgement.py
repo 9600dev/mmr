@@ -430,6 +430,11 @@ def _engine_holding(records: dict, batch):
     (_record(add_pct=_ABSENT), 'add_pct None is not a finite number'),
     (_record(add_pct=float('inf')), 'add_pct inf is not a finite number'),
     (_record(add_pct=[2.0]), 'add_pct [2.0] is not a finite number'),
+    # more than one thing wrong: one reason is given - the side before the entry, the entry before a threshold,
+    # the stop before the target
+    (_record(side='BUY', entry=0, stop_pct=None), "side 'BUY' is not LONG or SHORT"),
+    (_record(entry=0, stop_pct=None, add_pct=None), 'entry 0 is not a finite number above 0'),
+    (_record(stop_pct=float('inf'), add_pct=None), 'stop_pct inf is not a finite number'),
     (None, 'the record is not a dict'),
     ('LONG 350@50.00', 'the record is not a dict'),
     (('LONG', 50.0, 350), 'the record is not a dict'),
@@ -629,6 +634,7 @@ def test_through_the_hook_every_answer_ends_in_one_message_or_in_silence_and_the
     holds_exactly(alerts, positions, prices)
     if alerts:
         assert result.inject == [message_of(alerts)] and loop.slept == []
+        assert type(result.inject[0]) is loop.engine.User        # a message of the user's kind, not bare text
     else:
         assert result.inject is None and len(loop.slept) == 1
     assert loop.state['last_monitor_time'] == loop.clock.now
@@ -712,6 +718,23 @@ def test_the_hook_does_not_swallow_a_cancellation(stop):
     loop.engine.TradingLoop._check_tracked_positions = classmethod(stopped)
     with pytest.raises(type(stop)):
         loop.pass_()
+
+
+@pytest.mark.parametrize('while_asking_for', ['the batch', 'the quote of one symbol'])
+def test_a_cancellation_that_arrives_while_quotes_are_asked_for_leaves_the_check_and_the_hook(while_asking_for):
+    """The same through the check as it is. A cancellation raised while the batch
+    is awaited - or, the batch having failed, while one symbol's quote is - is not
+    one of the failures the check reads as "no quote": it leaves the check and the
+    hook, no alert is made of it and no further quote is asked for."""
+    positions = [LONG_FROM_50, ('PLS', 'SHORT', 4.58, 3800, -3.0, 3.5)]
+    if while_asking_for == 'the batch':
+        loop, asked = Loop(positions, asyncio.CancelledError()), [('batch', ['BHP', 'PLS'], '', '')]
+    else:
+        loop = Loop(positions, RuntimeError('snapshot-batch failed'), single={'BHP': asyncio.CancelledError()})
+        asked = [('batch', ['BHP', 'PLS'], '', ''), ('single', 'BHP', '', '')]
+    with pytest.raises(asyncio.CancelledError):
+        loop.pass_()
+    assert loop.quotes.asked == asked
 
 
 def test_a_helper_that_is_not_there_at_all_is_a_degraded_monitor_not_a_dead_hook():
@@ -974,6 +997,7 @@ def test_today_an_hour_of_a_closed_venue_is_a_message_per_position_check_and_non
     while loop.clock.now - started < 3600:
         result = loop.pass_()
         if not result.inject:
+            assert loop.slept[-1] > 0                              # (a hook that sleeps for no time would spin here)
             loop.clock.now += loop.slept[-1]                       # nothing was due: the hook slept, the model had no turn
             continue
         if result.inject == [named]:

@@ -91,7 +91,9 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import inspect
+import io
 import json
 import re
 import subprocess
@@ -931,8 +933,8 @@ def test_an_order_written_after_a_track_position_call_in_one_block_is_at_the_bro
 
 def what_track_position_did(config: dict, watchlist: dict, symbol, side, entry, qty, stop_pct=None, add_pct=None):
     """``TradingLoop.track_position`` as it stood before fix unit U18 (base commit
-    4bbe2ef), transcribed statement for statement - but for the confirmation it
-    prints last - over ``watchlist``. Raises where it raised."""
+    4bbe2ef), transcribed statement for statement over ``watchlist``. Raises
+    where it raised, and prints the confirmation it printed."""
     if stop_pct is None:
         stop_pct = config.get("monitor_stop_pct", -1.5)
     if add_pct is None:
@@ -944,14 +946,20 @@ def what_track_position_did(config: dict, watchlist: dict, symbol, side, entry, 
         "stop_pct": float(stop_pct),
         "add_pct": float(add_pct),
     }
+    print(f"[Position Monitor] Tracking {symbol} {side} {qty}@{entry} "
+          f"(stop: {stop_pct}%, add: {add_pct}%)")
 
 
 def _how_it_ended(call) -> tuple:
+    """('returned', what it printed) - or ('raised', the exception's type, its
+    words, what it had printed)."""
+    printed = io.StringIO()
     try:
-        call()
+        with contextlib.redirect_stdout(printed):
+            call()
     except Exception as error:
-        return 'raised', type(error).__name__, str(error)
-    return ('returned',)
+        return 'raised', type(error).__name__, str(error), printed.getvalue()
+    return 'returned', printed.getvalue()
 
 
 _a_number = st.one_of(
@@ -988,18 +996,23 @@ def test_the_calls_drawn_below_return_and_raise_in_numbers():
 
 
 @_SETTINGS
-@given(call=_calls, by_its_class=st.booleans(), configured=st.sampled_from([{}, {'monitor_stop_pct': 0},
-                                                                             {'monitor_add_pct': -2.0},
-                                                                             {'monitor_stop_pct': 'tight'}]))
+@given(call=_calls, by_its_class=st.booleans(),
+       configured=st.sampled_from([{}, {'monitor_stop_pct': 0}, {'monitor_add_pct': -2.0}, {'monitor_stop_pct': 'tight'},
+                                   {'monitor_stop_pct': _ABSENT}, {'monitor_add_pct': _ABSENT},
+                                   {'monitor_stop_pct': _ABSENT, 'monitor_add_pct': _ABSENT}]))
 def test_track_position_returns_or_raises_exactly_as_it_did_before_the_unit(call, by_its_class, configured):
     """The general statement, of which the blocks above are instances. For EVERY
     call - any symbol, any side, any numbers, typed or left to the configured
-    defaults, through the class or through the module's function: it raises
+    defaults (or, where the configuration has none, to the engine's own -1.5 and
+    2.0), through the class or through the module's function: it raises
     exactly when the call as it stood before the unit raised, with the same
-    exception, and otherwise the watchlist is exactly what that call left. A block
-    ends at a ``track_position`` call where it always ended, and nowhere else."""
+    exception, and otherwise the watchlist is exactly what that call left and the
+    confirmation it prints is that call's, word for word. A block ends at a
+    ``track_position`` call where it always ended, and nowhere else."""
     engine = load_loop_engine()
     engine.TradingLoop.config.update(configured)
+    for key in [key for key, value in configured.items() if value is _ABSENT]:
+        del engine.TradingLoop.config[key]
     held = {'BHP': {'side': 'SHORT', 'entry': 51.0, 'qty': 200, 'stop_pct': -3.0, 'add_pct': 4.0}}
     engine.TradingLoop._state['tracked_positions'].update({symbol: dict(record) for symbol, record in held.items()})
     reference = {symbol: dict(record) for symbol, record in held.items()}
