@@ -24,6 +24,7 @@ The universally quantified form of the same statements is the spec:
 ``tests/invariants/test_command_to_order.py``.
 """
 import datetime as dt
+import itertools
 import json
 import math
 import sys
@@ -33,6 +34,7 @@ import pytest
 
 from command_harness import (ACCOUNT, AMD, AMD_CALL, BHP_ADR, BHP_ASX, SHOP, TOYOTA, Desk, Holding, Listing,
                              catalogue, no_role_and_no_key, run_cli, sdk_over)
+from command_harness import a_wide_screen, rows_on_the_screen
 from trader.common.reactivex import SuccessFail
 
 
@@ -291,23 +293,76 @@ class TestCloseSendsTheReducingOrder:
         reply = json.loads(capsys.readouterr().out)
         assert reply['success'] is False and f'Row #{row} not found' in reply['message']
 
-    def test_a_row_number_is_the_row_of_the_table_that_was_shown(self, capsys):
+    @pytest.mark.parametrize('reported', list(itertools.permutations(range(3))), ids=lambda order: (
+        'reported ' + ', '.join(('AMD', 'SHOP', 'the call')[at] for at in order)))
+    def test_a_row_number_is_the_row_of_the_table_that_was_shown(self, reported, capsys):
         """The operator reads a number off the `portfolio` table and types
         `close N`. The table and the map `close N` looks the number up in are
         numbered in two places; here every row of the table is closed by its
-        number and must be the position that row shows."""
-        mmr, _ = sdk_over(_book())
+        number and must be the position that row shows.
+
+        In whichever order trader_service reports the three positions: all six
+        are tried. The table is ordered by the day's P&L, not by arrival, and
+        so must the numbers be. With the book reported in the table's own
+        order and in no other - as it was here until the third review - a row
+        map numbered in order of ARRIVAL passed this test and every other one:
+        reported SHOP, the call, AMD, `close 1` sent BUY 40 SHOP where row 1
+        shows AMD. (Over all books and both tables: the spec, statement 5.)"""
+        def book():
+            desk = _book()
+            desk.holdings = [desk.holdings[at] for at in reported]      # the order they are reported in
+            return desk
+
+        mmr, _ = sdk_over(book())
         run_cli(mmr, ['portfolio', '--table'], interactive=True)
         shown = {row['#']: row for row in json.loads(capsys.readouterr().out)['data']}
         assert [shown[n]['conId'] for n in sorted(shown)] == [AMD.con_id, SHOP.con_id, AMD_CALL.con_id]
 
         for number, row in shown.items():
-            mmr, rpc = sdk_over(_book())
+            mmr, rpc = sdk_over(book())
             run_cli(mmr, ['portfolio', '--table'], interactive=True)
             run_cli(mmr, ['close', str(number), '--yes'], interactive=True)
             order = _order(rpc)
             assert (order.con_id, order['quantity']) == (row['conId'], abs(row['position'])), f'close {number}'
             assert order['action'] == ('SELL' if row['position'] > 0 else 'BUY')
+
+    @pytest.mark.parametrize('table', ['portfolio --table', 'positions'])
+    def test_the_number_typed_is_the_number_on_the_screen(self, table, capsys):
+        """The same, read as a person at the REPL reads it: off the table as it
+        is DRAWN, in text, not off the JSON a program would get. The two can
+        be numbered apart - the card view of the same portfolio is drawn in
+        ticker order, where the table and the row map are in P&L order - and
+        the tests above would not see a table that is.
+
+        The book is reported AMD, SHOP, the call: neither table's own order.
+        The `portfolio` table is by the day's P&L (the call, AMD, SHOP) and
+        the `positions` table by currency (SHOP, then the two in dollars).
+        Nor is any other column of the portfolio table in the day's order,
+        up or down - conId, ticker, size, price, value, unrealized and
+        realized P&L each put the three rows differently - so numbers taken
+        from a table sorted by the wrong column do not pass for these."""
+        def book():
+            return Desk(holdings=[
+                Holding(AMD, 11, 150.0, daily_pnl=3.0, unrealized_pnl=640.0, realized_pnl=-15.0),
+                Holding(SHOP, -40, 90.0, daily_pnl=1.0, unrealized_pnl=-200.0, realized_pnl=75.0),
+                Holding(AMD_CALL, 2, 5.0, daily_pnl=5.0, unrealized_pnl=120.0, realized_pnl=30.0)])
+        in_its_own_order = {'portfolio --table': [AMD_CALL.con_id, AMD.con_id, SHOP.con_id],
+                            'positions': [SHOP.con_id, AMD.con_id, AMD_CALL.con_id]}
+
+        with a_wide_screen():
+            mmr, _ = sdk_over(book())
+            run_cli(mmr, table.split(), json_mode=False, interactive=True)
+            drawn = rows_on_the_screen(capsys.readouterr().out)
+            assert [row['#'] for row in drawn] == ['1', '2', '3']
+            assert [int(row['conId']) for row in drawn] == in_its_own_order[table]
+
+            for row in drawn:
+                mmr, rpc = sdk_over(book())
+                run_cli(mmr, table.split(), json_mode=False, interactive=True)
+                run_cli(mmr, ['close', row['#'], '--yes'], json_mode=False, interactive=True)
+                order = _order(rpc)
+                assert order.con_id == int(row['conId']), f'close {row["#"]} after `{table}`'
+                assert order['action'] == ('BUY' if row['position'].startswith('-') else 'SELL')
 
     def test_the_reply_says_what_was_closed(self, capsys):
         mmr, rpc = sdk_over(_book())
