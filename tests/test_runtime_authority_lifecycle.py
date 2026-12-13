@@ -37,7 +37,16 @@ The last section is about what is STORED for an enable or a disable. It is the
 operator's last instruction, whatever state the instruction found the strategy
 in: a disable given to a strategy that is not RUNNING - waiting for its history,
 failed, never enabled, or disabled by a disable that was lost - is stored like
-any other, and an enable the strategy refused is not stored at all.
+any other, and an enable the strategy refused by RAISING is not stored at all.
+
+That last clause is about ONE way of refusing - the only way of the strategy's
+own that this file pins as working. A strategy's ``enable()`` can also ANSWER,
+without raising, a state that is not enabled: ERROR, INSTALLED, DISABLED. The
+operator is then told that the enable failed, and it is stored as enabled all
+the same: the next restart, or the next edit of the entry or of the source,
+starts the strategy, RUNNING and authorized to open. That is a third regression
+pinned as ``xfail(strict)``, NEW-WP-13-1, at the end of the section (its
+child-process half is in tests/test_runtime_gauntlet_enable.py).
 """
 import asyncio
 import logging
@@ -876,6 +885,18 @@ class TestAConfigurationFileIsAppliedWhole:
 # restart, and a reload of an edited entry or source. (An enable whose WORKER
 # could not start, and one the gauntlet refused, need a child process and a
 # gauntlet store: tests/test_runtime_gauntlet_enable.py.)
+#
+# The enable of a deployed strategy is reported to the operator as failed in
+# four cases, and "an enable that failed is not carried out later" is pinned as
+# working for three of them: the strategy's own enable() RAISES (here), its
+# worker cannot start, the gauntlet refuses it (both in
+# tests/test_runtime_gauntlet_enable.py). The fourth is the one in which the
+# runtime does not do it. A strategy's enable() may also ANSWER, without
+# raising, a state that is not enabled; the RPC reports that as a failure like
+# the others ("Strategy could not be enabled"), and the runtime has by then
+# stored the enable. NEW-WP-13-1: the last tests of
+# ``TestAnEnableIsStoredOnceTheStrategyHasAcceptedIt`` state the rule for that
+# case and are ``xfail(strict)``.
 
 _GATED = '''
 import os
@@ -889,7 +910,10 @@ class Gated(Strategy):
     """A strategy whose own enable() has a say, as strategies/smi_crossover.py's
     has: it raises while it cannot start at all, answers "waiting for my
     history" while that is missing, and runs otherwise. Each obstacle is a file
-    beside this one, so that a test can put it there and take it away again."""
+    beside this one, so that a test can put it there and take it away again.
+    A file named answers-ERROR (-INSTALLED, -DISABLED) makes it ANSWER that
+    state, without raising: an enable() that could not start and says so in
+    what it returns."""
     THRESHOLD = 20
 
     def enable(self):
@@ -898,6 +922,10 @@ class Gated(Strategy):
         if os.path.exists(os.path.join(_BESIDE, 'history-is-missing')):
             self.state = StrategyState.WAITING_HISTORICAL_DATA
             return self.state
+        for refusal in ('ERROR', 'INSTALLED', 'DISABLED'):
+            if os.path.exists(os.path.join(_BESIDE, 'answers-' + refusal)):
+                self.state = StrategyState[refusal]
+                return self.state
         return super().enable()
 
     def on_prices(self, prices):
@@ -934,6 +962,22 @@ def _what_reads_the_store(service, runtime, deployed_as, module, afterwards):
     current = runtime.get_strategy('review')
     assert current is not None, 'the deployment did not load'
     return runtime, current, runtime._opening_authorized('review', current.ctx.deployment_generation)
+
+
+def _the_scenario_must_hold(step, *args):
+    """A step that sets a scenario up, in a test whose last assertion is a
+    strict xfail. An xfail that its own scenario can satisfy by breaking pins
+    nothing, so a step that does not hold FAILS the test: the xfails that use
+    this expect an AssertionError from their last line, and nothing else."""
+    try:
+        return step(*args)
+    except AssertionError as broken:
+        pytest.fail(f'the scenario is broken, which is not the defect this test pins: {broken}')
+
+
+def _enabled_and_then_disabled(runtime):
+    assert runtime.enable_strategy('review') == StrategyState.RUNNING
+    assert runtime.disable_strategy('review') == StrategyState.DISABLED
 
 
 class TestADisableIsStoredWhateverStateItFindsTheStrategyIn:
@@ -1012,6 +1056,13 @@ class TestADisableIsStoredWhateverStateItFindsTheStrategyIn:
 
 
 class TestAnEnableIsStoredOnceTheStrategyHasAcceptedIt:
+    """The rule the class is named for, and how far the runtime keeps it. An
+    enable() that RAISES has not accepted, and nothing is stored; one that
+    answers WAITING_HISTORICAL_DATA has, and the enable stands. One that ANSWERS
+    a state that is not enabled has not accepted either - the operator is told
+    so - and the runtime stores the enable all the same: NEW-WP-13-1, the
+    strict xfails at the end of the class."""
+
     PREVIOUSLY = {'nobody had enabled or disabled it': StrategyState.INSTALLED,
                   'the operator had disabled it': StrategyState.DISABLED}
 
@@ -1070,3 +1121,79 @@ class TestAnEnableIsStoredOnceTheStrategyHasAcceptedIt:
         _, current, reopened = _what_reads_the_store(service, runtime, deployed_as, module, 'a restart')
 
         assert current.state == StrategyState.WAITING_HISTORICAL_DATA and not reopened
+
+    # ---- NEW-WP-13-1 ---------------------------------------------------------
+    #
+    # ``Strategy.enable()`` returns a state, and nothing obliges a strategy to
+    # raise when it cannot start: it may set itself to ERROR and return that
+    # (``on_error`` is the base class's own way of setting it), or leave itself
+    # INSTALLED or DISABLED. ``StrategyRuntime.enable_strategy`` takes whatever
+    # comes back, grants the deployment a generation, STORES THE ENABLE and
+    # returns the state; ``StrategyServiceApi.enable_strategy`` then tells the
+    # operator "Strategy could not be enabled". In this process nothing runs and
+    # nothing can open - the first test below, which holds - and the store says
+    # "enabled". The next restart of the service (``supervise()`` restarts a
+    # crashed service by itself), or the next edit of the entry or of the
+    # source, starts the strategy: RUNNING, and authorized to open. Where the
+    # operator had DISABLED the strategy, the enable they were told had failed
+    # has also replaced the disable that was stored.
+
+    ANSWERS = ['ERROR', 'INSTALLED', 'DISABLED']
+
+    def _asked_to_enable_while_it_answers(self, service, answers, previously):
+        """'review' as ``_gated`` deploys it and ``previously`` as above; then
+        the operator's enable, given through the RPC while the strategy's own
+        enable() answers ``answers``. Whatever made it answer so is out of the
+        way again when this returns (runtime, strategy, deployed_as, module, the
+        RPC's answer, the state the strategy was left in, whether it could open)."""
+        obstacle = service.strategies / f'answers-{answers}'
+        runtime, strategy, deployed_as, module = _the_scenario_must_hold(_gated, service)
+        if previously == 'the operator had disabled it':
+            _the_scenario_must_hold(_enabled_and_then_disabled, runtime)
+        obstacle.touch()
+        try:
+            answer = asyncio.run(StrategyServiceApi(runtime).enable_strategy('review'))
+        finally:
+            obstacle.unlink()
+        left_in = strategy.state
+        could_open = runtime._opening_authorized('review', strategy.ctx.deployment_generation)
+        return runtime, strategy, deployed_as, module, answer, left_in, could_open
+
+    @pytest.mark.parametrize('previously', sorted(PREVIOUSLY))
+    @pytest.mark.parametrize('answers', ANSWERS)
+    def test_an_enable_the_strategy_answered_as_not_enabled_starts_nothing_in_this_process(
+            self, service, answers, previously):
+        """What is right today, and stays right however NEW-WP-13-1 is put
+        right: the strategy is left in the state its own enable() answered, and
+        it cannot open."""
+        _, strategy, _, _, _, left_in, could_open = self._asked_to_enable_while_it_answers(
+            service, answers, previously)
+        assert left_in == StrategyState[answers], 'the strategy did answer it'
+        assert not could_open
+        assert strategy.ctx.auto_execute is True, 'armed: its state is all that keeps it from opening'
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+        "NEW-WP-13-1: an enable that the strategy's own enable() ANSWERS with a state that is not enabled "
+        '(ERROR, INSTALLED or DISABLED; no exception) is reported to the operator as failed and is stored '
+        'as enabled all the same - the next restart, or the next edit of the entry or of the source, '
+        'starts the strategy RUNNING and authorized to open'))
+    @pytest.mark.parametrize('afterwards', AFTERWARDS)
+    @pytest.mark.parametrize('previously', sorted(PREVIOUSLY))
+    @pytest.mark.parametrize('answers', ANSWERS)
+    def test_an_enable_the_operator_was_told_had_failed_is_not_carried_out_later(
+            self, service, answers, previously, afterwards):
+        """Either the operator is not told that the enable failed, or nothing
+        carries it out later - not a restart, and not an edit. Written for
+        either repair: an enable answered so is not stored, or it is stored and
+        the operator is told what was done with it."""
+        runtime, strategy, deployed_as, module, answer, left_in, _ = self._asked_to_enable_while_it_answers(
+            service, answers, previously)
+
+        _, current, reopened = _the_scenario_must_hold(
+            _what_reads_the_store, service, runtime, deployed_as, module, afterwards)
+
+        started = current.state in (StrategyState.RUNNING, StrategyState.WAITING_HISTORICAL_DATA)
+        assert answer.is_success() or not (started or reopened), (
+            f'{previously}; then its own enable() answered {left_in.name} and the operator was told '
+            f'{answer.error!r}. After {afterwards} the strategy is {current.state.name}, authorized to open: '
+            f'{reopened}')
