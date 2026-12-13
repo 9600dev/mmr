@@ -32,6 +32,7 @@ from trader.data.data_access import SecurityDefinition
 from trader.data.duckdb_store import DuckDBConnection
 from trader.data.proposal_store import ProposalStore
 from trader.sdk import MMR
+from trader.trading.proposal import ExecutionSpec
 
 NAN = float('nan')
 INF = float('inf')
@@ -112,6 +113,47 @@ class Quote:
                           and math.isfinite(value) and value > 0)
             return (value if is_a_price else otherwise) * factor
         return Quote(last=side(self.last, 41.0), ask=side(self.ask, 41.5), bid=side(self.bid, 40.5))
+
+
+# --------------------------------------------------------------------------
+# Orders that are not the default one
+# --------------------------------------------------------------------------
+
+def execution_specs_for(side: str, market: float) -> tuple[ExecutionSpec, ...]:
+    """Six execution specs for ``side`` on a listing that trades at ``market``.
+
+    The first is the default one: at the market, no exit legs, DAY. A proposal
+    that carries it cannot show that approval sent the order that was
+    reviewed - take the exit legs, the limit or the time in force away from it
+    and it is the same dict. The other five differ from the default in every
+    field an order is built from, between them: the order type and its limit,
+    each kind of exit and its legs, the time in force and its date, the
+    outside-regular-hours and the overnight flags.
+
+    Every leg is on its own side of the entry - of the limit for a LIMIT entry
+    (so the three LIMIT specs are acceptable whatever the quote is), of
+    ``market`` for an entry at the market - and ``propose`` accepts each of
+    them for a proposal that opens. At a price so low that a cent is no longer
+    small against it the rounding can put a leg on the entry; a caller that
+    lets the price fall that far asks
+    ``spec.validate(action=side, reference_price=market)`` first.
+    """
+    below, above = round(market * 0.83, 2), round(market * 1.27, 2)
+    stop, target = (below, above) if side == 'BUY' else (above, below)
+    limit = round(market * (0.97 if side == 'BUY' else 1.04), 2)
+    # A trail is stated as a percentage or as an amount, never both: a BUY's
+    # here is the one, a SELL's the other.
+    trail = dict(trailing_stop_percent=2.5) if side == 'BUY' else dict(trailing_stop_amount=round(market * 0.031, 2))
+    return (
+        ExecutionSpec(),
+        ExecutionSpec(order_type='LIMIT', limit_price=limit, tif='GTC', outside_rth=False),
+        ExecutionSpec(exit_type='STOP_LOSS', stop_loss_price=stop),
+        ExecutionSpec(exit_type='BRACKET', take_profit_price=target, stop_loss_price=stop, tif='GTC'),
+        ExecutionSpec(order_type='LIMIT', limit_price=limit, exit_type='BRACKET', take_profit_price=target,
+                      stop_loss_price=stop, tif='GTD', good_till_date='20261231 16:00:00'),
+        ExecutionSpec(order_type='LIMIT', limit_price=limit, exit_type='TRAILING_STOP', allow_overnight=True,
+                      **trail),
+    )
 
 
 # --------------------------------------------------------------------------
