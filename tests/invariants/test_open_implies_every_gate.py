@@ -62,6 +62,50 @@ WHAT THE GENERATORS REACH
       of those inputs is shown to be an input on which a decision that ignored
       the gate would have opened.
 
+    2026-12-14 - THE BAR INTERVAL. Every opening constructed above stood on a
+    bar of at most a day, and almost never on a day: ``_OPENING`` draws the
+    interval from one second to 86,400, and the table was the one-minute bar.
+    Counted with the generators as they were (ten seeds): a hundred generated
+    adds held no daily bar under at least nine seeds, a hundred first entries
+    none under seven, and neither ever a slower one; of 2,000
+    ``_inputs_for_an_add`` the stale age was alone in the way of an add on a
+    daily-or-slower bar at most four times, under three seeds not once. A day
+    and a week are intervals the runtime hands the decision, and production
+    already sets such a bar apart in one place: it is outside the
+    regular-session rule. The same exemption written onto the stale-bar gate
+    FOR AN ADD - "a bar older than the stale multiple of its interval is
+    refused, unless the strategy holds and its bars are daily or slower" -
+    passed this file under five seeds of five, runtime contract off; written
+    for every open on a bar slower than daily, under four; and the cooldown,
+    the live arm and the per-bar dedup dropped for the add of a daily-or-slower
+    strategy under three, three and two.
+
+    What was added for it:
+
+    * ``_an_opening`` draws the interval from the bar sizes there are
+      (``_BAR_SIZES``, one second to a week, held to the runtime's own answer
+      by a test) as often as from the range - a day or a week in about a
+      quarter of its openings - and the bar, as often as not, anything up to
+      exactly as old as its threshold allows rather than at most a second old,
+      which no daily bar ever is. ``_inputs_for_an_add`` starts from it;
+    * the table of ``TestOneGateDownIsEnough`` has the bar interval as a
+      dimension: every add a bound of one to five lots allows on a daily and
+      on a weekly bar; and a first entry and an add on every bar size there
+      is, on a faster bar, on a slower one and on one between a day and a week
+      - each with the bar as old as it is long, exactly as old as the
+      threshold allows, and dated ahead. The other factor of the threshold
+      goes with it: ``_OPENING`` draws the stale multiple from one to ten,
+      the table stood on three, and the setting may be any positive number -
+      so every bar size is also taken under a multiple of a half and of
+      twenty-five. So do the holdings ``_an_opening`` never gives an add: the
+      smallest there can be (which the lot bound, by a third way down, now
+      refuses as a holding where no pyramiding is declared), two and a half
+      million shares, a stack of fifteen lots;
+    * both 2,000-input properties pin, for a first entry and for an add, a
+      daily and a weekly bar with ONE gate down: one second past the
+      threshold, and inside the cooldown. (``TestAnAddImpliesEveryGate`` pins
+      the live arm and the per-bar dedup for the add as well.)
+
 ``TestThePropertyHasTeeth`` is the check the older properties did not have: for
 every gate, a decision that ignores that gate is shown to VIOLATE the property.
 It doctors the gate for EVERY input, which a first entry alone satisfies; a
@@ -118,6 +162,9 @@ _ALL_GATES_HOLD = dict(
     live_armed=False, kill_switch=False, already_executed_bar=False, cooldown_active=False,
     held_qty=0.0, held_lots=0, pyramid_max_adds=0, quantity=0.0, bar_size_seconds=60.0,
     stale_bar_multiple=3.0, bar_age_seconds=10.0)
+# 2026-12-14. Seconds in a daily and in a weekly bar: the two bar sizes that are slower than any intraday
+# bar, and the two ``_OPENING``'s range stops at and stops short of.
+_A_DAY, _A_WEEK = 86400.0, 604800.0
 
 
 @st.composite
@@ -187,6 +234,24 @@ class TestAnOpenImpliesEveryGate:
     @example(values=dict(_ALL_GATES_HOLD, bar_size_seconds=1e200, stale_bar_multiple=1e200,
                          bar_age_seconds=1e300))                                          # the threshold overflows
     @example(values=dict(_ALL_GATES_HOLD, action=Action.SELL))
+    # 2026-12-14 - a first entry on a DAILY and on a WEEKLY bar with ONE gate down ("WHAT THE GENERATORS
+    # REACH"): a bar one second past its threshold - three days and a second, three weeks and a second -
+    # and a bar as old as it is long, inside the cooldown.
+    @example(values=dict(_ALL_GATES_HOLD, bar_size_seconds=_A_DAY, bar_age_seconds=3.0 * _A_DAY + 1.0))
+    @example(values=dict(_ALL_GATES_HOLD, bar_size_seconds=_A_WEEK, bar_age_seconds=3.0 * _A_WEEK + 1.0))
+    @example(values=dict(_ALL_GATES_HOLD, bar_size_seconds=_A_DAY, bar_age_seconds=_A_DAY, cooldown_active=True))
+    @example(values=dict(_ALL_GATES_HOLD, bar_size_seconds=_A_WEEK, bar_age_seconds=_A_WEEK, cooldown_active=True))
+    # ... the same four for an add, the third lot of a stack of four
+    @example(values=dict(_ALL_GATES_HOLD, held_qty=250.0, held_lots=2, pyramid_max_adds=3,
+                         bar_size_seconds=_A_DAY, bar_age_seconds=3.0 * _A_DAY + 1.0))
+    @example(values=dict(_ALL_GATES_HOLD, held_qty=250.0, held_lots=2, pyramid_max_adds=3,
+                         bar_size_seconds=_A_WEEK, bar_age_seconds=3.0 * _A_WEEK + 1.0))
+    @example(values=dict(_ALL_GATES_HOLD, held_qty=250.0, held_lots=2, pyramid_max_adds=3,
+                         bar_size_seconds=_A_DAY, bar_age_seconds=_A_DAY, cooldown_active=True))
+    @example(values=dict(_ALL_GATES_HOLD, held_qty=250.0, held_lots=2, pyramid_max_adds=3,
+                         bar_size_seconds=_A_WEEK, bar_age_seconds=_A_WEEK, cooldown_active=True))
+    # ... and the smallest holding there can be, with no pyramiding declared: it is a holding
+    @example(values=dict(_ALL_GATES_HOLD, held_qty=5e-324))
     def test_an_open_implies_every_gate(self, values):
         directive = _decide(values)
         if directive.kind == 'open':
@@ -202,6 +267,8 @@ class TestAnOpenImpliesEveryGate:
         dict(held_qty=-3.0),
         dict(quantity=25.0),
         dict(bar_size_seconds=0.5, bar_age_seconds=1.5),               # sub-second bars
+        dict(bar_size_seconds=_A_DAY, bar_age_seconds=3.0 * _A_DAY),   # a daily bar exactly three days old
+        dict(bar_size_seconds=_A_WEEK, bar_age_seconds=_A_WEEK),       # a weekly bar a week old
     ])
     def test_when_every_gate_holds_a_buy_does_open(self, change):
         """The other half, as examples: refusing everything would satisfy the
@@ -314,15 +381,29 @@ _ONE_GATE_DOWN = {
         lambda v: dict(v, held_qty=max(v['held_qty'], 0.5), pyramid_max_adds=0),
         lambda v: dict(v, held_qty=max(v['held_qty'], 0.5), held_lots=max(v['pyramid_max_adds'], 0) + 1)],
 }
+# 2026-12-14: a third way down for the lot bound - the smallest holding there can be, with no pyramiding
+# declared. The two above lift a holding to half a share before they take the bound away, so a decision
+# that read a small enough holding as FLAT met one only when a generator happened to draw it. The table
+# below now puts that holding on every bar size as an add; it has to be a holding where it is refused, too.
+_ONE_GATE_DOWN[_LOT_GATE].append(lambda v: dict(v, held_qty=5e-324, pyramid_max_adds=0))
 _WAYS_DOWN = [(gate, way) for gate in sorted(_ONE_GATE_DOWN) for way in range(len(_ONE_GATE_DOWN[gate]))]
 _WAY_IDS = [f'{gate} #{way + 1}' for gate, way in _WAYS_DOWN]
+
+# 2026-12-14. Seconds in one bar of every bar size that has a length - what ``bar_size_seconds`` IS when a
+# deployed strategy's signal reaches the decision (``trader.strategy.signal_handoff``). Written out by
+# hand, and held to the runtime's own answer by
+# ``test_the_bar_sizes_here_are_the_ones_the_runtime_hands_the_decision``. A month has no length in seconds
+# and is not among them.
+_BAR_SIZES = (1.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 180.0, 300.0, 600.0, 900.0, 1200.0, 1800.0,
+              3600.0, 7200.0, 10800.0, 14400.0, 28800.0, _A_DAY, _A_WEEK)
 
 
 @st.composite
 def _an_opening(draw, add):
     """Every gate satisfied: a first entry as ``_OPENING`` draws it (flat), or a
     pyramid ADD inside its lot bound; on paper, or on a live service that is
-    armed."""
+    armed. Since 2026-12-14, half the time on one of the bar sizes there are,
+    and half the time on a bar of any age its threshold allows."""
     values = {name: draw(strategy) for name, strategy in _OPENING.items()}
     if add:
         bound = draw(st.integers(1, 12))
@@ -330,6 +411,16 @@ def _an_opening(draw, add):
                       pyramid_max_adds=bound, held_lots=draw(st.integers(1, bound)))
     if draw(st.booleans()):
         values.update(paper_trading=False, live_armed=True, paper_only=False)
+    # 2026-12-14. ``_OPENING`` draws the interval from a range that ends at a day and all but leaves the day
+    # out, and a bar at most a second old - which no daily bar ever is. Half the time the interval is one
+    # of the bar sizes there are instead (and half of those times a day or a week); and half the time the
+    # bar is anything from new to exactly as old as its threshold allows.
+    if draw(st.booleans()):
+        values.update(bar_size_seconds=draw(st.one_of(st.sampled_from(_BAR_SIZES),
+                                                      st.sampled_from((_A_DAY, _A_WEEK)))))
+    if draw(st.booleans()):
+        threshold = values['stale_bar_multiple'] * values['bar_size_seconds']
+        values.update(bar_age_seconds=draw(st.floats(min_value=0.0, max_value=1.0)) * threshold)
     return values
 
 
@@ -369,6 +460,26 @@ class TestAnAddImpliesEveryGate:
     @example(values=dict(_AN_ADD, bar_size_seconds=1e200, stale_bar_multiple=1e200))        # no finite threshold
     @example(values=dict(_AN_ADD, action=Action.SELL))
     @example(values=dict(_AN_ADD, action=Action.NEUTRAL))
+    # 2026-12-14 - an add on a DAILY and on a WEEKLY bar with ONE gate down: a bar one second past its
+    # threshold; and, on a bar as old as it is long, the cooldown, a live service that is not armed, a bar
+    # already executed. Each opened under a decision that excused the add of a daily-or-slower strategy
+    # from that gate - as production excuses a daily-or-slower bar from the regular-session rule - and
+    # this file noticed the first under no seed of five, the others under two or three.
+    @example(values=dict(_AN_ADD, bar_size_seconds=_A_DAY, bar_age_seconds=3.0 * _A_DAY + 1.0))
+    @example(values=dict(_AN_ADD, bar_size_seconds=_A_WEEK, bar_age_seconds=3.0 * _A_WEEK + 1.0))
+    @example(values=dict(_AN_ADD, bar_size_seconds=_A_DAY, bar_age_seconds=_A_DAY, cooldown_active=True))
+    @example(values=dict(_AN_ADD, bar_size_seconds=_A_WEEK, bar_age_seconds=_A_WEEK, cooldown_active=True))
+    @example(values=dict(_AN_ADD, bar_size_seconds=_A_DAY, bar_age_seconds=_A_DAY,
+                         paper_trading=False, live_armed=False))
+    @example(values=dict(_AN_ADD, bar_size_seconds=_A_WEEK, bar_age_seconds=_A_WEEK,
+                         paper_trading=False, live_armed=False))
+    @example(values=dict(_AN_ADD, bar_size_seconds=_A_DAY, bar_age_seconds=_A_DAY, already_executed_bar=True))
+    @example(values=dict(_AN_ADD, bar_size_seconds=_A_WEEK, bar_age_seconds=_A_WEEK, already_executed_bar=True))
+    # ... and the first entry on the same bars: this generator, too, draws one when it replaces the holding
+    @example(values=dict(_ALL_GATES_HOLD, bar_size_seconds=_A_DAY, bar_age_seconds=3.0 * _A_DAY + 1.0))
+    @example(values=dict(_ALL_GATES_HOLD, bar_size_seconds=_A_WEEK, bar_age_seconds=3.0 * _A_WEEK + 1.0))
+    @example(values=dict(_ALL_GATES_HOLD, bar_size_seconds=_A_DAY, bar_age_seconds=_A_DAY, cooldown_active=True))
+    @example(values=dict(_ALL_GATES_HOLD, bar_size_seconds=_A_WEEK, bar_age_seconds=_A_WEEK, cooldown_active=True))
     def test_an_add_implies_every_gate(self, values):
         directive = _decide(values)
         if directive.kind == 'open':
@@ -438,6 +549,93 @@ class TestOneGateDownIsEnough:
                     assert _gates_that_fail(add) == []
                     assert _decide(add).kind == 'open', f'an add inside its bound did not open: {add}'
                     self._stopped_by(gate, way, add)
+
+    # 2026-12-14 - THE BAR INTERVAL AS A DIMENSION OF THE TABLE.
+    #
+    # The table above stands on the one-minute bar of ``_ALL_GATES_HOLD``, and the generated openings were
+    # on a bar of at most a day - almost never on a day ("WHAT THE GENERATORS REACH"). A day and a week are
+    # intervals the runtime hands the decision, and production already sets a daily-or-slower bar apart in
+    # one place: it is outside the regular-session rule. A decision that excused it from a gate HERE as
+    # well, for an add or for every open, is a gate dropped.
+    #
+    # The age of the bar in bar intervals, each inside the stale multiple of ``_ALL_GATES_HOLD`` (3.0): a
+    # bar as old as it is long (a daily bar a day old - a bar handed over as it completes), a bar exactly
+    # as old as the threshold allows, a bar dated two intervals ahead.
+    AGES_IN_BARS = (1.0, 3.0, -2.0)
+
+    @pytest.mark.parametrize('gate,way', _WAYS_DOWN, ids=_WAY_IDS)
+    def test_one_gate_down_stops_every_add_the_bound_allows_on_a_daily_and_a_weekly_bar(self, gate, way):
+        """The table above with the bar a day and a week long: every depth of
+        every stack to five lots, on paper and live, and the three holdings of
+        ``HOLDINGS`` - the first on a bar a day (a week) old, the second on one
+        exactly as old as the threshold allows, three days (three weeks), the
+        third on one dated two bars ahead. A gate dropped for the add of a
+        daily-or-slower strategy, or only for the last lot of one, is a gate
+        dropped; and each of these adds opens."""
+        for interval in (_A_DAY, _A_WEEK):
+            for bound, lots in self.STACKS:
+                for (held, asked, _age_on_the_minute_bar), bars_old in zip(self.HOLDINGS, self.AGES_IN_BARS,
+                                                                            strict=True):
+                    for service in self.SERVICES:
+                        add = dict(_ALL_GATES_HOLD, bar_size_seconds=interval, bar_age_seconds=bars_old * interval,
+                                   held_qty=held, quantity=asked, pyramid_max_adds=bound, held_lots=lots, **service)
+                        assert _gates_that_fail(add) == []
+                        assert _decide(add).kind == 'open', f'an add inside its bound did not open: {add}'
+                        self._stopped_by(gate, way, add)
+
+    # Seconds in one bar: half a second (faster than any bar size), every bar size there is, a two-day bar
+    # (between a day and a week there is no bar size, and ``_OPENING``'s range ends at the day), and a
+    # 31-day bar (slower than any of them: a month, should it ever be given a length).
+    INTERVALS = (0.5,) + _BAR_SIZES + (172800.0, 2678400.0)
+    # (the stale multiple, the age of the bar in bar intervals), the age inside the multiple. The three ages
+    # above under the multiple of ``_ALL_GATES_HOLD``; and the other factor of the threshold where no
+    # opening above stands: ``_OPENING`` draws the multiple from one to ten, the tables are on three, and
+    # ``MMR_STALE_BAR_MULTIPLE`` may be any positive number. Half an interval, the bar exactly that old;
+    # and 25, the bar twenty intervals old.
+    MULTIPLES_AND_AGES = ((3.0, 1.0), (3.0, 3.0), (3.0, -2.0), (0.5, 0.5), (25.0, 20.0))
+    # (shares held, lots held, the lot bound, shares the signal asks for). Two first entries: flat, no
+    # pyramiding declared, a signal that names no size; and a negative attributed quantity, which is flat
+    # to the decision, under a bound of two. Three adds: the only add a bound of one allows, on the
+    # smallest holding there can be; the third lot of a stack of four; the last lot of a stack of fifteen,
+    # on two and a half million shares.
+    POSITIONS = ((0.0, 0, 0, 0.0), (-3.0, 0, 2, 25.0),
+                 (5e-324, 1, 1, 0.0), (37.0, 2, 3, 25.0), (2500000.0, 14, 14, 400.0))
+
+    @pytest.mark.parametrize('gate,way', _WAYS_DOWN, ids=_WAY_IDS)
+    def test_one_gate_down_stops_a_first_entry_and_an_add_on_every_bar_size(self, gate, way):
+        """Every bar size, and what the table has no room for on each: a first
+        entry, a holding smaller than a share and one larger than a million, a
+        bound past five lots, a stale multiple under one and over ten - on
+        paper and live. A gate dropped only for a first entry on a daily bar,
+        only for a bar slower than daily or slower than a week, only for a bar
+        that is as old as it is long - or only for the one-minute bar - is a
+        gate dropped. And the other half, as examples: every one of these
+        openings opens. Refusing every open on a weekly bar, or every bar that
+        is exactly as old as its threshold allows, would satisfy everything
+        above."""
+        for interval in self.INTERVALS:
+            for multiple, bars_old in self.MULTIPLES_AND_AGES:
+                for held, lots, bound, asked in self.POSITIONS:
+                    for service in self.SERVICES:
+                        opening = dict(_ALL_GATES_HOLD, bar_size_seconds=interval, stale_bar_multiple=multiple,
+                                       bar_age_seconds=bars_old * interval, held_qty=held, held_lots=lots,
+                                       pyramid_max_adds=bound, quantity=asked, **service)
+                        assert _gates_that_fail(opening) == []
+                        assert _decide(opening).kind == 'open', f'every gate holds and it did not open: {opening}'
+                        self._stopped_by(gate, way, opening)
+
+    def test_the_bar_sizes_here_are_the_ones_the_runtime_hands_the_decision(self):
+        """``_BAR_SIZES`` is written out by hand. A bar size the runtime starts to
+        hand the decision, or one whose interval changes, has to join the
+        table, the generator and the pinned rows: this fails until it does. (A
+        month has no length in seconds; what the runtime hands for it is under
+        one second, and is the hand-off spec's to state.)"""
+        from trader.objects import BarSize
+        from trader.strategy.signal_handoff import bar_interval_seconds
+        handed = sorted(bar_interval_seconds(size) for size in BarSize if size is not BarSize.Months1)
+        assert handed == sorted(_BAR_SIZES)
+        assert self.INTERVALS[0] < min(handed) and max(handed) < self.INTERVALS[-1]
+        assert set(handed) <= set(self.INTERVALS)
 
     def test_every_gate_of_the_sentence_has_a_way_down(self):
         assert sorted(_ONE_GATE_DOWN) == sorted(name for name, _holds in _GATES)
