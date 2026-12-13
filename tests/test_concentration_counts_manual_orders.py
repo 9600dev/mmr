@@ -327,8 +327,18 @@ async def test_a_numbered_order_and_two_manual_ones_are_three(desk, path):
 async def test_an_open_beside_a_manual_order_of_unreadable_size_is_refused(desk, path, unreadable):
     """Unknown is not zero. The order read last was always asked (and refused
     the open); the one read first was not counted at all, and BUY 1 went out
-    beside it. Either way nothing is sent, the reply says so, and the intent
-    can be tried again once the order can be read."""
+    beside it. Either way nothing is sent and the intent can be tried again
+    once the order can be read.
+
+    Whether the REPLY says that nothing was sent depends on how the refusal
+    leaves the placement. The order read first is refused by the gate and
+    RETURNED: the reply says so on both paths. The order read last is refused
+    by a raise inside the placement: the reply says so on the direct path
+    only. On the approve path the strategy executor acts on that statement
+    (it frees the opening's key and stops charging it to the turnover caps),
+    so there the trader's journal is the proof and the reply stays silent -
+    the owner's decisions 18 and 19 of 2026-12-13; the rule itself is pinned
+    in tests/test_intent_exception_arm_statement.py."""
     trader = desk()
     manual(trader, 'BUY', None if unreadable == 'the first read' else 60, 9001)
     manual(trader, 'BUY', None if unreadable == 'the last read' else 40, 9002)
@@ -338,8 +348,9 @@ async def test_an_open_beside_a_manual_order_of_unreadable_size_is_refused(desk,
     assert not result.is_success()
     assert (UNREADABLE_BOOK if unreadable == 'the first read' else UNREADABLE) in result.error, result.error
     assert trader.placed == [] and submissions(trader) == []
-    assert getattr(result, 'not_submitted', False) is True      # nothing was sent, and the reply says so
-    journal = trader.server_order_journal().get('the-open')
+    raised_on_the_approve_path = path == 'proposal' and unreadable == 'the last read'
+    assert getattr(result, 'not_submitted', False) is (not raised_on_the_approve_path)
+    journal = trader.server_order_journal().get('the-open')     # the proof on every path: no order
     assert (journal['status'], journal['orders']) == ('RETRYABLE', [])
     assert untouched(trader)
 
