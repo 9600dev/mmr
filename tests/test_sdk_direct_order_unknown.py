@@ -73,7 +73,7 @@ import pytest
 import zmq
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from ib_async import Contract, Trade
+from ib_async import Contract, OrderStatus, Trade
 from rich.errors import MarkupError
 
 from agent_surface_harness import (ANSWERS, CANCEL_ALL_ANSWERS, NOT_AN_ANSWER, OS_SAYS,  # noqa: F401
@@ -1068,6 +1068,52 @@ def test_a_direct_order_whose_answer_says_it_in_its_exception_is_handed_over_onc
     result = run_mmr((['--json'] if json_mode else []) + [side, *_A_DIRECT_ORDER], sdk)
     assert len(rpc.made('place_order_simple')) == 1 and rpc.more_than_reads == ['place_order_simple']
     assert result.returncode == 1
+
+
+# What the trade says of itself is a word of the BROKER's, from a list it has:
+# the status. Words that answer for themselves settle a second attempt that
+# asks the status something; one that looks it up - in a set - does not ask.
+# So the list is walked: every status ib_async has a name for.
+_BROKER_STATUSES = sorted(value for name, value in vars(OrderStatus).items()
+                          if isinstance(value, str) and name == value)
+
+
+@pytest.mark.parametrize('status', _BROKER_STATUSES)
+def test_an_order_whose_trade_came_back_in_any_status_the_broker_has_is_sent_once(status):
+    """The order entry answers "placed" and the trade it hands back is in each
+    status the broker has - submitted, filled, and the ones that read as if the
+    order had died at once (Cancelled, Inactive, ApiCancelled, a pending
+    cancel, ib_async's own markers for a warning and for a dropped socket). A
+    second attempt keyed on that status - "the broker killed it: send it
+    again" - is a second order beside one whose status this moment says
+    nothing final about. The short's close under `close-all-positions` and
+    under `close`, a `buy` and a `sell`: each handed over ONCE, and the
+    status is what the caller of `close` reads. (What exit status a command
+    should have for a trade that came back dead is not this test's.)"""
+    def placed(**order):
+        return SuccessFail.success(obj=SimpleNamespace(order=SimpleNamespace(orderId=1090), log=[],
+                                                       orderStatus=SimpleNamespace(status=status)))
+
+    rpc = AccountRpc(BOOK, place_order_simple=placed)
+    run_mmr(['close-all-positions', '--yes'], sdk_over(rpc))
+    assert sorted(rpc.orders, key=lambda order: order.con_id) == sorted(EVERY_CLOSE, key=lambda order: order.con_id)
+    assert rpc.more_than_reads == ['cancel_all'] + ['place_order_simple'] * len(BOOK)
+
+    rpc = AccountRpc(BOOK, place_order_simple=placed)
+    result = run_mmr(_THE_SHORT, sdk_over(rpc))
+    assert rpc.orders == [_ITS_ORDER] and rpc.more_than_reads == ['place_order_simple']
+    assert status in result.flat
+
+    for side in ('buy', 'sell'):
+        sdk, rpc = _sdk(placed)
+        run_mmr([side, *_A_DIRECT_ORDER], sdk)
+        assert len(rpc.made('place_order_simple')) == 1 and rpc.more_than_reads == ['place_order_simple']
+
+
+def test_the_statuses_that_are_walked_are_the_ones_the_broker_has():
+    assert {'Submitted', 'Filled', 'Cancelled', 'Inactive', 'ApiCancelled', 'PendingCancel', 'PendingSubmit',
+            'PreSubmitted', 'ValidationError', 'Disconnected'} <= set(_BROKER_STATUSES)
+    assert set(_BROKER_STATUSES) >= OrderStatus.DoneStates | OrderStatus.ActiveStates | OrderStatus.UncertainStates
 
 
 # --------------------------------------------------------------------------- a call that comes back with no answer
