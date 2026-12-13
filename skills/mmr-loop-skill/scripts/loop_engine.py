@@ -437,13 +437,14 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
         :param add_pct: Add-to-position threshold as positive % (default from config)
 
         What is given is stored, whether or not it is one of the above: the
-        side upper-cased, the numbers through ``float()`` / ``int()``. The
-        only errors raised here are those conversions' own (``int()`` does
-        not read the text "100.0"; a side that is not text has no
-        ``upper()``). A record the monitor cannot evaluate (a side that is
-        not LONG or SHORT, such as "BUY"; an entry that is not a finite
-        number above 0; a threshold that is not a finite number) is not
-        judged: every check names it in a MONITORING DEGRADED alert instead
+        side upper-cased, the numbers through ``float()`` / ``int()``.
+        Nothing is checked, so an error raised here is Python's own, as it
+        always was: ``int()`` does not read the text "100.0", a side that
+        is not text has no ``upper()``, a symbol that is a list cannot be a
+        key. A record the monitor cannot evaluate (a side that is not LONG
+        or SHORT, such as "BUY"; an entry that is not a finite number above
+        0; a threshold that is not a finite number) is not judged: every
+        check names it in a MONITORING DEGRADED alert instead
         (``_position_problem``).
 
         Whether a position outside the above should be REFUSED here is
