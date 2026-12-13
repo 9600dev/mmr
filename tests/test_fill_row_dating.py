@@ -24,6 +24,9 @@ The rule as the code has it today, and as these tests pin it:
    the queue behind whatever the worker is held on, for a journal that
    refused it, or for a journal that is not attached yet - and the instant
    the worker reaches it is as far from the hearing as that wait was long.
+   Nor by its ORDER: when several things said about one order wait together
+   - two pieces of a fill, a cancellation - each row reads the hearing of
+   the thing it records, not the last that was heard about the order.
 3. It is stored in the ledger's own clock: the naive wall time of the writing
    process's zone, to the microsecond. That is the clock of a row stamped
    ``datetime.now()`` - which is how the executioner stamps an ORDER_SUBMITTED
@@ -50,7 +53,7 @@ from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
-from hypothesis import HealthCheck, example, given, settings, strategies as st
+from hypothesis import HealthCheck, Phase, example, given, settings, strategies as st
 from ib_async import Contract
 from ib_async.objects import CommissionReport, Execution, Fill
 from ib_async.order import Order, OrderStatus, Trade
@@ -396,6 +399,146 @@ def test_however_many_fills_wait_behind_a_busy_journal_each_is_dated_at_its_own_
     assert book.tracker.flush(10.0), book.tracker.health
     dated = {row.order_id: row.timestamp for row in book.fills() if row.order_id in heard_at}
     assert dated == {order_id: wall(instant, book.zone) for order_id, instant in heard_at.items()}
+
+
+# ---------------------------------------------------------------------------------------------
+# Several things said about ONE order wait
+# ---------------------------------------------------------------------------------------------
+def test_two_fills_of_one_order_and_a_rejection_that_wait_are_each_dated_when_they_were_heard(ledger):
+    """In the tests above no order has more than one observation waiting in
+    the queue: each order is heard of once, or its first observation is
+    already in the worker's hands when the second is heard. So a row dated by
+    its ORDER - "when this order was last heard of" - reads the same as a row
+    dated by its own hearing, and passes all of them.
+
+    Here an order fills 10 of 40 at 15:00:02 and 15 more at 15:00:05, both
+    while the journal is busy with another order's fill, and a third order is
+    rejected at 15:00:09. Three hours later the journal is free. The first
+    piece reads 15:00:02 and not the hearing of the second; the second reads
+    15:00:05 and not the instant it was written, although by then the order
+    has a fill in the journal; and the rejection reads 15:00:09."""
+    zone = 'America/New_York'
+    book = ledger(zone)
+    first_piece, second_piece, rejected_at = (OBSERVED + dt.timedelta(seconds=s) for s in (2, 5, 9))
+    with book.tracker._journal.transaction():               # held: the worker cannot journal anything
+        heard_on_the_loop(book.tracker, sell(31, 3131, total=40, filled=15, average='20.125'))
+        book.clock.now = first_piece
+        heard_on_the_loop(book.tracker, sell(32, 3232, total=40, filled=10, average='19.875'))
+        book.clock.now = second_piece
+        heard_on_the_loop(book.tracker, sell(32, 3232, total=40, filled=25, average='19.925'))
+        book.clock.now = rejected_at
+        heard_on_the_loop(book.tracker, sell(33, 3333, total=7, status='Inactive'))
+        assert book.tracker.health['pending'] == 4, 'heard and held: one in the worker\'s hands, three in the queue'
+        book.clock.now = OBSERVED + dt.timedelta(hours=3)
+
+    assert book.tracker.flush(10.0), book.tracker.health
+    assert [(row.order_id, row.quantity, row.timestamp) for row in book.fills()] == [
+        (31, 15, wall(OBSERVED, zone)), (32, 10, wall(first_piece, zone)), (32, 15, wall(second_piece, zone))]
+    rejection, = book.store.query_since(dt.datetime(2000, 1, 1), EventType.ORDER_REJECTED)
+    assert (rejection.order_id, rejection.timestamp) == (33, wall(rejected_at, zone))
+    assert book.store.query_since(dt.datetime(2000, 1, 1), EventType.ORDER_CANCELLED) == []
+
+
+ENDINGS = ['is left as it is', 'is cancelled', 'is rejected']
+_halves = st.integers(1, 20000).map(lambda n: D(n) / 2)                 # 0.5 .. 10,000 shares, exact in binary
+_an_order = st.tuples(st.sampled_from(DRESSES),
+                      st.lists(_halves, max_size=3),                    # the pieces it fills in
+                      st.one_of(st.just(D(0)), _halves),                # what is left of it after them
+                      st.sampled_from(ENDINGS),
+                      st.decimals(min_value=D('0.5'), max_value=D('900'), places=3))        # its price
+# Whose turn it is to be heard (an index into the orders that still have something
+# to say, modulo how many there are) and how many microseconds after the last.
+_turns = st.lists(st.tuples(st.integers(0, 2), st.integers(0, 3 * 3600 * 10 ** 6)), min_size=12, max_size=12)
+
+
+def said_about(order_id, dress, pieces, left, ending, price) -> list:
+    """What the broker says about one order, in order. Each entry is the kind
+    of row it has to leave in the ledger, the shares of that row, and the
+    call that delivers it to a tracker."""
+    if not pieces and not left:
+        left = D('0.5')                                     # an order is for something
+    perm_id, total, done, said = 100000 + order_id, sum(pieces, D(0)) + left, D(0), []
+    for number, piece in enumerate(pieces):
+        done += piece
+        if dress == 'its order status':
+            trade = sell(order_id, perm_id, total=total, filled=done, average=price,
+                         status='Filled' if done == total else 'Submitted')
+            said.append(('fill', float(piece), lambda tracker, trade=trade: tracker.on_trade(trade)))
+        else:
+            fill = receipt(f'exec-{perm_id}-{number}', order_id, perm_id, at=OBSERVED - dt.timedelta(minutes=7),
+                           shares=piece, cum=done, price=price)
+            said.append(('fill', float(piece), lambda tracker, fill=fill: tracker.on_execution(
+                sell(order_id, perm_id, total=total), fill)))
+    if done == total or ending == 'is left as it is':
+        return said                                         # filled, or still working: nothing more is said
+    if ending == 'is rejected' and not pieces:
+        trade = sell(order_id, perm_id, total=total, status='Inactive')
+        said.append(('rejection', None, lambda tracker: tracker.on_trade(trade)))
+    else:                                                   # what is left of it is cancelled
+        trade = sell(order_id, perm_id, total=total, filled=done, average=price if pieces else 0, status='Cancelled')
+        said.append(('cancellation', None, lambda tracker: tracker.on_trade(trade)))
+    return said
+
+
+# As above: one tracker and one ledger serve every example, and every example
+# hears of orders no example before it has heard of. No shrink phase: a failing
+# example is replayed with the journal held and released dozens of times while
+# it is minimised (minutes, measured); the named examples are the small ones.
+@settings(max_examples=20, deadline=None, database=None, suppress_health_check=[HealthCheck.function_scoped_fixture],
+          phases=[Phase.explicit, Phase.reuse, Phase.generate])
+@given(orders=st.lists(_an_order, min_size=1, max_size=3), turns=_turns,
+       written_after=st.integers(1, 3 * 86400 * 10 ** 6))
+@example(orders=[('its order status', [D(15)], D(25), 'is left as it is', D('20.125')),
+                 ('its order status', [D(10), D(15)], D(15), 'is left as it is', D('19.875')),
+                 ('its order status', [], D(7), 'is rejected', D('18.5'))],
+         turns=[(0, 0), (0, 2 * 10 ** 6), (0, 3 * 10 ** 6), (0, 4 * 10 ** 6)] + [(0, 0)] * 8,
+         written_after=3 * 3600 * 10 ** 6)
+@example(orders=[('its execution', [D('7.5')], D(0), 'is left as it is', D('0.515')),
+                 ('its execution', [D(10), D(15), D('0.5')], D('14.5'), 'is cancelled', D('899.5'))],
+         turns=[(0, 0)] * 12, written_after=1)
+def test_whatever_is_said_about_the_orders_that_wait_every_row_is_dated_at_its_own_hearing(
+        one_book, orders, turns, written_after):
+    """The rule of the example above, generated. One to three orders; each
+    fills in up to three pieces - heard by the order's status or by its
+    executions - and is then left as it is, or what remains of it is
+    cancelled, or (an order that never filled) it is rejected. What is said
+    about the different orders arrives interleaved, each thing at its own
+    instant, all while the journal is busy. Afterwards every row in the
+    ledger - every piece, every cancellation, every rejection - reads the
+    instant the thing it records was heard: not the instant it was written,
+    and not the instant anything else was heard about the same order.
+
+    (The second named example is the boundary: an order's three pieces and
+    its cancellation, all heard in one microsecond and written one
+    microsecond later.)"""
+    book, now, expected = one_book, OBSERVED, []
+    waiting = []
+    for dress, pieces, left, ending, price in orders:
+        order_id = next(_order_numbers)
+        waiting.append([(order_id,) + item for item in said_about(order_id, dress, pieces, left, ending, price)])
+    waiting, turns = [queue for queue in waiting if queue], iter(turns)
+    with book.tracker._journal.transaction():               # held: nothing heard in here can be journaled yet
+        while waiting:
+            whose, later = next(turns)
+            order_id, kind, shares, hear = waiting[whose % len(waiting)].pop(0)
+            waiting = [queue for queue in waiting if queue]
+            now += dt.timedelta(microseconds=later)
+            book.clock.now = now
+
+            async def on_the_loop():
+                hear(book.tracker)
+
+            asyncio.run(on_the_loop())
+            expected.append((kind, order_id, shares, wall(now, book.zone)))
+        book.clock.now = now + dt.timedelta(microseconds=written_after)
+
+    assert book.tracker.flush(10.0), book.tracker.health
+    ours = {order_id for _kind, order_id, _shares, _heard in expected}
+    rows = [('fill', row.order_id, row.quantity, row.timestamp) for row in book.fills() if row.order_id in ours]
+    for kind, event_type in (('cancellation', EventType.ORDER_CANCELLED), ('rejection', EventType.ORDER_REJECTED)):
+        rows += [(kind, row.order_id, None, row.timestamp)
+                 for row in book.store.query_since(dt.datetime(2000, 1, 1), event_type) if row.order_id in ours]
+    assert sorted(rows, key=repr) == sorted(expected, key=repr)
 
 
 def test_ledger_order_is_the_order_of_hearing_whatever_order_the_executions_happened_in(ledger):
