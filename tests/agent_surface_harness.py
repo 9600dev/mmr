@@ -26,6 +26,14 @@ Nothing here starts docker, a container, a service or a child process:
   (:data:`CANCEL_ALL_ANSWERS`) - and, for "whatever the words", words that
   answer for themselves whatever a retry asks of them
   (:class:`WordsThatAnswer`);
+* and it says it in EVERY place the real client hands it on in: the answer's
+  words and the exception the answer carries beside them, which is how the
+  order entry answers a placement that failed
+  (:func:`as_the_order_entry_answers`); the sentence of a failure the call
+  ended in, and the name and the arguments the client kept of it
+  (:func:`raised_on_the_far_side`, :func:`in_words_that_answer`) - under the
+  name of every exception class there is to raise
+  (:func:`every_exception_class_there_is`);
 * the loop engine is imported with two stub modules standing in for its runtime
   (:func:`load_loop_engine`);
 * where a command needs more than an SDK - a proposal to approve, a roster to
@@ -1362,7 +1370,9 @@ class WordsThatAnswer(str):
     word being known to the test. (What they cannot show: a second attempt
     that does not ASK the words - one that matches their characters by a
     regular expression, hashes them, or looks at a copy of them inside another
-    sentence.)"""
+    sentence. Looking a word up in a SET or a mapping hashes it: that is how
+    a NAME is commonly asked for, which is why the names the far side can
+    send are also walked - :func:`every_exception_class_there_is`.)"""
 
     def __new__(cls, text: str = '', says=True):
         words = super().__new__(cls, text)
@@ -1450,16 +1460,77 @@ for _copy in ('lower', 'upper', 'casefold', 'strip', 'lstrip', 'rstrip', 'title'
     setattr(WordsThatAnswer, _copy, _handed_on(getattr(str, _copy)))
 
 
+def in_such_words(carried, says):
+    """``carried`` - something the far side sent - with every word in it answering
+    for itself: a string becomes words that answer; a list, a tuple, a mapping
+    (its values) and a plain namespace are walked, and so is an exception (its
+    arguments, and what an operating-system error says beside its errno), which
+    stays the exception it was; anything else - a number, a truth value, None -
+    is what it was."""
+    if isinstance(carried, WordsThatAnswer):
+        return carried
+    if isinstance(carried, str):
+        return WordsThatAnswer(carried, says)
+    if isinstance(carried, list):
+        return [in_such_words(item, says) for item in carried]
+    if isinstance(carried, tuple):
+        return tuple(in_such_words(item, says) for item in carried)
+    if isinstance(carried, dict):
+        return {key: in_such_words(value, says) for key, value in carried.items()}
+    if isinstance(carried, SimpleNamespace):
+        return SimpleNamespace(**{name: in_such_words(value, says) for name, value in vars(carried).items()})
+    if isinstance(carried, BaseException):
+        carried.args = in_such_words(carried.args, says)
+        if isinstance(carried, OSError) and isinstance(carried.strerror, str):
+            carried.strerror = in_such_words(carried.strerror, says)
+        return carried
+    return carried
+
+
 def in_words_that_answer(error: Exception, says) -> Optional[Exception]:
     """``error`` - a way a call ends, as the real client made it - saying what it
     says in words that answer for themselves: the same exception, its sentence
     the same characters. None where what the exception says is not its one
     sentence (an OSError that carries an errno, an exception with two
-    arguments): there is nothing to put the words into."""
+    arguments): there is nothing to put the words into.
+
+    The client's RPCError says what the far side said in two more places, kept
+    "for callers that want to reason about the original failure": the NAME of
+    the far side's exception (``exc_type``) and its arguments (``exc_args``).
+    They answer the same way (:func:`in_such_words`) - a second attempt that
+    asked the kept arguments for 'Broken pipe', and one that asked the name
+    whether it was 'Again', passed every test while only the sentence did."""
     if len(error.args) != 1 or not isinstance(error.args[0], str) or str(error) != error.args[0]:
         return None
     error.args = (WordsThatAnswer(error.args[0], says),)
+    if isinstance(error, clientserver.RPCError):
+        error.exc_type, error.exc_args = in_such_words(error.exc_type, says), in_such_words(error.exc_args, says)
     return error
+
+
+# What an ANSWER carries that is words, or holds words: its error; the exception
+# the far side had (trader_service's order entry answers a placement that failed
+# with the words in ``error`` AND the exception itself); the working exits a
+# placement replaced; the outcome of each half of a position-crossing order; the
+# intent; and the trade, which says what the broker's status is.
+_AN_ANSWER_SAYS_IT_IN = ('error', 'exception', 'warnings', 'execution_outcome', 'client_intent_id', 'obj')
+
+
+def answer_in_words_that_answer(answer: SuccessFail, says) -> SuccessFail:
+    """``answer`` - what the far side answered, as the client handed it on - saying
+    EVERYTHING it says in words that answer for themselves, wherever an answer
+    carries words (:data:`_AN_ANSWER_SAYS_IT_IN`). The same answer otherwise: its
+    verdict, whether it says that nothing was sent, the numbers it carries.
+
+    Until 2026-12-13 only ``error`` was put into such words, and the same words
+    are in the answer a second time: a ``close_position`` that sent the close
+    again when the EXCEPTION the answer carried said 'Broken pipe' passed every
+    test. (The trade is walked where it is a plain namespace, as the trades of
+    this harness are; ib_async's own Trade is left as it is.)"""
+    for carried in _AN_ANSWER_SAYS_IT_IN:
+        if getattr(answer, carried, None) is not None:
+            setattr(answer, carried, in_such_words(getattr(answer, carried), says))
+    return answer
 
 
 def _not_what_was_asked_for(request):
@@ -1471,6 +1542,30 @@ def _not_what_was_asked_for(request):
 # The names of the exception types the client rebuilds from a far-side failure
 # as a class of its own (its table: the standard ones, and the unpickler's).
 REBUILT_BY_NAME = tuple(sorted(clientserver._STDLIB_EXCEPTIONS))
+
+
+def every_exception_class_there_is() -> list:
+    """The NAME of every exception class this process has loaded, once each: the
+    interpreter's own, the trading stack's (trader_service's order entry is
+    imported for it, and with it what the service loads) and those of
+    everything they depend on - zmq's ``Again``, the store's ``IOException``,
+    the service's ``TraderConnectionException``.
+
+    The far side's reply names the CLASS of what its handler raised, so these
+    are the names a reply of this stack can carry. "A far-side failure under
+    any type name" was names from a list and names drawn from a pattern: a
+    ``close_position`` that sent the close again when the name was 'Again' or
+    'TraderConnectionException' passed every test. A second attempt keyed on a
+    name that is a real class's - however it asks: a comparison, a set, a
+    regular expression - meets that name here."""
+    import trader.messaging.trader_service_api  # noqa: F401  (the service's own modules are loaded with it)
+    seen, walk = set(), [Exception]
+    while walk:
+        for exception_class in type.__subclasses__(walk.pop()):
+            if exception_class not in seen:
+                seen.add(exception_class)
+                walk.append(exception_class)
+    return sorted({exception_class.__name__ for exception_class in seen} | {'Exception'})
 
 UNANSWERED = (
     # The request never left this process ...
