@@ -1037,8 +1037,9 @@ def test_between_seals_the_five_names_are_the_interpreters_own():
 # of the child, which each start method has a function of its own for
 # (``SpawnProcess._Popen`` and its two siblings), and the start of the server
 # (``ForkServer.ensure_running``) - there is a recorder; and the primitive is
-# called with two arguments, which the builtin itself refuses (TypeError)
-# before it forks anything. The control below shows each of them ending there.
+# called in a way the builtin itself refuses before it forks anything: with
+# two arguments (TypeError), or with all of them and a descriptor to keep that
+# is none (ValueError). The control below shows each of them ending there.
 #
 # Each row: which of the five names is tried, the call, and where that call
 # ends when nothing is sealed - what the recorder there calls itself, or the
@@ -1063,6 +1064,11 @@ OWN = {
     'the primitive': ('fork_exec', lambda: _posixsubprocess.fork_exec(DOCKER_ARGV, [Docker.BINARY]), TypeError),
     'the primitive, by the name subprocess bound it to': (
         '_fork_exec', lambda: subprocess._fork_exec(DOCKER_ARGV, [Docker.BINARY]), TypeError),
+    # ... and with EVERY argument it takes, in the standard library's own call of it - so that "refused"
+    # is not "refused because the call was two arguments long". One of the descriptors it is to keep is
+    # not a descriptor, which the builtin refuses by itself (ValueError) before it forks anything.
+    'the primitive, as multiprocessing calls it': (
+        'fork_exec', lambda: multiprocessing.util.spawnv_passfds(Docker.BINARY, DOCKER_ARGV, (-1,)), ValueError),
 }
 
 # What is under the OTHER four names meanwhile: recorders - or the interpreter's
@@ -1139,12 +1145,13 @@ def test_the_same_call_is_the_interpreters_own_function_at_work_when_nothing_is_
     """The control, and what keeps the test above from ever starting anything: with
     no seal in the way each of those calls IS the interpreter's function - it
     goes on to where a recorder was put for it, or raises what the builtin
-    raises of a call with two arguments - and ends there, not in a process."""
+    raises of a call with two arguments, or of one that is to keep a descriptor
+    that is none - and ends there, not in a process."""
     tried, action, goes_on_to = OWN[attempt]
     box = _the_interpreters_own_under(monkeypatch, tried, beside)
     ended = _ends_in(action)
-    if goes_on_to is TypeError:
-        assert type(ended) is TypeError and box.reached == []
+    if isinstance(goes_on_to, type):
+        assert type(ended) is goes_on_to and box.reached == []
     else:
         assert isinstance(ended, ReachedTheInterpreter), f'it ended in {ended!r}'
         assert [called for called, _, _ in box.reached] == [goes_on_to]
