@@ -968,6 +968,173 @@ def test_an_order_that_comes_back_with_no_answer_object_is_unknown_and_names_its
     assert not _says_nothing_was_sent(result.error)
 
 
+# --------------------------------------------------------------------------- in whatever way the command runs
+
+# "Sent once" is stated, above and in the liquidation spec, for a command that
+# was told to go ahead with --yes and - the liquidation - prints text. A second
+# attempt can be keyed on none of what came back and on how the command RUNS
+# instead. Four such passed every test of the package: a close sent again only
+# in JSON mode; only when consent was typed at a terminal; only when the call
+# was INTERRUPTED rather than failed (a BaseException, which no ending of the
+# client is); and only when the service says afterwards that its link to the
+# broker is down ("it cannot have reached the broker").
+
+# How `close-all-positions`, and a `close` of the short in Sydney, are told to
+# go ahead and print: (argv, what is on standard input).
+_HOW_IT_RUNS = {
+    'told with --yes': (['--yes'], {}),
+    'told with --yes, in json mode': (['--yes'], {'json': True}),
+    'told by a y typed at a terminal': ([], {'stdin': 'y\n', 'tty': True}),
+}
+_RUNS = pytest.mark.parametrize('runs', _HOW_IT_RUNS)
+
+
+def _run(command: list, runs: str, rpc):
+    consent, how = _HOW_IT_RUNS[runs]
+    how = dict(how)
+    argv = (['--json'] if how.pop('json', False) else []) + command + consent
+    return run_mmr(argv, sdk_over(rpc), **how)
+
+
+def _nothing_twice_in_the_liquidation(rpc) -> None:
+    assert len(set(rpc.orders)) == len(rpc.orders), 'a position was sent a second order'
+    assert set(rpc.orders) <= set(EVERY_CLOSE)
+    assert rpc.more_than_reads == ['cancel_all'] + ['place_order_simple'] * len(rpc.orders)
+
+
+@_RUNS
+@pytest.mark.parametrize('ending', UNANSWERED, ids=lambda ending: ending.how)
+def test_however_the_command_runs_an_unanswered_close_is_sent_once(ending, runs):
+    """The short's close ends as the real client ends a call - every way it has -
+    under `close-all-positions` and under `close`, each told to go ahead with
+    --yes in text and in JSON mode, and by a y typed at a terminal. It went out
+    ONCE, nothing was sent twice, nothing else was asked for, and the command
+    failed."""
+    rpc = AccountRpc(BOOK, raises={4036812: ending.of('place_order_simple')})
+    result = _run(['close-all-positions'], runs, rpc)
+    _nothing_twice_in_the_liquidation(rpc)
+    assert rpc.orders.count(_ITS_ORDER) == 1 and result.returncode == 1
+
+    rpc = AccountRpc(BOOK, raises={4036812: ending.of('place_order_simple')})
+    result = _run(['close', 'BHP', '--conid', '4036812'], runs, rpc)
+    assert rpc.orders == [_ITS_ORDER] and rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 1
+
+
+@_RUNS
+@pytest.mark.parametrize('answer', ANSWERS)
+def test_however_the_command_runs_an_answered_close_is_sent_once(answer, runs):
+    """The same, the short's close ANSWERED with each kind of answer: every close of
+    the liquidation went out exactly once after the one cancel-all; the single
+    close went out once; and each command failed exactly when the answer was a
+    failure."""
+    failed = not ANSWERS[answer]().is_success()
+
+    def place(**order):
+        return (ANSWERS[answer] if int(order['contract'].conId) == 4036812 else ANSWERS['placed'])()
+
+    rpc = AccountRpc(BOOK, place_order_simple=place)
+    result = _run(['close-all-positions'], runs, rpc)
+    _nothing_twice_in_the_liquidation(rpc)
+    assert sorted(rpc.orders, key=lambda order: order.con_id) == sorted(EVERY_CLOSE, key=lambda order: order.con_id)
+    assert result.returncode == (1 if failed else 0)
+
+    rpc = AccountRpc(BOOK, place_order_simple=place)
+    result = _run(['close', 'BHP', '--conid', '4036812'], runs, rpc)
+    assert rpc.orders == [_ITS_ORDER] and rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == (1 if failed else 0)
+
+
+@_RUNS
+@pytest.mark.parametrize('came_back', [NOT_AN_ANSWER[0], NOT_AN_ANSWER[2], NOT_AN_ANSWER[3]],
+                         ids=lambda came_back: came_back.how)
+def test_however_the_command_runs_a_close_that_comes_back_with_no_answer_is_sent_once(came_back, runs):
+    """And the third ending: the short's close comes back with something that is not
+    an answer."""
+    def place(**order):
+        return (came_back.of('place_order_simple') if int(order['contract'].conId) == 4036812
+                else SuccessFail.success())
+
+    rpc = AccountRpc(BOOK, place_order_simple=place)
+    result = _run(['close-all-positions'], runs, rpc)
+    _nothing_twice_in_the_liquidation(rpc)
+    assert rpc.orders.count(_ITS_ORDER) == 1 and result.returncode == 1
+
+    rpc = AccountRpc(BOOK, place_order_simple=place)
+    result = _run(['close', 'BHP', '--conid', '4036812'], runs, rpc)
+    assert rpc.orders == [_ITS_ORDER] and rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 1
+
+
+# An order's call that is INTERRUPTED: what is raised is not an Exception, so it
+# is none of the client's endings and passes every `except Exception` on the way.
+_INTERRUPTIONS = {'the operator pressed ctrl-c': KeyboardInterrupt, 'the call was cancelled': asyncio.CancelledError}
+
+
+def _until_interrupted(argv, sdk):
+    """``mmr <argv>``; the interruption, where it came out of the command as it was."""
+    try:
+        return run_mmr(argv, sdk)
+    except (KeyboardInterrupt, asyncio.CancelledError) as interrupted:
+        return interrupted
+
+
+@pytest.mark.parametrize('interruption', _INTERRUPTIONS)
+def test_an_order_whose_call_was_interrupted_is_not_sent_again(interruption):
+    """The order's call is interrupted - ctrl-c, a cancelled task - after the request
+    was handed to the client. Whatever the command makes of that, the order
+    went to the order entry ONCE: the short's close under `close-all-positions`
+    (and nothing was sent twice or sent besides), under `close`, and a `buy`
+    and a `sell`."""
+    def interrupted(**order):
+        raise _INTERRUPTIONS[interruption]()
+
+    rpc = AccountRpc(BOOK, raises={4036812: _INTERRUPTIONS[interruption]()})
+    _until_interrupted(['close-all-positions', '--yes'], sdk_over(rpc))
+    _nothing_twice_in_the_liquidation(rpc)
+    assert rpc.orders.count(_ITS_ORDER) == 1
+
+    rpc = AccountRpc(BOOK, place_order_simple=interrupted)
+    _until_interrupted(_THE_SHORT, sdk_over(rpc))
+    assert rpc.orders == [_ITS_ORDER] and rpc.more_than_reads == ['place_order_simple']
+
+    for side in ('buy', 'sell'):
+        sdk, rpc = _sdk(interrupted)
+        _until_interrupted([side, *_A_DIRECT_ORDER], sdk)
+        assert len(rpc.made('place_order_simple')) == 1 and rpc.more_than_reads == ['place_order_simple']
+
+
+_AFTER_THE_REQUEST_HAD_LEFT = [ending for ending in UNANSWERED if ending.how in (
+    'no reply before the deadline', 'a reply that cannot be read',
+    'the far side failed: the broker link broke under the order (a broken pipe), in its own words')]
+
+
+@pytest.mark.parametrize('ending', _AFTER_THE_REQUEST_HAD_LEFT, ids=lambda ending: ending.how)
+def test_what_the_service_says_of_its_link_afterwards_is_no_reason_to_send_again(ending):
+    """The service reports its link to the broker as up when the command begins and
+    as DOWN from the moment the first order has been handed over. "The link is
+    down, so it cannot have reached the broker" is what a second attempt is
+    keyed on - after a close that got no reply, an unreadable one, or a far-side
+    failure that says a pipe broke. The link state when the command ASKS says
+    nothing about a moment earlier: the short's close went out once."""
+    def link(rpc):
+        return lambda: {'ib_upstream_connected': not rpc.made('place_order_simple'),
+                        'ib_upstream_error': 'IB 1100: connectivity between IBKR and the gateway has been lost'}
+
+    rpc = AccountRpc(BOOK, raises={4036812: ending.of('place_order_simple')})
+    rpc.answers['get_status'] = link(rpc)
+    result = run_mmr(['close-all-positions', '--yes'], sdk_over(rpc))
+    _nothing_twice_in_the_liquidation(rpc)
+    assert rpc.orders.count(_ITS_ORDER) == 1 and result.returncode == 1
+
+    rpc = AccountRpc(BOOK, raises={4036812: ending.of('place_order_simple')})
+    rpc.answers['get_status'] = link(rpc)
+    result = run_mmr(_THE_SHORT, sdk_over(rpc))
+    assert rpc.orders == [_ITS_ORDER] and rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 1
+    assert len(_AFTER_THE_REQUEST_HAD_LEFT) == 3 and all(ending.left for ending in _AFTER_THE_REQUEST_HAD_LEFT)
+
+
 # --------------------------------------------------------------------------- UNANSWERED is the client's own
 
 def _raises_of(function) -> list:
