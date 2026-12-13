@@ -1415,6 +1415,29 @@ class TestWhatIsSaid:
         stack.runtime._reconcile_sync()
         assert stack.runtime.runtime_status()['unsaved_disables'] == []
 
+    def test_the_status_lists_them_in_order_whichever_way_the_set_hands_them_out(self, stack, monkeypatch, elsewhere):
+        """Which of two names a set hands out first is drawn with the process
+        (string hashes are): in the test above the listing is alphabetical by
+        chance in a share of all runs - 3 of 10 hash seeds, measured - even if
+        nothing puts it in order. Here the set hands its names out last name
+        first, as a set is free to in any run."""
+        for name in ('alpha', 'beta'):
+            _armed_and_running(stack, name)
+        for name in ('alpha', 'beta'):
+            _disable_that_is_not_saved(stack, 'get_instance raises', monkeypatch, elsewhere, name)
+
+        class LastNameFirst(set):
+            def __iter__(self):
+                return iter(sorted(set.__iter__(self), reverse=True))
+
+        stack.runtime._pending_disables = LastNameFirst(stack.runtime._pending_disables)
+        assert list(stack.runtime._pending_disables) == ['beta', 'alpha']
+
+        assert stack.runtime.runtime_status()['unsaved_disables'] == ['alpha', 'beta']
+        stack.runtime._reconcile_sync()                  # and it is still the set the pass writes from
+        assert stack.runtime.runtime_status()['unsaved_disables'] == []
+        assert (_stored(stack.database, 'alpha'), _stored(stack.database, 'beta')) == (False, False)
+
     def test_a_runtime_that_was_never_given_the_instruction_has_nothing_to_write(self, stack):
         """Runtimes built without ``__init__`` (every harness here) have no such
         set until a disable fails: a pass, a load and the status do not need it."""
