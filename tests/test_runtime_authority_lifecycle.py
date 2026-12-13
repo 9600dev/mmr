@@ -32,6 +32,12 @@ is told the disable did not stick, or it sticks", and pass since the failed
 write became the answer: the operator is told. The disable still does not
 stick; tests/test_runtime_disable_not_saved.py says what is and is not true
 after such a disable.
+
+The last section is about what is STORED for an enable or a disable. It is the
+operator's last instruction, whatever state the instruction found the strategy
+in: a disable given to a strategy that is not RUNNING - waiting for its history,
+failed, never enabled, or disabled by a disable that was lost - is stored like
+any other, and an enable the strategy refused is not stored at all.
 """
 import asyncio
 import logging
@@ -845,3 +851,222 @@ class TestAConfigurationFileIsAppliedWhole:
         refused_loudly = (runtime._config_mtime == applied
                           and any(record.levelno >= logging.ERROR for record in caplog.records))
         assert not still_authorized or refused_loudly
+
+
+# ---------------------------------------------------------------------------
+# What is stored is the operator's last instruction, whatever state it met.
+# ---------------------------------------------------------------------------
+#
+# Every disable above was given to a RUNNING strategy, and every enable that was
+# stored had succeeded. So two wrong runtimes passed every example in this file,
+# and only the state machine in tests/test_runtime_authority_machine.py could
+# notice either - in some of its runs:
+#
+# * one that stores a disable only when the strategy was RUNNING. The store then
+#   still says "enabled" for a strategy the operator disabled after its worker
+#   had died, or while it waited for its history - and the next restart of the
+#   service, or the next edit of its entry, starts it: RUNNING, and authorized
+#   to open;
+# * one that stores an enable before the strategy has accepted it. An enable the
+#   operator was told had FAILED is then carried out by the next restart.
+#
+# The store holds an instruction, not a state. The examples below give the
+# instruction in every state a deployed strategy can be in, each reached the
+# way the service reaches it, and then do the two things that read the store: a
+# restart, and a reload of an edited entry or source. (An enable whose WORKER
+# could not start, and one the gauntlet refused, need a child process and a
+# gauntlet store: tests/test_runtime_gauntlet_enable.py.)
+
+_GATED = '''
+import os
+
+from trader.trading.strategy import Strategy, StrategyState
+
+_BESIDE = os.path.dirname(os.path.abspath(__file__))
+
+
+class Gated(Strategy):
+    """A strategy whose own enable() has a say, as strategies/smi_crossover.py's
+    has: it raises while it cannot start at all, answers "waiting for my
+    history" while that is missing, and runs otherwise. Each obstacle is a file
+    beside this one, so that a test can put it there and take it away again."""
+    THRESHOLD = 20
+
+    def enable(self):
+        if os.path.exists(os.path.join(_BESIDE, 'cannot-start')):
+            raise ValueError('conids not set')
+        if os.path.exists(os.path.join(_BESIDE, 'history-is-missing')):
+            self.state = StrategyState.WAITING_HISTORICAL_DATA
+            return self.state
+        return super().enable()
+
+    def on_prices(self, prices):
+        return None
+'''
+
+AFTERWARDS = ['a restart', 'a parameter edit', 'a source edit']
+
+
+def _gated(service):
+    """'review' deployed and armed as a ``Gated`` strategy, in a service that has
+    just started. Nobody has enabled or disabled it."""
+    module = _write_strategy(service.strategies, 'gated', _GATED)
+    deployed_as = dict(module=str(module), class_name='Gated')
+    service.write([service.entry(**deployed_as)])
+    runtime = service.start()
+    strategy = runtime.get_strategy('review')
+    assert strategy.state == StrategyState.INSTALLED and strategy.ctx.auto_execute is True
+    return runtime, strategy, deployed_as, module
+
+
+def _what_reads_the_store(service, runtime, deployed_as, module, afterwards):
+    """The service after a restart, or after a reload of the edited entry or
+    source in the same process: (the runtime now serving, the deployment of
+    'review' it holds, whether that deployment may open)."""
+    if afterwards == 'a restart':
+        runtime = service.start()
+    elif afterwards == 'a parameter edit':
+        service.write([service.entry(params={'THRESHOLD': 9}, **deployed_as)])
+        runtime._reconcile_sync()
+    else:
+        module.write_text(_GATED + '\n# edited\n')
+        runtime._reconcile_sync()
+    current = runtime.get_strategy('review')
+    assert current is not None, 'the deployment did not load'
+    return runtime, current, runtime._opening_authorized('review', current.ctx.deployment_generation)
+
+
+class TestADisableIsStoredWhateverStateItFindsTheStrategyIn:
+    # The state the disable finds the strategy in, and how it got there. None:
+    # the state is beside the point - what matters is that the store says ENABLED.
+    FOUND = {
+        'INSTALLED - nobody had enabled it': StrategyState.INSTALLED,
+        'WAITING_HISTORICAL_DATA - enabled, and waiting for its history': StrategyState.WAITING_HISTORICAL_DATA,
+        'ERROR - enabled, and its worker had died': StrategyState.ERROR,
+        'ERROR - enabled, and one of its instruments could not be resolved at startup': StrategyState.ERROR,
+        'DISABLED - by an earlier disable that could not be stored': None,
+    }
+
+    def _found(self, service, monkeypatch, found):
+        missing = service.strategies / 'history-is-missing'
+        runtime, strategy, deployed_as, module = _gated(service)
+        if found.startswith('WAITING'):
+            missing.touch()
+            assert runtime.enable_strategy('review') == StrategyState.WAITING_HISTORICAL_DATA
+        elif not found.startswith('INSTALLED'):
+            assert runtime.enable_strategy('review') == StrategyState.RUNNING
+            generation = strategy.ctx.deployment_generation
+            assert runtime._opening_authorized('review', generation)
+            if 'worker' in found:
+                runtime._callback_error(strategy, CallbackFailure(
+                    None, None, generation, 'CallbackWorkerError', 'strategy process exited while idle'))
+            elif 'instruments' in found:
+                # What the service's startup does with a conId the trader cannot resolve.
+                strategy.on_error(Exception('could not find security definition for conId 4391'))
+            else:
+                with _the_store_cannot_be_read(monkeypatch):
+                    try:
+                        runtime.disable_strategy('review')       # BUG-14: answered DISABLED, and lost
+                    except Exception:                            # noqa: BLE001
+                        pass                                     # a repaired runtime may say so instead
+                assert runtime._load_enabled('review') is True, 'the store still says ENABLED'
+        if self.FOUND[found] is not None:
+            assert strategy.state == self.FOUND[found]
+        return runtime, strategy, deployed_as, module, missing
+
+    @pytest.mark.parametrize('afterwards', AFTERWARDS)
+    @pytest.mark.parametrize('found', sorted(FOUND))
+    def test_a_disable_is_the_instruction_that_stands(self, service, monkeypatch, found, afterwards):
+        runtime, strategy, deployed_as, module, missing = self._found(service, monkeypatch, found)
+
+        assert runtime.disable_strategy('review') == StrategyState.DISABLED
+        # By now its history is there: nothing but the stored disable holds it back.
+        missing.unlink(missing_ok=True)
+
+        _, current, reopened = _what_reads_the_store(service, runtime, deployed_as, module, afterwards)
+
+        assert current is not strategy, 'a new process, or a new deployment of the edited entry'
+        assert current.state == StrategyState.DISABLED and not reopened, (
+            f'the operator disabled it while it was {found}; after {afterwards} the strategy is '
+            f'{current.state.name}, authorized to open: {reopened}')
+        assert current.ctx.auto_execute is True, 'still armed: the disable is all that keeps it from opening'
+
+    @pytest.mark.parametrize('found', sorted(FOUND))
+    def test_the_rpc_reports_the_disable_as_done_and_it_is_what_was_stored(self, service, monkeypatch, found):
+        runtime, strategy, _, _, _ = self._found(service, monkeypatch, found)
+        answer = asyncio.run(StrategyServiceApi(runtime).disable_strategy('review'))
+        assert answer.is_success() and answer.obj == StrategyState.DISABLED
+        assert runtime._load_enabled('review') is False, 'what it reported is what it stored'
+
+    @pytest.mark.parametrize('found', sorted(label for label, state in FOUND.items()
+                                             if state in (StrategyState.WAITING_HISTORICAL_DATA, StrategyState.ERROR)))
+    def test_control_without_the_disable_the_same_restart_starts_the_strategy(self, service, monkeypatch, found):
+        """Why the disable has to be stored in these states: the store says
+        ENABLED from the enable that preceded them, and a restart acts on it."""
+        runtime, strategy, deployed_as, module, missing = self._found(service, monkeypatch, found)
+        missing.unlink(missing_ok=True)
+
+        _, current, reopened = _what_reads_the_store(service, runtime, deployed_as, module, 'a restart')
+
+        assert current.state == StrategyState.RUNNING and reopened
+
+
+class TestAnEnableIsStoredOnceTheStrategyHasAcceptedIt:
+    PREVIOUSLY = {'nobody had enabled or disabled it': StrategyState.INSTALLED,
+                  'the operator had disabled it': StrategyState.DISABLED}
+
+    @pytest.mark.parametrize('afterwards', AFTERWARDS)
+    @pytest.mark.parametrize('previously', sorted(PREVIOUSLY))
+    def test_an_enable_the_strategy_refused_is_not_carried_out_later(self, service, previously, afterwards):
+        """The strategy's own enable() raised and the operator was told so. What
+        stopped it is then put right - and nobody asks for it to be enabled again."""
+        obstacle = service.strategies / 'cannot-start'
+        runtime, strategy, deployed_as, module = _gated(service)
+        if previously == 'the operator had disabled it':
+            assert runtime.enable_strategy('review') == StrategyState.RUNNING
+            assert runtime.disable_strategy('review') == StrategyState.DISABLED
+
+        obstacle.touch()
+        answer = asyncio.run(StrategyServiceApi(runtime).enable_strategy('review'))
+        assert not answer.is_success() and 'conids not set' in str(answer.error), 'the operator was told it failed'
+        assert strategy.state == self.PREVIOUSLY[previously], 'and the strategy is where it was'
+        assert not runtime._opening_authorized('review', strategy.ctx.deployment_generation)
+        obstacle.unlink()
+
+        _, current, reopened = _what_reads_the_store(service, runtime, deployed_as, module, afterwards)
+
+        assert current.state == self.PREVIOUSLY[previously] and not reopened, (
+            f'{previously}, then an enable failed; after {afterwards} the strategy is {current.state.name}, '
+            f'authorized to open: {reopened}')
+
+    @pytest.mark.parametrize('afterwards', AFTERWARDS)
+    def test_an_enable_answered_waiting_for_history_is_the_instruction_that_stands(self, service, afterwards):
+        """Not a failure: the RPC answers success with WAITING_HISTORICAL_DATA.
+        The operator did enable it, and once its history is there the restart
+        (or the reload) that reads the store is what starts it."""
+        missing = service.strategies / 'history-is-missing'
+        runtime, strategy, deployed_as, module = _gated(service)
+        missing.touch()
+
+        answer = asyncio.run(StrategyServiceApi(runtime).enable_strategy('review'))
+        assert answer.is_success() and answer.obj == StrategyState.WAITING_HISTORICAL_DATA
+        assert not runtime._opening_authorized('review', strategy.ctx.deployment_generation), 'waiting is not running'
+        missing.unlink()                                 # its history arrives
+
+        runtime, current, reopened = _what_reads_the_store(service, runtime, deployed_as, module, afterwards)
+
+        assert current.state == StrategyState.RUNNING and reopened, (
+            f'enabled, and answered WAITING_HISTORICAL_DATA; after {afterwards} with its history there the '
+            f'strategy is {current.state.name}, authorized to open: {reopened}')
+        assert not runtime._opening_authorized('review', strategy.ctx.deployment_generation), (
+            'under a generation of its own, never the one it waited under')
+
+    def test_control_while_its_history_is_still_missing_a_restart_leaves_it_waiting(self, service):
+        missing = service.strategies / 'history-is-missing'
+        runtime, strategy, deployed_as, module = _gated(service)
+        missing.touch()
+        assert runtime.enable_strategy('review') == StrategyState.WAITING_HISTORICAL_DATA
+
+        _, current, reopened = _what_reads_the_store(service, runtime, deployed_as, module, 'a restart')
+
+        assert current.state == StrategyState.WAITING_HISTORICAL_DATA and not reopened
