@@ -42,6 +42,24 @@ transition is reported as success). What such a row states that the defect
 does NOT falsify - no request left, the row expired, the order count - is
 asserted by a second, passing test (``test_what_a_known_defect_leaves_true``):
 under the xfail alone those statements could break unnoticed.
+
+(BUG-51 - an unknown id and an expired proposal are refused without the flag -
+was repaired on 2026-12-11 and the repair was taken out again: its four rows
+are ``xfail`` as they were, and it is a decision for the owner. The flag is
+read by the AutoExecutor, which files a flagged refusal REJECTED, and five
+reviews each measured one more thing that follows from that beyond the flag -
+an opening that goes out where it is refused today, another owner's exit
+deferred behind the stop the executor then puts back, a second order where
+the store's word is false. What approve and the executor do today in those
+states is ``tests/test_approve_refusal_flag.py`` and
+``tests/test_approve_exit_orders.py``; the repair as built is the branch
+``held/u05-with-bug51``. Of BUG-36's lost final transition the LOG line was
+repaired on 2026-12-11 and the reply was not: an UNKNOWN answer made the
+AutoExecutor skip its bar record and cooldown for such a close, so the reply
+is a decision for the owner and its row is still ``xfail`` - joined by a row
+that reaches the same loss as a resume, and by two ordinary rows for the loss
+on the PARTIAL branch, whose reply never was a success. What the log says
+then is ``tests/test_approve_unrecorded_submission.py``.)
 """
 from __future__ import annotations
 
@@ -143,13 +161,21 @@ _NEVER_SENT = dict(success=False, flagged=True, status='FAILED', requests=0, ord
 # The submission is ambiguous: an order may be at the broker, by this attempt or
 # an earlier one. Never flagged, and the claim is kept for reconciliation.
 _AMBIGUOUS = dict(success=False, flagged=False, status='APPROVED')
-_BUG_51 = dict(bug='BUG-51: a refusal of a proposal that provably never reached placement is not flagged '
-                   'not_submitted', false_today=('flagged',))
+_BUG_51 = dict(bug='decision needed: new (BUG-51, review of fix unit U05) - a refusal of a proposal that provably '
+                   'never reached placement is not flagged not_submitted. The repair (flag the unknown id and the '
+                   'row that reads EXPIRED) was built and taken out again: the AutoExecutor files a flagged refusal '
+                   'REJECTED, and with that an opening goes out that is refused today, another owner\'s exit is '
+                   'deferred behind the stop that is put back, and a second order can follow where the store\'s '
+                   'word is false (tests/test_approve_exit_orders.py; the repair as built: branch '
+                   'held/u05-with-bug51)', false_today=('flagged',))
 _BUG_35 = dict(bug='BUG-35: a RESUME that fails before placement, or is refused cleanly, is filed FAILED / '
                    'never sent although the first attempt may have placed the order',
                false_today=('flagged', 'status'))
-_BUG_36 = dict(bug='BUG-36: approve ignores the result of its final APPROVED -> EXECUTED transition and '
-                   'reports plain success for an order the ledger does not show', false_today=('success',))
+_BUG_36 = dict(bug='BUG-36 A, the reply - decision needed: new (U05 review; decide with N5 and U29). approve '
+                   'reports plain success for an order the ledger does not show (the loss is logged at ERROR '
+                   'since 2026-12-11). Answering UNKNOWN moves an AutoExecutor close onto the return that adopts '
+                   'an order by its receipt, which records neither the bar nor the cooldown '
+                   '(tests/test_approve_exit_orders.py)', false_today=('success',))
 _STRATEGY = {'strategy': 'orb_bhp', 'client_intent_id': 'orb_bhp:open:7c1'}
 
 
@@ -481,6 +507,31 @@ def _(ctx):
     return _approve(ctx, proposal_id)
 
 
+def _another_writer_retires_the_claim_first(ctx: Ctx, proposal_id: int, final_status: str) -> None:
+    """The order is placed; before approve records it (its last compare-and-
+    swap, to ``final_status``), another writer retires the claim."""
+    real = ctx.store.try_transition
+    retired = []
+
+    def another_writer_wins(id, from_status, to_status, **kwargs):
+        if (from_status, to_status) == ('APPROVED', final_status) and not retired:
+            retired.append(real(id, 'APPROVED', 'FAILED', rejection_reason='another writer'))
+        return real(id, from_status, to_status, **kwargs)
+
+    ctx.store.try_transition = another_writer_wins
+
+
+@path('opening half refused, reduction placed, final transition lost to another writer', success=False,
+      flagged=False, status='FAILED', requests=1, orders=None, foreign_writer=True)
+def _(ctx):
+    # The same loss on the PARTIAL branch: the reduction is at the broker and
+    # the row another writer retired does not carry its order ids.
+    proposal_id = ctx.quantity_proposal()
+    ctx.rpc.place = _partial_reply
+    _another_writer_retires_the_claim_first(ctx, proposal_id, 'FAILED')
+    return _approve(ctx, proposal_id)
+
+
 # ---- D. resume -----------------------------------------------------------------
 
 def _claimed_but_never_on_the_wire(ctx: Ctx, **kwargs) -> int:
@@ -647,6 +698,25 @@ def _(ctx):
     return _approve(ctx, proposal_id, resume=True)
 
 
+@path('resume: the resumed request is placed, final transition lost to another writer', success=False,
+      flagged=False, status='FAILED', requests=1, orders=1, foreign_writer=True, **_BUG_36)
+def _(ctx):
+    # As for a first attempt: being a retry changes nothing about an order
+    # that IS at the broker and a row that does not show it.
+    proposal_id = _request_never_arrived(ctx, instrument=SHOP, side='BUY', quantity=12.0)
+    _another_writer_retires_the_claim_first(ctx, proposal_id, 'EXECUTED')
+    return _approve(ctx, proposal_id, resume=True)
+
+
+@path('resume: the opening half is refused, the reduction placed, final transition lost to another writer',
+      success=False, flagged=False, status='FAILED', requests=1, orders=None, foreign_writer=True)
+def _(ctx):
+    proposal_id = _request_never_arrived(ctx)
+    ctx.rpc.place = _partial_reply
+    _another_writer_retires_the_claim_first(ctx, proposal_id, 'FAILED')
+    return _approve(ctx, proposal_id, resume=True)
+
+
 @path('resume: nothing was placed and the resumed request never arrives either', requests=1, orders=0,
       **_AMBIGUOUS)
 def _(ctx):
@@ -806,14 +876,22 @@ def test_what_a_known_defect_leaves_true(name, tmp_duckdb_path):
     _check(name, tmp_duckdb_path, leave_out=PATHS[name][1].false_today)
 
 
+def _defect(reason: str) -> str:
+    """The defect a row is parked for: the first ``BUG-nn`` its reason names
+    (a reason that waits for the owner starts with 'decision needed: ...')."""
+    start = reason.index('BUG-')
+    return reason[start:start + 6]
+
+
 def test_the_defect_rows_are_the_ones_this_file_knows():
     """So that a row cannot be parked under ``xfail`` without a second look."""
-    assert {name: PATHS[name][1].bug[:6] for name in _DEFECT_ROWS} == {
+    assert {name: _defect(PATHS[name][1].bug) for name in _DEFECT_ROWS} == {
         'unknown id': 'BUG-51',
         'pending past its ttl': 'BUG-51',
         "pending past its ttl: a strategy's amount-sized BUY": 'BUG-51',
         'already expired': 'BUG-51',
         'final transition lost to another writer': 'BUG-36',
+        'resume: the resumed request is placed, final transition lost to another writer': 'BUG-36',
         'resume: reply was lost, catalogue now unreachable': 'BUG-35',
         'resume: reply was lost, resume refused before the journal is read': 'BUG-35',
     }

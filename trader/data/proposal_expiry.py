@@ -9,10 +9,12 @@ moved PENDING -> EXPIRED (an edge the state machine already allows) and can no
 longer be approved; re-propose with fresh prices instead.
 
 Only PENDING rows expire. An APPROVED row may already have an order at the
-broker (an interrupted approve, resumable with ``approve --resume``), so ageing
-it out would rewrite the audit trail of something that might have traded;
-stale APPROVED rows are REPORTED (``stale_approved``) for an operator to
-resolve, never changed automatically.
+broker (an interrupted approve), so ageing it out would rewrite the audit
+trail of something that might have traded; stale APPROVED rows are REPORTED
+(``stale_approved``) for an operator to resolve, never changed automatically:
+check IB (``mmr orders``, ``mmr reconcile``); with no order at the broker
+``mmr reject <id>`` marks the claim FAILED, and a claim whose order was sent
+stays APPROVED.
 
 Pure: no I/O. ``ProposalStore.expire_stale`` and the approve path use these.
 """

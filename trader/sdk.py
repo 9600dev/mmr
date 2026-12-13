@@ -2566,6 +2566,30 @@ class MMR:
         return store.try_transition(
             proposal_id, 'PENDING', 'REJECTED', rejection_reason=reason)
 
+    @staticmethod
+    def _lost_final_transition(store, proposal_id: int, order_ids, wanted: str) -> None:
+        """approve's last compare-and-swap found the row no longer APPROVED.
+
+        The order(s) are at the broker; the proposal ledger does not show
+        them. Reads the row once and says so at ERROR - it used to be silent.
+        Writes nothing (a terminal row is immutable).
+
+        A REPORT, and nothing but: what approve answers is decided by its
+        caller exactly as it was before this line existed. So the read is
+        guarded. Raised from here, a store that cannot be read at this moment
+        would reach approve's own handler and turn its reply into an UNKNOWN
+        failure - a different answer, on account of a log line."""
+        try:
+            row = store.get(proposal_id)
+            status = row.status if row is not None else 'missing'
+        except Exception as ex:
+            status = f'unreadable ({type(ex).__name__}: {ex})'
+        logger.error(
+            'proposal #%s: order(s) %s were submitted, but the proposal is %s, not APPROVED, and could not be '
+            'marked %s - another writer changed the row while the order was in flight. The proposal ledger '
+            'does not show these orders: reconcile them against the broker (`mmr orders`, `mmr reconcile`)',
+            proposal_id, list(order_ids), status, wanted)
+
     def approve(self, proposal_id: int, approver_key: Optional[str] = None,
                 resume: bool = False) -> SuccessFail:
         """Approve and execute a proposal. REQUIRES trader_service.
@@ -2618,8 +2642,20 @@ class MMR:
                 exchange=proposal.exchange, currency=proposal.currency,
             )
 
-            # Determine quantity
-            qty = proposal.metadata.get('submission_quantity', proposal.quantity)
+            # Determine quantity. The size is the REVIEWED one: the quantity
+            # column, or the whole-share sizing of the reviewed amount below.
+            # metadata['submission_quantity'] is this function's own record of
+            # what an attempt sent (written just before transport, further
+            # down), and it lives in the untrusted metadata blob: propose
+            # stores caller metadata verbatim and update_metadata merges any
+            # key into a PENDING row, so read first it sent 5000 for a
+            # proposal reviewed as 1. It is read back in the one case where it
+            # says something the columns do not: the RESUME of an amount-sized
+            # proposal, which must repeat the quantity the earlier attempt
+            # sized and not size the amount again at another price.
+            qty = proposal.quantity
+            if qty is None and resuming:
+                qty = proposal.metadata.get('submission_quantity')
             if qty is None and proposal.amount is not None:
                 import math
                 ticker = consume(
@@ -2740,10 +2776,33 @@ class MMR:
                 # split outcome while APPROVED, then commit the terminal state.
                 if isinstance(outcome, dict):
                     store.update_metadata(proposal_id, {'submission_outcome': outcome})
-                store.try_transition(proposal_id, 'APPROVED', 'EXECUTED', order_ids=order_ids)
+                if not store.try_transition(proposal_id, 'APPROVED', 'EXECUTED', order_ids=order_ids):
+                    # The order is at the broker and the row is no longer
+                    # APPROVED: another writer retired the claim while the
+                    # order was in flight (a reject that found no evidence
+                    # yet). The ledger does not show the order and a terminal
+                    # row cannot be rewritten. That is SAID, at ERROR; it was
+                    # silent.
+                    #
+                    # The REPLY below is the one this case always got - success
+                    # with the order ids - and that is deliberate (BUG-36 A,
+                    # a decision for the owner). Answered UNKNOWN instead, as
+                    # the execution contract words it, an AutoExecutor close
+                    # leaves _submit_intent through the return that adopts an
+                    # order by its receipt, which records neither the bar nor
+                    # the cooldown: a BUY signal seconds after such a close,
+                    # or on its bar, then opened again where it is refused
+                    # today (tests/test_approve_exit_orders.py, last section).
+                    self._lost_final_transition(store, proposal_id, order_ids, 'EXECUTED')
                 reply = SuccessFail.success(obj=order_ids)
                 if isinstance(outcome, dict):
                     reply.execution_outcome = outcome
+                # The working exits this placement cancelled to stay within
+                # the position (an approved close beside a protective stop
+                # replaces the stop). The server names them in `warnings`;
+                # this new success object used to drop them, so the caller
+                # never learned the stop was gone.
+                reply.warnings = list(getattr(result, 'warnings', None) or [])
                 return reply
             else:
                 if 'UNKNOWN:' in str(result.error):
@@ -2752,8 +2811,13 @@ class MMR:
                     # A refused opening half does not erase the already
                     # submitted reduction or misrepresent its fill status.
                     store.update_metadata(proposal_id, {'submission_outcome': result.obj})
-                    store.try_transition(proposal_id, 'APPROVED', 'FAILED',
-                                         order_ids=result.obj['reduction'].get('order_ids', []))
+                    reduction_ids = result.obj['reduction'].get('order_ids', [])
+                    if not store.try_transition(proposal_id, 'APPROVED', 'FAILED', order_ids=reduction_ids):
+                        # The same loss: the reduction is at the broker and
+                        # the row does not record it. The reply already says
+                        # PARTIAL and carries the reduction's order ids.
+                        self._lost_final_transition(store, proposal_id, reduction_ids,
+                                                    'FAILED with the reduction recorded')
                     return result
                 store.try_transition(proposal_id, 'APPROVED', 'FAILED')
                 # The server answered, without UNKNOWN and without a reduction

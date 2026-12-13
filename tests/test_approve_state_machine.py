@@ -37,7 +37,18 @@ for the row, the broker and the flag after each step.
 The two failing interleavings are also pinned as deterministic regressions
 against the REAL server (the coordinated ``Trader`` and ``TraderServiceApi``
 of the review harness, via the existing ``receipt_owner`` fixture), together
-with the other half of each defect. Every one is ``xfail(strict=True)``.
+with the other half of each defect. Every one was ``xfail(strict=True)``.
+One of BUG-36's was repaired on 2026-12-11 and is an ordinary test since: no
+remedy names a flag the CLI does not have. What stays ``xfail`` of BUG-36 is
+the reject that lands while an approval is in flight (decision N5) - through
+``reject <id>`` and through ``reject --all`` alike: making the latter
+pending-only was tried that day and taken back, because the retired claim is
+what stops an opening the reject reaches before the trader does
+(``tests/test_approve_exit_orders.py``) - and the REPLY for a lost final
+transition: the loss is logged at ERROR since that day, but approve still
+answers success - answering UNKNOWN made the AutoExecutor skip its bar record
+and cooldown for such a close, so the reply is a decision too
+(``tests/test_approve_unrecorded_submission.py``).
 
 Last, ``reject`` of an APPROVED row: the evidence it must look at before
 retiring a claim, as an exhaustive table - and, for the broker book, every
@@ -419,8 +430,10 @@ def test_nor_does_a_resume_while_the_catalogue_is_unreachable():
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    'BUG-36: reject retires an APPROVED row whose approval is in flight (no minimum age; the '
-    'evidence is read before the trader journals the intent), and the lost final transition is silent'))
+    'decision needed: N5 (BUG-36, the undecided part): reject retires an APPROVED row whose approval '
+    'is in flight (no minimum age; the evidence is read before the trader journals the intent). The '
+    'order is then placed and the row stays FAILED with no order ids. Since 2026-12-11 approve logs '
+    'the loss at ERROR; that does not put the order on the ledger'))
 def test_nor_does_a_reject_that_lands_during_an_approval():
     run_state_machine_as_test(_WithARejectDuringAnApproval, settings=settings(**_KNOWN_TO_FAIL))
 
@@ -544,8 +557,9 @@ def test_a_resume_that_fails_before_placement_does_not_disown_the_first_order(tm
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    'BUG-36: reject retires a claim whose approval is in flight; the order is then placed, approve '
-    'reports success and the row stays FAILED with no order ids (sdk.py:2506-2554, 2734)'))
+    'decision needed: N5 (BUG-36, the undecided part): reject retires a claim whose approval is in '
+    'flight; the order is then placed and the row stays FAILED with no order ids (approve logs the '
+    'loss at ERROR since 2026-12-11; a terminal row is not rewritten)'))
 def test_a_reject_during_an_approval_does_not_leave_a_failed_row_beside_the_order(tmp_duckdb_path):
     sdk, rpc = _client(tmp_duckdb_path)
     operator, _ = _client(tmp_duckdb_path, rpc.trader)
@@ -596,8 +610,11 @@ def test_a_lost_final_transition_still_hands_the_order_ids_to_the_caller(tmp_duc
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    'BUG-36: approve ignores the result of its final APPROVED -> EXECUTED transition (sdk.py:2734): '
-    'it reports plain success while the row records nothing'))
+    'decision needed: new (U05 review; decide with N5 and with U29, which owns AutoExecutor._submit_intent) '
+    '- BUG-36 A, the reply: approve reports plain success while the row records nothing (the loss is logged '
+    'at ERROR since 2026-12-11). Answering UNKNOWN with the order ids moves an AutoExecutor close onto the '
+    'return that adopts an order by its receipt, which records neither the bar nor the cooldown, so the next '
+    'BUY signal re-opens inside the cooldown or on the bar of that close (tests/test_approve_exit_orders.py)'))
 def test_a_lost_final_transition_is_not_reported_as_a_recorded_success(tmp_duckdb_path):
     reply, row, order = _lost_final_transition(tmp_duckdb_path)
     assert row.order_ids != [order['order_id']], 'the scenario: the ledger did not record the order'
@@ -605,8 +622,11 @@ def test_a_lost_final_transition_is_not_reported_as_a_recorded_success(tmp_duckd
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    'BUG-36: `mmr reject --all` lists PENDING rows and then rejects each id; a row an approver '
-    'claimed in between is APPROVED by then and is retired to FAILED (mmr_cli.py:3421-3432)'))
+    'decision needed: N5 (BUG-36, the undecided part): `mmr reject --all` lists PENDING rows and then rejects '
+    'each id; a row an approver claimed in between is APPROVED by then and is retired to FAILED. Making the '
+    'command pending-only (BUG-36 B) was tried on 2026-12-11 and taken back: with the approval requirement on, '
+    'the retired claim is what stops an OPENING the reject reaches before the trader does, and leaving the '
+    'claim alone sent it (tests/test_approve_exit_orders.py, the two `reject --all` sections)'))
 def test_reject_all_leaves_a_row_that_was_claimed_meanwhile(tmp_duckdb_path):
     from trader import mmr_cli as cli
     sdk, rpc = _client(tmp_duckdb_path)
@@ -625,10 +645,6 @@ def test_reject_all_leaves_a_row_that_was_claimed_meanwhile(tmp_duckdb_path):
     assert store.get(proposal_id).status == 'APPROVED', 'the approver holds the claim; its order may be in flight'
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-36: the stale-APPROVED warning and two docstrings name `approve --resume` as the remedy; '
-    'the CLI defines no such flag (mmr_cli.py:1568-1579), so an APPROVED row whose order was sent '
-    'has no command that completes it'))
 def test_every_approve_flag_a_remedy_names_is_one_the_cli_accepts():
     from trader import mmr_cli as cli
     from trader.data import proposal_expiry
@@ -766,8 +782,9 @@ def test_real_server_a_resume_refused_for_age_keeps_the_claim(receipt_owner, mon
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    'BUG-36: reject of an APPROVED row reads its evidence before the real trader has journalled '
-    'the intent; the order is then placed and the row stays FAILED with no order ids'))
+    'decision needed: N5 (BUG-36, the undecided part): reject of an APPROVED row reads its evidence '
+    'before the real trader has journalled the intent; the order is then placed and the row stays '
+    'FAILED with no order ids'))
 def test_real_server_a_reject_during_an_approval_keeps_the_ledger_true(receipt_owner, monkeypatch):
     from trader.messaging.trader_service_api import TraderServiceApi
     ctx = receipt_owner

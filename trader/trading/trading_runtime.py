@@ -5397,10 +5397,15 @@ class Trader():
             fresh = [i for i in result['stale_approved'] if i not in warned]
             if fresh:
                 warned.update(fresh)
+                # Names only commands that exist (it used to recommend a
+                # resume flag `mmr approve` does not have) and promises no
+                # path that does not: nothing completes an APPROVED row
+                # whose order was sent.
                 logging.warning(
                     'stale APPROVED proposal(s) %s: claimed but never reached a terminal '
-                    'state — check IB (`mmr orders`, `mmr reconcile`), then `approve --resume` '
-                    'or mark FAILED', fresh)
+                    'state — check IB (`mmr orders`, `mmr reconcile`). With no order at the '
+                    'broker, `mmr reject <id>` marks the claim FAILED; a claim whose order '
+                    'was sent stays APPROVED', fresh)
         except Exception as ex:
             logging.warning('proposal expiry sweep failed: %s', ex)
         return result

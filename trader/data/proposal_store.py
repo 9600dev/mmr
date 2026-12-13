@@ -308,8 +308,10 @@ class ProposalStore:
 
         An APPROVED row is a claimed approval whose placement never reached a
         terminal state — usually an interrupted approve. It may have an order
-        at the broker, so it is never changed automatically; resolve it with
-        ``approve --resume`` or by marking it FAILED/REJECTED after checking IB.
+        at the broker, so it is never changed automatically. Check IB
+        (``mmr orders``, ``mmr reconcile``): with no order at the broker,
+        ``mmr reject <id>`` marks the claim FAILED; a claim whose order was
+        sent stays APPROVED.
         """
         from trader.data.proposal_expiry import is_expired
         if ttl is None:

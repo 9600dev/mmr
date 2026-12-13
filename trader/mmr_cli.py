@@ -3410,15 +3410,28 @@ def _handle_approve(mmr: MMR, args: argparse.Namespace):
 
 def _approve_one(mmr: MMR, proposal_id: int, approver_key: Optional[str] = None):
     result = mmr.approve(proposal_id, approver_key=approver_key)
+    # Working exits the placement CANCELLED to stay within the position: an
+    # approved close beside a protective stop replaces the stop. `close`,
+    # `protect`, `buy` and `sell` say so; approve dropped it. The reply
+    # carries them when something was placed - a success, and the failure
+    # that still placed (a PARTIAL flip, whose reduction went out). Folded
+    # into the ONE status message, so that --json stays one document.
+    replaced = [str(line) for line in (getattr(result, 'warnings', None) or [])]
+
+    def said(message: str) -> str:
+        if not replaced:
+            return message
+        return f"{message}{'' if message.endswith('.') else '.'} Replaced: {'; '.join(replaced)}"
+
     if result.is_success():
         order_ids = result.obj if result.obj else []
-        print_status(f'Proposal #{proposal_id} approved and executed. Order IDs: {order_ids}')
+        print_status(said(f'Proposal #{proposal_id} approved and executed. Order IDs: {order_ids}'))
     else:
         error = str(result.error or result.exception or 'Unknown error')
         if 'leverage' in error.lower() or 'margin' in error.lower() or 'risk gate' in error.lower():
-            print_status(f'Proposal #{proposal_id} rejected by risk gate: {error}', success=False)
+            print_status(said(f'Proposal #{proposal_id} rejected by risk gate: {error}'), success=False)
         else:
-            print_status(f'Approve #{proposal_id} failed: {error}', success=False)
+            print_status(said(f'Approve #{proposal_id} failed: {error}'), success=False)
 
 
 def _handle_reject(mmr: MMR, args: argparse.Namespace):
