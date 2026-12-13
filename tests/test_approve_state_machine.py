@@ -562,9 +562,10 @@ _THE_PROCESS_DIES = ('the process is killed after the trader acted', 'the proces
 def test_no_approval_and_resume_whatever_becomes_of_each_records_never_sent_beside_an_order(first):
     """Exhaustive where the machine above samples: for EVERY fate of an
     approval's placement request and EVERY fate of its resume's (6 x 6 pairs,
-    the price moving in between), then an operator's reject, a third resume
-    that is delivered, and the expiry sweep. Each of the six orders a proposal
-    can be for meets each fate of an approval and each fate of a resume once.
+    the price moving in between), then an operator's reject - at once, and
+    again when the claim is a hundred days old - a third resume that is
+    delivered, and the expiry sweep. Each of the six orders a proposal can be
+    for meets each fate of an approval and each fate of a resume once.
 
     After every step the ledger is compared with the broker (the machine's
     invariant), and the step with what must have happened, written out here
@@ -580,7 +581,14 @@ def test_no_approval_and_resume_whatever_becomes_of_each_records_never_sent_besi
         later attempt, each of which the trader answers UNKNOWN;
       * NO attempt, resume or not, is ever flagged "never sent": in each of
         them either a request left or the row was already settled;
-      * reject retires the claim only while the trader has seen nothing.
+      * reject never retires the claim once the trader has seen a request for
+        it, however young or old the claim is; a claim that has gone STALE
+        and of which the trader has seen nothing, it does retire.
+
+    What reject does to a claim that is seconds old and of which the trader
+    has seen nothing YET is not stated here. Today it retires that one too,
+    which is BUG-36 (the request that timed out may still arrive: see the
+    regressions below); this test holds with a minimum age and without one.
 
     The resume is where this bites: the ONLY difference between "the reply to
     the first attempt was lost" and "the reply to the resume was lost" is the
@@ -624,7 +632,22 @@ def test_no_approval_and_resume_whatever_becomes_of_each_records_never_sent_besi
             machine.the_price_moves(0.4)
             attempt(second, resume=True)
 
+            # An operator rejects at once. If the trader has seen a request, or
+            # the row is settled, nothing changes. If it has not, the claim is
+            # seconds old and its request may still be on the way: whether it
+            # may be retired at all is BUG-36, so both answers are taken here.
             before = status()
+            machine.reject(proposal_id)
+            machine.the_ledger_agrees_with_the_broker()
+            if placed or before != 'APPROVED':
+                assert status() == before, (first, second)
+            else:
+                assert status() in ('APPROVED', 'FAILED'), (first, second)
+
+            # A hundred days on, the claim is stale and the operator rejects
+            # again. Now the answer is one: retired if the trader has seen
+            # nothing of it, left alone if it has.
+            machine.time_passes(proposal_id, STALE / dt.timedelta(hours=1))
             machine.reject(proposal_id)
             machine.the_ledger_agrees_with_the_broker()
             retired = before == 'APPROVED' and not placed
@@ -694,6 +717,114 @@ def test_a_reject_during_an_approval_does_not_leave_a_failed_row_beside_the_orde
     assert not (at_broker and _never_traded(row)), (
         f'reject answered {outcome[0]!r}; the row is {row.status} with order ids {row.order_ids} '
         f'and order {at_broker[0]["order_id"]} is at the broker')
+
+
+def _a_request_that_timed_out_arrives_after_an_operators_reject(path):
+    """The approver's placement request times out at the client. It was not
+    lost: it waits behind the trader's order lock (the case approve's own
+    comment names - "the request may already be executing on trader_service").
+    Moments later an operator sees an APPROVED row and nothing at the broker,
+    and rejects it. Then the trader gets to the request."""
+    sdk, rpc = _client(path)
+    operator, _ = _client(path, rpc.trader)
+    reviewed = execution_specs_for('BUY', Quote().last)[3]
+    proposal_id, _, _ = sdk.propose('BHP', 'BUY', quantity=40.0, **BHP.hints, execution=reviewed)
+    rpc.faults['place_expressive_order'] = TimeoutError('no reply within the RPC timeout')
+    assert 'UNKNOWN' in str(sdk.approve(proposal_id).error)
+    (request,) = sent(rpc)
+    assert rpc.trader.orders_for(proposal_id) == [], 'nothing is at the broker yet'
+
+    try:
+        answer = operator.reject(proposal_id, 'operator: approved and nothing at the broker')
+    except ValueError as refusal:
+        answer = refusal
+    late = rpc.trader.place_expressive_order(**request)          # the request arrives after all
+    return answer, late, sdk._proposal_store().get(proposal_id), rpc.trader.orders_for(proposal_id), reviewed
+
+
+def test_a_request_the_client_gave_up_on_is_still_a_request_when_it_arrives(tmp_duckdb_path):
+    """The scenario of the regression below, as far as it is true today and
+    stays true under any repair of it: the request the approver timed out on
+    is placed when the trader gets to it, whatever an operator did meanwhile
+    (with ``require_proposal_approval`` off - the code default - the trader
+    consults no proposal), and the order is the one that was reviewed."""
+    answer, late, _row, at_broker, reviewed = _a_request_that_timed_out_arrives_after_an_operators_reject(
+        tmp_duckdb_path)
+    assert answer is True or isinstance(answer, ValueError)
+    (order,) = at_broker
+    assert late.is_success()
+    assert (order['con_id'], order['action'], order['quantity']) == (BHP.con_id, 'BUY', 40.0)
+    assert order['execution_spec'] == reviewed.to_dict() and order['execution_spec']['exit_type'] == 'BRACKET'
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-36: reject of an APPROVED row has no minimum age. A placement request that timed out at the '
+    'client may still be on its way to the trader; a reject moments later finds no evidence YET, retires '
+    'the claim to FAILED with no order ids, and the request then arrives and is placed (sdk.py::MMR.reject)'))
+def test_a_reject_moments_after_a_request_timed_out_does_not_disown_the_order_it_becomes(tmp_duckdb_path):
+    """That nothing can be found for a claim that is seconds old says nothing:
+    its request is still travelling. A proposal for which an order "was or MAY
+    HAVE BEEN submitted" must not read FAILED with no order ids (S09 property
+    2). With a minimum age on the claim the reject is refused and this passes;
+    the exhaustive pair test above takes either answer for this step."""
+    answer, _late, row, at_broker, _reviewed = _a_request_that_timed_out_arrives_after_an_operators_reject(
+        tmp_duckdb_path)
+    assert not (at_broker and _never_traded(row)), (
+        f'reject answered {answer!r} moments after the approval; the row is {row.status} with order ids '
+        f'{row.order_ids} and order {at_broker[0]["order_id"]} is at the broker')
+
+
+def _a_reject_during_the_approval_of_a_proposal_written_hours_ago(path):
+    """The reject-during-an-approval interleaving, for a proposal that was
+    reviewed for three hours before it was approved - the ordinary case: an
+    operator approves what was proposed earlier in the day."""
+    sdk, rpc = _client(path)
+    operator, _ = _client(path, rpc.trader)
+    reviewed = execution_specs_for('SELL', Quote().last)[4]
+    proposal_id, _, _ = sdk.propose('SHOP', 'SELL', quantity=12.0, **SHOP.hints, execution=reviewed)
+    backdate(sdk._proposal_store(), proposal_id, dt.timedelta(hours=3))       # well inside the 24-hour TTL
+    outcome = []
+
+    def reject_lands_first(_request):
+        try:
+            outcome.append(operator.reject(proposal_id, 'operator: looks stale'))
+        except ValueError as refusal:
+            outcome.append(refusal)
+
+    rpc.before_place = reject_lands_first
+    sdk.approve(proposal_id)
+    return outcome, sdk._proposal_store().get(proposal_id), rpc.trader.orders_for(proposal_id), reviewed
+
+
+def test_an_approval_of_a_proposal_written_hours_ago_places_its_order_whatever_a_reject_did(tmp_duckdb_path):
+    """The scenario of the regression below, as far as it is true today and
+    stays true under any repair: the reject lands once, between the claim and
+    the trader, and the order that was reviewed is placed - a proposal three
+    hours old is well inside its TTL."""
+    outcome, _row, at_broker, reviewed = _a_reject_during_the_approval_of_a_proposal_written_hours_ago(
+        tmp_duckdb_path)
+    assert len(outcome) == 1 and (outcome[0] is True or isinstance(outcome[0], ValueError))
+    (order,) = at_broker
+    assert (order['con_id'], order['action'], order['quantity']) == (SHOP.con_id, 'SELL', 12.0)
+    assert order['execution_spec'] == reviewed.to_dict() and order['execution_spec']['tif'] == 'GTD'
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "BUG-36: the age reject does not look at is the CLAIM's, not the proposal's. A proposal written "
+    'three hours ago and approved this instant has an approval in flight; reject retires it all the '
+    'same, and the order is placed beside a FAILED row with no order ids (sdk.py::MMR.reject)'))
+def test_how_long_ago_a_proposal_was_written_says_nothing_about_an_approval_in_flight(tmp_duckdb_path):
+    """The regressions above use a proposal written an instant before its
+    approval, where the age of the PROPOSAL and the age of the CLAIM are the
+    same few milliseconds. They are not the same thing: a reject that refused
+    only proposals younger than some minutes would pass those and leave this
+    one exactly as it is today."""
+    outcome, row, at_broker, _reviewed = _a_reject_during_the_approval_of_a_proposal_written_hours_ago(
+        tmp_duckdb_path)
+    assert not (at_broker and _never_traded(row)), (
+        f'reject answered {outcome[0]!r} while the approval of a three-hour-old proposal was in flight; '
+        f'the row is {row.status} with order ids {row.order_ids} and order {at_broker[0]["order_id"]} '
+        f'is at the broker')
 
 
 def _lost_final_transition(path):
