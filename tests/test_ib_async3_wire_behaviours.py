@@ -625,6 +625,40 @@ def _assert_sent_as_decided(requests, trades, kind, side, quantity, price, perce
         assert type(held) is Decimal and held == Decimal(repr(decided)), (field, held, decided)
 
 
+def _assert_legs_sent_as_decided(requests, trades, kind, side, quantity, entry, target, stop, percent, amount, tif):
+    """The frames written for one LIMIT entry that opens, with the legs of
+    ``kind``: the entry and each leg say what was decided for them."""
+    other_side = 'SELL' if side == 'BUY' else 'BUY'
+    expected = [('LMT', side, dict(lmtPrice=entry), tif)] + {
+        'bracket': [('LMT', other_side, dict(lmtPrice=target), 'GTC'), ('STP', other_side, dict(auxPrice=stop), 'GTC')],
+        'stop-loss leg': [('STP', other_side, dict(auxPrice=stop), 'GTC')],
+        'trailing leg %': [('TRAIL', other_side, dict(trailingPercent=percent), 'GTC')],
+        'trailing leg amount': [('TRAIL', other_side, dict(auxPrice=amount), 'GTC')],
+    }[kind]
+    assert [(r.order.orderType, r.order.action) for r in requests] == [(kind_, action) for kind_, action, _, _ in expected]
+    by_id = {trade.order.orderId: trade.order for trade in trades}
+    for position, (request, (_, _, prices, leg_tif)) in enumerate(zip(requests, expected)):
+        order = request.order
+        assert _PLAIN_NUMBER.match(order.totalQuantity), order.totalQuantity
+        assert Decimal(order.totalQuantity) == Decimal(repr(quantity)), (
+            f'{kind} {side}, order {position}: {quantity!r} was decided and {order.totalQuantity} is on the wire')
+        for field in ('lmtPrice', 'auxPrice', 'trailingPercent', 'trailStopPrice'):
+            if field in prices:
+                assert order.HasField(field) and getattr(order, field) == prices[field], (
+                    f'{kind} {side}, order {position}: {field} {prices[field]!r} was decided and '
+                    f'{getattr(order, field)!r} is on the wire')
+                held = getattr(by_id[request.orderId], field)
+                assert type(held) is Decimal and held == Decimal(repr(prices[field])), (field, held)
+            else:
+                assert not order.HasField(field), (position, field, getattr(order, field))
+        # a leg outlives the session whatever the entry asked for; the entry is what was asked for
+        assert order.tif == leg_tif
+        assert order.account == ACCOUNT and order.whatIf is False
+        # every order but the last is staged, and every leg hangs off the entry
+        assert order.transmit is (position == len(requests) - 1)
+        assert order.parentId == (0 if position == 0 else requests[0].orderId)
+
+
 class TestWhatWasDecidedIsWhatWasSent:
     """Stated per order path. The kind of order and its side are pytest
     parameters, so every run sends every path; Hypothesis draws only the
@@ -701,36 +735,7 @@ class TestWhatWasDecidedIsWhatWasSent:
         quantity, entry, above, below, percent, amount = numbers
         target, stop = (above, below) if side == 'BUY' else (below, above)      # a short's bracket is mirrored
         requests, trades = asyncio.run(_send_opening(tmp_path, kind, side, quantity, entry, target, stop, percent, amount, tif))
-
-        other_side = 'SELL' if side == 'BUY' else 'BUY'
-        expected = [('LMT', side, dict(lmtPrice=entry), tif)] + {
-            'bracket': [('LMT', other_side, dict(lmtPrice=target), 'GTC'), ('STP', other_side, dict(auxPrice=stop), 'GTC')],
-            'stop-loss leg': [('STP', other_side, dict(auxPrice=stop), 'GTC')],
-            'trailing leg %': [('TRAIL', other_side, dict(trailingPercent=percent), 'GTC')],
-            'trailing leg amount': [('TRAIL', other_side, dict(auxPrice=amount), 'GTC')],
-        }[kind]
-        assert [(r.order.orderType, r.order.action) for r in requests] == [(kind_, action) for kind_, action, _, _ in expected]
-        by_id = {trade.order.orderId: trade.order for trade in trades}
-        for position, (request, (_, _, prices, leg_tif)) in enumerate(zip(requests, expected)):
-            order = request.order
-            assert _PLAIN_NUMBER.match(order.totalQuantity), order.totalQuantity
-            assert Decimal(order.totalQuantity) == Decimal(repr(quantity)), (
-                f'{kind} {side}, order {position}: {quantity!r} was decided and {order.totalQuantity} is on the wire')
-            for field in ('lmtPrice', 'auxPrice', 'trailingPercent', 'trailStopPrice'):
-                if field in prices:
-                    assert order.HasField(field) and getattr(order, field) == prices[field], (
-                        f'{kind} {side}, order {position}: {field} {prices[field]!r} was decided and '
-                        f'{getattr(order, field)!r} is on the wire')
-                    held = getattr(by_id[request.orderId], field)
-                    assert type(held) is Decimal and held == Decimal(repr(prices[field])), (field, held)
-                else:
-                    assert not order.HasField(field), (position, field, getattr(order, field))
-            # a leg outlives the session whatever the entry asked for; the entry is what was asked for
-            assert order.tif == leg_tif
-            assert order.account == ACCOUNT and order.whatIf is False
-            # every order but the last is staged, and every leg hangs off the entry
-            assert order.transmit is (position == len(requests) - 1)
-            assert order.parentId == (0 if position == 0 else requests[0].orderId)
+        _assert_legs_sent_as_decided(requests, trades, kind, side, quantity, entry, target, stop, percent, amount, tif)
 
     @pytest.mark.parametrize('held, target', [(100, 33.3333), (-250, -112.8766)], ids=['a long', 'a short'])
     @pytest.mark.asyncio
