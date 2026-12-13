@@ -637,11 +637,13 @@ def test_on_the_host_such_a_copy_starts_the_repositorys_command_from_three_direc
 def test_in_container_mode_such_a_copy_starts_the_repositorys_docker_command(checkout, copy, way_out):
     """Container mode, every way out: the docker command line names no directory of
     the host, so it is the repository's word for word - `-w /home/trader/mmr`
-    included. (Before the repair a SHALLOW copy could not use the container at
-    all: with the top of the filesystem for a root every absolute path "began
-    with the repository", and docker was told to work in
-    /home/trader/mmrhome/trader/mmr. On a path boundary only `/` itself is that
-    root.)"""
+    included. (Before the repair a SHALLOW copy reached the container only
+    through the helpers that start their command themselves, the liquidation
+    helper among them. A command that goes through _invoke did not run: with
+    the top of the filesystem for a root every argument that began with `/`
+    "was in the repository", docker's own `-w` too, and docker was told to work
+    in /home/trader/mmrhome/trader/mmr. On a path boundary only `/` itself is
+    that root.)"""
     place, root = _place_and_root(copy, checkout)
     in_the_repository, theirs = load_helpers('container')
     copied, mine = _a_copy_at(place, 'container')
