@@ -50,6 +50,19 @@ Added after the second review, which found two more things those properties were
        proposal FAILED with the reduction's order id when the reduction of a position-crossing order
        was placed and its opening remainder refused; the journal counts EXECUTED proposals only, so
        that sale is never journaled and the sleeve goes on counting shares it sold.
+
+Added after the third review, which found a third thing those properties were not quantified over:
+
+  * every history was ONE batch. Each proposal carried the same ``source`` and no
+    ``metadata['rebalance']`` - the state of a sleeve in its first month and never again. From its
+    second decision on, a sleeve's EXECUTED proposals belong to several batches: the earlier ones
+    journaled long ago, the newest one's fill - the morning after it was approved - not yet. A journal
+    check that looks at the newest batch only passed every property and every pinned case (reconcile
+    asking the broker about the newest decision's orders alone; the check netting the newest batch's
+    fills against the WHOLE journal): sixty shares journaled last month hid forty bought this morning,
+    and the forty were proposed again. P12, P13 and P14 are now also stated over histories of several
+    batches, each written the way production writes one (the last section of this file), and "ALL
+    histories of EXECUTED proposals" means that too.
 """
 from __future__ import annotations
 
@@ -735,3 +748,454 @@ def test_p12_p13_pinned_one_flag_that_says_no_stops_everything_whatever_the_snap
     doctored = evidence(list(sound.orders), list(sound.executions), complete=True, **{flag: False})
     assert doctored.complete and not getattr(doctored, flag)
     _nothing_is_planned_and_nothing_is_journaled(history, (doctored, False), flag, targets_file)
+
+
+# ---------------------------------------------------------------------------
+# P12 / P13 / P14, continued - a sleeve is more than one batch
+# ---------------------------------------------------------------------------
+#
+# Every history above is ONE batch (third review): the same `source` on every proposal, no
+# `metadata['rebalance']`, no time of creation, and every execution on one day. The histories below are
+# of a sleeve that has decided several times. Each decision's proposals are written the way production
+# writes a batch - by `propose_plan` itself, from that decision's targets document - so that a batch is
+# stamped with everything production stamps it with: its `source` (`rebalance:<sleeve>:<as_of>`), the
+# sleeve's group and `metadata['rebalance']` (sleeve, as_of, targets file, strategy, capital). The rows
+# are then given a time of creation, as the proposal store gives one, the morning after the decision;
+# they are approved and executed that morning, so a batch's receipts carry its own day; and what is
+# journaled is chosen receipt by receipt or batch by batch - "every batch but the newest" is the
+# state of a sleeve on the morning after its newest batch was approved. Some batches are not a
+# decision's at all: proposals somebody typed into the sleeve's group, which carry no batch stamp and
+# are the sleeve's inventory like any other (the group is the ledger).
+#
+# The properties are P12, P13 and P14 exactly as stated above. What a wrong journal check may be keyed
+# on is anything that tells one batch from another - a stamp, a day, an age, a place in the list, or
+# having a stamp at all - so the histories vary all of it at once.
+
+from trader.rebalance.plan import Order, Plan                    # noqa: E402 - added with the properties below
+from trader.rebalance.propose import propose_plan                # noqa: E402
+
+DECISIONS = [dt.date(2026, 6, 30), dt.date(2026, 7, 31), dt.date(2026, 8, 31), dt.date(2026, 9, 28)]
+BY_BATCH = ['every batch but the newest', 'only the newest batch', 'every batch but the oldest', 'every batch',
+            'no batch']
+
+# One decision's batch: whole shares, and one order a name, as a plan has.
+_whole_shares = st.sampled_from([1.0, 7.0, 25.0, 40.0, 60.0])
+_the_rest_of_one_order = st.tuples(_sides, _whole_shares, _fates)
+_the_rest_of_two_orders = st.tuples(_sides, _whole_shares, _fates, st.tuples(st.sampled_from([0.25, 0.5, 0.625]), _fates))
+
+
+@st.composite
+def _a_batch(draw) -> list:
+    names = draw(st.lists(_names, min_size=1, max_size=3, unique=True))
+    return [(name, *draw(st.one_of(_the_rest_of_one_order, _the_rest_of_one_order, _the_rest_of_two_orders)))
+            for name in names]
+
+
+batches_ = _a_batch()
+
+
+def _after_the_close(batches: list, of_the_newest_too: bool) -> list:
+    """The same batches once their sessions are over: an order that was still working has expired - a
+    MARKET DAY order of an earlier month always has. ``of_the_newest_too``: the newest batch's as well."""
+    over = {'working': 'cancelled', 'working after a part': 'cancelled after a part'}
+
+    def expired(order):
+        symbol, action, total, fate, *second = order
+        return (symbol, action, total, over.get(fate, fate),
+                *[(share, over.get(fate_of_the_second, fate_of_the_second)) for share, fate_of_the_second in second])
+
+    closed = [[expired(order) for order in batch] for batch in batches]
+    return closed if of_the_newest_too else closed[:-1] + [batches[-1]]
+
+
+# a third of the histories as drawn (an order of any month may still be working), a third with only the
+# newest batch's orders still able to work, a third with every session over
+_any_batches = st.lists(batches_, min_size=2, max_size=4)
+sleeves_of_batches = st.one_of(_any_batches, _any_batches.map(lambda batches: _after_the_close(batches, False)),
+                               _any_batches.map(lambda batches: _after_the_close(batches, True)))
+# which receipts are already journaled: whole batches (three times in four - and every batch in one
+# of the four, so that a sleeve with nothing missing is common too), or receipt by receipt
+journaled_batches = st.one_of(st.sampled_from(BY_BATCH), st.sampled_from(BY_BATCH[:4]), st.just('every batch'),
+                              st.lists(st.booleans(), min_size=48, max_size=48))
+# which batches were typed into the sleeve's group by hand: none (half the time), the oldest, any
+typed_by_hand = st.one_of(st.just(frozenset()), st.just(frozenset()), st.just(frozenset({0})),
+                          st.frozensets(st.integers(0, 3), max_size=2))
+
+# Sixty AAA bought and journaled last month; the target is 100, so BUY 40 was approved after the close
+# and filled this morning. (The review's own case.)
+TOPPED_UP = [[('AAA', 'BUY', 60.0, 'filled')], [('AAA', 'BUY', 40.0, 'filled')]]
+# ... the same after a month in another name
+THREE_MONTHS = [[('BBB', 'BUY', 25.0, 'filled')], [('AAA', 'BUY', 60.0, 'filled')], [('AAA', 'BUY', 40.0, 'filled')]]
+# last month BUY 40 AAA; this month AAA left the targets: SELL 40 AAA (sent as 25 and 15) funds BUY 25 BBB
+ROTATED = [[('AAA', 'BUY', 40.0, 'filled')],
+           [('AAA', 'SELL', 40.0, 'filled', (0.625, 'filled')), ('BBB', 'BUY', 25.0, 'filled')]]
+# last month's order filled in part and expired; this month's is still working after a part
+PARTS = [[('CCC', 'BUY', 40.0, 'cancelled after a part')], [('CCC', 'BUY', 25.0, 'working after a part')]]
+
+
+def _the_morning_after(as_of: dt.date) -> dt.date:
+    """The next weekday: when a decision made after the close is proposed, approved and executed."""
+    day = as_of + dt.timedelta(days=1)
+    while day.weekday() >= 5:
+        day += dt.timedelta(days=1)
+    return day
+
+
+def _a_batch_as_production_writes_it(gateway, sleeve: str, as_of: dt.date, orders) -> list:
+    """The PENDING proposals of ONE decision, created by ``propose_plan`` from that decision's targets
+    document - the batch stamps are production's own, not this file's idea of them - and then given
+    the time of creation the proposal store gives a row (the wall clock: here the morning after the
+    decision). In the order of ``orders``."""
+    day = as_of.isoformat()
+    targets = validate_targets(make_doc(sleeve=sleeve, as_of=day, prices_as_of=day, generated_at=f'{day}T21:05:00Z',
+                                        weights={'AAA': 0.25, 'BBB': 0.25, 'CCC': 0.25}),
+                               path=f'/targets/{sleeve}/{day}.json')
+    planned = tuple(Order(symbol=symbol, action=action, quantity=int(total), price=PRICES[symbol], held_before=0,
+                          target_shares=int(total) if action == 'BUY' else 0, target_weight=targets.weights[symbol])
+                    for symbol, action, total, *_ in orders)
+    plan = Plan(sleeve=sleeve, as_of=as_of, capital_usd=targets.capital_usd, holdings={}, prices=PRICES,
+                orders=planned, skipped=(), cash_before=targets.capital_usd, cash_after=0.0, turnover_notional=0.0,
+                gross_exposure_after=0.0)
+    first = len(gateway.proposals)
+    result = propose_plan(targets, plan, gateway, gateway)
+    assert result.complete and len(gateway.proposals) - first == len(orders)
+    created = dt.datetime.combine(_the_morning_after(as_of), dt.time(9, 35))
+    gateway.proposals[first:] = [dataclasses.replace(record, created_at=created) for record in gateway.proposals[first:]]
+    return gateway.proposals[first:]
+
+
+def _a_batch_put_into_the_group_by_hand(gateway, sleeve: str, as_of: dt.date, orders) -> list:
+    """The same orders as proposals somebody typed (`mmr propose ... --group sleeve_<name>`) on the
+    morning after ``as_of``: in the sleeve's group, with nothing of a batch about them - no rebalance
+    source, no ``metadata['rebalance']``. They are the sleeve's all the same: the group is the sleeve's
+    ledger, and an EXECUTED proposal in it is inventory whoever proposed it."""
+    first = len(gateway.proposals)
+    created = dt.datetime.combine(_the_morning_after(as_of), dt.time(10, 5))
+    for symbol, action, total, *_ in orders:
+        gateway._next_id += 1                                # the id the fake store would have given it
+        gateway.proposals.append(ProposalRecord(
+            id=gateway._next_id, symbol=symbol, action=action, quantity=float(int(total)), status='PENDING',
+            source='manual', group=f'sleeve_{sleeve}', created_at=created))
+    return gateway.proposals[first:]
+
+
+def _decisions_for(batches, decisions=None) -> list:
+    """One decision a batch, the newest batch being of the newest decision."""
+    return list(decisions) if decisions is not None else DECISIONS[len(DECISIONS) - len(batches):]
+
+
+def _approved_and_executed(sleeve, operator: Operator, account: Broker, gateway, name: str, batches, decisions,
+                           by_hand=()) -> dict:
+    """Every batch proposed, approved and met by its fates, in turn, on the morning after its decision.
+    ``by_hand``: the indices of the batches that somebody typed into the sleeve's group instead.
+    Returns {proposal id: the decision it is of}; the broker orders go to ``sleeve.orders``."""
+    decision_of = {}
+    for index, (as_of, orders) in enumerate(zip(_decisions_for(batches, decisions), batches, strict=True)):
+        account.clock = dt.datetime.combine(_the_morning_after(as_of), dt.time(14, 0), tzinfo=dt.timezone.utc)
+        written = _a_batch_put_into_the_group_by_hand if index in by_hand else _a_batch_as_production_writes_it
+        for record, (_, _, total, fate, *second) in zip(written(gateway, name, as_of, orders), orders, strict=True):
+            decision_of[record.id] = as_of
+            if second:
+                (share, fate_of_the_second), = second
+                placed, fates = operator.approve_in_two(record, total * share), (fate, fate_of_the_second)
+            else:
+                placed, fates = (operator.approve(record),), (fate,)
+            for order, its_fate in zip(placed, fates):
+                History._meets(sleeve, order, its_fate)              # fills and cancels on sleeve.broker
+                sleeve.orders.append(order)
+    return decision_of
+
+
+def _already_journaled(rows, decisions, journaled) -> list:
+    """The rows the journal holds before anything is asked: ``journaled`` is one flag a receipt, in the
+    order the broker executed them, or names whole batches (one of BY_BATCH). ``decisions[i]`` is the
+    decision the i-th row's proposal is of."""
+    if not isinstance(journaled, str):
+        return [row for row, is_journaled in zip(rows, journaled) if is_journaled]
+    newest, oldest = max(decisions, default=None), min(decisions, default=None)
+    keep = {'every batch but the newest': lambda as_of: as_of != newest,
+            'only the newest batch': lambda as_of: as_of == newest,
+            'every batch but the oldest': lambda as_of: as_of != oldest,
+            'every batch': lambda as_of: True, 'no batch': lambda as_of: False}[journaled]
+    return [row for row, as_of in zip(rows, decisions) if keep(as_of)]
+
+
+class SleeveOfBatches(History):
+    """A ``History`` of several batches. ``batches[i]`` are the orders of the sleeve's i-th decision -
+    the last is the newest - each as ``History`` writes an order: (name, side, whole shares, fate) or,
+    sent as two broker orders, with a fifth element. ``by_hand``: the batches (by index) that were not
+    a decision's at all but typed into the sleeve's group."""
+
+    def __init__(self, batches, journaled, decisions=None, by_hand=()):
+        self.broker, self.orders = Broker(), []
+        self.gateway = BrokerGateway(self.broker, prices=PRICES)
+        self.decision_of = _approved_and_executed(self, Operator(self.gateway), self.broker, self.gateway, 's2p',
+                                                  batches, decisions, by_hand)
+        self.receipts = [(order, receipt) for order in self.orders for receipt in order.receipts]
+        self.rows = [dataclasses.replace(self.row(order, receipt), trade_date=receipt.time.date())
+                     for order, receipt in self.receipts]
+        self.gateway.record_fills(_already_journaled(
+            self.rows, [self.decision_of[order.proposal_id] for order, _ in self.receipts], journaled))
+        self.gateway.calls.clear()
+
+
+@pytest.fixture(scope='module')
+def next_decision_file(tmp_path_factory):
+    """The decision AFTER every batch of these histories: as of 2026-09-29, typed that evening."""
+    return write_targets(tmp_path_factory.mktemp('next-decision'),
+                         make_doc(as_of='2026-09-29', prices_as_of='2026-09-29', generated_at='2026-09-29T21:05:00Z',
+                                  weights={'AAA': 0.25, 'BBB': 0.25, 'CCC': 0.25}), name='2026-09-29.json')
+
+
+def _propose_as_of(gateway, path, today: str) -> tuple[int, list]:
+    before = len(gateway.proposals)
+    code = main(['propose', str(path), '--today', today, '--band-pct', '0'],
+                gateway_factory=lambda: gateway, limits=PositionLimits(), out=io.StringIO())
+    return code, gateway.proposals[before:]
+
+
+def test_the_batches_of_these_histories_are_stamped_the_way_production_stamps_a_batch():
+    """The fixture, before the properties: two decisions are two batches by every stamp a batch has, and
+    by the day their orders executed - and the stamps are the ones `propose_plan` writes, read back."""
+    history = SleeveOfBatches(TOPPED_UP, 'every batch but the newest')
+    last_month, this_month = history.gateway.proposals
+    assert [(r.status, r.action, r.quantity, r.symbol, r.group) for r in (last_month, this_month)] == [
+        ('EXECUTED', 'BUY', 60.0, 'AAA', 'sleeve_s2p'), ('EXECUTED', 'BUY', 40.0, 'AAA', 'sleeve_s2p')]
+    assert (last_month.source, this_month.source) == ('rebalance:s2p:2026-08-31', 'rebalance:s2p:2026-09-28')
+    assert [(r.metadata['rebalance']['sleeve'], r.metadata['rebalance']['as_of'], r.metadata['rebalance']['targets_file'])
+            for r in (last_month, this_month)] == [('s2p', '2026-08-31', '/targets/s2p/2026-08-31.json'),
+                                                   ('s2p', '2026-09-28', '/targets/s2p/2026-09-28.json')]
+    assert (last_month.created_at, this_month.created_at) == (dt.datetime(2026, 9, 1, 9, 35),
+                                                              dt.datetime(2026, 9, 29, 9, 35))
+    assert [(r.metadata['submission_quantity'], tuple(r.order_ids)) for r in (last_month, this_month)] == [
+        (60.0, (901,)), (40.0, (902,))]
+    assert [receipt.time.date() for _, receipt in history.receipts] == [dt.date(2026, 9, 1), dt.date(2026, 9, 29)]
+    assert [(row.ticker, row.quantity, row.trade_date) for row in history.gateway.recorded] == [
+        ('AAA', 60.0, dt.date(2026, 9, 1))]
+    assert (history.executed('AAA'), history.journal('AAA'), history.behind()) == (100.0, 60.0, {'AAA': 40.0})
+
+
+def _nothing_is_planned_while_any_batch_is_behind(history: History, targets_file, next_decision_file) -> None:
+    """P12, over a history of several batches - for the decision the newest batch is of, typed again,
+    and for the NEXT decision, which is a new batch to everything that tells batches apart."""
+    behind, gateway = history.behind(), history.gateway
+    before = _snapshot(gateway)
+    refused = _refuses(lambda: check_journal_current('s2p', gateway, now=NOW))
+    assert _snapshot(gateway) == before and 'record_fills' not in gateway.method_names     # asking writes nothing
+    if behind:
+        assert refused, f'executions missing from the journal: {behind}'
+        for path, today in ((targets_file, '2026-09-29'), (next_decision_file, '2026-09-29')):
+            code, created = _propose_as_of(gateway, path, today)
+            assert code != 0 and created == [], f'proposed {created} on a journal behind by {behind}'
+            assert _snapshot(gateway) == before                           # no proposal, no journal row, no group
+    elif history.exact() and history.settled():
+        assert not refused
+
+
+NONE_BY_HAND, THE_OLDEST_BY_HAND, THE_NEWEST_BY_HAND = frozenset(), frozenset({0}), frozenset({1})
+
+
+@settings(max_examples=200, deadline=None)
+@example(batches=TOPPED_UP, journaled='every batch but the newest', by_hand=NONE_BY_HAND)     # 60 journaled hide 40
+@example(batches=TOPPED_UP, journaled='only the newest batch', by_hand=NONE_BY_HAND)          # ... the other way round
+@example(batches=THREE_MONTHS, journaled='every batch but the oldest', by_hand=NONE_BY_HAND)  # three months ago
+@example(batches=ROTATED, journaled='every batch but the newest', by_hand=NONE_BY_HAND)       # short in BBB, long in AAA
+@example(batches=PARTS, journaled=[True, False], by_hand=NONE_BY_HAND)                        # a part, still working
+@example(batches=TOPPED_UP, journaled='every batch but the newest', by_hand=THE_OLDEST_BY_HAND)   # the 60 were typed
+@example(batches=TOPPED_UP, journaled='only the newest batch', by_hand=THE_NEWEST_BY_HAND)        # the 40 were typed
+@given(batches=sleeves_of_batches, journaled=journaled_batches, by_hand=typed_by_hand)
+def test_p12_a_sleeve_of_several_batches_is_behind_when_any_one_of_them_is_and_then_nothing_is_created(
+        batches, journaled, by_hand, targets_file, next_decision_file):
+    """Whichever batch the missing execution is of, however much the other batches' journal rows hold
+    of the same name, and whatever a batch is told apart by - a batch stamp included: a proposal typed
+    into the sleeve's group carries none and is the sleeve's like any other."""
+    history = SleeveOfBatches(batches, journaled, by_hand=by_hand)
+    event('behind' if history.behind() else 'current' if history.exact() and history.settled() else 'neither')
+    _nothing_is_planned_while_any_batch_is_behind(history, targets_file, next_decision_file)
+
+
+@pytest.mark.parametrize('batches, journaled, by_hand, short', [
+    (TOPPED_UP, 'every batch but the newest', NONE_BY_HAND, {'AAA': 40.0}),
+    (TOPPED_UP, 'only the newest batch', NONE_BY_HAND, {'AAA': 60.0}),
+    (TOPPED_UP, 'no batch', NONE_BY_HAND, {'AAA': 100.0}),
+    (THREE_MONTHS, 'every batch but the oldest', NONE_BY_HAND, {'BBB': 25.0}),
+    (THREE_MONTHS, 'every batch but the newest', NONE_BY_HAND, {'AAA': 40.0}),
+    (ROTATED, 'every batch but the newest', NONE_BY_HAND, {'BBB': 25.0}),
+    (PARTS, [True, False], NONE_BY_HAND, {'CCC': 12.5}),
+    (TOPPED_UP, 'every batch but the newest', THE_OLDEST_BY_HAND, {'AAA': 40.0}),
+    (TOPPED_UP, 'only the newest batch', THE_NEWEST_BY_HAND, {'AAA': 60.0}),
+    (TOPPED_UP, 'only the newest batch', THE_OLDEST_BY_HAND, {'AAA': 60.0}),
+], ids=['60 journaled last month, 40 filled this morning', 'the newest batch journaled, last month never',
+        'two batches, nothing journaled', 'a fill of three months ago', 'the third month on top of two',
+        'a rotation after a month', 'the part of a working order',
+        '60 typed by hand and journaled, 40 filled this morning', '60 journaled never, 40 typed by hand since',
+        '60 typed by hand and never journaled'])
+def test_p12_pinned_a_batch_that_is_behind_is_not_hidden_by_the_batches_that_are_not(
+        batches, journaled, by_hand, short, targets_file, next_decision_file):
+    """Each of these is a sleeve in its second month or later with one batch's executions missing. A
+    check that looks only at the newest batch, only at the oldest, only at the last few weeks, only at
+    proposals that carry a batch stamp, or that sets one batch's fills against the journal of all of
+    them, lets at least one through."""
+    history = SleeveOfBatches(batches, journaled, by_hand=by_hand)
+    assert history.behind() == short                         # the case is the one it is named for
+    _nothing_is_planned_while_any_batch_is_behind(history, targets_file, next_decision_file)
+
+
+def test_a_batch_typed_by_hand_is_in_the_sleeves_group_and_carries_no_batch_stamp():
+    """The fixture: what "by hand" puts into a history."""
+    history = SleeveOfBatches(TOPPED_UP, 'every batch but the newest', by_hand=THE_OLDEST_BY_HAND)
+    typed, decided = history.gateway.proposals
+    assert (typed.status, typed.quantity, typed.symbol, typed.group, typed.source) == (
+        'EXECUTED', 60.0, 'AAA', 'sleeve_s2p', 'manual')
+    assert 'rebalance' not in typed.metadata and typed.created_at == dt.datetime(2026, 9, 1, 10, 5)
+    assert (decided.source, decided.metadata['rebalance']['as_of']) == ('rebalance:s2p:2026-09-28', '2026-09-28')
+    assert typed.id != decided.id and history.behind() == {'AAA': 40.0}
+
+
+def _month_ends(months: int) -> list:
+    """The last weekday of each of the ``months`` months up to September 2026."""
+    ends = []
+    for back in range(months - 1, -1, -1):
+        year, month = divmod(2026 * 12 + 8 - back, 12)                    # month: 0 = January
+        first_of_the_next = dt.date(year + (month == 11), (month + 1) % 12 + 1, 1)
+        day = first_of_the_next - dt.timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= dt.timedelta(days=1)
+        ends.append(day)
+    return ends
+
+
+def test_p12_pinned_a_fill_of_the_first_month_is_still_missing_after_eighteen(targets_file, next_decision_file):
+    """Eighteen monthly decisions of three orders each: fifty-four EXECUTED proposals, every one filled,
+    and the journal holds all but the very first batch. "The evidence request grows with history" is
+    true, and is not a reason to stop asking about its beginning: a check that reads the newest fifty
+    proposals, or the last year, finds nothing missing."""
+    decisions = _month_ends(18)
+    assert (decisions[0], decisions[-1], len(set(decisions))) == (dt.date(2025, 4, 30), dt.date(2026, 9, 30), 18)
+    one_month = [('AAA', 'BUY', 7.0, 'filled'), ('BBB', 'BUY', 25.0, 'filled'), ('CCC', 'BUY', 40.0, 'filled')]
+    history = SleeveOfBatches([one_month] * 18, 'every batch but the oldest', decisions=decisions)
+    assert len(history.gateway.proposals) == 54 and len(history.gateway.recorded) == 51
+    assert (history.executed('AAA'), history.journal('AAA')) == (126.0, 119.0)
+    assert history.behind() == {'AAA': 7.0, 'BBB': 25.0, 'CCC': 40.0}
+    _nothing_is_planned_while_any_batch_is_behind(history, targets_file, next_decision_file)
+    reconcile_sleeve('s2p', history.gateway, now=NOW)
+    assert history.behind() == {} and history.exact()
+    assert not _refuses(lambda: check_journal_current('s2p', history.gateway, now=NOW))
+
+
+@settings(max_examples=150, deadline=None)
+# an order of LAST MONTH's batch that the evidence no longer settles - with everything journaled, and not
+@example(batches=TOPPED_UP, journaled='every batch', by_hand=NONE_BY_HAND, defect='the fill quantity is unknown',
+         victim=0)
+@example(batches=TOPPED_UP, journaled='every batch but the newest', by_hand=NONE_BY_HAND,
+         defect='a receipt is missing', victim=0)
+@example(batches=THREE_MONTHS, journaled='every batch', by_hand=NONE_BY_HAND,
+         defect='no evidence at all for one order', victim=0)
+@example(batches=THREE_MONTHS, journaled='no batch', by_hand=NONE_BY_HAND, defect='the identity is ambiguous',
+         victim=1)
+@example(batches=ROTATED, journaled='every batch', by_hand=NONE_BY_HAND,
+         defect='the observation is of the other side', victim=0)
+@example(batches=TOPPED_UP, journaled='every batch', by_hand=THE_OLDEST_BY_HAND,
+         defect='the fill quantity is unknown', victim=0)                         # ... of the batch typed by hand
+@given(batches=sleeves_of_batches, journaled=journaled_batches, by_hand=typed_by_hand,
+       defect=st.sampled_from(DEFECTS), victim=st.integers(0, 23))
+def test_p12_p13_evidence_that_does_not_settle_an_order_of_any_batch_plans_nothing_and_journals_nothing(
+        batches, journaled, by_hand, defect, victim, targets_file):
+    """An order is the sleeve's for as long as the sleeve exists: last month's is asked about with this
+    month's, and what the broker cannot settle about it stops the plan and the journal alike."""
+    history = SleeveOfBatches(batches, journaled, by_hand=by_hand)
+    broken = _break(history, defect, victim)
+    assume(broken is not None)
+    _nothing_is_planned_and_nothing_is_journaled(history, broken, defect, targets_file)
+
+
+@settings(max_examples=30, deadline=None)
+@example(batches=TOPPED_UP, journaled='every batch but the newest', by_hand=NONE_BY_HAND, shuffle=3)
+@example(batches=TOPPED_UP, journaled='no batch', by_hand=NONE_BY_HAND, shuffle=0)       # both batches are journaled
+@example(batches=THREE_MONTHS, journaled='only the newest batch', by_hand=NONE_BY_HAND, shuffle=5)
+@example(batches=ROTATED, journaled='every batch but the newest', by_hand=NONE_BY_HAND, shuffle=7)
+@example(batches=PARTS, journaled='every batch', by_hand=NONE_BY_HAND, shuffle=1)        # nothing new: nothing written
+@example(batches=TOPPED_UP, journaled='no batch', by_hand=THE_OLDEST_BY_HAND, shuffle=2)
+@given(batches=sleeves_of_batches, journaled=journaled_batches, by_hand=typed_by_hand, shuffle=st.integers(0, 1_000))
+def test_p13_the_production_journal_holds_each_execution_of_every_batch_once_whichever_batch_it_is_of(
+        batches, journaled, by_hand, shuffle):
+    """``SleeveFillsStore`` on a DuckDB file. One reconcile leaves the journal holding every execution of
+    every batch once - last month's that were never journaled as much as this morning's - a second one
+    changes nothing, and the sleeve is then current."""
+    history = SleeveOfBatches(batches, journaled, by_hand=by_hand)
+    with tempfile.TemporaryDirectory() as folder:
+        gateway = history.with_evidence(history.evidence_in_some_order(shuffle),
+                                        stored_in=Path(folder) / 'sleeve.duckdb')
+        gateway.store.record([OF_ANOTHER_SLEEVE])
+        first = reconcile_sleeve('s2p', gateway, now=NOW)
+        rows = gateway.recorded
+        assert first.inserted == len(history.receipts) - len(history.gateway.recorded)
+        _every_execution_is_a_row_under_its_own_order(history, rows)
+        for name in NAMES:                                  # the sums the next plan will read as the sleeve
+            assert math.isclose(first.holdings.get(name, 0.0), history.executed(name), abs_tol=1e-9), name
+        again = reconcile_sleeve('s2p', gateway, now=NOW + dt.timedelta(days=1))
+        assert again.inserted == 0 and gateway.recorded == rows
+        assert dict(again.holdings) == dict(first.holdings)
+        if history.settled():
+            assert not _refuses(lambda: check_journal_current('s2p', gateway, now=NOW))
+
+
+class BatchesInAnAccount(SleeveInAnAccount):
+    """A ``SleeveInAnAccount`` of several batches, each written as production writes one - in the one
+    account and the one journal table it shares with the other sleeve."""
+
+    def __init__(self, name: str, batches, account: Broker, gateway, journaled):
+        self.name, self.broker, self.orders = name, account, []
+        self.decision_of = _approved_and_executed(self, Operator(gateway), account, gateway, name, batches, None)
+        self.receipts = [(order, receipt) for order in self.orders for receipt in order.receipts]
+        rows = [dataclasses.replace(History.row(order, receipt), sleeve=name, trade_date=receipt.time.date())
+                for order, receipt in self.receipts]
+        gateway.store.record(_already_journaled(
+            rows, [self.decision_of[order.proposal_id] for order, _ in self.receipts], journaled))
+
+
+@settings(max_examples=15, deadline=None)
+# one sleeve topped up this morning and not yet journaled, beside one whose two batches are both in
+@example(names=('s2p_live', 's2p'), mine=TOPPED_UP, theirs=ROTATED, journaled='every batch but the newest',
+         theirs_journaled='every batch')
+# ... and the other way round: this sleeve is current, the OTHER is behind in its older batch
+@example(names=('alpha', 'beta'), mine=THREE_MONTHS, theirs=TOPPED_UP, journaled='every batch',
+         theirs_journaled='only the newest batch')
+@example(names=('beta', 's2p'), mine=PARTS, theirs=[], journaled='no batch', theirs_journaled='no batch')
+@given(names=st.permutations(SLEEVES).map(lambda shuffled: tuple(shuffled[:2])), mine=sleeves_of_batches,
+       theirs=st.lists(batches_, max_size=3), journaled=journaled_batches, theirs_journaled=journaled_batches)
+def test_p14_two_sleeves_of_several_batches_each_are_judged_and_reconciled_on_their_own_journals(
+        names, mine, theirs, journaled, theirs_journaled):
+    """P14 over sleeves that have each decided several times. Before anything is reconciled, each
+    sleeve's journal check refuses exactly when ITS journal lacks an execution of ITS orders - of any
+    of its batches, whatever the other sleeve's batches and journal hold - and then the statement of
+    P14 itself, sleeve by sleeve."""
+    with tempfile.TemporaryDirectory() as folder:
+        account = Broker()
+        gateway = StoredJournalBrokerGateway(account, duckdb_path=Path(folder) / 'sleeves.duckdb', prices=PRICES)
+        one = BatchesInAnAccount(names[0], mine, account, gateway, journaled)
+        other = BatchesInAnAccount(names[1], theirs, account, gateway, theirs_journaled)
+        after = gateway.journals()
+        for sleeve in (one, other):
+            if sleeve.short_of(after.get(sleeve.name, [])):
+                event('a sleeve is behind in some batch')
+                assert _refuses(lambda: check_journal_current(sleeve.name, gateway, now=NOW)), sleeve.name
+        assert gateway.journals() == after                   # asking wrote nothing
+        for sleeve, neighbour in ((one, other), (other, one)):
+            before = after
+            report = reconcile_sleeve(sleeve.name, gateway, now=NOW)
+            after = gateway.journals()
+            _every_execution_of_the_sleeve_is_one_row_under_its_name(sleeve, after.get(sleeve.name, []))
+            assert report.inserted == len(after.get(sleeve.name, [])) - len(before.get(sleeve.name, []))
+            for ticker in NAMES:
+                assert math.isclose(report.holdings.get(ticker, 0.0), sleeve.executed(ticker), abs_tol=1e-9), ticker
+            assert ({name: rows for name, rows in after.items() if name != sleeve.name}
+                    == {name: rows for name, rows in before.items() if name != sleeve.name}), (
+                f'reconciling {sleeve.name} changed the journal of another sleeve')
+            if sleeve.settled():
+                assert not _refuses(lambda: check_journal_current(sleeve.name, gateway, now=NOW))
+            if neighbour.short_of(after.get(neighbour.name, [])):
+                assert _refuses(lambda: check_journal_current(neighbour.name, gateway, now=NOW))
+        for sleeve in (one, other):
+            assert reconcile_sleeve(sleeve.name, gateway, now=NOW + dt.timedelta(days=1)).inserted == 0
+        assert gateway.journals() == after and set(after) <= {one.name, other.name}
