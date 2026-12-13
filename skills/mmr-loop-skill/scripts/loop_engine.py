@@ -9,6 +9,7 @@ Requires the 'mmr' skill to be loaded first (provides MMRHelpers).
 
 import asyncio
 import json
+import math
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -51,6 +52,117 @@ DEFAULT_CONFIG = {
     "monitor_stop_pct": -1.5,           # default stop-loss % for tracked positions
     "monitor_add_pct": 2.0,             # default add-to-position % threshold
 }
+
+
+# ---------------------------------------------------------------------------
+# Position monitor: what is a number, a current price, a record that can be
+# evaluated, a position that may be tracked
+# ---------------------------------------------------------------------------
+
+def _finite_number(value):
+    """``value`` as a float when it is a finite number, else None.
+
+    A number is what ``float()`` reads - an int, a float, numeric text
+    (``track_position("BHP", "LONG", "50.15", "350")`` has always worked) -
+    with one exception: a bool. ``float(True)`` is 1.0, and neither a quote
+    whose ``last`` is ``true`` nor an entry of ``True`` is a price of 1.00.
+    None, NaN, the infinities, text that is not a number and containers are
+    not finite numbers.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _current_price(quote):
+    """The price a position is judged on, from one snapshot row: the last
+    trade, else the bid - each only when it is a finite number above zero.
+    None when the row has neither.
+
+    Never ``close``: in a snapshot that is the PREVIOUS session's close, for
+    both quote sources (tests/test_snapshot_schema.py), so a position with no
+    trade yet today used to be judged on yesterday's price. A zero and IB's
+    "no quote" marker (-1) are not prices either.
+    """
+    for field in ("last", "bid"):
+        price = _finite_number(quote.get(field))
+        if price is not None and price > 0:
+            return price
+    return None
+
+
+def _position_problem(pos):
+    """Why a tracked record cannot be evaluated - or None when it can.
+
+    Only what makes the arithmetic meaningless is a problem: a side that is
+    not exactly LONG or SHORT (anything else used to be read as a short), an
+    entry that is not a finite number above zero (0 divides by zero), a
+    threshold that is not a finite number. The SIGN of a threshold is not
+    judged here: ``track_position`` refuses a stop that is not negative, but a
+    record that already holds ``stop_pct`` 0 has an alert that can be computed,
+    and keeps it. Records can be written straight into ``_state``, which is why
+    this is asked at every check and not only when a position is tracked.
+    """
+    if not isinstance(pos, dict):
+        return "the record is not a dict"
+    side = pos.get("side")
+    if side not in ("LONG", "SHORT"):
+        return f"side {side!r} is not LONG or SHORT"
+    entry = _finite_number(pos.get("entry"))
+    if entry is None or entry <= 0:
+        return f"entry {pos.get('entry')!r} is not a finite number above 0"
+    for name in ("stop_pct", "add_pct"):
+        if _finite_number(pos.get(name)) is None:
+            return f"{name} {pos.get(name)!r} is not a finite number"
+    return None
+
+
+def _validated_position(symbol, side, entry, qty, stop_pct, add_pct):
+    """The record ``track_position`` stores - or ValueError, naming the value
+    that is outside the documented domain: a symbol, LONG or SHORT, an entry
+    price, a quantity, a stop that is a loss and a target that is a gain.
+
+    What is stored for a position inside the domain is what was stored before:
+    the side upper-cased, the numbers as floats, whole shares truncated. Less
+    than one share is kept as it is (truncated it would read ``0``).
+    """
+    if not isinstance(symbol, str) or not symbol:
+        raise ValueError(f"track_position: symbol must be a non-empty string, got {symbol!r}")
+    stored_side = side.upper() if isinstance(side, str) else None
+    if stored_side not in ("LONG", "SHORT"):
+        raise ValueError(f"track_position: side must be 'LONG' or 'SHORT', got {side!r}")
+    entry_price = _finite_number(entry)
+    if entry_price is None or entry_price <= 0:
+        raise ValueError(f"track_position: entry must be a finite number above 0, got {entry!r}")
+    quantity = _finite_number(qty)
+    if quantity is None or quantity <= 0:
+        raise ValueError(f"track_position: qty must be a finite number above 0, got {qty!r}")
+    stop = _finite_number(stop_pct)
+    if stop is None or stop >= 0:
+        raise ValueError("track_position: stop_pct must be a finite number below 0 "
+                         f"(a loss in percent, e.g. -1.5), got {stop_pct!r}")
+    add = _finite_number(add_pct)
+    if add is None or add <= 0:
+        raise ValueError("track_position: add_pct must be a finite number above 0 "
+                         f"(a gain in percent, e.g. 2.0), got {add_pct!r}")
+    if quantity < 1:
+        stored_qty = quantity
+    else:
+        try:
+            stored_qty = int(qty)           # whole shares, exactly as before
+        except (TypeError, ValueError, OverflowError):
+            stored_qty = int(quantity)      # numeric text with a fraction: int() does not read "350.9"
+    return {
+        "side": stored_side,
+        "entry": entry_price,
+        "qty": stored_qty,
+        "stop_pct": stop,
+        "add_pct": add,
+    }
 
 
 class TradingLoop:
@@ -193,7 +305,20 @@ class TradingLoop:
         # Priority 2: Position monitor check is due (between cycles)
         if cls._state["tracked_positions"] and monitor_elapsed >= monitor_interval:
             cls._state["last_monitor_time"] = time.time()
-            alerts = await cls._check_tracked_positions()
+            try:
+                alerts = await cls._check_tracked_positions()
+            except Exception as ex:
+                # The check is written not to raise. If it does all the same,
+                # the model must still be told that no stop was looked at: an
+                # exception that leaves the hook injects nothing, on this pass
+                # and on every later one.
+                tracked = ", ".join(str(symbol) for symbol in cls._state["tracked_positions"])
+                alerts = [
+                    "MONITORING DEGRADED: the position check failed "
+                    f"({type(ex).__name__}: {ex}) — stop-loss/target checks were "
+                    f"SKIPPED for {tracked or 'every tracked position'} this cycle. "
+                    "Verify prices manually."
+                ]
             if alerts:
                 alert_text = "\n".join(alerts)
                 return HookResult(
@@ -347,24 +472,25 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
     async def track_position(cls, symbol, side, entry, qty, stop_pct=None, add_pct=None):
         """Add a position to the monitor watchlist.
 
-        :param symbol: Ticker symbol (e.g. "AAPL")
-        :param side: "LONG" or "SHORT"
-        :param entry: Entry price
-        :param qty: Position quantity
+        :param symbol: Ticker symbol (e.g. "AAPL"): a non-empty string
+        :param side: "LONG" or "SHORT", in any case - and nothing else ("BUY" and
+            "SELL" are order sides; a side that was neither used to be stored
+            and read as a short on every check)
+        :param entry: Entry price: a finite number above 0
+        :param qty: Position quantity: a finite number above 0. Whole shares are
+            stored truncated (350.9 is 350); less than one share is kept as it is
         :param stop_pct: Stop-loss threshold as negative % (default from config)
         :param add_pct: Add-to-position threshold as positive % (default from config)
+        :raises ValueError: for anything else, naming the value. Nothing is
+            stored then, and a position already tracked under the symbol stays
+            as it was.
         """
         if stop_pct is None:
             stop_pct = cls.config.get("monitor_stop_pct", -1.5)
         if add_pct is None:
             add_pct = cls.config.get("monitor_add_pct", 2.0)
-        cls._state["tracked_positions"][symbol] = {
-            "side": side.upper(),
-            "entry": float(entry),
-            "qty": int(qty),
-            "stop_pct": float(stop_pct),
-            "add_pct": float(add_pct),
-        }
+        cls._state["tracked_positions"][symbol] = _validated_position(
+            symbol, side, entry, qty, stop_pct, add_pct)
         print(f"[Position Monitor] Tracking {symbol} {side} {qty}@{entry} "
               f"(stop: {stop_pct}%, add: {add_pct}%)")
 
@@ -389,7 +515,12 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
         """Check tracked positions against current prices, return alert strings.
 
         Uses batch snapshot for efficiency (~4s total vs ~4s per symbol).
-        Only returns alerts when action thresholds are breached.
+        Only returns alerts when action thresholds are breached - or when a
+        position could not be judged at all, which is said, by symbol, in a
+        MONITORING DEGRADED alert. Whatever the snapshot helper answers (a
+        timeout, text that is not JSON, rows that are not quotes) this
+        returns: every tracked position is judged on its last trade, else its
+        bid (``_current_price`` - never the previous close), or it is named.
         """
         alerts = []
         exchange = cls.config.get("exchange", "")
@@ -404,39 +535,55 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
             result = await MMRHelpers.snapshots_batch(
                 symbols, exchange=exchange, currency=currency,
             )
-            snapshots = result.get("data", []) if isinstance(result, dict) else []
+            data = result.get("data") if isinstance(result, dict) else None
         except Exception:
             # Fall back to individual snapshots if batch fails
-            snapshots = []
+            data = []
             for sym in symbols:
                 try:
                     snap = await MMRHelpers.snapshot(sym, exchange=exchange, currency=currency)
-                    if isinstance(snap, dict) and "data" in snap:
-                        snapshots.append(snap["data"])
+                    if isinstance(snap, dict):
+                        data.append(snap.get("data"))
                 except Exception:
                     pass
+
+        # Only a LIST holds quotes, and only its dicts are rows: the helper
+        # answers a timeout with data=None and unparseable output with
+        # data=<text>, and neither may be iterated as if it were quotes.
+        snapshots = [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
 
         # Build symbol → price lookup
         price_map = {}
         for snap in snapshots:
-            sym = snap.get("symbol", "")
-            price = snap.get("last") or snap.get("close") or snap.get("bid")
-            if sym and price and price == price:  # NaN check
-                price_map[sym] = float(price)
+            sym = snap.get("symbol")
+            price = _current_price(snap)
+            if isinstance(sym, str) and sym and price is not None:
+                price_map[sym] = price
 
         stale_symbols = []
+        unusable_records = []
         for symbol, pos in cls._state["tracked_positions"].items():
+            problem = _position_problem(pos)
+            if problem:
+                # The record cannot be evaluated whatever the price is (it was
+                # written into _state by hand, or predates track_position's
+                # checks). Say so instead of guessing a side or dividing by a
+                # zero entry.
+                unusable_records.append(f"{symbol} ({problem})")
+                continue
+
             last_price = price_map.get(symbol)
             if last_price is None:
                 # Do NOT silently skip: a missing price means we cannot evaluate
                 # this position's stop-loss. During a data outage every symbol
                 # lands here and monitoring goes blind with no signal — surface
                 # it so the operator/LLM knows stop-loss alerting is degraded.
-                stale_symbols.append(symbol)
+                stale_symbols.append(str(symbol))
                 continue
 
-            entry = pos["entry"]
+            entry = _finite_number(pos["entry"])
             side = pos["side"]
+            qty = pos.get("qty", "?")
 
             if side == "LONG":
                 pnl_pct = ((last_price - entry) / entry) * 100
@@ -444,16 +591,16 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
                 pnl_pct = ((entry - last_price) / entry) * 100
 
             # Check stop-loss threshold (stop_pct is negative, e.g. -1.5)
-            if pnl_pct <= pos["stop_pct"]:
+            if pnl_pct <= _finite_number(pos["stop_pct"]):
                 alerts.append(
-                    f"STOP-LOSS {symbol}: {side} {pos['qty']}@{entry:.2f}, "
+                    f"STOP-LOSS {symbol}: {side} {qty}@{entry:.2f}, "
                     f"now {last_price:.2f} ({pnl_pct:+.2f}%). "
                     f"Threshold: {pos['stop_pct']}%. Consider closing."
                 )
             # Check take-profit / add threshold
-            elif pnl_pct >= pos["add_pct"]:
+            elif pnl_pct >= _finite_number(pos["add_pct"]):
                 alerts.append(
-                    f"TARGET-HIT {symbol}: {side} {pos['qty']}@{entry:.2f}, "
+                    f"TARGET-HIT {symbol}: {side} {qty}@{entry:.2f}, "
                     f"now {last_price:.2f} ({pnl_pct:+.2f}%). "
                     f"Threshold: +{pos['add_pct']}%. Consider taking profit or adding."
                 )
@@ -464,6 +611,14 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
                 f"{', '.join(stale_symbols)} — stop-loss/target checks were "
                 "SKIPPED for these positions this cycle (data outage?). "
                 "Verify prices manually."
+            )
+
+        if unusable_records:
+            alerts.append(
+                "MONITORING DEGRADED: cannot evaluate "
+                f"{', '.join(unusable_records)} — stop-loss/target checks were "
+                "SKIPPED for these positions this cycle. Untrack them and "
+                "track them again with valid values (track_position)."
             )
 
         return alerts
@@ -500,6 +655,11 @@ async def track_position(symbol, side, entry, qty, stop_pct=None, add_pct=None):
 
     Example:
         await track_position("AAPL", "LONG", 185.50, 100, stop_pct=-2.0, add_pct=3.0)
+
+    Raises ValueError, and tracks nothing, for a side that is not LONG or
+    SHORT, an entry or a quantity that is not a finite number above 0, a stop
+    that is not negative or a target that is not positive
+    (see TradingLoop.track_position).
     """
     await TradingLoop.track_position(symbol, side, entry, qty, stop_pct, add_pct)
 

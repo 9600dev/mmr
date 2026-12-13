@@ -6,20 +6,25 @@ has moved through its stop or its target, tells the model so ("STOP-LOSS ...
 Consider closing"). It places no order itself - but an agent running unattended
 acts on what it is told, and on what it is NOT told.
 
-Three ways it goes wrong today (BUG-100), each xfail(strict) below:
+Three ways it went wrong (BUG-100), each a strict xfail here until fix unit U18
+repaired the monitor, and each a plain test since:
 
-* the quote helper's own timeout answer, ``{"data": None, "timed_out": True}``, is
+* the quote helper's own timeout answer, ``{"data": None, "timed_out": True}``, was
   iterated: TypeError out of the check and out of the hook, no "MONITORING
-  DEGRADED", on every pass of the outage. Unparseable output does the same;
-* with no last trade the PREVIOUS session's close is taken for the current price:
-  a long from 50 whose bid is 45 produces no alert of any kind;
-* any side but the exact string LONG is a short: `track_position("BHP", "buy", ...)`
-  reports a 4% rise as STOP-LOSS and a 4% fall as "TARGET-HIT ... adding".
+  DEGRADED", on every pass of the outage. Unparseable output did the same;
+* with no last trade the PREVIOUS session's close was taken for the current price:
+  a long from 50 whose bid is 45 produced no alert of any kind;
+* any side but the exact string LONG was a short: `track_position("BHP", "buy", ...)`
+  reported a 4% rise as STOP-LOSS and a 4% fall as "TARGET-HIT ... adding".
 
 (A batch that IS a list, but of entries the check cannot read - nulls, text, a
-price that is not a number - raises the same way. That is not the trigger BUG-100
-registers; it is xfail(strict) under a marker of its own, so that repairing the
-registered crash expires exactly the registered xfails.)
+price that is not a number - raised the same way. That is not the trigger BUG-100
+registers; it was xfail(strict) under a marker of its own, so that repairing the
+registered crash expired exactly the registered xfails. The one repair closed both.)
+
+What is still a strict xfail is the part of BUG-100 that is not the monitor's: which
+source answers a batch that names none (the snapshot helpers' default; owner
+decision 22e). It is at the end of this file.
 
 What the model is told, it is told through the hook the runtime calls. Which alert
 a position gets is judged on the check; that the alerts REACH the model - one
@@ -50,14 +55,11 @@ from agent_surface_harness import (PARSER, REPO, load_helpers, load_loop_engine,
                                    no_role_from_the_shell, nothing_leaves_the_process, outlives_its_budget)
 from trader.sdk import normalize_ib_quote
 
-BUG_100 = pytest.mark.xfail(strict=True, reason=(
-    'BUG-100: the loop skill\'s position monitor crashes on a snapshot timeout, reads the previous close as '
-    'the price and inverts its advice for any side but the exact string LONG'))
-
-BUG_100_ENTRIES = pytest.mark.xfail(strict=True, reason=(
-    'BUG-100, through another shape (WP-29 finding): the registered crash is a batch whose `data` is null or '
-    'text; a LIST whose entries are null, text, or quotes with a price that is not a number raises out of the '
-    'check the same way'))
+DECISION_22E = pytest.mark.xfail(strict=True, reason=(
+    'decision needed: 22e - the part of BUG-100 that is not the monitor (the rest was repaired by fix unit U18): '
+    'the snapshot helpers declare source="ib" and state a source to the CLI only when it is NOT ib, so a batch '
+    'that names no venue is answered by the configured source (TwelveData as shipped). Whether the helpers\' '
+    'default means IB or the configured source is the owner\'s, and is settled in the helpers, not in the loop'))
 
 _SETTINGS = settings(max_examples=200, deadline=None)
 
@@ -265,7 +267,7 @@ def test_a_batch_that_raises_falls_back_to_one_quote_per_symbol():
     assert alerts[0].startswith('STOP-LOSS BHP') and _named_degraded(alerts) == {'PLS'}
 
 
-# --------------------------------------------------------------------------- BUG-100: the answers it cannot take
+# --------------------------------------------------------------------------- BUG-100: the answers it could not take
 
 TIMED_OUT = {'data': None, 'error': 'timed out after 60s', 'timed_out': True}
 UNPARSEABLE = {'data': 'Traceback (most recent call last):\n  ...', 'title': None, 'error': 'Failed to parse JSON'}
@@ -292,13 +294,12 @@ def _judged_on_the_one_quote(alerts, entry: float) -> bool:
 
 
 @pytest.mark.parametrize('batch', [
-    pytest.param(TIMED_OUT, marks=BUG_100, id='the helper timed out'),
-    pytest.param(UNPARSEABLE, marks=BUG_100, id='the output was not JSON'),
-    pytest.param(ONE_QUOTE, marks=BUG_100, id='one quote instead of a list'),
-    pytest.param({'data': [None]}, marks=BUG_100_ENTRIES, id='a null entry'),
-    pytest.param({'data': ['BHP 48.00']}, marks=BUG_100_ENTRIES, id='a text entry'),
-    pytest.param({'data': [{'symbol': 'BHP', 'last': 'n/a'}]}, marks=BUG_100_ENTRIES,
-                 id='a price that is not a number'),
+    pytest.param(TIMED_OUT, id='the helper timed out'),
+    pytest.param(UNPARSEABLE, id='the output was not JSON'),
+    pytest.param(ONE_QUOTE, id='one quote instead of a list'),
+    pytest.param({'data': [None]}, id='a null entry'),
+    pytest.param({'data': ['BHP 48.00']}, id='a text entry'),
+    pytest.param({'data': [{'symbol': 'BHP', 'last': 'n/a'}]}, id='a price that is not a number'),
 ])
 def test_an_answer_that_is_not_a_list_of_quotes_degrades_instead_of_raising(batch):
     """Whatever the quote helper hands back, the check returns - and names every
@@ -324,22 +325,22 @@ _SYMBOLS = ('BHP', 'PLS', 'RIO')
 
 
 @pytest.mark.parametrize('entries_are', [
-    pytest.param('quotes', marks=BUG_100, id='the batch may be anything; a list holds quotes'),
-    pytest.param('anything', marks=BUG_100_ENTRIES, id='the batch is a list; its entries may be anything'),
+    pytest.param('quotes', id='the batch may be anything; a list holds quotes'),
+    pytest.param('anything', id='the batch is a list; its entries may be anything'),
 ])
 @_SETTINGS
 @given(data=st.data())
 def test_for_every_answer_every_position_is_judged_or_named_and_nothing_is_raised(entries_are, data):
     """ALL the shapes, against any set of tracked positions: each position with a last
     trade is judged on it; every other one is named in the degraded alert; the
-    check always returns. Stated twice, so that each statement fails today for ONE
-    reason and expires with its own repair:
+    check always returns. Stated twice: until the monitor was repaired (BUG-100) each
+    statement failed for ONE reason of its own, under its own marker:
 
     * the batch may be anything - nothing, prose, a number, a bare list, a dict
       without `data`, `data` null / text / a single quote - or a list of quotes
-      (BUG-100 as registered: what is not a list is iterated);
+      (BUG-100 as registered: what is not a list was iterated);
     * the batch IS a list, and its entries may also be nulls, text or quotes with
-      unusable prices (the neighbouring shape, under its own marker)."""
+      unusable prices (the neighbouring shape)."""
     tracked = data.draw(st.lists(st.sampled_from(_SYMBOLS), min_size=1, max_size=3, unique=True))
     priced = {symbol: data.draw(st.floats(min_value=1.0, max_value=200.0))
               for symbol in data.draw(st.lists(st.sampled_from(_SYMBOLS), max_size=3, unique=True))}
@@ -432,8 +433,8 @@ def test_a_blind_monitor_reaches_the_model_through_the_hook(batch):
     """MONITORING DEGRADED is an alert like any other: when it is the ONLY one - no
     stop and no target could be judged because there was no price - the model is
     still told, in exactly one message, which positions are not being watched.
-    (These are the answers the check itself handles today; the two it does not are
-    the BUG-100 cases below.)"""
+    (These are the answers the check itself handled before BUG-100 was repaired; the
+    two it did not are the cases below.)"""
     result = _hook(batch, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)])
     (message,) = result.inject
     assert message.startswith('[Position Monitor] 1 alert(s) detected:')
@@ -556,12 +557,12 @@ def test_what_a_person_typed_gets_the_turn_and_nothing_is_put_in_front_of_it():
     assert loop.pass_([own]).inject and loop.state['cycle'] == 2                # the loop's own words are not an order
 
 
-@BUG_100
 @pytest.mark.parametrize('batch', [TIMED_OUT, UNPARSEABLE], ids=['the helper timed out', 'the output was not JSON'])
 def test_a_quote_outage_reaches_the_model_as_monitoring_degraded(batch):
     """The commonest failure - the quote helper timing out - through the hook: the
-    model is told the stops are not being watched. Today the exception leaves the
-    hook and nothing is injected, on every pass for as long as the outage lasts."""
+    model is told the stops are not being watched. (BUG-100: the exception used to
+    leave the hook and nothing was injected, on every pass for as long as the outage
+    lasted.)"""
     result = _hook(batch, [('BHP', 'LONG', 50.15, 350)])
     assert result.inject and 'MONITORING DEGRADED' in result.inject[0] and 'BHP' in result.inject[0]
 
@@ -582,7 +583,6 @@ def test_close_in_a_quote_is_the_previous_sessions():
     assert quote['last'] is None and quote['close'] == quote['previous_close'] == 50.0 and quote['bid'] == 45.0
 
 
-@BUG_100
 @pytest.mark.parametrize('fields', [
     dict(bid=45.0, bidSize=100, ask=45.1, askSize=100, last=None, close=50.0),
     dict(bid=-1, bidSize=0, ask=-1, askSize=0, last=-1, lastSize=0, close=50.0),
@@ -614,7 +614,6 @@ def test_a_long_or_a_short_with_sound_numbers_is_tracked(side):
     assert _tracks('PLS', side, 4.58, 3800)
 
 
-@BUG_100
 @pytest.mark.parametrize('position', [
     ('BHP', 'buy', 50.0, 350), ('BHP', 'sell', 50.0, 350), ('BHP', 'B', 50.0, 350), ('BHP', '', 50.0, 350),
     ('BHP', 'LONGS', 50.0, 350),
@@ -627,12 +626,11 @@ def test_a_long_or_a_short_with_sound_numbers_is_tracked(side):
 def test_a_position_outside_the_domain_is_refused(position):
     """track_position documents LONG or SHORT, an entry price, a quantity, a negative
     stop and a positive target. Anything else is refused there - not stored and
-    mis-read on every later check (a side that is neither is treated as a short; an
-    entry of 0 raises ZeroDivisionError out of the monitor)."""
+    mis-read on every later check (BUG-100: a side that is neither was treated as a
+    short; an entry of 0 raised ZeroDivisionError out of the monitor)."""
     assert not _tracks(*position)
 
 
-@BUG_100
 @_SETTINGS
 @given(side=st.one_of(st.text(max_size=8), st.sampled_from(['buy', 'sell', 'long ', ' LONG', 'short\n', 'L O N G',
                                                              'Long ', 'LONG', 'SHORT', 'short'])),
@@ -656,7 +654,7 @@ def test_whatever_is_given_as_the_side_the_advice_is_never_the_wrong_way_round(s
 
 # --------------------------------------------------------------------------- BUG-100: who answers the batch
 
-@BUG_100
+@DECISION_22E
 def test_the_monitors_batch_is_answered_by_the_source_it_names():
     """The monitor asks `snapshots_batch(symbols)`, whose `source` parameter defaults
     to "ib". The helper states a source to the CLI only when it is NOT ib, so with

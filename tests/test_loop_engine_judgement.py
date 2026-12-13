@@ -1,0 +1,728 @@
+"""The loop's position monitor judges a position or says that it could not. (BUG-100, fix unit U18)
+
+tests/test_loop_engine_monitor.py holds the defect's own pins. This file is the
+statement the repair was written to, over everything the monitor can be handed:
+
+* for EVERY answer of the quote helper - nothing, prose, a number, a bare list, a
+  dict whose ``data`` is null / text / one quote / a tuple / a list of quotes and
+  of things that are not quotes - and every price a quote can carry (a number,
+  numeric text, NaN, an infinity, a negative, zero, a bool, text, a container,
+  nothing), for longs and shorts: the check returns; a position whose quote has a
+  usable last trade, else a usable bid, gets exactly the STOP-LOSS / TARGET-HIT /
+  silence its own arithmetic gives; every other position is named in the
+  MONITORING DEGRADED alert and is not judged. ``close`` - the PREVIOUS session's
+  close - is never the price, whatever else the quote lacks;
+* the same when the batch raises and the monitor asks symbol by symbol;
+* a tracked record that cannot be evaluated (it was written into ``_state`` by
+  hand, or is older than ``track_position``'s checks) is named in a second
+  MONITORING DEGRADED alert - only for what makes the arithmetic meaningless: the
+  SIGN of a threshold is not judged at a check, so a record that already holds a
+  stop of 0 keeps the alert that can be computed for it;
+* the hook: whatever the check does - also if it raises, which it is written not
+  to - the model is told, in one message, and the hook returns. Cancellation is
+  not swallowed.
+
+What a value is as a price is decided here BY CONSTRUCTION - every strategy yields
+the value as the quote carries it together with the price it is (or None) - and
+the expected alerts are written out from the position's own arithmetic. Nothing is
+asked of the code under test.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+import trader.mmr_cli as cli
+from agent_surface_harness import load_loop_engine, no_role_from_the_shell, nothing_leaves_the_process  # noqa: F401
+from trader.sdk import normalize_ib_quote
+
+_SETTINGS = settings(max_examples=300, deadline=None)
+
+SYMBOLS = ('BHP', 'PLS', 'RIO', 'CBA')
+NO_PRICE_LINE = 'MONITORING DEGRADED: no current price for '
+NO_RECORD_LINE = 'MONITORING DEGRADED: cannot evaluate '
+FAILED_LINE = 'MONITORING DEGRADED: the position check failed '
+
+
+# --------------------------------------------------------------------------- the quote helper, scripted
+
+class Quotes:
+    """A scripted ``MMRHelpers``: the batch answers (or raises) what the test says,
+    the per-symbol fallback likewise, and every question is kept."""
+
+    def __init__(self, batch, single=None):
+        self.batch, self.single, self.asked = batch, single or {}, []
+
+    async def snapshots_batch(self, symbols, exchange='', currency=''):
+        self.asked.append(('batch', list(symbols), exchange, currency))
+        if isinstance(self.batch, BaseException):
+            raise self.batch
+        return self.batch
+
+    async def snapshot(self, symbol, exchange='', currency=''):
+        self.asked.append(('single', symbol, exchange, currency))
+        answer = self.single.get(symbol)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+def engine_tracking(positions, batch, single=None):
+    """A fresh engine that tracks ``positions`` - (symbol, side, entry, quantity,
+    stop %, target %) - and whose quote helper is scripted."""
+    quotes = Quotes(batch, single)
+    engine = load_loop_engine(helpers=quotes)
+    for position in positions:
+        asyncio.run(engine.track_position(*position))
+    return engine, quotes
+
+
+def check(engine) -> list:
+    return asyncio.run(engine.TradingLoop._check_tracked_positions())
+
+
+# --------------------------------------------------------------------------- what the alerts must be
+
+def own_move_pct(side: str, entry: float, price: float) -> float:
+    """The position's own P&L in percent of its entry: a long gains when the price
+    rises, a short when it falls."""
+    return (price - entry) / entry * 100.0 if side == 'LONG' else (entry - price) / entry * 100.0
+
+
+def judgement(symbol, side, entry, quantity, stop_pct, add_pct, price) -> list:
+    """The alert - word for word - a priced position gets: none, or one."""
+    own = own_move_pct(side, entry, price)
+    if own <= stop_pct:
+        return [f'STOP-LOSS {symbol}: {side} {quantity}@{entry:.2f}, now {price:.2f} ({own:+.2f}%). '
+                f'Threshold: {stop_pct}%. Consider closing.']
+    if own >= add_pct:
+        return [f'TARGET-HIT {symbol}: {side} {quantity}@{entry:.2f}, now {price:.2f} ({own:+.2f}%). '
+                f'Threshold: +{add_pct}%. Consider taking profit or adding.']
+    return []
+
+
+def holds_exactly(alerts: list, positions: list, prices: dict) -> None:
+    """``alerts`` is what the monitor owes for ``positions`` given the price each
+    symbol has (``prices``; absent = none): every priced position's judgement, in
+    the order the positions were tracked, then ONE alert naming every position
+    without a price - and nothing else."""
+    expected, unpriced = [], []
+    for symbol, side, entry, quantity, stop_pct, add_pct in positions:
+        if symbol in prices:
+            expected += judgement(symbol, side.upper(), entry, quantity, stop_pct, add_pct, prices[symbol])
+        else:
+            unpriced.append(symbol)
+    assert alerts[:len(expected)] == expected
+    rest = alerts[len(expected):]
+    if not unpriced:
+        assert rest == []
+        return
+    (degraded,) = rest
+    assert degraded.startswith(NO_PRICE_LINE) and 'SKIPPED' in degraded
+    assert degraded[len(NO_PRICE_LINE):].split(' — ', 1)[0] == ', '.join(unpriced)
+
+
+# --------------------------------------------------------------------------- strategies: a value, and the price it is
+
+_ABSENT = object()                       # the quote has no such field at all
+
+_money = st.floats(min_value=0.01, max_value=100_000.0, allow_nan=False, allow_infinity=False)
+_whole = st.integers(min_value=1, max_value=100_000)
+# A price: a float, an int, or text that spells one (the helpers' JSON carries
+# numbers; text has always been read with float(), and still is).
+_a_price = st.one_of(_money.map(lambda x: (x, x)), _whole.map(lambda n: (n, float(n))),
+                     _money.map(lambda x: (repr(x), x)), _whole.map(lambda n: (f' {n} ', float(n))))
+# Not a price, each for its own reason: nothing; not finite; not above zero (IB's
+# "no quote" marker is -1); a bool (float(True) is 1.0, and True is not 1.00); text
+# that is no number, or spells one that is no price; a container; an integer too
+# large for a float.
+NOT_A_PRICE = (None, float('nan'), float('inf'), float('-inf'), 0, 0.0, -0.0, -1, -1.0, -48.25, True, False,
+               'n/a', '', 'N/A', '-', 'nan', 'inf', '-inf', '-1', '0', '0.0', '-48.25', 'forty-eight',
+               [], [48.25], {}, {'value': 48.25}, 10 ** 400)
+_no_price = st.sampled_from(NOT_A_PRICE).map(lambda value: (value, None))
+_field = st.one_of(_a_price, _no_price, st.just((_ABSENT, None)))
+# `close` (yesterday's) and `ask` are in a quote too, and are never the price.
+_other_field = st.one_of(_a_price, _no_price, st.just((_ABSENT, None)))
+
+
+@st.composite
+def quote_rows(draw, symbol):
+    """One quote row for ``symbol`` as (the row, the price the monitor may judge
+    on or None): the last trade when it is a price, else the bid when it is one."""
+    (last, last_price), (bid, bid_price) = draw(_field), draw(_field)
+    row = {'symbol': symbol}
+    for name, value in (('last', last), ('bid', bid), ('close', draw(_other_field)[0]),
+                        ('ask', draw(_other_field)[0])):
+        if value is not _ABSENT:
+            row[name] = value
+    return row, (last_price if last_price is not None else bid_price)
+
+
+# In a list of quotes, and not a quote: dropped, whatever else the list holds.
+_not_a_row = st.sampled_from([None, 'BHP 48.25', '', 7, 4.5, True, [], ['BHP', 48.25], ('BHP', 48.25)])
+# A dict that names no symbol the monitor can match: it prices nothing, and a
+# symbol that cannot even be a dict key must not end the check.
+_no_symbol = st.sampled_from([_ABSENT, None, '', 0, 7, 4.5, True, ['BHP'], {'ticker': 'BHP'}, ('BHP',)])
+
+
+@st.composite
+def nameless_rows(draw):
+    row = {'last': draw(_a_price)[0], 'bid': draw(_a_price)[0]}
+    symbol = draw(_no_symbol)
+    if symbol is not _ABSENT:
+        row['symbol'] = symbol
+    return row
+
+
+@st.composite
+def quote_lists(draw):
+    """A list as ``data`` can hold it - quotes for tracked and other symbols (none,
+    one or two each, in any order), rows that name no symbol, entries that are not
+    rows - with the price each symbol ends up with: the LAST row that has one."""
+    entries = []
+    for symbol in SYMBOLS + ('WDS',):
+        for _ in range(draw(st.integers(min_value=0, max_value=2))):
+            entries.append(draw(quote_rows(symbol)))
+    entries += [(row, None) for row in draw(st.lists(st.one_of(_not_a_row, nameless_rows()), max_size=3))]
+    entries = draw(st.permutations(entries))
+    prices = {}
+    for row, price in entries:
+        if price is not None:
+            prices[row['symbol']] = price
+    return [row for row, _ in entries], prices
+
+
+# Every answer that is NOT "a dict whose data is a list": none of them prices
+# anything. The first two are the helper's own (a timeout; output that is not JSON).
+TIMED_OUT = {'data': None, 'error': 'timed out after 60s', 'timed_out': True}
+UNPARSEABLE = {'data': 'Traceback (most recent call last):\n  ...', 'title': None, 'error': 'Failed to parse JSON'}
+GOOD_ROW = {'symbol': 'BHP', 'last': 48.25, 'bid': 48.2}
+
+
+def _answers_without_a_list(rows) -> list:
+    return [TIMED_OUT, UNPARSEABLE, None, 'IB Gateway is not connected', '', 42, 4.5, True, [], rows, tuple(rows),
+            {}, {'error': True, 'message': 'IB Gateway is not connected to IBKR servers'}, {'data': GOOD_ROW},
+            {'data': tuple(rows)}, {'data': 7}, {'data': True}, {'data': {'rows': rows}}, {'rows': rows}]
+
+
+@st.composite
+def positions_lists(draw):
+    symbols = draw(st.lists(st.sampled_from(SYMBOLS), min_size=1, max_size=len(SYMBOLS), unique=True))
+    return [(symbol, draw(st.sampled_from(['LONG', 'SHORT', 'long', 'Short'])),
+             draw(st.floats(min_value=0.05, max_value=5000.0)), draw(st.integers(min_value=1, max_value=100_000)),
+             draw(st.floats(min_value=-25.0, max_value=-0.1)), draw(st.floats(min_value=0.1, max_value=25.0)))
+            for symbol in symbols]
+
+
+# --------------------------------------------------------------------------- every answer, every price, both sides
+
+@_SETTINGS
+@given(positions=positions_lists(), quotes=quote_lists(), wrap=st.data())
+def test_for_every_answer_and_every_price_each_position_is_judged_on_last_else_bid_or_named(positions, quotes, wrap):
+    """The whole statement, in one property: whatever the batch answers, the check
+    returns exactly the judgements of the positions that have a last trade or a bid
+    that is a price, and one MONITORING DEGRADED alert naming all the others."""
+    rows, prices = quotes
+    shape = wrap.draw(st.sampled_from(['a list', 'a list and a title', 'not a list']))
+    if shape == 'not a list':
+        batch, prices = wrap.draw(st.sampled_from(_answers_without_a_list(rows))), {}
+    else:
+        batch = {'data': rows} if shape == 'a list' else {'data': rows, 'title': 'Snapshots'}
+    engine, asked = engine_tracking(positions, batch)
+    holds_exactly(check(engine), positions, prices)
+    assert asked.asked == [('batch', [position[0] for position in positions], '', '')]     # one question, no fallback
+
+
+_single_answers = st.one_of(
+    st.sampled_from([None, 'timed out', 42, [], TIMED_OUT, UNPARSEABLE, {}, {'error': True},
+                     {'data': [GOOD_ROW]}, {'data': 7}, RuntimeError('no market data subscription'),
+                     TimeoutError('RPC timed out')]).map(lambda answer: (answer, None)),
+    st.sampled_from(SYMBOLS).flatmap(quote_rows).map(lambda quote: ({'data': quote[0]}, quote)))
+
+
+@_SETTINGS
+@given(positions=positions_lists(), singles=st.lists(_single_answers, min_size=len(SYMBOLS), max_size=len(SYMBOLS)),
+       failure=st.sampled_from([RuntimeError('snapshot-batch failed'), TimeoutError('timed out'), KeyError('data'),
+                                ValueError('bad symbol')]))
+def test_when_the_batch_raises_each_symbol_is_asked_alone_and_judged_or_named_the_same_way(positions, singles,
+                                                                                        failure):
+    """The fallback: one quote per symbol. An answer that is not ``{"data": <a
+    quote>}`` - the helper's timeout answer has ``data`` null - prices nothing; a
+    quote prices the symbol IT names, on last else bid, like a row of the batch."""
+    single, prices = {}, {}
+    for (symbol, *_), (answer, quote) in zip(positions, singles):
+        single[symbol] = answer
+        if quote is not None and quote[1] is not None:
+            prices[quote[0]['symbol']] = quote[1]
+    engine, asked = engine_tracking(positions, failure, single)
+    holds_exactly(check(engine), positions, prices)
+    assert asked.asked == ([('batch', [position[0] for position in positions], '', '')]
+                           + [('single', position[0], '', '') for position in positions])
+
+
+# --------------------------------------------------------------------------- the price, in numbers a person can check
+
+LONG_FROM_50 = ('BHP', 'LONG', 50.00, 350, -1.5, 2.0)
+STOP_AT_45 = 'STOP-LOSS BHP: LONG 350@50.00, now 45.00 (-10.00%). Threshold: -1.5%. Consider closing.'
+STOP_AT_48 = 'STOP-LOSS BHP: LONG 350@50.00, now 48.00 (-4.00%). Threshold: -1.5%. Consider closing.'
+TARGET_AT_52 = 'TARGET-HIT BHP: LONG 350@50.00, now 52.00 (+4.00%). Threshold: +2.0%. Consider taking profit or adding.'
+BLIND = 'named'
+
+
+@pytest.mark.parametrize('quote,expected', [
+    # the last trade is the price when it is one - whatever the bid and yesterday's close are
+    ({'last': 48.0, 'bid': 52.0, 'close': 52.0}, STOP_AT_48),
+    ({'last': 52.0, 'bid': 45.0, 'close': 45.0}, TARGET_AT_52),
+    ({'last': 48, 'bid': None, 'close': None}, STOP_AT_48),
+    ({'last': '48.0'}, STOP_AT_48),
+    ({'last': 50.2, 'bid': 45.0, 'close': 45.0}, None),
+    # no last trade: the bid
+    ({'last': None, 'bid': 45.0, 'close': 50.0}, STOP_AT_45),
+    ({'bid': 45.0}, STOP_AT_45),
+    ({'last': float('nan'), 'bid': 45.0}, STOP_AT_45),
+    ({'last': 0, 'bid': 45.0, 'close': 50.0}, STOP_AT_45),
+    ({'last': -1, 'bid': 45.0, 'close': 50.0}, STOP_AT_45),
+    ({'last': 'n/a', 'bid': 45.0}, STOP_AT_45),
+    ({'last': True, 'bid': 45.0}, STOP_AT_45),
+    ({'last': float('inf'), 'bid': 45.0}, STOP_AT_45),
+    ({'last': None, 'bid': 50.2, 'close': 45.0}, None),
+    # neither: named - never yesterday's close, whether it would have alerted or not
+    ({'last': None, 'bid': None, 'close': 50.0}, BLIND),
+    ({'last': None, 'bid': None, 'close': 40.0}, BLIND),
+    ({'close': 40.0}, BLIND),
+    ({'last': -1, 'bid': -1, 'close': 50.0}, BLIND),
+    ({'last': 0, 'bid': 0.0, 'close': 52.0}, BLIND),
+    ({'last': True, 'bid': False, 'close': 40.0}, BLIND),
+    ({'last': float('inf'), 'bid': float('-inf'), 'close': 40.0}, BLIND),
+    ({'last': 'n/a', 'bid': '', 'close': 40.0}, BLIND),
+    ({'last': 10 ** 400, 'bid': [45.0], 'close': 40.0}, BLIND),
+    ({'ask': 45.1, 'close': 40.0, 'open': 44.0, 'high': 46.0, 'low': 43.0, 'previous_close': 40.0}, BLIND),
+], ids=lambda value: None if not isinstance(value, dict) else ' '.join(f'{k}={v!r}' for k, v in value.items())[:70])
+def test_a_long_from_fifty_is_judged_on_the_last_trade_else_the_bid_and_never_on_the_previous_close(quote, expected):
+    engine, _ = engine_tracking([LONG_FROM_50], {'data': [{'symbol': 'BHP', **quote}]})
+    alerts = check(engine)
+    if expected is BLIND:
+        (alert,) = alerts
+        assert alert.startswith(NO_PRICE_LINE + 'BHP — ') and 'SKIPPED' in alert
+    else:
+        assert alerts == ([expected] if expected else [])
+
+
+def _as_the_cli_emits_it(**fields) -> dict:
+    """An IB quote through the SDK's normaliser and the CLI's JSON encoder."""
+    return json.loads(cli._json_dumps({'data': [normalize_ib_quote(dict(fields))]}))['data'][0]
+
+
+@pytest.mark.parametrize('fields,expected', [
+    (dict(bid=47.95, bidSize=100, ask=48.05, askSize=100, last=48.0, lastSize=10, close=50.0), STOP_AT_48),
+    (dict(bid=45.0, bidSize=100, ask=45.1, askSize=100, last=None, close=50.0), STOP_AT_45),
+    (dict(bid=45.0, bidSize=100, ask=45.1, askSize=100, last=-1, lastSize=0, close=50.0), STOP_AT_45),
+    (dict(bid=-1, bidSize=0, ask=-1, askSize=0, last=-1, lastSize=0, close=50.0), BLIND),
+    (dict(bid=-1, bidSize=0, ask=-1, askSize=0, last=None, close=40.0), BLIND),
+    (dict(bid=0, bidSize=0, ask=0, askSize=0, last=0, lastSize=0, close=40.0), BLIND),
+], ids=['a last trade', 'no last trade, a bid', "IB's -1 for the last, a bid", 'a closed venue: every price -1',
+        'no quote and a lower close', 'zeros'])
+def test_the_quote_as_it_really_arrives_from_ib(fields, expected):
+    """The same, on what the monitor is really handed: an IB quote after the SDK's
+    normaliser (-1 and 0 become NaN) and the CLI's JSON encoder (NaN becomes null).
+    A closed venue's quote has a ``close`` and nothing else - and is not judged."""
+    quote = _as_the_cli_emits_it(symbol='BHP', **fields)
+    engine, _ = engine_tracking([LONG_FROM_50], {'data': [quote]})
+    alerts = check(engine)
+    if expected is BLIND:
+        assert quote['close'] == quote['previous_close'] and quote['last'] is None and quote['bid'] is None
+        assert len(alerts) == 1 and alerts[0].startswith(NO_PRICE_LINE + 'BHP — ')
+    else:
+        assert alerts == [expected]
+
+
+def test_a_short_is_judged_on_the_last_trade_else_the_bid_as_well():
+    """Left as it was, and pinned: a short's stop is judged on the last trade, else
+    the BID (not the ask it would be bought back at)."""
+    short = ('BHP', 'SHORT', 50.00, 350, -1.5, 2.0)
+    engine, _ = engine_tracking([short], {'data': [{'symbol': 'BHP', 'last': None, 'bid': 52.0, 'ask': 49.0,
+                                                    'close': 48.0}]})
+    assert check(engine) == ['STOP-LOSS BHP: SHORT 350@50.00, now 52.00 (-4.00%). Threshold: -1.5%. Consider closing.']
+
+
+@pytest.mark.parametrize('side,price,expected', [
+    ('LONG', 63.0, 'STOP-LOSS'), ('LONG', 66.0, 'TARGET-HIT'), ('SHORT', 65.0, 'STOP-LOSS'), ('SHORT', 62.0, 'TARGET-HIT'),
+])
+def test_a_move_that_is_exactly_the_threshold_is_through_it(side, price, expected):
+    """From 64.00 with a stop of -1.5625% and a target of +3.125% (binary fractions,
+    so the arithmetic is exact): a move of exactly the threshold alerts."""
+    engine, _ = engine_tracking([('BHP', side, 64.0, 100, -1.5625, 3.125)], {'data': [{'symbol': 'BHP', 'last': price}]})
+    (alert,) = check(engine)
+    assert alert.startswith(f'{expected} BHP: {side} 100@64.00, now {price:.2f} ')
+    assert own_move_pct(side, 64.0, price) in (-1.5625, 3.125)
+
+
+def test_a_symbol_quoted_twice_is_judged_on_the_later_row_that_has_a_price():
+    """As before: the later row wins - when it HAS a price. A later row without one
+    takes nothing away from an earlier row that had."""
+    rows = [{'symbol': 'BHP', 'last': 48.0}, {'symbol': 'BHP', 'last': 52.0}, {'symbol': 'BHP', 'last': None},
+            {'symbol': 'BHP', 'last': 'n/a', 'close': 40.0}, None, {'symbol': None, 'last': 45.0}]
+    engine, _ = engine_tracking([LONG_FROM_50], {'data': rows})
+    assert check(engine) == [TARGET_AT_52]
+
+
+def test_one_answer_that_cannot_be_read_blinds_nothing_but_its_own_symbol():
+    """Three positions, a batch with one good quote, one quote without a price and
+    one entry that is not a quote: the first is judged, the other two are named."""
+    positions = [LONG_FROM_50, ('PLS', 'SHORT', 4.58, 3800, -3.0, 3.5), ('RIO', 'LONG', 120.0, 40, -5.0, 5.0)]
+    engine, _ = engine_tracking(positions, {'data': [{'symbol': 'PLS', 'last': 'n/a', 'close': 4.0}, 'RIO 121.00',
+                                                     {'symbol': 'BHP', 'last': 48.0}]})
+    alerts = check(engine)
+    assert alerts[0] == STOP_AT_48 and len(alerts) == 2
+    assert alerts[1].startswith(NO_PRICE_LINE + 'PLS, RIO — ')
+
+
+# --------------------------------------------------------------------------- records nobody validated
+
+def _record(**changes) -> dict:
+    record = {'side': 'LONG', 'entry': 50.0, 'qty': 350, 'stop_pct': -1.5, 'add_pct': 2.0}
+    record.update(changes)
+    return {name: value for name, value in record.items() if value is not _ABSENT}
+
+
+def _engine_holding(records: dict, batch):
+    """An engine whose tracked records were written straight into its state - as an
+    agent can do, and as every record was before ``track_position`` checked."""
+    engine = load_loop_engine(helpers=Quotes(batch))
+    engine.TradingLoop._state['tracked_positions'].update(records)
+    return engine
+
+
+@pytest.mark.parametrize('record,reason', [
+    (_record(side='long'), "side 'long' is not LONG or SHORT"),
+    (_record(side='BUY'), "side 'BUY' is not LONG or SHORT"),
+    (_record(side='SELL'), "side 'SELL' is not LONG or SHORT"),
+    (_record(side='LONG '), "side 'LONG ' is not LONG or SHORT"),
+    (_record(side=''), "side '' is not LONG or SHORT"),
+    (_record(side=None), 'side None is not LONG or SHORT'),
+    (_record(side=_ABSENT), 'side None is not LONG or SHORT'),
+    (_record(side=1), 'side 1 is not LONG or SHORT'),
+    (_record(side=['LONG']), "side ['LONG'] is not LONG or SHORT"),
+    (_record(entry=0), 'entry 0 is not a finite number above 0'),
+    (_record(entry=0.0), 'entry 0.0 is not a finite number above 0'),
+    (_record(entry=-50.0), 'entry -50.0 is not a finite number above 0'),
+    (_record(entry=float('nan')), 'entry nan is not a finite number above 0'),
+    (_record(entry=float('inf')), 'entry inf is not a finite number above 0'),
+    (_record(entry=None), 'entry None is not a finite number above 0'),
+    (_record(entry=_ABSENT), 'entry None is not a finite number above 0'),
+    (_record(entry='fifty'), "entry 'fifty' is not a finite number above 0"),
+    (_record(entry=True), 'entry True is not a finite number above 0'),
+    (_record(entry=[50.0]), 'entry [50.0] is not a finite number above 0'),
+    (_record(stop_pct=None), 'stop_pct None is not a finite number'),
+    (_record(stop_pct=_ABSENT), 'stop_pct None is not a finite number'),
+    (_record(stop_pct=float('nan')), 'stop_pct nan is not a finite number'),
+    (_record(stop_pct=float('-inf')), 'stop_pct -inf is not a finite number'),
+    (_record(stop_pct='tight'), "stop_pct 'tight' is not a finite number"),
+    (_record(stop_pct=True), 'stop_pct True is not a finite number'),
+    (_record(add_pct=None), 'add_pct None is not a finite number'),
+    (_record(add_pct=_ABSENT), 'add_pct None is not a finite number'),
+    (_record(add_pct=float('inf')), 'add_pct inf is not a finite number'),
+    (_record(add_pct=[2.0]), 'add_pct [2.0] is not a finite number'),
+    (None, 'the record is not a dict'),
+    ('LONG 350@50.00', 'the record is not a dict'),
+    (('LONG', 50.0, 350), 'the record is not a dict'),
+    ([], 'the record is not a dict'),
+    (7, 'the record is not a dict'),
+], ids=lambda value: None if isinstance(value, str) and ' is not ' in value else repr(value)[:60])
+def test_a_record_that_cannot_be_evaluated_is_named_with_the_reason_and_the_others_are_still_judged(record, reason):
+    """Before the repair: any side but LONG was read as a short (a 4% fall of a
+    'long' record was a TARGET-HIT), an entry of 0 raised ZeroDivisionError, a
+    missing key KeyError, a record that is not a dict TypeError - out of the check
+    and out of the hook, for every position. Now the record is named, with what is
+    wrong with it, and the positions beside it are judged as ever."""
+    batch = {'data': [{'symbol': 'BHP', 'last': 48.0}, {'symbol': 'CBA', 'last': 97.0}]}
+    engine = _engine_holding({'BHP': record, 'CBA': _record(entry=100.0)}, batch)
+    alerts = check(engine)
+    assert alerts == [
+        'STOP-LOSS CBA: LONG 350@100.00, now 97.00 (-3.00%). Threshold: -1.5%. Consider closing.',
+        f'{NO_RECORD_LINE}BHP ({reason}) — stop-loss/target checks were SKIPPED for these positions this cycle. '
+        'Untrack them and track them again with valid values (track_position).']
+
+
+@pytest.mark.parametrize('record,expected', [
+    # the SIGN of a threshold is track_position's to refuse, not the check's
+    (_record(stop_pct=0), 'STOP-LOSS BHP: LONG 350@50.00, now 48.00 (-4.00%). Threshold: 0%. Consider closing.'),
+    (_record(stop_pct=0.0), 'STOP-LOSS BHP: LONG 350@50.00, now 48.00 (-4.00%). Threshold: 0.0%. Consider closing.'),
+    (_record(stop_pct=1.5), 'STOP-LOSS BHP: LONG 350@50.00, now 48.00 (-4.00%). Threshold: 1.5%. Consider closing.'),
+    (_record(stop_pct=-10.0, add_pct=-5.0),
+     'TARGET-HIT BHP: LONG 350@50.00, now 48.00 (-4.00%). Threshold: +-5.0%. Consider taking profit or adding.'),
+    (_record(stop_pct=-10.0, add_pct=0), None),
+    # numbers that are not floats, and text that spells one, compute
+    (_record(entry=50, stop_pct=-2, add_pct=3),
+     'STOP-LOSS BHP: LONG 350@50.00, now 48.00 (-4.00%). Threshold: -2%. Consider closing.'),
+    (_record(entry='50.0', stop_pct='-1.5', add_pct='2.0'),
+     'STOP-LOSS BHP: LONG 350@50.00, now 48.00 (-4.00%). Threshold: -1.5%. Consider closing.'),
+    (_record(side='SHORT', entry='50.0', stop_pct='-1.5', add_pct='2.0'),
+     'TARGET-HIT BHP: SHORT 350@50.00, now 48.00 (+4.00%). Threshold: +2.0%. Consider taking profit or adding.'),
+    # the quantity is only printed: whatever it is, the stop is still raised
+    (_record(qty=_ABSENT), 'STOP-LOSS BHP: LONG ?@50.00, now 48.00 (-4.00%). Threshold: -1.5%. Consider closing.'),
+    (_record(qty=None), 'STOP-LOSS BHP: LONG None@50.00, now 48.00 (-4.00%). Threshold: -1.5%. Consider closing.'),
+    (_record(qty=0), 'STOP-LOSS BHP: LONG 0@50.00, now 48.00 (-4.00%). Threshold: -1.5%. Consider closing.'),
+    (_record(qty=-350), 'STOP-LOSS BHP: LONG -350@50.00, now 48.00 (-4.00%). Threshold: -1.5%. Consider closing.'),
+    (_record(qty=0.4), 'STOP-LOSS BHP: LONG 0.4@50.00, now 48.00 (-4.00%). Threshold: -1.5%. Consider closing.'),
+    (_record(side='SHORT'),
+     'TARGET-HIT BHP: SHORT 350@50.00, now 48.00 (+4.00%). Threshold: +2.0%. Consider taking profit or adding.'),
+    ({**_record(), 'note': 'entered on the breakout', 'opened': '2026-12-08'}, STOP_AT_48),
+], ids=lambda value: None if value is None or isinstance(value, str) else repr(value)[:70])
+def test_a_record_whose_arithmetic_has_a_meaning_keeps_its_alert(record, expected):
+    """Only what makes the arithmetic meaningless stops a record from being
+    evaluated. A stop of 0 (a break-even alert, which ``track_position`` now
+    refuses to CREATE) still fires for a record that holds one; a threshold of the
+    wrong sign is compared as it stands; an odd quantity is printed as it is."""
+    engine = _engine_holding({'BHP': record}, {'data': [{'symbol': 'BHP', 'last': 48.0}]})
+    assert check(engine) == ([expected] if expected else [])
+
+
+def test_a_record_that_cannot_be_evaluated_is_named_once_even_without_a_price():
+    """No quote AND a record that cannot be evaluated: it is named for the record -
+    a price would not have helped - and not a second time for the price."""
+    engine = _engine_holding({'BHP': _record(side='BUY'), 'PLS': _record(entry=4.58), 'RIO': None}, {'data': []})
+    alerts = check(engine)
+    assert len(alerts) == 2
+    assert alerts[0].startswith(NO_PRICE_LINE + 'PLS — ')
+    assert alerts[1].startswith(f"{NO_RECORD_LINE}BHP (side 'BUY' is not LONG or SHORT), RIO (the record is not a dict) — ")
+    assert 'BHP' not in alerts[0] and 'RIO' not in alerts[0] and 'PLS' not in alerts[1]
+
+
+def test_a_position_tracked_under_a_key_that_is_not_text_is_named_not_raised():
+    """A key written by hand (a conId as a number): no quote row can name it, so it
+    has no price - and saying so does not raise (the names are joined as text)."""
+    engine = _engine_holding({265598: _record(), 'BHP': _record()}, {'data': [{'symbol': 'BHP', 'last': 50.1}]})
+    (alert,) = check(engine)
+    assert alert.startswith(NO_PRICE_LINE + '265598 — ')
+
+
+# What a record can hold for a side, an entry and a threshold, each with what the
+# monitor may make of it (None: the record cannot be evaluated).
+_sides = st.sampled_from([('LONG', 'LONG'), ('SHORT', 'SHORT'), ('long', None), ('Short', None), ('BUY', None),
+                          ('SELL', None), ('', None), ('LONG ', None), (None, None), (1, None), (True, None),
+                          (['LONG'], None), (_ABSENT, None)])
+_numbers = st.one_of(
+    st.floats(min_value=-1000.0, max_value=1000.0, allow_nan=False, allow_infinity=False).map(lambda x: (x, x)),
+    st.integers(min_value=-1000, max_value=1000).map(lambda n: (n, float(n))),
+    st.floats(min_value=-1000.0, max_value=1000.0, allow_nan=False, allow_infinity=False).map(lambda x: (repr(x), x)),
+    st.sampled_from([None, float('nan'), float('inf'), float('-inf'), True, False, 'n/a', '', [], [1.5], {},
+                     10 ** 400, _ABSENT]).map(lambda value: (value, None)))
+_quantities = st.sampled_from([350, 0, -5, 0.4, None, 'lots', [], _ABSENT])
+
+
+@st.composite
+def stored_records(draw):
+    """A record as ``_state`` can hold it, with (side, entry, stop, target) as the
+    monitor may read them - or None when the record cannot be evaluated."""
+    if draw(st.integers(min_value=0, max_value=9)) == 0:
+        return draw(st.sampled_from([None, 'LONG 350@50.00', 7, [], ('LONG', 50.0)])), None
+    (side, side_read), (entry, entry_read) = draw(_sides), draw(_numbers)
+    (stop, stop_read), (add, add_read) = draw(_numbers), draw(_numbers)
+    record = _record(side=side, entry=entry, stop_pct=stop, add_pct=add, qty=draw(_quantities))
+    usable = side_read is not None and entry_read is not None and entry_read > 0 and None not in (stop_read, add_read)
+    return record, ((side_read, entry_read, stop_read, add_read) if usable else None)
+
+
+@_SETTINGS
+@given(stored=st.lists(stored_records(), min_size=1, max_size=len(SYMBOLS)), quotes=quote_lists())
+def test_whatever_a_record_holds_the_position_is_judged_or_named_and_nothing_is_raised(stored, quotes):
+    """For EVERY record: evaluated - on its own side, against its thresholds as they
+    stand - when its side is exactly LONG or SHORT, its entry a finite number above
+    zero and both thresholds finite numbers; named in the "cannot evaluate" alert
+    otherwise; named in the "no current price" alert when it could be evaluated and
+    has no price. Never two of the three, never none, never an exception."""
+    rows, prices = quotes
+    records = dict(zip(SYMBOLS, stored))
+    engine = _engine_holding({symbol: record for symbol, (record, _) in records.items()}, {'data': rows})
+    alerts = check(engine)
+
+    judged = {symbol: [alert for alert in alerts if alert.split(':')[0] in (f'STOP-LOSS {symbol}', f'TARGET-HIT {symbol}')]
+              for symbol in records}
+    no_price = [alert for alert in alerts if alert.startswith(NO_PRICE_LINE)]
+    no_record = [alert for alert in alerts if alert.startswith(NO_RECORD_LINE)]
+    assert len(no_price) <= 1 and len(no_record) <= 1
+    assert len(alerts) == sum(map(len, judged.values())) + len(no_price) + len(no_record)
+    unpriced = no_price[0][len(NO_PRICE_LINE):].split(' — ', 1)[0].split(', ') if no_price else []
+    for symbol, (record, read) in records.items():
+        if read is None:
+            assert judged[symbol] == [] and symbol not in unpriced
+            assert no_record and f'{symbol} (' in no_record[0]
+            continue
+        assert not no_record or f'{symbol} (' not in no_record[0]
+        if symbol not in prices:
+            assert judged[symbol] == [] and symbol in unpriced
+            continue
+        side, entry, stop, add = read
+        own = own_move_pct(side, entry, prices[symbol])
+        verdict = 'STOP-LOSS' if own <= stop else 'TARGET-HIT' if own >= add else None
+        assert symbol not in unpriced
+        assert [alert.split(' ')[0] for alert in judged[symbol]] == ([verdict] if verdict else [])
+        if verdict:
+            assert f'now {prices[symbol]:.2f} ({own:+.2f}%)' in judged[symbol][0]
+
+
+# --------------------------------------------------------------------------- the hook
+
+class _Clock:
+    def __init__(self, now: float = 1_000_000.0):
+        self.now = now
+
+    def time(self) -> float:
+        return self.now
+
+
+class Loop:
+    """A running loop between two cycles, with a position check due. ``pass_()`` is
+    one call of the hook the runtime makes."""
+
+    def __init__(self, positions, batch, single=None, records=None):
+        self.engine, self.quotes = engine_tracking(positions, batch, single)
+        self.engine.TradingLoop._state['tracked_positions'].update(records or {})
+        self.clock = self.engine.time = _Clock()
+        self.slept: list = []
+        self.engine.asyncio = SimpleNamespace(sleep=self._sleep)
+        self.state = self.engine.TradingLoop._state
+        self.state.update(running=True, last_cycle_time=self.clock.now - 1, last_monitor_time=0)
+
+    async def _sleep(self, seconds):
+        self.slept.append(seconds)
+
+    def pass_(self):
+        return asyncio.run(self.engine.TradingLoop._loop_hook(SimpleNamespace(messages=[])))
+
+
+def message_of(alerts: list) -> str:
+    """The one message the hook injects for ``alerts``, word for word."""
+    return (f'[Position Monitor] {len(alerts)} alert(s) detected:\n\n' + '\n'.join(alerts) + '\n\n'
+            'Review these alerts and take action if needed. '
+            'Use `await MMRHelpers.propose(...)` to create proposals. Be concise — save context.')
+
+
+@_SETTINGS
+@given(positions=positions_lists(), quotes=quote_lists(), wrap=st.data())
+def test_through_the_hook_every_answer_ends_in_one_message_or_in_silence_and_the_loop_goes_on(positions, quotes,
+                                                                                            wrap):
+    """What the model is told is what the hook injects. For every answer and every
+    price: the hook returns and the loop continues; nothing is injected exactly
+    when every position has a price and none crossed a threshold; otherwise ONE
+    message carries the check's alerts, as they are, and its one instruction."""
+    rows, prices = quotes
+    batch = {'data': rows}
+    if not wrap.draw(st.booleans()):
+        batch, prices = wrap.draw(st.sampled_from(_answers_without_a_list(rows))), {}
+    loop = Loop(positions, batch)
+    result = loop.pass_()
+    assert result.continue_loop is True
+    alerts = check(loop.engine)                                  # the same question, asked again
+    holds_exactly(alerts, positions, prices)
+    if alerts:
+        assert result.inject == [message_of(alerts)] and loop.slept == []
+    else:
+        assert result.inject is None and len(loop.slept) == 1
+    assert loop.state['last_monitor_time'] == loop.clock.now
+
+
+class _Stop(BaseException):
+    """Not an Exception: what a hook must not swallow."""
+
+
+@pytest.mark.parametrize('error,shown', [
+    (KeyError('entry'), "KeyError: 'entry'"),
+    (RuntimeError('the watchlist changed size during iteration'),
+     'RuntimeError: the watchlist changed size during iteration'),
+    (TypeError("'NoneType' object is not iterable"), "TypeError: 'NoneType' object is not iterable"),
+    (ZeroDivisionError('float division by zero'), 'ZeroDivisionError: float division by zero'),
+])
+def test_a_check_that_raises_all_the_same_reaches_the_model_as_one_alert_naming_every_position(error, shown):
+    """The check is written not to raise. If it does, the hook does not: the model
+    is told that no stop was looked at, for which positions, and why - in the one
+    message, with the one instruction, and the loop goes on. (Before the repair the
+    exception left the hook: nothing was injected on that pass or on any later
+    one.)"""
+    loop = Loop([LONG_FROM_50, ('PLS', 'SHORT', 4.58, 3800, -3.0, 3.5)], {'data': []})
+
+    async def broken(cls):
+        raise error
+
+    loop.engine.TradingLoop._check_tracked_positions = classmethod(broken)
+    result = loop.pass_()
+    alert = (f'{FAILED_LINE}({shown}) — stop-loss/target checks were SKIPPED for BHP, PLS this cycle. '
+             'Verify prices manually.')
+    assert result.inject == [message_of([alert])] and result.continue_loop is True
+    assert result.inject[0].count('MMRHelpers.') == 1 and 'approve' not in result.inject[0].lower()
+    assert loop.state['last_monitor_time'] == loop.clock.now      # the next check is one interval away, as ever
+    assert loop.slept == []
+
+
+def test_the_failure_alert_names_positions_whatever_their_keys_are():
+    loop = Loop([LONG_FROM_50], {'data': []}, records={265598: _record()})
+
+    async def broken(cls):
+        raise RuntimeError('boom')
+
+    loop.engine.TradingLoop._check_tracked_positions = classmethod(broken)
+    (message,) = loop.pass_().inject
+    assert 'SKIPPED for BHP, 265598 this cycle' in message
+
+
+@pytest.mark.parametrize('stop', [asyncio.CancelledError(), _Stop()], ids=['cancelled', 'a BaseException'])
+def test_the_hook_does_not_swallow_a_cancellation(stop):
+    """Only an ordinary exception becomes an alert. A cancelled hook is cancelled:
+    turning that into "MONITORING DEGRADED" would keep a loop alive that its
+    runtime is stopping."""
+    loop = Loop([LONG_FROM_50], {'data': []})
+
+    async def stopped(cls):
+        raise stop
+
+    loop.engine.TradingLoop._check_tracked_positions = classmethod(stopped)
+    with pytest.raises(type(stop)):
+        loop.pass_()
+
+
+def test_a_helper_that_is_not_there_at_all_is_a_degraded_monitor_not_a_dead_hook():
+    """The 'mmr' skill not loaded: ``MMRHelpers`` is no helper. Asking it fails for
+    the batch and for every symbol - and the model is told its positions are not
+    being watched."""
+    loop = Loop([LONG_FROM_50, ('PLS', 'SHORT', 4.58, 3800, -3.0, 3.5)], None)
+    loop.engine.MMRHelpers = None
+    (message,) = loop.pass_().inject
+    assert NO_PRICE_LINE + 'BHP, PLS — ' in message
+
+
+@pytest.mark.parametrize('batch', [TIMED_OUT, UNPARSEABLE, {'data': [None, 'BHP 48.00', 7]}, {'data': GOOD_ROW},
+                                   {'data': [{'symbol': ['BHP'], 'last': 48.0}]},
+                                   {'data': [{'symbol': 'BHP', 'last': 10 ** 400}]}],
+                         ids=['timed out', 'not JSON', 'entries that are not rows', 'one quote, not a list',
+                              'a symbol that cannot be a key', 'a number too large for a float'])
+def test_an_outage_is_reported_on_every_pass_for_as_long_as_it_lasts(batch):
+    """Not once and then never again: each monitor interval of the outage puts the
+    alert before the model, and the pass after the quotes are back is judged."""
+    loop = Loop([LONG_FROM_50], batch)
+    interval = loop.engine.TradingLoop.config['monitor_interval_seconds']
+    for _ in range(3):
+        (message,) = loop.pass_().inject
+        assert NO_PRICE_LINE + 'BHP — ' in message
+        loop.clock.now += interval
+        loop.state['last_cycle_time'] = loop.clock.now - 1
+    loop.quotes.batch = {'data': [{'symbol': 'BHP', 'last': 48.0}]}
+    assert loop.pass_().inject == [message_of([STOP_AT_48])]
+    assert len(loop.quotes.asked) == 4 and all(asked[0] == 'batch' for asked in loop.quotes.asked)
+
+
+def test_every_combination_of_the_three_degraded_alerts_and_a_judgement_reaches_the_model_in_one_message():
+    """A stop, a position without a price and a record that cannot be evaluated, in
+    one pass: one message, three alerts, each said once."""
+    loop = Loop([LONG_FROM_50, ('PLS', 'SHORT', 4.58, 3800, -3.0, 3.5)], {'data': [{'symbol': 'BHP', 'last': 48.0}]},
+                records={'RIO': _record(side='BUY')})
+    (message,) = loop.pass_().inject
+    assert message.startswith('[Position Monitor] 3 alert(s) detected:\n\n' + STOP_AT_48 + '\n' + NO_PRICE_LINE + 'PLS — ')
+    assert f"\n{NO_RECORD_LINE}RIO (side 'BUY' is not LONG or SHORT) — " in message
+    assert message.count('MONITORING DEGRADED') == 2 and message.count('MMRHelpers.') == 1
+    assert (message.count(STOP_AT_48), message.count(NO_PRICE_LINE), message.count(NO_RECORD_LINE)) == (1, 1, 1)
