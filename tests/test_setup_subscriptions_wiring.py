@@ -818,35 +818,118 @@ async def test_a_position_list_that_cannot_be_read_is_not_flat(tmp_path):
         assert holdings(stack.trader) == before, 'and readable again, it says the same'
 
 
+# ---------------------------------------------------------------------------------------------
+# What "the last known holdings" are: one sequence, read two ways. Owner decision 6.
+# ---------------------------------------------------------------------------------------------
+async def a_long_closed_in_one_outage_and_then_a_second_outage(stack) -> None:
+    """Long 100 AAA and short 40 BBB. The socket drops; the long's stop fills
+    while MMR is disconnected; the reconnect reads the account - short 40 BBB
+    and no AAA. Then the socket drops a second time, and nothing happens at
+    the broker. No position MESSAGE ever said that AAA was closed: MMR was not
+    connected when it happened, and the read that followed lists what is
+    held, not what is not."""
+    gateway, trader = stack.gateway, stack.trader
+    script_book(gateway)
+    await stack.connect()
+    control(holdings(trader) == {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -40.0},
+            'both positions are known before the first outage')
+
+    gateway.drop()
+    del gateway.positions[(ACCOUNT, AAA.conId)]             # the stop filled while MMR was disconnected
+    await stack.connect()
+    control(holdings(trader) == {(ACCOUNT, 'BBB'): -40.0}, 'the reconnect read the account: the long is gone')
+
+    gateway.drop()                                          # a second outage; nothing happens at the broker
+
+
+@pytest.mark.asyncio
+async def test_today_a_holding_no_position_message_closed_is_held_again_from_the_second_drop_until_the_next_read(
+        tmp_path, monkeypatch):
+    """Pinned by name, not endorsed - and what the human-owned spec asserts
+    for this sequence. tests/invariants/test_position_readers.py, property 2
+    (TestAcrossDisconnectsAndReconnects), keeps a holding "remembered" from
+    the message that reported it until a position message says closed; a
+    completed sync that no longer lists it does not take it out of the model.
+    For a connection that has said nothing about the account it then demands
+    that every remembered holding is believed: 'a remembered holding read as
+    flat' is the failure. Its harness sets the positions-synced marker
+    itself, so it never runs setup_subscriptions; this is the same sequence
+    on the production stack.
+
+    From the second drop on MMR answers long 100 AAA again - the shares the
+    stop sold two connections ago - and goes on answering it on the next
+    connection for as long as that connection has been told nothing about
+    the account (its startup fetch goes unanswered here) and MMR's own read
+    has not completed. On that connection an order can go out: of a SELL of
+    250 AAA, 100 shares are a reduction of a holding that does not exist,
+    excused from every gate, and open a short.
+
+    Whoever changes what is answered here changes this test AND the one
+    below, and needs the owner's four-point revision of property 2
+    (tests/invariants/README.md) before either."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        await a_long_closed_in_one_outage_and_then_a_second_outage(stack)
+        remembered = {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -40.0}
+        assert holdings(trader) == remembered, 'what the spec\'s model remembers: every holding no message closed'
+
+        down = stack.ib
+        shorten_startup_sync(monkeypatch, 1.0)
+        asked = gateway.count('positions')
+        gateway.hold('positions')                 # neither ib_async's startup fetch nor MMR's read is answered
+        reconnecting = asyncio.create_task(stack.connect())
+        await gateway.received('positions', count=asked + 2)
+        control(stack.ib is not down and stack.ib.isConnected() and stack.ib.positions() == [],
+                'a third connection is up, and has been told nothing about positions')
+        assert holdings(trader) == remembered
+        excused = trader.split_for_order(AAA, 'SELL', 250.0)
+        assert (excused.reduce_qty, excused.open_qty) == (100.0, 150.0)
+
+        gateway.release('positions')
+        await reconnecting
+        assert holdings(trader) == {(ACCOUNT, 'BBB'): -40.0}, 'the read has completed: the broker\'s answer stands'
+        still_open = trader.split_for_order(AAA, 'SELL', 250.0)
+        assert (still_open.reduce_qty, still_open.open_qty) == (0.0, 250.0)
+
+
 @pytest.mark.asyncio
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW-WP-07-1: the position cache is never cleared - as soon as the socket drops get_positions answers with '
-    'every position the cache ever held, including one the connection that has just ended had read as closed'))
+    'decision needed: 6 (position reads: "unknown" instead of the never-cleared cache; G16) - NEW-WP-07-1: the '
+    'cache that answers for a dead socket still holds a position the last COMPLETED read no longer listed, so it '
+    'is held again as soon as the socket drops. NOT a defect to repair on sight: it contradicts property 2 of '
+    'tests/invariants/test_position_readers.py as modelled (TestAcrossDisconnectsAndReconnects: a holding stays '
+    'remembered until a position message says closed, and a completed sync that does not list it is no such '
+    'message), which asserts for this very sequence what the code does. Turning this green needs the owner\'s '
+    'four-point revision of that property; if the owner keeps the property, delete this test'))
 async def test_a_position_the_last_read_no_longer_listed_is_not_held_again_when_the_socket_drops(tmp_path):
-    """"The last known holdings" are what the last COMPLETED read said. The
-    stop filled during a first outage, and the reconnect read the account:
-    short 40 BBB, no AAA. Then the socket drops a second time. Nothing has
-    happened at the broker, and what MMR last knew is still: no AAA.
+    """The other reading of the sequence above: "the last known holdings" are
+    what the last COMPLETED read said. The reconnect read the account - short
+    40 BBB, no AAA - and nothing has happened at the broker since, so what
+    MMR last knew is still: no AAA.
 
     The cache that answers for a dead socket - and for a new connection until
     its own read has completed - is only ever added to. It still holds the
     100 AAA of two connections ago, so the long that was read as closed is
     held again: a SELL of AAA is then an exit (ungated) of shares that do not
-    exist, and opens a short."""
+    exist, and opens a short. (Nor is it fed by a connection that has not
+    read yet: see the test of an answer that had reached a row of ours when
+    the read failed.)
+
+    DECISION NEEDED, and not a repair. The human-owned spec asserts the
+    opposite for this sequence (the test above says where), and the code
+    agrees with the spec. A change that turns this test green either turns
+    that invariant red - forgetting in get_positions what a completed read
+    no longer lists does: [position, drop and reconnect, sync completes,
+    drop and reconnect], assert 0.0 == 1.0 - or sits in setup_subscriptions,
+    where the spec's harness does not look, and makes the spec's sentence
+    untrue while its test stays green; the test above is there to notice
+    that one. Which reading holds is the owner's (decision 6 recommends
+    "unknown" before the first sync, which revises both); until property 2
+    has had its four-point revision this stays an xfail, and if the owner
+    keeps the property as it is, this test goes."""
     async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
-        gateway, trader = stack.gateway, stack.trader
-        script_book(gateway)
-        await stack.connect()
-        control(holdings(trader) == {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -40.0},
-                'both positions are known before the first outage')
-
-        gateway.drop()
-        del gateway.positions[(ACCOUNT, AAA.conId)]         # the stop filled while MMR was disconnected
-        await stack.connect()
-        control(holdings(trader) == {(ACCOUNT, 'BBB'): -40.0}, 'the reconnect read the account: the long is gone')
-
-        gateway.drop()                                      # a second outage; nothing happens at the broker
-        assert holdings(trader) == {(ACCOUNT, 'BBB'): -40.0}
+        await a_long_closed_in_one_outage_and_then_a_second_outage(stack)
+        assert holdings(stack.trader) == {(ACCOUNT, 'BBB'): -40.0}
 
 
 # A fetch of ib_async's startup sync, and the request of setup_subscriptions
