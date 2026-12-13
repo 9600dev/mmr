@@ -247,13 +247,13 @@ def server_logs_nothing():
 @pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
 def test_an_option_order_the_server_refuses_reads_in_the_server_s_words_and_no_others_without_json(
         state, side, action, tmp_path, server_logs_nothing):
-    """The same for the text an operator at the prompt reads. The real server words eight of these
-    fourteen refusals on sixteen lines (some 700 to 800 characters: the reason, then the block
-    `trader_exception()` appends); the text views of tests/test_cli_options_dispatch.py were given
-    words on one line, and a command that adds a line of its own under such a block - "Nothing was
-    sent to the broker." - passed them. The text is the line that says which order failed and then
-    the server's words, every line of them: once, or twice when the answer carries them as its
-    exception too (on this path a gate's refusal does). Compared on one line - the console wraps."""
+    """The same for the text an operator at the prompt reads. The real server words most of these
+    refusals on several lines - the reason, then the block `trader_exception()` appends (the test
+    below holds that); the text views of tests/test_cli_options_dispatch.py were given words on one
+    line, and a command that adds a line of its own under such a block - "Nothing was sent to the
+    broker." - passed them. The text is the line that says which order failed and then the server's
+    words, every line of them: once, or twice when the answer carries them as its exception too (on
+    this path a gate's refusal does). Compared on one line - the console wraps."""
     service = _refusing(tmp_path, state)
     args = mmr_cli.build_parser().parse_args(
         ['options', side, 'AUDIT', '-e', '2026-12-18', '-s', '210', '-r', 'P', '-q', '3', '--limit', '0.4'])
@@ -270,6 +270,25 @@ def test_an_option_order_the_server_refuses_reads_in_the_server_s_words_and_no_o
                     ' '.join(f'{failed} {said["words"]} {said["words"]}'.split())), (
         f'{state}: the server said {said["words"]!r} and the operator reads {text!r}')
     assert err.getvalue() == '', f'{state}: the command adds, on the other stream: {err.getvalue()!r}'
+
+
+@pytest.mark.parametrize('method', ['buy_option', 'sell_option'])
+def test_the_server_words_most_of_these_refusals_on_several_lines(method, tmp_path):
+    """The premise of the test above, held: for most of these gate states the words the real server
+    refuses the order in are on several lines (sixteen, when this was written). Were each of them on
+    one line, the test above would read one line twenty-eight times and say nothing of a block."""
+    on_several_lines = []
+    for n, state in enumerate(REFUSED_OUTRIGHT):
+        scratch = tmp_path / f'state-{n}'
+        scratch.mkdir()
+        service = _refusing(scratch, state)
+        getattr(sdk_over(service), method)('AUDIT', '2026-12-18', 210.0, 'P', 3, limit_price=0.4)
+        said, = service.said
+        assert not said['success'] and said['words']
+        if '\n' in said['words'].strip():
+            on_several_lines.append(state)
+    assert 2 * len(on_several_lines) >= len(REFUSED_OUTRIGHT), (
+        f'of {len(REFUSED_OUTRIGHT)} refusals, worded on several lines: {on_several_lines}')
 
 
 # --------------------------------------------------------------------------
