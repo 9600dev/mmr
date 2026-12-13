@@ -35,6 +35,12 @@ shown to be complete by execution, twice over:
     ...") adds no return statement, and only a row that reaches the statement
     as a resume can see it.
 
+Every proposal the table makes is for an order that is NOT the default one -
+a limit, a bracket around it, good till a date - and each row holds every
+request that left for its proposal, as a first attempt or as a resume, to that
+order. With the default spec a retry that had lost its exit legs, or a
+strategy's limit order sent at the market, would be the same request.
+
 Rows that are false today are ``xfail(strict=True)``: BUG-51 (a refusal that
 provably sent nothing is not flagged), BUG-35 (a failed RESUME is filed
 never-sent beside the order the first attempt placed) and BUG-36 (a lost final
@@ -76,7 +82,7 @@ import pytest
 
 from approve_pipeline_fakes import (
     AAPL_CALL, AMD, BHP, BHP_ADR, CATALOGUE, ES_FUTURE, FX, NAN, NVDA, SHOP, Quote, RecordingRpc, backdate,
-    make_sdk, quote_each_listing, sent,
+    execution_specs_for, make_sdk, quote_each_listing, sent,
 )
 from trader.common.reactivex import SuccessFail
 from trader.sdk import MMR
@@ -94,6 +100,8 @@ THREE_DAYS = dt.timedelta(days=3)
 class Ctx:
     sdk: MMR
     rpc: RecordingRpc
+    # proposal id -> the execution spec it was proposed (and so reviewed) with
+    reviewed: dict = dataclasses.field(default_factory=dict)
 
     @property
     def store(self):
@@ -103,15 +111,22 @@ class Ctx:
     def trader(self):
         return self.rpc.trader
 
-    def quantity_proposal(self, instrument=NVDA, side='SELL', quantity=7.0, **kwargs) -> int:
-        proposal_id, _, _ = self.sdk.propose(instrument.symbol, side, quantity=quantity,
-                                             **instrument.hints, **kwargs)
+    def _propose(self, instrument, side, **kwargs) -> int:
+        # Not the default order (at the market, no exit legs, DAY): a limit, a
+        # bracket around it, good till a date. A request that had lost its exit
+        # legs, its limit or its time in force would be the SAME dict as the
+        # default spec; with this one it is another, and `_check` holds every
+        # request of every row - first attempts and resumes - to it.
+        kwargs.setdefault('execution', execution_specs_for(side, Quote().last)[4])
+        proposal_id, _, _ = self.sdk.propose(instrument.symbol, side, **instrument.hints, **kwargs)
+        self.reviewed[proposal_id] = kwargs['execution'].to_dict()
         return proposal_id
 
+    def quantity_proposal(self, instrument=NVDA, side='SELL', quantity=7.0, **kwargs) -> int:
+        return self._propose(instrument, side, quantity=quantity, **kwargs)
+
     def amount_proposal(self, instrument=AAPL_CALL, side='BUY', amount=250_000.0, **kwargs) -> int:
-        proposal_id, _, _ = self.sdk.propose(instrument.symbol, side, amount=amount,
-                                             **instrument.hints, **kwargs)
-        return proposal_id
+        return self._propose(instrument, side, amount=amount, **kwargs)
 
 
 @dataclasses.dataclass
@@ -831,6 +846,15 @@ def _check(name: str, duckdb_path: str, *, leave_out: tuple = ()) -> None:
     if 'success' not in leave_out:
         assert reply.is_success() is expect.success, reply.error
     assert len(requests) == expect.requests, 'placement requests that left the SDK in this attempt'
+    # Whatever the row says about the outcome: every request that left for the
+    # proposal, in this attempt or in an earlier one of the scenario, is for
+    # the order it was reviewed with - its limit, its exit legs, its time in
+    # force. (A row written straight into the store was never proposed; none
+    # of those sends anything.)
+    for request in sent(ctx.rpc):
+        if request['proposal_id'] == attempt.proposal_id:
+            assert request['execution_spec'] == ctx.reviewed.get(attempt.proposal_id), (
+                f'a request left for another order than the one reviewed: {request["execution_spec"]}')
     if 'status' not in leave_out:
         allowed = expect.status if isinstance(expect.status, tuple) else (expect.status,)
         assert (row.status if row else None) in allowed
