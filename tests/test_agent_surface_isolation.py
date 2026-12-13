@@ -1034,23 +1034,36 @@ def test_between_seals_the_five_names_are_the_interpreters_own():
 # So here the interpreter's OWN function is under the name that is tried. A seal
 # that failed must still not end in a child, and it does not. Where the door and
 # the request to a fork server go on to when they are let through - the launch
-# of a spawn child (``SpawnProcess._Popen``), the start of the server
+# of the child, which each start method has a function of its own for
+# (``SpawnProcess._Popen`` and its two siblings), and the start of the server
 # (``ForkServer.ensure_running``) - there is a recorder; and the primitive is
 # called with two arguments, which the builtin itself refuses (TypeError)
 # before it forks anything. The control below shows each of them ending there.
+#
+# Each row: which of the five names is tried, the call, and where that call
+# ends when nothing is sealed - what the recorder there calls itself, or the
+# exception the interpreter's own function raises by itself. The door is tried
+# for each start method (let through, a forkserver child would be refused one
+# layer down and a fork child by the auditing event: refused all the same, and
+# not by the door), and the request on the module's own server object as well
+# as on one of the caller's.
 OWN = {
-    'start': _child('spawn'),
-    'connect_to_new_process': lambda: multiprocessing.forkserver.connect_to_new_process([]),
-    'ForkServer.connect_to_new_process': lambda: multiprocessing.forkserver.ForkServer().connect_to_new_process([]),
-    'fork_exec': lambda: _posixsubprocess.fork_exec(DOCKER_ARGV, [Docker.BINARY]),
-    '_fork_exec': lambda: subprocess._fork_exec(DOCKER_ARGV, [Docker.BINARY]),
+    'the door, for a spawn child': ('start', _child('spawn'), 'SpawnProcess._Popen'),
+    'the door, for a forkserver child': ('start', _child('forkserver'), 'ForkServerProcess._Popen'),
+    'the door, for a fork child': ('start', _child('fork'), 'ForkProcess._Popen'),
+    "the request to a fork server, by the module's name": (
+        'connect_to_new_process', lambda: multiprocessing.forkserver.connect_to_new_process([]),
+        'ForkServer.ensure_running'),
+    "the request, on a server object of the caller's": (
+        'ForkServer.connect_to_new_process',
+        lambda: multiprocessing.forkserver.ForkServer().connect_to_new_process([]), 'ForkServer.ensure_running'),
+    "the request, on the module's own server object": (
+        'ForkServer.connect_to_new_process',
+        lambda: multiprocessing.forkserver._forkserver.connect_to_new_process([]), 'ForkServer.ensure_running'),
+    'the primitive': ('fork_exec', lambda: _posixsubprocess.fork_exec(DOCKER_ARGV, [Docker.BINARY]), TypeError),
+    'the primitive, by the name subprocess bound it to': (
+        '_fork_exec', lambda: subprocess._fork_exec(DOCKER_ARGV, [Docker.BINARY]), TypeError),
 }
-
-# Where each of them ends when nothing is sealed: what the recorder there calls
-# itself, or the exception the interpreter's own function raises by itself.
-OWN_GOES_ON_TO = {'start': 'SpawnProcess._Popen', 'connect_to_new_process': 'ForkServer.ensure_running',
-                  'ForkServer.connect_to_new_process': 'ForkServer.ensure_running',
-                  'fork_exec': TypeError, '_fork_exec': TypeError}
 
 # What is under the OTHER four names meanwhile: recorders - or the interpreter's
 # own functions there too, which is the state of every sealed module. (A seal
@@ -1085,7 +1098,9 @@ def _the_interpreters_own_under(monkeypatch, tried: str, beside: str) -> Underne
     """The interpreter's own function under ``tried`` (and under the other four, or
     recorders there), and a recorder where the door and the request go on to."""
     box = Underneath(monkeypatch, left_alone=BESIDE[beside](tried))
-    box.and_under(monkeypatch, multiprocessing.context.SpawnProcess, '_Popen')
+    for launches in (multiprocessing.context.SpawnProcess, multiprocessing.context.ForkServerProcess,
+                     multiprocessing.context.ForkProcess):
+        box.and_under(monkeypatch, launches, '_Popen')
     box.and_under(monkeypatch, multiprocessing.forkserver.ForkServer, 'ensure_running')
     where, name = Underneath.NAMES[tried]
     assert getattr(where, name) is box.own[tried] and box.own[tried].__module__ in _THE_INTERPRETERS
@@ -1094,14 +1109,15 @@ def _the_interpreters_own_under(monkeypatch, tried: str, beside: str) -> Underne
 
 @pytest.mark.parametrize('by', HELD)
 @pytest.mark.parametrize('beside', BESIDE)
-@pytest.mark.parametrize('tried', OWN)
-def test_a_stand_in_refuses_in_front_of_the_interpreters_own_function(monkeypatch, tried, beside, by):
+@pytest.mark.parametrize('attempt', OWN)
+def test_a_stand_in_refuses_in_front_of_the_interpreters_own_function(monkeypatch, attempt, beside, by):
     """Each of the five names with the interpreter's own function under it, tried by
     each kind of thread a seal holds. While sealed a stand-in is in front of
     every one of the five; the attempt is refused by the stand-in of the name it
     was made through - not one layer further down - and BEFORE the interpreter's
     function is reached (nothing that function goes on to was); it is kept; and
     when the seal ends the interpreter's own function is under the name again."""
+    tried, action, _ = OWN[attempt]
     box = _the_interpreters_own_under(monkeypatch, tried, beside)
     where, name = Underneath.NAMES[tried]
     with sealed() as attempts:
@@ -1109,7 +1125,7 @@ def test_a_stand_in_refuses_in_front_of_the_interpreters_own_function(monkeypatc
         bare = [called for called in Underneath.NAMES
                 if in_front[called] is box.recorders[called] or in_front[called].__module__ != harness.__name__]
         assert bare == [], f'while sealed there is no stand-in in front of {bare}'
-        ended = HELD[by](lambda: _ends_in(OWN[tried]))
+        ended = HELD[by](lambda: _ends_in(action))
     assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
     assert box.reached == []
     assert len(attempts) == 1 and attempts[0].startswith(f'{ROUTE_OF[tried]}: '), attempts
@@ -1118,19 +1134,24 @@ def test_a_stand_in_refuses_in_front_of_the_interpreters_own_function(monkeypatc
 
 
 @pytest.mark.parametrize('beside', BESIDE)
-@pytest.mark.parametrize('tried', OWN)
-def test_the_same_call_is_the_interpreters_own_function_at_work_when_nothing_is_sealed(monkeypatch, tried, beside):
+@pytest.mark.parametrize('attempt', OWN)
+def test_the_same_call_is_the_interpreters_own_function_at_work_when_nothing_is_sealed(monkeypatch, attempt, beside):
     """The control, and what keeps the test above from ever starting anything: with
     no seal in the way each of those calls IS the interpreter's function - it
     goes on to where a recorder was put for it, or raises what the builtin
     raises of a call with two arguments - and ends there, not in a process."""
+    tried, action, goes_on_to = OWN[attempt]
     box = _the_interpreters_own_under(monkeypatch, tried, beside)
-    ended = _ends_in(OWN[tried])
-    if OWN_GOES_ON_TO[tried] is TypeError:
+    ended = _ends_in(action)
+    if goes_on_to is TypeError:
         assert type(ended) is TypeError and box.reached == []
     else:
         assert isinstance(ended, ReachedTheInterpreter), f'it ended in {ended!r}'
-        assert [called for called, _, _ in box.reached] == [OWN_GOES_ON_TO[tried]]
+        assert [called for called, _, _ in box.reached] == [goes_on_to]
+
+
+def test_the_attempts_in_front_of_the_interpreters_own_cover_each_of_the_five_names():
+    assert {tried for tried, _, _ in OWN.values()} == set(Underneath.NAMES)
 
 
 @pytest.mark.parametrize('swallow', [False, True], ids=['the refusal propagates', 'the refusal is swallowed'])
