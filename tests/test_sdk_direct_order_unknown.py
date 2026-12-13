@@ -82,6 +82,9 @@ from agent_surface_harness import (ANSWERS, CANCEL_ALL_ANSWERS, NOT_AN_ANSWER, O
                                    a_receipt_that_never_came, broker_state_unavailable, far_side,
                                    in_words_that_answer, no_role_from_the_shell, nothing_leaves_the_process, run_mmr,
                                    sdk_over, the_answer_to_an_intent)
+from agent_surface_harness import (THE_LINK_BROKE, answer_in_words_that_answer, as_the_order_entry_answers,
+                                   every_exception_class_there_is, in_such_words, raised_on_the_far_side,
+                                   the_link_broke_under_the_order, the_os_error, the_services_own_exception)
 from trader.common.reactivex import SuccessFail
 from trader.messaging import clientserver
 
@@ -665,6 +668,27 @@ _WHAT_THE_OS_SAID_COMES_BACK = {
         far_side('OSError', getattr(errno, name), os.strerror(getattr(errno, name))).of('place_order_simple')),
 }
 
+# Those three put the words into ONE place each. The real service's order entry
+# puts them into two - the answer's words and the exception the answer carries
+# beside them (``as_the_order_entry_answers``) - and a far-side failure whose
+# class the client does not know is handed on as the client's RPCError, which
+# KEEPS the far side's name and arguments beside its own sentence. A
+# ``close_position`` that sent the close again when the answer's EXCEPTION said
+# 'Broken pipe', one that did so when that exception was a ConnectionError, and
+# one that did so when the KEPT arguments said it, passed every test of this
+# file. So, walked with the three, for every errno: what the order entry
+# answers when its placement ends in the service's verdict on the intent, in
+# the operating system's error itself, and in the service's own exception
+# around that; and the service's sentence under the name of a class the client
+# does not know.
+_WHAT_THE_OS_SAID_COMES_BACK.update({
+    f'in an answer of the order entry, handed {what}': (
+        lambda name, ended_in=ended_in: lambda **order: as_the_order_entry_answers(ended_in(name)))
+    for what, ended_in in THE_LINK_BROKE.items()})
+_WHAT_THE_OS_SAID_COMES_BACK['in the words of a far-side failure of a class the client does not know'] = (
+    lambda name: _never_answers(far_side('TraderConnectionException', a_receipt_that_never_came(OS_SAYS[name]))
+                                .of('place_order_simple')))
+
 
 @pytest.mark.parametrize('how', _WHAT_THE_OS_SAID_COMES_BACK)
 @pytest.mark.parametrize('name', sorted(OS_SAYS))
@@ -694,6 +718,83 @@ def test_a_direct_order_is_handed_over_once_whatever_the_operating_system_said(s
     result = run_mmr([side, *_A_DIRECT_ORDER], sdk)
     assert len(rpc.made('place_order_simple')) == 1 and rpc.more_than_reads == ['place_order_simple']
     assert result.returncode == 1 and OS_SAYS[name] in result.flat
+
+
+# What the far side's handler RAISED, sent as the real server sends it - the
+# name of the exception's own class and its arguments. "As the error itself",
+# above, sends the name 'OSError', which the client knows. A socket does not
+# raise OSError: it raises BrokenPipeError, ConnectionResetError,
+# BlockingIOError - names the client does not know - and the service has an
+# exception of its own, which carries the operating system's error as one of
+# seven arguments. What the SDK is handed for those is the client's RPCError:
+# its sentence has the first argument and no more (an errno; 'place_order()'),
+# and what the operating system said is only in the arguments it KEPT.
+_RAISED_ON_THE_FAR_SIDE = {
+    'the error itself, as the class it is': lambda name: raised_on_the_far_side(the_os_error(name)),
+    "the service's own exception around it": lambda name: raised_on_the_far_side(
+        the_services_own_exception(the_os_error(name))),
+}
+
+
+@pytest.mark.parametrize('how', _RAISED_ON_THE_FAR_SIDE)
+@pytest.mark.parametrize('name', sorted(OS_SAYS))
+def test_a_close_is_sent_once_whatever_class_the_far_side_raised_what_the_operating_system_said_as(name, how):
+    """`close X --yes`, its order's handler having raised what the operating system
+    said - as the class it really is, and inside the service's own exception -
+    for every errno. Where the client knows no class by that name the words are
+    in what its RPCError kept, beside a sentence that does not have them: a
+    second attempt that reasons about "the original failure" reads them there.
+    ONE order reached the order entry, nothing else was asked of
+    trader_service, the command failed, and what the client said reached the
+    caller."""
+    lost = _RAISED_ON_THE_FAR_SIDE[how](name).of('place_order_simple')
+    rpc = AccountRpc(BOOK, place_order_simple=_never_answers(lost))
+    result = run_mmr(_THE_SHORT, sdk_over(rpc))
+    assert rpc.orders == [_ITS_ORDER]
+    assert rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 1 and str(lost) in result.flat
+
+
+@pytest.mark.parametrize('how', _RAISED_ON_THE_FAR_SIDE)
+@pytest.mark.parametrize('name', ['EPIPE', 'ECONNRESET', 'EAGAIN', 'EINTR', 'ETIMEDOUT', 'ECONNREFUSED', 'ENETUNREACH'])
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_a_direct_order_is_handed_over_once_whatever_class_the_far_side_raised(side, name, how):
+    """`buy` / `sell` likewise, for the errnos that mean "the link broke" and "try
+    again": handed over ONCE, and the verdict the caller reads is UNKNOWN."""
+    sdk, rpc = _sdk(_never_answers(_RAISED_ON_THE_FAR_SIDE[how](name).of('place_order_simple')))
+    result = run_mmr([side, *_A_DIRECT_ORDER], sdk)
+    assert len(rpc.made('place_order_simple')) == 1 and rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 1 and 'UNKNOWN: direct order intent ' in result.flat
+
+
+def test_what_the_far_side_raised_as_a_class_of_its_own_is_in_what_the_client_kept_and_not_in_its_sentence():
+    """So that the walk above is what it says. A broken pipe raised on the far side
+    as the class it is comes back as the client's RPCError: its sentence is the
+    errno, the NAME it kept is the class's and the ARGUMENTS it kept have what
+    the operating system said. Over every errno the kept names are each class
+    Python has for an operating-system error but the four the client rebuilds
+    by name; and the service's own exception keeps the error whole, as one of
+    its arguments."""
+    lost = raised_on_the_far_side(the_os_error('EPIPE')).of('place_order_simple')
+    assert type(lost) is clientserver.RPCError and str(lost) == f'RPC error (BrokenPipeError): {errno.EPIPE}'
+    assert lost.exc_type == 'BrokenPipeError' and lost.exc_args == (errno.EPIPE, os.strerror(errno.EPIPE))
+    assert OS_SAYS['EPIPE'] not in str(lost) and os.strerror(errno.EPIPE) in lost.exc_args
+
+    made = {name: raised_on_the_far_side(the_os_error(name)).of('place_order_simple') for name in OS_SAYS}
+    kept = {error.exc_type for error in made.values() if type(error) is clientserver.RPCError}
+    assert kept == {'BrokenPipeError', 'ConnectionResetError', 'ConnectionAbortedError', 'ConnectionRefusedError',
+                    'BlockingIOError', 'InterruptedError', 'ChildProcessError', 'ProcessLookupError',
+                    'FileExistsError', 'IsADirectoryError', 'NotADirectoryError'}
+    assert {type(error) for error in made.values()} - {clientserver.RPCError} == {
+        OSError, TimeoutError, FileNotFoundError, PermissionError}
+    assert all(type(error) is not clientserver.RPCError or os.strerror(getattr(errno, name)) == error.exc_args[1]
+               for name, error in made.items())
+
+    own = raised_on_the_far_side(the_services_own_exception(the_os_error('ECONNRESET'))).of('place_order_simple')
+    assert type(own) is clientserver.RPCError and str(own) == 'RPC error (TraderException): place_order()'
+    assert own.exc_type == 'TraderException' and len(own.exc_args) == 7
+    (inner,) = [kept for kept in own.exc_args if isinstance(kept, Exception)]
+    assert type(inner) is ConnectionResetError and str(inner) == OS_SAYS['ECONNRESET']
 
 
 # Words with brackets in them. What the console makes of a bracket depends on
@@ -1357,6 +1458,118 @@ def test_the_sentences_for_a_link_that_broke_are_the_far_sides_own():
     # ... and the three the walked tables name are words a retry is keyed on.
     assert 'Broken pipe' in OS_SAYS['EPIPE'] and 'reset' in OS_SAYS['ECONNRESET']
     assert 'temporarily unavailable' in OS_SAYS['EAGAIN']
+
+
+def _through_the_real_order_entry(ended_in: Exception) -> SuccessFail:
+    """trader_service's OWN order entry - ``TraderServiceApi.place_order_simple``, as
+    it is, behind the real server, handed the request as the real client packed
+    it - over a trader whose placement ends in ``ended_in``: what the real
+    client hands its caller for the short's close."""
+    import reactivex
+    from trader.messaging.trader_service_api import TraderServiceApi
+
+    async def placement(**order):
+        return reactivex.throw(ended_in)                 # what the service's placement hands its order entry
+
+    trader = SimpleNamespace(place_order_simple=placement, require_proposal_approval=False, executioner=None,
+                             routable_contract=lambda contract: contract)
+    sent: list = []
+
+    class Outbound:
+        async def send_multipart(self, frames):
+            sent.append(frames)
+
+    server = clientserver.RPCServer.__new__(clientserver.RPCServer)      # no ZeroMQ context, nothing bound
+    server.instance, server.socket = TraderServiceApi(trader), Outbound()
+
+    def through_the_real_server(request):
+        asyncio.run(server._handle_request(b'the client', request))
+        (_, _, reply), = sent
+        return [reply]
+
+    return _one_call(_Wire(reply=through_the_real_server), 'place_order_simple', SuccessFail[Trade],
+                     contract=Contract(conId=4036812, symbol='BHP', secType='STK', exchange='SMART',
+                                       primaryExchange='ASX', currency='AUD'),
+                     action='BUY', equity_amount=None, quantity=340.0, limit_price=None, market_order=True,
+                     stop_loss_percentage=0.0, debug=False, skip_risk_gate=False)
+
+
+def _as_it_reads(answer: SuccessFail) -> dict:
+    """Everything an answer carries, an exception by its class and what it says."""
+    carried = dict(vars(answer))
+    exception = carried['exception']
+    carried['exception'] = exception if exception is None else (type(exception), exception.args, str(exception))
+    return carried
+
+
+@pytest.mark.parametrize('ended_in', THE_LINK_BROKE)
+@pytest.mark.parametrize('name', ['EPIPE', 'ECONNRESET', 'EAGAIN', 'EINTR', 'ETIMEDOUT', 'ENOENT', 'EBADF'])
+def test_what_the_order_entry_is_said_to_answer_is_what_the_real_order_entry_answers(name, ended_in):
+    """``as_the_order_entry_answers`` builds its answer by a formula. The formula is
+    the service's: its own order entry, run as it is behind the real server
+    over a placement that ends in the same exception, answers the same -
+    field for field: the same verdict, the same words in ``error``, an
+    exception of the same class saying the same beside them, the intent it
+    stamps, and nothing else. The words are in the answer TWICE."""
+    raised = THE_LINK_BROKE[ended_in]
+    by_the_service = _through_the_real_order_entry(raised(name))
+    by_the_formula = as_the_order_entry_answers(raised(name))
+    assert type(by_the_service) is SuccessFail and not by_the_service.is_success()
+    assert _as_it_reads(by_the_service) == _as_it_reads(by_the_formula)
+    assert OS_SAYS[name] in by_the_service.error and OS_SAYS[name] in str(by_the_service.exception)
+    assert by_the_service.client_intent_id == '' and by_the_service.not_submitted is False
+
+
+def test_the_exception_an_answer_of_the_order_entry_carries_is_the_class_that_was_raised_where_the_wire_carries_it():
+    """What "the exception itself" is on the caller's side. A builtin class crosses
+    as itself - the operating system's errors do, each as the class it is, so
+    an answer can carry a ConnectionResetError, a BrokenPipeError, a
+    BlockingIOError, a TimeoutError. A class of the service's own, or of zmq,
+    does not: it arrives as a RuntimeError that says the class's name and its
+    words - where a second attempt can read both."""
+    classes = {type(as_the_order_entry_answers(the_os_error(name)).exception) for name in OS_SAYS}
+    assert {ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ConnectionRefusedError, BlockingIOError,
+            InterruptedError, TimeoutError, PermissionError, FileNotFoundError, OSError} <= classes
+    verdict = as_the_order_entry_answers(the_link_broke_under_the_order(OS_SAYS['EPIPE'])).exception
+    assert type(verdict) is RuntimeError and str(verdict).endswith(f'did not return a receipt: {OS_SAYS["EPIPE"]}')
+    own = as_the_order_entry_answers(the_services_own_exception(the_os_error('EPIPE'))).exception
+    assert type(own) is RuntimeError and str(own).startswith('TraderException: place_order()')
+    assert str(own).endswith(f"inner_exception:\n    <class 'BrokenPipeError'>: {OS_SAYS['EPIPE']}")
+    again = as_the_order_entry_answers(zmq.Again())
+    assert type(again.exception) is RuntimeError and str(again.exception) == f'Again: {os.strerror(errno.EAGAIN)}'
+    assert again.error == os.strerror(errno.EAGAIN)
+
+
+def test_what_the_placement_hands_the_order_entry_when_the_link_broke_is_the_services_own():
+    """``the_link_broke_under_the_order`` and ``the_services_own_exception`` are the
+    service's. Read from its source: a placement whose intent failed is handed
+    on as ``RuntimeError(result.error)``, where the error is the verdict on the
+    intent; an intent the caller did not name is named ``<operation>:<32 hex
+    digits>``; and the executioner makes its own exception for a failed
+    placement with ``trader_exception``, which - called as it is - makes one
+    of the same class, with arguments of the same kinds in the same places."""
+    from trader.common.exceptions import TraderException, trader_exception
+    from trader.trading import executioner
+    from trader.trading.trading_runtime import Trader
+    assert 'return rx.throw(RuntimeError(result.error))' in inspect.getsource(Trader.place_order_simple)
+    assert "intent_id = f'{operation}:{uuid.uuid4().hex}'" in inspect.getsource(Trader._run_order_intent)
+    handed = the_link_broke_under_the_order(OS_SAYS['ECONNRESET'])
+    assert type(handed) is RuntimeError and re.fullmatch(
+        r'UNKNOWN: intent simple:[0-9a-f]{32}: UNKNOWN: broker submission did not return a receipt: '
+        + re.escape(OS_SAYS['ECONNRESET']), str(handed))
+
+    assert ("trader_exception(self.trader, exception_type=TraderException, message='place_order()', inner=ex)"
+            in inspect.getsource(executioner.TradeExecutioner))
+    inner = the_os_error('EPIPE')
+    ours = the_services_own_exception(inner)
+    service = SimpleNamespace(data=object(), client=SimpleNamespace(is_connected=lambda: False),
+                              startup_time=ours.startup_time, last_connect_time=ours.last_connect_time)
+    theirs = trader_exception(service, TraderException, message='place_order()', inner=inner)
+    assert type(ours) is type(theirs) is TraderException
+    assert [type(argument) for argument in ours.args] == [type(argument) for argument in theirs.args]
+    assert ours.args[:6] == theirs.args[:6] and ours.args[5] is inner
+    assert ours.args[6][0] == theirs.args[6][0] == 'trader.common.exceptions.trader_exception'
+    assert str(ours).endswith(f"inner_exception:\n    <class 'BrokenPipeError'>: {OS_SAYS['EPIPE']}")
 
 
 def test_words_that_answer_say_what_their_test_decides_whatever_they_are_made_of():
