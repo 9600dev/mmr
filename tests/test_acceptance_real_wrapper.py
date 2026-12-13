@@ -1223,6 +1223,24 @@ class TestWhatTheVerdictDoesWhenNothingWasDisplaced:
         assert len(gateway.place_requests()) == 1 and gateway.cancel_requests() == []
         assert _working(ib) == [(order_type, float(abs(held)))]
 
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_43)
+    @pytest.mark.asyncio
+    async def test_a_first_stop_the_broker_is_holding_is_not_reported_rejected(self, stack, clock):
+        # BUG-43 where nothing was displaced: 399 "will not be placed at the exchange until 09:30" arrives
+        # before the order's first status, the order is accepted and held, and IB says nothing more inside
+        # the wait. Today the caller is told "IB REJECTED" about a stop that is live at the broker - and a
+        # caller that believes it sends another.
+        trader, ib, gateway = stack(held=137)
+        trader.ACCEPTANCE_TIMEOUT_S = 0.3
+        gateway.on_place = lambda request: clock.at(0.05, lambda: gateway.error(
+            request.orderId, 399, 'Order Message:\nSELL 137 AUDIT NYSE\nWarning: Your order will '
+                                  'not be placed at the exchange until 2026-12-09 09:30:00 US/Eastern'))
+
+        result = await self._place(trader, 'SELL', 137, 'STP', dict(aux_price=8.37))
+
+        assert _working(ib) == [('STP', 137.0)]                 # the broker has it (this part holds today)
+        assert result.is_success(), result.error
+
     @pytest.mark.parametrize('code, text', _REJECTIONS, ids=[str(code) for code, _ in _REJECTIONS])
     @pytest.mark.asyncio
     async def test_through_the_rpc_entry_for_a_position_record_the_rejection_is_the_answer(self, stack, clock, code, text):
