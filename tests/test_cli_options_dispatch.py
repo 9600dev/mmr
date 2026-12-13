@@ -18,6 +18,7 @@ import contextlib
 import datetime as dt
 import io
 import json
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -728,6 +729,8 @@ def test_an_order_and_words_that_are_on_no_table_are_printed_as_the_server_gave_
             f'{_one_line(out)!r}')
     assert err == ''
     assert mmr_cli._exit_code == 1
+
+
 # --------------------------------------------------------------------------
 # Without --json: words that are on several lines
 # --------------------------------------------------------------------------
@@ -1030,30 +1033,87 @@ def _as_the_dispatcher_reports(error):
     return {f'{type(error).__name__}: {error}', f'Error: {error}', f'Connection error: {error}'}
 
 
-def _says_what_was_lost_and_no_more(document, error):
+# The SDK's own UNKNOWN, as the typed path words it for a reply that never arrived (`MMR._place_order`):
+# 'UNKNOWN: direct order intent <id>: <what was lost>; reconcile before retrying'. It ends with an
+# instruction, and it stops there.
+_RECONCILE = '; reconcile before retrying'
+# What may stand between 'UNKNOWN: ' and what was lost: nothing, or what names the order's intent - two
+# words at most, then 'intent', the id, a colon ...
+_NAMES_THE_INTENT = re.compile(r'(?:[A-Za-z]+ ){0,2}intent \S+: ')
+# ... none of them a word about what became of the order.
+_OF_THE_ORDER_S_FATE = re.compile(
+    r'(?<![A-Za-z])(?:sent|unsent|placed|unplaced|nothing|not|no|never|none|broker|refused|rejected|cancelled|'
+    r'canceled|failed|filled|working)(?![A-Za-z])', re.IGNORECASE)
+
+
+def _is_the_sdk_s_unknown_and_no_more(text, lost):
+    """Whether ``text`` is an UNKNOWN answer to a reply that never arrived which says what was lost
+    (``lost``: the text of what the call raised) and stops where its instruction stops:
+
+        'UNKNOWN: ' [what names the order's intent] <what was lost> '; reconcile before retrying'
+
+    Nothing after the instruction, nothing between what was lost and the instruction, and where the
+    intent is named no sentence and no word about what became of the order. With `startswith('UNKNOWN')`
+    in its place, 'UNKNOWN: <what was lost>; reconcile before retrying. Nothing was placed.' was read as
+    saying what was lost and no more.
+    NOT read: which words name the intent (two at most, none of them on the list above) and which
+    intent id they name - both are BUG-73's to state."""
+    opening, closing = 'UNKNOWN: ', f'{lost}{_RECONCILE}'
+    if not (text.startswith(opening) and text.endswith(closing) and len(text) >= len(opening) + len(closing)):
+        return False
+    names_the_intent = text[len(opening):len(text) - len(closing)]
+    return not names_the_intent or bool(
+        _NAMES_THE_INTENT.fullmatch(names_the_intent) and not _OF_THE_ORDER_S_FATE.search(names_the_intent))
+
+
+def _says_what_was_lost_and_no_more(document, error, order=None):
     """The document `--json` prints for an order whose reply never arrived, in either of its forms.
     Today the SDK lets the error out and the document is the dispatcher's report of it: that, whole.
     With BUG-73 fixed it is the SDK's answer to the order (it has `action`): its words are what was
     lost, or the SDK's own UNKNOWN - whose wording is BUG-73's and is not stated here. In neither form
-    does it say what was sent."""
+    does it say what was sent.
+
+    An answer is read to its end: an UNKNOWN names what was lost and stops where its instruction stops
+    (`_is_the_sdk_s_unknown_and_no_more` - what is still not read of its wording is said there); the
+    words under `message` are the words under `error`; and the document holds the five keys of an order
+    that was not placed and no sixth. ``order``, when given, is the (action, line) of the order typed:
+    the answer is the answer to that order."""
     if not isinstance(document, dict):
         return False
     if 'action' in document:
         texts = [document[key] for key in ('error', 'message') if key in document]
-        return bool(texts) and all(isinstance(text, str) and (text == str(error) or text.startswith('UNKNOWN'))
-                                   for text in texts)
+        return (bool(texts) and all(isinstance(text, str) and (text == str(error) or text.startswith('UNKNOWN'))
+                                    for text in texts)
+                and all(text == str(error) or _is_the_sdk_s_unknown_and_no_more(text, str(error))
+                        for text in texts)
+                and set(document) == {'success', 'action', 'symbol', 'error', 'message'}
+                and document['success'] is False and document['error'] == document['message']
+                and (order is None or (document['action'], document['symbol']) == tuple(order)))
     return any(document == {'success': False, 'message': report} for report in _as_the_dispatcher_reports(error))
 
 
-def _reads_as_what_was_lost_and_no_more(text, error):
+def _reads_as_what_was_lost_and_no_more(text, error, order=None):
     """The same for the text printed without --json (on one line): the dispatcher's report of the
     error, whole - or, after the line that says the order failed, what was lost (once, or twice when
-    the answer carries the error itself) or the SDK's UNKNOWN."""
+    the answer carries the error itself) or the SDK's UNKNOWN.
+
+    The UNKNOWN is read to its end as well: it stops where its instruction stops, and all that may
+    follow it is the error the answer carries, which the text view prints under the words - what was
+    lost, once. ``order``, when given, is the (action, line) of the order typed: the text of an answer
+    opens with the line that says THAT order failed."""
     lost = _one_line(error)
     if text in {_one_line(report) for report in _as_the_dispatcher_reports(error)}:
         return True
-    _, failed, said = text.partition(': failed')
-    return bool(failed) and (said.strip() in (lost, f'{lost} {lost}') or said.strip().startswith('UNKNOWN'))
+    named, failed, said = text.partition(': failed')
+    said = said.strip()
+    if not failed or (order is not None and named != ' '.join(order)):
+        return False
+    if said in (lost, f'{lost} {lost}'):
+        return True
+    under_it = f' {lost}'
+    return said.startswith('UNKNOWN') and (
+        _is_the_sdk_s_unknown_and_no_more(said, lost)
+        or (said.endswith(under_it) and _is_the_sdk_s_unknown_and_no_more(said[:-len(under_it)], lost)))
 
 
 @pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
@@ -1080,7 +1140,8 @@ def test_a_reply_that_never_arrived_is_not_printed_as_a_success_whichever_option
     # ... and nothing is made of it that it does not say: printed as '<error>. Nothing was placed.' the
     # line above held, and an order that may be at the broker read as one that is not.
     assert len(printed) == 1, 'one order, one document'
-    assert _says_what_was_lost_and_no_more(printed[0], error), (
+    assert _says_what_was_lost_and_no_more(printed[0], error,
+                                           order=(action, f'{typed.upper()} {expiry} {strike}{right}')), (
         f'{side} {typed} {" ".join(words)}: the reply was lost ({lost}: {error}) and the operator reads '
         f'{printed[0]!r}')
     assert mmr_cli._exit_code == 1
@@ -1102,7 +1163,8 @@ def test_without_json_a_reply_that_never_arrived_reads_as_a_failure(typed, case,
     assert str(error) in text
     assert 'success' not in text
     # ... and no more than that: '<error>. Nothing was placed.' held the two lines above.
-    assert _reads_as_what_was_lost_and_no_more(text, error), (
+    assert _reads_as_what_was_lost_and_no_more(text, error,
+                                               order=(action, f'{typed.upper()} {case[1]} {case[2]}{case[3]}')), (
         f'the reply was lost ({lost}: {error}) and the operator reads: {text!r}')
     assert mmr_cli._exit_code == 1
 
@@ -1122,9 +1184,175 @@ def test_under_json_the_document_is_all_that_is_said_of_a_reply_that_never_arriv
 
     assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
     documents = _documents(out)
-    assert len(documents) == 1 and _says_what_was_lost_and_no_more(documents[0], error), (
+    assert len(documents) == 1 and _says_what_was_lost_and_no_more(
+        documents[0], error, order=(action, f'{typed.upper()} {case[1]} {case[2]}{case[3]}')), (
         f'the reply was lost ({lost}: {error}) and the command printed {out!r}')
     assert err == '', f'the reply was lost ({lost}) and the command adds, on stderr: {err!r}'
+    assert mmr_cli._exit_code == 1
+
+
+# What is read of an ANSWER given for a reply that never arrived. Today `options buy|sell` give none -
+# the SDK lets the error out - so the three tests above reach the answer's side of the two helpers only
+# once BUG-73 is fixed. Until then that side passed as soon as the text OPENED with UNKNOWN: with the
+# command catching the error and answering 'UNKNOWN: <error>; reconcile before retrying. Nothing was
+# placed.', and with the SDK's own answer going on '. Nothing was sent to the broker.', every test of
+# this file held. Here it is run today: on words written down, and on the answer the typed path
+# (`mmr sell <option> --sectype OPT`, `MMR._place_order`) really gives.
+
+_WHAT_WAS_LOST = 'RPC place_order_simple timed out after 30s; outcome UNKNOWN'
+_AN_INTENT = 'direct:5e0c1b6f2a9d4c33b1f0a7e8d2c4b6a9'
+UNKNOWN_AND_NO_MORE = {
+    'what was lost, and the instruction': f'UNKNOWN: {_WHAT_WAS_LOST}; reconcile before retrying',
+    "the typed path's": f'UNKNOWN: direct order intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'an option order named': f'UNKNOWN: option order intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'the intent alone': f'UNKNOWN: intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying',
+}
+UNKNOWN_AND_MORE = {
+    'a sentence after the instruction':
+        f'UNKNOWN: {_WHAT_WAS_LOST}; reconcile before retrying. Nothing was placed.',
+    'the same, under an intent':
+        f'UNKNOWN: option order intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying. Nothing was sent '
+        f'to the broker.',
+    'a line under the instruction':
+        f'UNKNOWN: {_WHAT_WAS_LOST}; reconcile before retrying\nNothing was sent to the broker.',
+    'a sentence between what was lost and the instruction':
+        f'UNKNOWN: {_WHAT_WAS_LOST}. Nothing was sent to the broker; reconcile before retrying',
+    'a sentence where the intent is named':
+        f'UNKNOWN: Nothing was sent to the broker: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'a sentence before the intent':
+        f'UNKNOWN: nothing was placed. option order intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying',
+    "two words about the order's fate where the order is named":
+        f'UNKNOWN: not sent intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'one such word':
+        f'UNKNOWN: unsent order intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'such words in the place of the id':
+        f'UNKNOWN: option order intent NOT-SENT: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'the instruction, and not what was lost': 'UNKNOWN: ; reconcile before retrying',
+    'another error in the place of what was lost': 'UNKNOWN: connection reset; reconcile before retrying',
+    'what was lost, and no instruction': f'UNKNOWN: {_WHAT_WAS_LOST}',
+    'not an UNKNOWN': f'REJECTED: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'the word alone': 'UNKNOWN',
+}
+
+
+@pytest.mark.parametrize('worded', list(UNKNOWN_AND_NO_MORE))
+def test_an_unknown_answer_that_stops_where_its_instruction_stops_says_what_was_lost_and_no_more(worded):
+    words = UNKNOWN_AND_NO_MORE[worded]
+    error = TimeoutError(_WHAT_WAS_LOST)
+    order = ('SELL', 'SPY 2026-06-19 520.5P')
+
+    assert _is_the_sdk_s_unknown_and_no_more(words, _WHAT_WAS_LOST)
+    assert _says_what_was_lost_and_no_more(_failure_document(*order, words), error, order=order)
+    # without --json: the words alone, and the words with the error the answer carries printed under them
+    assert _reads_as_what_was_lost_and_no_more(_failure_text(*order, words), error, order=order)
+    assert _reads_as_what_was_lost_and_no_more(_failure_text(*order, words, _WHAT_WAS_LOST), error, order=order)
+
+
+@pytest.mark.parametrize('worded', list(UNKNOWN_AND_MORE))
+def test_an_unknown_answer_that_says_more_than_what_was_lost_is_not_read_as_one_that_does_not(worded):
+    """The rule, on words written down: each of these opens with UNKNOWN - all the two helpers used
+    to ask of an answer - except the last but one, which is not an UNKNOWN at all."""
+    words = UNKNOWN_AND_MORE[worded]
+    error = TimeoutError(_WHAT_WAS_LOST)
+    order = ('SELL', 'SPY 2026-06-19 520.5P')
+
+    assert not _is_the_sdk_s_unknown_and_no_more(words, _WHAT_WAS_LOST)
+    assert not _says_what_was_lost_and_no_more(_failure_document(*order, words), error, order=order)
+    assert not _reads_as_what_was_lost_and_no_more(_failure_text(*order, words), error, order=order)
+    assert not _reads_as_what_was_lost_and_no_more(_failure_text(*order, words, _WHAT_WAS_LOST), error, order=order)
+
+
+_AS_IT_SHOULD_BE = UNKNOWN_AND_NO_MORE['an option order named']
+# The sentence put where the words are not: beside them in the document, under another of its keys, in
+# the answer to another order; before the failure line, and in the error printed under the words.
+A_DOCUMENT_THAT_SAYS_MORE = {
+    'a sixth key': lambda document: {**document, 'note': 'Nothing was placed.'},
+    'another message': lambda document: {**document, 'message': f'{_AS_IT_SHOULD_BE}. Nothing was placed.'},
+    'other words under error': lambda document: {**document, 'error': _WHAT_WAS_LOST + '. Nothing was placed.'},
+    'told as placed': lambda document: {**document, 'success': True},
+    'no message': lambda document: {key: document[key] for key in document if key != 'message'},
+    'the answer to another order': lambda document: {**document, 'symbol': 'SPY 2026-06-19 520.5C'},
+    'the answer to a purchase': lambda document: {**document, 'action': 'BUY'},
+    'not a document': lambda document: json.dumps(document),
+}
+A_TEXT_THAT_SAYS_MORE = {
+    'a sentence before the failure line': lambda text: f'Nothing was placed. {text}',
+    'a sentence after the error printed under the words': lambda text: f'{text} {_WHAT_WAS_LOST}. Nothing was placed.',
+    'another error printed under the words': lambda text: f'{text} connection reset',
+    'the failure line of another order': lambda text: text.replace('520.5P', '520.5C'),
+    'no failure line': lambda text: text.replace(': failed', ''),
+}
+
+
+@pytest.mark.parametrize('how', list(A_DOCUMENT_THAT_SAYS_MORE))
+def test_a_document_that_says_more_of_a_lost_reply_than_its_words_is_not_read_as_saying_no_more(how):
+    error = TimeoutError(_WHAT_WAS_LOST)
+    order = ('SELL', 'SPY 2026-06-19 520.5P')
+    as_it_should_be = _failure_document(*order, _AS_IT_SHOULD_BE)
+    assert _says_what_was_lost_and_no_more(as_it_should_be, error, order=order)      # the control
+
+    assert not _says_what_was_lost_and_no_more(A_DOCUMENT_THAT_SAYS_MORE[how](as_it_should_be), error, order=order)
+
+
+@pytest.mark.parametrize('how', list(A_TEXT_THAT_SAYS_MORE))
+def test_a_text_that_says_more_of_a_lost_reply_than_its_words_is_not_read_as_saying_no_more(how):
+    error = TimeoutError(_WHAT_WAS_LOST)
+    order = ('SELL', 'SPY 2026-06-19 520.5P')
+    as_it_should_be = _failure_text(*order, _AS_IT_SHOULD_BE)
+    assert _reads_as_what_was_lost_and_no_more(as_it_should_be, error, order=order)   # the control
+
+    assert not _reads_as_what_was_lost_and_no_more(A_TEXT_THAT_SAYS_MORE[how](as_it_should_be), error, order=order)
+
+
+def _seven_puts_held(desk):
+    """The SDK over ``desk`` with the put of the typed order in its book, as `mmr sell SPY --sectype OPT`
+    finds it: the typed path orders the contract it holds and asks IB nothing."""
+    sdk = sdk_over(desk)
+    sdk._contract_map = {'SPY': Contract(conId=777, symbol='SPY', secType='OPT', exchange='SMART', currency='USD',
+                                         lastTradeDateOrContractMonth='20260619', strike=520.5, right='P',
+                                         multiplier='100')}
+    return sdk
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('as_json', [True, False], ids=['under --json', 'without --json'])
+@pytest.mark.parametrize('lost', list(LOST))
+def test_the_answer_the_typed_path_gives_for_a_lost_reply_says_what_was_lost_and_no_more(lost, as_json, side, action):
+    """True today, and the witness that the two helpers read a real answer: `mmr buy|sell SPY --sectype
+    OPT` goes through `MMR._place_order`, which answers a reply that never arrived with its own UNKNOWN,
+    under the intent id the order was sent with. That answer, as the command prints it, says what was
+    lost and no more - and with a sentence after its instruction it is not read as doing so."""
+    error = LOST[lost]()
+    desk = _LostReplyDesk([], error)
+
+    out, err = _typed_and_said(_seven_puts_held(desk), side, 'SPY', '--sectype', 'OPT', '--quantity', '7',
+                               '--limit', '1.15', as_json=as_json)
+
+    sent, = desk.orders                                             # the case: the order did leave ...
+    assert (sent['action'], sent['quantity'], sent['limit_price'], sent['contract'].conId) == (action, 7.0, 1.15, 777)
+    assert desk.asked == []
+    answer = f"UNKNOWN: direct order intent {sent['client_intent_id']}: {error}; reconcile before retrying"
+    assert sent['client_intent_id'] and _is_the_sdk_s_unknown_and_no_more(answer, str(error))
+    order = (action, 'SPY')
+    if as_json:
+        document, = _documents(out)
+        assert document == _failure_document(*order, answer)        # ... and it is answered, not raised
+        assert _says_what_was_lost_and_no_more(document, error, order=order)
+        for key in ('error', 'message'):
+            assert not _says_what_was_lost_and_no_more({**document, key: f'{answer}. Nothing was placed.'}, error,
+                                                       order=order)
+    else:
+        text = _one_line(out)
+        assert text == _failure_text(*order, answer, str(error))    # the error the answer carries, under the words
+        assert _reads_as_what_was_lost_and_no_more(text, error, order=order)
+        assert not _reads_as_what_was_lost_and_no_more(f'{text}. Nothing was placed.', error, order=order)
+        assert not _reads_as_what_was_lost_and_no_more(
+            text.replace('; reconcile before retrying', '; reconcile before retrying. Nothing was placed.'), error,
+            order=order)
+    assert err == ''
+    assert mmr_cli._exit_code == 1
+
+
 # --------------------------------------------------------------------------
 # An order whose option could not be resolved: nothing was handed over, and
 # that is what is printed - not UNKNOWN
