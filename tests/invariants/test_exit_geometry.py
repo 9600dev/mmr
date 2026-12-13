@@ -45,6 +45,11 @@ S17-S19).
 
 The server judges a MARKET entry's legs against nothing, although it fetches
 the price moments later: BUG-44, stated at the end as a strict xfail.
+
+When ONE of the server's reads of the position fails and the next one answers,
+an order that crosses the position goes out whole as an exit - its opening
+half unjudged, its legs dropped, no gate: NEW-WP-06-1, stated beside the
+position that cannot be read, as a strict xfail on the cells that fail today.
 """
 import asyncio
 import itertools
@@ -1234,6 +1239,83 @@ async def test_for_a_stock_too_nothing_is_sent_for_a_leg_that_fires_when_the_pos
         assert broker.sent == [] and broker.cancels == []
         row = stack.journal('fires')
         assert row['status'] == 'REJECTED' and row['orders'] == [] and wrong.not_submitted is True
+    finally:
+        stack.close()
+
+
+# ---- ... and a position it cannot read ONCE --------------------------------------------
+#
+# The server asks for the position several times while it places one order: to split an
+# order that crosses the position, to classify what is left of it, to value it. Above, every
+# one of those reads fails. Here exactly one does - it raises once and answers a moment
+# later - under the order of `test_an_order_that_crosses_the_position_closes_it_and_opens_
+# nothing_with_a_leg_that_fires`: SELL 137 with 100 held, and a stop that fires the moment a
+# NEW short fills. Whichever read it is, the 37 that would open a short are an opening entry
+# whose leg fires on arrival: at most the 100 that close the long go out, and no leg.
+#
+# NEW-WP-06-1, found 2026-12-13 while this section was written. The splitter fails closed on
+# a position it cannot read ("the whole quantity is opening"), but only its `is_flip` is
+# used: what is not split is classified AGAIN, by a second read of its own. When the
+# splitter's read fails and that one answers, the order is "not a flip" and "an exit" - all
+# 137 of it. One order goes out, stamped exit-class, its legs dropped: the 37 were never
+# judged and met no gate. With `require_proposal_approval` on, the RPC layer reads first and
+# the same happens one read later: 37 shares open with no approved proposal, which is the
+# residual of 2026-07-27 again. (A plain crossing order, with no legs, goes out whole the
+# same way: that half of the finding belongs to the gate specs, which leave "an order whose
+# position cannot be read" outside on purpose.)
+
+NEW_WP_06_1 = ('NEW-WP-06-1: when the read that splits a position-crossing order fails and the next read answers, '
+               'the order goes out WHOLE as an exit - its opening half is never judged and meets no gate')
+
+
+def _one_read_of_the_position_fails(stack, which):
+    """From now on the ``which``-th read of the broker's positions raises; every other one answers."""
+    answers = stack.trader.get_positions
+    reads = {'made': 0, 'failed': []}
+
+    def unreadable_once():
+        reads['made'] += 1
+        if reads['made'] == which:
+            reads['failed'].append(which)
+            raise ConnectionError('positions unreadable, once')
+        return answers()
+
+    stack.trader.get_positions = unreadable_once
+    return reads
+
+
+def _crossing_orders_with_one_failed_read():
+    for approval_required in (False, True):
+        # the read that splits the order: the first - or the second, when the RPC layer has
+        # already read the position once to tell how much of the order needs a proposal
+        splits = 2 if approval_required else 1
+        for case, held, side, spec in _FIRES_ON_ARRIVAL_ACROSS_THE_POSITION:
+            for which in (1, 2, 3, 4):
+                yield pytest.param(
+                    approval_required, held, side, spec, which,
+                    id=f"{'approval-required-' if approval_required else ''}{case}-read-{which}-fails",
+                    marks=[pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_06_1)]
+                    if which == splits else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('approval_required, held, side, spec, which', list(_crossing_orders_with_one_failed_read()))
+async def test_one_failed_read_of_the_position_does_not_let_the_opening_half_of_a_crossing_order_out(
+        tmp_path, approval_required, held, side, spec, which):
+    """Stated on what reaches the broker, so that it holds however the reads are put right -
+    the whole order refused, or its reduction alone placed: never more than the position, and
+    never a leg. Each of the first four reads in turn, with and without the proposal
+    requirement (which adds a read); the cells that fail today carry NEW-WP-06-1."""
+    stack = staged_stack(tmp_path, held=held, gate=True)
+    broker = stack.broker
+    try:
+        stack.trader.require_proposal_approval = approval_required
+        reads = _one_read_of_the_position_fails(stack, which)
+        await stack.api.place_expressive_order(
+            audit(), side, 137, dict(spec), algo_name=OWNER, client_intent_id='crossing')
+        assert reads['failed'] == [which]                                   # the read was made, and failed once
+        assert sum(s.quantity for s in broker.sent) <= abs(held)
+        assert all((s.action, s.parent_id) == (side, 0) for s in broker.sent)
     finally:
         stack.close()
 
