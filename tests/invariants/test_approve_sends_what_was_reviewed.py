@@ -30,7 +30,8 @@ Three statements are FALSE today and are pinned ``xfail(strict=True)``:
 approval trades ``metadata['con_id']`` instead of the reviewed symbol
 (BUG-07), the review block omits fields the order is built from (BUG-07), and
 a retry is rebuilt from metadata that may have changed since the first attempt
-(found while writing this file; not yet in the register). A fourth was
+(NEW-WP-09-1: found while writing this file, not in the gap register; what
+each key does on its own is section 7). A fourth was
 repaired on 2026-12-11 and has held since: approval read
 ``metadata['submission_quantity']`` ahead of the reviewed quantity (BUG-06;
 section 2). The counterexamples are pinned as explicit examples.
@@ -606,7 +607,7 @@ def test_a_retry_after_a_lost_reply_sends_the_order_that_was_first_sent(
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    'UNREGISTERED - found by WP-09, not in the gap register (the root of BUG-06 / BUG-07, on the '
+    'NEW-WP-09-1: found by WP-09, not in the gap register (the root of BUG-06 / BUG-07, on the '
     'resume path): a RETRY is rebuilt from the metadata blob, which any writer may change while the '
     'row is APPROVED. A merged client_intent_id makes the retry a NEW intent and the trader places '
     'a SECOND order; a merged strategy / submission_quantity / con_id makes it a different payload, '
@@ -898,8 +899,8 @@ def test_a_resume_sends_the_order_that_was_reviewed(
     than the first, which a trader that had placed the first one refuses, and
     the refusal is filed "never sent" beside the live order.
 
-    (A note is a key approval does not read. What a key it DOES read changes
-    about a retry is the last property of section 5.)
+    (A note is a key approval does not read. A key it DOES read, merged
+    between the attempts, changes the retry today: NEW-WP-09-1, section 7.)
     """
     market, side, spec = priced_order
     metadata, owner, own_intent = _as_written_by(writer, instrument)
@@ -965,3 +966,114 @@ def test_a_resume_sends_the_order_that_was_reviewed(
     else:
         assert resumed.is_success(), resumed.error
         assert row.status == 'EXECUTED' and row.order_ids == [order['order_id']], where
+
+
+# --------------------------------------------------------------------------
+# 7. A retry and the metadata, key by key (NEW-WP-09-1)
+# --------------------------------------------------------------------------
+#
+# The property of section 5 that is pinned ``xfail`` draws its merges and is
+# stopped by the first explicit example; what each key does on its own is
+# stated here, one case per key and per fate of the first attempt, so that
+# each is known to fail today and a repair of one is seen as that one passing.
+
+_AN_AMBIGUOUS_FIRST_ATTEMPT = ['the reply is lost after the trader placed', 'the request never arrives']
+
+
+def _retry_after_a_merge(store_path, instrument, merged: dict, lost: str):
+    """BUY 40 of ``instrument``; the first attempt gets no answer; ``merged``
+    is merged into the metadata of the APPROVED row; the approval is resumed."""
+    rpc = RecordingRpc()
+    sdk = make_sdk(store_path, rpc)
+    proposal_id, _, _ = sdk.propose(instrument.symbol, 'BUY', quantity=40.0, **instrument.hints)
+    if lost == 'the reply is lost after the trader placed':
+        rpc.lose_replies.append(TimeoutError('no reply within the RPC timeout'))
+    else:
+        rpc.faults['place_expressive_order'] = TimeoutError('no reply within the RPC timeout')
+    first_reply = sdk.approve(proposal_id)
+    rpc.faults.clear()
+    assert not first_reply.is_success() and not first_reply.not_submitted
+    assert len(rpc.trader.orders_for(proposal_id)) == (1 if lost == 'the reply is lost after the trader placed' else 0)
+
+    sdk._proposal_store().update_metadata(proposal_id, copy.deepcopy(merged))
+    retry_reply = sdk.approve(proposal_id, resume=True)
+    return rpc, proposal_id, retry_reply, sdk._proposal_store().get(proposal_id)
+
+
+def _the_retry_is_the_first_request_again(rpc, proposal_id, retry_reply, row) -> None:
+    orders = rpc.trader.orders_for(proposal_id)
+    assert len(orders) <= 1, f'{len(orders)} orders were placed for one proposal'
+    first, *retries = sent(rpc)
+    for retry in retries:
+        for name in ('action', 'quantity', 'execution_spec', 'algo_name', 'client_intent_id'):
+            assert retry[name] == first[name], (
+                f'the retry differs from the first request in its {name}: {retry[name]!r} against {first[name]!r}')
+        assert retry['contract'].conId == first['contract'].conId, 'the retry is for another instrument'
+    assert retry_reply.not_submitted is False, 'the retry of an ambiguous submission is not "never sent"'
+    assert not (row.status in ('FAILED', 'REJECTED', 'EXPIRED') and not row.order_ids), (
+        f'{row.status} with no order ids after a first attempt that may have placed the order')
+
+
+# name -> (the listing that was reviewed, what is merged while the row is APPROVED)
+_KEYS_APPROVAL_READS = {
+    'an intent id': (BHP, {'client_intent_id': 'orb_bhp:open:other'}),
+    'an owner label': (BHP, {'strategy': 'someone_else'}),
+    'a quantity to submit': (BHP, {'submission_quantity': 99.0}),
+    'the conId of another listing of the same type, venue and currency': (AMD, {'con_id': NVDA.con_id}),
+}
+_KEYS_APPROVAL_DOES_NOT_READ = {
+    'a note and a batch number': (BHP, {'note': 'looked at it again', 'batch': 3}),
+    "a risk level and a bar's time": (SHOP, {'risk_level': 0.5, 'bar_ts': '2026-12-08T15:31:00+00:00'}),
+    'the other spelling of the conId key, once the listing is pinned': (AMD, {'conId': NVDA.con_id}),
+}
+
+
+@pytest.mark.parametrize('lost', _AN_AMBIGUOUS_FIRST_ATTEMPT)
+@pytest.mark.parametrize('what', list(_KEYS_APPROVAL_DOES_NOT_READ))
+def test_a_key_approval_does_not_read_changes_nothing_about_a_retry(store_path, what, lost):
+    """The control of the cases below, true today: metadata approval does not
+    read - a note, a batch number, the executor's own bookkeeping, and
+    ``conId`` once ``con_id`` has pinned the listing - can be merged between
+    the attempts, and the retry is the first request again."""
+    instrument, merged = _KEYS_APPROVAL_DOES_NOT_READ[what]
+    rpc, proposal_id, retry_reply, row = _retry_after_a_merge(store_path, instrument, merged, lost)
+
+    _the_retry_is_the_first_request_again(rpc, proposal_id, retry_reply, row)
+    assert len(sent(rpc)) == 2 and len(rpc.trader.orders_for(proposal_id)) == 1
+    assert sent(rpc)[1]['contract'].conId == instrument.con_id
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'NEW-WP-09-1: a RETRY of an approval is rebuilt from the metadata blob, which any writer may change '
+    'while the row is APPROVED - and the payload approve persists for the retry (submission_quantity, '
+    'con_id) is kept in that same blob. A merged client_intent_id makes the retry a NEW intent: a SECOND '
+    'order beside the first, or the only order under an id nobody journalled. A merged strategy, '
+    'submission_quantity or con_id makes it another payload: refused by a trader that placed the first '
+    'request and filed FAILED / never sent beside that order, or placed as an order that was never '
+    'reviewed (sdk.py::MMR.approve)'))
+@pytest.mark.parametrize('lost', _AN_AMBIGUOUS_FIRST_ATTEMPT)
+@pytest.mark.parametrize('what', list(_KEYS_APPROVAL_READS))
+def test_no_single_key_merged_while_the_row_is_approved_changes_the_retry(store_path, what, lost):
+    """For EACH key approval reads from the metadata and BOTH ways a first
+    attempt can be ambiguous: merged while the row is APPROVED, it leaves the
+    retry the request that was first sent - the same intent id, owner label,
+    quantity and instrument - with at most one order at the broker and
+    nothing filed "never sent".
+
+    What happens instead today (BUY 40; the reply lost / the request lost):
+
+      client_intent_id      a second BUY 40 under the new id, the row EXECUTED
+                            with only that order's id / one order, under an id
+                            the first attempt never used
+      strategy              "intent ID reused with a different account or
+                            payload" -> FAILED, flagged never sent, beside the
+                            first order / the order carries the other owner
+      submission_quantity   the same refusal, FAILED / never sent beside the
+                            order / BUY 99 is placed
+      con_id                the same refusal beside the AMD order / BUY 40 NVDA
+                            is placed for a proposal reviewed as AMD
+    """
+    instrument, merged = _KEYS_APPROVAL_READS[what]
+    rpc, proposal_id, retry_reply, row = _retry_after_a_merge(store_path, instrument, merged, lost)
+
+    _the_retry_is_the_first_request_again(rpc, proposal_id, retry_reply, row)
