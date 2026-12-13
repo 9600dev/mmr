@@ -55,14 +55,14 @@ import pytest
 import zmq
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from ib_async import Contract
+from ib_async import Contract, Trade
 from rich.errors import MarkupError
 
-from agent_surface_harness import (ANSWERS, OS_SAYS, REBUILT_BY_NAME, TRADER_READS, UNANSWERED,  # noqa: F401
-                                   AccountRpc, Holding, RecordingRpc, SentOrder, Unanswered, WordsThatAnswer,
-                                   a_receipt_that_never_came, broker_state_unavailable, far_side,
-                                   in_words_that_answer, no_role_from_the_shell, nothing_leaves_the_process, run_mmr,
-                                   sdk_over, the_answer_to_an_intent)
+from agent_surface_harness import (ANSWERS, NOT_AN_ANSWER, OS_SAYS, REBUILT_BY_NAME, TRADER_READS,  # noqa: F401
+                                   UNANSWERED, AccountRpc, Holding, RecordingRpc, Replied, SentOrder, Unanswered,
+                                   WordsThatAnswer, _one_call, _Wire, a_receipt_that_never_came,
+                                   broker_state_unavailable, far_side, in_words_that_answer, no_role_from_the_shell,
+                                   nothing_leaves_the_process, run_mmr, sdk_over, the_answer_to_an_intent)
 from trader.common.reactivex import SuccessFail
 from trader.messaging import clientserver
 
@@ -831,6 +831,142 @@ def test_whatever_its_words_answer_a_direct_order_whose_rpc_raises_is_unknown_af
     assert result.client_intent_id == sent.kwargs['client_intent_id'] and result.not_submitted is False
 
 
+# --------------------------------------------------------------------------- a call that comes back with no answer
+
+# The third way an order's RPC ends (the harness: "a call that comes back with
+# no answer"): it RETURNS, and what it returns is not an answer - the real
+# client hands on unread whatever is not a list: None when the handler returned
+# nothing, a mapping, a word, a number. The reply came back, so the request was
+# received and the order may be working. A ``close_position`` that sent the
+# close again ``if result is None`` passed every test of this file, where a
+# call either raised or was answered with a SuccessFail.
+#
+# What the SDK DOES with such a reply today is the finding below (NEW-WP-29-3):
+# it reads it as an answer and fails on the first attribute it asks for. What is
+# stated first holds today and has to go on holding whatever is done about
+# that: one order went to the order entry, nothing else was asked for, the
+# command failed and did not say "submitted".
+
+NEW_WP_29_3 = pytest.mark.xfail(strict=True, reason=(
+    "NEW-WP-29-3: MMR._place_order takes whatever the RPC client hands back for an answer - a direct order that "
+    "comes back with no answer object (None when the handler returned nothing, a mapping, a word) raises "
+    "AttributeError after the order was handed over, outside the try that makes an UNKNOWN of an exception, so the "
+    "intent id - the only handle to find the order by - never reaches the caller"))
+
+_CAME_BACK = pytest.mark.parametrize('came_back', NOT_AN_ANSWER, ids=lambda came_back: came_back.how)
+
+# Whatever a reply can carry as its result (no "[" in its words or bytes: the
+# console is the section above's business). What the caller is handed for it is
+# the real client's doing: unread, an answer made of a list's items (which reads
+# as a failure), or its TypeError.
+_CARRIED = st.recursive(
+    st.one_of(st.none(), st.booleans(), st.integers(min_value=-2 ** 63, max_value=2 ** 63 - 1),
+              st.floats(allow_nan=False, allow_infinity=False), _WORDS,
+              st.binary(max_size=8).filter(lambda carried: b'[' not in carried)),
+    lambda inner: st.one_of(st.lists(inner, max_size=7), st.dictionaries(_WORDS, inner, max_size=3)),
+    max_leaves=6)
+
+
+@_CAME_BACK
+@pytest.mark.parametrize('named', CLOSES)
+def test_a_close_that_comes_back_with_no_answer_object_is_sent_once(named, came_back):
+    """`close X --yes`, for each way the command names a position and each thing the
+    real client hands on unread: ONE order reached the order entry - the
+    position's own, the reducing side, the size asked - nothing else was asked
+    of trader_service, the command failed, and it did not say "submitted"."""
+    argv, closing_order = CLOSES[named]
+    rpc = AccountRpc(BOOK, place_order_simple=came_back.to('place_order_simple'))
+    result = run_mmr(argv, sdk_over(rpc))
+    assert rpc.orders == [closing_order]
+    assert rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 1 and 'submitted' not in result.flat
+
+
+@_CAME_BACK
+def test_closing_everything_sends_a_close_that_comes_back_with_no_answer_object_once(came_back):
+    """`close-all-positions --yes` on the same book, the short in Sydney coming back
+    with something that is not an answer: its close went out once, no position
+    was sent a second order, the cancel-all was asked for once, and the command
+    failed - with one BHP reported as submitted, the listing in New York that
+    was closed before it, and not two. (For every book and every mix it is the
+    spec's, statement 4.)"""
+    rpc = AccountRpc(BOOK, place_order_simple=lambda **order: (
+        came_back.of('place_order_simple') if int(order['contract'].conId) == 4036812 else SuccessFail.success()))
+    result = run_mmr(['close-all-positions', '--yes'], sdk_over(rpc))
+    assert rpc.orders.count(_ITS_ORDER) == 1 and len(set(rpc.orders)) == len(rpc.orders)
+    assert set(rpc.orders) <= set(EVERY_CLOSE)
+    assert rpc.more_than_reads == ['cancel_all'] + ['place_order_simple'] * len(rpc.orders)
+    assert result.returncode == 1 and result.flat.count('Close BHP: submitted') == 1
+
+
+@settings(max_examples=150, deadline=None)
+@given(size=_held, short=st.booleans(), carried=_CARRIED)
+def test_whatever_a_reply_carries_the_sdk_makes_one_attempt_at_a_close(size, short, carried):
+    """``MMR.close_position`` itself, for a long or a short of any size and WHATEVER
+    the reply carries as its result: ONE attempt, on the reducing side, for the
+    size held, nothing through any other entry, and never a success. (Today a
+    reply that is not an answer ends in AttributeError; an SDK that answered
+    UNKNOWN for it satisfies this as well.)"""
+    held = -size if short else size
+    rpc = AccountRpc([Holding('BHP', 4036812, held, currency='AUD', exchange='ASX', primary='ASX', price=41.6)],
+                     place_order_simple=Replied('drawn', carried).to('place_order_simple'))
+    try:
+        outcome = sdk_over(rpc).close_position('BHP', con_id=4036812)
+    except Exception as raised:
+        outcome = raised
+    assert rpc.orders == [SentOrder(4036812, 'BHP', 'SELL' if held > 0 else 'BUY', abs(held), True, None)]
+    assert rpc.more_than_reads == ['place_order_simple']
+    assert isinstance(outcome, Exception) or not outcome.is_success()
+
+
+@_CAME_BACK
+@pytest.mark.parametrize('json_mode', [False, True], ids=['text', 'json'])
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_a_direct_order_that_comes_back_with_no_answer_object_is_handed_over_once(side, json_mode, came_back):
+    """`buy` / `sell`: the order was handed to the order entry ONCE, nothing else
+    was asked for, and the command failed."""
+    sdk, rpc = _sdk(came_back.to('place_order_simple'))
+    result = run_mmr((['--json'] if json_mode else []) + [side, *_A_DIRECT_ORDER], sdk)
+    assert len(rpc.made('place_order_simple')) == 1 and rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 1
+
+
+@settings(max_examples=150, deadline=None)
+@given(side=st.sampled_from(['buy', 'sell']), carried=_CARRIED,
+       size=st.one_of(st.fixed_dictionaries({'quantity': st.floats(min_value=0.01, max_value=1e6)}),
+                      st.fixed_dictionaries({'amount': st.floats(min_value=1.0, max_value=1e7)})))
+def test_whatever_a_reply_carries_the_sdk_makes_one_attempt_at_a_direct_order(side, carried, size):
+    """``MMR.buy`` / ``MMR.sell``, whatever the reply carries as its result: ONE
+    attempt, and never a success."""
+    sdk, rpc = _sdk(Replied('drawn', carried).to('place_order_simple'))
+    try:
+        outcome = getattr(sdk, side)('BHP', limit_price=41.5, **size)
+    except Exception as raised:
+        outcome = raised
+    assert len(rpc.made('place_order_simple')) == 1, 'the order was handed over a second time'
+    assert isinstance(outcome, Exception) or not outcome.is_success()
+
+
+@NEW_WP_29_3
+@pytest.mark.parametrize('came_back', [NOT_AN_ANSWER[0], NOT_AN_ANSWER[2], NOT_AN_ANSWER[3]],
+                         ids=lambda came_back: came_back.how)
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_an_order_that_comes_back_with_no_answer_object_is_unknown_and_names_its_intent(side, came_back):
+    """The first line of this file: a direct order whose placement RPC does not
+    answer is UNKNOWN. A reply that carries no answer has not answered: the
+    request was received, the order may be working, and the intent id is the
+    only handle the caller has to find it. The SDK answers UNKNOWN, names the
+    intent that was sent and hands it back - as it does when the call raises."""
+    sdk, rpc = _sdk(came_back.to('place_order_simple'))
+    result = getattr(sdk, side)('BHP', quantity=300, limit_price=41.5, exchange='ASX', currency='AUD')
+    (sent,) = rpc.made('place_order_simple')
+    intent = sent.kwargs['client_intent_id']
+    assert not result.is_success() and result.error.startswith('UNKNOWN')
+    assert intent in result.error and 'reconcile before retrying' in result.error
+    assert result.client_intent_id == intent and result.not_submitted is False
+    assert not _says_nothing_was_sent(result.error)
+
+
 # --------------------------------------------------------------------------- UNANSWERED is the client's own
 
 def _raises_of(function) -> list:
@@ -1052,3 +1188,78 @@ def test_an_ending_in_words_that_answer_is_the_clients_own_exception_saying_the_
         put_into.append(type(made).__name__)
     assert {'RPCError', 'TimeoutError', 'ConnectionError', 'RuntimeError'} <= set(put_into)
     assert left_alone == ['ZMQError', 'KeyError', 'ConnectionResetError'] and len(put_into) == len(UNANSWERED) - 3
+
+
+# --------------------------------------------------------------------------- NOT_AN_ANSWER is what the client hands on
+
+@pytest.mark.parametrize('came_back', NOT_AN_ANSWER, ids=lambda came_back: came_back.how)
+def test_what_is_not_an_answer_is_what_the_real_client_hands_on_unread(came_back):
+    """Each entry of NOT_AN_ANSWER is made by the real client: the far side's reply
+    carries the result, and the client - asked to read the reply as the answer
+    to an order, as the answer to a cancel-all, or as nothing in particular -
+    hands back exactly that, of the same type. It is not an answer."""
+    for method, reads_as in (('place_order_simple', SuccessFail[Trade]), ('cancel_all', SuccessFail[list[int]]),
+                             ('place_order_simple', SuccessFail), ('cancel_all', None)):
+        handed = came_back.of(method, reads_as=reads_as)
+        assert type(handed) is type(came_back.result) and handed == came_back.result
+        assert not isinstance(handed, SuccessFail)
+    assert came_back.to('cancel_all')() == came_back.result
+
+
+def test_the_things_that_are_not_an_answer_are_told_apart_and_begin_with_nothing():
+    assert len({came_back.how for came_back in NOT_AN_ANSWER}) == len(NOT_AN_ANSWER) >= 10
+    assert NOT_AN_ANSWER[0].result is None and NOT_AN_ANSWER[0].of() is None
+    kinds = {type(came_back.result) for came_back in NOT_AN_ANSWER}
+    assert kinds == {type(None), dict, str, int, bool, float, bytes}     # everything the wire carries but a list
+
+
+@settings(max_examples=200, deadline=None)
+@given(carried=_CARRIED)
+def test_whatever_a_reply_carries_the_real_client_reads_a_list_and_hands_on_the_rest(carried):
+    """The rule NOT_AN_ANSWER rests on, over anything a reply can carry. What is not a
+    list comes back as it is. A list of one to five items comes back as an
+    answer made of them - which is not a success, whatever they are. An empty
+    list, and a longer one, end in the client's TypeError: a way to go
+    unanswered, and one of UNANSWERED."""
+    replied = Replied('drawn', carried)
+    if not isinstance(carried, list):
+        handed = replied.of('place_order_simple', reads_as=SuccessFail[Trade])
+        assert type(handed) is type(carried) and handed == carried
+    elif 1 <= len(carried) <= 5:
+        handed = replied.of('place_order_simple', reads_as=SuccessFail[Trade])
+        assert type(handed) is SuccessFail and not handed.is_success()
+    else:
+        with pytest.raises(TypeError):
+            replied.of('place_order_simple', reads_as=SuccessFail[Trade])
+
+
+def test_a_handler_that_returns_nothing_sends_the_reply_the_real_client_hands_on_as_none():
+    """"None when the handler returned nothing" is the real server's doing as well:
+    its ``RPCServer._handle_request``, handed the request as the real client
+    packed it, with an endpoint that returns nothing, sends the reply
+    ``Replied`` scripts - no error, and None for a result - and the real client
+    hands the caller None for it."""
+    @clientserver.rpcmethod
+    def place_order_simple(**order):
+        return None
+
+    sent: list = []
+
+    class Outbound:
+        async def send_multipart(self, frames):
+            sent.append(frames)
+
+    server = clientserver.RPCServer.__new__(clientserver.RPCServer)      # no ZeroMQ context, nothing bound
+    server.instance, server.socket = SimpleNamespace(place_order_simple=place_order_simple), Outbound()
+
+    def through_the_real_server(request):
+        asyncio.run(server._handle_request(b'the client', request))
+        (_, _, reply), = sent
+        return [reply]
+
+    wire = _Wire(reply=through_the_real_server)
+    handed = _one_call(wire, 'place_order_simple', SuccessFail[Trade])
+    (request,) = wire.left                               # what the real client sent, as the real server read it
+    assert handed is None
+    assert clientserver.unpack(sent[0][-1]) == {'req_id': request['req_id'], 'result': None, 'error': False}
+    assert NOT_AN_ANSWER[0].of('place_order_simple', reads_as=SuccessFail[Trade]) is None
