@@ -550,6 +550,47 @@ async def test_a_snapshot_whose_own_replay_failed_is_not_complete_whatever_was_r
 
 
 @pytest.mark.asyncio
+async def test_a_replay_whose_executions_request_ended_in_an_error_has_not_read_the_history(tmp_path):
+    """The fourth way the same replay can fail, and the one that is easiest to
+    take for an answer: the completed orders are read, and the EXECUTIONS
+    request ends in an error. An error is not "no executions". Taken for
+    that, the replay goes on with the orders alone and calls the history
+    read: the snapshot is complete, the stop's fill is in neither its row nor
+    the ledger, and - nothing being owed any more - no later replay fetches
+    it (the shape of BUG-47: a broker read that failed, taken for an empty
+    list).
+
+    The replay fails as a whole instead. The snapshot is not complete, the
+    replay is still owed, and nothing of the stop's fill is in the ledger
+    yet; when the broker answers, the next snapshot replays and the fill is
+    there once, with its price and its execution id."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        asked = await owing_stack(stack)
+        the_stop_trades_and_nobody_is_told(stack)
+        stack.ib.reqExecutionsAsync = AsyncMock(side_effect=ConnectionError('executions unavailable'))
+
+        snapshot = await trader.execution_snapshot()
+        control(gateway.count('completedOrders') - asked == 1,
+                'the snapshot made one replay attempt of its own, and its completed-orders request was answered')
+
+        assert snapshot['executions_complete'] is False
+        assert snapshot['complete'] is False
+        assert stack.tracker.health['replay_required'] is True, 'the replay is still owed: the retry keeps asking'
+        await stack.settled()
+        assert [e for e in stack.fills() if e.order_id == 18] == [], 'no fill is journaled from half a replay'
+
+        del stack.ib.reqExecutionsAsync
+        again = await trader.execution_snapshot()
+        assert (again['executions_complete'], again['complete']) == (True, True)
+        assert the_stop(again) == ('Filled', 40.5, 0)
+        await stack.settled()
+        assert [(e.action, e.quantity, e.price, e.metadata.get('execId'))
+                for e in stack.fills() if e.order_id == 18] == [('SELL', 40.5, 8.97, 'stop-fill')]
+        assert stack.tracker.health['healthy'] is True
+
+
+@pytest.mark.asyncio
 async def test_opens_are_suspended_for_as_long_as_the_broker_s_history_is_being_read(tmp_path):
     """The socket drops and comes back with the tracker owing NOTHING: every
     observation so far was read and journaled. From the moment the new
