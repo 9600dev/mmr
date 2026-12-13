@@ -2296,8 +2296,10 @@ def test_for_all_near_questions_the_catalogue_answers_with_exactly_the_rows_aske
     is only VALID on (``ONLY_VALID``): which of them is asked is not a draw either, and the
     answer is the rule's - no row, unless another stored row of that name is routed or listed
     there. (How many of those rows were routed through SMART - the shape a US stock is stored
-    in - is reported as an event and not asserted: it is what the catalogues drew. The sweep
-    over the venues of the pool, below, asks it in every run.)
+    in - is reported as an event and not asserted: it is what the catalogues drew, and under
+    two Hypothesis seeds of sixty it was none. The property after this one stores EVERY
+    generated instrument that way, and the sweep over the venues of the pool, below, asks it
+    in every run with nothing drawn.)
 
     The store is in memory here (``MemoryStore``: some thousand questions on a DuckDB file take
     minutes); the accessor is production's. The test counts what it asked and fails unless,
@@ -2354,6 +2356,85 @@ def test_for_all_near_questions_the_catalogue_answers_with_exactly_the_rows_aske
         assert asked[(shape, 'no row')] >= examples // 2, f'{shape}: {asked[(shape, "no row")]} of {examples}'
     assert asked[(EVERY_PART, 'no row')] >= 5 * examples, asked     # the shortest conId alone has five parts
     assert asked[(ONLY_VALID, 'no row')] >= examples, asked
+
+
+@st.composite
+def catalogues_routed_through_smart(draw):
+    """Instruments from the near pools, EVERY one stored the way IB hands back a US stock: routed
+    through SMART, listed on the venue it drew (on none where IB leaves that blank), and valid on
+    SMART, on its listing venue and on one to three FURTHER venues of the pool. So every row has
+    a venue it is only valid on: that is the construction, not a draw. All of them are in
+    `watch`, and up to three of them in `portfolio` as well."""
+    rows = []
+    for spec in draw(near_instruments()):
+        elsewhere = [venue for venue in NEAR_VENUES if venue not in ('SMART', spec['primary'])]
+        further = draw(st.lists(st.sampled_from(elsewhere), min_size=1, max_size=3, unique=True))
+        listed = [spec['primary']] if spec['primary'] else []
+        rows.append(dict(spec, exchange='SMART', valid=','.join(['SMART'] + listed + further)))
+    return {'watch': rows, 'portfolio': draw(st.lists(st.sampled_from(rows), max_size=3))}
+
+
+def test_for_all_rows_routed_through_smart_a_venue_they_are_only_valid_on_is_not_their_venue(db):
+    """How many rows of a generated catalogue are routed through SMART is a draw. The property
+    above reports it as an event, and a run of it can go by without ONE such row asked on a
+    venue it is only valid on: over the Hypothesis seeds 1 to 60 a run asked between 0 and 166
+    such questions, and under --hypothesis-seed=18 and 45 none - there, a catalogue that answers
+    for a SMART-routed row on every venue it is valid on passes it. Here that shape is the
+    construction: EVERY generated instrument is stored the way IB hands back a US stock
+    (``catalogues_routed_through_smart``), so what this property catches does not depend on it.
+
+    For ALL such catalogues and EVERY row of each - asked by its whole ticker, by its whole conId
+    and as `TICKER.VENUE`, and by ticker and conId once more as its own security type within a
+    universe that holds it; each twice, from the store and then from what the accessor remembers:
+      - on EVERY venue the row is only valid on, the answer is exactly the stored rows of that
+        name that are routed or listed THERE - another listing of that ticker, where one is
+        stored - and never this row for being valid there;
+      - on SMART and on its listing venue, asked before and after, the answer holds the row.
+
+    The test counts what it asked. A conId is one instrument's, so a conId asked on a venue its
+    row is only valid on has no row to answer it - and every example asks that, whatever was
+    drawn: it is asserted, with the number of ticker questions that had no row either."""
+    accessor = accessor_for(db)
+    examples, asked = 100, collections.Counter()
+    its_own, valid_only = 'its own venue', 'a venue it is only valid on'
+
+    @settings(max_examples=examples, deadline=None)
+    @given(universes=catalogues_routed_through_smart())
+    def check(universes):
+        held = {name: [definition(**spec) for spec in rows] for name, rows in universes.items()}
+        accessor.library = MemoryStore(held)
+        accessor.invalidate_resolver_cache()
+        everything = held['watch'] + held['portfolio']
+        for row in held['watch']:
+            own = [venue for venue in dict.fromkeys((row.exchange, row.primaryExchange)) if venue]
+            only_valid = merely_valid_on(row)
+            assert row.exchange == 'SMART' and only_valid, f'not the construction: {row.exchange}, {row.validExchanges}'
+            for venue in own + only_valid + own:                   # its own venues first and last: remembered
+                within = dict(exchange=venue, sec_type=row.secType, universe='watch')
+                for question, hints in ((row.symbol, dict(exchange=venue)), (row.conId, dict(exchange=venue)),
+                                        (f'{row.symbol}.{venue}', {}), (row.symbol, within), (row.conId, within)):
+                    name = question if type(question) is int else row.symbol
+                    scope = held['watch'] if 'universe' in hints else everything
+                    expected = {found for found in scope if asked_for(found, name, venue, hints.get('sec_type', ''))}
+                    assert (row in expected) == (venue in own), (row, venue)       # the rule, for the row itself
+                    for attempt in ('from the store', 'remembered'):
+                        answer = accessor.resolve_symbol(question, **hints)
+                        assert set(answer) == expected and len(answer) == len(expected), (
+                            f'{question!r} {hints} ({attempt}), about the row {row.conId} {row.symbol!r} - routed '
+                            f'through SMART, listed on {row.primaryExchange or "no venue"}, valid on '
+                            f'{row.validExchanges}: answered '
+                            f'{[(r.conId, r.symbol, r.exchange, r.primaryExchange) for r in answer]}; the rows asked '
+                            f'for are {[(r.conId, r.symbol, r.exchange, r.primaryExchange) for r in expected]}')
+                    asked[(its_own if venue in own else valid_only,
+                           'by conId' if type(question) is int else 'by ticker',
+                           'a row' if expected else 'no row')] += 1
+
+    check()
+    assert asked[(valid_only, 'by conId', 'a row')] == 0, asked
+    assert asked[(valid_only, 'by conId', 'no row')] >= 2 * examples, asked      # bare and within, in EVERY example
+    assert asked[(valid_only, 'by ticker', 'no row')] >= 3 * examples, asked     # 1261 or more under 60 seeds
+    assert asked[(its_own, 'by conId', 'no row')] == asked[(its_own, 'by ticker', 'no row')] == 0, asked
+    assert asked[(its_own, 'by conId', 'a row')] >= 4 * examples, asked          # SMART at least, before and after
 
 
 def test_for_all_near_questions_what_is_resolved_and_ordered_is_the_ticker_and_exchange_typed(db):
