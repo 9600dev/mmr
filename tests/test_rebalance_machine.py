@@ -57,6 +57,12 @@ earlier list, 5 of 5 each; journal rows written under `s2p`, the planner reading
 `s2p`, the journal check and `reconcile --sleeve` asking about `s2p`, every sleeve's group being
 `sleeve_s2p`: 5 of 5 each; reconcile reporting the journal sums of `s2p` (which only its journal
 check reads): 3 of 5; nothing changed: 5 of 5 pass. Each of them fails a pinned sequence too.
+
+A sleeve also DECIDES more than once, and until the third review every sleeve here had one targets
+file: `propose` was typed again and again for the same decision, and the only earlier batch was one
+journaled before the first step. `Sleeve.decide_again` writes the sleeve's next targets file (the next
+session, the same weights unless told otherwise) - a new batch to everything that tells batches apart
+- and the machine has a rule for it.
 """
 from __future__ import annotations
 
@@ -92,6 +98,13 @@ WEIGHTS = [
 ]
 READS = {'proposals_in_group', 'sleeve_holdings', 'stock_positions', 'execution_evidence', 'price',
          'account_net_liquidation'}
+# Consecutive sessions. A sleeve's first decision is as of the first (rebalance_fakes.AS_OF) and its
+# commands are typed the morning after, as they always were here. Each further decision is as of the
+# next session and its commands are typed that same evening: a decision is made after the close, and
+# an order approved after the close rests at the broker until the next open. (Typed the morning after
+# as well, every command of a later decision would build a new exchange calendar to count the sessions
+# in between, which is all the freshness gate does with the day: the machine took six times as long.)
+SESSIONS = ['2026-09-28', '2026-09-29', '2026-09-30', '2026-10-01', '2026-10-02']
 
 
 class Sleeve:
@@ -118,6 +131,7 @@ class Sleeve:
         self.path = write_targets(Path(self._tmp.name), make_doc(weights=weights, capital_usd=CAPITAL, sleeve=name))
         self.targets = load_targets(self.path)
         self.target = {name: int(weights.get(name, 0.0) * CAPITAL // price) for name, price in PRICES.items()}
+        self.weights, self.decisions, self.today = dict(weights), 1, SESSIONS[1]
         self.band = band
         if beside is not None:
             self.broker, self.gateway = beside.broker, beside.gateway
@@ -139,6 +153,22 @@ class Sleeve:
 
     def close(self) -> None:
         self._tmp.cleanup()
+
+    def decide_again(self, weights=None) -> None:
+        """The strategy's NEXT decision: a new targets file as of the next session, with the same
+        weights unless told otherwise. To everything that tells batches apart it is a new batch -
+        its proposals will carry `rebalance:<sleeve>:<the new as_of>` and the new as_of in their
+        metadata. The command line is typed that evening, after the close."""
+        self.decisions += 1
+        as_of = self.today = SESSIONS[self.decisions - 1]
+        if weights is not None:
+            self.weights = dict(weights)
+            self.target = {name: int(self.weights.get(name, 0.0) * CAPITAL // price) for name, price in PRICES.items()}
+        self.path = write_targets(
+            Path(self._tmp.name), name=f'{as_of}.json',
+            doc=make_doc(weights=self.weights, capital_usd=CAPITAL, sleeve=self.name, as_of=as_of, prices_as_of=as_of,
+                         generated_at=f'{as_of}T21:05:00Z'))
+        self.targets = load_targets(self.path)
 
     def _earlier_batch(self, name: str, shares: int) -> None:
         """Last month's BUY: proposed, approved, filled - and journaled by the reconcile that follows."""
@@ -166,18 +196,18 @@ class Sleeve:
         return code, out.getvalue()
 
     def plan(self) -> int:
-        return self._run(['plan', str(self.path), '--today', '2026-09-29', '--band-pct', self.band])[0]
+        return self._run(['plan', str(self.path), '--today', self.today, '--band-pct', self.band])[0]
 
     def planned(self) -> list[tuple[str, float, str]] | None:
         """The dry run's orders as (action, shares, name) - or None when the plan is refused."""
-        code, out = self._run(['plan', str(self.path), '--today', '2026-09-29', '--band-pct', self.band, '--json'])
+        code, out = self._run(['plan', str(self.path), '--today', self.today, '--band-pct', self.band, '--json'])
         if code != 0:
             return None
         return [(order['action'], float(order['quantity']), order['symbol']) for order in json.loads(out)['orders']]
 
     def propose(self, sells_only: bool = False) -> tuple[int, list[ProposalRecord]]:
         before = len(self.gateway.proposals)
-        code, _ = self._run(['propose', str(self.path), '--today', '2026-09-29', '--band-pct', self.band,
+        code, _ = self._run(['propose', str(self.path), '--today', self.today, '--band-pct', self.band,
                              *(['--sells-only'] if sells_only else [])])
         return code, self.gateway.proposals[before:]
 
@@ -735,7 +765,8 @@ def _walks_everything() -> bool:
 
 class SleeveMachine(RuleBasedStateMachine):
     """propose / plan / approve (as one broker order or as two) / claim / reject / fill / cancel /
-    reconcile / outside trades, in any order."""
+    reconcile / outside trades, in any order - and the strategy deciding again (up to four more targets
+    files, each a new batch), at any point between them."""
 
     def __init__(self):
         super().__init__()
@@ -759,7 +790,7 @@ class SleeveMachine(RuleBasedStateMachine):
     def _what_a_plan_reads(self) -> tuple:
         sleeve = self.sleeve
         return (tuple((record.id, record.status) for record in sleeve.gateway.proposals), len(sleeve.gateway.recorded),
-                self._at_the_broker(), tuple(sorted(sleeve.broker.positions.items())))
+                self._at_the_broker(), tuple(sorted(sleeve.broker.positions.items())), sleeve.decisions)
 
     @initialize(weights=st.sampled_from(WEIGHTS),
                 seed=st.dictionaries(st.sampled_from(sorted(PRICES)), st.sampled_from([10, 60, 130]), max_size=3),
@@ -771,6 +802,18 @@ class SleeveMachine(RuleBasedStateMachine):
         # or writes `s2p` whatever it is asked finds 1,000 AAA there, or leaves its rows there.
         self.sleeve = Sleeve(weights, seed=seed, band=band, outside=outside, name=name,
                              neighbour='s2p' if name != 's2p' else 's2p_live')
+
+    # -- the strategy ----------------------------------------------------------------------------
+    @precondition(lambda self: self.sleeve.decisions < len(SESSIONS))
+    @rule()
+    def the_next_decision_is_written(self):
+        """A new targets file, as of the next session, with the SAME weights: the sleeve's targets do
+        not move, and everything typed from here on is for another batch - another source for
+        DUPLICATE_BATCH, another as_of in the metadata, and (for a fix of BUG-09 keyed on the batch)
+        not the batch whose orders may be resting at the broker."""
+        target = dict(self.sleeve.target)
+        self.sleeve.decide_again()
+        assert self.sleeve.target == target
 
     # -- the rebalancer --------------------------------------------------------------------------
     @precondition(lambda self: self._what_a_plan_reads() != self._planned_in)
