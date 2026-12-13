@@ -28,9 +28,20 @@ is answered ERROR, and it must also leave nothing behind for a restart or a
 reload to carry out later (``TestAnEnableThatFailedIsNotCarriedOutLater``). The
 in-process half of the same rule, and what is stored for a disable, are in
 tests/test_runtime_authority_lifecycle.py.
+
+Those two ways of failing are examples of the rule, and it holds for them (as
+it does for a third, the strategy's own ``enable()`` raising in-process, in the
+other file). There is a fourth for which it does not, pinned in the same class
+as ``xfail(strict)``, NEW-WP-13-1: a worker that DOES start, in which the
+strategy's own ``enable()`` answers a state that is not enabled (ERROR,
+INSTALLED, DISABLED - no exception). The operator is told that the enable
+failed; it is stored as enabled, and the next restart or the next edit of the
+entry starts the strategy, RUNNING and authorized to open. One of its examples
+runs the strategy in a real child process.
 """
 import asyncio
 import logging
+import os
 
 import pytest
 
@@ -41,6 +52,7 @@ from trader.data.backtest_store import compute_strategy_hash
 from trader.data.gauntlet_store import GauntletRecord, GauntletStore
 from trader.messaging.strategy_service_api import StrategyServiceApi
 from trader.strategy.callback_worker import CallbackWorkerError
+from trader.strategy.strategy_runtime import worker_limits
 from trader.trading.strategy import StrategyState
 
 _SOURCE = '''
@@ -362,6 +374,17 @@ class TestAWorkerThatCannotStartAtEnable:
 # a restart (a new runtime over the same files and the same trading database)
 # and a reload of an edited entry in the same process, each after whatever had
 # stopped the enable is out of the way.
+#
+# "An enable that failed" is every enable the RPC reports as a failure. Two of
+# the ways it comes about are examples of the rule, and hold: the gauntlet
+# refused it, its worker could not start. (A third, the strategy's own enable()
+# raising in-process, is in tests/test_runtime_authority_lifecycle.py.) The
+# fourth is NEW-WP-13-1, where the runtime does the opposite: the worker
+# starts, the strategy's own enable() - which runs in the child - ANSWERS a
+# state that is not enabled, the child reports that state, the runtime stores
+# the enable and returns the state, and the RPC tells the operator that the
+# enable failed. The last tests of the class state the rule for that case and
+# are ``xfail(strict)``.
 
 def _a_restart_of(deployment):
     """A new strategy service over the same strategies directory and the same
@@ -370,6 +393,8 @@ def _a_restart_of(deployment):
     runtime.duckdb_path = deployment.runtime.duckdb_path
     if getattr(deployment.runtime, '_isolate_callbacks', False):
         runtime._isolate_callbacks = True
+    if hasattr(deployment.runtime, '_worker_limits'):
+        runtime._worker_limits = deployment.runtime._worker_limits
     runtime.load_strategy(**deployment.arguments)
     return runtime
 
@@ -390,6 +415,57 @@ def _what_reads_the_store(deployment, afterwards):
 PREVIOUSLY = {'nobody had enabled or disabled it': StrategyState.INSTALLED,
               'the operator had disabled it': StrategyState.DISABLED}
 AFTERWARDS = ['a restart', 'an edit of its entry']
+
+
+class _WorkerOfAStrategyThatAnswers(_Worker):
+    """The child process of a strategy whose own enable() ANSWERS ``answers``,
+    without raising. Like the real child it calls enable() when it is asked to
+    start RUNNING and reports the state its strategy is in afterwards; asked to
+    start in any other state, it reports that state. (That the real child does
+    so is pinned through a real process, in tests/test_worker_signal_boundary.py
+    and in the last test of the class below.)"""
+    answers = None
+
+    def wait_ready(self):
+        ready = super().wait_ready()
+        if type(self).answers is not None and self._state == int(StrategyState.RUNNING):
+            ready['state'] = int(type(self).answers)
+        return ready
+
+
+_ANSWERS_IN_ITS_CHILD = '''
+import os
+
+from trader.trading.strategy import Strategy, StrategyState
+
+_BESIDE = os.path.dirname(os.path.abspath(__file__))
+
+
+class Answers(Strategy):
+    """While a file named answers-ERROR is beside this one, its enable() could
+    not start and says so in what it returns: it does not raise."""
+    THRESHOLD = 20
+
+    def enable(self):
+        if os.path.exists(os.path.join(_BESIDE, 'answers-ERROR')):
+            self.state = StrategyState.ERROR
+            return self.state
+        return super().enable()
+
+    def on_prices(self, prices):
+        return None
+'''
+
+
+def _the_scenario_must_hold(step, *args):
+    """A step that sets a scenario up, in a test whose last assertion is a
+    strict xfail. An xfail that its own scenario can satisfy by breaking pins
+    nothing, so a step that does not hold FAILS the test: the xfails that use
+    this expect an AssertionError from their last line, and nothing else."""
+    try:
+        return step(*args)
+    except AssertionError as broken:
+        pytest.fail(f'the scenario is broken, which is not the defect this test pins: {broken}')
 
 
 class TestAnEnableThatFailedIsNotCarriedOutLater:
@@ -479,6 +555,158 @@ class TestAnEnableThatFailedIsNotCarriedOutLater:
         assert strategy.state == StrategyState.DISABLED and not reopened, (
             f'disabled after an enable that failed; after {afterwards} the strategy is {strategy.state.name}, '
             f'authorized to open: {reopened}')
+
+    # ---- NEW-WP-13-1 ---------------------------------------------------------
+    #
+    # With a child process the strategy's own enable() runs in the child, and
+    # the child answers its start with the state that left the strategy in. The
+    # runtime holds the strategy in that state and makes no other use of it:
+    # whatever the state, the enable is stored. So an enable() that answers
+    # ERROR (or INSTALLED, or DISABLED) without raising is an enable the
+    # operator is told has failed, and that the store says was given. Where the
+    # operator had DISABLED the strategy, it has also replaced the stored
+    # disable.
+
+    ANSWERS = [StrategyState.ERROR, StrategyState.INSTALLED, StrategyState.DISABLED]
+
+    @pytest.fixture
+    def a_child_that_answers(self, deployment, monkeypatch):
+        """The process-isolated runtime, with a child whose strategy's own
+        enable() answers what a test tells it to (nothing yet: it runs)."""
+        monkeypatch.setattr(_WorkerOfAStrategyThatAnswers, 'refuse', False)
+        monkeypatch.setattr(_WorkerOfAStrategyThatAnswers, 'answers', None)
+        monkeypatch.setattr(callback_worker_module, 'StrategyCallbackWorker', _WorkerOfAStrategyThatAnswers)
+        deployment.runtime._isolate_callbacks = True
+        return deployment
+
+    def _asked_to_enable_while_its_child_answers(self, deployment, monkeypatch, answers, previously):
+        """``previously`` as above; then the operator's enable, through the RPC,
+        while the strategy's own enable() answers ``answers`` in its child.
+        Whatever made it answer so is out of the way again when this returns
+        (the RPC's answer, the state the strategy was left in, whether it could
+        open)."""
+        _the_scenario_must_hold(self._as_it_was, deployment, previously)
+        monkeypatch.setattr(_WorkerOfAStrategyThatAnswers, 'answers', answers)
+        answer = asyncio.run(StrategyServiceApi(deployment.runtime).enable_strategy(deployment.NAME))
+        monkeypatch.setattr(_WorkerOfAStrategyThatAnswers, 'answers', None)
+        return answer, deployment.strategy.state, deployment.may_open()
+
+    @pytest.mark.parametrize('previously', sorted(PREVIOUSLY))
+    @pytest.mark.parametrize('answers', ANSWERS, ids=lambda state: state.name)
+    def test_an_enable_its_child_answered_as_not_enabled_starts_nothing_in_this_process(
+            self, a_child_that_answers, monkeypatch, answers, previously):
+        """What is right today, and stays right however NEW-WP-13-1 is put
+        right: the strategy is held in the state its child reported, and it
+        cannot open."""
+        deployment = a_child_that_answers
+        _, left_in, could_open = self._asked_to_enable_while_its_child_answers(
+            deployment, monkeypatch, answers, previously)
+        assert left_in == answers, 'the runtime holds the strategy in the state its child reported'
+        assert not could_open
+        assert deployment.strategy.ctx.auto_execute is True, 'armed: its state is all that keeps it from opening'
+
+    @pytest.mark.parametrize('afterwards', AFTERWARDS)
+    def test_control_an_enable_its_child_answered_waiting_for_its_history_is_the_instruction_that_stands(
+            self, a_child_that_answers, monkeypatch, afterwards):
+        """The one state a child can answer that is not RUNNING and is not a
+        failure: the RPC answers success with WAITING_HISTORICAL_DATA, and once
+        the history is there a restart or an edit starts the strategy. Whatever
+        puts NEW-WP-13-1 right must not lose this enable with the others."""
+        deployment = a_child_that_answers
+        answer, left_in, could_open = self._asked_to_enable_while_its_child_answers(
+            deployment, monkeypatch, StrategyState.WAITING_HISTORICAL_DATA, 'nobody had enabled or disabled it')
+        assert answer.is_success() and answer.obj == StrategyState.WAITING_HISTORICAL_DATA
+        assert left_in == StrategyState.WAITING_HISTORICAL_DATA and not could_open, 'waiting is not running'
+
+        strategy, reopened = _what_reads_the_store(deployment, afterwards)
+
+        assert strategy.state == StrategyState.RUNNING and reopened, (
+            f'enabled, and answered WAITING_HISTORICAL_DATA by its child; after {afterwards} with its history '
+            f'there the strategy is {strategy.state.name}, authorized to open: {reopened}')
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+        "NEW-WP-13-1: an enable that the strategy's own enable() ANSWERS, in its child process, with a state "
+        'that is not enabled (ERROR, INSTALLED or DISABLED; no exception) is reported to the operator as '
+        'failed and is stored as enabled all the same - the next restart, or the next edit of its entry, '
+        'starts the strategy RUNNING and authorized to open'))
+    @pytest.mark.parametrize('afterwards', AFTERWARDS)
+    @pytest.mark.parametrize('previously', sorted(PREVIOUSLY))
+    @pytest.mark.parametrize('answers', ANSWERS, ids=lambda state: state.name)
+    def test_an_enable_the_operator_was_told_had_failed_because_its_child_answered_as_not_enabled(
+            self, a_child_that_answers, monkeypatch, answers, previously, afterwards):
+        """Either the operator is not told that the enable failed, or nothing
+        carries it out later - not a restart, and not an edit. Written for
+        either repair: an enable answered so is not stored, or it is stored and
+        the operator is told what was done with it."""
+        deployment = a_child_that_answers
+        answer, left_in, _ = self._asked_to_enable_while_its_child_answers(
+            deployment, monkeypatch, answers, previously)
+
+        strategy, reopened = _the_scenario_must_hold(_what_reads_the_store, deployment, afterwards)
+
+        started = strategy.state in (StrategyState.RUNNING, StrategyState.WAITING_HISTORICAL_DATA)
+        assert answer.is_success() or not (started or reopened), (
+            f'{previously}; then its own enable() answered {left_in.name} in its child and the operator was told '
+            f'{answer.error!r}. After {afterwards} the strategy is {strategy.state.name}, authorized to open: '
+            f'{reopened}')
+
+    @staticmethod
+    def _loaded_with_a_real_child(deployment):
+        deployment.load()
+        strategy = deployment.strategy
+        assert strategy is not None, 'the deployment did not load'
+        assert strategy.state == StrategyState.INSTALLED and strategy.ctx.auto_execute is True
+        assert deployment.runtime._callback_workers[deployment.NAME].pid not in (None, os.getpid()), 'a real process'
+
+    @staticmethod
+    def _its_real_child_answered_error(deployment):
+        worker = deployment.runtime._callback_workers.get(deployment.NAME)
+        assert worker is not None and worker.pid not in (None, os.getpid()), (
+            'no child is registered: it could not start, which is another way of failing')
+        assert deployment.strategy.state == StrategyState.ERROR, 'the child reports the state enable() left it in'
+        assert not deployment.may_open()
+
+    @pytest.mark.timeout(600)
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+        "NEW-WP-13-1, through a real child process: the strategy's own enable() answers ERROR in the child "
+        '(no exception), the child reports that state, the operator is told the enable failed - and after a '
+        'restart the strategy is RUNNING and authorized to open'))
+    def test_an_enable_a_real_child_answered_as_not_enabled_is_not_carried_out_by_a_restart(
+            self, deployment, monkeypatch, tmp_path):
+        """The production default (``strategy_isolate_callbacks: true``): the
+        strategy's code is imported, constructed and enabled in a spawned
+        process, three of them here - at the load, at the enable, and at the
+        restart."""
+        import trader.container as container
+        monkeypatch.setattr(container, 'MMR_CONFIG_DIR', tmp_path / 'config')
+        obstacle = deployment.strategies / 'answers-ERROR'
+        module = _write_strategy(deployment.strategies, 'answers', _ANSWERS_IN_ITS_CHILD)
+        deployment.arguments.update(module=str(module), class_name='Answers')
+        deployment.runtime._isolate_callbacks = True
+        deployment.runtime._worker_limits = worker_limits(callback_timeout_s=60, startup_timeout_s=240)
+        runtimes = [deployment.runtime]
+        try:
+            _the_scenario_must_hold(self._loaded_with_a_real_child, deployment)
+            obstacle.touch()
+            answer = asyncio.run(StrategyServiceApi(deployment.runtime).enable_strategy(deployment.NAME))
+            obstacle.unlink()
+            _the_scenario_must_hold(self._its_real_child_answered_error, deployment)
+
+            restarted = _a_restart_of(deployment)
+            runtimes.append(restarted)
+            strategy = restarted.get_strategy(deployment.NAME)
+            if strategy is None:
+                pytest.fail('the scenario is broken: the deployment did not load after the restart')
+            reopened = restarted._opening_authorized(deployment.NAME, strategy.ctx.deployment_generation)
+
+            started = strategy.state in (StrategyState.RUNNING, StrategyState.WAITING_HISTORICAL_DATA)
+            assert answer.is_success() or not (started or reopened), (
+                f'its own enable() answered ERROR in a real child and the operator was told {answer.error!r}. '
+                f'After a restart the strategy is {strategy.state.name}, authorized to open: {reopened}')
+        finally:
+            for runtime in runtimes:
+                for worker in list(getattr(runtime, '_callback_workers', {}).values()):
+                    worker.stop()
 
 
 # ---------------------------------------------------------------------------
