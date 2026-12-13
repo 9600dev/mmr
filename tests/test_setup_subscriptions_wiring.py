@@ -88,6 +88,11 @@ def holdings(trader) -> dict:
     return {(p.account, p.contract.symbol): float(p.position) for p in trader.get_positions()}
 
 
+def table(ib) -> list:
+    """ib_async's own position table on one connection, every account of the login."""
+    return [(p.account, p.contract.symbol) for p in ib.positions()]
+
+
 def ledger(stack, perm_id) -> list:
     return [(event.action, event.quantity, event.price, event.strategy_name, event.conid, event.order_id)
             for event in stack.fills() if event.metadata['broker_identity'].endswith(f':perm:{perm_id}')]
@@ -581,15 +586,32 @@ async def how_it_ended(awaitable) -> Optional[Exception]:
     return None
 
 
+# What a connection had been told about positions when MMR's own read on it
+# failed: what ib_async's table lists. TWS answers a positions request for
+# every account of the login, one row at a time, and what has arrived is in the
+# table whether or not the answer ever ends.
+TOLD = {
+    'nothing': [],
+    'the master account\'s rows and no row of ours': [(MASTER, 'AAA')],
+}
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize('told', list(TOLD))
 @pytest.mark.parametrize('the_read', ['is never answered', 'fails with an error'])
-async def test_a_positions_read_that_failed_is_not_a_positions_read(tmp_path, monkeypatch, the_read):
+async def test_a_positions_read_that_failed_is_not_a_positions_read(tmp_path, monkeypatch, the_read, told):
     """"This connection has read positions" is not "this connection has tried
     to". In the two tests above MMR's own read is only ever late: withheld,
     then answered. Here it FAILS - the gateway never answers it and MMR's
     bound runs out, or the request itself ends in an error - on a connection
-    whose startup fetch went unanswered too, so that ib_async's list is empty
-    because nothing was loaded. The socket stays up.
+    whose startup fetch went unanswered too. The socket stays up.
+
+    ib_async's list for the account is empty, for one of two reasons, and
+    neither is an answer. Nothing was loaded on this connection. Or an answer
+    had BEGUN - the master account's rows are in the table - and reached
+    neither a row of ours nor its end: a table that lists something is not a
+    table that was read, and a read does not become one because another
+    account's rows had arrived when it failed.
 
     The stop filled during the outage; the account is still short 40 BBB. An
     empty list believed now says the account is flat: the BUY that covers the
@@ -617,6 +639,9 @@ async def test_a_positions_read_that_failed_is_not_a_positions_read(tmp_path, mo
             fresh = stack.ib
             control(fresh is not first and fresh.isConnected() and fresh.positions() == [],
                     'a new connection that has been told nothing about positions')
+            if TOLD[told]:
+                gateway.position_rows(MASTER)               # an answer begins: the master's rows, and no end
+            control(table(fresh) == TOLD[told], f'ib_async\'s table on the new connection lists {told}')
             if the_read == 'is never answered':
                 give_up_on_the_positions_read_after(impatient, 0.05)
             else:
@@ -625,8 +650,8 @@ async def test_a_positions_read_that_failed_is_not_a_positions_read(tmp_path, mo
         sent = gateway.count('positions') - asked
         control(sent == (2 if the_read == 'is never answered' else 1),
                 f'ib_async\'s startup fetch and MMR\'s own read are the positions requests that were sent, not {sent}')
-        control(stack.ib is fresh and fresh.isConnected() and fresh.positions() == [],
-                'the socket is still up, and still nothing has been said about positions on it')
+        control(stack.ib is fresh and fresh.isConnected() and table(fresh) == TOLD[told],
+                'the socket is still up, and nothing more has been said about positions on it')
 
         assert holdings(trader) == before, 'a read that failed has not said that the account is flat'
         assert isinstance(ended, Exception), 'the attempt is reported as failed: the reconnect loop tries again'
