@@ -46,9 +46,13 @@ TERMINAL = {'filled', 'partially_filled', 'cancelled_unfilled', 'rejected'}
 PROTECTIVE = {'STP', 'STP LMT', 'TRAIL', 'TRAIL LIMIT', 'LMT'}
 
 
-def proposal(pid, status, symbol='AAPL', action='BUY', order_ids=(), age_days=0):
+AWARE = dt.datetime(2026, 1, 10, tzinfo=dt.timezone.utc)      # cannot be subtracted from the naive NOW
+
+
+def proposal(pid, status, symbol='AAPL', action='BUY', order_ids=(), age_days=0, **stamped):
+    updated_at = stamped['updated_at'] if 'updated_at' in stamped else NOW - dt.timedelta(days=age_days)
     return SimpleNamespace(id=pid, status=status, symbol=symbol, action=action, quantity=10.0,
-                           order_ids=list(order_ids), updated_at=NOW - dt.timedelta(days=age_days))
+                           order_ids=list(order_ids), updated_at=updated_at)
 
 
 def order(order_id, symbol='AAPL', action='BUY', order_type='MKT', con_id=1):
@@ -85,11 +89,15 @@ WORLDS = {
                               positions=[held('AAPL', 100)]),
     'short beside a sell stop': world(open_orders=[order(5, action='SELL', order_type='STP')],
                                       positions=[held('AAPL', -100)]),
-    'flat': world(positions=[held('AAPL', 0)]),
+    'flat': world(positions=[held('AAPL', 0), {'conId': 3, 'symbol': 'NOSIZE'}]),      # ... and a row with no size
     # ---- tests/test_reconcile_known_outcomes.py
+    # (two proposals in that file; here one for each outcome that settles a finding)
     'executed, the journal knows': world([proposal(154, 'EXECUTED', 'F', order_ids=[1062]),
-                                          proposal(155, 'EXECUTED', 'F', order_ids=[1067])],
-                                         outcomes={154: 'cancelled_unfilled', 155: 'filled'}),
+                                          proposal(155, 'EXECUTED', 'F', order_ids=[1067]),
+                                          proposal(156, 'EXECUTED', 'F', order_ids=[1070]),
+                                          proposal(157, 'EXECUTED', 'F', order_ids=[1071])],
+                                         outcomes={154: 'cancelled_unfilled', 155: 'filled', 156: 'rejected',
+                                                   157: 'partially_filled'}),
     'executed, the journal only knows it was sent': world([proposal(154, 'EXECUTED', 'F', order_ids=[1062])],
                                                           outcomes={154: 'unknown'}),
     # ---- tests/test_reconcile_stale_and_sleeve.py
@@ -111,9 +119,18 @@ WORLDS = {
     'approved, an order working and a fill': world(
         [proposal(1, 'APPROVED')], open_orders=[order(100)], executions=[fill(9)]),
     'executed without order ids': world([proposal(1, 'EXECUTED')]),
+    # An age that is not known, or cannot be computed, is not "old": the proposal is checked.
+    'executed, age unknown': world([proposal(1, 'EXECUTED', order_ids=[100], updated_at=None),
+                                    proposal(2, 'EXECUTED', order_ids=[200], updated_at=AWARE)]),
+    # What IB calls the side of a sale: SLD in an execution, SELL on an order.
+    'approved sale, a matching fill': world([proposal(1, 'APPROVED', action='SELL')],
+                                            executions=[fill(9, side='SLD')]),
     # ---- a book: every kind of finding at once
+    # (the rows that are passed over come FIRST: a proposal that is neither
+    # executed nor approved, one executed a month ago, a flat position)
     'a book': world(
-        [proposal(1, 'EXECUTED', 'AAA', order_ids=[10]),                    # the journal knows: filled
+        [proposal(8, 'PENDING', 'PPP'), proposal(9, 'EXECUTED', 'OLD', order_ids=[90], age_days=30),
+         proposal(1, 'EXECUTED', 'AAA', order_ids=[10]),                    # the journal knows: filled
          proposal(2, 'EXECUTED', 'BBB', order_ids=[20]),                    # still working
          proposal(3, 'EXECUTED', 'CCC', order_ids=[30]),                    # nothing anywhere
          proposal(4, 'EXECUTED', 'DDD', order_ids=[40, 41]),                # confirmed filled; its stop works
@@ -123,7 +140,7 @@ WORLDS = {
         open_orders=[order(20, 'BBB', con_id=2), order(41, 'DDD', 'SELL', 'STP', con_id=4),
                      order(50, 'EEE', 'SELL', 'LMT', con_id=5)],
         executions=[fill(40, 'DDD'), fill(60, 'FFF')],
-        positions=[held('DDD', 10, 4), held('HHH', -25, 8), held('KR', 14, 9), held('ZZZ', 0, 7)],
+        positions=[held('ZZZ', 0, 7), held('DDD', 10, 4), held('HHH', -25, 8), held('KR', 14, 9)],
         sleeve={'KR'}, outcomes={1: 'filled', 3: 'working'}),
 }
 
@@ -369,7 +386,7 @@ def test_every_proposal_and_position_that_was_read_is_still_accounted_for(unread
             assert report.checked_positions == 0 and positions == [], name
         else:
             assert report.checked_positions == complete.checked_positions, name
-            held_symbols = [row['symbol'] for row in truth['positions'] if row['position'] != 0]
+            held_symbols = [row['symbol'] for row in truth['positions'] if row.get('position')]
             if 'open_orders' in unread:
                 assert sorted(positions) == sorted(held_symbols), name
             else:
@@ -414,7 +431,11 @@ BEFORE = {
         ('executed_outcome_known', 'info', 'F', 154,
          'IB no longer reports order(s) [1062]; the order journal records the outcome: cancelled_unfilled'),
         ('executed_outcome_known', 'info', 'F', 155,
-         'IB no longer reports order(s) [1067]; the order journal records the outcome: filled')],
+         'IB no longer reports order(s) [1067]; the order journal records the outcome: filled'),
+        ('executed_outcome_known', 'info', 'F', 156,
+         'IB no longer reports order(s) [1070]; the order journal records the outcome: rejected'),
+        ('executed_outcome_known', 'info', 'F', 157,
+         'IB no longer reports order(s) [1071]; the order journal records the outcome: partially_filled')],
     'executed, the journal only knows it was sent': [
         ('executed_no_broker_record', 'warning', 'F', 154,
          'proposal marked EXECUTED but IB has no open order or recent fill for order(s) [1062] — verify manually')],
@@ -437,6 +458,15 @@ BEFORE = {
          'proposal still APPROVED but a matching BUY AAPL order is WORKING at IB — the approve likely '
          'timed out with a live order; reconcile before re-approving')],
     'executed without order ids': [],
+    'executed, age unknown': [
+        ('executed_no_broker_record', 'warning', 'AAPL', 1,
+         'proposal marked EXECUTED but IB has no open order or recent fill for order(s) [100] — verify manually'),
+        ('executed_no_broker_record', 'warning', 'AAPL', 2,
+         'proposal marked EXECUTED but IB has no open order or recent fill for order(s) [200] — verify manually')],
+    'approved sale, a matching fill': [
+        ('approved_likely_filled', 'critical', 'AAPL', 1,
+         'proposal still APPROVED but a matching SELL AAPL fill exists at IB — the order likely executed; '
+         'do NOT re-approve')],
     'a book': [
         ('executed_outcome_known', 'info', 'AAA', 1,
          'IB no longer reports order(s) [10]; the order journal records the outcome: filled'),
@@ -459,7 +489,8 @@ BEFORE = {
          'position 14 KR has no protective order — expected: it belongs to a rebalance sleeve')],
 }
 CHECKED = {'a book': (7, 3), 'executed a month ago': (0, 0), 'flat': (0, 0),
-           'executed, the journal knows': (2, 0), 'a sleeve member and another, neither with a stop': (0, 2)}
+           'executed, the journal knows': (4, 0), 'a sleeve member and another, neither with a stop': (0, 2),
+           'executed, age unknown': (2, 0), 'executed without order ids': (1, 0)}
 
 
 def test_the_table_of_old_reports_covers_every_world():
@@ -638,7 +669,8 @@ def test_a_name_that_is_not_an_input_is_refused(name):
 @pytest.mark.parametrize('names', [['open_orders'], ('open_orders', 'executions'), {'positions'}, 'proposals'],
                          ids=repr)
 def test_names_without_reasons_are_refused(names):
-    with pytest.raises(TypeError, match='must map an input name to why'):
+    with pytest.raises(TypeError, match=f'must map an input name to why it could not be read, '
+                                        f'not {type(names).__name__}$'):
         reconcile([], [], [], [], now=NOW, unreadable=names)
 
 
