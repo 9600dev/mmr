@@ -18,19 +18,22 @@ bid != ask != last, and a second account.
 from __future__ import annotations
 
 import datetime as dt
+import io
 import math
 import sys
 from decimal import Decimal
 from types import SimpleNamespace
 
+import ib_async
 import pandas as pd
 import pytest
 from hypothesis import example, given, settings, strategies as st
 
-from rebalance_fakes import TODAY, make_doc
+from rebalance_fakes import TODAY, FakeGateway, executed, make_doc, write_targets
 from test_rebalance_gateway import ACCOUNT, FakeMMR, _row, order_row, receipt_row, snapshot_reply
-from trader.rebalance.fills import reconcile_sleeve
-from trader.rebalance.plan import Refusal, make_plan
+from trader.rebalance.__main__ import main
+from trader.rebalance.fills import check_journal_current, reconcile_sleeve
+from trader.rebalance.plan import PositionLimits, Refusal, make_plan
 from trader.rebalance.ports import Execution, ExecutionEvidence, OrderObservation, ProposalRecord
 from trader.rebalance.sdk_gateway import SdkGateway, evidence_from_snapshot, price_from_snapshot
 from trader.rebalance.targets import validate_targets
@@ -479,6 +482,185 @@ def test_control_a_known_zero_fill_is_evidence_that_nothing_filled(tmp_duckdb_pa
     report = reconcile_sleeve('s2p', _sleeve(tmp_duckdb_path, reply))
     assert report.matched == () and [u.order_id for u in report.unfilled] == [901]
     assert [(w.order_id, w.filled, w.total_quantity) for w in report.working] == [(901, 0.0, 25.0)]
+
+
+# ---------------------------------------------------------------------------
+# "Copied, never inferred": what a snapshot does not say is not read into it by what else it says
+# ---------------------------------------------------------------------------
+#
+# evidence_from_snapshot: "Completeness flags ... are copied, never inferred: a missing key reads as
+# False", and the same holds of an order row's `fillQuantityKnown` ("an old server, or a row the tracker
+# restored"). Until the third review the two tests of that row held it at ONE status each - `Submitted`
+# with the key absent, `Unknown` with the flag False - and no test in the suite gave the adapter a row
+# whose status says the order is OVER and whose fill quantity nobody vouches for. `known = flag or
+# status == 'Filled'` passed everything. With it a Filled row that vouches for no quantity (its `filled`
+# then reads as 0) and has no receipt resolves as "positively unfilled": nothing is journaled, reconcile
+# does not refuse, and the next plan buys the order again.
+
+# Every status ib_async can hand the tracker for an order - read off ib_async itself, so that a status it
+# adds is a row of the table below - with the tracker's own `Unknown`, and none.
+ORDER_STATUSES = sorted(value for name, value in vars(ib_async.OrderStatus).items()
+                        if isinstance(value, str) and name[:1].isupper()) + ['Unknown', '']
+DOES_NOT_VOUCH = {'the key is absent': MISSING, 'the flag is False': False, 'the flag is None': None}
+# What else the row and the snapshot can say that looks like a settled fill: (the row's `filled`, receipts)
+LOOKS_SETTLED = {
+    'nothing filled is reported and there is no receipt': (0.0, []),
+    'the fill is unreadable and there is no receipt': (None, []),
+    'the whole order is reported filled, with no receipt': (25.0, []),
+    'the whole order is reported filled and its receipt is there': (25.0, [('e1', 901, 25.0, 200.0)]),
+}
+
+
+def _order_row_that(status, flag, filled, **over) -> dict:
+    """Order 901, BUY 25 AAPL, as the tracker writes a row - `remaining` 0 and the whole quantity as
+    `totalQuantity`, so the row looks as finished as a row can - with ``flag`` for `fillQuantityKnown`
+    (MISSING: the key is not there)."""
+    row = order_row(901, 'AAPL', 'BUY', status, filled=filled, totalQuantity=25.0, **over)
+    if flag is MISSING:
+        del row['fillQuantityKnown']
+    else:
+        row['fillQuantityKnown'] = flag
+    return row
+
+
+def test_the_statuses_of_the_table_are_ib_asyncs_and_include_every_one_that_says_an_order_is_over():
+    """The list is read off ib_async: this is what it must at least hold, whatever a later version adds."""
+    from trader.rebalance.ports import TERMINAL_ORDER_STATUSES
+    assert {'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'} == set(TERMINAL_ORDER_STATUSES) < set(ORDER_STATUSES)
+    assert {'Submitted', 'PreSubmitted', 'PendingSubmit', 'PendingCancel', 'ApiPending', 'ValidationError',
+            'Disconnected', 'Unknown', ''} < set(ORDER_STATUSES)
+    assert len(ORDER_STATUSES) == len(set(ORDER_STATUSES)) >= 14
+
+
+@pytest.mark.parametrize('vouching', list(DOES_NOT_VOUCH))
+@pytest.mark.parametrize('status', ORDER_STATUSES)
+def test_a_row_that_does_not_vouch_for_its_fill_quantity_settles_nothing_whatever_its_status_says(
+        tmp_path, tmp_duckdb_path, status, vouching):
+    """The table the review asked for (Filled / Cancelled / Submitted x absent / False) and the rest of
+    it: every status, the three ways a row can fail to vouch, and four things the row and the receipts
+    can say beside it. For each: the observation is `fill_quantity_known is False`; reconcile refuses and
+    journals nothing; the journal check does not call the sleeve current; and `propose` - which under an
+    inferred "known" finds an empty journal beside 25 AAPL at the broker and buys them again - creates
+    nothing."""
+    targets = write_targets(tmp_path, make_doc(weights={'AAPL': 0.5}))                # 25 AAPL of $10,000
+    for looks, (filled, receipts) in LOOKS_SETTLED.items():
+        reply = snapshot_reply(orders=[_order_row_that(status, DOES_NOT_VOUCH[vouching], filled)],
+                               executions=[receipt_row(*receipt) for receipt in receipts])
+        (observation,) = evidence_from_snapshot(reply, [901]).orders
+        assert observation.fill_quantity_known is False, looks
+        assert (observation.status, observation.total_quantity) == (status, 25.0)
+        gateway = _sleeve(tmp_duckdb_path, reply)
+        with pytest.raises(Refusal) as refusal:
+            reconcile_sleeve('s2p', gateway)
+        assert refusal.value.code == 'EXECUTIONS_INCOMPLETE', looks
+        assert 'cannot establish the fill quantity' in refusal.value.message, looks
+        with pytest.raises(Refusal) as refusal:
+            check_journal_current('s2p', gateway)
+        assert refusal.value.code == 'JOURNAL_UNCONFIRMED', looks
+        code = main(['propose', str(targets), '--today', '2026-09-29'], gateway_factory=lambda: gateway,
+                    limits=PositionLimits(), out=io.StringIO())
+        assert code == 1 and 'propose' not in gateway._mmr.calls, f'{looks}: the order was proposed again'
+        assert gateway.sleeve_holdings('s2p') == {}, looks
+
+
+@pytest.mark.parametrize('status, filled, receipts, journaled', [
+    ('Filled', 25.0, [('e1', 901, 25.0, 200.0)], {'AAPL': 25.0}),
+    ('Cancelled', 0.0, [], {}),
+    ('Inactive', 0.0, [], {}),
+    ('Submitted', 0.0, [], {}),
+    ('Unknown', 25.0, [('e1', 901, 25.0, 200.0)], {'AAPL': 25.0}),      # the flag is the tracker's word, not the status
+    ('', 25.0, [('e1', 901, 25.0, 200.0)], {'AAPL': 25.0}),
+])
+def test_control_the_same_rows_settle_once_the_tracker_vouches_for_the_quantity(
+        tmp_duckdb_path, status, filled, receipts, journaled):
+    """Copied both ways: with `fillQuantityKnown: True` the same rows resolve - by their numbers and
+    receipts, not by their status - so the refusals above are about the flag and nothing else."""
+    reply = snapshot_reply(orders=[_order_row_that(status, True, filled)],
+                           executions=[receipt_row(*receipt) for receipt in receipts])
+    assert evidence_from_snapshot(reply, [901]).orders[0].fill_quantity_known is True
+    gateway = _sleeve(tmp_duckdb_path, reply)
+    report = reconcile_sleeve('s2p', gateway)
+    assert report.inserted == len(receipts) and gateway.sleeve_holdings('s2p') == journaled
+
+
+_what_a_flag_can_be = st.sampled_from([MISSING, False, None, True])
+_what_a_quantity_can_be = st.one_of(st.sampled_from(UNREADABLE + [0.0, 7.0, 25.0, UNSET]),
+                                    st.floats(min_value=0.0, max_value=1e6))
+SNAPSHOT_FLAGS = {'account_confirmed': 'account_confirmed', 'execution_receipts_available': 'receipts_available',
+                  'executions_complete': 'history_complete', 'orders_complete': 'orders_complete',
+                  'complete': 'complete'}
+
+
+def _with(mapping: dict, **said) -> dict:
+    """``mapping`` with each key set to what is ``said`` of it - or without the key, for MISSING."""
+    changed = dict(mapping)
+    for key, value in said.items():
+        if value is MISSING:
+            changed.pop(key, None)
+        else:
+            changed[key] = value
+    return changed
+
+
+@settings(max_examples=400, deadline=None)
+@example(status='Filled', broker_status='Filled', known=MISSING, ambiguous=MISSING, filled=None, total=25.0,
+         remaining=0.0, receipts='none', flags=(True, True, True, True, True))              # the review's row
+@example(status='Filled', broker_status='Filled', known=False, ambiguous=False, filled=25.0, total=25.0,
+         remaining=0.0, receipts='cover what the row says filled', flags=(True, True, True, True, True))
+@example(status='Cancelled', broker_status='Cancelled', known=MISSING, ambiguous=True, filled=0.0, total=25.0,
+         remaining=0.0, receipts='none', flags=(True, True, True, True, MISSING))
+@example(status='Filled', broker_status='Filled', known=True, ambiguous=True, filled=25.0, total=25.0,
+         remaining=0.0, receipts='cover the whole order', flags=(MISSING, True, True, True, True))
+@example(status='Submitted', broker_status='Filled', known=None, ambiguous=None, filled=25.0, total=25.0,
+         remaining=0.0, receipts='cover the whole order', flags=(True, MISSING, False, MISSING, True))
+@given(status=st.sampled_from(ORDER_STATUSES), broker_status=st.sampled_from(ORDER_STATUSES),
+       known=_what_a_flag_can_be, ambiguous=_what_a_flag_can_be, filled=_what_a_quantity_can_be,
+       total=_what_a_quantity_can_be, remaining=_what_a_quantity_can_be,
+       receipts=st.sampled_from(['none', 'cover what the row says filled', 'cover the whole order']),
+       flags=st.tuples(*[_what_a_flag_can_be] * 5))
+def test_every_flag_of_the_evidence_is_its_own_key_of_the_snapshot_and_nothing_else(
+        status, broker_status, known, ambiguous, filled, total, remaining, receipts, flags):
+    """For ALL order rows and snapshots: a flag of the evidence is True exactly when the snapshot says
+    True under that flag's own key - not when the status is terminal, not when the numbers add up, not
+    when the receipts cover the fill, not when the other flags or the overall verdict say so."""
+    row = _with(order_row(901, 'AAPL', 'BUY', status, filled=filled, totalQuantity=total, remaining=remaining,
+                          brokerStatus=broker_status), fillQuantityKnown=known, identityAmbiguous=ambiguous)
+    covered = {'none': None, 'cover what the row says filled': filled, 'cover the whole order': 25.0}[receipts]
+    executions = [] if covered is None else [receipt_row('e1', 901, covered, 200.0)]
+    reply = _with(snapshot_reply(orders=[row], executions=executions), **dict(zip(SNAPSHOT_FLAGS, flags)))
+    evidence = evidence_from_snapshot(reply, [901])
+    (observation,) = evidence.orders
+    assert observation.fill_quantity_known is (known is True)
+    assert observation.identity_ambiguous is (ambiguous is True)
+    for (key, attribute), said in zip(SNAPSHOT_FLAGS.items(), flags):
+        assert getattr(evidence, attribute) is (said is True), key
+    # ... and a row nobody vouches for never settles its order, whatever the rest of it says
+    if known is not True and all(said is True for said in flags):
+        gateway = FakeGateway(proposals=[executed(1, 'AAPL', 'BUY', 25)], positions={'AAPL': 25.0}, evidence=evidence)
+        with pytest.raises(Refusal) as refusal:
+            reconcile_sleeve('s2p', gateway)
+        assert refusal.value.code == 'EXECUTIONS_INCOMPLETE' and gateway.recorded == []
+
+
+@pytest.mark.parametrize('said', [MISSING, False, None], ids=['the key is absent', 'False', 'None'])
+@pytest.mark.parametrize('key', list(SNAPSHOT_FLAGS))
+def test_one_flag_the_snapshot_does_not_give_refuses_whatever_the_other_flags_and_the_rows_say(
+        tmp_duckdb_path, key, said):
+    """The order is Filled, vouched for, and its receipt is there; four of the five flags say yes. The
+    fifth - absent, as from an older server, or False - is not made up from the other four, from the
+    account being named, or from the journal being healthy: reconcile refuses and journals nothing."""
+    reply = _with(snapshot_reply(orders=[order_row(901, 'AAPL', 'BUY', 'Filled', filled=25.0)],
+                                 executions=[receipt_row('e1', 901, 25.0, 200.0)]), **{key: said})
+    assert all(reply.get(other) is True for other in SNAPSHOT_FLAGS if other != key)
+    assert reply['account'] == ACCOUNT and reply['journal_healthy'] is True and reply['positions_complete'] is True
+    evidence = evidence_from_snapshot(reply, [901])
+    assert {attribute: getattr(evidence, attribute) for attribute in SNAPSHOT_FLAGS.values()} == {
+        attribute: other != key for other, attribute in SNAPSHOT_FLAGS.items()}
+    gateway = _sleeve(tmp_duckdb_path, reply)
+    with pytest.raises(Refusal) as refusal:
+        reconcile_sleeve('s2p', gateway)
+    assert refusal.value.code == ('EXECUTIONS_INCOMPLETE' if key == 'complete' else 'EXECUTIONS_UNREADABLE')
+    assert gateway.sleeve_holdings('s2p') == {}
 
 
 def test_rows_that_are_not_rows_are_dropped_and_the_order_is_then_unknown(tmp_duckdb_path):
