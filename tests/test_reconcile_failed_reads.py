@@ -38,6 +38,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import duckdb
+import msgpack
 import pytest
 from ib_async import Position
 
@@ -46,6 +47,7 @@ from trader import mmr_cli
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.position_groups import PositionGroupStore
 from trader.data.proposal_store import ProposalStore
+from trader.messaging.clientserver import pack, unpack
 from trader.trading import proposal_outcome
 from trader.trading.proposal import TradeProposal
 from trader.trading.reconciliation import INPUTS, reconcile
@@ -489,6 +491,24 @@ async def test_whatever_it_could_not_read_reconcile_sends_nothing_and_changes_no
     assert trader.client.ib.cancelOrder.call_count == 0, 'a cancel reached the broker'
     assert _proposal_rows(trader) == before
     assert len(trader.event_store.query_by_order_ids([77, 88])) == events
+
+
+# --------------------------------------------------------------------------- the wire
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reads', [(), ('open_orders',), INPUTS], ids=lambda reads: '+'.join(reads) or 'none')
+async def test_the_report_crosses_the_rpc_wire_as_plain_values(trader, monkeypatch, reads):
+    """`mmr reconcile` gets the report over the RPC socket. The two new keys
+    are a boolean and a mapping of text to text: packed by msgpack ALONE - no
+    extension type, no dill fallback - the report comes back equal, and so it
+    does through the RPC layer's own pack and unpack."""
+    for read in reads:
+        _break(monkeypatch, trader, read)
+    report = await trader.reconcile_with_broker()
+    assert type(report['incomplete']) is bool
+    assert all(type(name) is str and type(reason) is str for name, reason in report['unreadable'].items())
+    assert msgpack.unpackb(msgpack.packb(report), strict_map_key=False) == report
+    assert unpack(pack(report)) == report
 
 
 # --------------------------------------------------------------------------- `mmr reconcile`
