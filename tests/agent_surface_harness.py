@@ -1451,6 +1451,62 @@ UNANSWERED = (
 )
 
 
+# --------------------------------------------------------------------------- a call that comes back with no answer
+
+# A call to trader_service ends in one of THREE ways. It raises (UNANSWERED,
+# above). It is answered with a verdict - a SuccessFail (ANSWERS, below). Or it
+# RETURNS, and what it returns is not an answer at all: the real client reads a
+# reply's result as the type its caller asked for only when the result is a
+# list, and hands on unread whatever else the reply carries - None when the
+# handler returned nothing, a mapping, a word, a number. While "not answered"
+# was every ``raise`` of the client and "answered" was nine SuccessFails, this
+# third ending was nowhere: a ``close_position`` that sent the close again
+# ``if result is None`` - nothing came back, so nothing happened - passed every
+# test.
+#
+# As with UNANSWERED, what comes back is MADE by the real client over the
+# scripted wire: the far side's reply carries a result, and what a test hands
+# the SDK is what the client handed back for it.
+
+@dataclass(frozen=True)
+class Replied:
+    """trader_service's handler RETURNED ``result`` - whatever that is - and the
+    reply came back."""
+    how: str
+    result: Any
+
+    def of(self, method: str = 'place_order_simple', reads_as: Any = SuccessFail):
+        """What a call of ``method`` comes back with when the reply carries this
+        result - made by the real client, anew each time. (It raises what the
+        client raises where the result is a list the client cannot read as the
+        type that was asked for.)"""
+        def reply(request):
+            return [clientserver.pack({'req_id': request['req_id'], 'result': self.result, 'error': False})]
+        return _one_call(_Wire(reply=reply), method, reads_as)
+
+    def to(self, method: str = 'place_order_simple') -> Callable:
+        """What the fake RPC does with a call of ``method``: this comes back."""
+        return lambda *args, **kwargs: self.of(method)
+
+
+# What the real client hands on UNREAD: each is a reply whose result is not a
+# list. (None is what a handler that returns nothing sends; the others are
+# what a far side that is not the one this client was written for might.)
+NOT_AN_ANSWER = (
+    Replied('nothing: the handler returned None', None),
+    Replied('an empty mapping', {}),
+    Replied('a mapping that says it went well', {'success': True, 'orderId': 1090}),
+    Replied('a word', 'ok'),
+    Replied('no words', ''),
+    Replied('zero', 0),
+    Replied('an order id', 1090),
+    Replied('yes', True),
+    Replied('no', False),
+    Replied('a price', 11.37),
+    Replied('bytes', b'\x93\x01\x02\x03'),
+)
+
+
 # --------------------------------------------------------------------------- what the far side answers an order with
 
 def _the_reduction_placed_the_opening_refused() -> SuccessFail:
