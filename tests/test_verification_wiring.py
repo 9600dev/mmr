@@ -195,6 +195,20 @@ _ORACLE_EXCLUSIONS = {
     # contract is evaluated), which mutmut never mutates: no body mutant can
     # change its answer.
     'tests/invariants/test_contracts_leave_the_process_alone.py',
+    # U33 (BUG-10, 2026-12-13): an opening order is judged on every working
+    # order the broker reports on its side, and no count of working orders
+    # stands between a holding and its exit - both through the real order
+    # paths on a durable trader. What it constrains is
+    # Trader.aggregate_position_value and Trader.every_working_order in
+    # trading_runtime.py, which is outside only_mutate; their wrong versions
+    # are applied by hand (63 of them: the unit's kill table). In the oracle
+    # its 250-odd placements would be re-run for every mutant of every kernel
+    # function an order passes through, which is the reason the
+    # through-the-stack files of WP-03 are outside it. Not measured: whether
+    # it would kill a mutant of gate_valuation.aggregate_exposure that the
+    # two files of that function in the oracle leave alive. Move it in when
+    # trading_runtime.py enters only_mutate.
+    'tests/invariants/test_concentration_counts_every_order.py',
 }
 
 
