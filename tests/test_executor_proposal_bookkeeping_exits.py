@@ -1,10 +1,11 @@
 """The executor's proposal bookkeeping changes nothing an exit does (exit safety of BUG-13).
 
-An opening that is refused between ``propose`` and ``approve`` withdraws the proposal it
-created (BUG-13, tests/test_executor_refused_opening_proposal.py). That may not refuse,
-delay, shrink or resize an exit, or cancel a protective order that stays working. This file
-is the measurement behind it: every exit is driven twice - with the withdrawal, and with it
-switched off, which is the executor as it was before - and the two runs are compared.
+An opening that is refused, or fails, between ``propose`` and ``approve`` withdraws the
+proposal it created (BUG-13, tests/test_executor_refused_opening_proposal.py). That may not
+refuse, delay, shrink or resize an exit, or cancel a protective order that stays working.
+This file is the measurement behind it: every exit is driven twice - with the withdrawal,
+and with it switched off, which is the executor as it was before - and the two runs are
+compared.
 
 OVER THE MODEL BROKER (a real AutoExecutor, tests/executor_model_broker.py), with the
 proposals ALSO written to a real ``ProposalStore`` in the executor's database, so that the
@@ -15,9 +16,10 @@ holds, a close beside shares nobody attributes, a close deferred behind somebody
 order, the journal-independent emergency path, a part-filled close, a close after a
 restart, a pyramided stack, one of two strategies selling, a holding sold between two
 others, a holding bought on the next bar under a 300 s cooldown (a refused opening arms
-none). And the exits around a pyramid ADD that is refused while the strategy holds: the
-stack sold by signal, by the operator, by its time exit, by the emergency path, by its own
-stop, after a later add that is bought; and a close that is RESUMED after a lost reply.
+none). And the exits around a pyramid ADD that is refused, or fails, while the strategy
+holds: the stack sold by signal, by the operator, by its time exit, by the emergency path,
+by its own stop, after a later add that is bought; and a close that is RESUMED after a lost
+reply.
 Compared: every call the executor makes to the trader (name and arguments, in order),
 every order at the broker, the executor's own tables, its intent journal and the model
 clock at the end - which moves on every reading, so one more or one fewer clock read would
@@ -102,8 +104,19 @@ def _refuse_the_next_opening(harness):
     harness.executor.authority_check = lambda strategy, generation: next(answers, True)
 
 
-def _a_refused_buy(harness, quantity, **fields):
-    _refuse_the_next_opening(harness)
+def _fail_the_next_opening_before_approve(harness):
+    answers = iter([True])
+
+    def check(strategy, generation):
+        for answer in answers:
+            return answer
+        raise RuntimeError('authority unavailable')
+
+    harness.executor.authority_check = check
+
+
+def _a_refused_buy(harness, quantity, *, fails=False, **fields):
+    (_fail_the_next_opening_before_approve if fails else _refuse_the_next_opening)(harness)
     proposed, approved = len(harness.broker.propose_calls), len(harness.broker.approve_calls)
     harness.buy(OWNER, ALPHA.conid, quantity, deployment_generation=GENERATION, **fields)
     assert len(harness.broker.propose_calls) == proposed + 1, 'premise: the opening got as far as its proposal'
@@ -135,17 +148,23 @@ def _refused_opening_then_bought_inside_the_cooldown_and_sold(harness):
     harness.manage()
 
 
-def _stack_with_a_refused_add(harness, **fields):
+def _stack_with_a_refused_add(harness, *, fails=False, **fields):
     open_holding(harness, pyramid_max_adds=1, **fields)
     harness.manage()
     harness.clock.advance(60)
-    _a_refused_buy(harness, 60, pyramid_max_adds=1)
+    _a_refused_buy(harness, 60, fails=fails, pyramid_max_adds=1)
     assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140
     harness.manage()
 
 
 def _refused_add_then_sell_signal(harness):
     _stack_with_a_refused_add(harness)
+    harness.sell(OWNER, ALPHA.conid)
+    harness.manage()
+
+
+def _failed_add_then_sell_signal(harness):
+    _stack_with_a_refused_add(harness, fails=True)
     harness.sell(OWNER, ALPHA.conid)
     harness.manage()
 
@@ -248,8 +267,9 @@ EXITS = {
     'sold between two holdings': (after_a_refused_opening(_sold_between_two_holdings), STOPPED_THEN_CLOSED * 2, 1),
     'bought inside the cooldown, then sold': (_refused_opening_then_bought_inside_the_cooldown_and_sold,
                                               STOPPED_THEN_CLOSED, 1),
-    # A pyramid add is refused while the strategy holds; then the stack leaves.
+    # A pyramid add is refused (or fails) while the strategy holds; then the stack leaves.
     'refused add, then sell signal': (_refused_add_then_sell_signal, STOPPED_THEN_CLOSED, 1),
+    'failed add, then sell signal': (_failed_add_then_sell_signal, STOPPED_THEN_CLOSED, 1),
     'refused add, then operator close': (_refused_add_then_operator_close, STOPPED_THEN_CLOSED, 1),
     'refused add, then time exit': (_refused_add_then_time_exit, STOPPED_THEN_CLOSED, 1),
     'refused add, then emergency exit': (_refused_add_then_emergency_exit,
@@ -300,7 +320,8 @@ def test_an_exit_reaches_the_broker_the_same_with_the_bookkeeping_as_without_it(
     # (this model never moves a proposal's row, so every row that is not PENDING is the bookkeeping's)...
     moved = [row for row in rows if row[2] != 'PENDING']
     assert len(moved) == withdrawn and all(
-        (action, status, reason) == ('BUY', 'REJECTED', REFUSAL)
+        (action, status) == ('BUY', 'REJECTED')
+        and reason in (REFUSAL, 'opening failed before approval: authority unavailable')
         for _number, action, status, reason in moved)
     assert rows_before == [(number, action, 'PENDING', '') for number, action, _status, _reason in rows]
     # ...which had nothing to report, because nothing was left behind...
@@ -330,7 +351,7 @@ def test_the_comparison_can_tell_two_runs_apart():
 
 def test_the_scenarios_pass_through_the_new_code():
     """So that "the same with as without" is about code that ran: the withdrawal is called
-    for the refused add."""
+    for the refused and for the failed add."""
     withdrawals = []
     withdraw = AutoExecutor._withdraw_unapproved_proposals
 
@@ -340,9 +361,11 @@ def test_the_scenarios_pass_through_the_new_code():
         return answer
 
     with mock.patch.object(AutoExecutor, '_withdraw_unapproved_proposals', withdrawing):
-        with executor_with_a_proposal_store() as (harness, _heard, _store):
-            EXITS['refused add, then a resumed close'][0](harness)
-    assert withdrawals == [('OPEN', REFUSAL, [])]
+        for name in ('refused add, then a resumed close', 'failed add, then sell signal'):
+            with executor_with_a_proposal_store() as (harness, _heard, _store):
+                EXITS[name][0](harness)
+    assert withdrawals == [('OPEN', REFUSAL, []),
+                           ('OPEN', 'opening failed before approval: authority unavailable', [])]
 
 
 # ---------------------------------------------------------------------------

@@ -34,10 +34,12 @@ tests/test_executor_proposal_bookkeeping_exits.py.
 import logging
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
-from test_intent_support import CONID, OWNER, SnapshotSDK, build_executor, make_work
+from test_intent_support import CONID, OWNER, SnapshotSDK, TS, build_executor, make_work
 from trader.data.proposal_store import ProposalStore
+from trader.objects import Action
 from trader.strategy.auto_executor import AutoExecutor
 from trader.trading.proposal import TradeProposal
 
@@ -120,7 +122,23 @@ WORLDS = {
 }
 # The two in which a proposal of the intent has REACHED APPROVAL: an order may be on its way.
 REACHED_APPROVAL = ('swap lost to APPROVED', 'a rival claimed before the read')
+# The opening is REFUSED: asked again after propose, the answer is no.
 AUTHORITY_CAUSES = ('generation revoked', 'kill switch', 'live arm')
+# The opening FAILS after propose returned its proposal and before approve is called:
+# cause -> what the exception says (and so what the intent's error says).
+EXCEPTION_CAUSES = {'the id write raises': 'journal write failed',
+                    'the authority check raises': 'authority unavailable'}
+CAUSES = AUTHORITY_CAUSES + tuple(EXCEPTION_CAUSES)
+
+
+def error_of(cause):
+    """What the intent is filed with."""
+    return EXCEPTION_CAUSES.get(cause, REFUSAL)
+
+
+def reason_of(cause):
+    """What the withdrawn proposal says about why."""
+    return f'opening failed before approval: {EXCEPTION_CAUSES[cause]}' if cause in EXCEPTION_CAUSES else REFUSAL
 
 
 def _world(tmp_path, monkeypatch, world):
@@ -145,13 +163,33 @@ def _world(tmp_path, monkeypatch, world):
 
 def _arrange(cause, executor, sdk, monkeypatch):
     """Make the opening's authority, kill switch or live arm change while its proposal
-    is being created."""
+    is being created - or make the step after ``propose`` fail."""
     if cause == 'generation revoked':
         answers = iter([True, False])
         executor.authority_check = lambda strategy, generation: next(answers, False)
         return
+    if cause == 'the authority check raises':
+        answers = iter([True])
+
+        def check(strategy, generation):
+            for answer in answers:
+                return answer                   # asked when the opening is decided...
+            raise RuntimeError(EXCEPTION_CAUSES[cause])     # ...and again before it is approved
+
+        executor.authority_check = check
+        return
     executor.authority_check = lambda strategy, generation: True
-    if cause == 'kill switch':
+    if cause == 'the id write raises':
+        update, failed = executor.intents.update, []
+
+        def the_number_is_not_written(intent, **changes):
+            if changes.get('proposal_id') is not None and not failed:
+                failed.append(changes['proposal_id'])
+                raise OSError(EXCEPTION_CAUSES[cause])
+            return update(intent, **changes)
+
+        monkeypatch.setattr(executor.intents, 'update', the_number_is_not_written)
+    elif cause == 'kill switch':
         sdk.after_propose.append(lambda number: monkeypatch.setenv('MMR_AUTO_EXECUTE_DISABLED', '1'))
     else:
         assert cause == 'live arm'
@@ -212,33 +250,40 @@ def refused_opening(tmp_path, monkeypatch, caplog, cause, world):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('world', sorted(WORLDS))
-@pytest.mark.parametrize('cause', AUTHORITY_CAUSES)
+@pytest.mark.parametrize('cause', CAUSES)
 def test_a_refused_opening_leaves_no_pending_proposal_or_says_which(tmp_path, monkeypatch, caplog, cause, world):
     after, left = WORLDS[world]
     seen = refused_opening(tmp_path, monkeypatch, caplog, cause, world)
     try:
         opening = seen.opening
         (number, status), = seen.proposals
+        # The number the intent recorded - none when it was the write of the number that failed.
+        recorded = None if cause == 'the id write raises' else number
+        named = f'#{number}' if recorded else 'number not recorded,'
         # Nothing was approved, and nothing reached the broker.
         assert seen.sdk.approve_calls == [] and seen.sdk.broker == {}
-        assert number == opening['payload']['proposal_id'] and status == after
-        # THE PROPERTY: no proposal of the intent is still approvable, or one ERROR names it.
+        assert opening['payload'].get('proposal_id') == recorded and status == after
+        # THE PROPERTY: no proposal of the intent is still approvable, or one ERROR names the
+        # intent - and the proposal, by the number the intent has for it.
         if opening['status'] == 'REJECTED':
-            assert status != 'PENDING' or (len(seen.errors) == 1 and f'#{number} ' in seen.errors[0])
+            assert status != 'PENDING' or (len(seen.errors) == 1 and opening['intent_id'] in seen.errors[0]
+                                           and f': {named} ' in seen.errors[0])
         # What the helper answered: asked once, with the cause, and it says what it LEFT.
-        assert seen.withdrawals == [(REFUSAL, [(number, word) for word in left])]
+        assert seen.withdrawals == [(reason_of(cause), [
+            (recorded if word == 'unreadable' else number, word) for word in left])]
         # One ERROR for whatever was left, none when nothing was.
         assert seen.errors == [error_line(opening, {
-            'unreachable': f'#{number} unreadable (OSError: database is locked)',
+            'unreachable': f'{named} unreadable (OSError: database is locked)',
             'swap lost to APPROVED': f'#{number} APPROVED',
-            'a rival claimed before the read': f'#{number} APPROVED'}[world])] if left else seen.errors == []
+            'a rival claimed before the read': f'#{number} APPROVED'}[world], reason_of(cause))] if left \
+            else seen.errors == []
         if status == 'REJECTED':
-            assert seen.store.get(number).rejection_reason == REFUSAL
+            assert seen.store.get(number).rejection_reason == reason_of(cause)
         if world not in REACHED_APPROVAL:
             # The intent is filed exactly as it was before the withdrawal existed: REJECTED,
             # with the cause, and the instrument is free. (How the two cells in which the
             # proposal had reached approval are filed is not stated here: see the test below.)
-            assert opening['status'] == 'REJECTED' and opening['payload']['error'] == REFUSAL
+            assert opening['status'] == 'REJECTED' and opening['payload']['error'] == error_of(cause)
             assert seen.executor.intents.all(strategy=OWNER, conid=CONID, active=True) == []
     finally:
         seen.executor.intents.journal.close()
@@ -261,6 +306,82 @@ def test_an_opening_whose_proposal_reached_approval_before_the_withdrawal_stays_
             f"filed {seen.opening['status']} while its proposal is APPROVED: the order will never be attributed"
     finally:
         seen.executor.intents.journal.close()
+
+
+# ---------------------------------------------------------------------------
+# An opening that FAILS before approve: only with a proposal in hand, only an opening
+# ---------------------------------------------------------------------------
+
+def _executor_on_one_file(tmp_path, monkeypatch):
+    executor, sdk, store = _world(tmp_path, monkeypatch, 'same file')
+    return executor, sdk, store, _spy_on_the_withdrawal(executor, monkeypatch)
+
+
+def test_an_opening_whose_propose_raised_has_nothing_to_withdraw_and_asks_no_store(tmp_path, monkeypatch, caplog):
+    """``propose`` fails because the proposal database is locked: no proposal was created,
+    so there is nothing to withdraw - and the store that just could not be written is not
+    asked a second time on the worker thread, ahead of the exits queued behind this opening
+    (each such question waits out the store's lock retry, up to 110 s)."""
+    executor, sdk, store, withdrawals = _executor_on_one_file(tmp_path, monkeypatch)
+    asked = []
+    monkeypatch.setattr(executor, '_approval_proposal_store', lambda: asked.append('store') or store)
+
+    def propose(**kwargs):
+        raise OSError('database is locked')
+
+    monkeypatch.setattr(sdk, 'propose', propose)
+    try:
+        with caplog.at_level(logging.ERROR):
+            executor._process_signal(make_work(quantity=4))
+        opening, = executor.intents.all(kind='OPEN')
+        assert opening['status'] == 'REJECTED' and opening['payload']['error'] == 'database is locked'
+        assert opening['payload'].get('proposal_id') is None
+        assert withdrawals == [] and asked == [] and executor._proposal_store is None
+        assert _withdrawal_errors(caplog) == [] and store.query() == []
+    finally:
+        executor.intents.journal.close()
+
+
+@pytest.mark.parametrize('approve', ['raises', 'answers a refusal'])
+def test_an_opening_that_reached_approve_is_not_withdrawn(tmp_path, monkeypatch, approve):
+    """Once ``approve`` was called the proposal is the approver's: the trader may hold an
+    order for it. Nothing is withdrawn, whatever the answer."""
+    executor, sdk, store, withdrawals = _executor_on_one_file(tmp_path, monkeypatch)
+
+    def refuses(number, **kwargs):
+        sdk.approve_calls.append(number)
+        if approve == 'raises':
+            raise ConnectionError('connection reset by peer')
+        return SimpleNamespace(is_success=lambda: False, error='order rejected by broker', obj=None)
+
+    monkeypatch.setattr(sdk, 'approve', refuses)
+    try:
+        executor._process_signal(make_work(quantity=4))
+        opening, = executor.intents.all(kind='OPEN')
+        number = opening['payload']['proposal_id']
+        assert opening['status'] == ('UNKNOWN' if approve == 'raises' else 'REJECTED')
+        assert sdk.approve_calls == [number] and withdrawals == []
+        assert (store.get(number).status, store.get(number).rejection_reason) == ('PENDING', '')
+    finally:
+        executor.intents.journal.close()
+
+
+def test_a_close_that_fails_before_approve_is_not_the_withdrawals_business(tmp_path, monkeypatch):
+    """The withdrawal is for openings. A close whose proposal exists and whose number could
+    not be written is filed as it always was, and the helper is not called for it."""
+    executor, sdk, store, withdrawals = _executor_on_one_file(tmp_path, monkeypatch)
+    try:
+        executor._process_signal(make_work(quantity=4))
+        assert executor.state.open_position(OWNER, CONID)['quantity'] == 4
+        _arrange('the id write raises', executor, sdk, monkeypatch)
+        executor._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
+        close, = executor.intents.all(kind='CLOSE')
+        assert close['status'] == 'REJECTED' and close['payload']['error'] == 'journal write failed'
+        assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL']
+        assert withdrawals == [], 'the withdrawal was called for a close'
+        assert executor.state.open_position(OWNER, CONID)['quantity'] == 4, 'the holding is still there'
+    finally:
+        executor.intents.journal.close()
 
 
 # ---------------------------------------------------------------------------

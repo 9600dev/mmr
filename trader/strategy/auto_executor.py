@@ -2038,6 +2038,10 @@ class AutoExecutor:
         ident = payload['ident']
         self.intents.update(intent, status='SUBMITTING', submitted_at=time.time())
         approve_started = False
+        # The proposal this attempt has in hand, if any: what the handler below
+        # reads to tell a failure that left a proposal behind from one that
+        # never created any.
+        proposal_id = None
         try:
             proposal_id = payload.get('proposal_id')
             if proposal_id is None:
@@ -2082,6 +2086,16 @@ class AutoExecutor:
                 # DEFERRED names the foreign orders and changes nothing).
                 self._defer_close(intent, deferral)
                 return
+            if action == 'BUY' and not approve_started and proposal_id is not None:
+                # An opening that failed with its proposal already created
+                # (the write of its number raised, or the authority check
+                # did) is filed REJECTED below like one that was refused, and
+                # leaves the same approvable proposal behind: withdraw it
+                # first. Only with a proposal in hand: when propose itself
+                # raised there is nothing to withdraw, and a store that could
+                # not be written is not asked again ahead of the exits queued
+                # behind this opening.
+                self._withdraw_unapproved_proposals(intent, f'opening failed before approval: {error}')
             # Even a connection error may occur after server receipt. The
             # absence of a reply is never proof that the broker did nothing:
             # UNKNOWN once approval began, REJECTED before it.
