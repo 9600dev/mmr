@@ -1125,6 +1125,175 @@ def test_under_json_the_document_is_all_that_is_said_of_a_reply_that_never_arriv
     assert len(documents) == 1 and _says_what_was_lost_and_no_more(documents[0], error), (
         f'the reply was lost ({lost}: {error}) and the command printed {out!r}')
     assert err == '', f'the reply was lost ({lost}) and the command adds, on stderr: {err!r}'
+# --------------------------------------------------------------------------
+# An order whose option could not be resolved: nothing was handed over, and
+# that is what is printed - not UNKNOWN
+# --------------------------------------------------------------------------
+#
+# The two tests of an option IB does not know (far above) only require the
+# refusal to be CONTAINED in what is printed, and no test types an order whose
+# QUESTION was not answered at all. With the order call of `options buy|sell`
+# inside a `try` whose handler answers every error with UNKNOWN - what a fix
+# of BUG-73 made in the command looks like, or one made in the SDK with the
+# resolution of the contract inside the `try` - an order that provably never
+# left was printed, under its action, as 'UNKNOWN: Could not resolve option
+# contract: ...; reconcile before retrying': the order may be at the broker.
+# Every test of this file passed. (The SDK's side of it is statement 6 of
+# tests/invariants/test_option_order_arguments.py.)
+
+def _no_such_option(typed, expiry, strike, right):
+    """The SDK's refusal of an order for an option IB does not know, as the dispatcher reports it -
+    whole. It names the option as the command handed it over."""
+    return f'Error: Could not resolve option contract: {typed.upper()} {expiry} {strike} {right}'
+
+
+def _nothing_was_handed_over(desk, typed, expiry, strike, right):
+    """The premise: IB was asked once, for the option typed, and no order reached the server."""
+    assert len(desk.asked) == 1, f'IB is asked once which option this is, and was asked {len(desk.asked)} times'
+    question = desk.asked[0]
+    assert (question.symbol, question.lastTradeDateOrContractMonth, question.strike, question.right) == (
+        typed.upper(), expiry.replace('-', ''), strike, right)
+    assert desk.orders == [], 'the case: no order was handed over'
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('as_json', [True, False], ids=['under --json', 'without --json'])
+@pytest.mark.parametrize('words, expiry, strike, right, quantity, limit, market', CASES)
+@pytest.mark.parametrize('typed', list(UNDERLYINGS_TYPED))
+def test_an_option_ib_does_not_know_is_printed_as_that_refusal_and_no_more(
+        typed, words, expiry, strike, right, quantity, limit, market, as_json, side):
+    """HARM. UNKNOWN means "the order may be at the broker: reconcile before you retry". Printed of an
+    order that was never handed over - IB knows no such option - it sends the operator looking for an
+    order that does not exist, while the hedge they meant to buy, or the position they meant to
+    close, is not on. What is printed is the refusal that names the option, whole, in both views: no
+    answer to an order (there was none), nothing after the refusal, nothing on the other stream."""
+    desk = OptionDesk([])                       # IB answers the question with no contract
+
+    out, err = _typed_and_said(sdk_over(desk), 'options', side, typed, *words, as_json=as_json)
+
+    _nothing_was_handed_over(desk, typed, expiry, strike, right)
+    refusal = _no_such_option(typed, expiry, strike, right)
+    if as_json:
+        assert _documents(out) == [{'success': False, 'message': refusal}], (
+            f'{side} {typed} {" ".join(words)}: IB knows no such option, nothing was handed over, and the '
+            f'command printed {out!r}')
+    else:
+        assert _one_line(out) == refusal, (
+            f'{side} {typed} {" ".join(words)}: IB knows no such option, nothing was handed over, and the '
+            f'operator reads {_one_line(out)!r}')
+    assert err == ''
+    assert mmr_cli._exit_code == 1
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('as_json', [True, False], ids=['under --json', 'without --json'])
+@settings(max_examples=200, deadline=None)
+@example(order=_SEVEN_PUTS)
+@example(order=_FIVE_HUNDRED_CALLS)
+@example(order=_HALF_A_PUT)
+@example(order=_A_CALL_DEEP_IN_THE_MONEY)
+@given(order=_ORDERS)
+def test_whichever_option_ib_does_not_know_what_is_printed_is_that_refusal_and_no_more(as_json, side, order):
+    """The same for any order typed - the four of the table are four: a command that answers UNKNOWN
+    only above a hundred contracts, under a strike of 5 or at market is met by none of them."""
+    words, _ = _as_typed(order)
+    desk = OptionDesk([])
+
+    out, err = _typed_and_said(sdk_over(desk), 'options', side, *words, as_json=as_json)
+
+    _nothing_was_handed_over(desk, order['typed'], order['expiry'], order['strike'], order['right'])
+    refusal = _no_such_option(order['typed'], order['expiry'], order['strike'], order['right'])
+    if as_json:
+        assert _documents(out) == [{'success': False, 'message': refusal}], (
+            f'{side} {" ".join(words)}: IB knows no such option and the command printed {out!r}')
+    else:
+        assert _one_line(out) == refusal, (
+            f'{side} {" ".join(words)}: IB knows no such option and the operator reads {_one_line(out)!r}')
+    assert err == ''
+    assert mmr_cli._exit_code == 1
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('as_json', [True, False], ids=['under --json', 'without --json'])
+def test_an_option_ib_does_not_know_on_a_date_resolved_from_a_relative_expiry_is_printed_as_that_refusal(
+        as_json, side):
+    """`-e 3m` is resolved to a listed date first; the refusal names THAT date. The line that says which
+    date was taken is the command's own, as for an order that is placed: it is printed before the
+    refusal - under --json on the other stream - and nothing else is."""
+    desk = OptionDesk([])
+    sdk = sdk_over(desk)
+    sdk.options_expirations = lambda symbol: ['2027-01-15']        # one date listed: the closest to any target
+
+    out, err = _typed_and_said(sdk, 'options', side, 'spy', '-e', '3m', '-s', '520.5', '-r', 'P', '-q', '7',
+                               '--limit', '1.15', as_json=as_json)
+
+    _nothing_was_handed_over(desk, 'spy', '2027-01-15', 520.5, 'P')
+    refusal = _no_such_option('spy', '2027-01-15', 520.5, 'P')
+    if as_json:
+        assert _documents(out) == [{'success': False, 'message': refusal}]
+        assert _one_line(err) == 'Using expiration: 2027-01-15'
+    else:
+        assert _one_line(out) == f'Using expiration: 2027-01-15 {refusal}'
+        assert err == ''
+    assert mmr_cli._exit_code == 1
+
+
+class _UnansweredQuestionDesk(OptionDesk):
+    """A server that is asked which option this is and does not answer: the resolution call raises."""
+
+    def __init__(self, error):
+        super().__init__([])
+        self.error = error
+
+    def resolve_contract(self, contract):
+        super().resolve_contract(contract)
+        raise self.error
+
+
+# What the resolution call can raise, and the dispatcher's report of each - whole. The RPC client words
+# the timeout of ANY call '...; outcome UNKNOWN': here it is the outcome of a QUESTION that is unknown,
+# and the report says so in the client's words. It is not the answer to an order.
+QUESTION_NOT_ANSWERED = {
+    'timeout': (lambda: TimeoutError('RPC resolve_contract timed out after 10.0s; outcome UNKNOWN'),
+                'TimeoutError: RPC resolve_contract timed out after 10.0s; outcome UNKNOWN'),
+    'no route': (lambda: ConnectionError('RPC resolve_contract: no route before send deadline'),
+                 'Connection error: RPC resolve_contract: no route before send deadline'),
+    'undecodable': (lambda: RuntimeError('reply could not be decoded'), 'RuntimeError: reply could not be decoded'),
+    'server ValueError': (lambda: ValueError('Contract is missing its exchange'),
+                          'Error: Contract is missing its exchange'),
+    'server error of a type the client does not know': (
+        lambda: RPCError('RPC error (TraderException): resolve_contract()', exc_type='TraderException'),
+        'RPCError: RPC error (TraderException): resolve_contract()'),
+}
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('as_json', [True, False], ids=['under --json', 'without --json'])
+@pytest.mark.parametrize('lost', list(QUESTION_NOT_ANSWERED))
+@pytest.mark.parametrize('typed, case', [('spy', CASES[0]), ('aapl', CASES[1]), ('BRK B', CASES[3])],
+                         ids=['a put at a limit', 'a call at market', 'a put on a class share at market'])
+def test_a_question_ib_does_not_answer_is_printed_as_that_error_and_not_as_unknown(typed, case, lost, as_json, side):
+    """HARM. As for an option IB does not know - and here the error itself may be a timeout, which is
+    what an order call that lost its reply raises too. The difference is what was handed over: the
+    question was put and not answered, so no order exists anywhere. An UNKNOWN answer under the order's
+    action ("reconcile before retrying") is wrong for it whatever the question raised; what is printed
+    is the dispatcher's report of that error, whole."""
+    words, expiry, strike, right = case[:4]
+    build, report = QUESTION_NOT_ANSWERED[lost]
+    desk = _UnansweredQuestionDesk(build())
+
+    out, err = _typed_and_said(sdk_over(desk), 'options', side, typed, *words, as_json=as_json)
+
+    _nothing_was_handed_over(desk, typed, expiry, strike, right)
+    if as_json:
+        assert _documents(out) == [{'success': False, 'message': report}], (
+            f'{side} {typed} {" ".join(words)}: the question was not answered ({lost}), nothing was handed '
+            f'over, and the command printed {out!r}')
+    else:
+        assert _one_line(out) == report, (
+            f'{side} {typed} {" ".join(words)}: the question was not answered ({lost}), nothing was handed '
+            f'over, and the operator reads {_one_line(out)!r}')
+    assert err == ''
     assert mmr_cli._exit_code == 1
 
 

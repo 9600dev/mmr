@@ -105,6 +105,53 @@ def test_no_answer_is_a_refusal_naming_the_option():
         _ask(rows=[])
 
 
+def _ordered(desk, method, *option_and_size, **price):
+    """One order through `buy_option` / `sell_option`: (what the caller was answered, what it saw raised)."""
+    try:
+        return getattr(sdk_over(desk), method)(*option_and_size, **price), None
+    except Exception as raised:
+        return None, raised
+
+
+@pytest.mark.parametrize('method', ['buy_option', 'sell_option'])
+def test_an_order_for_an_option_ib_does_not_know_is_that_refusal_and_nothing_is_ordered(method):
+    """The test above asks the resolution by itself. Through the two methods that ORDER, the refusal
+    is what the caller sees - raised, whole, with nothing after it - and nothing was handed over. With
+    the resolution inside the `try` a fix of BUG-73 puts around the order call, the caller was given an
+    answer instead: 'UNKNOWN: ...: Could not resolve option contract: ...; reconcile before retrying'
+    - the order may be at the broker - for an order that never left. (Statement 6 of
+    tests/invariants/test_option_order_arguments.py says it for any option.)"""
+    desk = OptionDesk([])
+    told, seen = _ordered(desk, method, 'SPY', '2026-06-19', 520.5, 'P', 7, limit_price=1.15)
+    assert told is None, f'nothing was handed over and the caller is given an answer: {told.error!r}'
+    assert (type(seen), str(seen)) == (ValueError, 'Could not resolve option contract: SPY 2026-06-19 520.5 P'), (
+        f'IB knows no such option and the caller sees {seen!r}')
+    assert len(desk.asked) == 1 and desk.orders == []
+
+
+@pytest.mark.parametrize('method', ['buy_option', 'sell_option'])
+@pytest.mark.parametrize('unanswered', [TimeoutError('RPC resolve_contract timed out after 10.0s; outcome UNKNOWN'),
+                                        ConnectionError('RPC resolve_contract: no route before send deadline')],
+                         ids=['timeout', 'no route'])
+def test_an_order_whose_question_ib_does_not_answer_is_that_error_and_nothing_is_ordered(unanswered, method):
+    """The question was put and not answered: nothing was handed over, so there is no order whose
+    outcome could be unknown. The caller sees the error the question raised - its type and its
+    words - and is not answered UNKNOWN in its place, whatever the error is: a timeout here is not
+    the timeout of an order."""
+
+    class _NoAnswer(OptionDesk):
+        def resolve_contract(self, contract):
+            super().resolve_contract(contract)
+            raise unanswered
+
+    desk = _NoAnswer([])
+    told, seen = _ordered(desk, method, 'BRK B', '2027-01-15', 7.5, 'C', 500, market=True)
+    assert told is None, f'nothing was handed over and the caller is given an answer: {told.error!r}'
+    assert (type(seen), str(seen)) == (type(unanswered), str(unanswered)), (
+        f'the question raised {unanswered!r} and the caller sees {seen!r}')
+    assert len(desk.asked) == 1 and desk.orders == []
+
+
 @pytest.mark.parametrize('order', [(111, 222, 333), (333, 222, 111), (222, 333, 111)])
 def test_several_answers_never_resolve_to_a_later_row(order):
     """Which of several contracts is taken is BUG-72 (below). What is true
