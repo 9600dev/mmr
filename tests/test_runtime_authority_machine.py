@@ -24,11 +24,12 @@ result comes back, and the executor, when it reaches the signal in its queue.
 The machine puts events between dispatch and the first, and between the first
 and the second.
 
-Deliberately NOT generated, because each is a known defect pinned elsewhere as
-``xfail(strict)``: an entry without module / class_name and an emptied file
-(BUG-15), a failing persistence write (BUG-14), and a strategy whose own
-enable() ANSWERS a state that is not enabled instead of raising (NEW-WP-13-1:
-``ChildProcess`` below always reports the state it was asked to start in).
+Deliberately NOT generated: an entry without module / class_name and an emptied
+file (BUG-15), and a strategy whose own enable() ANSWERS a state that is not
+enabled instead of raising (NEW-WP-13-1: ``ChildProcess`` below always reports
+the state it was asked to start in), each a known defect pinned elsewhere as
+``xfail(strict)``; and a failing persistence write (BUG-14), which has a machine
+of its own in tests/test_runtime_disable_retry.py.
 
 What the machine reaches. "For ALL sequences" is the property it states; thirty
 examples of thirty steps are a sample of them, drawn with a weight on signals

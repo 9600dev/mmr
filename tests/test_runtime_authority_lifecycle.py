@@ -29,9 +29,11 @@ BUG-14 was pinned the same way (a disable whose persistence write fails was
 reported as done, and undone by a restart - or, with no restart at all, by the
 next edit of the entry or of the source). Its tests state "either the operator
 is told the disable did not stick, or it sticks", and pass since the failed
-write became the answer: the operator is told. The disable still does not
-stick; tests/test_runtime_disable_not_saved.py says what is and is not true
-after such a disable.
+write became the answer: the operator is told. Since decision 31 it also
+sticks: every reconcile pass writes it again until it lands, and until then it
+is what a reload restores. tests/test_runtime_disable_not_saved.py and
+tests/test_runtime_disable_retry.py say what is and is not true after such a
+disable.
 
 The last section is about what is STORED for an enable or a disable. It is the
 operator's last instruction, whatever state the instruction found the strategy

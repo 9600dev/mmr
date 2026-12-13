@@ -584,6 +584,12 @@ class StrategyRuntime():
         self._loading_strategies: Dict[str, Strategy] = {}
         # Bounded retry of failed strategy loads (see ``_note_load_failure``).
         self._load_failures: Dict[str, dict] = {}
+        # Strategies whose DISABLE could not be saved and has not been saved
+        # since: the instruction is in force in this process, decides what a
+        # reload restores, and is written again by every reconcile pass until
+        # it lands (see ``_retry_pending_disables``). In memory only: a restart
+        # of the service forgets it.
+        self._pending_disables: set[str] = set()
         # History backfill per (conId, bar_size). ``_backfill_pending``: the
         # first attempt has not finished. ``_backfill_failures``: an attempt
         # failed and the reconcile loop owns the bounded retry. ``_backfill_done``:
@@ -698,7 +704,7 @@ class StrategyRuntime():
         )
 
     @log_method
-    def _persist_enabled(self, name: str, enabled: bool) -> None:
+    def _persist_enabled(self, name: str, enabled: bool, single_attempt: bool = False) -> None:
         """Persist a strategy's enabled/disabled state so it survives a restart
         (otherwise a runtime disable is silently undone when the config reloads).
 
@@ -707,6 +713,18 @@ class StrategyRuntime():
         restart (the closed direction, a warning); a disable that is lost is a
         strategy that trades again after one, and must not be answered as done.
         This swallowed every failure at WARNING until 2026-12-11.
+
+        ``single_attempt`` is for the reconcile pass, which writes once more a
+        disable that could not be saved (``_retry_pending_disables``): the
+        database is opened ONCE and nothing is waited for. The ordinary write
+        goes through ``execute_atomic``, which waits out another process's hold
+        on the file for 55-110 s before it raises. That is right for the
+        operator's instruction, and it is the usual reason the first write
+        failed; in the pass that re-subscribes feeds it would be that long a
+        wait per strategy, on every pass. So the one attempt takes the store's
+        per-file lock only if it is free (another thread of this service may
+        be inside that very wait), opens the file once, and writes in one
+        transaction as the store itself does.
         """
         from trader.data.duckdb_store import DuckDBConnection
         db = DuckDBConnection.get_instance(self.duckdb_path)
@@ -719,7 +737,26 @@ class StrategyRuntime():
             conn.execute(
                 "INSERT INTO strategy_state (name, enabled, updated_at) VALUES (?, ?, ?)",
                 [name, bool(enabled), dt.datetime.now()])
-        db.execute_atomic(_w)
+
+        if not single_attempt:
+            db.execute_atomic(_w)
+            return
+        import duckdb
+        if not db._lock.acquire(blocking=False):
+            raise RuntimeError('the database is in use by another thread of this service')
+        try:
+            conn = duckdb.connect(db.db_path)
+            try:
+                conn.execute('BEGIN TRANSACTION')
+                _w(conn)
+                conn.execute('COMMIT')
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+            finally:
+                conn.close()
+        finally:
+            db._lock.release()
 
     def _load_enabled(self, name: str):
         """Return the persisted enabled state for *name* (True/False), or None if
@@ -739,6 +776,53 @@ class StrategyRuntime():
         except Exception as ex:
             logging.warning('could not read enabled-state for %s: %s', name, ex)
             return None
+
+    def _retry_pending_disables(self) -> None:
+        """Write, once more, every disable that could not be saved.
+
+        The last step of every reconcile pass (the 30 s tick, and the pass a
+        reload runs). A disable whose state write failed is in force in this
+        process and is what a reload restores, but the store still says what it
+        said before it, and a restart of the service would believe the store.
+        So the write is made again until it lands; one WARNING says when it has.
+
+        One attempt per strategy per pass, and nothing is waited for
+        (``_persist_enabled(..., single_attempt=True)``): the pass that calls
+        this is the one that re-subscribes feeds and restores the exit feeds of
+        managed holdings, and the usual reason a write fails - another process
+        holding the database - is one the ordinary write waits 55-110 s for.
+        For the same reason it does not wait for an enable, a disable or a load
+        that another thread is in the middle of: that instruction is later than
+        the one remembered here, and the next pass looks again.
+
+        The last instruction wins. ``enable_strategy`` drops the name, so does a
+        disable that is saved, and the write here is made under the lock both
+        hold. An ENABLE that could not be saved is never written again: it
+        would come back RUNNING after a restart, which is more than a restart
+        gives it today.
+
+        Never raises.
+        """
+        pending = getattr(self, '_pending_disables', None)
+        if not pending:
+            return
+        if not hasattr(self, '_config_lock'):
+            self._config_lock = threading.RLock()
+        if not self._config_lock.acquire(blocking=False):
+            return
+        try:
+            for name in sorted(pending):
+                try:
+                    self._persist_enabled(name, False, single_attempt=True)
+                except Exception as ex:
+                    logging.debug('the disable of %s is still not saved (%s: %s); the next reconcile pass '
+                                  'tries again', name, type(ex).__name__, ex)
+                    continue
+                pending.discard(name)
+                logging.warning('the disable of %s, which could not be saved when it was asked for, is saved '
+                                'now: it holds across a restart of the service', name)
+        finally:
+            self._config_lock.release()
 
     def _deployment_state(self) -> None:
         # Also supports runtimes constructed without the network setup.
@@ -810,12 +894,17 @@ class StrategyRuntime():
                         self._revoke_opening(implementation)
                         logging.exception('strategy worker failed to enable %s', name)
                         return StrategyState.ERROR
+                # The last instruction wins: a disable that is still waiting to
+                # be saved (``_retry_pending_disables``) is no longer the
+                # instruction, whether or not this enable is saved itself.
+                getattr(self, '_pending_disables', set()).discard(name)
                 try:
                     self._persist_enabled(name, True)
                 except Exception as ex:
                     # An enable that was not saved is undone by a restart: the
                     # strategy comes back in the state stored before it, which
-                    # never opens more than this enable allowed. Said, not raised.
+                    # never opens more than this enable allowed. Said, not raised
+                    # - and not written again later: only a disable is.
                     logging.warning('could not persist enabled-state for %s: %s', name, ex)
                 return state
         return StrategyState.ERROR
@@ -828,12 +917,19 @@ class StrategyRuntime():
         The in-process steps come first and always happen: opening authority is
         revoked, the worker stopped, the strategy DISABLED. A disable whose
         state write then fails is NOT answered as done: the stored state still
-        says what it said before, so the next start of the service - or the
-        next reload of the entry or of its source - would bring the strategy
-        back RUNNING and authorized. That is raised (``RuntimeError``, a builtin
-        type: it crosses the RPC's restricted unpickler as itself) with a text
-        that leads with the state, because the CLI prints it after
-        'Disable failed:'. It used to be a WARNING and the answer DISABLED.
+        says what it said before, so the next start of the service would bring
+        the strategy back RUNNING and authorized. That is raised
+        (``RuntimeError``, a builtin type: it crosses the RPC's restricted
+        unpickler as itself) with a text that leads with the state, because the
+        CLI prints it after 'Disable failed:'. It used to be a WARNING and the
+        answer DISABLED.
+
+        The unsaved disable stays the instruction (``_pending_disables``): a
+        reload of the entry or of its source restores DISABLED, not what the
+        store says, and every reconcile pass writes it again until it lands
+        (``_retry_pending_disables``). A later enable takes its place; a later
+        disable that is saved settles it. What it does not survive is a restart
+        of the service before it has been saved, and the text says so.
         """
         for implementation in self.strategy_implementations:
             if name == implementation.name:
@@ -843,13 +939,17 @@ class StrategyRuntime():
                 try:
                     self._persist_enabled(name, False)
                 except Exception as ex:
+                    self.__dict__.setdefault('_pending_disables', set()).add(name)
                     message = (
                         f'{name} IS disabled in this process (no new entries); the disable was NOT saved '
-                        f'({type(ex).__name__}: {ex}): a service restart, or a reload after an edit of its '
-                        f'entry or source, restores its previous state - retry the disable, or set '
-                        f'auto_execute: false / remove the entry in strategy_runtime.yaml')
+                        f'({type(ex).__name__}: {ex}): the save is retried on every reconcile pass until it '
+                        f'succeeds, and until then a reload of its entry or source keeps it disabled, but a '
+                        f'service restart restores its previous state - to be certain before a restart, '
+                        f'retry the disable, or set auto_execute: false / remove the entry in '
+                        f'strategy_runtime.yaml')
                     logging.error('%s', message)
                     raise RuntimeError(message) from ex
+                getattr(self, '_pending_disables', set()).discard(name)
                 return state
         return StrategyState.ERROR
 
@@ -898,6 +998,10 @@ class StrategyRuntime():
             for name, worker in list(getattr(self, '_callback_workers', {}).items())
         }
         status['history_backfill'] = self._backfill_status()
+        # Strategies that ARE disabled in this process while the instruction is
+        # not in the store yet: a restart now would bring them back as they
+        # were stored before (``_retry_pending_disables``).
+        status['unsaved_disables'] = sorted(getattr(self, '_pending_disables', ()))
         status['event_loop_lag_seconds'] = getattr(self, '_event_loop_lag_seconds', 0.0)
         status['signal_audit_pending'] = len(getattr(self, '_signal_audit_tasks', ()))
         status['signal_audit_overflow'] = getattr(self, '_signal_audit_overflow', 0)
@@ -2137,7 +2241,13 @@ class StrategyRuntime():
                 # Restore the persisted enabled/disabled state so a runtime
                 # enable/disable survives a service restart. Unset (None) leaves
                 # the strategy INSTALLED, as before.
-                persisted = self._load_enabled(name)
+                # A disable that could not be saved yet is still the operator's
+                # last instruction: it is what this load restores, whatever the
+                # store says - the store says what was true BEFORE it.
+                if name in getattr(self, '_pending_disables', ()):
+                    persisted = False
+                else:
+                    persisted = self._load_enabled(name)
                 if persisted is True:
                     instance.enable()
                 elif persisted is False:
@@ -2273,86 +2383,95 @@ class StrategyRuntime():
 
     def _reconcile_sync(self):
         """Synchronous reconcile body. Called from ``_reconcile`` via
-        ``asyncio.to_thread``; safe to call directly from non-async contexts."""
-        # 1. Check for config file changes. If the YAML is mid-write when we
-        # try to parse it, keep the old mtime so we retry on the next tick
-        # rather than accepting a partial load.
+        ``asyncio.to_thread``; safe to call directly from non-async contexts.
+
+        However the pass ends - through its last line, at the early return
+        after a configuration that could not be reloaded, or with an exception
+        - the LAST thing it does is write the disables that are still waiting
+        to be saved (``_retry_pending_disables``). Last, so that nothing the
+        store does can stand in front of the feed maintenance below."""
         try:
-            current_mtime = os.path.getmtime(self.strategy_config_file)
-        except OSError:
-            current_mtime = self._config_mtime
-
-        source_changed = False
-        for strategy in self.strategy_implementations:
-            path = getattr(strategy, '_source_path', None)
-            if path:
-                try:
-                    with open(path, 'rb') as source:
-                        source_changed |= hashlib.sha256(source.read()).hexdigest() != getattr(strategy, '_source_hash', None)
-                except OSError:
-                    source_changed = True
-        retry_names = self._load_retry_pending()
-        if current_mtime != self._config_mtime or source_changed or retry_names:
-            if current_mtime != self._config_mtime or source_changed:
-                logging.info('strategy config changed, reloading')
-            else:
-                logging.info('retrying failed strategy load(s): %s', ', '.join(retry_names))
+            # 1. Check for config file changes. If the YAML is mid-write when we
+            # try to parse it, keep the old mtime so we retry on the next tick
+            # rather than accepting a partial load.
             try:
-                self.config_loader(self.strategy_config_file)
-            except (yaml.YAMLError, ValueError, FileNotFoundError) as ex:
-                logging.error(
-                    'failed to reload strategy config (will retry next cycle): %s', ex,
-                )
-                # Don't advance _config_mtime — re-try on next reconcile
-                return
-            self._config_mtime = current_mtime
+                current_mtime = os.path.getmtime(self.strategy_config_file)
+            except OSError:
+                current_mtime = self._config_mtime
 
-        # 1b. A strategy loaded after startup (just now, or by a deploy RPC's
-        # own config load) gets the same history backfill as one loaded at
-        # startup, and is held on each instrument until it finishes. Planned
-        # BEFORE the subscription below, i.e. before its first possible bar.
-        # Only while a service is running a pass: otherwise nothing would ever
-        # release the hold.
-        if self.__dict__.get('_backfill_serving'):
-            try:
-                self._plan_late_backfills()
-            except Exception:
-                logging.exception('could not plan the history backfill of late-loaded strategies')
-
-        # 2. Re-subscribe all strategies (idempotent — only conIds trader_service
-        # is not already publishing trigger publish_contract). Checked FIRST so
-        # that if trader_service restarted, this cycle's subscribe() calls
-        # actually re-establish the feed instead of no-opping against stale
-        # bookkeeping.
-        self._note_trader_boot()
-        # Only swallow the well-known transient failures (trader_service bouncing,
-        # RPC timeout, socket not-yet-connected). Any other exception is a real
-        # bug and should propagate to the run() error handler so it gets logged
-        # at ERROR rather than silently masked at DEBUG.
-        try:
+            source_changed = False
             for strategy in self.strategy_implementations:
-                if strategy.conids:
-                    for conId in strategy.conids:
-                        security_definitions = self.trader_client.rpc().resolve_symbol(conId)
-                        if security_definitions:
-                            self.subscribe(strategy, SecurityDefinition.to_contract(security_definitions[0]))
-
-                if strategy.universe:
-                    self.subscribe_universe(strategy, strategy.universe)
-        except (TimeoutError, ConnectionError) as ex:
-            logging.debug('reconciliation RPC failed (trader_service may be restarting): %s', ex)
-        for (name, conid), context in list(getattr(self, '_managed_contexts', {}).items()):
-            if conid not in self._published_conids:
+                path = getattr(strategy, '_source_path', None)
+                if path:
+                    try:
+                        with open(path, 'rb') as source:
+                            source_changed |= hashlib.sha256(source.read()).hexdigest() != getattr(strategy, '_source_hash', None)
+                    except OSError:
+                        source_changed = True
+            retry_names = self._load_retry_pending()
+            if current_mtime != self._config_mtime or source_changed or retry_names:
+                if current_mtime != self._config_mtime or source_changed:
+                    logging.info('strategy config changed, reloading')
+                else:
+                    logging.info('retrying failed strategy load(s): %s', ', '.join(retry_names))
                 try:
-                    definitions = self.trader_client.rpc().resolve_symbol(conid)
-                    exact = [sd for sd in definitions or [] if sd.conId == conid]
-                    if not exact:
-                        raise ValueError(f'no exact contract for managed conId {conid}')
-                    contract = SecurityDefinition.to_contract(exact[0])
-                    self.trader_client.rpc().publish_contract(contract=contract, delayed=False)
-                    self._published_conids.add(conid)
+                    self.config_loader(self.strategy_config_file)
+                except (yaml.YAMLError, ValueError, FileNotFoundError) as ex:
+                    logging.error(
+                        'failed to reload strategy config (will retry next cycle): %s', ex,
+                    )
+                    # Don't advance _config_mtime — re-try on next reconcile
+                    return
+                self._config_mtime = current_mtime
+
+            # 1b. A strategy loaded after startup (just now, or by a deploy RPC's
+            # own config load) gets the same history backfill as one loaded at
+            # startup, and is held on each instrument until it finishes. Planned
+            # BEFORE the subscription below, i.e. before its first possible bar.
+            # Only while a service is running a pass: otherwise nothing would ever
+            # release the hold.
+            if self.__dict__.get('_backfill_serving'):
+                try:
+                    self._plan_late_backfills()
                 except Exception:
-                    logging.exception('could not restore exit feed for %s conId %s', name, conid)
+                    logging.exception('could not plan the history backfill of late-loaded strategies')
+
+            # 2. Re-subscribe all strategies (idempotent — only conIds trader_service
+            # is not already publishing trigger publish_contract). Checked FIRST so
+            # that if trader_service restarted, this cycle's subscribe() calls
+            # actually re-establish the feed instead of no-opping against stale
+            # bookkeeping.
+            self._note_trader_boot()
+            # Only swallow the well-known transient failures (trader_service bouncing,
+            # RPC timeout, socket not-yet-connected). Any other exception is a real
+            # bug and should propagate to the run() error handler so it gets logged
+            # at ERROR rather than silently masked at DEBUG.
+            try:
+                for strategy in self.strategy_implementations:
+                    if strategy.conids:
+                        for conId in strategy.conids:
+                            security_definitions = self.trader_client.rpc().resolve_symbol(conId)
+                            if security_definitions:
+                                self.subscribe(strategy, SecurityDefinition.to_contract(security_definitions[0]))
+
+                    if strategy.universe:
+                        self.subscribe_universe(strategy, strategy.universe)
+            except (TimeoutError, ConnectionError) as ex:
+                logging.debug('reconciliation RPC failed (trader_service may be restarting): %s', ex)
+            for (name, conid), context in list(getattr(self, '_managed_contexts', {}).items()):
+                if conid not in self._published_conids:
+                    try:
+                        definitions = self.trader_client.rpc().resolve_symbol(conid)
+                        exact = [sd for sd in definitions or [] if sd.conId == conid]
+                        if not exact:
+                            raise ValueError(f'no exact contract for managed conId {conid}')
+                        contract = SecurityDefinition.to_contract(exact[0])
+                        self.trader_client.rpc().publish_contract(contract=contract, delayed=False)
+                        self._published_conids.add(conid)
+                    except Exception:
+                        logging.exception('could not restore exit feed for %s conId %s', name, conid)
+        finally:
+            self._retry_pending_disables()
 
     async def _reconnect_historical_client(self):
         """Disconnect and reconnect the IB historical data client."""

@@ -23,9 +23,14 @@ What is stated here, for every way the write can fail:
 * an ENABLE whose write fails is still a warning and still RUNNING. An enable
   that is lost is undone by a restart, which is the closed direction.
 
-What is NOT fixed: the disable still does not survive a restart. Whether the
-runtime should keep trying to save it is decision N11; the last test pins the
-gap as ``xfail(strict)`` so that it does not read as closed.
+What was NOT fixed then: the disable did not survive a restart. Whether the
+runtime should keep trying to save it was decision N11, and the last test
+pinned the gap as ``xfail(strict)``. The owner's answer (decision 31,
+2026-12-13) is that it does: every reconcile pass writes the disable again
+until it lands, and until then it is also what a reload restores. That test
+passes since, and the failure's text says so. Everything the retry itself has
+to do - and the one thing it does not, a restart while the store is still
+down - is stated in tests/test_runtime_disable_retry.py.
 
 Real ``StrategyRuntime`` and a real ``AutoExecutor`` over temporary files and one
 temporary database (the stack of tests/test_runtime_authority_machine.py). The
@@ -271,9 +276,10 @@ class TestTheSentenceItself:
         text = str(_disable_that_is_not_saved(stack, 'execute_atomic raises', monkeypatch, tmp_path))
         assert text == (
             'alpha IS disabled in this process (no new entries); the disable was NOT saved '
-            '(OSError: database is locked): a service restart, or a reload after an edit of its entry or '
-            'source, restores its previous state - retry the disable, or set auto_execute: false / remove '
-            'the entry in strategy_runtime.yaml')
+            '(OSError: database is locked): the save is retried on every reconcile pass until it succeeds, '
+            'and until then a reload of its entry or source keeps it disabled, but a service restart '
+            'restores its previous state - to be certain before a restart, retry the disable, or set '
+            'auto_execute: false / remove the entry in strategy_runtime.yaml')
 
 
 class TestWhatDidNotChange:
@@ -457,13 +463,10 @@ class TestAnExitAfterTheDisable:
 
 
 # ---------------------------------------------------------------------------
-# What is still open.
+# What was still open (decision N11), and is closed by the retry (decision 31).
 # ---------------------------------------------------------------------------
 
 class TestWhatIsStillOpen:
-    @pytest.mark.xfail(strict=True, reason=(
-        'decision needed: N11 (BUG-14, the half that is not fixed) - a disable whose write failed is '
-        'reported, and is still undone by the next restart: nothing writes it again once the store works'))
     def test_a_disable_that_was_not_saved_holds_after_a_restart_once_the_store_is_back(
             self, stack, monkeypatch, tmp_path):
         """The weakest form of 'it sticks': the store fails for the disable
