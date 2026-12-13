@@ -733,7 +733,7 @@ def test_for_every_dotted_ticker_of_any_size_remove_of_any_part_of_it_removes_no
 
     And the other way round, for every beginning of the ticker that ends before one of its dots: where the
     row held has THAT text as its ticker, `universe remove` of the dotted ticker removes nothing and says it
-    was not found. (The store is in memory, as in the sweeps above; every command goes through the real parser
+    was not found. (The store is in memory, as in the sweeps below; every command goes through the real parser
     and dispatch.) The test counts what it typed."""
     holder = {}
     monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: holder['store'])
