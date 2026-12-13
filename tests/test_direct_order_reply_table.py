@@ -42,6 +42,7 @@ tests/test_option_orders_at_the_broker.py, over the real handler and Trader:
      was sent". What fails BEFORE the order is handed over is not UNKNOWN.
   7. What `mmr options buy|sell` prints for each.
 """
+import copy
 import datetime as dt
 import json
 
@@ -244,10 +245,15 @@ def test_whatever_became_of_the_opening_half_only_submitted_is_a_success(method,
 
 # --------------------------------------------------------------------------- 3. the reading itself
 
-def _any_reply(success, outcome, status, words, displaced, not_submitted):
+HELD_FOR_THE_OPEN = 'the regular session is closed: IB holds a market order until the next open'
+
+
+def _any_reply(success, outcome, status, words, displaced, not_submitted, notes=None):
     """A reply of any shape the order RPC can produce. ``outcome``: 'none' (not
     a crossing order), 'halves' (both halves reported) or 'other' (the
-    attribute holds something that is not a report of two halves)."""
+    attribute holds something that is not a report of two halves). ``notes``:
+    what ``MMR._place_order`` writes on the reply to a market order before it
+    is read (None: the reply has no such attribute)."""
     reply = SuccessFail.success(obj=_trade('SELL')) if success else SuccessFail.fail(error=words)
     if success and outcome == 'halves' and status != 'SUBMITTED':
         reply.error = f'PARTIAL: reduction SUBMITTED; opening {status}: {words}'
@@ -259,17 +265,29 @@ def _any_reply(success, outcome, status, words, displaced, not_submitted):
                                    'opening': {'status': status, 'quantity': 2.0, 'error': words}}
     elif outcome == 'other':
         reply.execution_outcome = None
+    if notes is not None:
+        reply.notes = list(notes)
     return reply
+
+
+def _everything_on(reply) -> dict:
+    """Every attribute of a reply, with its lists and dicts copied: a reply
+    that is passed on "as it came" has all of them as they were - none
+    emptied, replaced, added or taken away."""
+    return {name: copy.deepcopy(value) if isinstance(value, (list, dict)) else value
+            for name, value in vars(reply).items()}
 
 
 @settings(max_examples=400, deadline=None)
 @given(success=st.booleans(), outcome=st.sampled_from(['none', 'halves', 'other']), status=_STATUSES, words=_WORDS,
        displaced=_DISPLACED, not_submitted=st.booleans(),
-       intent=st.one_of(st.none(), st.just(''), st.just(SERVER_INTENT), st.text(max_size=20)))
+       intent=st.one_of(st.none(), st.just(''), st.just(SERVER_INTENT), st.text(max_size=20)),
+       notes=st.sampled_from([None, [], [HELD_FOR_THE_OPEN]]))
 def test_the_reading_turns_a_half_placed_crossing_into_a_failure_and_passes_every_other_reply_on(
-        success, outcome, status, words, displaced, not_submitted, intent):
-    reply = _any_reply(success, outcome, status, words, displaced, not_submitted)
+        success, outcome, status, words, displaced, not_submitted, intent, notes):
+    reply = _any_reply(success, outcome, status, words, displaced, not_submitted, notes)
     described = (reply.is_success(), reply.error, bool(reply.not_submitted), list(reply.warnings))
+    as_it_came = _everything_on(reply)
 
     told = MMR._direct_order_outcome(reply, intent)
 
@@ -284,6 +302,9 @@ def test_the_reading_turns_a_half_placed_crossing_into_a_failure_and_passes_ever
     else:
         assert told is reply, 'any other reply is the caller\'s as it came'
         assert (told.is_success(), told.error, bool(told.not_submitted), list(told.warnings)) == described
+        # ... with everything on it: the same object emptied of its notes (what a market order's
+        # caller reads about a held order) or of anything else is not the reply as it came
+        assert _everything_on(told) == as_it_came
 
 
 def test_the_reading_names_no_intent_unless_it_is_given_one():
