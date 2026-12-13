@@ -99,9 +99,11 @@ def test_nothing_the_module_defines_carries_a_decorator_that_patches():
     functions = {name: value for name, value in defined_here() if inspect.isfunction(value)}
     assert {'exit_geometry_errors', 'protective_trigger_error', '_price', '_reaches', 'ExecutionSpec.validate',
             'ExecutionSpec.from_dict', 'ExecutionSpec.to_dict'} <= set(functions)
-    patching = sorted(name for name, function in functions.items()
-                      if any(type(contract).__name__ == 'Has' for contract in deal.introspection.get_contracts(function)))
-    assert patching == []
+
+    def patches(function):
+        return any(type(contract).__name__ == 'Has' for contract in deal.introspection.get_contracts(function))
+
+    assert sorted(name for name, function in functions.items() if patches(function)) == []
 
 
 def _process_wide():
@@ -269,7 +271,8 @@ def test_calling_them_leaves_the_process_streams_and_sockets_alone(monkeypatch):
     # calls with plain arguments, looked at before EVERY instruction they run - body, helper,
     # deal's wrapper, contracts: a patch anywhere in the call is seen.
     for function, call in (
-            (exit_geometry_errors, lambda: exit_geometry_errors('BUY', 'LIMIT', 10.0, 'STOP_LOSS', stop_loss_price=8.25)),
+            (exit_geometry_errors,
+             lambda: exit_geometry_errors('BUY', 'LIMIT', 10.0, 'STOP_LOSS', stop_loss_price=8.25)),
             (protective_trigger_error, lambda: protective_trigger_error('SELL', 'TRAIL', 5.5, None))):
         whole = _throughout(call)
         assert whole.bodies_of(function), 'the body did not run under the watch: nothing was seen'

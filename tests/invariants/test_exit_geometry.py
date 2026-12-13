@@ -1828,15 +1828,20 @@ _THE_PREVIOUS_CLOSE_IS_NOT_THE_MARKET = [
     # judged against IT each row would get the other answer (the test checks both).
     # -- beside a last trade: QUOTE is 9.98 / 10.02, last 10.00 ---------------------------------
     ('buy-bracket-stop-11-last-10-close-12', {**QUOTE, 'close': 12.0}, 'BUY',
-     {'take_profit_price': 12.5, 'stop_loss_price': 11.0}, False, 'the last trade is through the stop; the close is not'),
+     {'take_profit_price': 12.5, 'stop_loss_price': 11.0}, False,
+     'the last trade is through the stop; the close is not'),
     ('buy-bracket-stop-9-last-10-close-8', {**QUOTE, 'close': 8.0}, 'BUY',
-     {'take_profit_price': 12.5, 'stop_loss_price': 9.0}, True, 'the stop is below the last trade, although above the close'),
+     {'take_profit_price': 12.5, 'stop_loss_price': 9.0}, True,
+     'the stop is below the last trade, although above the close'),
     ('buy-bracket-target-11-last-10-close-12', {**QUOTE, 'close': 12.0}, 'BUY',
-     {'take_profit_price': 11.0, 'stop_loss_price': 8.25}, True, 'the target is above the last trade, although below the close'),
+     {'take_profit_price': 11.0, 'stop_loss_price': 8.25}, True,
+     'the target is above the last trade, although below the close'),
     ('buy-bracket-target-9-last-10-close-8', {**QUOTE, 'close': 8.0}, 'BUY',
-     {'take_profit_price': 9.0, 'stop_loss_price': 7.0}, False, 'the last trade is through the target; the close is not'),
+     {'take_profit_price': 9.0, 'stop_loss_price': 7.0}, False,
+     'the last trade is through the target; the close is not'),
     ('sell-bracket-target-9-last-10-close-8', {**QUOTE, 'close': 8.0}, 'SELL',
-     {'take_profit_price': 9.0, 'stop_loss_price': 11.75}, True, 'the target is below the last trade, although above the close'),
+     {'take_profit_price': 9.0, 'stop_loss_price': 11.75}, True,
+     'the target is below the last trade, although above the close'),
     ('sell-bracket-stop-9-last-10-close-8', {**QUOTE, 'close': 8.0}, 'SELL',
      {'take_profit_price': 7.5, 'stop_loss_price': 9.0}, False, 'the last trade is through the stop; the close is not'),
     ('buy-lone-stop-11-last-10-close-12', {**QUOTE, 'close': 12.0}, 'BUY', {'stop_loss_price': 11.0}, False,
@@ -1849,13 +1854,16 @@ _THE_PREVIOUS_CLOSE_IS_NOT_THE_MARKET = [
      'the last trade is through the stop; the close is not'),
     # -- beside a two-sided quote and no last trade: NO_LAST is 9.96 / 10.02, midpoint 9.99 ------
     ('no-last-buy-bracket-stop-9.5-close-9', {**NO_LAST, 'close': 9.0}, 'BUY',
-     {'take_profit_price': 12.5, 'stop_loss_price': 9.5}, True, 'the stop is below the midpoint, although above the close'),
+     {'take_profit_price': 12.5, 'stop_loss_price': 9.5}, True,
+     'the stop is below the midpoint, although above the close'),
     ('no-last-buy-bracket-stop-11-close-12', {**NO_LAST, 'close': 12.0}, 'BUY',
      {'take_profit_price': 12.5, 'stop_loss_price': 11.0}, False, 'the midpoint is through the stop; the close is not'),
     ('no-last-sell-bracket-target-10.5-close-12', {**NO_LAST, 'close': 12.0}, 'SELL',
-     {'take_profit_price': 10.5, 'stop_loss_price': 13.0}, False, 'the midpoint is through the target; the close is not'),
+     {'take_profit_price': 10.5, 'stop_loss_price': 13.0}, False,
+     'the midpoint is through the target; the close is not'),
     ('no-last-sell-bracket-stop-11-close-12', {**NO_LAST, 'close': 12.0}, 'SELL',
-     {'take_profit_price': 7.5, 'stop_loss_price': 11.0}, True, 'the stop is above the midpoint, although below the close'),
+     {'take_profit_price': 7.5, 'stop_loss_price': 11.0}, True,
+     'the stop is above the midpoint, although below the close'),
     ('no-last-buy-lone-stop-9.5-close-9', {**NO_LAST, 'close': 9.0}, 'BUY', {'stop_loss_price': 9.5}, True,
      'the stop is below the midpoint, although above the close'),
     ('no-last-buy-lone-stop-11-close-12', {**NO_LAST, 'close': 12.0}, 'BUY', {'stop_loss_price': 11.0}, False,
@@ -1867,7 +1875,8 @@ _THE_PREVIOUS_CLOSE_IS_NOT_THE_MARKET = [
     ('nan-last-buy-lone-stop-11-close-12', {**NO_LAST, 'last': float('nan'), 'close': 12.0}, 'BUY',
      {'stop_loss_price': 11.0}, False, 'a NaN last is no last trade: the midpoint stands in, not the close'),
     ('minus-one-last-buy-bracket-stop-9.5-close-9', {**NO_LAST, 'last': -1, 'close': 9.0}, 'BUY',
-     {'take_profit_price': 12.5, 'stop_loss_price': 9.5}, True, "the broker's -1 is no last trade: the midpoint stands in"),
+     {'take_profit_price': 12.5, 'stop_loss_price': 9.5}, True,
+     "the broker's -1 is no last trade: the midpoint stands in"),
     # -- alone: no last trade and no two-sided quote. There is nothing to judge against --------
     ('only-a-close-buy-bracket-stop-11', {'close': 10.0}, 'BUY',
      {'take_profit_price': 12.5, 'stop_loss_price': 11.0}, True, 'a stop above the close alone is not refused'),
@@ -2050,7 +2059,8 @@ def test_propose_asks_for_the_quote_of_the_proposals_own_listing(tmp_path):
         sdk = _SdkWithTheBrokersTicker(stack, tmp_path, last=10.0, bid=9.98, ask=10.02, close=12.0)
         around = _market_entry_with({'take_profit_price': 12.5, 'stop_loss_price': 8.25})
         sdk.mmr.propose('AUDIT', 'BUY', quantity=37, exchange='ASX', currency='AUD',
-                        execution=ExecutionSpec.from_dict(around), metadata={'con_id': audit().conId, 'strategy': OWNER})
+                        execution=ExecutionSpec.from_dict(around),
+                        metadata={'con_id': audit().conId, 'strategy': OWNER})
         assert sdk.quotes and set(sdk.quotes) == {('AUDIT', 'ASX', 'AUD')}
         assert sdk.tickers and set(sdk.tickers) == {audit().conId}
         assert _legs(sdk.stored()) == [('BUY', 8.25, 12.5)]
