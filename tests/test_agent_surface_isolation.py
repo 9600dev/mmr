@@ -1700,6 +1700,46 @@ def test_whoever_entered_the_seal_every_announced_start_is_refused_for_each_kind
     assert harness._seals == []
 
 
+# The door in front of which a child's start is tried, for the two tests below
+# of code that starts its child from a thread of its own: a recorder under each
+# of the five names; or the interpreter's own ``start`` there - a recorder where
+# it goes on to - with recorders, or the interpreter's own, under the other four.
+UNDER_THE_DOOR = {
+    'a recorder under each of the five names': Underneath,
+    **{f"the interpreter's own door, {beside}": (
+        lambda monkeypatch, beside=beside: _the_interpreters_own_under(monkeypatch, 'start', beside))
+       for beside in BESIDE},
+}
+
+
+@pytest.mark.parametrize('under', UNDER_THE_DOOR)
+@pytest.mark.parametrize('started_from', [kind for kind in HELD if kind != 'the thread that sealed'])
+def test_a_command_a_helper_runs_cannot_start_a_child_from_a_thread_of_its_own_either(monkeypatch, started_from,
+                                                                                      under):
+    """The path itself, one thread further on: a helper hands its command to a
+    worker of the event loop, ``run_mmr`` is called THERE with no seal around
+    it, and the command's capability starts its child from a thread of its
+    own - as the callback worker does from its supervisor - where whatever
+    comes out is swallowed. Stopped in that thread; nothing reached; and the
+    helper's caller gets the refusal although nobody on the way had seen it."""
+    box = UNDER_THE_DOOR[under](monkeypatch)
+    there: dict = {}
+
+    def capability(*args, **kwargs):
+        there.update(caller=threading.current_thread(), seals=len(harness._seals))
+        there['ended'] = HELD[started_from](lambda: _ends_in(_child('spawn')))       # swallowed where it was made
+        return SuccessFail.success()
+
+    module, fake = load_helpers(respond=InProcessMmr(RecordingSdk(cancel_all=capability)))
+    assert harness._seals == []                          # nothing is sealed when the helper is called
+    ended = _ends_in(lambda: asyncio.run(module.MMRHelpers.cancel_all()))
+    assert there['caller'] is not threading.main_thread() and there['seals'] == 1
+    assert isinstance(there['ended'], LeftTheProcess), f"not refused: it ended in {there['ended']!r}"
+    assert isinstance(ended, LeftTheProcess), f'the caller was not told: it ended in {ended!r}'
+    assert 'multiprocessing.Process.start: ' in str(ended) and "'wp29-child'" in str(ended)
+    assert box.reached == [] and harness._seals == [] and len(fake.runs) == 1
+
+
 def test_the_autouse_fixture_ends_the_session_after_a_multiprocessing_attempt_as_well(underneath):
     """The fixture every module of the package imports, driven by hand: a child the
     test tried to start - and caught the refusal of, as a strict xfail does - ends
@@ -1746,6 +1786,51 @@ def test_the_one_place_production_code_starts_a_child_is_stopped_although_it_cat
     assert attempts[0].startswith('multiprocessing.Process.start: SpawnProcess ')
     assert 'to run trader.strategy.callback_worker._child_main' in attempts[0]
     assert underneath.reached == [] and worker.pid is None
+
+
+@pytest.mark.parametrize('entered_by', ENTERED_BY)
+@pytest.mark.parametrize('under', UNDER_THE_DOOR)
+def test_the_one_place_production_code_starts_a_child_is_stopped_whatever_is_under_the_door_and_whoever_sealed(
+        monkeypatch, tmp_path, under, entered_by):
+    """The test above has a recorder under the door and seals on the main thread.
+    Where the callback worker really runs under a seal - in a sealed module -
+    what is under the door is the interpreter's own ``start``; and the worker
+    starts its child from a supervisor thread of its own: a daemon, with a
+    name. The real worker again, in front of a recorder and in front of the
+    interpreter's own door, asked to get ready inside a seal that each kind
+    of thread enters first: no child, nothing the door goes on to was
+    reached, and the attempt is kept although the worker swallowed the
+    refusal in its supervisor."""
+    from trader.objects import BarSize
+    from trader.strategy.callback_worker import CallbackWorkerError, StrategyCallbackWorker
+    from trader.trading.strategy import StrategyContext
+
+    box = UNDER_THE_DOOR[under](monkeypatch)
+    monkeypatch.setattr(container_module, 'MMR_CONFIG_DIR', tmp_path / 'config')
+    source = tmp_path / 'orb_wds.py'
+    source.write_text('from trader.trading.strategy import Strategy\n\n\nclass OrbWds(Strategy):\n    pass\n')
+    context = StrategyContext(
+        name='orb_wds', bar_size=BarSize.Mins1, conids=[500001], universe=None, historical_days_prior=0,
+        paper_only=True, storage=SimpleNamespace(duckdb_path=str(tmp_path / 'history.duckdb')),
+        universe_accessor=None, logger=logging.getLogger('wp29-worker'), params={},
+        deployment_generation='generation-7')
+    worker = StrategyCallbackWorker(str(source), hashlib.sha256(source.read_bytes()).hexdigest(), 'OrbWds', context)
+
+    def seals_and_asks_it_to_get_ready():
+        with sealed() as attempts:
+            return _ends_in(worker.wait_ready), list(attempts)
+
+    try:
+        ended, attempts = ENTERED_BY[entered_by](seals_and_asks_it_to_get_ready)
+    finally:
+        worker.stop()
+    assert isinstance(ended, CallbackWorkerError) and 'LeftTheProcess' in str(ended), f'it ended in {ended!r}'
+    assert len(attempts) == 1, attempts
+    assert attempts[0].startswith('multiprocessing.Process.start: SpawnProcess ')
+    assert 'to run trader.strategy.callback_worker._child_main' in attempts[0]
+    assert box.reached == [] and worker.pid is None
+    supervisor = worker._thread                          # ... and who tried is the worker's own supervisor
+    assert supervisor.daemon and supervisor.name == _THE_SUPERVISOR and supervisor is not threading.main_thread()
 
 
 def test_what_is_reported_of_a_multiprocessing_attempt_is_never_what_the_child_was_to_be_handed(underneath):
