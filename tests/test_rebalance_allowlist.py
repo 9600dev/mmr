@@ -306,6 +306,20 @@ def test_only_the_gateway_imports_the_sdk_and_only_the_cli_imports_the_gateway()
                        'trader.research.lowfreq.config'}   # the offline dry run's bars database path
 
 
+# One word the package spells today that it is NOT allowed: `deal.has`, on sdk_gateway.price_from_snapshot.
+# It is a production defect, pinned as NEW-WP-16-1 in tests/test_rebalance_contracts.py: deal's purity
+# markers replace sys.stdout, sys.stderr and socket.socket for the whole PROCESS while the decorated
+# call runs, which is why the project's rule for contracts is `pre` / `ensure` / `safe` and never `has`
+# or `pure`. These lists used to hold the word (`'deal': {'ensure', 'has'}` and `has` among the
+# adapter's attribute names), so that an allowlist blessed what the rule forbids and taking the
+# decorator off failed two rules here (and with them one case of the evasion bench, which expects
+# the first to have nothing to say of the package). The word is now on neither list; the two rules
+# that compare a list with the package leave exactly this spelling out of what they compare, so that
+# they are green with the decorator and without it; and that it is spelled at all is a strict xfail
+# in that file, which is the one thing that changes when the decorator goes. Nothing else is let
+# through: `deal.pure`, `deal.has` in another module, or one more member of `deal`, fails here as before.
+SPELLED_AND_NOT_ALLOWED = {('sdk_gateway.py', 'deal', 'has')}       # (module, read off, the word)
+
 # What the package reads off each module it imports whole.
 MODULE_MEMBERS = {
     'argparse': {'ArgumentParser', 'ArgumentTypeError', 'Namespace'},
@@ -342,7 +356,8 @@ def test_an_imported_module_is_used_only_for_the_members_listed_and_is_never_han
     used: dict[str, set[str]] = {}
     for name in _modules():
         for module, members in _read_off_modules(name).items():
-            used.setdefault(module, set()).update(members)
+            pinned = {word for file, read_off, word in SPELLED_AND_NOT_ALLOWED if (file, read_off) == (name, module)}
+            used.setdefault(module, set()).update(members - pinned)
     assert used == MODULE_MEMBERS
 
 
@@ -554,6 +569,7 @@ def _listed_kind(names: set[str]) -> set[str]:
 @pytest.mark.parametrize('name', _modules())
 def test_a_module_spells_exactly_the_attribute_names_listed_for_it(name):
     found, listed = _listed_kind(_attributes(name)), ATTRIBUTES.get(name, set())
+    found -= {word for file, _, word in SPELLED_AND_NOT_ALLOWED if file == name}      # pinned, not listed: see above
     assert found == listed, (
         f'trader/rebalance/{name}: not listed {sorted(found - listed)}; listed but no longer used '
         f'{sorted(listed - found)}. A name new to a module is added to ATTRIBUTES after a look at what it is '
