@@ -36,6 +36,11 @@ from trader.sdk import MMR
 
 BUG_33 = ('BUG-33: protect, buy and sell take the symbol-keyed contract cache (or the first matching '
           'row) without an ambiguity check, so they act on one of two listings that share a ticker')
+# Found in the second round of the WP-10 follow-up (2026-12-14) and not in the register: stated as it must be
+# and marked xfail(strict), with a control beside it.
+NEW_WP_10_4_SDK = ('NEW-WP-10-4: (the same defect in the SDK) ``MMR.close_position("AMD", con_id=<the conId of a '
+                   'flat row, or 0>)`` answers "Position for AMD is zero" / "No position for AMD" although AMD is '
+                   'open: the refusal names the ticker passed beside the conId, not the conId')
 
 ASX, ADR = BHP_ASX.con_id, BHP_ADR.con_id
 
@@ -357,6 +362,55 @@ class TestSdkClose:
 
         assert rpc.changes() == [] and not refused.is_success()
         assert names_the_number(refused.error, ASX) and names_the_number(refused.error, ADR), refused.error
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_10_4_SDK)
+    @pytest.mark.parametrize(('closed_earlier', 'ticker', 'con_id'), [
+        (SHOP, 'AMD', SHOP.con_id),         # today: "Position for AMD is zero" - and AMD is long 11
+        (AMD, 'SHOP', AMD.con_id),          # "Position for SHOP is zero" - and SHOP is short 40
+        (BHP_ASX, 'BHP', ASX),              # "Position for BHP is zero" - and the BHP ADR is long 20
+        (None, 'AMD', 0),                   # "No position for AMD"
+        (None, 'SHOP', 0),                  # "No position for SHOP"
+    ], ids=['shop is flat, amd passed', 'amd is flat, shop passed', 'the asx listing is flat, bhp passed',
+            'conid 0 beside amd', 'conid 0 beside shop'])
+    def test_the_refusal_is_about_the_conid_not_about_the_ticker_passed_beside_it(self, closed_earlier, ticker, con_id):
+        """What the refusal SAYS. The command line's refusal for a conId that
+        is not held names the ticker typed beside it (NEW-WP-10-4); the
+        SDK's does the same where the conId's row is flat and where the
+        conId is 0. A caller that reads the error - the dashboard, a script,
+        the loop - is told that AMD's position is zero, or that there is
+        none for AMD, while AMD is long 11. What was looked up is the conId:
+        the refusal must name it. (That nothing is SENT in these cases is
+        the tests above; here only what is said is read.)"""
+        desk = _book()
+        if closed_earlier is not None:
+            next(holding for holding in desk.holdings if holding.listing is closed_earlier).position = 0.0
+        mmr, _ = sdk_over(desk)
+
+        refused = mmr.close_position(ticker, con_id=con_id)
+
+        assert not refused.is_success() and names_the_number(refused.error, con_id), refused.error
+
+    @pytest.mark.parametrize(('closed_earlier', 'ticker', 'con_id'), [
+        (SHOP, 'SHOP', SHOP.con_id),            # the flat row's own ticker: "Position for SHOP is zero"
+        (None, 'AMD', AMD.con_id + 1),          # a number that is not 0: "No position for 4392"
+        (None, 'SHOP', -SHOP.con_id),
+    ], ids=['the flat row by its own ticker', 'a conid that is not held', 'a conid with a minus sign'])
+    def test_control_where_the_words_are_right_today(self, closed_earlier, ticker, con_id):
+        """The xfail above fails for a ticker that is not the flat row's, and
+        for the number 0, not for every refusal by conId: with the flat
+        row's own ticker passed the words are true (the conId would name the
+        row as well), and a number other than 0 that finds nothing is
+        named."""
+        desk = _book()
+        if closed_earlier is not None:
+            next(holding for holding in desk.holdings if holding.listing is closed_earlier).position = 0.0
+        mmr, rpc = sdk_over(desk)
+
+        refused = mmr.close_position(ticker, con_id=con_id)
+
+        assert rpc.changes() == [] and not refused.is_success()
+        assert names_the_number(refused.error, con_id) or (
+            closed_earlier is not None and closed_earlier.symbol in refused.error), refused.error
 
     def test_a_ticker_held_once_is_closed_by_name(self):
         """The refusal is about ambiguity, not about BHP's neighbours."""

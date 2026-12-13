@@ -93,6 +93,11 @@ NEW_WP_10_3 = ('NEW-WP-10-3: the row map keeps a row\'s TICKER, not its conId, s
 NEW_WP_10_4 = ('NEW-WP-10-4: `mmr close AMD --conid <a conId that is not held>` answers "AMD: no open '
                'position — nothing to close" although AMD is open: the refusal names the ticker typed beside '
                'the conId, not the conId that found nothing')
+# The same defect where the conId does find a row and the row is flat (second round of the follow-up,
+# 2026-12-14): the words are again a ticker's, and an open position has that ticker.
+NEW_WP_10_4_FLAT = ('NEW-WP-10-4: `mmr close BHP --conid <the conId of a FLAT row>` answers "BHP: no open position '
+                    '— nothing to close" although the other BHP listing is open: the refusal names a ticker, not '
+                    'the conId whose row is flat')
 
 
 # Books in which one row is FLAT: a position that was closed earlier and that trader_service still reports,
@@ -431,6 +436,32 @@ class TestCloseSendsTheReducingOrder:
         message = json.loads(capsys.readouterr().out)['message']
         assert argv.split()[2] in message and 'nothing to close' in message
 
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_10_4)
+    @pytest.mark.parametrize('argv', ['close AMD --conid 0 --yes', 'close SHOP --conid 0 --quantity 4 --yes',
+                                      'close AMD --conid -4391 --yes'])
+    def test_the_refusal_names_the_number_that_is_no_conid(self, argv, capsys):
+        """The same defect for the two numbers of cases (iii) and (iv) above.
+        Today: "AMD: no open position — nothing to close" for `close AMD
+        --conid 0` and for `close AMD --conid -4391`, of a ticker that is
+        long 11 (and "SHOP: ..." of the short). (That nothing is SENT for
+        these commands is the test above; here only what is said is read.)"""
+        mmr, _ = sdk_over(_book())
+
+        run_cli(mmr, argv.split())
+
+        message = json.loads(capsys.readouterr().out)['message']
+        assert 'nothing to close' in message and _names_the_number(message, argv.split()[3]), message
+
+    @pytest.mark.parametrize('argv', ['close --conid 0 --yes', 'close --conid -4391 --yes'])
+    def test_control_alone_the_number_that_is_no_conid_is_what_the_refusal_names(self, argv, capsys):
+        """... and that xfail, too, fails for the ticker typed beside the
+        number: alone, the number is named."""
+        mmr, rpc = sdk_over(_book())
+        run_cli(mmr, argv.split())
+        assert rpc.changes() == []
+        message = json.loads(capsys.readouterr().out)['message']
+        assert 'nothing to close' in message and _names_the_number(message, argv.split()[2]), message
+
     @pytest.mark.parametrize('flat', [0.0, -0.0])
     def test_a_flat_position_is_not_closed(self, flat, capsys):
         desk = _book()
@@ -532,6 +563,45 @@ class TestCloseSendsTheReducingOrder:
         assert reply['success'] is False
         assert all(_names_the_number(reply['message'], listing.con_id) for listing in (BHP_ASX, BHP_ADR)), (
             reply['message'])
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_10_4_FLAT)
+    @pytest.mark.parametrize(('book', 'argv'), [
+        ('asx', 'close BHP --conid 4036812 --yes'),
+        ('asx', 'close --conid 4036812 --yes'),
+        ('asx', 'close AMD --conid 4036812 --yes'),
+        ('asx, in the positions read alone', 'close BHP --conid 4036812 --yes'),
+        ('adr', 'close BHP --conid 4165466 --yes'),
+    ])
+    def test_the_refusal_names_the_conid_whose_row_is_flat(self, book, argv, capsys):
+        """What the refusal SAYS when the flat row's ticker is also that of a
+        position that is open. Today: "BHP: no open position — nothing to
+        close" - while BHP, the other listing, is open (short 20 of the ADR;
+        in the last case long 300 on the ASX). An operator, or the loop that
+        reads `--json`, is told that BHP is flat. What was looked up, and
+        what is flat, is the conId: the refusal must name it. (That nothing
+        is SENT is the test above; here only what is said is read.)"""
+        mmr, _ = sdk_over(A_ROW_IS_FLAT[book](0.0))
+
+        run_cli(mmr, argv.split())
+
+        message = json.loads(capsys.readouterr().out)['message']
+        con_id = argv.split()[argv.split().index('--conid') + 1]
+        assert 'nothing to close' in message and _names_the_number(message, con_id), message
+
+    @pytest.mark.parametrize('argv', ['close AMD --conid 100003 --yes', 'close --conid 100003 --yes',
+                                      'close SHOP --conid 100003 --quantity 4 --yes'])
+    def test_control_a_flat_row_whose_ticker_no_open_position_shares_is_named_by_it(self, argv, capsys):
+        """The xfail above fails for the ticker the flat row SHARES with an
+        open position, not for a flat row as such: SHOP's row is flat, no
+        other position is called SHOP, and "SHOP: no open position" is true
+        - also beside `AMD`, which the reply does not mention. (Its conId
+        would name the row as well; either is what was found flat.)"""
+        mmr, rpc = sdk_over(A_ROW_IS_FLAT['shop'](0.0))
+        run_cli(mmr, argv.split())
+        assert rpc.changes() == []
+        message = json.loads(capsys.readouterr().out)['message']
+        assert 'nothing to close' in message and 'AMD' not in message
+        assert 'SHOP' in message or _names_the_number(message, SHOP.con_id), message
 
     def test_a_row_number_closes_that_row_inside_the_repl(self):
         mmr, rpc = sdk_over(_book())
