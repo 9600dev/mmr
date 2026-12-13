@@ -4,7 +4,8 @@ Fix unit U18 changed what the position monitor SAYS: it names a position it cann
 price where it used to raise, it no longer takes yesterday's close for a price, and
 it names a record it cannot evaluate where it used to guess its side or divide by
 its entry. The monitor places no order - it injects a message for the model - so
-the unit's exit-safety claim has four parts, each measured here:
+what the unit does to an exit, and to everything else an agent sends, has five
+parts, each measured here:
 
 1. THE MONITOR SENDS NOTHING. Read from its source: the only helpers its code
    calls are the two quote helpers. Run through the real helper layer: in every
@@ -38,27 +39,53 @@ the unit's exit-safety claim has four parts, each measured here:
    generated answers the old check raised on 5,242, the two agreed on 5,850, and
    each of the 908 they answered differently had a row with a last trade that is
    no price, a previous close in the way or a bid that is no price - or ``data``
-   that is not a list.)
+   that is not a list. Those answers were asked for positions tracked under a
+   symbol in text; the one difference that needs a key that is not text stands
+   beside the list.)
 
-4. AN ORDER WRITTEN AFTER A ``track_position`` CALL, IN THE SAME HELPERS BLOCK,
-   IS SENT AS IT WAS. A block the model writes is one cell of Python: an
-   exception out of a statement ends the cell, and the statements after it are
-   not run. So it is not by anything the monitor sends, but by what a call of
-   the engine RAISES, that this unit could keep an order from the broker. A
-   version of it made ``track_position`` raise ValueError for a position outside
-   its documented domain - "SELL" for a side, a stop of 0 - which until then was
-   stored. Its review (2026-12-14) drove a cover, a partial exit and a protective
-   stop, each written after such a call, through the real stack in both trees:
-   sent before the change, not sent after it. The refusal was taken out and is
-   the owner's decision (DECISION_TRACK_POSITION in
+4. WHAT A CALL OF THE ENGINE DOES TO THE BLOCK IT IS WRITTEN IN. A block the
+   model writes is one cell of Python: an exception out of a statement ends the
+   cell, and the statements after it are not run. So it is not by anything the
+   monitor sends, but by what a call of the engine RAISES - or no longer raises -
+   that this unit could change what reaches the broker. It could in both
+   directions, and both are measured.
+
+   ``track_position``: unchanged. A version of the unit made it raise ValueError
+   for a position outside its documented domain - "SELL" for a side, a stop of 0
+   - which until then was stored. Its review (2026-12-14) drove a cover, a
+   partial exit and a protective stop, each written after such a call, through
+   the real stack in both trees: sent before the change, not sent after it. The
+   refusal was taken out and is the owner's decision (DECISION_TRACK_POSITION in
    tests/test_loop_engine_monitor.py); ``track_position`` stores what it is
    given, as it did. Those blocks are here, as the model writes them, with what
    is at the broker afterwards - which is what was there before the unit,
-   measured in a tree of the commit it started from. The check itself can be
-   called by a block as well: where it used to raise, and so end its block, it
-   now returns, and an exit written after it goes out where it did not - the one
-   way this unit changes what a block sends, and it is in the direction of
-   sending an exit.
+   measured in a tree of the commit it started from.
+
+   The check and the hook: changed, and with them what a block that calls one of
+   them leaves at the broker. Where either RAISED at 4bbe2ef - the quote helper
+   timed out, the quote command printed no JSON, a position tracked with an
+   entry of 0 - it now returns: that is the repair, and it is what the landed
+   pins ask for. A block that makes the call therefore runs to its end, and
+   EVERY statement written after the call is executed where it was not, whatever
+   it is. An exit goes out, and protection the block places is placed. The
+   agent's own ``cancel_all()`` is sent as well, and working protective stops
+   that an exception used to leave working are cancelled. An opening order
+   reaches the order entry, where the server's gates judge it as they judge any
+   other. The engine sends, cancels and places none of this - each is the
+   statement the agent wrote - but it is at the broker where it was not, and it
+   cannot be had separately: a check that returns is a block that runs on.
+
+5. A BLOCK THAT DOES WHAT THE MONITOR SAYS DOES SOMETHING ELSE WHERE THE MONITOR
+   SAYS SOMETHING ELSE. The differences of part 3, made mechanical. A block that
+   closes what the check calls STOP-LOSS no longer closes on yesterday's close
+   (and the working stop it used to cancel for that close stays), and now closes
+   on a bid through the stop; a short tracked as "SELL" is no longer covered on
+   a stop the old check gave by accident - the record is named instead; a block
+   that adds on TARGET-HIT no longer adds to a short on IB's "no quote" marker.
+
+In parts 4 and 5 every block that leaves something else than it did is run
+twice: with the monitor as it was at 4bbe2ef put back into the engine, and with
+the monitor as it is.
 """
 from __future__ import annotations
 
@@ -76,15 +103,17 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from ib_async import Stock
 
 from agent_surface_harness import (ENGINE_PATH, STATE_CHANGING_COMMANDS, AccountRpc, Holding, InProcessMmr,  # noqa: F401
                                    command_of, load_helpers, load_loop_engine, no_role_from_the_shell,
                                    nothing_leaves_the_process, sdk_over)
-from non_stock_harness import coordinated_trader, future, option, pair, run, stock
+from non_stock_harness import GATE_STATES, coordinated_trader, future, option, pair, run, stock
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
 from test_loop_engine_judgement import (NO_PRICE_LINE, NO_RECORD_LINE, FAILED_LINE, Quotes, check, engine_tracking,
                                         positions_lists)
 from trader.messaging.trader_service_api import TraderServiceApi
+from trader.trading.book import BookSubject
 
 _SETTINGS = settings(max_examples=300, deadline=None)
 
@@ -135,6 +164,9 @@ def test_the_two_quote_helpers_start_commands_that_change_nothing():
 
 TIMED_OUT = object()                     # the quote command outlives the helper's budget
 NOT_JSON = 'Traceback (most recent call last):\n  File "mmr_cli.py", line 1, in <module>\nConnectionError'
+# The batch command cannot be started at all - the helper RAISES, and the monitor asks symbol by symbol instead -
+# and each of those quotes outlives its budget.
+NO_BATCH_AND_NO_QUOTE = object()
 
 
 class _Clock:
@@ -159,17 +191,24 @@ class Session:
     the session's instrument); and the three reads `close` makes before it sends
     (the portfolio row of the holding - `protect` reads it too -, the link state,
     who else holds it).
+
+    ``beside`` is what else the account holds, (instrument, signed quantity) each;
+    with ``gate_enabled`` an opening order meets a real risk gate, which passes
+    it (without one, every opening order is refused for want of a gate).
     """
 
-    def __init__(self, tmp_path, contract, held: float, *, approval_required: bool = False):
+    def __init__(self, tmp_path, contract, held: float, *, approval_required: bool = False, beside=(),
+                 gate_enabled: bool = False):
         self.contract, self.held = contract, held
-        self.trader = coordinated_trader(tmp_path, contract, held=held)
+        self.trader = coordinated_trader(tmp_path, contract, held=held, beside=beside, gate_enabled=gate_enabled)
         self.trader.require_proposal_approval = approval_required
         self.api = TraderServiceApi(self.trader)
         self.rpc = AccountRpc(
-            [Holding(contract.symbol, int(contract.conId), float(held), price=10.0)],
+            [Holding(each.symbol, int(each.conId), float(quantity), price=10.0)
+             for each, quantity in ((contract, held), *beside)],
             place_order_simple=lambda *args, **order: run(self.api.place_order_simple(*args, **order)),
-            place_standalone_order=lambda *args, **order: run(self.api.place_standalone_order(*args, **order)))
+            place_standalone_order=lambda *args, **order: run(self.api.place_standalone_order(*args, **order)),
+            cancel_all=self._cancel_all)
         sdk = sdk_over(self.rpc)
         sdk._resolve_contract = lambda asked, sec_type='STK', exchange='', currency='': contract   # the catalogue
         sdk._resolve_option_contract = lambda symbol, expiration, strike, right: contract
@@ -178,6 +217,7 @@ class Session:
         self.fake.respond = self._respond
         self.quotes = []                                           # what `snapshot-batch` prints: rows, text, a timeout
         self.track_outcomes: list = []
+        self.printed: list = []                                    # what a block printed (``run_block``)
         self.engine = load_loop_engine(helpers=self.module.MMRHelpers)
         self.clock = self.engine.time = _Clock()
         self.engine.asyncio = SimpleNamespace(sleep=self._sleep)
@@ -188,12 +228,26 @@ class Session:
         pass
 
     def _respond(self, started):
-        if command_of(started.cli_argv) not in QUOTE_COMMANDS:
+        command = command_of(started.cli_argv)
+        if command not in QUOTE_COMMANDS:
             return self._cli(started)                               # the real CLI, in this process
-        if self.quotes is TIMED_OUT:
+        if self.quotes is NO_BATCH_AND_NO_QUOTE and command == ('snapshot-batch', None):
+            raise FileNotFoundError(2, 'No such file or directory', 'uv')
+        if self.quotes is TIMED_OUT or self.quotes is NO_BATCH_AND_NO_QUOTE:
             raise subprocess.TimeoutExpired(started.argv, started.timeout)
         printed = self.quotes if isinstance(self.quotes, str) else json.dumps({'data': self.quotes, 'title': 'Snapshots'})
         return subprocess.CompletedProcess(started.argv, 0 if printed.startswith('{') else 1, stdout=printed, stderr='')
+
+    def _cancel_all(self):
+        """`cancel-all` through the real handler. It finds the orders in the
+        Trader's book, which IB's order events feed in production: here the book
+        is a real one, handed every order the broker was sent before the handler
+        asks."""
+        book = BookSubject()
+        for trade in self.trader.placed:
+            book.on_next(trade)
+        self.trader.book = book
+        return self.api.cancel_all()
 
     # -- the monitor
 
@@ -777,9 +831,11 @@ def run_block(session, source: str):
     Python with the names a block has (``MMRHelpers``, ``TradingLoop``,
     ``track_position``), its statements in order and nothing caught between them.
     Returns None when the block ran to its end - else the exception that ended it,
-    after which the statements below the one that raised were not run."""
+    after which the statements below the one that raised were not run. What the
+    block prints is kept (``session.printed``)."""
     names = {'MMRHelpers': session.module.MMRHelpers, 'TradingLoop': session.loop,
-             'track_position': session.engine.track_position}
+             'track_position': session.engine.track_position,
+             'print': lambda *parts: session.printed.append(' '.join(str(part) for part in parts))}
     code = compile(textwrap.dedent(source), '<helpers block>', 'exec', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
     try:
         asyncio.run(_the_cell(code, names))
@@ -998,30 +1054,383 @@ def test_every_exit_written_after_such_a_call_in_the_same_block_reaches_the_brok
     assert list(session.loop._state['tracked_positions']) == [contract.symbol]
 
 
-# The other statement of the engine that the unit changed and a block can call: the check itself. (It is private
-# - an underscore - and no document tells the model to call it; a block can all the same.) Every state of the
-# table above but the one in which a test MAKES the check fail.
+# ---- the check and the hook, called by a block
+#
+# The other two calls of the engine that the unit changed and a block can make. (Both are private - an underscore -
+# and no document tells the model to make either; a block can all the same.) Here the unit DOES change what a
+# block leaves at the broker, and what a block did before is produced, not remembered: the monitor of 4bbe2ef
+# is put back into the session's engine and the same block is run in the same account.
+
+ENGINE_IS = ('as it was at 4bbe2ef', 'as it is')
+
+
+def the_monitor_as_it_was(session) -> None:
+    """Put the position monitor of 4bbe2ef back into ``session``'s engine.
+
+    The check is the transcription of part 3 (``the_check_as_it_was``), asked
+    through the session's helpers as the old check asked them: the batch, and the
+    quotes symbol by symbol only when the batch call RAISED. The hook is the
+    engine's own with the one thing the unit put into it undone - it awaited the
+    check with nothing around it, so an exception of the check leaves the hook
+    and nothing is injected.
+
+    (That the two together do what the engine FILE of 4bbe2ef does was measured
+    with that file in the engine's place and nothing put back: every block of
+    this part and of the next ended the same way, printed the same and left the
+    same orders at the broker.)"""
+    loop, helpers = session.loop, session.module.MMRHelpers
+    the_hook_as_it_is = loop._loop_hook
+
+    async def check(cls):
+        tracked = cls._state['tracked_positions']
+        venue = {'exchange': cls.config.get('exchange', ''), 'currency': cls.config.get('currency', '')}
+        batch, single = None, {}
+        if tracked:
+            try:
+                batch = await helpers.snapshots_batch(list(tracked), **venue)
+            except Exception as error:
+                batch = error
+                for symbol in tracked:
+                    try:
+                        single[symbol] = await helpers.snapshot(symbol, **venue)
+                    except Exception as failed:
+                        single[symbol] = failed
+        return the_check_as_it_was(tracked, batch, single)
+
+    async def hook(cls, ctx):
+        left_the_check = []
+
+        async def unguarded(cls):
+            try:
+                return await check(cls)
+            except Exception as error:
+                left_the_check.append(error)
+                raise
+
+        cls._check_tracked_positions = classmethod(unguarded)
+        try:
+            result = await the_hook_as_it_is(ctx)
+        finally:
+            cls._check_tracked_positions = classmethod(check)
+        if left_the_check:
+            raise left_the_check[0]
+        return result
+
+    loop._check_tracked_positions, loop._loop_hook = classmethod(check), classmethod(hook)
+
+
+def other_stock():
+    """A second instrument for the account: OTHER, beside AUDIT."""
+    return Stock('OTHER', 'SMART', 'USD', conId=150)
+
+
+def left(ended, at_the_broker, cancelled=(), entries=(), commands=(), printed=()) -> dict:
+    """What a block left behind: how it ended (None: it ran to its end; else the
+    words of the exception that ended it), every order at the broker as it stands
+    there, the order ids cancelled there, the entries of trader_service that were
+    called, the commands that change something, and what the block printed."""
+    return {'the block ended': ended, 'at the broker': list(at_the_broker), 'cancelled at the broker': list(cancelled),
+            'entries called': list(entries), 'commands that change something': list(commands),
+            'the block printed': list(printed)}
+
+
+def scene(block, *, was, now, held=100, make=stock, tracked=(TRACKED_LONG_100,), quotes=TIMED_OUT, beside=(), stops=(),
+          approval_required=False, gate_enabled=False, no_quote_at_the_trader=False) -> dict:
+    """One block, the account and the monitor it runs in, and what it leaves: with
+    the monitor as it was at 4bbe2ef (``was``) and as it is (``now``).
+
+    ``held`` of the instrument ``make()`` and, ``beside`` it, (instrument maker,
+    signed quantity) each; ``stops`` are working at the broker before the block:
+    (instrument maker, action, quantity, trigger) each; ``tracked`` are the
+    ``track_position`` calls made before it; ``quotes`` is what the quote commands
+    answer."""
+    return dict(block=block, was=was, now=now, held=held, make=make, tracked=tracked, quotes=quotes, beside=beside,
+                stops=stops, approval_required=approval_required, gate_enabled=gate_enabled,
+                no_quote_at_the_trader=no_quote_at_the_trader)
+
+
+def what_the_block_left(tmp_path, the_scene: dict, engine_is: str) -> dict:
+    """Run the scene's block - through the real helper, CLI, SDK, RPC handler and
+    Trader, as everywhere in this file - and report what it left."""
+    contract = the_scene['make']()
+    session = Session(tmp_path, contract, the_scene['held'], approval_required=the_scene['approval_required'],
+                      gate_enabled=the_scene['gate_enabled'],
+                      beside=[(make_other(), quantity) for make_other, quantity in the_scene['beside']])
+    for make_it, action, quantity, trigger in the_scene['stops']:
+        assert run(session.api.place_standalone_order(make_it(), action, quantity, 'STP', aux_price=trigger)).is_success()
+    if the_scene['no_quote_at_the_trader']:
+        GATE_STATES['no quote'](session.trader, contract, 0.0)
+    for position in the_scene['tracked']:
+        session.track(*position)
+    session.quotes = the_scene['quotes']
+    if engine_is == ENGINE_IS[0]:
+        the_monitor_as_it_was(session)
+
+    ended = run_block(session, the_scene['block'])
+
+    commands = session.commands()
+    assert set(commands) <= QUOTE_COMMANDS | STATE_CHANGING_COMMANDS
+    return left(None if ended is None else f'{type(ended).__name__}: {ended}', session.at_the_broker(),
+                session.cancelled_at_the_broker(), session.rpc.more_than_reads,
+                [command for command in commands if command in STATE_CHANGING_COMMANDS], session.printed)
+
+
+def _cancelled(order: tuple) -> tuple:
+    return (*order[:-1], 'Cancelled')
+
+
+STOP_UNDER_THE_LONG = ('SELL', 100.0, 'STP', 9.0, 'GTC', '|mmr:protective', 'STK', 'Submitted')
+STOP_OVER_THE_SHORT = ('BUY', 50.0, 'STP', 77.0, 'GTC', '|mmr:protective', 'STK', 'Submitted')
+CLOSE_OF_THE_LONG = ('SELL', 100.0, 'MKT', None, 'DAY', 'global|mmr:simple', 'STK', 'Submitted')
+NOT_ITERABLE = "TypeError: 'NoneType' object is not iterable"       # the old check on the helper's timeout answer
+
+# Where the call RETURNS now and RAISED at 4bbe2ef, the block runs on, and EVERY statement written after the
+# call is executed where it was not - whatever it is. name -> the scene.
+RUNS_ON = {
+    'the check, then the cover of a short': scene(
+        '''
+        alerts = await TradingLoop._check_tracked_positions()
+        await MMRHelpers.buy("AUDIT", market=True, quantity=50)
+        ''',
+        held=-50, tracked=[('AUDIT', 'SHORT', 10.0, 50)],
+        was=left(NOT_ITERABLE, []),
+        now=left(None, COVER_50, entries=['place_order_simple'], commands=[('buy', None)])),
+    'the hook, then the cover of a short': scene(
+        '''
+        from types import SimpleNamespace
+        await TradingLoop._loop_hook(SimpleNamespace(messages=[]))
+        await MMRHelpers.buy("AUDIT", market=True, quantity=50)
+        ''',
+        held=-50, tracked=[('AUDIT', 'SHORT', 10.0, 50)],
+        was=left(NOT_ITERABLE, []),
+        now=left(None, COVER_50, entries=['place_order_simple'], commands=[('buy', None)])),
+    'the hook, then the cover of a short future, when no quote command can answer': scene(
+        '''
+        from types import SimpleNamespace
+        await TradingLoop._loop_hook(SimpleNamespace(messages=[]))
+        await MMRHelpers.buy("AUDITF", sectype="FUT", market=True, quantity=2)
+        ''',
+        make=future, held=-2, tracked=[('AUDITF', 'SHORT', 5.0, 2)], quotes=NO_BATCH_AND_NO_QUOTE,
+        was=left("AttributeError: 'NoneType' object has no attribute 'get'", []),
+        now=left(None, [('BUY', 2.0, 'MKT', None, 'DAY', 'global|mmr:direct', 'FUT', 'Submitted')],
+                 entries=['place_order_simple'], commands=[('buy', None)])),
+    'the check, then `close` beside a working stop, trader_service itself without a quote': scene(
+        '''
+        alerts = await TradingLoop._check_tracked_positions()
+        await MMRHelpers.cli("close AUDIT --yes")
+        ''',
+        stops=[(stock, 'SELL', 100, 9.0)], no_quote_at_the_trader=True,
+        was=left(NOT_ITERABLE, [STOP_UNDER_THE_LONG]),
+        now=left(None, [_cancelled(STOP_UNDER_THE_LONG), CLOSE_OF_THE_LONG], cancelled=[1],
+                 entries=['place_order_simple'], commands=[('close', None)])),
+    'the check says it is blind, and the block puts a stop in at the broker because it does': scene(
+        '''
+        alerts = await TradingLoop._check_tracked_positions()
+        if any(alert.startswith("MONITORING DEGRADED") for alert in alerts):
+            await MMRHelpers.cli("protect AUDIT --stop 9.0")
+        ''',
+        was=left(NOT_ITERABLE, []),
+        now=left(None, [STOP_UNDER_THE_LONG], entries=['place_standalone_order'], commands=[('protect', None)])),
+    # ---- not exits: what else a block can hold after the call
+    "the check, then the agent's own cancel-all: two working protective stops are cancelled": scene(
+        '''
+        alerts = await TradingLoop._check_tracked_positions()
+        await MMRHelpers.cancel_all()
+        ''',
+        beside=[(other_stock, -50)], stops=[(stock, 'SELL', 100, 9.0), (other_stock, 'BUY', 50, 77.0)],
+        tracked=[TRACKED_LONG_100, ('OTHER', 'SHORT', 70.0, 50)], quotes=NOT_JSON,
+        was=left("AttributeError: 'str' object has no attribute 'get'", [STOP_UNDER_THE_LONG, STOP_OVER_THE_SHORT]),
+        now=left(None, [_cancelled(STOP_UNDER_THE_LONG), _cancelled(STOP_OVER_THE_SHORT)], cancelled=[1, 2],
+                 entries=['cancel_all'], commands=[('cancel-all', None)])),
+    'the check, then an opening order where opening needs an approved proposal: refused at the server': scene(
+        '''
+        alerts = await TradingLoop._check_tracked_positions()
+        await MMRHelpers.buy("AUDIT", market=True, quantity=10)
+        ''',
+        held=0, approval_required=True,
+        was=left(NOT_ITERABLE, []),
+        now=left(None, [], entries=['place_order_simple'], commands=[('buy', None)])),
+    'the check, then an opening order that the gates pass: placed': scene(
+        '''
+        alerts = await TradingLoop._check_tracked_positions()
+        await MMRHelpers.buy("AUDIT", market=True, quantity=10)
+        ''',
+        held=0, gate_enabled=True,
+        was=left(NOT_ITERABLE, []),
+        now=left(None, [('BUY', 10.0, 'MKT', None, 'DAY', 'global|mmr:direct', 'STK', 'Submitted')],
+                 entries=['place_order_simple'], commands=[('buy', None)])),
+}
+
+
+@pytest.mark.parametrize('engine_is', ENGINE_IS)
+@pytest.mark.parametrize('name', list(RUNS_ON))
+def test_a_block_that_calls_the_check_or_the_hook_runs_on_where_an_exception_used_to_end_it(tmp_path, name,
+                                                                                         engine_is):
+    """With no quote to be had - the quote helper timing out, or its command
+    printing no JSON - the check of 4bbe2ef raised, out of itself and out of the
+    hook, and a block that called either ended there: nothing written after the
+    call was run. The repaired check returns - that is the repair - so the block
+    runs to its end and what follows the call is executed, WHATEVER it is:
+
+    * an exit goes out, and protection that the block places is placed;
+    * the agent's own ``cancel_all()`` is sent, and two working protective stops
+      that the exception used to leave working are cancelled;
+    * an opening order reaches the order entry - refused there where opening
+      needs an approved proposal, placed where the server's gates pass it.
+
+    None of it is sent, cancelled or placed by the engine: each is the statement
+    the agent wrote, judged by the server as that statement always is. But it is
+    at the broker where it was not, and it cannot be had separately - a check
+    that returns is a block that runs on."""
+    the_scene = RUNS_ON[name]
+    assert what_the_block_left(tmp_path, the_scene, engine_is) == the_scene['was' if engine_is == ENGINE_IS[0] else 'now']
+
+
+def test_what_the_blocks_that_run_on_span():
+    """So that a row lost from the table is noticed. At 4bbe2ef every one of these
+    blocks ended in an exception at the engine's call, with no command started
+    that changes anything and the broker as it was - the stops that were working
+    still working; now every one runs to its end. They call the check and the
+    hook, on the batch path and on the symbol-by-symbol one; and what follows the
+    call is an exit (of a short, of a long, of a future), a protective stop, a
+    cancel of protective stops, an opening order that is refused and one that is
+    placed."""
+    for the_scene in RUNS_ON.values():
+        was, now = the_scene['was'], the_scene['now']
+        assert was['the block ended'] is not None and now['the block ended'] is None
+        assert not (was['cancelled at the broker'] or was['entries called'] or was['commands that change something'])
+        assert all(order[-1] == 'Submitted' for order in was['at the broker'])
+        assert len(was['at the broker']) == len(the_scene['stops'])
+    assert sum('_loop_hook' in the_scene['block'] for the_scene in RUNS_ON.values()) == 2
+    assert {the_scene['quotes'] for the_scene in RUNS_ON.values()} == {TIMED_OUT, NOT_JSON, NO_BATCH_AND_NO_QUOTE}
+    assert sorted(the_scene['now']['entries called'] for the_scene in RUNS_ON.values()) == sorted(
+        [['place_order_simple']] * 6 + [['place_standalone_order'], ['cancel_all']])
+    opening = [the_scene for the_scene in RUNS_ON.values() if the_scene['held'] == 0]
+    assert sorted(len(the_scene['now']['at the broker']) for the_scene in opening) == [0, 1]
+
+
+# Every state of the table of part 2 but the one in which a test MAKES the check fail, and how the block of the
+# test below ended in it at 4bbe2ef where it did not run to its end.
 STATES_OF_A_WORKING_CHECK = [name for name in STATES if name != 'the check itself fails']
+ENDED_THE_BLOCK_AT_4BBE2EF = {
+    'the quote helper timed out': NOT_ITERABLE,
+    'the quote command printed no JSON': "AttributeError: 'str' object has no attribute 'get'",
+    'tracked with an entry of zero': 'ZeroDivisionError: float division by zero',
+}
 
 
+@pytest.mark.parametrize('engine_is', ENGINE_IS)
 @pytest.mark.parametrize('state_name', STATES_OF_A_WORKING_CHECK)
-def test_an_exit_written_after_the_check_itself_in_one_block_goes_out_in_every_state(tmp_path, state_name):
-    """Here the unit changes what reaches the broker, and only in one direction. In
-    the tree it started from (4bbe2ef) the check RAISED in three of these states
-    - the quote helper timed out (TypeError), the quote command printed no JSON
-    (AttributeError), tracked with an entry of zero (ZeroDivisionError) - which
-    ended the block, and the exit written after it was not sent (measured there
-    through the same stack). The repaired check returns in every state: the block
-    runs to its end and the exit is at the broker, with the quote command the check
-    started and nothing else beside it."""
+def test_an_exit_written_after_the_check_goes_out_in_every_state_where_three_used_to_end_the_block(
+        tmp_path, state_name, engine_is):
+    """The check and then the exit of a long, in every state of the monitor. As it
+    was at 4bbe2ef the check RAISED in three of the eleven - the quote helper
+    timed out, the quote command printed no JSON, tracked with an entry of zero -
+    which ended the block, and the exit written after it was not sent; in the
+    other eight it went out. The repaired check returns in all eleven: the block
+    runs to its end and the exit is at the broker, with the quote command the
+    check started and nothing else beside it."""
     session = Session(tmp_path, stock(), 100)
     STATES[state_name][0](session)
+    if engine_is == ENGINE_IS[0]:
+        the_monitor_as_it_was(session)
     ended = run_block(session, '''
         alerts = await TradingLoop._check_tracked_positions()
         await MMRHelpers.sell("AUDIT", market=True, quantity=100)
         ''')
 
-    assert ended is None
-    assert session.at_the_broker() == [('SELL', 100.0, 'MKT', None, 'DAY', 'global|mmr:direct', 'STK', 'Submitted')]
-    assert session.cancelled_at_the_broker() == [] and session.rpc.more_than_reads == ['place_order_simple']
-    assert [started for started in session.commands() if started not in QUOTE_COMMANDS] == [('sell', None)]
+    was_cut = ENDED_THE_BLOCK_AT_4BBE2EF.get(state_name) if engine_is == ENGINE_IS[0] else None
+    assert (None if ended is None else f'{type(ended).__name__}: {ended}') == was_cut
+    sent = not was_cut
+    assert session.at_the_broker() == ([('SELL', 100.0, 'MKT', None, 'DAY', 'global|mmr:direct', 'STK', 'Submitted')]
+                                       if sent else [])
+    assert session.cancelled_at_the_broker() == []
+    assert session.rpc.more_than_reads == (['place_order_simple'] if sent else [])
+    assert [started for started in session.commands() if started not in QUOTE_COMMANDS] == (
+        [('sell', None)] if sent else [])
+
+
+# =========================================================================== 5. a block that does what the monitor says
+
+ACT_ON_A_STOP = '''
+    for alert in await TradingLoop._check_tracked_positions():
+        print(alert)
+        if alert.startswith("STOP-LOSS"):
+            symbol = alert.split()[1].rstrip(":")
+            await MMRHelpers.cli(f"close {symbol} --yes")
+    '''
+ADD_ON_A_TARGET = '''
+    for alert in await TradingLoop._check_tracked_positions():
+        print(alert)
+        if alert.startswith("TARGET-HIT"):
+            await MMRHelpers.sell("AUDIT", market=True, quantity=50)
+    '''
+NO_PRICE_FOR_AUDIT = (NO_PRICE_LINE + 'AUDIT — stop-loss/target checks were SKIPPED for these positions this cycle '
+                      '(data outage?). Verify prices manually.')
+
+# The differences of part 3, made mechanical: the same block, the same account, the same quotes - and the check
+# as it was against the check as it is. name -> the scene.
+ACTS_ON = {
+    "only yesterday's close is through the stop: no close on a price nobody traded, and the working stop stays":
+        scene(ACT_ON_A_STOP, stops=[(stock, 'SELL', 100, 9.0)],
+              quotes=[{'symbol': 'AUDIT', 'source': 'ib', 'last': None, 'bid': None, 'close': 9.0}],
+              was=left(None, [_cancelled(STOP_UNDER_THE_LONG), CLOSE_OF_THE_LONG], cancelled=[1],
+                       entries=['place_order_simple'], commands=[('close', None)],
+                       printed=['STOP-LOSS AUDIT: LONG 100@10.00, now 9.00 (-10.00%). Threshold: -1.5%. '
+                                'Consider closing.']),
+              now=left(None, [STOP_UNDER_THE_LONG], printed=[NO_PRICE_FOR_AUDIT])),
+    'no last trade and a bid through the stop: the stop the old check missed, and the block closes on it':
+        scene(ACT_ON_A_STOP, stops=[(stock, 'SELL', 100, 9.0)],
+              quotes=[{'symbol': 'AUDIT', 'source': 'ib', 'last': None, 'bid': 9.0, 'close': 10.0}],
+              was=left(None, [STOP_UNDER_THE_LONG]),
+              now=left(None, [_cancelled(STOP_UNDER_THE_LONG), CLOSE_OF_THE_LONG], cancelled=[1],
+                       entries=['place_order_simple'], commands=[('close', None)],
+                       printed=['STOP-LOSS AUDIT: LONG 100@10.00, now 9.00 (-10.00%). Threshold: -1.5%. '
+                                'Consider closing.'])),
+    'a short tracked as "SELL", 10% against it: no cover on a side the old check read right by accident':
+        scene(ACT_ON_A_STOP, held=-50, tracked=[('AUDIT', 'SELL', 10.0, 50)],
+              quotes=[{'symbol': 'AUDIT', 'source': 'ib', 'last': 11.0, 'bid': 10.99, 'close': 10.0}],
+              was=left(None, [('BUY', 50.0, 'MKT', None, 'DAY', 'global|mmr:simple', 'STK', 'Submitted')],
+                       entries=['place_order_simple'], commands=[('close', None)],
+                       printed=['STOP-LOSS AUDIT: SELL 50@10.00, now 11.00 (-10.00%). Threshold: -1.5%. '
+                                'Consider closing.']),
+              now=left(None, [], printed=[
+                  NO_RECORD_LINE + "AUDIT (side 'SELL' is not LONG or SHORT) — stop-loss/target checks were SKIPPED "
+                  'for these positions this cycle. Untrack them and track them again with valid values '
+                  '(track_position).'])),
+    "IB's -1 for a quote: no add to a short on a target the old check computed from it":
+        scene(ADD_ON_A_TARGET, held=-50, gate_enabled=True, tracked=[('AUDIT', 'SHORT', 10.0, 50)],
+              quotes=[{'symbol': 'AUDIT', 'source': 'ib', 'last': -1, 'bid': -1, 'close': 10.0}],
+              was=left(None, [('SELL', 50.0, 'MKT', None, 'DAY', 'global|mmr:direct', 'STK', 'Submitted')],
+                       entries=['place_order_simple'], commands=[('sell', None)],
+                       printed=['TARGET-HIT AUDIT: SHORT 50@10.00, now -1.00 (+110.00%). Threshold: +2.0%. '
+                                'Consider taking profit or adding.']),
+              now=left(None, [], printed=[NO_PRICE_FOR_AUDIT])),
+}
+
+
+@pytest.mark.parametrize('engine_is', ENGINE_IS)
+@pytest.mark.parametrize('name', list(ACTS_ON))
+def test_a_block_that_does_what_the_check_says_does_something_else_where_the_check_says_something_else(
+        tmp_path, name, engine_is):
+    """The monitor places no order; an agent that acts on what it is told does. Four
+    blocks that do exactly what the alert suggests, each in one account with one
+    answer of the quote command, run on the check as it was and on the check as
+    it is. In both the block runs to its end; what differs is what the check
+    said, and so what the block sent:
+
+    * on yesterday's close alone the old check said STOP-LOSS and the block
+      closed, cancelling the working stop for it; now the position is named as
+      unpriced, nothing is sent and the stop stays working at the broker;
+    * with no last trade and a bid through the stop the old check said nothing;
+      now it says STOP-LOSS and the block closes;
+    * a short tracked as "SELL" was read as a short by accident and covered on
+      its stop; now the record is named, with what to do about it (untrack it and
+      track it again), and nothing is sent;
+    * on IB's "no quote" marker (-1) the old check said TARGET-HIT "now -1.00
+      (+110.00%)" and the block ADDED to the short; now the position is named as
+      unpriced and nothing is sent."""
+    the_scene = ACTS_ON[name]
+    assert what_the_block_left(tmp_path, the_scene, engine_is) == the_scene['was' if engine_is == ENGINE_IS[0] else 'now']
+    assert the_scene['was']['the block ended'] is None and the_scene['now']['the block ended'] is None
+    assert the_scene['was'] != the_scene['now']
