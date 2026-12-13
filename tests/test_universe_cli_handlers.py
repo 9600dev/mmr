@@ -17,7 +17,13 @@ Two kinds of test, on purpose:
   methods and a scripted IB (``catalogue_harness``).
 
 Tests marked ``xfail(strict)`` assert the CORRECT behaviour and name the
-registered defect that makes them fail today (BUG-70, BUG-91, BUG-97).
+registered defect that makes them fail today (BUG-91, BUG-97) or the decision
+they wait for. The four about `universe add` storing the first of several
+listings (BUG-70) wait for decision 19: fix unit U23 repaired the handler and
+took the repair out again (2026-12-13), because the row it stores by accident
+is, in some states, what lets a later exit go out
+(tests/test_catalogue_writers_exits_at_the_broker.py). Their assertions are as
+they were written.
 """
 from __future__ import annotations
 
@@ -374,8 +380,9 @@ def test_today_add_of_an_instrument_stored_twice_adds_the_row_resolution_ranks_f
     assert service.ib_requests == []                              # the catalogue answered
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-70: `universe add` stores the first of several distinct '
-                                       'listings IB returns and reports "Added"')
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what a catalogue writer may store; BUG-70, handed back by '
+                                       'fix unit U23) - `universe add` stores the first of several distinct listings '
+                                       'IB returns and reports "Added"')
 def test_add_of_a_ticker_with_two_listings_is_refused_naming_both(db, capsys):
     """IB answers `BHP` with two conIds (the ADR and the Sydney listing). Nothing may be stored
     - a stored row answers every later unhinted `buy BHP` - and both listings are named."""
@@ -385,8 +392,9 @@ def test_add_of_a_ticker_with_two_listings_is_refused_naming_both(db, capsys):
     assert '4721' in out and '4036812' in out
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-70: two instruments under one ticker and one currency: '
-                                       '`universe add` stores the first and reports "Added"')
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what a catalogue writer may store; BUG-70, handed back by '
+                                       'fix unit U23) - two instruments under one ticker and one currency: `universe '
+                                       'add` stores the first and reports "Added"')
 def test_add_of_two_instruments_sharing_ticker_and_currency_is_refused(db, capsys):
     """STM in Paris and in Milan, both EUR: a currency hint does not choose between them."""
     service = Service(UniverseAccessor(db, LIBRARY), ib=listings(STM_PARIS, STM_MILAN))
@@ -395,8 +403,9 @@ def test_add_of_two_instruments_sharing_ticker_and_currency_is_refused(db, capsy
     assert '1001' in out and '1002' in out
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-70: resolve() does not apply the currency hint to a catalogue '
-                                       'hit, so `universe add --currency USD` stores the local AUD listing')
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what a catalogue writer may store; BUG-70, handed back by '
+                                       'fix unit U23) - resolve() does not apply the currency hint to a catalogue hit, '
+                                       'so `universe add --currency USD` stores the local AUD listing')
 def test_add_with_a_currency_hint_never_stores_a_listing_in_another_currency(db, capsys):
     accessor = seed(db, portfolio=[definition(**BHP_ASX)])
     service = Service(accessor, ib=listings(BHP_ADR, BHP_ASX))
@@ -405,7 +414,8 @@ def test_add_with_a_currency_hint_never_stores_a_listing_in_another_currency(db,
         'a non-USD listing was stored for --currency USD'
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-70: `universe add --sectype FUT` stores the first of the contract '
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what a catalogue writer may store; BUG-70, handed back by '
+                                       'fix unit U23) - `universe add --sectype FUT` stores the first of the contract '
                                        'months IB lists; the row then decides which expiry the symbol trades')
 @pytest.mark.parametrize('first', [0, 1, 2])
 def test_add_of_a_future_with_several_contract_months_stores_none_of_them(db, capsys, first):

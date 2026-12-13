@@ -1992,8 +1992,9 @@ def test_deploy_does_not_register_a_conid_some_universe_already_holds(db, tmp_pa
     assert stored(db, 'downloads') == [] and service.ib_requests == []
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-70: the deploy-time registration appends resolved[0] to `downloads` '
-                                       'without comparing its conId with the one deployed')
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what a catalogue writer may store; BUG-70, handed back by '
+                                       'fix unit U23) - the deploy-time registration appends resolved[0] to '
+                                       '`downloads` without comparing its conId with the one deployed')
 def test_deploy_registers_only_the_conid_it_was_given(db, tmp_path, monkeypatch, capsys):
     """Whatever IB answers the conId question with, a row of ANOTHER instrument is never
     registered for it - in `downloads` or in any other universe (sdk._resolve_contract makes

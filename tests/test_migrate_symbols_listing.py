@@ -7,6 +7,13 @@ instrument; with two it is whichever came first - Sydney-session bars filed
 under the New York ADR, and the ADR registered where every later bare `BHP`
 finds it. Its two existing tests answer with a one-listing fake.
 
+The three statements about two listings below are xfail(strict) and wait for
+decision 19: fix unit U23 repaired the handler and took the repair out again
+(2026-12-13), because the row it registers by accident is, in some states,
+what lets a later exit go out
+(tests/test_catalogue_writers_exits_at_the_broker.py). Their assertions are as
+they were written.
+
 Here the command runs through the real parser and dispatch; the short-lived
 SDK it builds is a real MMR over the real service methods and a scripted IB;
 the bars are in a real history DuckDB and the catalogue in a real main one.
@@ -126,7 +133,8 @@ def test_with_every_series_already_keyed_by_conid_nothing_is_asked_or_written(st
 # Two listings: nothing may be picked
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason='BUG-70: `data migrate-symbols` takes resolved[0]: of two distinct listings '
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what a catalogue writer may store; BUG-70, handed back by '
+                                       'fix unit U23) - `data migrate-symbols` takes resolved[0]: of two listings '
                                        'the first is registered in `downloads` and the bars are re-keyed to it')
 @pytest.mark.parametrize('first', ['adr first', 'asx first'])
 def test_bars_of_a_ticker_with_two_listings_are_not_filed_under_either(stores, monkeypatch, capsys, first):
@@ -141,8 +149,9 @@ def test_bars_of_a_ticker_with_two_listings_are_not_filed_under_either(stores, m
     assert (answer['migrated'], answer['skipped']) == (0, 1)
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-70: two instruments under one ticker AND one currency (STM, Paris and '
-                                       'Milan): `data migrate-symbols` files the bars under the first')
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what a catalogue writer may store; BUG-70, handed back by '
+                                       'fix unit U23) - two instruments under one ticker AND one currency (STM, Paris '
+                                       'and Milan): `data migrate-symbols` files the bars under the first')
 def test_bars_of_a_ticker_with_two_instruments_in_one_currency_are_not_filed_under_either(
         stores, monkeypatch, capsys):
     ticker_keyed_bars(stores.history, 'STM', tz='Europe/Paris')
@@ -151,7 +160,8 @@ def test_bars_of_a_ticker_with_two_instruments_in_one_currency_are_not_filed_und
     assert bar_keys(stores.history) == {'STM': 3}
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-70: with both listings of a ticker in the catalogue, `data '
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 (what a catalogue writer may store; BUG-70, handed back by '
+                                       'fix unit U23) - with both listings of a ticker in the catalogue, `data '
                                        'migrate-symbols` files the bars under the row resolution ranks first')
 def test_bars_of_a_ticker_with_two_stored_listings_are_not_filed_under_either(stores, monkeypatch, capsys):
     """The same choice fed by the catalogue instead of IB: BHP (ASX) held and the ADR on a
