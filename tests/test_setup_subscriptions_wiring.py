@@ -663,6 +663,75 @@ async def test_a_positions_read_that_failed_is_not_a_positions_read(tmp_path, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('told', list(TOLD))
+@pytest.mark.parametrize('the_read', ['is never answered', 'fails with an error'])
+async def test_the_reconnect_loop_asks_again_until_a_positions_read_completes_and_no_empty_list_is_believed_before(
+        tmp_path, monkeypatch, the_read, told):
+    """The same failed read with nobody calling connected_event by hand: the
+    socket drops and the REAL reconnect loop (Trader.disconnected_event) takes
+    it from there. Its connect succeeds, its setup fails at MMR's positions
+    read, it catches that and tries again - on the socket that is up - for as
+    long as the read fails.
+
+    While it is at it, two reads have failed on this connection and a third is
+    on its way. None of that is a reason to believe the empty list: not that
+    the loop is at work ("it will sort it out"), not that a second read has
+    failed where the first did ("it will not get better"), not that the table
+    lists another account's rows by now. In the test above the read fails
+    once and no loop runs, so each of those passes it.
+
+    When the gateway answers, the loop's read completes on that same
+    connection, the loop ends, and the broker's answer stands."""
+    skip_reconnect_backoff(monkeypatch)
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        script_book(gateway)
+        first = await stack.connect()
+        stack.follow_the_socket()
+        await stack.settled()
+        before = {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -40.0}
+        control(holdings(trader) == before, 'both positions are known before the outage')
+
+        asked = gateway.count('positions')
+        gateway.hold('positions')                           # no positions request is answered until further notice
+        shorten_startup_sync(monkeypatch, 1.0)
+        if the_read == 'is never answered':
+            give_up_on_the_positions_read_after(monkeypatch, 0.05)
+        gateway.drop()                                      # the real loop takes it from here
+        del gateway.positions[(ACCOUNT, AAA.conId)]         # the stop filled while MMR was disconnected
+        await gateway.received('positions', count=asked + 1)            # the new connection's startup fetch
+        fresh = stack.ib
+        control(fresh is not first and fresh.positions() == [], 'a new connection, told nothing about positions')
+        if TOLD[told]:
+            gateway.position_rows(MASTER)                   # an answer begins: the master's rows, and no end
+        if the_read == 'is never answered':
+            # ib_async's startup fetch, then MMR's own read on three attempts of the loop
+            await gateway.received('positions', count=asked + 4)
+        else:
+            # MMR's own read ends in an error on two attempts of the loop; the third is sent, and waits
+            ask, errors = fresh.reqPositionsAsync, [ConnectionError('positions unavailable')] * 2
+
+            async def unavailable_twice():
+                if errors:
+                    raise errors.pop()
+                return await ask()
+
+            fresh.reqPositionsAsync = unavailable_twice
+            await gateway.received('positions', count=asked + 2)
+            control(not errors, 'two of MMR\'s reads ended in an error before the one that is waiting')
+        control(stack.ib is fresh and fresh.isConnected() and table(fresh) == TOLD[told],
+                f'one new connection, still up, whose table lists {told}')
+        control(getattr(trader, '_reconnecting', False) is True, 'the reconnect loop is still at it')
+
+        assert holdings(trader) == before, 'reads that failed have not said that the account is flat'
+
+        gateway.release('positions')                        # from here on the gateway answers
+        await stack.reconnected(first)
+        assert stack.ib is fresh, 'the loop tried again on the socket that was up'
+        assert holdings(trader) == {(ACCOUNT, 'BBB'): -40.0}, 'a read has completed: the broker\'s answer stands'
+
+
+@pytest.mark.asyncio
 async def test_a_position_list_that_cannot_be_read_is_not_flat(tmp_path):
     """The read of ib_async's position table itself raises. That is not an
     answer either: the last known holdings stand in for it. Read as flat, a
