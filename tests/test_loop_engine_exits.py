@@ -41,20 +41,24 @@ the unit's exit-safety claim has four parts, each measured here:
    that is not a list.)
 
 4. AN ORDER WRITTEN AFTER A ``track_position`` CALL, IN THE SAME HELPERS BLOCK,
-   IS SENT AS IT WAS. The one way this unit could have changed what reaches the
-   broker is not in the monitor at all. A block the model writes is one cell of
-   Python: an exception out of a statement ends the cell, and the statements
-   after it are not run. A version of this unit made ``track_position`` raise
-   ValueError for a position outside its documented domain - "SELL" for a side,
-   a stop of 0 - which until then was stored. Its review (2026-12-14) drove a
-   cover, a partial exit and a protective stop, each written after such a call,
-   through the real stack in both trees: sent before the change, not sent after
-   it. The refusal was taken out and is the owner's decision
-   (DECISION_TRACK_POSITION in tests/test_loop_engine_monitor.py);
-   ``track_position`` stores what it is given, as it did. Those blocks are here,
-   as the model writes them, with what is at the broker afterwards - which is
-   what was there before the unit, measured in a tree of the commit it started
-   from.
+   IS SENT AS IT WAS. A block the model writes is one cell of Python: an
+   exception out of a statement ends the cell, and the statements after it are
+   not run. So it is not by anything the monitor sends, but by what a call of
+   the engine RAISES, that this unit could keep an order from the broker. A
+   version of it made ``track_position`` raise ValueError for a position outside
+   its documented domain - "SELL" for a side, a stop of 0 - which until then was
+   stored. Its review (2026-12-14) drove a cover, a partial exit and a protective
+   stop, each written after such a call, through the real stack in both trees:
+   sent before the change, not sent after it. The refusal was taken out and is
+   the owner's decision (DECISION_TRACK_POSITION in
+   tests/test_loop_engine_monitor.py); ``track_position`` stores what it is
+   given, as it did. Those blocks are here, as the model writes them, with what
+   is at the broker afterwards - which is what was there before the unit,
+   measured in a tree of the commit it started from. The check itself can be
+   called by a block as well: where it used to raise, and so end its block, it
+   now returns, and an exit written after it goes out where it did not - the one
+   way this unit changes what a block sends, and it is in the direction of
+   sending an exit.
 """
 from __future__ import annotations
 
@@ -340,8 +344,9 @@ def _no_last_trade_and_a_bid_through_the_stop(session):
 def _tracked_with_an_order_side_for_a_side(session):
     """"BUY" for a long, "SELL" for a short - the side of the order that opened the
     position. ``track_position`` stores it as given. The old monitor read either as
-    a short (for the long: 10% down was "TARGET-HIT ... adding"); the repaired one
-    names the record."""
+    a short: right, by accident, for the short; for the long, 10% down was
+    "TARGET-HIT ... adding". The repaired one judges neither - it names the record
+    at every check, until the position is tracked again as LONG or SHORT."""
     symbol, side, *rest = _position(session)
     session.track(symbol, 'BUY' if side == 'LONG' else 'SELL', *rest)
     session.quotes = _row(symbol, last=_against(session, 9.0, 11.0))
@@ -840,8 +845,8 @@ def test_an_order_written_after_a_track_position_call_in_one_block_is_at_the_bro
 
 def what_track_position_did(config: dict, watchlist: dict, symbol, side, entry, qty, stop_pct=None, add_pct=None):
     """``TradingLoop.track_position`` as it stood before fix unit U18 (base commit
-    4bbe2ef), transcribed statement for statement, over ``watchlist``. Raises
-    where it raised."""
+    4bbe2ef), transcribed statement for statement - but for the confirmation it
+    prints last - over ``watchlist``. Raises where it raised."""
     if stop_pct is None:
         stop_pct = config.get("monitor_stop_pct", -1.5)
     if add_pct is None:
@@ -961,3 +966,32 @@ def test_every_exit_written_after_such_a_call_in_the_same_block_reaches_the_brok
     assert session.at_the_broker() == orders and session.cancelled_at_the_broker() == cancelled
     assert session.commands() == [command] and session.rpc.more_than_reads == ['place_order_simple']
     assert list(session.loop._state['tracked_positions']) == [contract.symbol]
+
+
+# The other statement of the engine that the unit changed and a block can call: the check itself. (It is private
+# - an underscore - and no document tells the model to call it; a block can all the same.) Every state of the
+# table above but the one in which a test MAKES the check fail.
+STATES_OF_A_WORKING_CHECK = [name for name in STATES if name != 'the check itself fails']
+
+
+@pytest.mark.parametrize('state_name', STATES_OF_A_WORKING_CHECK)
+def test_an_exit_written_after_the_check_itself_in_one_block_goes_out_in_every_state(tmp_path, state_name):
+    """Here the unit changes what reaches the broker, and only in one direction. In
+    the tree it started from (4bbe2ef) the check RAISED in three of these states
+    - the quote helper timed out (TypeError), the quote command printed no JSON
+    (AttributeError), tracked with an entry of zero (ZeroDivisionError) - which
+    ended the block, and the exit written after it was not sent (measured there
+    through the same stack). The repaired check returns in every state: the block
+    runs to its end and the exit is at the broker, with the quote command the check
+    started and nothing else beside it."""
+    session = Session(tmp_path, stock(), 100)
+    STATES[state_name][0](session)
+    ended = run_block(session, '''
+        alerts = await TradingLoop._check_tracked_positions()
+        await MMRHelpers.sell("AUDIT", market=True, quantity=100)
+        ''')
+
+    assert ended is None
+    assert session.at_the_broker() == [('SELL', 100.0, 'MKT', None, 'DAY', 'global|mmr:direct', 'STK', 'Submitted')]
+    assert session.cancelled_at_the_broker() == [] and session.rpc.more_than_reads == ['place_order_simple']
+    assert [started for started in session.commands() if started not in QUOTE_COMMANDS] == [('sell', None)]
