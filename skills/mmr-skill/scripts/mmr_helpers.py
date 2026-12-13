@@ -9,11 +9,41 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 
-# The repository: this file is <repo>/skills/mmr-skill/scripts/mmr_helpers.py.
-# (It was one directory short - <repo>/skills - from the day the skills moved
-# under skills/: `uv run --project` still found pyproject.toml by walking up, but
-# container-mode path translation and the child's working directory were wrong.)
-_MMR_ROOT = str(Path(__file__).resolve().parents[3])
+def _repository_root(helper_file: str) -> str:
+    """Where the repository is, for a helper file at ``helper_file``.
+
+    This file is <repo>/skills/mmr-skill/scripts/mmr_helpers.py, so the repository
+    is FOUR directories up. From the day the skills moved under skills/ until
+    2026-12-13 the root was three up, <repo>/skills: `uv run --project` still
+    found pyproject.toml by walking up, but container-mode path translation and
+    the child's working directory were wrong.
+
+    Four up is taken only where it IS the repository: it holds the project file
+    `uv` is pointed at and the CLI every helper starts. A copy of this file that
+    lies anywhere else keeps the root every file had until then - three
+    directories up - and with it each command it starts. Both halves were found
+    by asking such a copy to close a position:
+
+    * this runs while the module is imported, so nothing in it may raise.
+      `.parents[3]` does, for a file with fewer than four directories above it
+      (/opt/mmr_helpers.py, ~/mmr_helpers.py), and then no helper exists at all;
+      `.parent` of the top of the filesystem is the top again. `os.path.isfile`
+      answers False where `Path.is_file()` raises (a directory that may not be
+      searched).
+    * for a copy two directories below a checkout's root - where this file was
+      before the move, <repo>/mmr-skill/scripts/ - four directories up is the
+      directory ABOVE the checkout: `uv` finds no project there and, with no
+      environment active, no `trader`. Three up is the checkout.
+    """
+    here = Path(helper_file).resolve()
+    three_up = here.parent.parent.parent
+    four_up = three_up.parent
+    if os.path.isfile(four_up / "pyproject.toml") and os.path.isfile(four_up / "trader" / "mmr_cli.py"):
+        return str(four_up)
+    return str(three_up)
+
+
+_MMR_ROOT = _repository_root(__file__)
 # uv run --project handles dep resolution without a local .venv.
 _UV_PREFIX = ["uv", "run", "--project", _MMR_ROOT]
 

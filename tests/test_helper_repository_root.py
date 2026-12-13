@@ -25,7 +25,12 @@ what the repair has to hold beside it:
 * none of it touches a command that places or cancels an order. Those carry no
   path: in container mode they are word for word what they are on the host, and
   an exit an agent asks for reaches trader_service's order entry as the same one
-  order either way.
+  order either way;
+* the constant is computed while the module is IMPORTED, from where the file is,
+  and a helper file is not always where the repository keeps it. The root is
+  the repository only where the fourth directory up IS one; for a copy anywhere
+  else nothing raises, the root is what it was before the repair - three
+  directories up - and an exit asked of the copy is still the command it was.
 """
 from __future__ import annotations
 
@@ -33,6 +38,9 @@ import asyncio
 import functools
 import importlib.util
 import inspect
+import itertools
+import os
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,9 +49,9 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from ib_async import Contract
 
-from agent_surface_harness import (HELPERS_PATH, PLAUSIBLE_ARGUMENTS, REPO, STATE_CHANGING_HELPERS,  # noqa: F401
-                                   AccountRpc, Holding, InProcessMmr, SentOrder, load_helpers,
-                                   no_role_from_the_shell, sdk_over)
+from agent_surface_harness import (HELPERS_PATH, NO_SUCH_MARKER, PLAUSIBLE_ARGUMENTS, REPO,  # noqa: F401
+                                   STATE_CHANGING_HELPERS, AccountRpc, FakeSubprocess, Holding, InProcessMmr,
+                                   SentOrder, load_helpers, no_role_from_the_shell, sdk_over, sealed)
 from agent_surface_harness import nothing_leaves_the_process  # noqa: F401 (fixture: a test starts no process)
 
 _SETTINGS = settings(max_examples=200, deadline=None)
@@ -332,11 +340,12 @@ CANCELS = {
 }
 
 
-def _session(mode: str, ask) -> tuple:
+def _session(mode: str, ask, load=load_helpers) -> tuple:
     """One agent session in ``mode`` on an account that holds BOOK: the helper's
     command is run by the real CLI and the real SDK. Returns trader_service as it
-    was asked, and the words of each command the helper started."""
-    module, fake = load_helpers(mode)
+    was asked, and the words of each command the helper started. ``load`` is where
+    the helper module comes from: the checkout's file, unless a test says a copy."""
+    module, fake = load(mode)
     rpc = AccountRpc(BOOK)
     sdk = sdk_over(rpc)
     listed = {holding.symbol: holding for holding in BOOK}
@@ -377,3 +386,298 @@ def test_a_cancel_an_agent_asks_for_reaches_trader_service_in_both_modes(cancel)
     assert [(made.args, made.kwargs) for made in in_the_container.made(call)] == [
         (made.args, made.kwargs) for made in on_the_host.made(call)]
     assert container_words == host_words and len(host_words) == 1
+
+
+# --------------------------------------------------------------------------- a helper file that is not where the repository keeps it
+
+# The root is computed while the module is being IMPORTED, from where the file
+# is - and a helper file is not always where the repository keeps it. A copy of
+# the ONE file lies in /opt or in a home directory; a skill directory is copied
+# somewhere else; a checkout still has a copy where the skill was until it moved
+# under skills/. Before the repair each of them had three directories up for a
+# root, whatever that was, and where the environment found from there - the
+# project `uv` walks up to, or the one that is active - has `trader`, its
+# helpers ran: an agent could get out of a position through such a copy.
+#
+# Two cuts of the repair took that away, and both were found by asking for a
+# `close`:
+#
+# * `parents[3]` raises IndexError for a file with fewer than four directories
+#   above it (/opt/mmr_helpers.py, ~/mmr_helpers.py): the import failed, no
+#   helper existed and nothing could be sent. (Review, through the real stack,
+#   with 100 held and a stop working: before the repair `close` asked of such a
+#   copy cancelled the stop and sent SELL 100 at the market.)
+# * Four directories up WHEREVER the file is: for a copy two directories below a
+#   checkout's root - where this file was until 6eeb83f,
+#   <repo>/mmr-skill/scripts/ - that is the directory ABOVE the checkout. `uv
+#   run --project <above>` finds no project, and with no environment active the
+#   CLI does not start ("No module named 'trader'", measured with uv itself),
+#   where three directories up was the checkout and the CLI ran.
+#
+# So the rule has two halves: the root is the fourth directory up where that IS
+# the repository - it holds the project file and the CLI - and everywhere else
+# it is what it was, three directories up, so that a copy starts the commands
+# it always started. The tests above hold the first half in this checkout;
+# these hold the second, and the line between the two.
+
+_copies = itertools.count()
+
+
+@functools.lru_cache(maxsize=None)
+def _the_helper_files_program():
+    return compile(HELPERS_PATH.read_text(), str(HELPERS_PATH), 'exec')
+
+
+def _a_copy_at(place, mode: str = 'host'):
+    """The helper file's source run as the module of a file at ``place`` - what
+    importing a copy from there does - with the harness's stand-ins where
+    ``load_helpers`` puts them. Nothing is written to ``place``, and nothing is
+    started. Returns ``(module, FakeSubprocess)``."""
+    module = types.ModuleType(f'mmr_helpers_copied_{next(_copies)}')
+    module.__file__ = str(place)
+    with sealed():                                       # the module's own top-level code runs here
+        exec(_the_helper_files_program(), module.__dict__)
+    module._DB_MARKER = NO_SUCH_MARKER
+    module._exec_mode_cache = mode
+    module._exec_mode_host_fallback_at = None
+    fake = FakeSubprocess()
+    module.subprocess = fake
+    return module, fake
+
+
+# A copy in no repository at all: (the file, the directories above it, its root).
+# The directories do not exist - `resolve()` leaves such a path as it is written
+# on any machine - and nothing is written there. The first four have fewer than
+# four directories above them: one directory down is /opt/mmr_helpers.py, two
+# down is ~/mmr_helpers.py.
+_NOWHERE = '/no-such-directory-for-a-copied-helper'
+COPIES = {
+    'at the top of the filesystem': ('/mmr_helpers.py', 1, '/'),
+    'one directory down': (_NOWHERE + '/mmr_helpers.py', 2, '/'),
+    'two directories down': (_NOWHERE + '/you/mmr_helpers.py', 3, '/'),
+    'a skill directory at the top': ('/mmr-skill/scripts/mmr_helpers.py', 3, '/'),
+    'a skill directory one directory down': (_NOWHERE + '/mmr-skill/scripts/mmr_helpers.py', 4, _NOWHERE),
+    'a copied skills tree': (_NOWHERE + '/skills/mmr-skill/scripts/mmr_helpers.py', 5, _NOWHERE + '/skills'),
+    'a copied skills tree below a home directory': (
+        _NOWHERE + '/you/.agent/skills/mmr-skill/scripts/mmr_helpers.py', 7, _NOWHERE + '/you/.agent/skills'),
+}
+SHALLOW = [copy for copy, (_, above, _) in COPIES.items() if above < 4]
+
+
+@pytest.mark.parametrize('copy', COPIES)
+def test_a_copy_in_no_repository_imports_and_has_the_root_it_always_had(copy):
+    """Loading the file raises nothing, however few directories there are above it,
+    and the root is three directories up - the expression the helper had before
+    the repair - which for a file that is not that deep is the top of the
+    filesystem."""
+    place, above, root = COPIES[copy]
+    assert len(Path(place).resolve().parents) == above           # this machine reads the place as the table does
+    module, _ = _a_copy_at(place)
+    assert module._MMR_ROOT == root == str(Path(place).parent.parent.parent)
+    assert module._UV_PREFIX == ['uv', 'run', '--project', root]
+
+
+def test_the_shallow_copies_are_the_ones_an_index_into_the_directories_above_cannot_serve():
+    """The table's own claim, so that the tests below are about the right copies:
+    `parents[3]` exists from four directories on, and not before."""
+    for copy, (place, _, _) in COPIES.items():
+        directories = Path(place).resolve().parents
+        if copy in SHALLOW:
+            with pytest.raises(IndexError):
+                directories[3]
+        else:
+            assert directories[3]
+    assert len(SHALLOW) == 4
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    """A directory that is a repository as far as a helper file can tell: it holds
+    the project file `uv` is pointed at and the CLI every helper starts."""
+    root = tmp_path / 'checkout'
+    (root / 'trader').mkdir(parents=True)
+    (root / 'pyproject.toml').write_text('[project]\nname = "mmr"\n')
+    (root / 'trader' / 'mmr_cli.py').write_text('')
+    return root.resolve()
+
+
+# Where a helper file may lie in a checkout: (its directory, the root it has),
+# both as seen from the checkout's root.
+IN_A_CHECKOUT = {
+    'where the repository keeps it': ('skills/mmr-skill/scripts', '.'),
+    'in another skill directory': ('skills/mmr-loop-skill/scripts', '.'),
+    'three directories down, anywhere': ('a/b/c', '.'),
+    'where it was until the skills moved': ('mmr-skill/scripts', '.'),
+    'two directories down, anywhere': ('scratch/x', '.'),
+    'one directory down': ('scratch', '..'),
+    'at the root of the checkout': ('.', '../..'),
+    'four directories down': ('a/b/c/d', 'a/b'),
+}
+
+
+def _in(checkout, relative: str) -> str:
+    return os.path.normpath(checkout / relative)
+
+
+@pytest.mark.parametrize('where', IN_A_CHECKOUT)
+def test_where_a_helper_file_lies_in_a_checkout_and_what_its_root_is(checkout, where):
+    """Three directories below the checkout's root - where the repository keeps the
+    file - the root is the checkout: the fourth directory up, and it is a
+    repository. From anywhere else in the checkout the fourth directory up is
+    not one, and the root is three directories up, as it always was: the
+    checkout itself for a copy two directories down, which is where this file
+    was until 6eeb83f."""
+    directory, root = IN_A_CHECKOUT[where]
+    module, _ = _a_copy_at(_in(checkout, directory + '/mmr_helpers.py'))
+    assert module._MMR_ROOT == _in(checkout, root)
+    assert module._UV_PREFIX == ['uv', 'run', '--project', _in(checkout, root)]
+
+
+# What the fourth directory up holds when it is NOT the repository (a name that
+# ends in `/` is a directory).
+NOT_A_REPOSITORY = {
+    'nothing': (),
+    'a project file and no CLI - another project': ('pyproject.toml',),
+    'a project file and a trader package without the CLI': ('pyproject.toml', 'trader/__init__.py'),
+    'the CLI and no project file': ('trader/mmr_cli.py',),
+    'directories of those two names': ('pyproject.toml/', 'trader/mmr_cli.py/'),
+}
+
+
+@pytest.mark.parametrize('holds', NOT_A_REPOSITORY)
+def test_a_skills_tree_in_a_directory_that_is_not_the_repository_has_the_root_it_always_had(tmp_path, holds):
+    """A copied `skills/mmr-skill/scripts/` in a directory that has only one of the
+    two files, or neither, or something else under their names: the fourth
+    directory up is not the repository, and the root is `<directory>/skills`."""
+    tree = tmp_path / 'elsewhere'
+    tree.mkdir()
+    for name in NOT_A_REPOSITORY[holds]:
+        if name.endswith('/'):
+            (tree / name).mkdir(parents=True)
+        else:
+            (tree / name).parent.mkdir(parents=True, exist_ok=True)
+            (tree / name).write_text('')
+    tree = tree.resolve()
+    module, _ = _a_copy_at(tree / 'skills' / 'mmr-skill' / 'scripts' / 'mmr_helpers.py')
+    assert module._MMR_ROOT == str(tree / 'skills')
+
+
+def test_a_directory_that_cannot_be_looked_into_is_not_known_to_be_the_repository(checkout):
+    """Whether the fourth directory up is the repository is asked of the filesystem
+    while the module is imported, so the asking may not raise either. A checkout
+    whose root cannot be searched (EACCES, which `Path.is_file()` raises on) is
+    not known to be one: nothing is raised, and the root is three directories
+    up."""
+    if os.geteuid() == 0:
+        pytest.skip('the superuser can look into any directory')
+    checkout.chmod(0)
+    try:
+        module, _ = _a_copy_at(checkout / 'skills' / 'mmr-skill' / 'scripts' / 'mmr_helpers.py')
+    finally:
+        checkout.chmod(0o700)
+    assert module._MMR_ROOT == str(checkout / 'skills')
+
+
+# The copies an exit was lost through - the shallow ones, and the one that is
+# where this file was until the skills moved - and one more of the second kind.
+LOST_THROUGH = [*SHALLOW, 'where it was until the skills moved', 'two directories down, anywhere']
+
+
+def _place_and_root(copy: str, checkout) -> tuple:
+    if copy in COPIES:
+        place, _, root = COPIES[copy]
+        return place, root
+    directory, root = IN_A_CHECKOUT[copy]
+    return _in(checkout, directory + '/mmr_helpers.py'), _in(checkout, root)
+
+
+# What an agent asks of a helper to get out of a position or to take an order
+# back - through every way a helper has of starting a command: _invoke, and the
+# liquidation helper, which calls subprocess.run itself.
+WAYS_OUT = {**{name: ask for name, (ask, _) in EXITS.items()}, **{name: ask for name, (ask, _) in CANCELS.items()},
+            'every position is closed': lambda helpers: helpers.close_all_positions()}
+
+
+@pytest.mark.parametrize('copy', LOST_THROUGH)
+def test_close_asked_of_such_a_copy_is_the_command_it_was_before_the_repair(checkout, copy):
+    """The request of record, written out: `uv run --project <three directories
+    up>`, started there. That is `/` for a shallow copy - `uv` finds no project
+    and uses the environment that is active - and the checkout for a copy two
+    directories below its root."""
+    place, root = _place_and_root(copy, checkout)
+    assert root == str(Path(place).parent.parent.parent)
+    module, fake = _a_copy_at(place, 'host')
+    asyncio.run(module.MMRHelpers.cli('close F --yes'))
+    (run,) = fake.runs
+    assert run.argv == ['uv', 'run', '--project', root, 'python', '-m', 'trader.mmr_cli', 'close', 'F', '--yes']
+    assert run.kwargs['cwd'] == root
+
+
+@pytest.mark.parametrize('way_out', WAYS_OUT)
+@pytest.mark.parametrize('copy', LOST_THROUGH)
+def test_on_the_host_such_a_copy_starts_the_repositorys_command_from_three_directories_up(checkout, copy, way_out):
+    """Host mode, every way out: the command is the one the repository's own file
+    starts - the same words, stdin, budget and environment - with three
+    directories up from the copy in the two places the root stands in: the
+    project `uv` is given and the directory the command is started in."""
+    place, root = _place_and_root(copy, checkout)
+    in_the_repository, theirs = load_helpers('host')
+    copied, mine = _a_copy_at(place, 'host')
+    asyncio.run(WAYS_OUT[way_out](in_the_repository.MMRHelpers))
+    asyncio.run(WAYS_OUT[way_out](copied.MMRHelpers))
+    assert len(mine.runs) == len(theirs.runs) >= 1
+    for run, reference in zip(mine.runs, theirs.runs):
+        assert reference.argv[:4] == ['uv', 'run', '--project', str(REPO)] and reference.kwargs['cwd'] == str(REPO)
+        assert run.argv == ['uv', 'run', '--project', root] + reference.argv[4:]
+        assert run.kwargs == {**reference.kwargs, 'cwd': root}
+
+
+@pytest.mark.parametrize('way_out', WAYS_OUT)
+@pytest.mark.parametrize('copy', LOST_THROUGH)
+def test_in_container_mode_such_a_copy_starts_the_repositorys_docker_command(checkout, copy, way_out):
+    """Container mode, every way out: the docker command line names no directory of
+    the host, so it is the repository's word for word - `-w /home/trader/mmr`
+    included. (Before the repair a SHALLOW copy could not use the container at
+    all: with the top of the filesystem for a root every absolute path "began
+    with the repository", and docker was told to work in
+    /home/trader/mmrhome/trader/mmr. On a path boundary only `/` itself is that
+    root.)"""
+    place, root = _place_and_root(copy, checkout)
+    in_the_repository, theirs = load_helpers('container')
+    copied, mine = _a_copy_at(place, 'container')
+    asyncio.run(WAYS_OUT[way_out](in_the_repository.MMRHelpers))
+    asyncio.run(WAYS_OUT[way_out](copied.MMRHelpers))
+    assert len(mine.runs) == len(theirs.runs) >= 1
+    for run, reference in zip(mine.runs, theirs.runs):
+        assert run.argv[:5] == ['docker', 'exec', '-i', '-w', CONTAINER_ROOT]
+        assert run.argv == reference.argv
+        assert run.kwargs == {**reference.kwargs, 'cwd': root}
+
+
+@pytest.mark.parametrize('exit_', EXITS)
+@pytest.mark.parametrize('copy', LOST_THROUGH)
+def test_an_exit_asked_of_such_a_copy_reaches_the_order_entry_in_both_modes(checkout, copy, exit_):
+    """The exits of the table above, asked of a copy that is not where the
+    repository keeps the file: the command it starts is run by the real CLI and
+    the real SDK, and the one order arrives at trader_service's order entry -
+    from the host and through the container."""
+    ask, order = EXITS[exit_]
+    load = functools.partial(_a_copy_at, _place_and_root(copy, checkout)[0])
+    (on_the_host, host_words), (in_the_container, container_words) = (
+        _session('host', ask, load), _session('container', ask, load))
+    assert on_the_host.orders == [order]
+    assert in_the_container.orders == [order]
+    assert container_words == host_words and len(host_words) == 1
+
+
+@pytest.mark.parametrize('cancel', CANCELS)
+@pytest.mark.parametrize('copy', LOST_THROUGH)
+def test_a_cancel_asked_of_such_a_copy_reaches_trader_service_in_both_modes(checkout, copy, cancel):
+    ask, call = CANCELS[cancel]
+    load = functools.partial(_a_copy_at, _place_and_root(copy, checkout)[0])
+    (on_the_host, host_words), (in_the_container, container_words) = (
+        _session('host', ask, load), _session('container', ask, load))
+    assert on_the_host.more_than_reads == [call]
+    assert in_the_container.more_than_reads == [call]
+    assert container_words == host_words and len(host_words) == 1
+
