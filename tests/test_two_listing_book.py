@@ -41,6 +41,10 @@ BUG_33 = ('BUG-33: protect, buy and sell take the symbol-keyed contract cache (o
 NEW_WP_10_4_SDK = ('NEW-WP-10-4: (the same defect in the SDK) ``MMR.close_position("AMD", con_id=<the conId of a '
                    'flat row, or 0>)`` answers "Position for AMD is zero" / "No position for AMD" although AMD is '
                    'open: the refusal names the ticker passed beside the conId, not the conId')
+NEW_WP_10_5 = ('NEW-WP-10-5: `mmr protect BHP` takes the FIRST row of the portfolio table that carries the ticker '
+               '(the root of BUG-33) also when that row is FLAT - the other listing, closed earlier and still '
+               'reported: with --quantity the stop is sent for the flat listing, without it the answer is "no '
+               'open position found", and the listing that is open gets no stop')
 
 ASX, ADR = BHP_ASX.con_id, BHP_ADR.con_id
 
@@ -596,6 +600,95 @@ class TestProtect:
             assert sent == named_listing_in_full
         else:
             assert sent in ([], named_listing_in_full), f'{hints} names conId {listing.con_id}; sent {sent}'
+
+    # -- one BHP position, and a flat row of the other listing ---------------------
+    #
+    # Found while the flat rows of `close` were written (second round of the follow-up). BUG-33 is stated for
+    # two OPEN positions that share a ticker. Its root - `protect` takes the first row of the table that
+    # carries the ticker - reaches a book with ONE open BHP position as well, when the other listing was closed
+    # earlier and its row is still reported.
+
+    @staticmethod
+    def _the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day):
+        """BHP's New York ADR is SHORT 20 (a 60 dollar stock, +2.0 on the
+        day). BHP on the ASX was closed earlier today: its row is still
+        reported, at zero, with the day's P&L it made. The portfolio table is
+        ordered by the day's P&L, so ``its_day`` decides which BHP row is
+        first."""
+        return Desk(holdings=[Holding(BHP_ADR, -20, 60.0, daily_pnl=2.0), Holding(AMD, 11, 150.0, daily_pnl=5.0),
+                              Holding(BHP_ASX, 0.0, 45.0, daily_pnl=its_day)])
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_10_5)
+    @pytest.mark.parametrize('argv', ['protect BHP --stop 70 --action BUY --quantity 20',
+                                      'protect BHP --stop 70 --action BUY --quantity 5',
+                                      'protect BHP --trail 4 --action BUY --quantity 20'])
+    def test_no_stop_is_sent_for_a_listing_that_is_flat(self, argv):
+        """The flat ASX row made the most today and is the first BHP row. With
+        a size typed, the stop goes out - BUY 20, stop 70 - on conId 4036812:
+        the ASX listing, in which there is no position, while the short it
+        was typed for gets no stop. (trader_service's standalone-order
+        endpoint is exit-class only and refuses an order that reduces no
+        position, so nothing should rest at the broker; the order that
+        crosses the RPC is still one nobody asked for.)"""
+        mmr, rpc = sdk_over(self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day=10.0))
+
+        run_cli(mmr, argv.split())
+
+        sent = [(call.method, call.con_id, call.arguments.get('quantity')) for call in rpc.changes()]
+        assert ASX not in [con_id for _, con_id, _ in sent], f'a stop for the flat listing: {sent}'
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_10_5)
+    @pytest.mark.parametrize('argv', ['protect BHP --stop 70 --action BUY', 'protect BHP --stop 70 --action BUY --force',
+                                      'protect BHP --stop 70 --action BUY --currency USD'])
+    def test_a_flat_row_does_not_make_protect_say_that_there_is_no_position(self, argv, capsys):
+        """Without a size the same row answers for the ticker: "BHP: no open
+        position found — protect only applies to existing positions". The
+        position is there - short 20 of the ADR - and gets no stop. Whether
+        the answer should be that stop (BHP names one open position) or a
+        refusal that names both listings, as `close` gives, is the owner's;
+        that BHP has no open position is neither."""
+        mmr, _ = sdk_over(self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day=10.0))
+
+        run_cli(mmr, argv.split())
+
+        assert 'no open position' not in json.loads(capsys.readouterr().out)['message']
+
+    PROTECT_THE_SHORT = [('protect BHP --stop 70 --action BUY', 20.0),
+                         ('protect BHP --stop 70 --action BUY --quantity 5', 5.0),
+                         ('protect BHP --stop 70 --action BUY --currency USD', 20.0)]
+
+    @pytest.mark.parametrize(('argv', 'quantity'), PROTECT_THE_SHORT)
+    def test_control_without_the_flat_row_the_same_command_places_the_adrs_stop(self, argv, quantity):
+        """The two xfails above fail for the flat row of the other listing,
+        not for the short, the stop or the command: with the ADR the only
+        BHP row, the stop is placed, for the ADR."""
+        desk = self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day=10.0)
+        desk.holdings = [holding for holding in desk.holdings if holding.listing is not BHP_ASX]
+        mmr, rpc = sdk_over(desk)
+
+        run_cli(mmr, argv.split())
+
+        order = rpc.only('place_standalone_order')
+        assert rpc.changes() == [order]
+        assert (order.con_id, order['action'], order['quantity'], order['aux_price']) == (ADR, 'BUY', quantity, 70.0)
+
+    @pytest.mark.parametrize(('argv', 'quantity'), PROTECT_THE_SHORT)
+    def test_today_the_same_command_places_the_adrs_stop_when_the_flat_row_is_below_it(self, argv, quantity):
+        """... and for WHERE the flat row is: with the worse day it sorts
+        below the ADR's row, the ADR's is the first that carries the ticker,
+        and the stop is placed for the ADR. That the first row decides is
+        the defect, so this is how it stands, not how it must be: a fix that
+        refuses a ticker two rows carry, as `close` does, changes this on
+        purpose. What must hold either way is asserted - no stop for the
+        flat listing."""
+        mmr, rpc = sdk_over(self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day=1.0))
+
+        run_cli(mmr, argv.split())
+
+        sent = [(call.method, call.con_id, call['action'], call['quantity'], call['aux_price'])
+                for call in rpc.changes()]
+        assert ASX not in [con_id for _, con_id, _, _, _ in sent]
+        assert sent == [('place_standalone_order', ADR, 'BUY', quantity, 70.0)]
 
 
 # --------------------------------------------------------------------------- buy / sell
