@@ -1453,7 +1453,12 @@ class MMR:
     _ENDED_ORDER_STATUSES = frozenset({'Cancelled', 'ApiCancelled', 'Inactive', 'Filled'})
 
     def to_market(self, order_id: int) -> SuccessFail:
-        """Cancel an open limit order and re-place as market, preserving stop-loss children."""
+        """Cancel an open limit order and re-place as market, preserving stop-loss children.
+
+        An order that has already ended (Cancelled, ApiCancelled, Inactive or
+        Filled when this call first reads it) is not converted, whatever the
+        conversion would do to the position: nothing is cancelled, nothing is
+        placed, and the answer names `mmr close`."""
         trades_raw: dict[int, list[Trade]] = self._rpc.rpc(
             return_type=dict[int, list[Trade]]
         ).get_trades()
@@ -1468,6 +1473,45 @@ class MMR:
 
         if order.orderType == 'MKT':
             return SuccessFail.fail(error=f'Order #{order_id} is already a market order')
+
+        # An order that has already ENDED is not converted - whatever the
+        # conversion would have done to the position (BUG-32; the owner's
+        # decision of 2026-12-13: "refuse both"). The book keeps every order
+        # it has seen, so `to-market N` can name an order that was cancelled
+        # an hour ago. For such an order the server's cancel answers success
+        # (ib_async returns the Trade of a finished order), the wait below saw
+        # the ended status at once, and what the order had left unfilled went
+        # out at market: a cancelled SELL 50 came back as a live market SELL
+        # 50 - and, being its owner's order, displaced that owner's working
+        # stop on the way. There is no order left to convert, also when the
+        # re-issue would have reduced a position: `mmr close` is the command
+        # that exits now.
+        #
+        # Asked HERE, of this call's first look at the book, before anything
+        # else is read and before any cancel is requested. An order that ends
+        # by itself AFTER this read - before the cancel arrives - cannot be
+        # told from one the cancel ended, and is replaced for what it left, as
+        # it always was.
+        status = str(getattr(getattr(trade, 'orderStatus', None), 'status', '') or '')
+        if status in self._ENDED_ORDER_STATUSES:
+            import shlex
+            # The command it names can be typed as it is written and closes
+            # THIS instrument: the symbol quoted where it has to be (IB writes
+            # a class share as 'BRK B'), and the conId beside it - a position
+            # in an option is listed under the option's own name, so `close
+            # AMD` alone would look for the stock.
+            symbol = shlex.quote(str(getattr(contract, 'symbol', '') or '') or 'SYMBOL')
+            try:
+                con_id = int(getattr(contract, 'conId', 0) or 0)
+            except (TypeError, ValueError):
+                con_id = 0
+            exit_now = f'`mmr close {symbol} --conid {con_id}`' if con_id > 0 else f'`mmr close {symbol}`'
+            nothing_left = ('it has no unfilled quantity, so there is nothing to convert to market'
+                            if status == 'Filled' else 'there is no order left to convert to market')
+            return SuccessFail.never_sent(error=(
+                f'Order #{order_id} has already ended (status {status}): {nothing_left}. '
+                f'Nothing was cancelled or placed. {exit_now} is the command that exits a '
+                f'position now.'))
 
         def _remaining(tr) -> float:
             # Replace only the UNFILLED portion. totalQuantity is the original

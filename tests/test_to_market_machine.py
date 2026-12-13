@@ -25,8 +25,14 @@ report what remains, a fill that arrives without quantities, an order with
 nothing left - and one the register does not: the stop a replacement carries
 is the converted order's own leg, never another order's stop that rests in
 the same book (the machine keeps one on the other instrument throughout).
-BUG-32 - an order that had ended before the command is re-issued - is stated
-as it should be and marked ``xfail(strict)``.
+
+BUG-32 - an order that had ended before the command was re-issued as a market
+order - was repaired on 2026-12-14 (owner decision 39: "refuse both: also when
+the re-issue would reduce a position"). An order that has ended when the SDK
+first reads it is not converted, whatever the conversion would do to the
+position. The second machine quantifies over it - the operator may name any
+order, an ended one included, and the positions read may fail - and the last
+class holds the cases that were its ``xfail(strict)`` pins.
 
 Time: the SDK sleeps 0.2 s between reads and gives up after 5 s of its own
 clock. Both are replaced for the duration of each call, so time passes only
@@ -50,9 +56,6 @@ from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.book import BookSubject
 from trader.trading.executioner import TradeExecutioner
 from trader.trading.trading_runtime import Trader
-
-BUG_32 = ('BUG-32: to_market checks that the order is in the book and is not a market order, never that '
-          'it is still working, so an order that had already ended is re-issued as a market order')
 
 ACCOUNT, CLIENT_ID = 'DU_TO_MARKET', 7
 AMD = Stock('AMD', 'SMART', 'USD', conId=4391)
@@ -145,6 +148,7 @@ class Floor:
         self._arming, self._arming_script = False, []
         self._script = None                             # None: no command is waiting on a cancel
         self.unreadable = False
+        self.positions_unreadable = False               # True: the service does not answer the positions read
         self.mmr, self.rpc = sdk_over(self)
 
     # -- the broker ------------------------------------------------------------
@@ -214,6 +218,8 @@ class Floor:
         return {'require_proposal_approval': self.approval_required, 'ib_upstream_connected': True}
 
     def get_positions(self):
+        if self.positions_unreadable:
+            raise TimeoutError('get_positions timed out')
         return self.api.get_positions()
 
     def get_trades(self):
@@ -301,9 +307,9 @@ class ToMarketMachine(RuleBasedStateMachine):
     converts others to market, with the broker moving in the middle of each
     conversion. After every step nothing can execute twice.
 
-    ``candidates`` chooses which orders the operator may convert. The machine
-    that runs in the suite converts orders that are still working; BUG-32 is
-    the statement about the others, below.
+    ``candidates`` chooses which orders the operator may convert. This machine
+    converts orders that are still working; ``ToMarketOfAnyOrderMachine``,
+    below, lets the operator name the ones that have ended as well (BUG-32).
     """
 
     def __init__(self):
@@ -364,7 +370,8 @@ class ToMarketMachine(RuleBasedStateMachine):
         order = data.draw(st.sampled_from(self.candidates()))
         was_ended, was_status = order.ended, order.status
         held = floor.positions.get(order.contract.conId, 0)
-        reduces = held > 0 if order.side == 'SELL' else held < 0
+        # What the SDK can know: a position it cannot read is not one the order reduces.
+        reduces = (held > 0 if order.side == 'SELL' else held < 0) and not floor.positions_unreadable
         refused_up_front = order.order_type == 'MKT' or (floor.approval_required and not reduces)
         cancels_before, placed_before = len(floor.cancel_requests), len(floor.replacements)
 
@@ -374,6 +381,18 @@ class ToMarketMachine(RuleBasedStateMachine):
         placed = floor.replacements[placed_before:]
         assert set(new_cancels) <= {order.order_id}, f'cancelled {new_cancels} while converting {order.order_id}'
         assert len(placed) <= 1
+        if was_ended:
+            # An order that had ended before the command is not converted -
+            # whether its replacement would open, add to or reduce the position,
+            # whether or not that position can be read, and whatever the broker
+            # would have done next. No cancel is requested and nothing is placed.
+            assert not result.is_success() and new_cancels == [] and placed == [], (
+                f'{order.order_id} had ended ({was_status}, filled {order.filled}/{order.total}), held {held}: '
+                f'cancel requests {new_cancels}, placed {[(p.side, p.total) for _, p in placed]}')
+            assert order.status == was_status
+            if order.order_type != 'MKT':               # (a market order is told that it is one, as before)
+                assert result.not_submitted and f'(status {was_status})' in result.error
+            return
         if refused_up_front:
             # Nothing is cancelled for a replacement that could not be placed.
             assert not result.is_success() and new_cancels == [] and placed == []
@@ -421,6 +440,42 @@ ToMarketMachine.TestCase.settings = settings(
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much])
 
 TestToMarketMachine = ToMarketMachine.TestCase
+
+
+class ToMarketOfAnyOrderMachine(ToMarketMachine):
+    """The same floor with the two things the first machine leaves out. The
+    operator may name ANY order of the instrument - one that ended earlier
+    included: cancelled by the operator, ended by the broker, or filled; the
+    book keeps them all - and the service's positions read may stop answering.
+
+    An order that had ended is never converted (BUG-32): not when its
+    replacement would open, add to or reduce the position, and not when the
+    position cannot be read. One that is working is converted exactly as in
+    the first machine - its assertions are the ones that run here.
+
+    Measured over five seeds: a run of 600 examples names an ended order 183
+    to 365 times - each of Cancelled, ApiCancelled, Inactive and Filled at
+    least 27 times; one whose replacement would have reduced the position at
+    least 26 times, opened one 17, added to one 66; with the position
+    unreadable 55 - and a working order 223 to 271 times, of which 63 to 95
+    end in a replacement. (Every cell of status x position is also met once,
+    deterministically, in tests/test_to_market_ended_orders.py.)
+    """
+
+    def candidates(self):
+        return [o for o in self.floor.orders.values() if o.contract is AMD]
+
+    @precondition(lambda self: self.floor is not None)
+    @rule(answers=st.booleans())
+    def the_positions_read_answers_or_does_not(self, answers):
+        self.floor.positions_unreadable = not answers
+
+
+ToMarketOfAnyOrderMachine.TestCase.settings = settings(
+    max_examples=600, stateful_step_count=12, deadline=None,
+    suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much])
+
+TestToMarketOfAnyOrderMachine = ToMarketOfAnyOrderMachine.TestCase
 
 
 # --------------------------------------------------------------------------- pinned sequences
@@ -782,24 +837,26 @@ class TestWhenWhatItNeedsToKnowCannotBeRead:
 
 
 class TestAnOrderThatHadEndedIsNotBroughtBack:
-    """A note for whoever fixes BUG-32. The two xfails below are about an order
-    that had ended BEFORE the command. The machine above requires the opposite
-    for an order that ends by itself DURING it - between the SDK's first look
-    at the book and the arrival of its cancel: that order IS replaced at
+    """BUG-32, repaired at the SDK's first look at the order (owner decision
+    39). The first two tests were its ``xfail(strict)`` pins; they are about
+    an order that had ended BEFORE the command, and it is long 50 with a dead
+    SELL 50 - the re-issue would have REDUCED the position, which is the case
+    the decision is about. The machines above require the opposite for an
+    order that ends by itself DURING the command - between the SDK's first
+    look at the book and the arrival of its cancel: that order IS replaced at
     market for what it left (``bool(placed) == convertible`` in
-    ``the_operator_converts_to_market``), because today the SDK cannot tell
-    that ending from the confirmation of its own cancel. A fix at the SDK's
-    first look leaves that assertion true. A fix at the server's cancel
-    endpoint (a cancel of an order that has already ended is not a success)
-    makes it false, and it has to change with the fix."""
+    ``the_operator_converts_to_market``), because the SDK cannot tell that
+    ending from the confirmation of its own cancel. The repair is at the
+    first look and leaves that assertion true. A repair at the server's
+    cancel endpoint (a cancel of an order that has already ended is not a
+    success) would make it false, and it would have to change with it."""
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_32)
     @pytest.mark.parametrize('ended', DEAD)
     @pytest.mark.parametrize('filled', [0, 20])
     def test_it_is_not_reissued(self, ended, filled):
         """SELL 50 rested, ended earlier in the session (cancelled by the
         operator, or rejected by the venue) and is still in the book, which
-        keeps every order it has seen. `mmr to-market N` now sends SELL at
+        keeps every order it has seen. `mmr to-market N` used to send SELL at
         market for everything it had not filled."""
         floor = _floor()
         order = floor.rest('SELL', 50)
@@ -810,7 +867,6 @@ class TestAnOrderThatHadEndedIsNotBroughtBack:
 
         assert floor.replacements == [], f'a {ended} order came back as {_sent(floor)}'
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_32)
     def test_an_order_the_operator_cancelled_stays_cancelled(self):
         """The same thing as an operator meets it: cancel, the broker confirms,
         and a later `to-market` of that order number."""
@@ -845,7 +901,7 @@ class TestAnOrderThatHadEndedIsNotBroughtBack:
         assert floor.cancel_requests == [] and floor.replacements == []
 
     def test_control_the_same_order_is_converted_while_it_is_working(self):
-        """The xfails above fail for the order's state, not for the fixture."""
+        """The first two tests are about the order's state, not the fixture."""
         floor = _floor()
         order = floor.rest('SELL', 50)
         floor.fill(order, 20)
