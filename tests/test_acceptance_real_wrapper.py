@@ -31,6 +31,11 @@ What is here:
 * The verdict's consequence, end to end on the real stack: a rejection that
   arrives after the receipt restores the displaced stop; an acceptance that
   arrives after the receipt does not.
+* The same for the FIRST protective order on a holding, which displaces
+  nothing (`mmr protect` on an unprotected position, the executor's disaster
+  stop): the broker's word is waited for there too, a rejection is a failure
+  that gives the broker's reason and claims nothing about an earlier order,
+  and silence is not a rejection.
 """
 import asyncio
 import itertools
@@ -1031,3 +1036,211 @@ class TestWhatTheVerdictDoes:
         # one protective order at the broker, carrying the notice's marker until IB's next status
         assert _working(ib) == [('STP', 100.0)]
         assert [t.orderStatus.status for t in ib.openTrades()] == ['ValidationError']
+
+
+# ---------------------------------------------------------------------------
+# The first protective order on a holding: nothing is displaced
+# ---------------------------------------------------------------------------
+
+class _ClockInTheStack(_Clock):
+    """``_Clock`` for a wait that runs inside the real stack. Before time
+    moves the event loop is given a turn: the scripted gateway hears a frame
+    on the loop's next turn (as the real one answers some milliseconds
+    later), so what it was sent before the wait began has been scripted by
+    the time the first poll ends."""
+
+    async def sleep(self, seconds):
+        await asyncio.sleep(0)
+        await super().sleep(seconds)
+
+    @property
+    def waited(self):
+        return self.now - 1000.0
+
+    def the_broker_answers_anyway(self):
+        """Whatever the gateway was going to say and has not said yet, said
+        now: IB answers an order whether or not anybody is waiting for it."""
+        for _at, action in sorted(self.due, key=lambda item: item[0]):
+            action()
+        self.due.clear()
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The acceptance wait of the real stack on a virtual clock: order_acceptance's
+    own ``time`` and ``asyncio.sleep``, and nothing else of the stack."""
+    clock = _ClockInTheStack()
+    monkeypatch.setattr(oa, 'time', SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(oa, 'asyncio', SimpleNamespace(sleep=clock.sleep))
+    return clock
+
+
+# (side, the position, order type, its terms): a stop, a trailing stop and a
+# take-profit under a long of 137; a stop and a trailing amount over a short of 83.
+_FIRST_ORDERS = [
+    pytest.param('SELL', 137, 'STP', dict(aux_price=8.37), id='STP under a long'),
+    pytest.param('SELL', 137, 'TRAIL', dict(trailing_percent=4.25), id='TRAIL under a long'),
+    pytest.param('SELL', 137, 'LMT', dict(limit_price=12.63), id='LMT above a long'),
+    pytest.param('BUY', -83, 'STP', dict(aux_price=11.63), id='STP over a short'),
+    pytest.param('BUY', -83, 'TRAIL', dict(aux_price=1.85), id='TRAIL over a short'),
+]
+_REJECTIONS = [(321, "Error validating request.-'bN' : cause - Missing order exchange"),
+               (201, 'Order rejected - reason: no trading permission')]
+_NOTHING_ABOUT_AN_EARLIER_ORDER = ('re-placed', 'UNPROTECTED', 'CANCELLED', 'RESTORED', 'Previous', 'PREVIOUS')
+
+
+class TestWhatTheVerdictDoesWhenNothingWasDisplaced:
+    """`mmr protect` on an unprotected holding, the executor's disaster stop:
+    the FIRST protective order on a position. Coordination cancels nothing,
+    so there is nothing to put back and nothing to say about an earlier
+    order - the verdict is the whole of what the caller learns. Every case
+    of the class above replaces a working stop, and with the wait, or the
+    REJECTED branch, made conditional on something having been displaced
+    they all still passed.
+
+    The wait runs on a virtual clock (``clock``): the broker speaks a stated
+    time after the receipt, however busy the machine is."""
+
+    @staticmethod
+    async def _place(trader, side, held, order_type, terms):
+        return await trader.place_standalone_order(_stock(), side, abs(held), order_type, **terms)
+
+    @pytest.mark.parametrize('code, text', _REJECTIONS, ids=[str(code) for code, _ in _REJECTIONS])
+    @pytest.mark.parametrize('side, held, order_type, terms', _FIRST_ORDERS)
+    @pytest.mark.asyncio
+    async def test_a_rejection_that_arrives_after_the_receipt_is_a_failure_that_gives_the_brokers_reason(
+            self, stack, clock, side, held, order_type, terms, code, text):
+        trader, ib, gateway = stack(held=held)
+        gateway.on_place = lambda request: clock.at(0.05, lambda: gateway.error(request.orderId, code, text))
+
+        result = await self._place(trader, side, held, order_type, terms)
+        await asyncio.sleep(0)
+        clock.the_broker_answers_anyway()
+
+        # at the broker: the one order that was sent is over, and nothing protects the position
+        (sent,) = gateway.place_requests()
+        assert [t.orderStatus.status for t in ib.trades()] == ['Cancelled'] and _working(ib) == []
+        # the caller is told so - not that the position is protected
+        assert not result.is_success(), 'IB rejected the order and the caller was told it is placed'
+        assert (f'IB REJECTED protective {order_type} {side} {abs(held)} AUDIT (order {sent.orderId}): '
+                in result.error)
+        assert result.error.endswith(f'Error {code}, reqId {sent.orderId}: {text}.')     # ... and nothing after it
+        assert not [word for word in _NOTHING_ABOUT_AN_EARLIER_ORDER if word in result.error]
+        assert result.not_submitted is False                    # an order WAS sent: this is not "nothing happened"
+        # nothing was cancelled and nothing was sent in its place: there was nothing to restore
+        assert gateway.cancel_requests() == []
+        # and it was heard at the first poll after it arrived
+        assert 0.05 - 1e-6 <= clock.waited < 0.1 + 1e-6
+
+    @pytest.mark.parametrize('then', ['accepted', 'rejected'])
+    @pytest.mark.parametrize('side, held, order_type, terms', _FIRST_ORDERS)
+    @pytest.mark.asyncio
+    async def test_the_notice_ib_sends_first_is_not_the_verdict(self, stack, clock, side, held, order_type, terms, then):
+        # Every stop MMR sends draws IB's 2109 ("the outside-regular-hours attribute is ignored") before
+        # anything else, and ib_async marks the order ValidationError for it. That is not the broker's
+        # word about the order: the wait goes on to the acceptance, or to the rejection.
+        trader, ib, gateway = stack(held=held)
+        code, text = _REJECTIONS[1]
+
+        def on_place(request):
+            clock.at(0.05, lambda: gateway.error(
+                request.orderId, 2109, 'Warning: Outside Regular Trading Hours order attribute is ignored'))
+            clock.at(0.15, (lambda: gateway.accept(request.orderId, 'PreSubmitted')) if then == 'accepted'
+                     else (lambda: gateway.error(request.orderId, code, text)))
+        gateway.on_place = on_place
+
+        result = await self._place(trader, side, held, order_type, terms)
+        seen_at_return = result.obj.orderStatus.status if result.obj is not None else None
+        await asyncio.sleep(0)
+        clock.the_broker_answers_anyway()
+
+        assert 0.15 - 1e-6 <= clock.waited < 0.2 + 1e-6          # past the notice, to the broker's word
+        if then == 'accepted':
+            assert result.is_success(), result.error
+            assert seen_at_return == 'PreSubmitted' and _working(ib) == [(order_type, float(abs(held)))]
+        else:
+            assert not result.is_success(), 'IB rejected the order and the caller was told it is placed'
+            assert f'IB REJECTED protective {order_type} {side} {abs(held)} AUDIT' in result.error
+            assert result.error.endswith(f'{text}.') and '2109' not in result.error
+            assert _working(ib) == []
+        assert len(gateway.place_requests()) == 1 and gateway.cancel_requests() == []
+
+    @pytest.mark.parametrize('status', ['PreSubmitted', 'Submitted'])
+    @pytest.mark.parametrize('side, held, order_type, terms', _FIRST_ORDERS)
+    @pytest.mark.asyncio
+    async def test_an_acceptance_that_arrives_after_the_receipt_is_what_the_caller_is_given(
+            self, stack, clock, side, held, order_type, terms, status):
+        trader, ib, gateway = stack(held=held)
+        gateway.on_place = lambda request: clock.at(0.05, lambda: gateway.accept(request.orderId, status))
+
+        result = await self._place(trader, side, held, order_type, terms)
+
+        assert result.is_success(), result.error
+        # the order handed back is one the broker has taken, not one still at its door ...
+        assert result.obj.orderStatus.status == status
+        assert 0.05 - 1e-6 <= clock.waited < 0.1 + 1e-6         # ... because the wait ended on the broker's word
+        assert result.warnings == []                            # nothing was replaced, and nothing says so
+        assert len(gateway.place_requests()) == 1 and gateway.cancel_requests() == []
+        assert _working(ib) == [(order_type, float(abs(held)))]
+
+    @pytest.mark.parametrize('side, held, order_type, terms', _FIRST_ORDERS)
+    @pytest.mark.asyncio
+    async def test_the_brokers_word_is_waited_for_as_long_as_the_trader_is_set_to_wait(
+            self, stack, clock, side, held, order_type, terms):
+        # Not for a poll or two: a rejection that takes 2.4 s of a 2.5 s wait is still the answer.
+        trader, ib, gateway = stack(held=held)
+        trader.ACCEPTANCE_TIMEOUT_S = 2.5
+        code, text = _REJECTIONS[1]
+        gateway.on_place = lambda request: clock.at(2.4, lambda: gateway.error(request.orderId, code, text))
+
+        result = await self._place(trader, side, held, order_type, terms)
+        await asyncio.sleep(0)
+        clock.the_broker_answers_anyway()
+
+        assert not result.is_success(), 'IB rejected the order inside the wait and the caller was told it is placed'
+        assert f'IB REJECTED protective {order_type} {side} {abs(held)} AUDIT' in result.error and text in result.error
+        assert 2.4 - 1e-6 <= clock.waited < 2.5 + 1e-6
+
+    @pytest.mark.parametrize('configured, waits', [(2.5, 2.5), (None, 4.0)], ids=['set to 2.5 s', 'not set: 4 s'])
+    @pytest.mark.parametrize('side, held, order_type, terms', _FIRST_ORDERS)
+    @pytest.mark.asyncio
+    async def test_no_word_from_the_broker_is_not_a_rejection_and_the_wait_ends_at_its_deadline(
+            self, stack, clock, side, held, order_type, terms, configured, waits):
+        # TODAY'S BEHAVIOUR, as for a replacement: the order was sent and nothing says it failed, so it is
+        # reported placed - with the status it really has. What the broker says later is not waited for.
+        trader, ib, gateway = stack(held=held)
+        if configured is None:
+            del trader.ACCEPTANCE_TIMEOUT_S                     # the fixture's own setting: back to the default
+        else:
+            trader.ACCEPTANCE_TIMEOUT_S = configured
+        gateway.on_place = lambda request: clock.at(waits + 0.5, lambda: gateway.error(request.orderId, 201, 'too late'))
+
+        result = await self._place(trader, side, held, order_type, terms)
+
+        assert result.is_success(), result.error
+        assert result.obj.orderStatus.status == 'PendingSubmit' and result.warnings == []
+        assert waits - 1e-6 <= clock.waited < waits + 0.05 + 1e-6
+        assert len(gateway.place_requests()) == 1 and gateway.cancel_requests() == []
+        assert _working(ib) == [(order_type, float(abs(held)))]
+
+    @pytest.mark.parametrize('code, text', _REJECTIONS, ids=[str(code) for code, _ in _REJECTIONS])
+    @pytest.mark.asyncio
+    async def test_through_the_rpc_entry_for_a_position_record_the_rejection_is_the_answer(self, stack, clock, code, text):
+        # As the executor and `mmr protect` reach it: the RPC entry, with the contract of a position
+        # record (no exchange, its listing in primaryExchange).
+        from trader.messaging.trader_service_api import TraderServiceApi
+        trader, ib, gateway = stack(held=137)
+        gateway.on_place = lambda request: clock.at(0.05, lambda: gateway.error(request.orderId, code, text))
+
+        result = await TraderServiceApi(trader).place_standalone_order(
+            contract=Stock('AUDIT', '', 'USD', conId=100, primaryExchange='NYSE'), action='SELL', quantity=59,
+            order_type='STP', aux_price=8.37, order_ref='orb_x')
+        await asyncio.sleep(0)
+        clock.the_broker_answers_anyway()
+
+        (sent,) = gateway.place_requests()
+        assert (sent.contract.exchange, sent.order.orderType, Decimal(sent.order.totalQuantity)) == ('SMART', 'STP', 59)
+        assert not result.is_success(), 'IB rejected the order and the caller was told it is placed'
+        assert f'IB REJECTED protective STP SELL 59 AUDIT (order {sent.orderId}): ' in result.error
+        assert result.error.endswith(f'{text}.')
+        assert _working(ib) == [] and gateway.cancel_requests() == []
