@@ -1030,6 +1030,13 @@ class TestTheWordsOfTheFarSide:
 # far-side failure of every name, below, says.
 _A_PIPE_BROKE = a_receipt_that_never_came(OS_SAYS['EPIPE'])
 
+# The verdicts trader_service has on an order intent that ended in an exception
+# -> what the harness calls the placement that ends in each (THE_LINK_BROKE;
+# tests/test_sdk_direct_order_unknown.py holds the three to the service).
+_THE_SERVICES_VERDICTS = {'UNKNOWN': "the service's verdict on the intent",
+                          'RETRYABLE': 'its verdict that the intent can be tried again',
+                          'REJECTED': 'its verdict that the intent was rejected'}
+
 
 class TestEveryPlaceTheWordsAreIn:
     """Statements 4 and 5 where they say "any words", for every place the real
@@ -1150,6 +1157,32 @@ class TestEveryPlaceTheWordsAreIn:
         assert all('no such words' in word for error in kept for word in error.exc_args if isinstance(word, str))
         assert {''.join(error.exc_type) for error in kept} >= {
             'BrokenPipeError', 'ConnectionResetError', 'Again', 'TraderException', 'TraderConnectionException'}
+
+    @pytest.mark.parametrize('verdict', _THE_SERVICES_VERDICTS)
+    @pytest.mark.parametrize('one', [None, *(h.con_id for h in _READABLE)],
+                             ids=['every close', *(h.symbol for h in _READABLE)])
+    def test_no_verdict_the_service_has_on_a_failed_intent_is_a_reason_to_send_the_close_again(self, one, verdict):
+        """trader_service has three verdicts on an order intent that ended in an
+        exception: UNKNOWN (it had reserved a broker order, which may be
+        working), RETRYABLE and REJECTED (it had reserved none). "An answer is
+        final" excepts none of them - not the one that says the intent can be
+        tried again: that speaks of the SAME intent, claimed again, and a
+        close the liquidation sends again is a new one. (A handler that sent
+        it again when the answer began with RETRYABLE passed every test while
+        the only verdict walked was UNKNOWN.) Every close of the book, and
+        each in turn, answered as the order entry answers each verdict around
+        a pipe that broke: each position's own closing order went out exactly
+        once, after the one cancel-all; nothing else was asked for; the
+        verdict reached the caller; exit status 1."""
+        def place(**order):
+            if one in (None, int(order['contract'].conId)):
+                return as_the_order_entry_answers(THE_LINK_BROKE[_THE_SERVICES_VERDICTS[verdict]]('EPIPE'))
+            return ANSWERS['placed']()
+
+        rpc = AccountRpc(_READABLE, place_order_simple=place)
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, _READABLE)
+        assert f'{verdict}: intent ' in result.flat and result.returncode == 1
 
     @pytest.mark.parametrize('how', ['a close', 'the cancel-all'])
     def test_whatever_the_far_sides_exception_is_called_nothing_is_sent_twice(self, how):
