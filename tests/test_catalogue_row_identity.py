@@ -1776,6 +1776,92 @@ def test_the_text_before_a_dot_of_a_longer_stored_ticker_is_the_listing_typed_or
                                        meant, exchange=held['primary'])
 
 
+# Typed WITH the dotted ticker's exchange. Above, the text before a dot is typed bare on the order path, and
+# with the exchange only at the accessor and at trader_service - where it finds no row. What happens next is
+# the SDK's: an SDK that, finding no `BA` on LSE, asks the catalogue for `BA.` there - BAE Systems, the one row
+# LSE leaves - and sends the order for it passes every test that types the text bare.
+
+BEFORE_A_DOT = [(BAE_SYSTEMS, 'BA'), (BT_GROUP, 'BT'), (ROGERS_B, 'RCI'), (MAERSK_B, 'MAERSK'), (ALIV_SDB, 'ALIV'),
+                (BCE_PR_A, 'BCE'), (BCE_PR_A, 'BCE.PR')]
+BEFORE_A_DOT_IDS = [f'{typed} on {held["primary"]} beside {held["symbol"]}' for held, typed in BEFORE_A_DOT]
+
+
+def hints_of(held: dict) -> list:
+    """The three ways a text is typed with what is the dotted ticker's own: on its listing exchange, on that
+    exchange in its currency, and in its currency alone."""
+    exchange, currency = held['primary'], held['currency']
+    return [{'exchange': exchange}, {'exchange': exchange, 'currency': currency}, {'currency': currency}]
+
+
+def test_the_texts_typed_on_a_dotted_tickers_exchange_are_the_texts_before_its_dots():
+    """What the exchange-stated tests can ask is decided by this list, so it is pinned: the text before the dot
+    of each of the six dotted tickers, typed on the exchange that ticker is LISTED on - LSE, LSE and TSE for
+    `BA.`, `BT.A` and `RCI.B` - and for the ticker with two dots also the text before its last dot."""
+    assert BEFORE_A_DOT_IDS == [
+        'BA on LSE beside BA.', 'BT on LSE beside BT.A', 'RCI on TSE beside RCI.B', 'MAERSK on CSE beside MAERSK.B',
+        'ALIV on SFB beside ALIV.SDB', 'BCE on TSE beside BCE.PR.A', 'BCE.PR on TSE beside BCE.PR.A']
+    assert {held['symbol'] for held, _ in BEFORE_A_DOT} == {spec['symbol'] for spec in (*DOTTED, *LONGER_DOTTED)}
+    for held, typed in BEFORE_A_DOT:
+        assert typed in stems(held['symbol']) and held['primary'] in venues_of(held)
+    assert hints_of(BAE_SYSTEMS) == [{'exchange': 'LSE'}, {'exchange': 'LSE', 'currency': 'GBP'}, {'currency': 'GBP'}]
+    # ... where IB lists no instrument of that name: Boeing and the New York listings of Rogers and BCE are on
+    # other exchanges and in another currency
+    for spec in (BOEING, ROGERS_NYSE, BCE):
+        assert not set(venues_of(spec)) & {held['primary'] for held, _ in BEFORE_A_DOT}
+        assert spec['currency'] not in {held['currency'] for held, _ in BEFORE_A_DOT}
+
+
+@pytest.mark.parametrize('held,typed', BEFORE_A_DOT, ids=BEFORE_A_DOT_IDS)
+def test_the_text_before_a_dot_typed_on_the_dotted_tickers_exchange_is_not_ordered_as_that_ticker(db, held, typed):
+    """Stating an exchange narrows a question; it does not turn the text before a dot into the dotted ticker.
+    `BA.`, `BT.A`, `RCI.B`, `MAERSK.B`, `ALIV.SDB` and `BCE.PR.A` are stored. IB lists them, and Boeing as
+    `BA`, Rogers' New York listing as `RCI` and BCE's as `BCE` - none of them on the dotted ticker's exchange
+    or in its currency. The text before the dot is typed WITH what is the dotted ticker's own - `BA` on LSE,
+    `BT` on LSE, `RCI` on TSE, `MAERSK` on CSE, `ALIV` on SFB, `BCE` and `BCE.PR` on TSE: on that exchange, on
+    that exchange in its currency, and in its currency alone - so that the stored neighbour is the one row the
+    hint leaves.
+
+    The running service has answered the dotted ticker on its exchange and remembers it. For the text typed,
+    each of the three ways: trader_service has no row; the SDK resolves nothing; a buy by quantity, a sell by
+    quantity and a buy by amount are each refused, and nothing reaches the order RPC; and IB is asked for the
+    text as typed, on the exchange and in the currency typed, and for nothing else - not for the text with a
+    dot after it, and not for the stored ticker. (An SDK that, finding no `BA` on LSE, asks the catalogue for
+    `BA.` there resolves BAE Systems and sends the order for it: with the exchange stated the stored row
+    passes the SDK's own listing check, which looks at the venue and never at the symbol.) The dotted ticker,
+    typed whole on its exchange, is still itself and is ordered from the catalogue."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**spec) for spec in (*DOTTED, *LONGER_DOTTED)] + [definition(**AMD)]))
+    whole, beside = held['symbol'], f'beside a stored {held["symbol"]}'
+    for hints in hints_of(held):
+        service = Service(accessor, ib=listings(*DOTTED, *LONGER_DOTTED, AMD, BOEING, ROGERS_NYSE, BCE))
+        sdk = sdk_for(service)
+        assert sdk.resolve(whole, exchange=held['primary']) == [definition(**held)]
+        assert service.ib_requests == []                           # ... from the catalogue, and remembered
+        exchange, currency = hints.get('exchange', ''), hints.get('currency', '')
+        served = service.resolve_symbol(typed, exchange=exchange, sec_type='STK')
+        assert served == [], (
+            f'trader_service answered {typed} {hints} {beside} with {[(row.conId, row.symbol) for row in served]}')
+        resolved = sdk.resolve(typed, **hints)
+        assert resolved == [], (
+            f'the SDK resolved {typed} {hints} {beside} to {[(row.conId, row.symbol) for row in resolved]}')
+        for order in (lambda: sdk.buy(typed, quantity=140, market=True, **hints),
+                      lambda: sdk.sell(typed, quantity=140, market=True, **hints),
+                      lambda: sdk.buy(typed, amount=5250.0, limit_price=41.37, **hints)):
+            refusal = refused(order)
+            assert service.orders == [], (
+                f'an order typed as {typed} {hints} {beside} went out for conId {service.sent_conids()}')
+            assert refusal == f'Could not resolve symbol: {typed}'
+        assert set(service.asked_of_ib()) == {(typed, 'STK', exchange, currency)}, (
+            f'{typed} {hints} {beside}: IB was asked {service.asked_of_ib()}')
+        sdk.sell(whole, quantity=25, market=True, exchange=held['primary'])
+        assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+            (held['con_id'], whole)]
+        assert set(service.asked_of_ib()) == {(typed, 'STK', exchange, currency)}   # ... that one from the catalogue
+        assert set(service.local_questions) == {(whole, held['primary'], '', 'STK'), (typed, exchange, '', 'STK')}, (
+            f'{typed} {hints} {beside}: the catalogue was asked {sorted(set(service.local_questions))} - not only '
+            f'for the two texts typed')
+
+
 @pytest.mark.parametrize('stored_too', [False, True],
                          ids=['the dotted tickers not stored', 'the dotted tickers stored'])
 def test_a_ticker_typed_with_its_dot_and_no_exchange_is_never_ordered_as_the_text_before_the_dot(db, stored_too):
@@ -2067,6 +2153,109 @@ def test_protect_of_a_text_that_is_only_near_a_held_ticker_places_nothing(db, ca
     assert service.ib_requests == [] and service.local_questions == []
 
 
+def holding_sdk(accessor, held, ib=None):
+    """The real SDK over an account that holds 140 shares of ``held`` and 25 of AMD, after ``portfolio()`` has
+    shown them: that call is the WRITER of the SDK's memory of held positions, and it keeps each holding's
+    contract under the holding's whole ticker and under no other name - which is asserted here, for every
+    test that starts from it. The catalogue is the ``accessor``'s (empty, in the tests that use this); IB
+    lists what ``ib`` says, nothing by default."""
+    service = HoldingService(accessor, ib=ib, held=[(held, 140.0), (AMD, 25.0)])
+    sdk = sdk_for(service)
+    shown = sdk.portfolio()
+    assert sorted(shown['symbol']) == sorted([held['symbol'], 'AMD'])
+    assert sorted(sdk._contract_map) == sorted([held['symbol'], 'AMD']), (
+        f'portfolio() remembered the held {held["symbol"]} under {sorted(sdk._contract_map)}')
+    remembered = sdk._contract_map[held['symbol']]
+    assert (remembered.conId, remembered.symbol, remembered.exchange, remembered.currency) == (
+        held['con_id'], held['symbol'], held['primary'], held['currency'])
+    assert service.ib_requests == [] and service.local_questions == []
+    return service, sdk
+
+
+@pytest.mark.parametrize('held,typed', BEFORE_A_DOT, ids=BEFORE_A_DOT_IDS)
+def test_the_contract_of_a_held_dotted_position_is_not_used_for_the_text_before_its_dot_on_its_exchange(db, held,
+                                                                                                         typed):
+    """The SDK's memory of the positions it has shown, asked WITH what is the held ticker's own. 140 shares of
+    a dotted ticker - `BA.`, `BT.A`, `RCI.B`, `MAERSK.B`, `ALIV.SDB` or `BCE.PR.A` - are held on its listing
+    exchange and remembered, by ``portfolio()``. The catalogue is empty; IB lists the six, Boeing, and the New
+    York listings of Rogers and of BCE. The text before the dot is typed on the exchange the position is held
+    on, on that exchange in the position's currency, and in that currency alone - each a hint the remembered
+    contract satisfies: the SDK's check of a remembered contract looks at the venue, the currency and the
+    security type, and never at the symbol.
+
+    Each way, `buy TEXT` is refused and nothing reaches the order RPC: `buy BA --exchange LSE` beside a held
+    `BA.` is not an order for BAE Systems, traded from the remembered contract. Nor is a stop placed for the
+    text on the held position (``place_protective_order``, which reads the same memory): it is not sent, and
+    the answer says it never was. IB is asked for the text as typed, on the exchange and in the currency
+    typed, and for nothing else. The held ticker, typed whole on its exchange and in its currency, is traded
+    from the remembered contract, and neither the catalogue nor IB is asked about it."""
+    service, sdk = holding_sdk(accessor_for(db), held, ib=listings(*DOTTED, *LONGER_DOTTED, BOEING, ROGERS_NYSE, BCE))
+    beside = f'beside a held {held["symbol"]}'
+    for hints in hints_of(held):
+        already = len(service.ib_requests)
+        refusal = refused(lambda: sdk.buy(typed, quantity=140, market=True, **hints))
+        assert service.orders == [], (f'`buy {typed}` {hints} {beside} was traded from the remembered contract: an '
+                                      f'order for conId {service.sent_conids()}')
+        assert refusal == f'Could not resolve symbol: {typed}'
+        stop = sdk.place_protective_order(typed, 'SELL', quantity=140, order_type='STP', aux_price=37.25, **hints)
+        assert service.orders == [], (f'a stop typed for {typed} {hints} {beside} was placed on the remembered '
+                                      f'contract: conId {service.sent_conids()}')
+        assert not stop.is_success() and stop.not_submitted and f'Could not resolve symbol {typed}' in stop.error
+        assert set(service.asked_of_ib()[already:]) == {
+            (typed, 'STK', hints.get('exchange', ''), hints.get('currency', ''))}, (
+            f'{typed} {hints} {beside}: IB was asked {service.asked_of_ib()[already:]}')
+    assert set(service.local_questions) == {
+        (typed, hints.get('exchange', ''), '', 'STK') for hints in hints_of(held)}, (
+        f'{typed} {beside}: the catalogue was asked {sorted(set(service.local_questions))} - not only for the text '
+        f'typed')
+    asked_the_catalogue, asked_ib = len(service.local_questions), len(service.ib_requests)
+    sdk.sell(held['symbol'], quantity=25, market=True, exchange=held['primary'], currency=held['currency'])
+    whole = sdk.place_protective_order(held['symbol'], 'SELL', quantity=25, order_type='STP', aux_price=37.25,
+                                       exchange=held['primary'])
+    assert whole.is_success()
+    assert [(order['contract'].conId, order['contract'].symbol, order['quantity']) for order in service.orders] == [
+        (held['con_id'], held['symbol'], 25)] * 2
+    assert (len(service.local_questions), len(service.ib_requests)) == (asked_the_catalogue, asked_ib), (
+        'the held ticker was resolved again instead of traded from its remembered contract')
+
+
+@pytest.mark.parametrize('held,typed', [(BAE_SYSTEMS, 'BA'), (ROGERS_B, 'RCI'), (BCE_PR_A, 'BCE')],
+                         ids=['BA beside a held BA.', 'RCI beside a held RCI.B', 'BCE beside a held BCE.PR.A'])
+def test_a_dispatched_order_for_the_text_before_a_dot_is_not_traded_from_the_held_dotted_position(db, capsys,
+                                                                                                 monkeypatch, held,
+                                                                                                 typed):
+    """Through the real parser and dispatch, after ``portfolio()`` has shown the holding (in the REPL: after
+    `portfolio`). 140 shares of `BA.` - or of `RCI.B`, or of `BCE.PR.A` - are held on its listing exchange,
+    and IB lists no ticker that is the text before the dot there. `buy TEXT --market --quantity 140 --exchange
+    X`, `sell TEXT --limit 41.37 --quantity 140 --exchange X` and `protect TEXT --stop 64.5 --quantity 140
+    --exchange X --force`, with X the exchange the position is held on, send nothing: each says it could not
+    resolve the text. (The stop is given a quantity and `--force`, so that it stops neither at "no open
+    position" nor at "no market price to check the stop against" and reaches the SDK's memory.) None is
+    traded from the remembered contract of the held position, which the answer never shows. The same three
+    commands for the held ticker, typed whole, go out on the held contract."""
+    catalogue_config(monkeypatch, db)
+    service, sdk = holding_sdk(accessor_for(db), held, ib=listings(*DOTTED, *LONGER_DOTTED, AMD))
+    exchange, whole = held['primary'], held['symbol']
+    for argv in (('buy', typed, '--market', '--quantity', '140', '--exchange', exchange),
+                 ('sell', typed, '--limit', '41.37', '--quantity', '140', '--exchange', exchange),
+                 ('protect', typed, '--stop', '64.5', '--quantity', '140', '--exchange', exchange, '--force')):
+        out = run_cli(sdk, capsys, *argv)
+        assert service.orders == [], (f'`{" ".join(argv)}` beside a held {whole} was traded from the remembered '
+                                      f'contract: conId {service.sent_conids()}')
+        assert f'Could not resolve symbol: {typed}' in out and whole not in out and str(held['con_id']) not in out, out
+    assert set(service.asked_of_ib()) == {(typed, 'STK', exchange, '')}
+    for argv in (('buy', whole, '--market', '--quantity', '25', '--exchange', exchange),
+                 ('sell', whole, '--limit', '41.37', '--quantity', '25', '--exchange', exchange),
+                 ('protect', whole, '--stop', '64.5', '--quantity', '25', '--exchange', exchange)):
+        run_cli(sdk, capsys, *argv)
+    assert [(order['contract'].conId, order['contract'].symbol, order['quantity']) for order in service.orders] == [
+        (held['con_id'], whole, 25)] * 3
+    assert set(service.asked_of_ib()) == {(typed, 'STK', exchange, '')}, service.asked_of_ib()
+    assert service.local_questions == [(typed, exchange, '', 'STK')] * 3, (
+        f'the catalogue was asked {service.local_questions}: only the text as typed, once for each of the three '
+        f'commands that typed it, and nothing for the held ticker')
+
+
 @pytest.fixture
 def dotted_stack(db, monkeypatch):
     """`BA.` (BAE Systems), `BT.A` (BT Group), `RCI.B` (Rogers, class B) and AMD in `watch`. IB
@@ -2138,6 +2327,48 @@ def test_no_dispatched_command_takes_the_text_before_a_dot_for_the_stored_ticker
     assert ProposalStore(dotted_stack.db).query() == [], f'`{" ".join(argv)}` stored a proposal'
     assert 'Could not resolve' in out and 'BT.A' not in out and '46681391' not in out, out
     assert set(service.asked_of_ib()) == {('BT', 'STK', '', '')}
+
+
+@pytest.mark.parametrize('argv', [
+    ('resolve', 'BA', '--exchange', 'LSE'),
+    ('buy', 'BA', '--market', '--quantity', '140', '--exchange', 'LSE'),
+    ('sell', 'BA', '--limit', '41.37', '--quantity', '140', '--exchange', 'LSE'),
+    ('snapshot', 'BA', '--source', 'ib', '--exchange', 'LSE'),
+    ('universe', 'add', 'uk_watch', 'BA', '--exchange', 'LSE', '--currency', 'GBP'),
+    ('propose', 'BA', 'BUY', '--market', '--quantity', '140', '--exchange', 'LSE'),
+    ('buy', 'BA', '--market', '--quantity', '140', '--exchange', 'LSE', '--currency', 'GBP'),
+    ('buy', 'BT', '--market', '--quantity', '140', '--exchange', 'LSE'),
+    ('buy', 'RCI', '--market', '--quantity', '140', '--exchange', 'TSE'),
+    ('universe', 'add', 'ca_watch', 'RCI', '--exchange', 'TSE', '--currency', 'CAD'),
+], ids=lambda argv: ' '.join(argv))
+def test_no_dispatched_command_takes_the_text_before_a_dot_on_the_dotted_tickers_exchange_for_that_ticker(
+        dotted_stack, capsys, argv):
+    """Through the real parser and dispatch, with `--exchange`. `BA.`, `BT.A` and `RCI.B` are stored; IB lists
+    them, Boeing as `BA` and Rogers' New York listing as `RCI` - and nothing called `BA` or `BT` in London or
+    `RCI` in Toronto. `BA --exchange LSE` is not resolved, ordered, quoted, added to a universe or proposed as
+    BAE Systems, the one stored row LSE leaves; nor is `BT --exchange LSE` ordered as BT Group, or `RCI
+    --exchange TSE` ordered or filed as the class B share. Each command says it could not resolve the text and
+    shows no dotted ticker; IB is asked for the text as typed, on the exchange (and in the currency) typed.
+    (`universe add uk_watch BA --exchange LSE --currency GBP` is the one that would do lasting harm: it files
+    the first row `resolve` gives it, with no check of its own.)"""
+    out = run_cli(dotted_stack.sdk, capsys, *argv)
+    service, db = dotted_stack.service, dotted_stack.db
+    typed = argv[3] if argv[0] == 'universe' else argv[1]
+    exchange = argv[argv.index('--exchange') + 1]
+    currency = argv[argv.index('--currency') + 1] if '--currency' in argv else ''
+    command = f'`{" ".join(argv)}`'
+    assert service.orders == [], f'{command} sent an order for conId {service.sent_conids()}'
+    assert service.snapshots == [], f'{command} took a quote for {[(c.conId, c.symbol) for c in service.snapshots]}'
+    for name in ('uk_watch', 'ca_watch'):
+        assert stored(db, name) == [], f'{command} stored {stored_ids(db, name)} in {name}'
+    assert ProposalStore(db).query() == [], f'{command} stored a proposal'
+    assert 'Could not resolve' in out, out
+    for spec in DOTTED:
+        assert spec['symbol'] not in out and str(spec['con_id']) not in out, out
+    assert set(service.asked_of_ib()) == {(typed, 'STK', exchange, currency)}, service.asked_of_ib()
+    assert set(service.local_questions) == {(typed, exchange, '', 'STK')}, (
+        f'{command}: the catalogue was asked {sorted(set(service.local_questions))} - not only for the text typed')
+    assert stored(db, 'watch') == [definition(**spec) for spec in DOTTED] + [definition(**AMD)]
 
 
 @pytest.mark.parametrize('argv', [
