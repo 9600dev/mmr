@@ -1083,6 +1083,11 @@ _FIRST_ORDERS = [
     pytest.param('SELL', 137, 'LMT', dict(limit_price=12.63), id='LMT above a long'),
     pytest.param('BUY', -83, 'STP', dict(aux_price=11.63), id='STP over a short'),
     pytest.param('BUY', -83, 'TRAIL', dict(aux_price=1.85), id='TRAIL over a short'),
+    # ... and the two things a caller can say about the order besides its terms: whose it is (the
+    # executor names its strategy on its stop; `mmr protect` names nobody) and how long it stands
+    # (`mmr protect --tif DAY`; the rows above are good till cancelled).
+    pytest.param('SELL', 137, 'STP', dict(aux_price=8.37, order_ref='orb_x'), id="the executor's STP under a long"),
+    pytest.param('SELL', 137, 'STP', dict(aux_price=8.37, tif='DAY'), id='a DAY STP under a long'),
 ]
 _REJECTIONS = [(321, "Error validating request.-'bN' : cause - Missing order exchange"),
                (201, 'Order rejected - reason: no trading permission')]
@@ -1131,6 +1136,48 @@ class TestWhatTheVerdictDoesWhenNothingWasDisplaced:
         assert gateway.cancel_requests() == []
         # and it was heard at the first poll after it arrived
         assert 0.05 - 1e-6 <= clock.waited < 0.1 + 1e-6
+
+    @pytest.mark.parametrize('side, held, order_type, terms', _FIRST_ORDERS)
+    @pytest.mark.asyncio
+    async def test_an_order_the_broker_ends_without_an_error_message_is_a_failure_too(
+            self, stack, clock, side, held, order_type, terms):
+        # Not every refusal is an error message: IB also ends an order by reporting it Inactive, with
+        # no code and no text. There is no reason to give then - and still nothing protects the position.
+        trader, ib, gateway = stack(held=held)
+        gateway.on_place = lambda request: clock.at(0.05, lambda: gateway.status(request.orderId, 'Inactive'))
+
+        result = await self._place(trader, side, held, order_type, terms)
+        await asyncio.sleep(0)
+        clock.the_broker_answers_anyway()
+
+        (sent,) = gateway.place_requests()
+        assert [t.orderStatus.status for t in ib.trades()] == ['Inactive'] and _working(ib) == []
+        assert not result.is_success(), 'IB ended the order and the caller was told it is placed'
+        assert result.error.endswith(f'IB REJECTED protective {order_type} {side} {abs(held)} AUDIT '
+                                     f'(order {sent.orderId}): Inactive.')
+        assert not [word for word in _NOTHING_ABOUT_AN_EARLIER_ORDER if word in result.error]
+        assert result.not_submitted is False and gateway.cancel_requests() == []
+        assert 0.05 - 1e-6 <= clock.waited < 0.1 + 1e-6
+
+    @pytest.mark.parametrize('side, held, order_type, terms', _FIRST_ORDERS)
+    @pytest.mark.asyncio
+    async def test_the_rejection_is_logged_as_an_error_in_the_words_the_caller_is_given(
+            self, stack, clock, caplog, side, held, order_type, terms):
+        # errors.log is where an operator learns of it when the caller is a strategy: one ERROR line from
+        # the trading runtime, the failure itself - also when no earlier protection was lost with it.
+        import logging
+        trader, ib, gateway = stack(held=held)
+        code, text = _REJECTIONS[1]
+        gateway.on_place = lambda request: clock.at(0.05, lambda: gateway.error(request.orderId, code, text))
+
+        with caplog.at_level(logging.ERROR):
+            result = await self._place(trader, side, held, order_type, terms)
+
+        assert not result.is_success()
+        said = [record.getMessage() for record in caplog.records
+                if record.name == 'trading_runtime' and record.levelno == logging.ERROR]
+        assert len(said) == 1 and said[0].startswith(f'IB REJECTED protective {order_type} {side} {abs(held)} AUDIT ')
+        assert said[0].endswith(f'{text}.') and result.error.endswith(said[0])
 
     @pytest.mark.parametrize('then', ['accepted', 'rejected'])
     @pytest.mark.parametrize('side, held, order_type, terms', _FIRST_ORDERS)
