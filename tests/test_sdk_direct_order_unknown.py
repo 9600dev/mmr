@@ -1477,6 +1477,67 @@ def test_what_the_service_says_of_its_link_afterwards_is_no_reason_to_send_again
     assert len(_AFTER_THE_REQUEST_HAD_LEFT) == 3 and all(ending.left for ending in _AFTER_THE_REQUEST_HAD_LEFT)
 
 
+# The link state is asked, above, after three of the ways a call goes unanswered.
+# An order's call comes back in every other way as well - with something that is
+# not an answer, with each kind of answer, in each way the client gives up - and
+# a ``close_position`` that asked the service for its link state when the close
+# came back with NOTHING, and sent it again when the service said the link was
+# down, passed every test of the package. So: every way an order's call comes
+# back, with the link reported down from the moment the order was handed over.
+
+def _the_link_is_down_afterwards(comes_back) -> None:
+    """The short's close under `close-all-positions` and under `close`, a `buy` and
+    a `sell`, each coming back as ``comes_back`` does, while the service reports
+    its link to the broker as up when the command begins and as DOWN from the
+    moment the first order has been handed over: each went to the order entry
+    ONCE, nothing was sent twice and nothing else was asked for."""
+    def link(rpc):
+        return lambda: {'ib_upstream_connected': not rpc.made('place_order_simple'),
+                        'ib_upstream_error': 'IB 1100: connectivity between IBKR and the gateway has been lost'}
+
+    def the_short(**order):
+        return comes_back(**order) if int(order['contract'].conId) == 4036812 else SuccessFail.success()
+
+    rpc = AccountRpc(BOOK, place_order_simple=the_short)
+    rpc.answers['get_status'] = link(rpc)
+    _through_the_console(['close-all-positions', '--yes'], sdk_over(rpc))
+    _nothing_twice_in_the_liquidation(rpc)
+    assert rpc.orders.count(_ITS_ORDER) == 1
+
+    rpc = AccountRpc(BOOK, place_order_simple=comes_back)
+    rpc.answers['get_status'] = link(rpc)
+    _through_the_console(_THE_SHORT, sdk_over(rpc))
+    assert rpc.orders == [_ITS_ORDER] and rpc.more_than_reads == ['place_order_simple']
+
+    for side in ('buy', 'sell'):
+        sdk, rpc = _sdk(comes_back)
+        rpc.answers['get_status'] = link(rpc)
+        _through_the_console([side, *_A_DIRECT_ORDER], sdk)
+        assert len(rpc.made('place_order_simple')) == 1 and rpc.more_than_reads == ['place_order_simple']
+
+
+@_CAME_BACK
+def test_the_link_state_afterwards_is_no_reason_to_send_again_what_came_back_with_no_answer(came_back):
+    """Each thing the real client hands on unread. "Nothing came back and the link
+    is down: it cannot have reached the broker" - the reply came back, so the
+    request was received; and what the link is NOW says nothing of a moment
+    earlier."""
+    _the_link_is_down_afterwards(came_back.to('place_order_simple'))
+
+
+@pytest.mark.parametrize('answer', ANSWERS)
+def test_the_link_state_afterwards_is_no_reason_to_send_again_what_was_answered(answer):
+    """Each kind of answer - an UNKNOWN, a refusal, a placement: the answer is
+    final whatever the service says of its link afterwards."""
+    _the_link_is_down_afterwards(lambda **order: ANSWERS[answer]())
+
+
+@pytest.mark.parametrize('ending', UNANSWERED, ids=lambda ending: ending.how)
+def test_the_link_state_afterwards_is_no_reason_to_send_again_what_the_client_gave_up_on(ending):
+    """EVERY way the real client ends a call - the three above, and the rest."""
+    _the_link_is_down_afterwards(_never_answers(ending.of('place_order_simple')))
+
+
 # --------------------------------------------------------------------------- whatever the far side's exception is called
 
 # A far-side failure reaches the SDK under a NAME: the class of what the handler
