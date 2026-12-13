@@ -1041,30 +1041,49 @@ async def test_mmr_s_own_request_is_answered_although_the_startup_fetch_of_its_k
                        f'{trader._execution_history_ready}')
 
 
+def still_running() -> list:
+    """Every task but the caller's that has not ended: what the event loop still has to do."""
+    return [task for task in asyncio.all_tasks() if task is not asyncio.current_task() and not task.done()]
+
+
 @pytest.mark.asyncio
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW-WP-07-3: on a FIRST connection connected_event runs as a task of ib_async\'s connectedEvent that nobody '
-    'awaits - when setup_subscriptions fails there nothing runs it again, and the service stays connected without '
-    'what setup had not reached: its own positions read, the PnL push, the pulse, the replay retry'))
+    'BUG-69 (G95; retry or exit: owner decision 21): a subscription setup that fails at the FIRST connect is never '
+    'run again - connected_event runs there as a task of ib_async\'s connectedEvent that nobody awaits, and the '
+    'service stays connected without what setup had not reached. Not a new finding: pinned through the real '
+    'Trader.connect() in tests/test_first_connect_setup.py. Stated here for the RETRY half of the decision and '
+    'for a positions read of MMR\'s own that outlasts its bound: something asks the broker for positions again'))
 async def test_a_setup_that_failed_on_the_first_connection_is_run_again(tmp_path, monkeypatch):
     """After a RECONNECT a failed setup is the reconnect loop's business: it
-    catches the failure and tries again, which is what the test of a failed
-    positions read counts on. On the FIRST connection there is no loop.
+    catches the failure and tries again, which is what the tests of a failed
+    positions read count on. On the FIRST connection there is no loop.
     Trader.connect() registers connected_event on ib_async's connectedEvent,
     and the event runs it as a task nobody awaits.
 
-    Here MMR's own positions read is not answered within its bound on the
-    first connection - a gateway that is busy right after its login (the
-    startup fetch before it was answered; with NEW-WP-07-2 one unanswered
+    That is BUG-69 (G95), and it is pinned where the whole start is run:
+    tests/test_first_connect_setup.py, seven tests of what it leaves behind
+    and one strict xfail for "retries until it is set up, or exits non-zero" -
+    which of the two is owner decision 21. This test is the same defect seen
+    from the wiring: MMR's own positions read is not answered within its
+    bound on the first connection (a gateway that is busy right after its
+    login; with the abandoned startup fetch of the test above, one unanswered
     startup fetch is enough). The task ends in a TimeoutError, and that is
     the end of it: the socket is up, nothing after the positions read was set
     up, and nothing is armed that would notice.
 
-    The gateway answers again at once. What the remedy is - the reconnect
-    loop, a periodic job - is the owner's; whatever it is, it has to ask the
-    broker for positions again. Time is the test's: waits of a second or more
-    return at once, and the Trader's scheduler is a clock the test moves ten
-    minutes on."""
+    The gateway answers again at once. The statement is the RETRY half of the
+    decision, in the one form every retry shares: whatever runs setup again -
+    the reconnect loop, a task, a periodic job - has to ask the broker for
+    positions again. (If the owner decides for an exit instead, this test
+    cannot see it and goes; the xfail in tests/test_first_connect_setup.py
+    accepts either.)
+
+    Time is the test's: waits of a second or more return at once, and the
+    Trader's scheduler is a clock the test moves ten minutes on. After each
+    minute it waits for an EVENT - the broker is asked, or everything that
+    minute started has ended - and not for a number of turns of the loop: a
+    setup that is run again replays first, and the replay waits for the
+    journal on a thread."""
     skip_reconnect_backoff(monkeypatch)
     async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
         gateway, trader, clock = stack.gateway, stack.trader, stack.own_the_clock()
@@ -1075,19 +1094,22 @@ async def test_a_setup_that_failed_on_the_first_connection_is_run_again(tmp_path
             give_up_on_the_positions_read_after(impatient, 0.05)
             await trader.client.connect_async()
             await gateway.received('positions', count=2)
+            asked = gateway.count('positions')
+            control(asked == 2, 'ib_async\'s startup fetch and the first setup\'s own read, and no other so far')
             setting_up, = [task for task in asyncio.all_tasks()         # the task connectedEvent started
                            if getattr(task.get_coro(), '__qualname__', '') == 'Trader.connected_event']
-            await until(setting_up.done, 'the first setup to end')
-        control(isinstance(setting_up.exception(), TimeoutError)
-                and stack.ib.isConnected() and not hasattr(trader, '_positions_synced_ib'),
-                'the first setup ended in a timeout at its positions read, on a socket that is still up')
+            await until(lambda: setting_up.done() or gateway.count('positions') > asked,
+                        'the first setup to end (or, were it to try again by itself, to ask again)')
+        if setting_up.done():
+            control(isinstance(setting_up.exception(), TimeoutError)
+                    and stack.ib.isConnected() and not hasattr(trader, '_positions_synced_ib'),
+                    'the first setup ended in a timeout at its positions read, on a socket that is still up')
 
         gateway.release('positions')                        # from here on the gateway answers at once
-        asked = gateway.count('positions')
         for _minute in range(10):
             clock.advance(60.0)
-            for _turn in range(50):
-                await asyncio.sleep(0)
+            await until(lambda: gateway.count('positions') > asked or not still_running(),
+                        'the broker to be asked for positions again, or what that minute started to end')
         assert gateway.count('positions') > asked, 'ten minutes on, nothing has asked the broker for positions again'
 
 
