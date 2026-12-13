@@ -214,7 +214,8 @@ def test_a_journal_that_holds_nothing_reaches_no_contracted_call_and_nothing_is_
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=THE_CLAMP_PATCHES_THE_PROCESS)
 def test_reconciling_a_sleeves_holdings_leaves_the_process_streams_and_the_socket_class_alone():
     journal, book = {'AAPL': 25.0, 'MSFT': 7.0, 'NVDA': 4.0}, {'AAPL': 30.0, 'MSFT': 5.0}
-    assert reconcile_holdings(journal, book)[0] == {'AAPL': 25, 'MSFT': 5}
+    if reconcile_holdings(journal, book)[0] != {'AAPL': 25, 'MSFT': 5}:      # not an assertion: it would read as the defect
+        raise RuntimeError('the scenario is no longer three held names of which two are at the broker')
     assert replaced_during(reconcile_holdings, (journal, book)) == []
 
 

@@ -936,6 +936,14 @@ def test_on_the_real_stack_last_months_journal_does_not_hide_this_mornings_fill(
 # shares or dollars, not the way a fix must reach it: "create nothing" and "size net of what is still
 # working" both satisfy them.
 
+def _the_scenario_is(as_described: bool, what: str) -> None:
+    """A precondition INSIDE a strict-xfail test. Written as an assertion it would fail as an
+    AssertionError - which is exactly what the marker expects of the defect - and a scenario that had
+    stopped being the one the marker is about would go on reading as BUG-09."""
+    if not as_described:
+        raise RuntimeError(f'the scenario is no longer the one this marker is about: {what}')
+
+
 def _the_next_decision_while_the_previous_batch_is_working(partly_filled: bool, weights=None) -> Sleeve:
     """The first batch (BUY 100 AAA, BUY 125 BBB) is approved after the close and rests at the broker.
     The strategy decides again - the next session's targets file - and `propose` is typed for it."""
@@ -1011,9 +1019,9 @@ def test_a_next_decision_that_wants_more_of_a_working_name_asks_only_for_the_dif
     try:
         _, (first,) = sleeve.propose()
         sleeve.operator.approve(first)
-        assert (sleeve.working('AAA'), sleeve.target['AAA']) == (50.0, 50)
+        _the_scenario_is((sleeve.working('AAA'), sleeve.target['AAA']) == (50.0, 50), 'BUY 50 AAA working, target 50')
         sleeve.decide_again({'AAA': 0.5, 'BBB': 0.25})
-        assert (sleeve.target['AAA'], sleeve.target['BBB']) == (100, 125)
+        _the_scenario_is((sleeve.target['AAA'], sleeve.target['BBB']) == (100, 125), 'the next targets: 100 and 125')
         sleeve.propose()
         assert sleeve.asked_twice() == {}
     finally:
@@ -1040,7 +1048,7 @@ def test_a_next_decision_in_other_names_does_not_spend_the_capital_the_working_b
     try:
         _, (first,) = sleeve.propose()
         sleeve.operator.approve(first)
-        assert _asked_for_in_dollars(sleeve) == 5_000.0      # 40 CCC at $125, working
+        _the_scenario_is(_asked_for_in_dollars(sleeve) == 5_000.0, '40 CCC at $125 working, nothing else')
         sleeve.decide_again({'AAA': 0.5, 'BBB': 0.25, 'DDD': 0.125})
         sleeve.propose()
         assert _asked_for_in_dollars(sleeve) <= CAPITAL
@@ -1062,7 +1070,8 @@ def test_a_sale_resting_at_the_broker_is_not_proposed_a_second_time(typed_for):
     try:
         _, (sale,) = sleeve.propose(sells_only=True)
         sleeve.operator.approve(sale)
-        assert (sleeve.held('AAA'), sleeve.working('AAA'), sleeve.asked_twice()) == (100.0, -100.0, {})
+        _the_scenario_is((sleeve.held('AAA'), sleeve.working('AAA'), sleeve.asked_twice()) == (100.0, -100.0, {}),
+                         'holds 100 AAA, SELL 100 working, nothing asked for twice yet')
         if typed_for == 'the next decision':
             sleeve.decide_again()
         sleeve.propose(sells_only=True)
@@ -1127,7 +1136,7 @@ def test_control_an_open_proposal_of_the_previous_decision_blocks_the_next_one_a
 def test_on_the_real_stack_the_next_decision_proposed_while_the_orders_rest_at_the_broker_stores_nothing_new(
         tmp_path, tmp_duckdb_path):
     gateway, store, _, first = _real_stack_after_the_first_batch_was_approved(tmp_path, tmp_duckdb_path)
-    assert first == 0
+    _the_scenario_is(first == 0, 'the first batch was proposed')
     next_decision = write_targets(tmp_path, make_doc(as_of='2026-09-29', prices_as_of='2026-09-29',
                                                      generated_at='2026-09-29T21:05:00Z'), name='2026-09-29.json')
     with contextlib.redirect_stderr(io.StringIO()):
