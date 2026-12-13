@@ -39,7 +39,18 @@ This file is the durable part of those runs:
   2  sixteen orders, written out, three ways each;
   3  a strategy's executor, and an exit typed right after a refused quote;
   4  a row filed under a pair's six letters: a quote typed first changes
-     nothing; and the exits that do not rest on what a bare base means.
+     nothing; and the exits that do not rest on what a bare base means;
+  5  TODAY: every sequence [quote; catalogue edit by another process; order]
+     in which the first version differed - the order is the one the tree
+     before the fix sent;
+  6  TODAY: the same for a strategy's executor and a digits-only text.
+
+Sections 5 and 6 pin TODAY's behaviour by name, not what it should be. That a
+bare base currency means the one stored pair of that base is BUG-71 (owner
+decision 21b refuses the spelling), and that a running service goes on
+answering with a row another process removed is BUG-96 (decision 46 ends it).
+What this unit owes is narrower and is what those tests hold: typing a quote
+does to a later order exactly what it did before the fix.
 """
 from __future__ import annotations
 
@@ -632,3 +643,285 @@ def test_the_same_holding_is_still_exited_by_close_and_spelled_whole_after_the_r
         assert rows(world.orders) == [(*EUR_GBP, 'SELL', 20000.0, *MARKET)]
     finally:
         world.close()
+
+
+# ===========================================================================
+# 5. TODAY: a quote, then another process's catalogue edit, then an order
+# ===========================================================================
+
+EUR_USD = (12087792, 'IDEALPRO', '', 'USD')           # the pair a bare `EUR` is completed with: not held
+APPROVED = ('MKT', None, None, 'DAY', 'proposal')
+BUY_BASE = ('buy', 'EUR', '--sectype', 'CASH', '--market')
+
+
+class Typing:
+    """The commands of one sequence, typed by one-shot processes (a new SDK for each, as `mmr
+    <command>` has) or inside ONE SDK session (as the REPL has) - with the quote commands at
+    the point the sequence names, or without them."""
+
+    def __init__(self, world: World, how: str):
+        self.world = world
+        self.with_quotes = how != HOW[0]
+        self.session = world.sdk() if how == HOW[2] else None
+        self.answer: dict = {}
+
+    def quotes(self):
+        if self.with_quotes:
+            quotes(self.world, sdk=self.session, commands=QUOTES_OF_PAIRS)
+
+    def cmd(self, *argv, by_another_process=False) -> dict:
+        self.answer = typed(self.world, *argv, sdk=None if by_another_process else self.session)
+        return self.answer
+
+
+def the_usd_pair_is_added_then_the_base_is_sold(t: Typing):
+    t.quotes()
+    t.cmd('universe', 'add', 'fx', 'EURUSD', '--sectype', 'CASH', by_another_process=True)      # the real command
+    assert t.world.catalogue() == {'portfolio': [EUR_GBP], 'fx': [EUR_USD]}
+    t.cmd(*SELL_BASE, '--quantity', 20000)
+
+
+def the_row_is_removed_by_the_cli_then_the_short_is_covered_by_the_base(t: Typing):
+    t.quotes()
+    t.cmd('universe', 'remove', 'portfolio', 'EUR', by_another_process=True)                    # the real command
+    assert t.world.catalogue() == {'portfolio': []}
+    t.cmd(*BUY_BASE, '--quantity', 20000)
+
+
+def the_row_is_removed_then_the_base_is_sold(quantity):
+    def act(t: Typing):
+        t.quotes()
+        another_process_removes(t.world, 'portfolio', 'EUR')
+        t.cmd(*SELL_BASE, '--quantity', quantity)
+    return act
+
+
+def the_row_is_removed_then_the_base_is_proposed_and_approved(t: Typing):
+    t.quotes()
+    another_process_removes(t.world, 'portfolio', 'EUR')
+    proposed = t.cmd('propose', 'EUR', 'SELL', '--sectype', 'CASH', '--market', '--quantity', 20000)
+    t.cmd('approve', proposed['document']['data']['proposal_id'])
+
+
+def the_universe_is_created_over_then_the_base_is_sold(t: Typing):
+    t.quotes()
+    t.cmd('universe', 'create', 'portfolio', by_another_process=True)        # the real command: it empties it (BUG-97)
+    assert t.world.catalogue() == {'portfolio': []}
+    t.cmd(*SELL_BASE, '--quantity', 20000)
+
+
+def the_row_is_replaced_by_the_usd_pair_then_the_base_is_sold(t: Typing):
+    t.quotes()
+    another_process_removes(t.world, 'portfolio', 'EUR')
+    another_process(t.world).insert('portfolio', definition(**EURUSD))
+    t.cmd(*SELL_BASE, '--quantity', 20000)
+
+
+def a_limit_exit_is_working_the_row_is_removed_then_the_base_is_sold_at_market(t: Typing):
+    t.cmd(*SELL_PAIR[:-1], '--limit', 0.95, '--quantity', 20000)
+    assert t.world.working() == [(12087807, 'SELL', 20000.0, 'LMT')]
+    t.quotes()
+    assert t.world.working() == [(12087807, 'SELL', 20000.0, 'LMT')]         # a quote does not touch it
+    another_process_removes(t.world, 'portfolio', 'EUR')
+    t.cmd(*SELL_BASE, '--quantity', 20000)
+
+
+def half_is_sold_the_usd_pair_is_added_then_the_other_half_is_sold(t: Typing):
+    t.cmd(*SELL_BASE, '--quantity', 10000)
+    t.world.broker.fill(t.world.broker.sent[-1].order_id)
+    assert t.world.trader.order_tracker.flush(timeout=5)
+    the_service_writes_a_universe(t.world)                    # it forgets what the first sale made it remember
+    t.quotes()
+    another_process(t.world).insert('fx', definition(**EURUSD))
+    t.cmd(*SELL_BASE, '--quantity', 10000)
+
+
+def the_six_letter_row_is_removed_then_the_short_is_covered_spelled_whole(t: Typing):
+    t.quotes()
+    another_process_removes(t.world, 'junk', 'EURGBP')
+    t.cmd(*BUY_PAIR, '--quantity', 20000)
+
+
+def the_six_letter_row_is_removed_then_the_pair_is_proposed_and_approved(t: Typing):
+    t.quotes()
+    another_process_removes(t.world, 'junk', 'EURGBP')
+    proposed = t.cmd('propose', 'EURGBP', 'SELL', '--sectype', 'CASH', '--market', '--quantity', 20000)
+    t.cmd('approve', proposed['document']['data']['proposal_id'])
+
+
+SELL_20000, BUY_20000 = (*EUR_GBP, 'SELL', 20000.0, *MARKET), (*EUR_GBP, 'BUY', 20000.0, *MARKET)
+SELL_10000 = (*EUR_GBP, 'SELL', 10000.0, *MARKET)
+LIMIT_EXIT = (*EUR_GBP, 'SELL', 20000.0, 'LMT', 0.95, None, 'DAY', 'global')
+AMBIGUOUS = "Ambiguous contract 'EUR': conIds [12087807, 12087792]"
+WITH_A_SIX_LETTER_ROW = dict(portfolio=[EURGBP], junk=[SIX_LETTERS])
+
+# name -> the world (20,000 EUR.GBP held, or short), the sequence, and what reaches the broker
+# when the quotes are typed where the sequence says: the orders, the cancels, a phrase of the
+# last answer when it is not a plain success. That is what the tree BEFORE the fix sent, from
+# the measured run. `without` is the same sequence with no quote typed, on either tree.
+# (The label in brackets is the scenario's name in the review that found these.)
+SEQUENCES = {
+    "the held pair's row is removed; its base is sold": dict(
+        world=fx(), act=the_row_is_removed_then_the_base_is_sold(20000), sent=[SELL_20000],
+        without=dict(sent=[(*EUR_USD, 'SELL', 20000.0, *MARKET)])),
+    "the held pair's row is removed; its base is sold (proposal gate on)": dict(
+        world=fx(gate=True), act=the_row_is_removed_then_the_base_is_sold(20000), sent=[SELL_20000],
+        without=dict(sent=[], says=GATE)),
+    '[R01] `mmr universe add fx EURUSD`; the base is sold': dict(
+        world=fx(), act=the_usd_pair_is_added_then_the_base_is_sold, sent=[SELL_20000],
+        without=dict(sent=[], says=AMBIGUOUS)),
+    '[R01g] `mmr universe add fx EURUSD`; the base is sold (proposal gate on)': dict(
+        world=fx(gate=True), act=the_usd_pair_is_added_then_the_base_is_sold, sent=[SELL_20000],
+        without=dict(sent=[], says=AMBIGUOUS)),
+    '[R02] a short pair; `mmr universe remove portfolio EUR`; covered by the base (proposal gate on)': dict(
+        world=fx(-20_000, gate=True), act=the_row_is_removed_by_the_cli_then_the_short_is_covered_by_the_base,
+        sent=[BUY_20000], without=dict(sent=[], says=GATE)),
+    '[R03] the row is removed; 30,000 of the 20,000 held are sold by the base (proposal gate on)': dict(
+        world=fx(gate=True), act=the_row_is_removed_then_the_base_is_sold(30000), sent=[SELL_20000], says=PARTIAL,
+        without=dict(sent=[], says=GATE)),
+    '[R03n] the row is removed; 30,000 of the 20,000 held are sold by the base': dict(
+        world=fx(), act=the_row_is_removed_then_the_base_is_sold(30000), sent=[SELL_20000, SELL_10000],
+        without=dict(sent=[(*EUR_USD, 'SELL', 30000.0, *MARKET)])),
+    '[R04] the row is removed; the base is proposed and approved (proposal gate on)': dict(
+        world=fx(gate=True), act=the_row_is_removed_then_the_base_is_proposed_and_approved,
+        sent=[(*EUR_GBP, 'SELL', 20000.0, *APPROVED)], without=dict(sent=[(*EUR_USD, 'SELL', 20000.0, *APPROVED)])),
+    '[R05] `mmr universe create portfolio`; the base is sold (proposal gate on)': dict(
+        world=fx(gate=True), act=the_universe_is_created_over_then_the_base_is_sold, sent=[SELL_20000],
+        without=dict(sent=[], says=GATE)),
+    '[R06] the row is replaced by the USD pair; the base is sold (proposal gate on)': dict(
+        world=fx(gate=True), act=the_row_is_replaced_by_the_usd_pair_then_the_base_is_sold, sent=[SELL_20000],
+        without=dict(sent=[], says=GATE)),
+    '[R07] a limit exit is working; the row is removed; the base is sold at market': dict(
+        world=fx(), act=a_limit_exit_is_working_the_row_is_removed_then_the_base_is_sold_at_market,
+        sent=[LIMIT_EXIT, SELL_20000], cancels=[1],
+        without=dict(sent=[LIMIT_EXIT, (*EUR_USD, 'SELL', 20000.0, *MARKET)])),
+    '[R07g] a limit exit is working; the row is removed; the base is sold at market (proposal gate on)': dict(
+        world=fx(gate=True), act=a_limit_exit_is_working_the_row_is_removed_then_the_base_is_sold_at_market,
+        sent=[LIMIT_EXIT, SELL_20000], cancels=[1], without=dict(sent=[LIMIT_EXIT], says=GATE)),
+    '[R08] a short pair; a six-letter row is removed; covered spelled whole (proposal gate on)': dict(
+        world=fx(-20_000, gate=True, catalogue=WITH_A_SIX_LETTER_ROW),
+        act=the_six_letter_row_is_removed_then_the_short_is_covered_spelled_whole, sent=[BUY_20000],
+        without=dict(sent=[BUY_20000])),
+    '[R09] a six-letter row is removed; the pair is proposed and approved (proposal gate on)': dict(
+        world=fx(gate=True, catalogue=WITH_A_SIX_LETTER_ROW),
+        act=the_six_letter_row_is_removed_then_the_pair_is_proposed_and_approved,
+        sent=[(*EUR_GBP, 'SELL', 20000.0, *APPROVED)], without=dict(sent=[(*EUR_GBP, 'SELL', 20000.0, *APPROVED)])),
+    '[R11] half is sold by the base and fills; the USD pair is added; the other half (proposal gate on)': dict(
+        world=fx(gate=True), act=half_is_sold_the_usd_pair_is_added_then_the_other_half_is_sold,
+        sent=[SELL_10000, SELL_10000], without=dict(sent=[SELL_10000], says=AMBIGUOUS)),
+}
+
+
+@pytest.mark.parametrize('how', HOW)
+@pytest.mark.parametrize('name', sorted(SEQUENCES))
+def test_today_the_order_after_a_quote_and_another_processs_catalogue_edit_is_the_one_sent_before_the_fix(
+        tmp_path, monkeypatch, name, how):
+    """TODAY's sequences, pinned by name - every one in which the first version of the fix
+    changed what reached the broker. An IB-source quote is typed; ANOTHER process edits the
+    catalogue (`mmr universe add / remove / create`, or a row removed or replaced); an order
+    is typed by the bare base currency, or - beside a row filed under the six letters -
+    spelled whole.
+
+    trader_service remembers what its catalogue answered until it writes a universe itself
+    (BUG-96; decision 46 ends that), and a quote of a pair asks it for the pair's BASE
+    currency, as `sell EUR --sectype CASH` does. So with the quotes typed the later order is
+    answered from memory with the held pair's row: the exit, the cover, the reduction half or
+    the approved exit goes out for the HELD pair. Those are the orders written out, and they
+    are what the tree before the fix sent. The first version of the fix asked for the
+    six-letter text instead; the order then got what it gets with no quote typed (`without`):
+    a refusal - 'Ambiguous contract', or the proposal gate refusing what had become an opening
+    of EUR.USD - or, gate off or under an approval, an opening short of EUR.USD while the held
+    pair and its resting exit stayed.
+
+    Nothing here says a bare base SHOULD mean the stored pair (BUG-71: decision 21b refuses
+    the spelling, and these sequences then end in that refusal with or without a quote), or
+    that `universe create` should empty a universe (BUG-97, decision 9). What this unit owes
+    is that a quote does to the order exactly what it did before the fix."""
+    sequence = SEQUENCES[name]
+    world = a_world(tmp_path, monkeypatch, **sequence['world'])
+    try:
+        typing = Typing(world, how)
+        sequence['act'](typing)
+        expected = sequence if typing.with_quotes else sequence['without']
+        assert rows(world.orders) == expected['sent'], typing.answer
+        assert world.broker.cancels == expected.get('cancels', [])
+        if 'says' in expected:
+            assert typing.answer['success'] is False and expected['says'] in typing.answer['said'], typing.answer
+        else:
+            assert typing.answer['success'] is True, typing.answer
+    finally:
+        world.close()
+
+
+def test_the_sequences_are_the_ones_that_were_measured():
+    assert len(SEQUENCES) == 15
+    labels = [name.split(']')[0][1:] for name in SEQUENCES if name.startswith('[')]
+    assert labels == ['R01', 'R01g', 'R02', 'R03', 'R03n', 'R04', 'R05', 'R06', 'R07', 'R07g', 'R08', 'R09', 'R11']
+    # in every one but the two with a six-letter row, the quote is what the sequence turns on
+    same = [name for name, sequence in SEQUENCES.items() if sequence['without']['sent'] == sequence['sent']]
+    assert [name.split(']')[0][1:] for name in same] == ['R08', 'R09']
+    # the quote commands of these sections name pairs only: six letters, or two currencies
+    assert all(len(command[2].replace('/', '').replace('C:', '')) == (6 if command[1] == 'snapshot' else 3)
+               for command in QUOTES_OF_PAIRS)
+
+
+# ===========================================================================
+# 6. TODAY: the same for a strategy's executor and a digits-only text
+# ===========================================================================
+
+FOUR_DIGITS = [('forex', 'snapshot', '4721', '--source', 'ib'), ('forex', 'quote', '4721', 'USD', '--source', 'ib')]
+SIX_DIGITS = [('forex', 'snapshot', '004721', '--source', 'ib'), ('forex', 'quote', '004', '721', '--source', 'ib')]
+# name -> the digits-only quote commands typed, what happens after the strategy's instrument
+# has been removed from the catalogue by another process, and - with the quotes typed - the
+# orders the broker is then sent, the cancels and what is working at the end. As measured on
+# the tree before the fix. `without`: the same with no quote typed, on either tree.
+DIGITS = {
+    '[E11] `forex snapshot 4721`; the rows are removed; the strategy signals SELL': dict(
+        quotes=FOUR_DIGITS, act=the_strategy_signals_sell, sent=[CLOSE_OF_4], cancels=[2],
+        working=[(4721, 'SELL', 4.0, 'MKT')], without=dict(sent=[], cancels=[], working=[(4721, 'SELL', 4.0, 'STP')])),
+    '[E12] `forex snapshot 4721`; the rows are removed; the operator cancels the stop': dict(
+        quotes=FOUR_DIGITS, act=the_operator_cancels_the_stop, sent=[STOP_FOR_4], cancels=[2],
+        working=[(4721, 'SELL', 4.0, 'STP')], without=dict(sent=[], cancels=[2], working=[])),
+    '[E13] `forex snapshot 004721`; the rows are removed; the strategy signals SELL': dict(
+        quotes=SIX_DIGITS, act=the_strategy_signals_sell, sent=[], cancels=[],
+        working=[(4721, 'SELL', 4.0, 'STP')], without=dict(sent=[], cancels=[], working=[(4721, 'SELL', 4.0, 'STP')])),
+}
+
+
+@pytest.mark.parametrize('with_quotes', [False, True], ids=['no quote typed', 'the quotes typed'])
+@pytest.mark.parametrize('name', sorted(DIGITS))
+def test_today_a_strategys_exit_after_a_digits_only_quote_and_a_catalogue_edit_is_the_one_sent_before_the_fix(
+        tmp_path, monkeypatch, name, with_quotes):
+    """TODAY's sequences, pinned by name - the three in which the first version of the fix
+    changed what a strategy's executor sent. The executor holds 4 BHP (conId 4721) with its
+    stop. The service writes a universe (so it remembers nothing), a digits-only text is typed
+    into a quote command, another process removes the instrument's rows from the catalogue,
+    and then the strategy signals SELL - or the operator cancels the stop and the executor's
+    management pass repairs it.
+
+    The executor finds its instrument by conId, and with the rows gone it finds none: no
+    close ('conId 4721 not found in universe DB'), no stop repair (`without`; decision 46: a
+    holding's exit must not depend on a row an operator can delete). Typed into the CLI,
+    `4721` is refused as ambiguous by the numeric-symbol guard - which asked the catalogue
+    for conId 4721, the executor's own question, so the service REMEMBERS the row and the
+    close and the repair go out [E11, E12]. `004721` is read as a pair of two three-digit
+    texts and the guard asks for conId 4: nothing is remembered and nothing goes out [E13].
+
+    That is what the tree before the fix did, and what a quote must go on doing. The first
+    version of the fix handed the guard the six characters instead: `4721USD` asked nothing,
+    so the close of [E11] and the stop of [E12] were no longer sent, and `004721` asked for
+    conId 4721, so [E13] sent a close the tree before the fix did not."""
+    case = DIGITS[name]
+    with a_strategys_holding(tmp_path, monkeypatch) as (world, executor, ts):
+        the_service_writes_a_universe(world)
+        if with_quotes:
+            answers = quotes(world, commands=case['quotes'])
+            assert all(answer['document'] == {} for answer in answers)          # each is refused, as before the fix
+        for universe in ('downloads', 'portfolio'):
+            another_process_removes(world, universe, 'BHP')
+        case['act'](world, executor, ts)
+        expected = case if with_quotes else case['without']
+        assert rows(world.orders[2:]) == expected['sent']
+        assert world.broker.cancels == expected['cancels']
+        assert world.working() == expected['working']
+        assert executor.state.open_position(STRATEGY, TRADED['con_id']) is not None      # nothing has filled
