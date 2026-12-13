@@ -26,13 +26,14 @@ that leaves the SDK for the trader. The server is deliberately absent: with
 it consults no proposal at all, so the SDK is the only place these properties
 can hold.
 
-Four statements are FALSE today and are pinned ``xfail(strict=True)``:
-approval reads ``metadata['submission_quantity']`` ahead of the reviewed
-quantity (BUG-06) and ``metadata['con_id']`` instead of the reviewed symbol
+Three statements are FALSE today and are pinned ``xfail(strict=True)``:
+approval trades ``metadata['con_id']`` instead of the reviewed symbol
 (BUG-07), the review block omits fields the order is built from (BUG-07), and
 a retry is rebuilt from metadata that may have changed since the first attempt
-(found while writing this file; not yet in the register). The counterexamples
-are pinned as explicit examples.
+(found while writing this file; not yet in the register). A fourth was
+repaired on 2026-12-11 and has held since: approval read
+``metadata['submission_quantity']`` ahead of the reviewed quantity (BUG-06;
+section 2). The counterexamples are pinned as explicit examples.
 """
 from __future__ import annotations
 
@@ -281,9 +282,6 @@ def test_the_amount_shown_for_review_is_the_budget_that_is_spent(store_path, ins
 # 2. Nothing outside the reviewed fields changes how many (BUG-06)
 # --------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG-06: approve sends metadata['submission_quantity'] instead of the reviewed quantity "
-    '(sdk.py:2613); propose stores caller metadata verbatim and update_metadata merges any key'))
 @_SETTINGS
 @example(instrument=AMD, side='BUY', quantity=1.0, metadata={'submission_quantity': 5000}, when='at propose')
 @example(instrument=NVDA, side='SELL', quantity=1.0, metadata={'submission_quantity': 777},
@@ -295,10 +293,10 @@ def test_no_metadata_changes_the_quantity_that_is_sent(store_path, instrument, s
     """For ALL metadata dicts - supplied at propose or merged while the row is
     PENDING - the quantity sent is the reviewed quantity.
 
-    Counterexamples (assessment probes B1, B1b): quantity 1 with
-    ``{'submission_quantity': 5000}`` at propose sends 5000; a later
-    ``update_metadata(id, {'submission_quantity': 777})`` sends 777. The TRUSTED
-    block says 1 both times.
+    Counterexamples (assessment probes B1, B1b; BUG-06, repaired 2026-12-11):
+    quantity 1 with ``{'submission_quantity': 5000}`` at propose sent 5000; a
+    later ``update_metadata(id, {'submission_quantity': 777})`` sent 777. The
+    TRUSTED block said 1 both times.
     """
     metadata = {key: value for key, value in metadata.items() if key not in ('con_id', 'conId')}
     rpc = RecordingRpc()
@@ -318,9 +316,6 @@ def test_no_metadata_changes_the_quantity_that_is_sent(store_path, instrument, s
     assert [request['quantity'] for request in sent(rpc)] in ([], [reviewed])
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG-06: an amount proposal carrying metadata['submission_quantity'] is not sized from its "
-    'amount at all - the metadata figure is sent (sdk.py:2613-2614)'))
 @_SETTINGS
 @example(instrument=AMD, side='BUY', amount=1000.0, forged=5000.0, when='at propose')
 @given(instrument=instruments, side=sides,
