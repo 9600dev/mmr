@@ -35,7 +35,9 @@ What is stated here does not mention that variable, except to take it away:
   somebody took before the seal began - which is not a call through a name; a
   request written to the fork server's socket by hand, which is a connection.);
 * that is so whatever is under the names the seal stands in for - a test's double
-  or, as in every sealed module, the interpreter's own function;
+  or, as in every sealed module, the interpreter's own function - and whichever
+  thread entered the seal: the main one, or the worker a helper's command runs
+  in (which is who enters ``run_mmr``'s);
 * that holds for the helpers as well - also where a helper reaches past the
   recorder the harness puts under it, while its module is being loaded, and in
   the one place where helpers are called before any fixture exists (a sweep over
@@ -1151,6 +1153,133 @@ def test_a_command_run_in_process_that_starts_a_multiprocessing_child_fails_whoe
     assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
     assert 'multiprocessing.Process.start: ' in str(ended) and "'wp29-child'" in str(ended)
     assert underneath.reached == [] and harness._seals == []
+
+
+# --------------------------------------------------------------------------- a seal the main thread does not enter
+
+# ``run_mmr`` seals its own call "whoever calls it" (the harness), and who calls
+# it for a helper's command is a worker thread of the event loop. In a module
+# with no autouse seal - this one - that worker is the thread that enters the
+# FIRST seal: the one that puts the stand-ins in place. Every seal of the
+# multiprocessing tests above is entered by the main thread, and the tests that
+# go through a helper's worker try announced routes only. A seal that put the
+# stand-ins in place only when the main thread entered it passed every test.
+
+def _in_a_pool_of_threads(work):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(work).result(30)
+
+
+# The kinds of thread that are not the main one. (A seal that told them apart by
+# what they are CALLED - the workers of an event loop and of a pool have names
+# of their own - would pass a test that tried a plain thread only.)
+NOT_THE_MAIN_THREAD = {
+    'a thread': _in_a_thread_of_its_own,
+    'a daemon thread': lambda work: _in_a_thread_of_its_own(work, daemon=True),
+    'a worker of the event loop': lambda work: asyncio.run(asyncio.to_thread(work)),
+    'a worker of a pool of threads': _in_a_pool_of_threads,
+}
+
+
+@pytest.mark.parametrize('route', MULTIPROCESSING)
+@pytest.mark.parametrize('entered_by', NOT_THE_MAIN_THREAD)
+def test_a_seal_the_main_thread_does_not_enter_refuses_multiprocessing_too(underneath, entered_by, route):
+    """Every row of MULTIPROCESSING again, inside a seal that a thread other than
+    the main one enters - with nothing sealed before it, so that it is the seal
+    that has to put the stand-ins in place. Refused where it is made, kept,
+    nothing reached; and when that seal ends the names are what they were."""
+    action, named, to_start = MULTIPROCESSING[route]
+
+    def seals_and_tries():
+        with sealed() as attempts:
+            return threading.current_thread(), _ends_in(action), list(attempts)
+
+    assert harness._seals == [] and harness._stood_in == []
+    thread, ended, attempts = NOT_THE_MAIN_THREAD[entered_by](seals_and_tries)
+    assert thread is not threading.main_thread()
+    assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+    assert underneath.reached == []
+    assert len(attempts) == 1, attempts
+    assert attempts[0].startswith(f'{named}: ') and to_start in attempts[0] and attempts[0] in str(ended)
+    assert harness._seals == [] and harness._stood_in == [] and underneath.now() == underneath.recorders
+
+
+@pytest.mark.parametrize('swallow', [False, True], ids=['the refusal propagates', 'the refusal is swallowed'])
+@pytest.mark.parametrize('method', ['spawn', 'forkserver'])
+def test_a_command_a_helper_runs_in_its_worker_thread_cannot_start_a_multiprocessing_child(underneath, method,
+                                                                                           swallow):
+    """The path itself: a helper hands its command to a worker thread of the event
+    loop and ``run_mmr`` is called THERE, with no seal around it - the worker
+    enters the first seal. The command's capability starts a child by a start
+    method the interpreter does not announce: stopped, nothing reached, and the
+    helper's caller gets the refusal - also when the code on the way caught it
+    and reported success."""
+    there: dict = {}
+
+    def capability(*args, **kwargs):
+        there.update(thread=threading.current_thread(), seals=len(harness._seals), held=harness.is_sealed())
+        try:
+            _child(method)()
+        except BaseException:
+            if not swallow:
+                raise
+        return SuccessFail.success()
+
+    module, fake = load_helpers(respond=InProcessMmr(RecordingSdk(cancel_all=capability)))
+    assert harness._seals == []                          # nothing is sealed when the helper is called
+    ended = _ends_in(lambda: asyncio.run(module.MMRHelpers.cancel_all()))
+    assert there['thread'] is not threading.main_thread() and there['seals'] == 1 and there['held']
+    assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+    assert 'multiprocessing.Process.start: ' in str(ended) and "'wp29-child'" in str(ended)
+    assert underneath.reached == [] and harness._seals == [] and len(fake.runs) == 1
+
+
+def test_the_stand_ins_stay_while_the_seal_of_any_thread_is_in_force(underneath):
+    """Seals of DIFFERENT threads overlap in every sealed module: the autouse seal
+    of a test is the main thread's, and ``run_mmr``'s, for a helper's command, is
+    a worker's. Whichever of the two ends first, the other still refuses: the
+    stand-ins are put back when the last seal of ANY thread ends, not when the
+    thread that is leaving has none left, and not when the main thread's ends."""
+    def seals_and_tries():
+        with sealed() as attempts:
+            return _ends_in(_child('spawn')), list(attempts)
+
+    # The main thread's seal around a worker's: the worker's ends first.
+    with sealed() as outer:
+        inside = underneath.now()
+        ended, inner = _in_a_thread_of_its_own(seals_and_tries)
+        assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
+        assert underneath.now() == inside                # the worker's seal is over: the stand-ins are not
+        still = _ends_in(_child('forkserver'))
+        assert isinstance(still, LeftTheProcess), f'not refused after a worker left its seal: it ended in {still!r}'
+    assert len(inner) == 1 and len(outer) == 2           # the outer seal holds the worker too: it saw both
+    assert underneath.now() == underneath.recorders and harness._stood_in == []
+
+    # A worker's seal that the main thread's begins and ends inside: the main thread's ends first.
+    entered, go, got = threading.Event(), threading.Event(), []
+
+    def seals_waits_and_tries():
+        with sealed() as attempts:
+            entered.set()
+            if go.wait(30):
+                got.append((_ends_in(_child('spawn')), list(attempts)))
+
+    worker = threading.Thread(target=seals_waits_and_tries)
+    worker.start()
+    try:
+        assert entered.wait(30)
+        inside = underneath.now()
+        assert all(inside[called] is not underneath.recorders[called] for called in Underneath.NAMES)
+        with sealed():
+            pass
+        assert underneath.now() == inside                # the main thread's seal is over: the stand-ins are not
+    finally:
+        go.set()
+        worker.join(30)
+    (ended, attempts), = got
+    assert isinstance(ended, LeftTheProcess), f'not refused after the main thread left its seal: it ended in {ended!r}'
+    assert len(attempts) == 1 and underneath.reached == []
+    assert underneath.now() == underneath.recorders and harness._seals == [] and harness._stood_in == []
 
 
 def test_the_autouse_fixture_ends_the_session_after_a_multiprocessing_attempt_as_well(underneath):
