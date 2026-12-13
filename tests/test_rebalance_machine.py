@@ -76,10 +76,25 @@ the half fix keyed on the batch - told apart by its source, or by the as_of in i
 each, where it was 0 of 6 without the rule; the three journal checks that look at the newest batch
 only, 7, 5 and 5 of 10 - a search still finds those about every other time, and what finds them every
 time is the pinned sequences and the spec's histories of several batches.
+
+And an order at the broker is the sleeve's whoever proposed it, however long ago, and in whatever
+status it is not yet over. Until the verifier of that follow-up every working order here - of every
+BUG-09 marker and of the machine - belonged to a proposal the rebalancer itself had stamped, was at
+most one session older than the decision typed, and was PreSubmitted or Submitted: the two statuses
+the broker model produces. Three more half fixes of BUG-09 expired all twelve markers exactly as the
+right fix does: one that looks only at working orders of proposals carrying the rebalancer's stamp
+(the machine passed 6 of 6 with it - while BUY 50 AAA typed into the sleeve's group by hand and
+resting at the broker, target 100, was answered with BUY 100), one that looks back a single session
+(told apart by the machine alone), one that counts only those two statuses as working. Section (3)
+of the BUG-09 markers pins all three, and a fourth of the same kind (only a proposal's FIRST broker
+order looked at): sixteen more strict xfails, each of which stays red under the half fix it is named
+for and expires under the right one, with the controls that say what the sleeve does once the order
+in question is over.
 """
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import functools
 import io
 import json
@@ -87,6 +102,7 @@ import os
 import tempfile
 from pathlib import Path
 
+import ib_async
 import pytest
 from hypothesis import HealthCheck, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
@@ -95,7 +111,7 @@ from rebalance_broker import Broker, BrokerGateway, Operator, StoredJournalBroke
 from rebalance_fakes import make_doc, write_targets
 from trader.rebalance.__main__ import main
 from trader.rebalance.plan import PositionLimits
-from trader.rebalance.ports import ProposalRecord
+from trader.rebalance.ports import TERMINAL_ORDER_STATUSES, ProposalRecord
 from trader.rebalance.targets import load_targets
 
 CAPITAL = 10_000.0
@@ -167,13 +183,14 @@ class Sleeve:
     def close(self) -> None:
         self._tmp.cleanup()
 
-    def decide_again(self, weights=None) -> None:
+    def decide_again(self, weights=None, as_of: str | None = None) -> None:
         """The strategy's NEXT decision: a new targets file as of the next session, with the same
         weights unless told otherwise. To everything that tells batches apart it is a new batch -
         its proposals will carry `rebalance:<sleeve>:<the new as_of>` and the new as_of in their
-        metadata. The command line is typed that evening, after the close."""
+        metadata. The command line is typed that evening, after the close. ``as_of``: a later day
+        than the next session (a weekday) - a decision made long after the one before it."""
         self.decisions += 1
-        as_of = self.today = SESSIONS[self.decisions - 1]
+        as_of = self.today = as_of or SESSIONS[self.decisions - 1]
         if weights is not None:
             self.weights = dict(weights)
             self.target = {name: int(self.weights.get(name, 0.0) * CAPITAL // price) for name, price in PRICES.items()}
@@ -190,6 +207,17 @@ class Sleeve:
         self.gateway.proposals.append(record)
         order = self.operator.approve(record)
         self.broker.fill(order.order_id, shares)
+
+    def typed_by_hand(self, symbol: str, action: str, shares: float, created_at=None) -> ProposalRecord:
+        """`mmr propose SYMBOL ACTION --quantity N --group sleeve_<name>`, typed by the operator: a PENDING
+        proposal in the sleeve's group with nothing of a batch about it - the SDK's default source
+        (`manual`: trader/sdk.py, MMR.propose) and no `metadata['rebalance']`. It is the sleeve's all the
+        same: the group is the sleeve's ledger, and once EXECUTED its fills are the sleeve's inventory."""
+        self.gateway._next_id += 1                           # the id the fake store would have given it
+        record = ProposalRecord(id=self.gateway._next_id, symbol=symbol, action=action, quantity=float(shares),
+                                status='PENDING', source='manual', group=self.group, created_at=created_at)
+        self.gateway.proposals.append(record)
+        return record
 
     # -- what is this sleeve's, in an account and a proposal store it may share --------------------
     def proposals(self, *statuses: str) -> list[ProposalRecord]:
@@ -1146,6 +1174,341 @@ def test_on_the_real_stack_the_next_decision_proposed_while_the_orders_rest_at_t
     for proposal in store.query(limit=50):                   # EXECUTED and resting, or PENDING
         asked[proposal.symbol] = asked.get(proposal.symbol, 0.0) + float(proposal.quantity)
     assert asked == {'AAPL': 25.0, 'MSFT': 7.0}
+
+
+# ---------------------------------------------------------------------------
+# A sleeve decides again (3): BUG-09, the halves a fix keyed on WHOSE the order is, how OLD, or in
+# what STATUS leaves open
+# ---------------------------------------------------------------------------
+#
+# Every working order above - of every marker, and of the machine - is of a proposal the REBALANCER
+# stamped, is at most one session older than the decision typed, and is in a status the broker model
+# of this file produces by itself (PreSubmitted, or Submitted after a part). Three half fixes passed
+# for the right one because of it (verifier of the follow-up, 2026-12-14):
+#
+#   * refuse only while an order of a proposal that carries `metadata['rebalance']` is working - or of
+#     one whose source begins `rebalance:`. All twelve markers above expired exactly as under the right
+#     fix and the machine passed 6 of 6 runs. But a sleeve's inventory is its GROUP: a proposal the
+#     operator types into `sleeve_<name>` carries no stamp, its fills are journaled like any other (P12
+#     of the spec: "a batch put into the group by hand"), and its working order is shares already
+#     asked for. BUY 50 AAA typed by hand and resting, target 100: `propose` creates BUY 100;
+#   * look back ONE session and take an older order to have expired: the twelve expired, and only the
+#     machine - a search - told it from the right fix;
+#   * count as working only the two statuses the broker model produces: the twelve expired and the
+#     machine passed, while an order IB has not acknowledged yet (PendingSubmit), or whose cancel it has
+#     not confirmed (PendingCancel), can still fill.
+#
+# The markers below are BUG-09's as well and stay red under each of those. As above, each states harm
+# in shares - "create nothing" and "size net of what is still working" both satisfy them - and each
+# has its control: what the sleeve does once the order in question is no longer working.
+
+TYPED_A_MONTH_BEFORE = dt.datetime(2026, 8, 31, 10, 5)       # when the operator typed it: a month before the decision
+A_MONTH_LATER = '2026-10-30'                                 # a Friday, 32 days after the first decision
+
+
+def _sized_twice(sleeve: Sleeve) -> dict:
+    """Per name, how the dry run sizes shares that are already working at the broker - empty when it
+    does not (or refuses)."""
+    twice = {}
+    for action, shares, name in sleeve.planned() or []:
+        held, target = sleeve.held(name), sleeve.target[name]
+        asking = held + sleeve.working(name) + (shares if action == 'BUY' else -shares)
+        if not min(held, target) <= asking <= max(held, target):
+            twice[name] = f'{action} {shares:g} beside {sleeve.working(name):+g} working: would end at {asking:g}'
+    return twice
+
+
+def _a_purchase_typed_by_hand_rests_at_the_broker() -> Sleeve:
+    """Target 100 AAA. A month before the sleeve's decision the operator typed BUY 50 AAA into the
+    sleeve's group - a limit order good till cancelled - and approved it: EXECUTED, resting at the
+    broker, nothing filled."""
+    sleeve = Sleeve({'AAA': 0.5})
+    sleeve.operator.approve(sleeve.typed_by_hand('AAA', 'BUY', 50, created_at=TYPED_A_MONTH_BEFORE))
+    return sleeve
+
+
+def test_the_scenario_a_proposal_typed_into_the_sleeves_group_carries_nothing_of_a_batch_and_its_order_rests():
+    sleeve = _a_purchase_typed_by_hand_rests_at_the_broker()
+    try:
+        (typed,) = sleeve.gateway.proposals
+        assert (typed.status, typed.action, typed.quantity, typed.symbol, typed.group, typed.source) == (
+            'EXECUTED', 'BUY', 50.0, 'AAA', 'sleeve_s2p', 'manual')
+        assert dict(typed.metadata) == {'submission_quantity': 50.0}          # nothing of a batch: no 'rebalance'
+        assert typed.created_at == TYPED_A_MONTH_BEFORE and sleeve.targets.as_of.isoformat() == '2026-09-28'
+        assert [(o.proposal_id, o.symbol, o.status, o.filled, o.remaining) for o in sleeve.broker.working_orders()] == [
+            (typed.id, 'AAA', 'PreSubmitted', 0.0, 50.0)]
+        assert (sleeve.held('AAA'), sleeve.working('AAA'), sleeve.target['AAA']) == (0.0, 50.0, 100)
+        sleeve.check()                                       # fifty of the hundred are asked for: nothing twice
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: a working order of a proposal typed into the sleeve\'s group BY HAND is sized '
+                          'again - BUY 100 AAA beside a working BUY 50 AAA, where the target is 100 - for the '
+                          'first decision, the next, and one a month later. A fix that looks only at working '
+                          'orders of proposals the rebalancer stamped (metadata["rebalance"], or a source that '
+                          'begins "rebalance:"), or only at recent ones, leaves this open')
+@pytest.mark.parametrize('typed_for', ['the first decision', 'the next decision', 'a decision a month later'])
+def test_a_working_order_typed_into_the_sleeves_group_by_hand_is_shares_already_asked_for(typed_for):
+    """Either answer is right: create nothing, or ask for the other fifty."""
+    sleeve = _a_purchase_typed_by_hand_rests_at_the_broker()
+    try:
+        if typed_for == 'the next decision':
+            sleeve.decide_again()
+        elif typed_for == 'a decision a month later':
+            sleeve.decide_again(as_of=A_MONTH_LATER)
+        _the_scenario_is((sleeve.working('AAA'), sleeve.target['AAA'], sleeve.asked_twice()) == (50.0, 100, {}),
+                         'BUY 50 AAA typed by hand is working, the target is 100, nothing asked for twice yet')
+        sleeve.propose()
+        assert sleeve.asked_twice() == {}
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: the dry run made while an order typed into the sleeve\'s group by hand is '
+                          'working sizes its shares again (BUY 100 AAA beside a working BUY 50 AAA, target '
+                          '100), with no warning')
+def test_a_plan_made_while_an_order_typed_by_hand_is_working_does_not_size_its_shares_again():
+    sleeve = _a_purchase_typed_by_hand_rests_at_the_broker()
+    try:
+        assert _sized_twice(sleeve) == {}
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: a SELL typed into the sleeve\'s group by hand and resting at the broker is '
+                          'proposed on top of - SELL 100 AAA beside a working SELL 60 AAA, of the 100 the '
+                          'sleeve holds. A fix that looks only at the rebalancer\'s own proposals, or only at '
+                          'working BUYs, leaves this open')
+def test_a_sale_typed_by_hand_and_resting_at_the_broker_is_not_proposed_on_top_of():
+    """The sleeve holds 100 AAA and AAA has left its targets. The operator typed SELL 60 AAA into the
+    sleeve's group and approved it after the close. `propose --sells-only` may ask for the other forty,
+    or wait - not for the whole hundred beside the sixty."""
+    sleeve = Sleeve(WEIGHTS[2], seed={'AAA': 100}, band='0')                 # targets: BBB, CCC, DDD
+    try:
+        sleeve.operator.approve(sleeve.typed_by_hand('AAA', 'SELL', 60))
+        _the_scenario_is((sleeve.held('AAA'), sleeve.working('AAA'), sleeve.asked_twice()) == (100.0, -60.0, {}),
+                         'holds 100 AAA, SELL 60 typed by hand is working, nothing asked for twice yet')
+        sleeve.propose(sells_only=True)
+        assert sleeve.asked_twice() == {}
+    finally:
+        sleeve.close()
+
+
+def test_control_once_the_order_typed_by_hand_has_filled_and_is_journaled_the_batch_asks_for_the_rest():
+    """The fifty are the sleeve's inventory like any other: unjournaled they refuse the plan, journaled
+    they count - the batch is BUY 50 AAA, exactly. (A fix of BUG-09 that left proposals typed by hand
+    out of the sleeve altogether would expire the markers above too - and buy a hundred here.)"""
+    sleeve = _a_purchase_typed_by_hand_rests_at_the_broker()
+    try:
+        (order,) = sleeve.broker.working_orders()
+        sleeve.broker.fill(order.order_id, 50)
+        code, created = sleeve.propose()
+        assert (code, created) == (1, []) and 'UNRECONCILED_EXECUTIONS' in sleeve.refusal and 'AAA +50' in sleeve.refusal
+        assert sleeve.reconcile() == 0 and sleeve.journal('AAA') == 50.0
+        code, created = sleeve.propose()
+        assert code == 0 and [(r.action, r.quantity, r.symbol, r.source) for r in created] == [
+            ('BUY', 50.0, 'AAA', 'rebalance:s2p:2026-09-28')]
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+def test_control_once_the_order_typed_by_hand_is_cancelled_unfilled_the_batch_is_the_whole_target_once():
+    sleeve = _a_purchase_typed_by_hand_rests_at_the_broker()
+    try:
+        (order,) = sleeve.broker.working_orders()
+        sleeve.broker.cancel(order.order_id)
+        code, created = sleeve.propose()
+        assert code == 0 and [(r.action, r.quantity, r.symbol) for r in created] == [('BUY', 100.0, 'AAA')]
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+LATER = {'two sessions later': '2026-09-30', 'four sessions later': '2026-10-02', 'a month later': A_MONTH_LATER}
+
+
+def _a_decision_made(later: str) -> Sleeve:
+    """The first batch (BUY 100 AAA, BUY 125 BBB) rests at the broker, and the strategy has decided
+    again - twice, four times, or once a month on: its newest targets file is ``later`` than the batch
+    whose orders are still working by more than one session."""
+    sleeve = _first_batch_working()
+    if later == 'a month later':
+        sleeve.decide_again(as_of=A_MONTH_LATER)
+    else:
+        for _ in range({'two sessions later': 2, 'four sessions later': 4}[later]):
+            sleeve.decide_again()
+    return sleeve
+
+
+@pytest.mark.parametrize('later', list(LATER))
+def test_the_scenario_a_decision_made_long_after_the_batch_whose_orders_are_still_working(later):
+    sleeve = _a_decision_made(later)
+    try:
+        assert {record.source for record in sleeve.gateway.proposals} == {'rebalance:s2p:2026-09-28'}
+        assert (sleeve.targets.as_of.isoformat(), sleeve.today) == (LATER[later], LATER[later])
+        assert sleeve.targets.source == f'rebalance:s2p:{LATER[later]}'
+        assert sleeve.target == {'AAA': 100, 'BBB': 125, 'CCC': 0, 'DDD': 0}             # the same weights
+        assert [(o.symbol, o.status, o.remaining) for o in sleeve.broker.working_orders()] == [
+            ('AAA', 'PreSubmitted', 100.0), ('BBB', 'PreSubmitted', 125.0)]
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: a decision made two sessions, four sessions or a month after the batch whose '
+                          'orders are STILL working at the broker creates that batch again - BUY 100 AAA and '
+                          'BUY 125 BBB beside the working 100 and 125. A fix that looks back one session (or a '
+                          'week) and takes an older order to have expired leaves this open')
+@pytest.mark.parametrize('later', list(LATER))
+def test_a_decision_made_long_after_the_batch_whose_orders_are_still_working_asks_for_no_share_twice(later):
+    sleeve = _a_decision_made(later)
+    try:
+        sleeve.propose()
+        assert sleeve.asked_twice() == {}
+    finally:
+        sleeve.close()
+
+
+def test_control_a_month_later_with_the_batch_filled_and_journaled_there_is_nothing_to_do():
+    """What the month changes is nothing: the decision is typed for its own day and is fresh, and a
+    sleeve that is on target has nothing to do. (Typed for a stale file, or refused for its date, the
+    markers above would be about the calendar and not about the working orders.)"""
+    sleeve = _first_batch_working()
+    try:
+        for order in list(sleeve.broker.working_orders()):
+            sleeve.broker.fill(order.order_id, order.remaining)
+        assert sleeve.reconcile() == 0
+        sleeve.decide_again(as_of=A_MONTH_LATER)
+        code, created = sleeve.propose()
+        assert (code, created) == (1, []) and 'NOTHING_TO_DO' in sleeve.refusal
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+# Every status ib_async has for an order that is not over (read off ib_async, so that one it adds is a
+# case here), less the two the broker model produces by itself - the markers above are in those.
+NOT_OVER_AND_NOT_THE_MODELS = sorted(
+    {value for name, value in vars(ib_async.OrderStatus).items() if isinstance(value, str) and name[:1].isupper()}
+    - TERMINAL_ORDER_STATUSES - {'PreSubmitted', 'Submitted'})
+
+
+def test_the_statuses_an_order_can_be_working_in_are_ib_asyncs():
+    assert {'PendingSubmit', 'PendingCancel', 'ApiPending'} <= set(NOT_OVER_AND_NOT_THE_MODELS)
+    assert not set(NOT_OVER_AND_NOT_THE_MODELS) & {'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'}
+
+
+def _first_batch_working_as(status: str) -> Sleeve:
+    """The first batch at the broker, both orders in ``status``: not acknowledged yet, a cancel not
+    confirmed, a modification in flight - anything but over."""
+    sleeve = _first_batch_working()
+    for order in sleeve.broker.working_orders():
+        order.status = status
+    return sleeve
+
+
+@pytest.mark.parametrize('status', NOT_OVER_AND_NOT_THE_MODELS)
+def test_the_scenario_an_order_in_any_status_that_is_not_over_is_one_the_rebalancer_reads_as_working(status):
+    """Through `reconcile --json`, so that "working" is the rebalancer's own word for it and not this
+    file's: nothing is journaled, and both orders are reported as still working at the broker."""
+    sleeve = _first_batch_working_as(status)
+    try:
+        code, out = sleeve._run(['reconcile', '--sleeve', 's2p', '--json'])
+        assert code == 0, sleeve.refusal
+        report = json.loads(out)
+        assert report['inserted'] == 0 and sorted(order['broker_status'] for order in report['working']) == [status] * 2
+        assert (sleeve.working('AAA'), sleeve.working('BBB')) == (100.0, 125.0)
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: an order that is not over is working in WHATEVER status the broker has for it '
+                          '- PendingSubmit before IB acknowledges it, PendingCancel while a cancel is not '
+                          'confirmed (it can still fill) - and the batch is created again beside it. A fix that '
+                          'counts only PreSubmitted and Submitted as working leaves this open')
+@pytest.mark.parametrize('status', NOT_OVER_AND_NOT_THE_MODELS)
+def test_an_order_that_is_not_over_is_not_asked_for_again_whatever_status_the_broker_has_for_it(status):
+    sleeve = _first_batch_working_as(status)
+    try:
+        sleeve.propose()
+        assert sleeve.asked_twice() == {}
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: the SECOND broker order of a proposal the server sent as two is working like '
+                          'any other - the first 60 of BUY 100 AAA filled and are journaled, the other 40 rest - '
+                          'and `propose` asks for the 40 again. A fix that reads only a proposal\'s first order '
+                          'id (it is Filled) leaves this open')
+def test_the_second_order_of_a_proposal_sent_as_two_is_not_asked_for_again_while_it_rests():
+    sleeve = Sleeve({'AAA': 0.5})
+    try:
+        _, (record,) = sleeve.propose()
+        first, _second = sleeve.operator.approve_in_two(record, 60)
+        sleeve.broker.fill(first.order_id, 60)
+        _the_scenario_is(sleeve.reconcile() == 0, 'the first order\'s fill was journaled')
+        _the_scenario_is((sleeve.held('AAA'), sleeve.journal('AAA'), sleeve.working('AAA'), sleeve.asked_twice())
+                         == (60.0, 60.0, 40.0, {}), 'holds 60 AAA, journaled; 40 working; nothing asked for twice yet')
+        sleeve.propose()
+        assert sleeve.asked_twice() == {}
+    finally:
+        sleeve.close()
+
+
+def _typed_by_hand_on_the_real_stack(tmp_duckdb_path):
+    """Through the real ``MMR.propose`` with ITS defaults - so the row is what production writes for a
+    proposal nobody stamped - and the real ProposalStore: BUY 10 AAPL, a limit order good till
+    cancelled, in the sleeve's group; approved as the SDK's approve leaves it, with the broker row the
+    real order tracker builds for an order IB is holding."""
+    from test_rebalance_integration import GatewayWithFakedIB, _shell_mmr
+    from trader.data.proposal_store import ProposalStore
+    from trader.trading.proposal import ExecutionSpec
+    gateway = GatewayWithFakedIB(_shell_mmr(tmp_duckdb_path), positions={}, prices={'AAPL': 200.0, 'MSFT': 400.0})
+    proposal_id, _, _ = gateway._mmr.propose(
+        symbol='AAPL', action='BUY', quantity=10.0, group='sleeve_s2p', exchange='SMART', currency='USD',
+        execution=ExecutionSpec(order_type='LIMIT', limit_price=195.0, tif='GTC'), reasoning='typed by hand')
+    store = ProposalStore(tmp_duckdb_path)
+    store.update_metadata(proposal_id, {'submission_quantity': 10.0})
+    assert store.try_transition(proposal_id, 'PENDING', 'APPROVED')
+    assert store.try_transition(proposal_id, 'APPROVED', 'EXECUTED', order_ids=[901])
+    gateway._mmr.broker_orders.append(_tracker_row(901, 'AAPL', 10.0))
+    return gateway, store
+
+
+def test_the_real_stack_scenario_a_proposal_typed_by_hand_is_stored_with_no_stamp_of_a_batch(tmp_duckdb_path):
+    gateway, store = _typed_by_hand_on_the_real_stack(tmp_duckdb_path)
+    (typed,) = store.query(limit=50)
+    assert (typed.status, typed.action, typed.quantity, typed.symbol, typed.group, typed.source, list(typed.order_ids)) == (
+        'EXECUTED', 'BUY', 10.0, 'AAPL', 'sleeve_s2p', 'manual', [901])
+    assert 'rebalance' not in typed.metadata and typed.execution.tif == 'GTC'
+    assert [(record.source, 'rebalance' in record.metadata) for record in gateway.proposals_in_group('sleeve_s2p')] == [
+        ('manual', False)]                                   # ... and that is how the rebalancer reads it
+    assert [(row['orderId'], row['status'], row['filled'], row['fillQuantityKnown'], row['totalQuantity'])
+            for row in gateway._mmr.broker_orders] == [(901, 'PreSubmitted', 0.0, True, 10.0)]
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: through the real ProposalStore, MMR.propose and SdkGateway - a proposal typed '
+                          'into the sleeve\'s group with the SDK\'s own defaults (source "manual", no rebalance '
+                          'metadata), its order resting at the broker - `propose` exits 0 and stores BUY 25 AAPL '
+                          'beside the working BUY 10: 35 asked for, where the target is 25')
+def test_on_the_real_stack_a_resting_order_typed_by_hand_is_not_bought_on_top_of(tmp_path, tmp_duckdb_path):
+    gateway, store = _typed_by_hand_on_the_real_stack(tmp_duckdb_path)
+    path = write_targets(tmp_path, make_doc(weights={'AAPL': 0.5}))          # 25 AAPL of $10,000
+    with contextlib.redirect_stderr(io.StringIO()):
+        main(['propose', str(path), '--today', '2026-09-29'], gateway_factory=lambda: gateway,
+             limits=PositionLimits(), out=io.StringIO())
+    asked = sum(float(proposal.quantity) for proposal in store.query(limit=50))      # EXECUTED and resting, or PENDING
+    assert asked <= 25.0, f'{asked:g} AAPL asked for, where the target is 25'
 
 
 # ---------------------------------------------------------------------------
