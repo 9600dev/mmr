@@ -998,6 +998,17 @@ pytest_add_cli_args_test_selection = [
     # two helpers is asserted in the two files above, and its eighty executor
     # runs would be paid again by every surviving mutant of the executor
     # functions an exit passes through.
+    # NOT tests/test_executor_submit_intent_source.py either (added after the
+    # review of the unit). It holds the second of the two mutants named above
+    # - the local `proposal_id = None` before the `try` of _submit_intent,
+    # which a later unit keys on - in the only place it can be held, the
+    # SOURCE of the function: so 'by no test' above means by no test that runs
+    # the code. Listed here it could kill nothing. mutmut keeps the function
+    # under its name with its body as written, behind a trampoline, and runs a
+    # renamed copy of it for each mutant; a test that reads the function by
+    # its name reads the same text for every mutant (checked on mutmut 3.6.0's
+    # rewrite of this module: the rule holds on _submit_intent and fails on
+    # one of its 620 renamed copies, the one with '' for None).
     "tests/test_executor_refused_opening_proposal.py",
     "tests/test_executor_recorded_proposal_identity.py",
 ]
