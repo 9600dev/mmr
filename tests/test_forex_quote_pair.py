@@ -2,12 +2,14 @@
 
 Both functions label their answer with the pair the caller wrote. Neither IB
 path was executed by any test at a46ee8a (the vendor paths were). For a pair
-quoted in USD they are right, and that is pinned here. For any other quote
-currency they resolve the BASE currency alone, which the resolver completes
-with USD - so `forex snapshot EURGBP` returns the EUR.USD quote under the label
-EUR/GBP, and `forex snapshot USDJPY` asks for USD.USD and fails. Those cases
-are ``xfail(strict)`` naming BUG-95: a quote, not an order, but shown under
-another pair's name.
+quoted in USD they were right, and that is pinned here. For any other quote
+currency they resolved the BASE currency alone, which the resolver completes
+with USD - so `forex snapshot EURGBP` returned the EUR.USD quote under the
+label EUR/GBP, and `forex snapshot USDJPY` asked for USD.USD and failed
+(BUG-95: a quote, not an order, but shown under another pair's name). Those
+cases were ``xfail(strict)`` naming BUG-95 until the fix (unit U30: the two
+functions resolve the pair, require its quote currency and compare its
+symbol); the markers went with it and the assertions are as they were written.
 
 Stack: real SDK, real service methods, IDEALPRO scripted to answer for exactly
 the pair asked (``catalogue_harness.idealpro``); the quote itself is a real
@@ -22,20 +24,17 @@ from catalogue_harness import (
 )
 from trader.data.universe import UniverseAccessor
 
-_BUG_95 = pytest.mark.xfail(strict=True, reason=(
-    'BUG-95: forex_snapshot / forex_quote resolve the base currency alone, so the quote currency is dropped '
-    'and completed with USD (EUR.USD is quoted under the label EUR/GBP; USDJPY asks for USD.USD and fails)'))
-
-# (pair as typed, base, quote). The first three are quoted in USD and are right today.
+# (pair as typed, base, quote). The first three are quoted in USD and were right before the
+# fix of BUG-95; the other five were its strict xfails.
 PAIRS = [
     pytest.param('EURUSD', 'EUR', 'USD'),
     pytest.param('GBP/USD', 'GBP', 'USD'),
     pytest.param('C:AUDUSD', 'AUD', 'USD'),
-    pytest.param('EURGBP', 'EUR', 'GBP', marks=_BUG_95),
-    pytest.param('EUR/GBP', 'EUR', 'GBP', marks=_BUG_95),
-    pytest.param('GBPJPY', 'GBP', 'JPY', marks=_BUG_95),
-    pytest.param('USDJPY', 'USD', 'JPY', marks=_BUG_95),
-    pytest.param('AUDJPY', 'AUD', 'JPY', marks=_BUG_95),
+    pytest.param('EURGBP', 'EUR', 'GBP'),
+    pytest.param('EUR/GBP', 'EUR', 'GBP'),
+    pytest.param('GBPJPY', 'GBP', 'JPY'),
+    pytest.param('USDJPY', 'USD', 'JPY'),
+    pytest.param('AUDJPY', 'AUD', 'JPY'),
 ]
 
 

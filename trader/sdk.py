@@ -4995,6 +4995,14 @@ class MMR:
             'twelvedata' uses TwelveData REST /quote (no bid/ask — TD's
             quote endpoint reports OHLC + last + change only; bid/ask are
             on the WebSocket feed, not REST).
+
+        On the IB source the quote is fetched for exactly the pair the answer
+        is labelled with - a CASH contract whose (symbol, currency) is (base,
+        quote) - or a ``ValueError`` is raised and nothing is quoted: a pair
+        IDEALPRO does not list in that orientation (GBPEUR) is 'Could not
+        resolve symbol', never another pair's quote. The pair is always asked
+        of IB (one contract-details request per call), whatever the local
+        catalogue holds for its base currency.
         """
         if source == 'twelvedata':
             base, quote_ccy = self._parse_forex_pair(pair)
@@ -5045,9 +5053,25 @@ class MMR:
                 result['change_pct'] = snap.todays_change_percent
             return result
         else:
-            # IB source
+            # IB source. The contract is resolved from the PAIR, never from the
+            # base currency alone: a bare base is whichever pair of that base
+            # the catalogue holds, else its USD pair, so `forex snapshot EURGBP`
+            # came back with the EUR.USD quote under the label EUR/GBP and
+            # `USDJPY` asked for USD.USD and failed (BUG-95). The spelled pair
+            # takes the CASH branch of resolve() - IDEALPRO is asked for
+            # base.quote - and the currency hint makes _resolve_contract
+            # REQUIRE the quote currency of what comes back.
             base, quote_ccy = self._parse_forex_pair(pair)
-            contract = self._resolve_contract(base, sec_type='CASH')
+            contract = self._resolve_contract(f'{base}{quote_ccy}', sec_type='CASH', currency=quote_ccy)
+            # ... which compares the currency of a text request and never its
+            # symbol: a catalogue row filed under the six-letter text itself
+            # (the catalogue is asked for that text before IB is, as for any
+            # symbol) would pass. The quote is the labelled pair's, or there
+            # is none.
+            if contract.symbol != base or contract.currency != quote_ccy:
+                raise ValueError(
+                    f'No quote for {base}/{quote_ccy}: {base}{quote_ccy} resolved to '
+                    f'{contract.symbol}.{contract.currency} (conId {contract.conId}), which is not that pair')
             ticker_data: Ticker = consume(
                 self._rpc.rpc(return_type=Ticker).get_snapshot(contract, False)
             )
@@ -5078,6 +5102,10 @@ class MMR:
             'ib' (default), 'massive', or 'twelvedata'. The TD path uses
             the ``/exchange_rate`` endpoint and returns ``{pair, last,
             timestamp}`` — bid/ask are not exposed on this REST endpoint.
+
+        On the IB source the quote is that of exactly ``from_currency`` against
+        ``to_currency`` (see ``forex_snapshot``), or a ``ValueError`` is raised
+        and nothing is quoted.
         """
         if source == 'twelvedata':
             td_symbol = f'{from_currency.upper()}/{to_currency.upper()}'
@@ -5102,13 +5130,21 @@ class MMR:
                 out['timestamp'] = result.last.timestamp
             return out
         else:
-            # IB source — use snapshot on CASH contract
-            contract = self._resolve_contract(from_currency.upper(), sec_type='CASH')
+            # IB source — use snapshot on CASH contract. Resolved from the
+            # pair, with the quote currency required and the symbol compared,
+            # exactly as in forex_snapshot (BUG-95: the quote currency was
+            # dropped, so EUR/GBP was answered with EUR.USD).
+            base, quote_ccy = from_currency.upper(), to_currency.upper()
+            contract = self._resolve_contract(f'{base}{quote_ccy}', sec_type='CASH', currency=quote_ccy)
+            if contract.symbol != base or contract.currency != quote_ccy:
+                raise ValueError(
+                    f'No quote for {base}/{quote_ccy}: {base}{quote_ccy} resolved to '
+                    f'{contract.symbol}.{contract.currency} (conId {contract.conId}), which is not that pair')
             ticker_data: Ticker = consume(
                 self._rpc.rpc(return_type=Ticker).get_snapshot(contract, False)
             )
             return {
-                'pair': f'{from_currency.upper()}/{to_currency.upper()}',
+                'pair': f'{base}/{quote_ccy}',
                 'bid': ticker_data.bid,
                 'ask': ticker_data.ask,
                 'last': ticker_data.last,
