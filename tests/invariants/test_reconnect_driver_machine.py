@@ -1236,6 +1236,9 @@ def test_pinned_whatever_the_trader_knows_when_it_is_told_326_it_asks_again_as_i
 
     known = {}
 
+    def what_the_trader_knows_when_the_link_has_died(machine):
+        known['the farms it holds broken when the link has died'] = machine.world.trader.status()['ib_farms_down']
+
     def what_the_trader_knows_in_mid_outage(machine):
         status = machine.world.trader.status()
         known['the cause it gives'] = status['ib_upstream_error']
@@ -1244,6 +1247,7 @@ def test_pinned_whatever_the_trader_knows_when_it_is_told_326_it_asks_again_as_i
     state = _run(every_farm_is_reported_broken,
                  _ib_says_its_link_to_ibkr_is_lost,
                  _the_gateway_holds_the_id_until_it_lets_go,
+                 what_the_trader_knows_when_the_link_has_died,                  # nothing has answered an attempt yet
                  lambda machine: machine.time_passes(seconds=29.0),             # told 326 at 2, 6 and 14 s
                  lambda machine: machine.the_process_is_frozen(seconds=1000.0),  # asleep; awake: 326 at once
                  what_the_trader_knows_in_mid_outage,
@@ -1251,8 +1255,15 @@ def test_pinned_whatever_the_trader_knows_when_it_is_told_326_it_asks_again_as_i
                  lambda machine: machine.the_gateway_comes_back(),
                  lambda machine: machine.time_passes(seconds=61.0),
                  let_in_and_thrown_out_between_refusals)
-    assert known == {'the cause it gives': 'Connectivity between IB and TWS has been lost.',
-                     'the farms it holds broken': ['secdefil', 'usfarm', 'ushmds']}
+    # The cause is the dead link's for as long as the trader is down. The farms
+    # are the dead link's only until the gateway says anything to a new
+    # connection: a farm report belongs to the connection that made it, and
+    # what an older IB object was told is dropped at the first message from a
+    # new one (Trader._farm_epoch, since 2026-12-11). IB 326 is such a message,
+    # so the first refusal, 2 s into the outage, left the trader holding none.
+    assert known == {'the farms it holds broken when the link has died': ['secdefil', 'usfarm', 'ushmds'],
+                     'the cause it gives': 'Connectivity between IB and TWS has been lost.',
+                     'the farms it holds broken': []}
     me = ('127.0.0.1', 4002, 7, ['DU_FAKE'])
     told_in_use = ('127.0.0.1', 4002, 7, [])
     assert state.world.connections() == [me] + [told_in_use] * 7 + [me, told_in_use, me, told_in_use, told_in_use, me]
