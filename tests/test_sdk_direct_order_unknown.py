@@ -58,11 +58,12 @@ from hypothesis import strategies as st
 from ib_async import Contract, Trade
 from rich.errors import MarkupError
 
-from agent_surface_harness import (ANSWERS, NOT_AN_ANSWER, OS_SAYS, REBUILT_BY_NAME, TRADER_READS,  # noqa: F401
-                                   UNANSWERED, AccountRpc, Holding, RecordingRpc, Replied, SentOrder, Unanswered,
-                                   WordsThatAnswer, _one_call, _Wire, a_receipt_that_never_came,
-                                   broker_state_unavailable, far_side, in_words_that_answer, no_role_from_the_shell,
-                                   nothing_leaves_the_process, run_mmr, sdk_over, the_answer_to_an_intent)
+from agent_surface_harness import (ANSWERS, CANCEL_ALL_ANSWERS, NOT_AN_ANSWER, OS_SAYS,  # noqa: F401
+                                   REBUILT_BY_NAME, TRADER_READS, UNANSWERED, AccountRpc, Holding, RecordingRpc,
+                                   Replied, SentOrder, Unanswered, WordsThatAnswer, WorkingOrders, _one_call, _Wire,
+                                   a_receipt_that_never_came, broker_state_unavailable, far_side,
+                                   in_words_that_answer, no_role_from_the_shell, nothing_leaves_the_process, run_mmr,
+                                   sdk_over, the_answer_to_an_intent)
 from trader.common.reactivex import SuccessFail
 from trader.messaging import clientserver
 
@@ -1263,3 +1264,44 @@ def test_a_handler_that_returns_nothing_sends_the_reply_the_real_client_hands_on
     assert handed is None
     assert clientserver.unpack(sent[0][-1]) == {'req_id': request['req_id'], 'result': None, 'error': False}
     assert NOT_AN_ANSWER[0].of('place_order_simple', reads_as=SuccessFail[Trade]) is None
+
+
+# --------------------------------------------------------------------------- the cancel-all's answers are the service's own
+
+def test_what_a_cancel_all_is_answered_with_is_what_the_real_service_answers():
+    """CANCEL_ALL_ANSWERS is made by trader_service's own ``Trader.cancel_all`` over a
+    book of working orders: a success that carries the ids it cancelled - none,
+    two, one - and its failure, which names the orders it could not cancel. The
+    account fake's own answer, where a test gives it none, is the first of
+    them. And the book is kept: asked AGAIN, the cancel-all finds what the
+    first one left - which is how a caller that asks twice is seen to."""
+    from trader.trading.trading_runtime import Trader
+    answered = [make()() for make in CANCEL_ALL_ANSWERS.values()]
+    assert [(answer.is_success(), answer.obj, answer.error) for answer in answered] == [
+        (True, [], None), (True, [1088, 1090], None), (True, [1090], None),
+        (False, None, 'Failed to cancel: [1090]'), (False, None, 'Failed to cancel: [1088, 1090]')]
+    quiet = AccountRpc(BOOK).cancel_all()
+    assert quiet.is_success() and quiet.obj == []
+    stops = WorkingOrders(1088, 1090, in_the_way={1090})
+    first, again = stops.cancel_all(), stops.cancel_all()
+    assert (first.is_success(), first.error, again.is_success(), again.obj) == (
+        False, 'Failed to cancel: [1090]', True, [1090])
+    assert stops.working == [] and stops.asked == 2
+    source = inspect.getsource(Trader.cancel_all)                        # the two answers it has, in its own source
+    assert "SuccessFail.fail(error=f'Failed to cancel: {failed_cancels}')" in source
+    assert 'SuccessFail.success(obj=cancelled)' in source
+
+
+@pytest.mark.parametrize('answer', CANCEL_ALL_ANSWERS)
+@pytest.mark.parametrize('json_mode', [False, True], ids=['text', 'json'])
+def test_the_cancel_all_command_asks_once_whatever_the_real_service_answers(json_mode, answer):
+    """`mmr cancel-all` by itself: asked for ONCE whatever the real service answers -
+    not again because the answer named orders, and not again because it named
+    one that could not be cancelled - and the command fails exactly when the
+    service said it had."""
+    rpc = AccountRpc(BOOK, cancel_all=CANCEL_ALL_ANSWERS[answer]())
+    result = run_mmr((['--json'] if json_mode else []) + ['cancel-all'], sdk_over(rpc))
+    assert rpc.more_than_reads == ['cancel_all']
+    failed = not CANCEL_ALL_ANSWERS[answer]()().is_success()
+    assert result.returncode == (1 if failed else 0)
+    assert ('Failed to cancel: [' in result.flat) == failed
