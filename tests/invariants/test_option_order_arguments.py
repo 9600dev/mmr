@@ -78,6 +78,18 @@ tests/test_option_reply_envelope.py).
      sent whatever was ordered - at a limit as much as at market - and
      whatever the call raised; the caller sees the error itself or an
      answer that carries it, not a refusal in other words and not nothing.
+  2c. Nothing is ADDED to the answer on its way to the caller. 2a and 2b
+     say what has to be IN what the caller is told; with the server's words
+     only required to be contained in it, every refusal could be told as
+     "UNKNOWN: ...; reconcile before retrying" - the order may be at the
+     broker - and an UNKNOWN answer could end "Nothing was sent to the
+     broker." with the mark untouched, and every statement above held.
+     The words the caller is told are the server's: all of them, and no
+     others. A refusal is not told as UNKNOWN, no answer gains a sentence
+     about what was sent, and an answer the server gave no words for is
+     given none - what became of an order is the server's to say (its
+     words, its mark), not the SDK's to conclude. That holds for any words
+     at all, not only for the wordings a refusal has today.
   3. An order with no price instruction is refused before anything is asked
      or sent.
   4. When IB answers with more than one contract, nothing is ordered
@@ -257,6 +269,12 @@ def test_the_caller_is_told_what_the_server_answered(method, kind, reason, displ
         f'{"placed" if told.is_success() else "not placed"}')
     if kind != PLACED:
         assert reason in str(told.error), 'the caller is not told why, in the words the server gave'
+    # ... and in no others (2c). "Contained in" let every refusal be told as
+    # 'UNKNOWN: option order: <reason>; reconcile before retrying', and an
+    # UNKNOWN answer end '. Nothing was sent to the broker.'
+    assert (str(told.error) if told.error else '') == _words(kind, reason), (
+        f'the server said {_words(kind, reason)!r} and the caller was told {told.error!r}: words were added to '
+        f'the answer on its way, or taken from it')
     for exit_withdrawn in displaced:
         assert any(exit_withdrawn in str(line) for line in told.warnings), (
             'a working exit the server withdrew for this order is missing from what the caller is told')
@@ -401,6 +419,10 @@ def _the_caller_is_told_the_answer(method, kind, reason, displaced, quantity, pr
     words = _words(kind, reason)
     if words:
         assert words in str(told.error), f'{order}: the caller is not told why, in the words the server gave'
+    # 2c: the server's words and no others - for an answer that has none, none.
+    assert (str(told.error) if told.error else '') == words, (
+        f'{order}: the server said {words!r} and the caller was told {told.error!r} - words were added to the '
+        f'answer on its way, or taken from it')
     for exit_withdrawn in displaced:
         assert any(exit_withdrawn in str(line) for line in told.warnings), (
             f'{order}: a working exit the server withdrew for this order is missing from what the caller is told')
@@ -507,6 +529,121 @@ def test_a_failure_the_server_gives_no_reason_for_is_not_told_as_placed(right, p
     assert told is not None, 'a failure the server gave no reason for was answered with nothing at all'
     assert not told.is_success(), 'a failure the server gave no reason for was told as placed'
     assert not told.not_submitted, 'a failure the server gave no reason for was told as provably unsent'
+
+
+# --------------------------------------------------------------------------
+# Statement 2c: the server's words, and no others
+# --------------------------------------------------------------------------
+#
+# Asserted for every kind of answer, option and order in the helper the
+# properties and the sweep above run (`_the_caller_is_told_the_answer`) and
+# in the 2a property. Here: the cases it was missing for, by name, and any
+# words at all.
+
+_FILTER_REFUSAL = 'trading filter: orders in OPT are denied'
+_UNKNOWN_AS_WORDED = 'UNKNOWN: broker acknowledgement timed out; reconcile before retrying'
+# The option of the named cases: seven puts on SPY at a limit of 1.15.
+_SEVEN_PUTS = ('SPY', '2026-06-19', 520.5, 'P', 7)
+
+
+def _told_about_seven_puts(method, reply):
+    desk = OptionDesk([_row(777, 'SPY')], reply=reply)
+    told = getattr(sdk_over(desk), method)(*_SEVEN_PUTS, limit_price=1.15)
+    assert len(desk.orders) == 1                # the case: the order was handed over, and the server answered
+    return told
+
+
+# A refusal as the order RPC gives it on this path: built from the exception
+# placement raised, in the journal's words (`fail(error=str(ex), exception=ex)`).
+def _raised_in_the_journal_s_words(words):
+    return SuccessFail.fail(error=words, exception=RuntimeError(words))
+
+
+# The gate's refusal whole, as the real server words it on this path: under the
+# reason, the block `trader_exception()` appends - long, and on several lines.
+# (tests/test_option_reply_envelope.py states the same over the server itself.)
+_WITH_ITS_CALL_STACK = (
+    'REJECTED: intent simple:d142382f25f74047a6d62513e8ee0dca: risk gate rejected: position concentration too '
+    'high: 0.20% > 0.04%\n'
+    'startup_time: 2026-12-08 00:00:00\n'
+    'last_connect_time: 0001-01-01 00:00:00\n'
+    'storage_connected: True\n'
+    'ib_connected: False\n'
+    'call_stack:\n'
+    '    trader.common.exceptions.trader_exception\n'
+    '    trader.trading.executioner.place_order\n'
+    '    trader.trading.trading_runtime._place_order_simple\n')
+
+_REFUSALS = {
+    'the gate': (lambda: SuccessFail.fail(error=_GATE_REFUSAL), _GATE_REFUSAL),
+    'the filter, marked as having sent nothing': (lambda: SuccessFail.never_sent(error=_FILTER_REFUSAL),
+                                                  _FILTER_REFUSAL),
+    "the gate, in the journal's words": (lambda: _raised_in_the_journal_s_words(_AS_JOURNALED[0]), _AS_JOURNALED[0]),
+    "deferred, in the journal's words": (lambda: _raised_in_the_journal_s_words(_AS_JOURNALED[1]), _AS_JOURNALED[1]),
+    'an approved proposal is required': (lambda: SuccessFail.fail(error=_AS_JOURNALED[2]), _AS_JOURNALED[2]),
+    'the gate, with the call stack the server appends': (
+        lambda: _raised_in_the_journal_s_words(_WITH_ITS_CALL_STACK), _WITH_ITS_CALL_STACK),
+}
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@pytest.mark.parametrize('refusal', sorted(_REFUSALS))
+def test_a_refused_order_is_not_told_as_unknown(refusal, method):
+    """HARM. UNKNOWN means "the order may be at the broker: reconcile before
+    you retry". Told that of an order the server refused, the operator goes
+    looking for an order that does not exist, and the position stays as it
+    is - unhedged, or open - meanwhile; a caller that holds off a retry
+    after UNKNOWN never sends the exit again. The reproduced case: with
+    every failed reply told as 'UNKNOWN: option order: <reason>; reconcile
+    before retrying', each statement of this file held - the reason was
+    still IN what the caller was told."""
+    reply, words = _REFUSALS[refusal]
+
+    told = _told_about_seven_puts(method, reply())
+
+    assert not told.is_success()
+    assert told.error == words, (
+        f'the server refused the order - {words!r} - and the caller was told {told.error!r}')
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@pytest.mark.parametrize('displaced', [[], _DISPLACED[:1]], ids=['no exit displaced', 'a stop displaced'])
+def test_an_unknown_answer_does_not_gain_a_sentence_about_what_was_sent(displaced, method):
+    """HARM. The server could not say what became of the order. Told
+    "... Nothing was sent to the broker." after that, the operator sends it
+    again, and if the first one is working the position is twice the size
+    asked. The reproduced case: the sentence was appended to the words of
+    every failure, the mark (`not_submitted`) was left alone, and each
+    statement of this file held - the mark was right, and nobody read the
+    words to their end."""
+    reply = SuccessFail.fail(error=_UNKNOWN_AS_WORDED)
+    reply.warnings = list(displaced)
+
+    told = _told_about_seven_puts(method, reply)
+
+    assert not told.is_success() and not told.not_submitted
+    assert told.error == _UNKNOWN_AS_WORDED, (
+        f'the server answered {_UNKNOWN_AS_WORDED!r} and the caller was told {told.error!r}')
+    assert [str(line) for line in told.warnings] == displaced
+
+
+_WORDLESS = {
+    'no reason at all': lambda: SuccessFail.fail(),
+    'an empty reason': lambda: SuccessFail.fail(error=''),
+    'an exception that has no text': lambda: SuccessFail.fail(error='', exception=TimeoutError()),
+}
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@pytest.mark.parametrize('wordless', sorted(_WORDLESS))
+def test_a_failure_the_server_gave_no_words_for_is_given_none(wordless, method):
+    """The boundary of "nothing is added": nothing to add to. What became of
+    such an order is not known (statement 2b); an SDK that fills the silence
+    - "not placed; nothing was sent", or "UNKNOWN" - has decided it."""
+    told = _told_about_seven_puts(method, _WORDLESS[wordless]())
+
+    assert not told.is_success() and not told.not_submitted
+    assert not told.error, f'the server gave no words ({wordless}) and the caller was told {told.error!r}'
 
 
 # What a call whose reply never arrives can raise once the order has left:
