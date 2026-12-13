@@ -42,6 +42,21 @@ in every run: for every kind of edit and every way a load can fail in
 tests/test_runtime_authority_lifecycle.py, and end to end in
 ``TestTwoSequencesTheMachineDoesNotReliablyReach`` below. A fault that only
 this machine notices should be given its own example in the same way.
+
+Two more such faults were found by review. Both are about what is STORED for
+an instruction, and again not about a signal in flight. A disable that is
+stored only when the strategy was RUNNING: the machine notices it in 2 runs of
+8 (measured twice, --hypothesis-seed=1001..1008, each run from an empty example
+database and without shrinking) - it needs a disable given to a strategy whose
+worker has failed, and then a restart or an edit. An enable that is stored
+before its worker is known to have started: 0 runs of 8, although ``enable``
+below states the rule - it needs a disabled strategy edited into an entry only
+its child can refuse, the enable that then fails, and a restart or a sound edit
+after it. They are pinned as examples for every state a disable can find a
+strategy in and every way an enable can fail: "What is stored is the operator's
+last instruction" in tests/test_runtime_authority_lifecycle.py, and
+``TestAnEnableThatFailedIsNotCarriedOutLater`` in
+tests/test_runtime_gauntlet_enable.py.
 """
 import os
 import shutil
