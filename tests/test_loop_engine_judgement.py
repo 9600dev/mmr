@@ -887,3 +887,48 @@ def test_today_a_threshold_of_the_wrong_sign_and_a_quantity_that_is_not_held_are
     stored by ``track_position`` and the position is judged on them as given."""
     engine, _ = engine_tracking([position], {'data': [{'symbol': 'BHP', 'last': last}]})
     assert check(engine) == [alert]
+
+
+# One thing ``track_position`` stores still makes the ENGINE raise: a symbol that is not text. Not in the check -
+# that names such a position (it used to raise there too, where it joined the names) - but in the two lines that
+# print the watchlist: the hook's cycle pass and ``TradingLoop.start()`` join its keys as text. That is the
+# engine as it was before the unit, and the unit leaves it: a block that calls the hook or ``start()`` would run
+# on where it ends today (tests/test_loop_engine_exits.py, part 4, is about what that means), and the refusal
+# that would keep such a symbol off the watchlist is the owner's decision (DECISION_TRACK_POSITION).
+@pytest.mark.parametrize('symbol,found', [(265598, 'int'), (None, 'NoneType'), (('BHP',), 'tuple')],
+                         ids=['a conId', 'None', 'a tuple'])
+def test_today_a_symbol_that_is_not_text_is_stored_and_every_cycle_pass_and_start_raise_on_it(symbol, found):
+    """TODAY, and not endorsed. ``track_position(265598, "LONG", ...)`` - a conId
+    where a symbol belongs - is stored, as it always was. The position check names
+    the position at every pass (that much is the repair: the check raised where
+    it joined the names). The rest is as it was before the repair: while such a
+    symbol is tracked, every cycle that falls due is counted, uses up its preset
+    and restarts both timers - and then ends in TypeError out of the hook, before
+    the prompt is built: NO cycle prompt reaches the model, cycle after cycle. And
+    ``start_trading_loop()`` marks the loop running, registers the hook - and
+    raises the same error out of the block that called it. Untracked, the next
+    cycle is injected."""
+    loop = Loop([(symbol, 'LONG', 50.0, 350, -1.5, 2.0)], {'data': []})
+    state, error = loop.state, f'sequence item 0: expected str instance, {found} found'
+    assert list(state['tracked_positions']) == [symbol]
+
+    (message,) = loop.pass_().inject                               # a check is due: named, like any unpriced position
+    assert f'{NO_PRICE_LINE}{symbol} — ' in message
+
+    for cycle in (1, 2):                                           # a cycle is due, and the one after it
+        state['last_cycle_time'] = 0
+        with pytest.raises(TypeError) as raised:
+            loop.pass_()
+        assert str(raised.value) == error
+        assert (state['cycle'], state['preset_index']) == (cycle, cycle)
+        assert state['last_cycle_time'] == state['last_monitor_time'] == loop.clock.now
+
+    state['running'] = False
+    with pytest.raises(TypeError) as raised:
+        asyncio.run(loop.engine.start_trading_loop())
+    assert str(raised.value) == error
+    assert state['running'] is True and loop.engine.hooks == ['mmr_trading_loop']
+
+    asyncio.run(loop.engine.untrack_position(symbol))
+    (prompt,) = loop.pass_().inject                                # start() made a cycle due: now it is injected
+    assert prompt.startswith('[Trading Loop] Cycle 1 ')

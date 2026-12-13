@@ -447,6 +447,14 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
         check names it in a MONITORING DEGRADED alert instead
         (``_position_problem``).
 
+        A symbol that is not text (a conId, None) is stored as well. The
+        check names such a position like any other it has no price for -
+        but the two lines that PRINT the watchlist join its keys as text,
+        so while it is tracked every cycle pass of the hook and
+        ``TradingLoop.start()`` raise TypeError, as they always did: no
+        cycle prompt is injected, and a block that calls ``start()`` ends
+        at that call.
+
         Whether a position outside the above should be REFUSED here is
         undecided, and not an oversight: refusing means raising, and an
         exception ends the helpers block this call is written in - an order

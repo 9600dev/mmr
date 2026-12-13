@@ -77,12 +77,19 @@ DECISION_TRACK_POSITION = pytest.mark.xfail(strict=True, reason=(
     'decision needed: new, not yet numbered (review of fix unit U18, 2026-12-14) - BUG-100, the track_position '
     'half: track_position stores a position that is outside its documented domain (a side that is not LONG or '
     'SHORT, an entry or a quantity that is not above 0, a stop that is not negative, a target that is not '
-    'positive). Refusing it there means raising, and an exception ends the helpers block the call is written '
-    'in: an order statement after it in that block - a cover, a partial exit, a protective stop - is then not '
-    'sent, where today it is (tests/test_loop_engine_exits.py, part 4). The monitor itself no longer misreads '
-    'such a record: every check names it in MONITORING DEGRADED instead of guessing its side or dividing by its '
-    'entry (tests/test_loop_engine_judgement.py). Accept the refusal with that consequence, or leave the call '
-    'as it is'))
+    'positive, a symbol that is not a non-empty string). Refusing it there means raising, and an exception ends '
+    'the helpers block the call is written in: an order statement after it in that block - a cover, a partial '
+    'exit, a protective stop - is then not sent, where today it is (tests/test_loop_engine_exits.py, part 4). '
+    'The monitor itself no longer misreads such a record: every check names it in MONITORING DEGRADED instead '
+    'of guessing its side or dividing by its entry (tests/test_loop_engine_judgement.py). One such position '
+    'still makes the ENGINE raise, as it did before the unit: while a symbol that is not text (a conId, None) '
+    'is tracked, the hook\'s cycle pass and TradingLoop.start() fail where they join the watchlist\'s keys '
+    '(TypeError) - no cycle prompt is injected, and a block that calls start_trading_loop() ends at that call '
+    '(tests/test_loop_engine_judgement.py, '
+    'test_today_a_symbol_that_is_not_text_is_stored_and_every_cycle_pass_and_start_raise_on_it). That ends '
+    'with the refusal, or with a repair of those two lines - which is not this unit\'s either: a block that '
+    'calls the hook or start() would then run on where it ends today. Accept the refusal with its consequence, '
+    'or leave the call as it is'))
 
 _SETTINGS = settings(max_examples=200, deadline=None)
 
