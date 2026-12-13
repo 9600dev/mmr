@@ -1930,7 +1930,8 @@ def _given(name: str, within: ast.AST) -> list:
     in the order they are written: the value of each plain assignment - for a
     conditional expression each thing it can come to (``a if x else b`` gives a,
     then b). Whatever else binds the name - an unpacking, an assignment
-    expression, an augmented assignment, a loop, a ``with`` - is in the list as
+    expression, an augmented assignment, a loop, a ``with``, a ``match``
+    capture, an ``except ... as``, an import, a definition - is in the list as
     ``<bound otherwise, line N>``: nothing that gives the name a value is left
     out of what a test reads. (What a statement does to an object a name
     already has - an attribute set on it - is not in the list: that is for a
@@ -1940,6 +1941,12 @@ def _given(name: str, within: ast.AST) -> list:
             return comes_to(value.body) + comes_to(value.orelse)
         return [ast.unparse(value)]
 
+    def binds_it_otherwise(node):
+        if isinstance(node, ast.Name):                   # the target of anything that assigns
+            return node.id == name and isinstance(node.ctx, ast.Store) and node not in plain
+        return node is not within and name in (          # ... and what binds a name without assigning to it
+            getattr(node, 'name', None), getattr(node, 'asname', None), getattr(node, 'rest', None))
+
     given, plain = [], set()
     for node in ast.walk(within):
         if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
@@ -1947,7 +1954,7 @@ def _given(name: str, within: ast.AST) -> list:
             plain.add(node.targets[0])
             given.append((node.lineno, comes_to(node.value)))
     for node in ast.walk(within):
-        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Store) and node not in plain:
+        if binds_it_otherwise(node):
             given.append((node.lineno, [f'<bound otherwise, line {node.lineno}>']))
     return [value for _, values in sorted(given) for value in values]
 
@@ -1969,12 +1976,12 @@ def test_what_the_placement_hands_the_order_entry_when_the_link_broke_is_the_ser
     and that is what the function returns for it. ``error`` is
     ``str(result.error)`` - the verdict on the intent, ``result`` being what the
     intent wrapper answered and nothing else - and the one other statement that
-    gives ``error`` a value puts a sentence after the verdict for a close that
-    had cancelled working exits. An intent the caller did not name is named
-    ``<operation>:<32 hex digits>``. And the executioner makes its own exception
-    for a failed placement with ``trader_exception``, which - called as it is -
-    makes one of the same class, with arguments of the same kinds in the same
-    places.
+    gives ``error`` a value puts a sentence after the verdict, with a full stop
+    between them, for a close that had cancelled working exits. An intent the
+    caller did not name is named ``<operation>:<32 hex digits>``. And the
+    executioner makes its own exception for a failed placement with
+    ``trader_exception``, which - called as it is - makes one of the same
+    class, with arguments of the same kinds in the same places.
 
     ASKED. The service's own Trader, intent journal, placement chokepoint and
     order entry, run as they are over a broker link that raises under the order
@@ -2020,8 +2027,8 @@ def test_what_the_placement_hands_the_order_entry_when_the_link_broke_is_the_ser
 
     as_written = ast.parse(textwrap.dedent(inspect.getsource(Trader.place_order_simple)))
     assert _given('failure', as_written) == ['rx.throw(RuntimeError(error))']
-    words = _given('error', as_written)                  # the second puts the sentence after it: walked below
-    assert words[0] == 'str(result.error)' and len(words) == 2
+    words = [given.replace('"', "'") for given in _given('error', as_written)]      # however its quotes are written
+    assert words == ['str(result.error)', "f'{error.rstrip('.')}.{note}'"]          # ... then the sentence after it
     assert [answer.partition('(')[0] for answer in _given('result', as_written)] == ['await self._run_order_intent']
     # ... and it returns: the placement's own observable (no journal, no intent named), that, and a placed order's.
     assert _returned(as_written)[1:] == ['failure', 'observable'] and len(_returned(as_written)) == 3
