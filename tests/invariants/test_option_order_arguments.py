@@ -606,6 +606,32 @@ _REFUSALS = {
         lambda: _raised_in_the_journal_s_words(_WITH_ITS_CALL_STACK), _WITH_ITS_CALL_STACK),
 }
 
+# Three more, so that what the property below finds through its examples is
+# also found when no property runs: words that open with nothing of this
+# system's (IB's own, of an order it rejects for margin), a reason with a
+# character outside ASCII (the server's dash), and one of some 700 characters
+# (the gate's refusal with the whole call stack, as the server gives it).
+_IB_REJECTS = ('Order rejected - reason:YOUR ORDER IS NOT ACCEPTED. IN ORDER TO OBTAIN THE DESIRED POSITION YOUR '
+               'EQUITY WITH LOAN VALUE [45123.41 USD] MUST EXCEED THE INITIAL MARGIN [61234.23 USD]')
+_ACCOUNT_UNREADABLE = (
+    'REJECTED: intent simple:4489b27bee3241ce8eb62ce7ff7c4ded: NetLiquidation could not be read (or is not '
+    'positive) — refusing to open new exposure without the leverage check (fail-closed; exits are exempt)')
+_WITH_ITS_WHOLE_CALL_STACK = _WITH_ITS_CALL_STACK + (
+    '    trader.trading.trading_runtime._run_order_intent\n'
+    '    trader.trading.trading_runtime.place_order_simple\n'
+    '    trader.messaging.trader_service_api.place_order_simple\n'
+    '    asyncio.events._run\n'
+    '    asyncio.base_events._run_once\n'
+    '    asyncio.base_events.run_forever\n'
+    '    asyncio.base_events.run_until_complete\n')
+_REFUSALS.update({
+    "rejected by IB, in IB's words": (lambda: SuccessFail.fail(error=_IB_REJECTS), _IB_REJECTS),
+    'the account unreadable, as the server words it': (
+        lambda: _raised_in_the_journal_s_words(_ACCOUNT_UNREADABLE), _ACCOUNT_UNREADABLE),
+    'the gate, with the whole call stack': (
+        lambda: _raised_in_the_journal_s_words(_WITH_ITS_WHOLE_CALL_STACK), _WITH_ITS_WHOLE_CALL_STACK),
+})
+
 
 @pytest.mark.parametrize('method', sorted(SIDES))
 @pytest.mark.parametrize('refusal', sorted(_REFUSALS))
