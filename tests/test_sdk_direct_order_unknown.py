@@ -36,8 +36,26 @@ know. The lists this file began with were written by hand - four exceptions for
 buy / sell, six endings for a close, six classes for the properties - and none
 of them was the client's RPCError: an order sent a second time after one (or
 after an AttributeError, a TypeError ...) passed every test, by
-``close_position`` and by ``buy`` / ``sell`` alike. The last section holds
-``UNANSWERED`` to the client's own source, and its far side to the real server.
+``close_position`` and by ``buy`` / ``sell`` alike. The section "UNANSWERED is
+the client's own" holds it to the client's source, and its far side to the real
+server.
+
+Three more things an order's call can come back with were in no test, and a
+second attempt keyed on each passed every one of them; each has a section
+below, and at the end of the file a section that holds its vocabulary to the
+code it speaks of:
+
+* WORDS - of an answer, or of the failure a call ends in - that are not random
+  characters: the far side's own sentences for a link that broke under the
+  order around what the operating system says of the failed call, words with
+  brackets, and words that answer for themselves whatever a retry asks of them
+  ("whatever the far side's words are");
+* a reply that carries NO ANSWER: the client hands on unread whatever is not a
+  list - None, a mapping, a word ("a call that comes back with no answer").
+  What the SDK does with one today is a finding, pinned there (NEW-WP-29-3);
+* how the command RUNS: JSON or text, consent typed or given with --yes, a call
+  that is interrupted, a link the service reports down afterwards ("in whatever
+  way the command runs").
 """
 from __future__ import annotations
 
