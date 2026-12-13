@@ -929,4 +929,18 @@ pytest_add_cli_args_test_selection = [
     # their several hundred placements would be re-run for every mutant of
     # every kernel function an order touches.
     "tests/test_direct_opening_valuation.py",
+    # U21 (BUG-45, 2026-12-14): proposal_outcome.py. What the average fill
+    # price is when a fill row has no proven price - the rule for every
+    # journal and every subset of its rows that a read holds, and every shape
+    # a price column and its evidence flag can take - and events_for_proposal,
+    # which journal events are a proposal's own, as a table and as the rule
+    # written out. NOT tests/test_proposal_event_selection_readers.py: it
+    # compares what the SDK and reconcile hand to fill_outcome over a real
+    # ProposalStore and EventStore (a database opened at every step) and
+    # would be run again for every mutant of fill_outcome. Nor
+    # tests/test_exits_beside_reconcile.py and the reconcile files: their
+    # subject is trading_runtime.py and reconciliation.py, outside the
+    # mutation scope.
+    "tests/test_fill_outcome_average_rule.py",
+    "tests/test_proposal_event_selection.py",
 ]
