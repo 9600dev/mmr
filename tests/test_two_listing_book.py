@@ -638,7 +638,8 @@ class TestProtect:
         assert ASX not in [con_id for _, con_id, _ in sent], f'a stop for the flat listing: {sent}'
 
     @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_10_5)
-    @pytest.mark.parametrize('argv', ['protect BHP --stop 70 --action BUY', 'protect BHP --stop 70 --action BUY --force',
+    @pytest.mark.parametrize('argv', ['protect BHP --stop 70 --action BUY',
+                                      'protect BHP --stop 70 --action BUY --force',
                                       'protect BHP --stop 70 --action BUY --currency USD'])
     def test_a_flat_row_does_not_make_protect_say_that_there_is_no_position(self, argv, capsys):
         """Without a size the same row answers for the ticker: "BHP: no open
