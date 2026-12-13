@@ -28,9 +28,11 @@ what the repair has to hold beside it:
   order either way;
 * the constant is computed while the module is IMPORTED, from where the file is,
   and a helper file is not always where the repository keeps it. The root is
-  the repository only where the fourth directory up IS one; for a copy anywhere
-  else nothing raises, the root is what it was before the repair - three
-  directories up - and an exit asked of the copy is still the command it was.
+  the fourth directory up only where ``uv``, pointed at the third, already ran
+  the fourth one's project: the fourth IS the repository and the third is no
+  project of its own. For a copy anywhere else nothing raises, the root is what
+  it was before the repair - three directories up - and an exit asked of the
+  copy is still the command it was.
 """
 from __future__ import annotations
 
@@ -71,6 +73,16 @@ def test_the_root_is_the_checkout_the_helper_file_is_in():
     assert (root / 'trader' / 'mmr_cli.py').is_file()
     assert root / 'skills' / 'mmr-skill' / 'scripts' / 'mmr_helpers.py' == HELPERS_PATH
     assert root == REPO
+
+
+def test_the_directory_the_root_was_is_no_project_of_its_own():
+    """What makes the move of the constant safe for `uv`: `<repo>/skills`, which
+    `uv run --project` was pointed at until the repair, holds no project file, so
+    uv walked up from it to the one in the repository - the file it is pointed at
+    now. (A pyproject.toml in skills/ would be another project with another
+    environment, and the helper would keep the root it had: see the copies
+    below.)"""
+    assert not (REPO / 'skills' / 'pyproject.toml').exists()
 
 
 def test_the_root_is_where_the_file_is_not_where_it_was_reached_from(tmp_path, monkeypatch):
@@ -399,7 +411,7 @@ def test_a_cancel_an_agent_asks_for_reaches_trader_service_in_both_modes(cancel)
 # project `uv` walks up to, or the one that is active - has `trader`, its
 # helpers ran: an agent could get out of a position through such a copy.
 #
-# Two cuts of the repair took that away, and both were found by asking for a
+# Three cuts of the repair took that away, and each was found by asking for a
 # `close`:
 #
 # * `parents[3]` raises IndexError for a file with fewer than four directories
@@ -413,12 +425,26 @@ def test_a_cancel_an_agent_asks_for_reaches_trader_service_in_both_modes(cancel)
 #   run --project <above>` finds no project, and with no environment active the
 #   CLI does not start ("No module named 'trader'", measured with uv itself),
 #   where three directories up was the checkout and the CLI ran.
+# * Four directories up wherever THAT is a repository: the directory above a
+#   checkout can be a checkout too - a second one kept directly inside the
+#   first. For a copy two directories below the INNER root the root moved to the
+#   outer checkout. (Second review, through the real stack, only the inner
+#   checkout with an environment: before the repair `close` cancelled the stop
+#   and sent SELL 100 at the market; with that cut `uv run --project <outer>`
+#   set about making an environment for the outer checkout - "No module named
+#   'rich'" - and nothing was sent.)
 #
-# So the rule has two halves: the root is the fourth directory up where that IS
-# the repository - it holds the project file and the CLI - and everywhere else
-# it is what it was, three directories up, so that a copy starts the commands
-# it always started. The tests above hold the first half in this checkout;
-# these hold the second, and the line between the two.
+# So the rule is about what `uv` runs: the root is the fourth directory up only
+# where uv, pointed at the third - the command before the repair - already ran
+# the fourth one's project. That is where the fourth IS the repository (it holds
+# the project file and the CLI) and the third is no project of its own: it holds
+# no pyproject.toml. Where it does, uv used that file and looked no further
+# (measured with uv 0.13.14 on stand-in directories: whatever the file contains;
+# and a `.python-version` or `uv.toml` in the directory uv is pointed at is not
+# read when the project file is further up). Everywhere else the root is what
+# it was, three directories up. Either way a copy runs the project it always
+# ran. The tests above hold the first part in this checkout; these hold the
+# rest, and the line between them.
 
 _copies = itertools.count()
 
@@ -490,15 +516,28 @@ def test_the_shallow_copies_are_the_ones_an_index_into_the_directories_above_can
     assert len(SHALLOW) == 4
 
 
+def _a_repository_at(directory: Path) -> Path:
+    """Make ``directory`` a repository as far as a helper file can tell: it holds
+    the project file `uv` is pointed at and the CLI every helper starts."""
+    (directory / 'trader').mkdir(parents=True)
+    (directory / 'pyproject.toml').write_text('[project]\nname = "mmr"\n')
+    (directory / 'trader' / 'mmr_cli.py').write_text('')
+    return directory.resolve()
+
+
 @pytest.fixture
 def checkout(tmp_path):
-    """A directory that is a repository as far as a helper file can tell: it holds
-    the project file `uv` is pointed at and the CLI every helper starts."""
-    root = tmp_path / 'checkout'
-    (root / 'trader').mkdir(parents=True)
-    (root / 'pyproject.toml').write_text('[project]\nname = "mmr"\n')
-    (root / 'trader' / 'mmr_cli.py').write_text('')
-    return root.resolve()
+    """A checkout: a directory that is a repository as far as a helper file can
+    tell."""
+    return _a_repository_at(tmp_path / 'checkout')
+
+
+@pytest.fixture
+def inner(checkout):
+    """A second checkout kept directly inside the first, which is then the OUTER
+    one: a worktree made in the repository's own directory, a clone to try
+    something in."""
+    return _a_repository_at(checkout / 'inner')
 
 
 # Where a helper file may lie in a checkout: (its directory, the root it has),
@@ -531,6 +570,108 @@ def test_where_a_helper_file_lies_in_a_checkout_and_what_its_root_is(checkout, w
     module, _ = _a_copy_at(_in(checkout, directory + '/mmr_helpers.py'))
     assert module._MMR_ROOT == _in(checkout, root)
     assert module._UV_PREFIX == ['uv', 'run', '--project', _in(checkout, root)]
+
+
+# Where a helper file may lie in a checkout that is kept directly INSIDE another
+# one: (its directory, the root it has), both as seen from the OUTER checkout's
+# root. Before the repair each of these ran the inner checkout's project: three
+# directories up is the inner checkout, or - for the first and the last - a
+# directory in it from which uv walked up to the inner project file. For the
+# two in the middle the fourth directory up is the OUTER checkout, and it is a
+# repository.
+IN_THE_INNER_CHECKOUT = {
+    'where the inner checkout keeps it': ('inner/skills/mmr-skill/scripts', 'inner'),
+    'where it was until the skills moved, in the inner checkout': ('inner/mmr-skill/scripts', 'inner'),
+    'two directories down in the inner checkout, anywhere': ('inner/scratch/x', 'inner'),
+    'three directories down in the inner checkout, anywhere': ('inner/a/b/c', 'inner'),
+}
+
+
+@pytest.mark.parametrize('where', IN_THE_INNER_CHECKOUT)
+def test_a_helper_file_in_a_checkout_inside_a_checkout_belongs_to_the_inner_one(checkout, inner, where):
+    """The inner checkout is the root from everywhere in it that a root is taken
+    from - never the outer one, which is another tree and may have no
+    environment at all."""
+    directory, root = IN_THE_INNER_CHECKOUT[where]
+    module, _ = _a_copy_at(_in(checkout, directory + '/mmr_helpers.py'))
+    assert module._MMR_ROOT == _in(checkout, root) == str(inner)
+    assert module._UV_PREFIX == ['uv', 'run', '--project', str(inner)]
+
+
+# What the THIRD directory up holds, for a file three directories below a
+# checkout's root (`tools/agent/bin`), and the root the file then has (a name
+# that ends in `/` is a directory). With a project file of its own, `tools/` is
+# what uv ran when it was pointed there - the repository's project was never
+# reached - so the root stays `tools/`.
+THE_THIRD_DIRECTORY_UP = {
+    'nothing': ((), '.'),
+    'the CLI and no project file': (('trader/mmr_cli.py',), '.'),
+    'a directory of the project file\'s name': (('pyproject.toml/',), '.'),
+    'a project file - another project kept in the repository': (('pyproject.toml',), 'tools'),
+    'a project file and the CLI - a checkout': (('pyproject.toml', 'trader/mmr_cli.py'), 'tools'),
+}
+
+
+def _put(directory: Path, names) -> None:
+    for name in names:
+        if name.endswith('/'):
+            (directory / name).mkdir(parents=True)
+        else:
+            (directory / name).parent.mkdir(parents=True, exist_ok=True)
+            (directory / name).write_text('')
+
+
+@pytest.mark.parametrize('holds', THE_THIRD_DIRECTORY_UP)
+def test_three_directories_below_a_checkout_the_root_is_the_checkout_unless_the_third_up_is_a_project(
+        checkout, holds):
+    names, root = THE_THIRD_DIRECTORY_UP[holds]
+    (checkout / 'tools').mkdir()
+    _put(checkout / 'tools', names)
+    module, _ = _a_copy_at(checkout / 'tools' / 'agent' / 'bin' / 'mmr_helpers.py')
+    assert module._MMR_ROOT == _in(checkout, root)
+    assert module._UV_PREFIX == ['uv', 'run', '--project', _in(checkout, root)]
+
+
+def _the_project_file_uv_finds(pointed_at) -> Path | None:
+    """The project file `uv run --project <pointed_at>` uses: the nearest
+    pyproject.toml, in that directory or above it. (Measured with uv 0.13.14 on
+    stand-in directories: it stops at the first file of that name whatever is in
+    it, and a `.python-version` or `uv.toml` beside the directory it is pointed
+    at is not read when the project file is further up.)"""
+    directory = Path(pointed_at)
+    for candidate in (directory, *directory.parents):
+        if (candidate / 'pyproject.toml').is_file():
+            return candidate / 'pyproject.toml'
+    return None
+
+
+# What a directory above a helper file may hold, as far as the root and uv can
+# tell.
+_holds = st.sampled_from([(), ('pyproject.toml',), ('pyproject.toml', 'trader/mmr_cli.py'), ('trader/mmr_cli.py',)])
+
+
+@settings(max_examples=150, deadline=None)
+@given(above=st.lists(st.tuples(st.sampled_from(['a', 'b', 'skills', 'mmr-skill', 'scripts']), _holds), max_size=6),
+       top=_holds)
+def test_wherever_the_file_lies_uv_runs_the_project_it_ran_before_the_repair(tmp_path_factory, above, top):
+    """The rule, for ANY layout: a chain of directories down to the helper file,
+    each holding a project file, the CLI, both or neither. Whatever the root
+    comes out as, the project file uv finds from it is the one it found from
+    three directories up - which is where uv was pointed until the repair. So on
+    the host a copy, and the repository's own file, run the environment they
+    always ran. (Each cut of the repair that lost an exit fails this: four
+    directories up for a file two below a checkout, and the outer checkout for
+    a file two below an inner one.)"""
+    scratch = tmp_path_factory.mktemp('layout').resolve()
+    _put(scratch, top)
+    directory = scratch
+    for name, holds in above:
+        directory = directory / name
+        directory.mkdir()
+        _put(directory, holds)
+    module, _ = _a_copy_at(directory / 'mmr_helpers.py')
+    before = directory.parent.parent
+    assert _the_project_file_uv_finds(module._MMR_ROOT) == _the_project_file_uv_finds(before)
 
 
 # What the fourth directory up holds when it is NOT the repository (a name that
@@ -578,16 +719,21 @@ def test_a_directory_that_cannot_be_looked_into_is_not_known_to_be_the_repositor
     assert module._MMR_ROOT == str(checkout / 'skills')
 
 
-# The copies an exit was lost through - the shallow ones, and the one that is
-# where this file was until the skills moved - and one more of the second kind.
-LOST_THROUGH = [*SHALLOW, 'where it was until the skills moved', 'two directories down, anywhere']
+# The copies an exit was lost through - the shallow ones; the one that is where
+# this file was until the skills moved, and one more of its kind; and the same
+# two in a checkout that lies inside a checkout.
+LOST_THROUGH = [*SHALLOW, 'where it was until the skills moved', 'two directories down, anywhere',
+                'where it was until the skills moved, in the inner checkout',
+                'two directories down in the inner checkout, anywhere']
 
 
 def _place_and_root(copy: str, checkout) -> tuple:
+    """(the helper file, its root) of a copy named in COPIES, IN_A_CHECKOUT or
+    IN_THE_INNER_CHECKOUT - the last two below ``checkout``."""
     if copy in COPIES:
         place, _, root = COPIES[copy]
         return place, root
-    directory, root = IN_A_CHECKOUT[copy]
+    directory, root = {**IN_A_CHECKOUT, **IN_THE_INNER_CHECKOUT}[copy]
     return _in(checkout, directory + '/mmr_helpers.py'), _in(checkout, root)
 
 
@@ -599,11 +745,12 @@ WAYS_OUT = {**{name: ask for name, (ask, _) in EXITS.items()}, **{name: ask for 
 
 
 @pytest.mark.parametrize('copy', LOST_THROUGH)
-def test_close_asked_of_such_a_copy_is_the_command_it_was_before_the_repair(checkout, copy):
+def test_close_asked_of_such_a_copy_is_the_command_it_was_before_the_repair(checkout, inner, copy):
     """The request of record, written out: `uv run --project <three directories
     up>`, started there. That is `/` for a shallow copy - `uv` finds no project
-    and uses the environment that is active - and the checkout for a copy two
-    directories below its root."""
+    and uses the environment that is active - the checkout for a copy two
+    directories below its root, and the INNER checkout for one two below the
+    root of a checkout that lies inside a checkout."""
     place, root = _place_and_root(copy, checkout)
     assert root == str(Path(place).parent.parent.parent)
     module, fake = _a_copy_at(place, 'host')
@@ -615,7 +762,8 @@ def test_close_asked_of_such_a_copy_is_the_command_it_was_before_the_repair(chec
 
 @pytest.mark.parametrize('way_out', WAYS_OUT)
 @pytest.mark.parametrize('copy', LOST_THROUGH)
-def test_on_the_host_such_a_copy_starts_the_repositorys_command_from_three_directories_up(checkout, copy, way_out):
+def test_on_the_host_such_a_copy_starts_the_repositorys_command_from_three_directories_up(
+        checkout, inner, copy, way_out):
     """Host mode, every way out: the command is the one the repository's own file
     starts - the same words, stdin, budget and environment - with three
     directories up from the copy in the two places the root stands in: the
@@ -634,7 +782,7 @@ def test_on_the_host_such_a_copy_starts_the_repositorys_command_from_three_direc
 
 @pytest.mark.parametrize('way_out', WAYS_OUT)
 @pytest.mark.parametrize('copy', LOST_THROUGH)
-def test_in_container_mode_such_a_copy_starts_the_repositorys_docker_command(checkout, copy, way_out):
+def test_in_container_mode_such_a_copy_starts_the_repositorys_docker_command(checkout, inner, copy, way_out):
     """Container mode, every way out: the docker command line names no directory of
     the host, so it is the repository's word for word - `-w /home/trader/mmr`
     included. (Before the repair a SHALLOW copy reached the container only
@@ -658,7 +806,7 @@ def test_in_container_mode_such_a_copy_starts_the_repositorys_docker_command(che
 
 @pytest.mark.parametrize('exit_', EXITS)
 @pytest.mark.parametrize('copy', LOST_THROUGH)
-def test_an_exit_asked_of_such_a_copy_reaches_the_order_entry_in_both_modes(checkout, copy, exit_):
+def test_an_exit_asked_of_such_a_copy_reaches_the_order_entry_in_both_modes(checkout, inner, copy, exit_):
     """The exits of the table above, asked of a copy that is not where the
     repository keeps the file: the command it starts is run by the real CLI and
     the real SDK, and the one order arrives at trader_service's order entry -
@@ -674,7 +822,7 @@ def test_an_exit_asked_of_such_a_copy_reaches_the_order_entry_in_both_modes(chec
 
 @pytest.mark.parametrize('cancel', CANCELS)
 @pytest.mark.parametrize('copy', LOST_THROUGH)
-def test_a_cancel_asked_of_such_a_copy_reaches_trader_service_in_both_modes(checkout, copy, cancel):
+def test_a_cancel_asked_of_such_a_copy_reaches_trader_service_in_both_modes(checkout, inner, copy, cancel):
     ask, call = CANCELS[cancel]
     load = functools.partial(_a_copy_at, _place_and_root(copy, checkout)[0])
     (on_the_host, host_words), (in_the_container, container_words) = (

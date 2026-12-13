@@ -9,6 +9,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 
+def _three_directories_up(helper_file: str) -> Path:
+    """Three directories up from a helper file: what the root was, wherever the
+    file lay, until 2026-12-13. `.parent` cannot raise - the top of the
+    filesystem is its own parent - where `.parents[3]` does for a file with
+    fewer than four directories above it (/opt/mmr_helpers.py,
+    ~/mmr_helpers.py). This runs while the module is imported: if it raised,
+    no helper would exist at all."""
+    return Path(helper_file).resolve().parent.parent.parent
+
+
 def _repository_root(helper_file: str) -> str:
     """Where the repository is, for a helper file at ``helper_file``.
 
@@ -18,27 +28,37 @@ def _repository_root(helper_file: str) -> str:
     found pyproject.toml by walking up, but container-mode path translation and
     the child's working directory were wrong.
 
-    Four up is taken only where it IS the repository: it holds the project file
-    `uv` is pointed at and the CLI every helper starts. A copy of this file that
-    lies anywhere else keeps the root every file had until then - three
-    directories up - and with it each command it starts. Both halves were found
-    by asking such a copy to close a position:
+    Four up is taken only where `uv`, pointed at three up, already ran four
+    up's project:
 
-    * this runs while the module is imported, so nothing in it may raise.
-      `.parents[3]` does, for a file with fewer than four directories above it
-      (/opt/mmr_helpers.py, ~/mmr_helpers.py), and then no helper exists at all;
-      `.parent` of the top of the filesystem is the top again. `os.path.isfile`
+    * four up IS the repository: it holds the project file and the CLI every
+      helper starts; and
+    * three up is not a project by itself: it holds no pyproject.toml. Where it
+      does, `uv` used THAT file and went no further (measured with uv 0.13.14,
+      whatever the file contains), so pointing it at four up would run another
+      environment.
+
+    Everywhere else the root is what it was, three up - and with it the command
+    a copy of this file starts. Each part was found by asking such a copy to
+    close a position:
+
+    * nothing here may raise (see _three_directories_up). `os.path.isfile`
       answers False where `Path.is_file()` raises (a directory that may not be
       searched).
     * for a copy two directories below a checkout's root - where this file was
-      before the move, <repo>/mmr-skill/scripts/ - four directories up is the
-      directory ABOVE the checkout: `uv` finds no project there and, with no
-      environment active, no `trader`. Three up is the checkout.
+      before the move, <repo>/mmr-skill/scripts/ - four up is the directory
+      ABOVE the checkout: `uv` finds no project there and, with no environment
+      active, no `trader`. Three up is the checkout.
+    * the directory above a checkout can be a checkout too (a second checkout
+      kept directly inside the first). For that copy three up is the INNER one,
+      and so is the root: the outer one may have no environment at all, and is
+      another tree in any case.
     """
-    here = Path(helper_file).resolve()
-    three_up = here.parent.parent.parent
+    three_up = _three_directories_up(helper_file)
     four_up = three_up.parent
-    if os.path.isfile(four_up / "pyproject.toml") and os.path.isfile(four_up / "trader" / "mmr_cli.py"):
+    if (not os.path.isfile(three_up / "pyproject.toml")
+            and os.path.isfile(four_up / "pyproject.toml")
+            and os.path.isfile(four_up / "trader" / "mmr_cli.py")):
         return str(four_up)
     return str(three_up)
 
