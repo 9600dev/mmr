@@ -35,6 +35,7 @@ import pytest
 from command_harness import (ACCOUNT, AMD, AMD_CALL, BHP_ADR, BHP_ASX, SHOP, TOYOTA, Desk, Holding, Listing,
                              catalogue, no_role_and_no_key, run_cli, sdk_over)
 from command_harness import a_wide_screen, rows_on_the_screen
+from command_harness import LISTINGS
 from command_harness import names_the_number as _names_the_number
 from trader.common.reactivex import SuccessFail
 
@@ -78,6 +79,26 @@ def _held(listing, position, day):
     unrealized = (price - cost) * position * float(listing.multiplier or 1)
     return Holding(listing, position, price, daily_pnl=day, avg_cost=cost, unrealized_pnl=unrealized,
                    realized_pnl=realized)
+
+
+# Twenty stocks, for a book with more rows than pandas' default sort keeps in their order: it is stable up to
+# sixteen rows and not beyond. Fifteen in US dollars and five in Canadian; the tickers are not in the order
+# of the conIds.
+_TWENTY = tuple(Listing(910003 + 37 * n, f'T{(n * 7) % 20:02d}', 'SMART', 'TSE' if n % 4 == 3 else 'NYSE',
+                        'CAD' if n % 4 == 3 else 'USD') for n in range(20))
+
+
+def _twenty_positions(day):
+    """A book of twenty positions, long and short, reported in the order of
+    ``_TWENTY``; ``day(n)`` is the day's P&L of the n-th. Size, price, cost,
+    value, return, unrealized and realized P&L are each position's own."""
+    holdings = []
+    for n, listing in enumerate(_TWENTY):
+        position = (n % 4 + 2) * 15 * (-1 if n % 3 == 1 else 1)
+        price, cost = 12.5 + 3.25 * ((n * 11) % 20), 9.75 + 2.5 * ((n * 13) % 20)
+        holdings.append(Holding(listing, position, price, daily_pnl=day(n), avg_cost=cost,
+                                unrealized_pnl=(price - cost) * position, realized_pnl=4.0 * ((n * 3) % 20) - 30.0))
+    return Desk(holdings=holdings, listings=LISTINGS + _TWENTY)
 
 
 # Found while the two open items of the third review were closed (2026-12-13). None is in the register;
@@ -743,16 +764,22 @@ class TestCloseSendsTheReducingOrder:
     def test_today_rows_a_sort_key_does_not_tell_apart_are_shown_as_they_were_reported(
             self, book, reported, table, capsys):
         """What makes those books a test: the order the two tables give such
-        rows TODAY. The `portfolio` table: best day first, a P&L that is not
-        known last, and rows with the same P&L (or with none) in the order
-        trader_service reported them. The `positions` table: by currency,
-        rows of one currency as reported. So a book reported SHOP, AMD, the
-        call with one P&L is shown in that order - not the order of the
-        tickers, of the conIds or of the sizes - and in another order when
-        IB reports it in another. No document says so and no rule depends
-        on it (the rule is the test above, whatever the order is): recorded,
-        and pinned as it stands, so that a table that comes to order such
-        rows its own way is a change made on purpose."""
+        rows TODAY, in a book of this size. The `portfolio` table: best day
+        first, a P&L that is not known last, and rows with the same P&L (or
+        with none) in the order trader_service reported them. The
+        `positions` table: by currency, rows of one currency as reported.
+        So a book reported SHOP, AMD, the call with one P&L is shown in that
+        order - not the order of the tickers, of the conIds or of the sizes
+        - and in another order when IB reports it in another. No document
+        says so and no rule depends on it (the rule is the test above,
+        whatever the order is): recorded, and pinned as it stands, so that a
+        table that comes to order such rows its own way is a change made on
+        purpose.
+
+        "As reported" is a property of pandas' default sort on few rows: it
+        holds up to sixteen. A bigger book's rows with one P&L are shown in
+        an order of the sort's own, which is not pinned (it is the
+        machine's) - the book of twenty below."""
         holdings = self.THE_SORT_KEY_DOES_NOT_DECIDE[book]()
         holdings = [holdings[at] for at in reported]
         if table == 'positions':
@@ -825,6 +852,48 @@ class TestCloseSendsTheReducingOrder:
             assert (order.con_id, order['quantity']) == (row['conId'], abs(row['position'])), f'close {number}'
             assert order['action'] == ('SELL' if row['position'] > 0 else 'BUY')
 
+    # The day's P&L of the n-th of twenty positions, where it tells little.
+    TWENTY_SHARE_THE_SORT_KEY = {
+        'one P&L for all twenty': lambda n: 0.0,
+        'two figures, ten positions each': lambda n: 4.0 if n % 2 else -2.5,
+        'known for every other one': lambda n: NAN if n % 2 else 0.0,
+        'none known yet': lambda n: NAN,
+    }
+
+    @pytest.mark.parametrize('table', ['portfolio --table', 'positions'])
+    @pytest.mark.parametrize('day', sorted(TWENTY_SHARE_THE_SORT_KEY))
+    def test_a_row_number_is_the_row_shown_in_a_book_of_twenty_whose_rows_share_the_sort_key(
+            self, day, table, capsys):
+        """The books above have three rows, and three rows hide one more way
+        for the table and the row map to part. pandas' default sort keeps
+        rows it cannot tell apart in their order only up to sixteen of them.
+        Twenty positions with one P&L are SHOWN in an order of the sort's
+        own (where this was written: the first two as reported, the next
+        seventeen backwards, the twentieth last) - which a row map ranked by
+        another sort of the same rows, a stable one say, does not come to,
+        although for any book of sixteen it does.
+
+        Every number closes the row it is beside, whatever that order is on
+        the machine this runs on. Twenty rows are also the first to have
+        numbers of two digits."""
+        def desk():
+            return _twenty_positions(self.TWENTY_SHARE_THE_SORT_KEY[day])
+
+        mmr, _ = sdk_over(desk())
+        run_cli(mmr, table.split(), interactive=True)
+        shown = {row['#']: row for row in json.loads(capsys.readouterr().out)['data']}
+        assert sorted(shown) == list(range(1, 21))
+        assert sorted(row['conId'] for row in shown.values()) == sorted(listing.con_id for listing in _TWENTY)
+
+        for number, row in shown.items():
+            mmr, rpc = sdk_over(desk())
+            run_cli(mmr, table.split(), interactive=True)
+            run_cli(mmr, ['close', str(number), '--yes'], interactive=True)
+            order = _order(rpc)
+            assert (order.con_id, order['quantity']) == (row['conId'], abs(row['position'])), (
+                f'close {number} after `{table}`')
+            assert order['action'] == ('SELL' if row['position'] > 0 else 'BUY')
+
     @pytest.mark.parametrize('table', ['portfolio --table', 'positions'])
     def test_the_number_typed_is_the_number_on_the_screen(self, table, capsys):
         """The same, read as a person at the REPL reads it: off the table as it
@@ -885,6 +954,29 @@ class TestCloseSendsTheReducingOrder:
             drawn = rows_on_the_screen(capsys.readouterr().out)
             assert [row['#'] for row in drawn] == ['1', '2', '3']
             assert sorted(int(row['conId']) for row in drawn) == sorted(h.listing.con_id for h in desk().holdings)
+
+            for row in drawn:
+                mmr, rpc = sdk_over(desk())
+                run_cli(mmr, table.split(), json_mode=False, interactive=True)
+                run_cli(mmr, ['close', row['#'], '--yes'], json_mode=False, interactive=True)
+                order = _order(rpc)
+                assert order.con_id == int(row['conId']), f'close {row["#"]} after `{table}`'
+                assert order['action'] == ('BUY' if row['position'].startswith('-') else 'SELL')
+
+    @pytest.mark.parametrize('table', ['portfolio --table', 'positions'])
+    @pytest.mark.parametrize('day', ['one P&L for all twenty', 'two figures, ten positions each'])
+    def test_the_number_typed_is_the_number_on_the_screen_in_a_book_of_twenty(self, day, table, capsys):
+        """The twenty positions, read off the table as it is drawn - which,
+        being taller than the screen, is drawn through the pager."""
+        def desk():
+            return _twenty_positions(self.TWENTY_SHARE_THE_SORT_KEY[day])
+
+        with a_wide_screen():
+            mmr, _ = sdk_over(desk())
+            run_cli(mmr, table.split(), json_mode=False, interactive=True)
+            drawn = rows_on_the_screen(capsys.readouterr().out)
+            assert [row['#'] for row in drawn] == [str(number) for number in range(1, 21)]
+            assert sorted(int(row['conId']) for row in drawn) == sorted(listing.con_id for listing in _TWENTY)
 
             for row in drawn:
                 mmr, rpc = sdk_over(desk())
