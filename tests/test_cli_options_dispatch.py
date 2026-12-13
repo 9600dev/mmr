@@ -687,6 +687,43 @@ def test_without_json_whatever_the_server_s_words_the_text_is_the_failure_line_a
     assert mmr_cli._exit_code == 1
 
 
+# The orders and the words of the properties' examples, as tests of their own: what no table types is
+# also checked when no property runs. A size of five hundred, a strike of fifty cents at a limit of 250,
+# half a contract; a reason of 528 characters, words that open with PARTIAL and hold a dash and an
+# arrow, DEFERRED, IB's own.
+_A_LONG_REASON = _JOURNAL_REJECTED + ': ' + 'the order would take the position above its cap; ' * 9
+OFF_THE_TABLES = {
+    'five hundred calls, a long reason': (_FIVE_HUNDRED_CALLS, _A_LONG_REASON),
+    'a call struck at fifty cents, PARTIAL': (_A_CALL_DEEP_IN_THE_MONEY, _OPENS_WITH_PARTIAL),
+    'half a put at market, DEFERRED': (_HALF_A_PUT, _DEFERRED),
+    "seven puts, IB's words": (_SEVEN_PUTS, _IB_REJECTS),
+}
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('as_json', [True, False], ids=['under --json', 'without --json'])
+@pytest.mark.parametrize('named', list(OFF_THE_TABLES))
+def test_an_order_and_words_that_are_on_no_table_are_printed_as_the_server_gave_them(named, as_json, side, action):
+    """In both views: the one document, or the failure line and the server's words - and nothing on
+    the other stream."""
+    order, said_by_the_server = OFF_THE_TABLES[named]
+    words, line = _as_typed(order)
+    desk = OptionDesk(_answered_by_ib(order['typed']), reply=SuccessFail.fail(error=said_by_the_server))
+
+    out, err = _typed_and_said(sdk_over(desk), 'options', side, *words, as_json=as_json)
+
+    _handed_over(desk, action, order)
+    if as_json:
+        assert _documents(out) == [_failure_document(action, line, said_by_the_server)], (
+            f'{side} {" ".join(words)}: the server said {said_by_the_server!r} and the command printed {out!r}')
+    else:
+        assert _one_line(out) == _failure_text(action, line, said_by_the_server), (
+            f'{side} {" ".join(words)}: the server said {said_by_the_server!r} and the operator reads '
+            f'{_one_line(out)!r}')
+    assert err == ''
+    assert mmr_cli._exit_code == 1
+
+
 @pytest.mark.xfail(strict=True, reason=(
     "NEW-WP-29-1 (registered as BUG-141), here for `options buy|sell`, which print through the same function: "
     "without --json the server's words go to the console as markup - words in [lower-case brackets] are dropped "
