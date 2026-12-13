@@ -23,12 +23,14 @@ can check - each has its class below:
    long. The pass never does.
 3. The last instruction wins: a later enable takes the disable's place, a later
    disable that is saved settles it, an enable that was REFUSED changes
-   nothing. On two threads, which is how the service runs them, the pass
-   decides what to write, writes it and takes the name off its list under the
-   lock that enable, disable and load hold, so an instruction comes either
-   before the pass or after it. An ENABLE that could not be saved is NOT
-   written again - it would come back RUNNING after a restart, which is more
-   than a restart gives it today, and the answer is about a disable.
+   nothing. Per strategy: what waits for one strategy is settled, forgotten
+   and restored by nothing that happens to another. On two threads, which is
+   how the service runs them, the pass decides what to write, writes it and
+   takes the name off its list under the lock that enable, disable and load
+   hold, so an instruction comes either before the pass or after it. An ENABLE
+   that could not be saved is NOT written again - it would come back RUNNING
+   after a restart, which is more than a restart gives it today, and the
+   answer is about a disable.
 4. Until it lands, the unsaved disable is also what a reload of the strategy's
    entry or source restores: DISABLED, whatever the store says or cannot say.
 5. It lives in memory. A restart of the service before it could be saved
@@ -879,6 +881,103 @@ class TestTheLastInstructionWins:
         assert _stored(stack.database) is False
         stack.start()
         assert stack.runtime.get_strategy('alpha').state == DISABLED
+
+
+class TestWhatWaitsForOneStrategyIsNothingToAnother:
+    """"Last instruction PER STRATEGY wins". A name is put on the list of
+    disables that wait in one place - a disable whose write fails - and it is
+    taken off that list, or the list is asked about it, in four: an enable, a
+    disable that is saved, the pass's own write that lands, and the load. Each
+    has its case with a second strategy beside it: here, and for an enable
+    ``test_each_strategy_is_remembered_and_saved_by_itself`` above. What happens
+    to one strategy settles, forgets and restores nothing of another."""
+
+    def test_a_disable_of_another_strategy_that_is_saved_leaves_this_one_waiting(
+            self, stack, monkeypatch, elsewhere, caplog):
+        """What an operator does who disables two strategies around a store
+        outage: the first write fails, the second - a moment later - succeeds.
+        The second settles its own strategy. Had it settled the first as well,
+        no pass would write it, and a restart would load alpha RUNNING."""
+        _armed_and_running(stack, 'alpha')
+        _armed_and_running(stack, 'beta')
+        _disable_that_is_not_saved(stack, 'get_instance raises', monkeypatch, elsewhere, 'alpha')
+
+        assert stack.runtime.disable_strategy('beta') == DISABLED        # the store works again: saved
+        assert _unsaved(stack.runtime) == ['alpha'], "beta's saved disable settled alpha's unsaved one"
+        assert (_stored(stack.database, 'alpha'), _stored(stack.database, 'beta')) == (True, False)
+
+        with caplog.at_level(logging.WARNING):
+            stack.runtime._reconcile_sync()
+
+        assert _landed(caplog) == [(logging.WARNING, LANDED.format('alpha'))]
+        assert _stored(stack.database, 'alpha') is False and _unsaved(stack.runtime) == []
+        stack.start()
+        assert stack.runtime.get_strategy('beta').state == DISABLED
+        _cannot_open(stack, 'alpha')
+
+    @pytest.mark.parametrize('lands, does_not', [('alpha', 'beta'), ('beta', 'alpha')])
+    def test_a_pass_that_saves_one_and_cannot_save_the_other_leaves_the_other_waiting(
+            self, stack, monkeypatch, elsewhere, caplog, lands, does_not):
+        """Two disables wait; between the pass's two writes another process
+        takes the database (a backup starting), or lets go of it. The one that
+        landed is settled and said; the other is tried, still waits, and lands
+        in the next pass - whichever of the two the pass wrote first."""
+        for name in ('alpha', 'beta'):
+            _armed_and_running(stack, name)
+        for name in ('alpha', 'beta'):
+            _disable_that_is_not_saved(stack, 'get_instance raises', monkeypatch, elsewhere, name)
+        write, tried = stack.runtime._persist_enabled, []
+
+        def held_for_one_of_them(name, enabled, *args, **kwargs):
+            tried.append(name)
+            if name == does_not:
+                raise duckdb.IOException(HELD_BY_ANOTHER_PROCESS)
+            return write(name, enabled, *args, **kwargs)
+
+        with caplog.at_level(logging.WARNING):
+            with monkeypatch.context() as patched:
+                patched.setattr(stack.runtime, '_persist_enabled', held_for_one_of_them)
+                stack.runtime._reconcile_sync()
+
+            assert sorted(tried) == ['alpha', 'beta'], 'one attempt for each of them, whatever became of the other'
+            assert _unsaved(stack.runtime) == [does_not], 'the disable that did not land is no longer waiting'
+            assert (_stored(stack.database, lands), _stored(stack.database, does_not)) == (False, True)
+            assert _landed(caplog) == [(logging.WARNING, LANDED.format(lands))]
+
+            stack.runtime._reconcile_sync()
+
+        assert _stored(stack.database, does_not) is False and _unsaved(stack.runtime) == []
+        assert _landed(caplog) == [(logging.WARNING, LANDED.format(lands)), (logging.WARNING, LANDED.format(does_not))]
+        stack.start()
+        assert [stack.runtime.get_strategy(name).state for name in ('alpha', 'beta')] == [DISABLED, DISABLED]
+
+    @pytest.mark.parametrize('the_store', ['is back', 'stays away'])
+    def test_another_strategy_that_is_edited_while_this_one_waits_comes_back_running(
+            self, stack, store, monkeypatch, elsewhere, the_store):
+        """The unsaved disable decides the load of ITS strategy. beta runs and
+        is stored as enabled; its entry is edited while alpha's disable waits.
+        beta's replacement runs, may open and is handed bars - by the store's
+        word when the store can be read, by the state of the deployment it
+        replaces when it cannot. Its own SELL signals come from those bars."""
+        _armed_and_running(stack, 'alpha')
+        beta = _armed_and_running(stack, 'beta')
+        _disable_that_is_not_saved(stack, 'get_instance raises', monkeypatch, elsewhere, 'alpha')
+        if the_store == 'stays away':
+            store.down = 'refused'
+
+        stack.entries['beta'] = stack.entry('beta', threshold=6)
+        stack.apply()
+
+        current = stack.runtime.get_strategy('beta')
+        assert current is not beta, "beta's entry did change"
+        assert current.state == RUNNING and stack.authorized('beta', current.ctx.deployment_generation), (
+            "alpha's unsaved disable was restored for beta")
+        assert stack.worker('beta') is not None and not stack.worker('beta').stopped
+        stack.bar(2222)
+        stack.bar(2222)
+        assert [item.worker.name for item in stack.in_flight()] == ['beta'], 'a bar is with the code of beta alone'
+        assert stack.runtime.get_strategy('alpha').state == DISABLED
+        assert _unsaved(stack.runtime) == ([] if the_store == 'is back' else ['alpha'])
 
 
 class _Watched:
