@@ -90,6 +90,14 @@ tests/test_option_reply_envelope.py).
      given none - what became of an order is the server's to say (its
      words, its mark), not the SDK's to conclude. That holds for any words
      at all, not only for the wordings a refusal has today.
+     The same of what else the answer carries: the working exits listed
+     as displaced are the server's lines and no others (they are printed
+     to the operator as "replaced"), and an exception in the answer is the
+     one the server's answer carried - a refusal does not come back
+     holding a timeout nobody raised.
+     NOT stated: what an answer may carry OUTSIDE these fields - the typed
+     path adds `notes` to a market order that IB holds for the open, and
+     the fix of BUG-73 adds the intent id the order was sent under.
   3. An order with no price instruction is refused before anything is asked
      or sent.
   4. When IB answers with more than one contract, nothing is ordered
@@ -426,9 +434,16 @@ def _the_caller_is_told_the_answer(method, kind, reason, displaced, quantity, pr
     for exit_withdrawn in displaced:
         assert any(exit_withdrawn in str(line) for line in told.warnings), (
             f'{order}: a working exit the server withdrew for this order is missing from what the caller is told')
+    assert sorted(str(line) for line in (told.warnings or [])) == sorted(displaced), (
+        f'{order}: the server listed {displaced!r} as displaced and the caller is told {told.warnings!r} - a line '
+        f'the server did not write is among the exits the operator reads as replaced')
     assert bool(told.not_submitted) is (kind == REFUSED_NOTHING_SENT), (
         f'{order}: the server answered {kind!r} and the caller was told '
         f'{"that nothing was sent" if told.not_submitted else "nothing of whether anything was sent"}')
+    carried = {RAISED: (raised_as, reason), RAISED_MUTE: (raised_as, '')}.get(kind)
+    assert told.exception is None or (type(told.exception), str(told.exception)) == carried, (
+        f'{order}: the server answered {kind!r} and the caller is handed {told.exception!r}, an exception that '
+        f'answer did not carry')
     if kind == PLACED:
         assert getattr(getattr(told.obj, 'order', None), 'orderId', None) == order_id, (
             f'{order}: the order the server placed (id {order_id}) is not in what the caller is told')
