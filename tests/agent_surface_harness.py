@@ -99,6 +99,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import datetime as dt
 import errno
 import hashlib
 import importlib.util
@@ -127,6 +128,7 @@ import zmq
 
 import trader.mmr_cli as cli
 from trader import container as container_module
+from trader.common.exceptions import TraderException
 from trader.common.reactivex import SuccessFail
 from trader.messaging import clientserver
 from trader.sdk import MMR
@@ -1194,16 +1196,17 @@ class _HeldByAnotherCall:
         pass
 
 
-def _one_call(wire: Optional[_Wire], method: str, reads_as: Any = None, busy: bool = False):
+def _one_call(wire: Optional[_Wire], method: str, reads_as: Any = None, busy: bool = False, **arguments):
     """ONE call of ``method`` through the real client - ``RPCClient.rpc()`` and
     ``_SyncMethodCall.__call__``, as they are - over ``wire`` (None: there is no
-    socket). Returns what the client returns and raises what it raises."""
+    socket), with ``arguments`` if the far side is to be handed any. Returns
+    what the client returns and raises what it raises."""
     client = clientserver.RPCClient.__new__(clientserver.RPCClient)          # no ZeroMQ context, no address
     client.timeout, client.error_table = 30, None
     client.socket, client.is_setup = wire, wire is not None
     client._lock = _HeldByAnotherCall() if busy else threading.Lock()
     client._reset_socket = lambda: None                  # the real one opens a new socket and connects it
-    return getattr(client.rpc(return_type=reads_as), method)()
+    return getattr(client.rpc(return_type=reads_as), method)(**arguments)
 
 
 @dataclass(frozen=True)
@@ -1244,6 +1247,20 @@ def far_side(exc_type: str, *exc_args, how: Optional[str] = None) -> Unanswered:
         return [clientserver.pack({'req_id': request['req_id'], 'error': True, 'exc_type': exc_type,
                                    'exc_args': exc_args})]
     return Unanswered(how or f'the far side failed: {exc_type}', lambda: _Wire(reply=reply))
+
+
+def raised_on_the_far_side(failure: Exception, how: Optional[str] = None) -> Unanswered:
+    """trader_service's handler raised ``failure`` ITSELF: the reply carries what the
+    real server puts into it for that exception - the name of its class and its
+    arguments. (``far_side`` takes a name and arguments somebody chose; this
+    takes them from an exception, as the server does.)
+
+    It matters which CLASS was raised. What a socket really raises is not
+    ``OSError`` but a class of its own - BrokenPipeError, ConnectionResetError,
+    BlockingIOError - and the client knows few of those by name: the caller is
+    handed the client's RPCError, whose sentence has the errno alone and whose
+    kept arguments (``exc_args``) have what the operating system said."""
+    return far_side(type(failure).__name__, *failure.args, how=how)
 
 
 # --------------------------------------------------------------------------- the far side's own words
@@ -1297,6 +1314,34 @@ def broker_state_unavailable(why: str) -> str:
     """trader_service's sentence for a placement it put off because it could not
     read the broker's state (trader/trading/trading_runtime.py)."""
     return f'DEFERRED: complete broker state unavailable: {why}'
+
+
+def the_os_error(name: str) -> OSError:
+    """The exception the operating system's failure ``name`` (an errno's name) is
+    raised as: for many of them a class of its own - BrokenPipeError,
+    ConnectionResetError, BlockingIOError, InterruptedError ..."""
+    return OSError(getattr(errno, name), os.strerror(getattr(errno, name)))
+
+
+def the_link_broke_under_the_order(why, intent: str = 'simple:9c41f0b27a8e4d53b1f6c20e7d3a85f4') -> RuntimeError:
+    """What trader_service's placement ENDS IN when the broker link raised ``why``
+    under an order it had begun to submit: its sentence for a receipt that never
+    came, inside its verdict on the intent - raised, as its order entry is
+    handed it (trader/trading/trading_runtime.py: ``Trader.place_order_simple``).
+    The intent is one the service names itself, as it does for a close."""
+    return RuntimeError(the_answer_to_an_intent(a_receipt_that_never_came(str(why)), intent=intent))
+
+
+def the_services_own_exception(inner: Exception, message: str = 'place_order()') -> TraderException:
+    """trader_service's OWN exception around a failure of the broker link: what its
+    ``trader_exception`` makes of ``inner`` (trader/common/exceptions.py) - the
+    message, what the service knew of its storage and of its link, when it
+    started and last connected, the failure itself and where it happened."""
+    return TraderException(message, True, False, dt.datetime(2026, 12, 9, 9, 30, 4),
+                           dt.datetime(2026, 12, 9, 13, 5, 41), inner,
+                           ['trader.common.exceptions.trader_exception',
+                            'trader.trading.executioner.trader_exception_helper',
+                            'trader.trading.executioner.place_order'])
 
 
 class WordsThatAnswer(str):
@@ -1457,6 +1502,24 @@ UNANSWERED = (
              how='the far side failed: the broker link broke under the order (a reset connection), in its own words'),
     far_side('IOException', f'IO Error: Could not set lock on file mmr.duckdb: {os.strerror(errno.EAGAIN)}; try again',
              how='the far side failed: its store was busy (temporarily unavailable; try again)'),
+    # ... and as the real SERVER sends what its handler raised: the name of the exception's own class and its
+    # arguments. A socket does not raise OSError but a class of its own, the service has classes of its own, and
+    # so has zmq: the client knows none of these by name, and what the SDK is handed is the client's RPCError -
+    # its sentence has no more than the first argument (an errno; 'place_order()'; nothing) and what the far
+    # side said is in the name and the arguments it KEPT. A second attempt keyed on those - 'Broken pipe' in the
+    # kept arguments, 'Again' for the kept name - is the same duplicate, and passed every test while every
+    # RPCError here had been made of one sentence under a name from a list.
+    raised_on_the_far_side(the_os_error('EPIPE'),
+                           how='the far side failed: a broken pipe, raised as the class it is (BrokenPipeError)'),
+    raised_on_the_far_side(the_os_error('ECONNRESET'),
+                           how='the far side failed: a reset connection, raised as the class it is'),
+    raised_on_the_far_side(the_os_error('EAGAIN'),
+                           how='the far side failed: try again, raised as the class it is (BlockingIOError)'),
+    raised_on_the_far_side(zmq.Again(), how="the far side failed: zmq's own class for try again, which says nothing"),
+    raised_on_the_far_side(the_services_own_exception(the_os_error('EPIPE')),
+                           how="the far side failed: the service's own exception around a broken pipe"),
+    far_side('TraderConnectionException', a_receipt_that_never_came(OS_SAYS['ECONNRESET']),
+             how="the far side failed: its sentence for a reset connection, under its own class's name"),
 )
 
 
@@ -1539,6 +1602,41 @@ def _replaced_a_working_exit() -> SuccessFail:
     return placed
 
 
+def as_the_order_entry_answers(raised: Exception, intent: str = '') -> SuccessFail:
+    """What the client hands the SDK when trader_service's ORDER ENTRY was handed
+    ``raised`` by the placement: the answer its handler builds for a placement
+    that failed - the words in ``error`` AND the exception itself in
+    ``exception`` - with the intent it stamps on every answer ('' for an order
+    that named none, as a close does), through the real encoding of a reply and
+    the real client's reading of it. So a builtin exception arrives as itself,
+    and any other as a RuntimeError that says its class and its words (what
+    ``SuccessFail`` makes of it for the wire).
+
+    The far side's words for a link that broke under an order are therefore in
+    an answer TWICE. The answers this harness had carried them in ``error``
+    alone - and a ``close_position``, and a liquidation, that sent the close
+    again when the EXCEPTION of the answer said 'Broken pipe', or was of a
+    class that means "the link broke", passed every test.
+    tests/test_sdk_direct_order_unknown.py holds this to the service's own
+    order entry, run as it is."""
+    answer = SuccessFail.fail(error=str(raised), exception=raised)
+    answer.client_intent_id = intent
+    return Replied('the order entry was handed a failure', answer).of('place_order_simple')
+
+
+# What the order entry is handed when the broker link broke under the order, for
+# the operating system's failure ``name``: the service's verdict on the intent
+# around its sentence for a receipt that never came (a journaled service: every
+# service that runs); the operating system's error itself; and the service's
+# own exception around it (the executioner's, for a failure before the
+# submission had begun).
+THE_LINK_BROKE = {
+    "the service's verdict on the intent": lambda name: the_link_broke_under_the_order(OS_SAYS[name]),
+    "the operating system's error itself": the_os_error,
+    "the service's own exception around it": lambda name: the_services_own_exception(the_os_error(name)),
+}
+
+
 # The KINDS of answer trader_service has for an order it was handed, each made
 # anew when it is asked for. "The order is sent once, whatever came back" is
 # stated over these for every command that sends one - `buy` / `sell`, `close`,
@@ -1559,6 +1657,15 @@ def _replaced_a_working_exit() -> SuccessFail:
 # test while no answer had them. The words have a bracket in them, which the
 # console prints as it is ("[Errno 54]"): words it reads as MARKUP are not in
 # this table, because a test that walks it reads what the command printed.
+#
+# And three are those failures as the order entry really ANSWERS them
+# (:func:`as_the_order_entry_answers`): the words in ``error`` and the exception
+# itself beside them - its own verdict on the intent, the operating system's
+# error as it is (a class of its own: ConnectionResetError), and a failure of a
+# class the wire does not carry (zmq's ``Again``, which arrives as a
+# RuntimeError that says its name). A second attempt keyed on what the answer's
+# EXCEPTION says, or is, passed every test while no answer but one carried any -
+# and that one said 'the order journal could not be written'.
 ANSWERS = {
     'placed': lambda: SuccessFail.success(),
     'refused, nothing sent': lambda: SuccessFail.never_sent(error='refused: position concentration 14.2% exceeds 10%'),
@@ -1576,6 +1683,12 @@ ANSWERS = {
         error=the_answer_to_an_intent(a_receipt_that_never_came(OS_SAYS['EPIPE']))),
     'put off: the broker state was temporarily unavailable': lambda: SuccessFail.never_sent(
         error=broker_state_unavailable(OS_SAYS['EAGAIN'])),
+    'unknown, as the order entry answers it: a pipe to the broker broke': lambda: as_the_order_entry_answers(
+        the_link_broke_under_the_order(OS_SAYS['EPIPE'])),
+    'failed, as the order entry answers it: the reset connection itself': lambda: as_the_order_entry_answers(
+        the_os_error('ECONNRESET')),
+    'failed, as the order entry answers it: try again, in a class the wire does not carry': (
+        lambda: as_the_order_entry_answers(zmq.Again())),
 }
 
 
