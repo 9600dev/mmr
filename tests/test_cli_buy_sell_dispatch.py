@@ -68,6 +68,9 @@ NEW_WP_10_2 = ('NEW-WP-10-2: every read of the portfolio or of the positions ren
 NEW_WP_10_3 = ('NEW-WP-10-3: the row map keeps a row\'s TICKER, not its conId, so `close N` of a `positions` '
                'row whose ticker a second position shares closes that second position when the portfolio '
                'summary lists it alone')
+NEW_WP_10_4 = ('NEW-WP-10-4: `mmr close AMD --conid <a conId that is not held>` answers "AMD: no open '
+               'position — nothing to close" although AMD is open: the refusal names the ticker typed beside '
+               'the conId, not the conId that found nothing')
 
 
 # --------------------------------------------------------------------------- buy / sell
@@ -317,6 +320,35 @@ class TestCloseSendsTheReducingOrder:
             run_cli(mmr, argv.split())
             order = _order(rpc)
             assert (order['action'], order['quantity'], order.con_id) == expected
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_10_4)
+    @pytest.mark.parametrize('argv', ['close AMD --conid 4392 --yes', 'close AMD --conid 4036812 --yes',
+                                      'close SHOP --conid 27270915 --quantity 4 --yes'])
+    def test_the_refusal_names_the_conid_that_found_nothing(self, argv, capsys):
+        """What the refusal SAYS. Today: "AMD: no open position — nothing to
+        close" - of a ticker that is an open position of 11 shares (in the
+        third case, of the SHOP short), and without the number that found
+        nothing. An operator, or the loop that reads `--json`, is told that
+        AMD is flat. The refusal must name the conId: that is what was looked
+        up and what is not held."""
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, argv.split())
+
+        assert rpc.changes() == []
+        message = json.loads(capsys.readouterr().out)['message']
+        # the refusal for a name that found no position (not an order that failed further on), about the conId
+        assert 'nothing to close' in message and argv.split()[3] in message, message
+
+    @pytest.mark.parametrize('argv', ['close --conid 4392 --yes', 'close --conid 4036812 --yes'])
+    def test_control_without_a_ticker_beside_it_the_refusal_does_name_the_conid(self, argv, capsys):
+        """The xfail above fails for the ticker that is typed beside the
+        conId, not for the lookup: alone, the conId is what the reply names."""
+        mmr, rpc = sdk_over(_book())
+        run_cli(mmr, argv.split())
+        assert rpc.changes() == []
+        message = json.loads(capsys.readouterr().out)['message']
+        assert argv.split()[2] in message and 'nothing to close' in message
 
     @pytest.mark.parametrize('flat', [0.0, -0.0])
     def test_a_flat_position_is_not_closed(self, flat, capsys):
