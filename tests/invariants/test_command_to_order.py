@@ -34,6 +34,9 @@ WHAT IS PINNED
       4. When two open positions share a ticker, a command acts on the
          listing its caller named and on no other, and a bare ticker is
          refused.                         (buy / sell / protect: BUG-33)
+         The conId is the name. A close that names a conId which no open
+         position carries sends nothing, whatever ticker is typed beside
+         it and whether the number is another instrument or none at all.
 
     3 and the second half of 4 do not hold today. They are stated as they
     must be and marked ``xfail(strict)``; the fix makes the marker fail.
@@ -805,6 +808,19 @@ class TestTwoListingsOneTickerWhicheverReadListsThem:
         _reduces(order, held, quantity if command == 'cli close by conId' else None)
 
     @_SETTINGS
+    # The one case in which this property can see an SDK that closes by TICKER when the conId it was given is not
+    # in the summary: `MMR.close_position('BHP', con_id=...)`, the named listing in the positions read alone and
+    # the other one in the summary. The generators meet it in some runs and not in others (with that fallback
+    # in the SDK every test of the package passed in 4 fresh-database runs of 7 at the third review, and in 8
+    # of 10 when the item was closed), so it is given: in both directions, the other listing long and short.
+    @example(holdings=[Holding(BHP_ADR, 20.0, 60.0), Holding(BHP_ASX, 300.0, 45.0, in_summary=False)],
+             warm=False, command='sdk close by conId', named=(dict(exchange='ASX'), BHP_ASX), quantity=5.0)
+    @example(holdings=[Holding(BHP_ASX, 300.0, 45.0, daily_pnl=10.0), Holding(AMD, 11.0, 150.0, daily_pnl=5.0),
+                       Holding(BHP_ADR, -20.0, 60.0, in_summary=False)],
+             warm=True, command='sdk close by conId', named=(dict(currency='USD'), BHP_ADR), quantity=1.0)
+    @example(holdings=[Holding(BHP_ASX, 300.0, 45.0, in_summary=False), Holding(BHP_ADR, -20.0, 60.0)],
+             warm=True, command='sdk close by conId', named=(dict(exchange='ASX', currency='AUD'), BHP_ASX),
+             quantity=3.0)
     @given(holdings=_books_ib_has_partly_valued(both_bhp=True), warm=st.booleans(),
            command=st.sampled_from(sorted(_NAMING)), named=st.sampled_from(_HINTS),
            quantity=st.integers(min_value=1, max_value=5).map(float))
@@ -822,3 +838,119 @@ class TestTwoListingsOneTickerWhicheverReadListsThem:
         assert len(sent) <= 1 and {call.con_id for call in sent} <= {listing.con_id}, (
             f'{command} naming conId {listing.con_id} sent {[(c.method, c.con_id) for c in sent]}')
         assert rpc.sent('cancel_order', 'cancel_all') == []
+
+    @pytest.mark.parametrize('warm', [False, True], ids=['fresh-sdk', 'after-portfolio'])
+    @pytest.mark.parametrize('other_is', [20.0, -20.0], ids=['the other one long', 'the other one short'])
+    @pytest.mark.parametrize(('named', 'other'), [(BHP_ASX, BHP_ADR), (BHP_ADR, BHP_ASX)],
+                             ids=['the asx listing is named', 'the adr is named'])
+    def test_pinned_the_sdk_asked_for_a_listing_the_summary_does_not_list_does_not_close_the_one_it_does(
+            self, named, other, other_is, warm):
+        """Pinned from the property above (policy 3), which finds it in some
+        runs only. The SDK's own close reads the portfolio summary. Asked for
+        one BHP listing by its conId while IB has valued only the OTHER one,
+        it finds no row under that conId - and the row it does have under
+        the ticker is not what was named. Whatever it then does, no order
+        goes out for the listing in the summary: with a fallback to the
+        ticker it sold (or, of a short, bought) that one in full."""
+        holdings = [Holding(other, other_is, 60.0, daily_pnl=2.0), Holding(AMD, 11.0, 150.0, daily_pnl=5.0),
+                    Holding(named, 300.0, 45.0, in_summary=False)]
+        mmr, rpc = _sdk(holdings, warm)
+
+        mmr.close_position('BHP', con_id=named.con_id)
+
+        sent = rpc.changes()
+        assert {call.con_id for call in sent} <= {named.con_id} and len(sent) <= 1, (
+            f'asked for conId {named.con_id}; sent {[(c.method, c.con_id) for c in sent]}')
+
+
+# --------------------------------------------------------------------------- 4, by conId: a conId no position carries
+#
+# Added 2026-12-13 (the two items the third review left open). Every command
+# above that names a conId names one that IS held: `_NAMING` takes it from a
+# BHP listing of the book. An SDK, or a command line, that closed by TICKER
+# whenever the conId it was given found no position - an order for a position
+# the conId did not name - therefore passed this file: in every run, when the
+# fallback was the command line's; in most runs, when it was the SDK's (in
+# the others the property above happened on the case now given on it).
+
+_NO_INSTRUMENT = st.integers(min_value=1, max_value=2_000_000_000).filter(
+    lambda con_id: con_id not in {listing.con_id for listing in LISTINGS + (AMD_CFD,)})
+
+
+@st.composite
+def _a_book_and_a_conid_none_of_its_positions_carries(draw):
+    """Any book - each holding in the summary or only in the positions read -
+    and a conId that is not the conId of any of its positions: an instrument
+    of the catalogue that is not held (the other BHP listing while one is
+    held; the option on a stock that is), a number one off a conId that is
+    held (a slip of the finger), or a number that is no instrument at all.
+    Beside it: the ticker of a position of the book, the ticker of any
+    instrument, a ticker nobody has, or none."""
+    holdings = draw(_books_ib_has_partly_valued())
+    held = {holding.listing.con_id for holding in holdings}
+    numbers = [_NO_INSTRUMENT.filter(lambda con_id: con_id not in held)]
+    not_held = [listing.con_id for listing in LISTINGS if listing.con_id not in held]
+    if not_held:
+        numbers.append(st.sampled_from(not_held))
+    one_off = sorted({con_id + slip for con_id in held for slip in (1, -1)} - held)
+    if one_off:
+        numbers.append(st.sampled_from(one_off))
+    tickers = sorted({holding.listing.local_symbol or holding.listing.symbol for holding in holdings}
+                     | {listing.local_symbol or listing.symbol for listing in LISTINGS} | {'NOSUCH'})
+    return holdings, draw(st.one_of(numbers)), draw(st.one_of(st.none(), st.sampled_from(tickers)))
+
+
+def _typed_size(requested, joined):
+    """`--quantity` as the command line takes it; nothing when the whole position is meant."""
+    if requested is None:
+        return []
+    text = number(requested)
+    plain = text.lstrip('-').replace('.', '', 1).isdigit()          # '-inf', 'nan' or '1e-05' need the '='
+    return ['--quantity', text] if plain and not joined else [f'--quantity={text}']
+
+
+class TestAConIdThatNoOpenPositionCarries:
+    """4: the conId is the name, and a name that finds nothing is not replaced
+    by the ticker beside it."""
+
+    @_SETTINGS
+    # The review's cases, every run. A ticker that is held ONCE, beside a number that is no instrument and
+    # beside a real listing that is not held: the SDK with the fallback sold the 11 AMD and bought the 40 SHOP,
+    # the command line with it sold the 11 AMD.
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0)], AMD.con_id + 1, 'AMD'),
+             requested=None, warm=False, route='sdk', joined=False)
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0)], AMD_CALL.con_id, 'SHOP'),
+             requested=None, warm=True, route='sdk', joined=False)
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0)], BHP_ASX.con_id, 'AMD'),
+             requested=None, warm=False, route='command line', joined=False)
+    # The same through the command line's second read: the ticker is that of a position only the positions
+    # read lists.
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0, in_summary=False)], AMD.con_id + 1,
+                   'SHOP'), requested=4.0, warm=True, route='repl', joined=True)
+    # And the listing that is NOT held of a ticker whose other listing is: the ticker and the conId agree on
+    # the name, and the position under that name is not the one the conId names.
+    @example(case=([Holding(BHP_ADR, -20.0, 60.0), Holding(AMD, 11.0, 150.0)], BHP_ASX.con_id, 'BHP'),
+             requested=None, warm=True, route='sdk', joined=False)
+    @example(case=([Holding(BHP_ASX, 300.0, 45.0, in_summary=False)], BHP_ADR.con_id, 'BHP'),
+             requested=None, warm=False, route='command line', joined=False)
+    @given(case=_a_book_and_a_conid_none_of_its_positions_carries(), requested=_requested_anything,
+           warm=st.booleans(), route=st.sampled_from(['sdk', 'command line', 'repl']), joined=st.booleans())
+    def test_a_close_that_names_it_sends_nothing_whatever_ticker_is_beside_it(
+            self, case, requested, warm, route, joined):
+        """Any book, any conId that none of its positions carries, any ticker
+        beside it or none, any size asked for, through the SDK and through
+        the command line: nothing is placed, changed or cancelled."""
+        holdings, con_id, beside = case
+        mmr, rpc = _sdk(holdings, warm)
+
+        if route == 'sdk':
+            answer = mmr.close_position(beside or '', quantity=requested, con_id=con_id)
+        else:
+            answer = None                                   # the command line's answer is words: not said here
+            run_cli(mmr, ['close'] + ([beside] if beside else []) + ['--conid', str(con_id)]
+                    + _typed_size(requested, joined) + ['--yes'], interactive=(route == 'repl'))
+
+        assert rpc.changes() == [], (
+            f'no position carries conId {con_id}; beside {beside!r} the {route} sent '
+            f'{[(call.method, call.con_id, call.arguments.get("action")) for call in rpc.changes()]}')
+        assert answer is None or not answer.is_success()
