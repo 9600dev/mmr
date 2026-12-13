@@ -90,6 +90,14 @@ of the BUG-09 markers pins all three, and a fourth of the same kind (only a prop
 order looked at): sixteen more strict xfails, each of which stays red under the half fix it is named
 for and expires under the right one, with the controls that say what the sleeve does once the order
 in question is over.
+
+The same verifier found the journal check's counterpart: every pinned sequence of section (1) types
+the command for targets that still hold the name the journal is behind in, and so does the machine,
+whose next decision keeps the weights. A check that looks only at the names of the decision being
+planned passed all of them (the machine 5 runs of 5). Section (4) is the day the strategy rotates out
+of a name it bought and has not journaled: `plan`, `propose`, `propose --sells-only` and `status` each
+answer for that name, by name and quantity, over the fake journal, the production journal and the
+real stack; P12 of the spec says it for all histories.
 """
 from __future__ import annotations
 
@@ -1509,6 +1517,157 @@ def test_on_the_real_stack_a_resting_order_typed_by_hand_is_not_bought_on_top_of
              limits=PositionLimits(), out=io.StringIO())
     asked = sum(float(proposal.quantity) for proposal in store.query(limit=50))      # EXECUTED and resting, or PENDING
     assert asked <= 25.0, f'{asked:g} AAPL asked for, where the target is 25'
+
+
+# ---------------------------------------------------------------------------
+# A sleeve decides again (4): the next decision holds none of the names the journal is behind in
+# ---------------------------------------------------------------------------
+#
+# Every sequence of section (1) types the command for targets that hold the name the journal is
+# behind in: AAA is topped up, and the next decision keeps the weights. A journal check that looks
+# only at the names of the decision being planned - `missing` kept for `targets.weights` - passed all
+# of them, the spec's properties (whose two targets files weigh every name a history trades) and the
+# machine (whose next decision keeps the weights) 5 runs of 5 (verifier of the follow-up, 2026-12-14).
+# It is wrong the day the strategy ROTATES: what the sleeve bought yesterday and has not journaled is
+# exactly what today's targets no longer hold. The sleeve reads as flat in it - nothing is sold - and
+# the whole capital goes into the new names: $13,748 in a sleeve of $10,000.
+
+ROTATION = {'AAA': 0.5, 'BBB': 0.25, 'DDD': 0.125}           # 100 AAA, 125 BBB, 156 DDD: $8,748 - and no CCC
+
+
+def _bought_then_rotated_out_of(stored_journal: bool = False) -> Sleeve:
+    """The first decision puts half the sleeve into CCC: BUY 40 is proposed, approved and FILLS.
+    `reconcile` has not run. The strategy then rotates completely - AAA, BBB and DDD, no CCC."""
+    sleeve = Sleeve({'CCC': 0.5}, stored_journal=stored_journal)
+    _, (first,) = sleeve.propose()
+    order = sleeve.operator.approve(first)
+    sleeve.broker.fill(order.order_id, 40)
+    sleeve.decide_again(ROTATION)
+    return sleeve
+
+
+def test_the_scenario_the_next_decision_holds_none_of_what_the_sleeve_bought_and_did_not_journal():
+    sleeve = _bought_then_rotated_out_of()
+    try:
+        (bought,) = sleeve.gateway.proposals
+        assert (bought.status, bought.action, bought.quantity, bought.symbol, bought.source) == (
+            'EXECUTED', 'BUY', 40.0, 'CCC', 'rebalance:s2p:2026-09-28')
+        assert (sleeve.held('CCC'), sleeve.journal('CCC'), sleeve.broker.positions['CCC']) == (40.0, 0.0, 40.0)
+        assert sleeve.broker.working_orders() == [] and sleeve.journal_is_behind()
+        assert sleeve.targets.source == 'rebalance:s2p:2026-09-29' and 'CCC' not in sleeve.targets.weights
+        assert sleeve.target == {'AAA': 100, 'BBB': 125, 'CCC': 0, 'DDD': 156}
+        assert _asked_for_in_dollars(sleeve) == 5_000.0
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.parametrize('stored_journal', [False, True], ids=['the fake journal', 'the production journal'])
+def test_a_fill_nobody_journaled_refuses_the_next_decision_though_it_holds_none_of_that_name(stored_journal):
+    """`plan`, `propose`, `propose --sells-only` and `status` each answer for the forty CCC - a name the
+    decision being planned does not hold - and nothing is created. After `reconcile` the decision is
+    proposed: the forty are SOLD first, and what the sleeve has asked for fits its capital."""
+    sleeve = _bought_then_rotated_out_of(stored_journal)
+    try:
+        assert sleeve.plan() == 1, 'planned in other names on a journal that is 40 CCC behind the broker'
+        assert 'UNRECONCILED_EXECUTIONS' in sleeve.refusal and 'CCC +40' in sleeve.refusal
+        assert sleeve.journal_is_current() is False
+        for sells_only in (False, True):
+            code, created = sleeve.propose(sells_only)
+            assert (code, created) == (1, []), f'proposed {[(r.action, r.quantity, r.symbol) for r in created]}'
+            assert 'UNRECONCILED_EXECUTIONS' in sleeve.refusal and 'CCC +40' in sleeve.refusal
+        assert _asked_for_in_dollars(sleeve) == 5_000.0 and len(sleeve.gateway.proposals) == 1
+        sleeve.check()
+
+        assert sleeve.newly_journaled() == 1 and sleeve.journal('CCC') == 40.0
+        assert sleeve.journal_is_current() is True
+        code, created = sleeve.propose()
+        assert code == 0 and [(r.action, r.quantity, r.symbol) for r in created] == [
+            ('SELL', 40.0, 'CCC'), ('BUY', 100.0, 'AAA'), ('BUY', 125.0, 'BBB'), ('BUY', 156.0, 'DDD')]
+        assert _asked_for_in_dollars(sleeve) == 8_748.0 <= CAPITAL
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.parametrize('the_sixty_came_from', THE_SIXTY_CAME_FROM)
+def test_forty_shares_nobody_journaled_refuse_a_decision_that_has_left_the_name_they_are_in(the_sixty_came_from):
+    """Section (1)'s sleeve - 100 AAA held, 60 of them journaled - on the day AAA leaves the targets.
+    Read from its journal the sleeve would sell sixty and keep forty shares it does not know it has."""
+    sleeve = _topped_up_this_morning(the_sixty_came_from=the_sixty_came_from)
+    try:
+        sleeve.decide_again({'BBB': 0.25, 'CCC': 0.25, 'DDD': 0.125})
+        assert (sleeve.held('AAA'), sleeve.journal('AAA'), sleeve.target['AAA']) == (100.0, 60.0, 0)
+        assert sleeve.plan() == 1 and 'UNRECONCILED_EXECUTIONS' in sleeve.refusal and 'AAA +40' in sleeve.refusal
+        assert sleeve.journal_is_current() is False
+        for sells_only in (False, True):
+            code, created = sleeve.propose(sells_only)
+            assert (code, created) == (1, []), f'proposed {[(r.action, r.quantity, r.symbol) for r in created]}'
+            assert 'UNRECONCILED_EXECUTIONS' in sleeve.refusal and 'AAA +40' in sleeve.refusal
+        sleeve.check()
+
+        assert sleeve.newly_journaled() == 1
+        code, created = sleeve.propose(sells_only=True)
+        assert code == 0 and [(r.action, r.quantity, r.symbol) for r in created] == [('SELL', 100.0, 'AAA')]
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+def test_the_fill_refuses_the_next_decision_when_somebody_else_has_sold_the_name_out_of_the_account():
+    """The forty CCC the sleeve bought were sold outside it: the ACCOUNT shows none. The journal is
+    behind by what the sleeve's orders executed all the same - a check that looks only at names the
+    account still holds would call it current."""
+    sleeve = _bought_then_rotated_out_of()
+    try:
+        sleeve.broker.trade_outside_the_sleeve('CCC', -40.0)
+        assert sleeve.broker.positions['CCC'] == 0.0 and sleeve.journal_is_behind()
+        assert sleeve.plan() == 1 and 'UNRECONCILED_EXECUTIONS' in sleeve.refusal and 'CCC +40' in sleeve.refusal
+        assert sleeve.journal_is_current() is False
+        code, created = sleeve.propose()
+        assert (code, created) == (1, []) and 'CCC +40' in sleeve.refusal
+    finally:
+        sleeve.close()
+
+
+def test_on_the_real_stack_a_decision_in_another_name_is_refused_for_the_fill_nobody_journaled(
+        tmp_path, tmp_duckdb_path, capsys):
+    """Through the real ProposalStore, MMR.propose, SdkGateway and the production journal: the decision
+    of 2026-09-28 bought 25 AAPL, filled on the 29th and not journaled; the decision of the 29th holds
+    MSFT only. `plan` and `propose` name AAPL and store nothing; after `reconcile` the sale of the 25
+    AAPL and the purchase of the MSFT are stored."""
+    from test_rebalance_integration import GatewayWithFakedIB, _fill_everything, _shell_mmr
+    from trader.data.proposal_store import ProposalStore
+    from trader.rebalance.fills import SleeveFillsStore
+    gateway = GatewayWithFakedIB(_shell_mmr(tmp_duckdb_path), positions={}, prices={'AAPL': 200.0, 'MSFT': 400.0})
+    store, journal = ProposalStore(tmp_duckdb_path), SleeveFillsStore(tmp_duckdb_path)
+
+    def typed(*argv) -> tuple[int, str]:
+        out = io.StringIO()
+        return main(list(argv), gateway_factory=lambda: gateway, limits=PositionLimits(), out=out), out.getvalue()
+
+    first = write_targets(tmp_path, make_doc(weights={'AAPL': 0.5}))                    # as of 2026-09-28: 25 AAPL
+    assert typed('propose', str(first), '--today', '2026-09-29')[0] == 0
+    _fill_everything(store, gateway._mmr, dt.datetime(2026, 9, 29, 13, 31, tzinfo=dt.timezone.utc))
+    gateway._positions = {'AAPL': 25.0}
+    rotated = write_targets(tmp_path, name='2026-09-29.json',                           # 7 MSFT - and no AAPL
+                            doc=make_doc(as_of='2026-09-29', prices_as_of='2026-09-29',
+                                         generated_at='2026-09-29T21:05:00Z', weights={'MSFT': 0.3}))
+    capsys.readouterr()
+    for command in ('plan', 'propose'):
+        assert typed(command, str(rotated), '--today', '2026-09-29') == (1, '')
+        assert capsys.readouterr().err.startswith(
+            'refused (UNRECONCILED_EXECUTIONS): broker executions of sleeve s2p are not in the sleeve_fills '
+            'journal for 1 ticker(s): AAPL +25.')
+    code, out = typed('status', 's2p', '--targets-file', str(rotated), '--json')
+    assert code == 0 and json.loads(out)['journal']['current'] is False
+    assert len(store.query(limit=50)) == 1 and journal.holdings('s2p') == {}                # nothing stored
+
+    assert typed('reconcile', '--sleeve', 's2p')[0] == 0 and journal.holdings('s2p') == {'AAPL': 25.0}
+    assert typed('propose', str(rotated), '--today', '2026-09-29')[0] == 0
+    assert sorted((p.status, p.action, p.quantity, p.symbol, p.source) for p in store.query(limit=50)) == [
+        ('EXECUTED', 'BUY', 25.0, 'AAPL', 'rebalance:s2p:2026-09-28'),
+        ('PENDING', 'BUY', 7.0, 'MSFT', 'rebalance:s2p:2026-09-29'),
+        ('PENDING', 'SELL', 25.0, 'AAPL', 'rebalance:s2p:2026-09-29')]
 
 
 # ---------------------------------------------------------------------------
