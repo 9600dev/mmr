@@ -115,6 +115,7 @@ from hypothesis import assume, example, given, settings, strategies as st
 from command_harness import (AMD, AMD_CALL, BHP_ADR, BHP_ASX, LISTINGS, SHOP, TOYOTA, Desk, Holding,
                              no_role_and_no_key, number, run_cli, sdk_over)
 from command_harness import AMD_CFD, book_of
+from command_harness import Listing
 
 _SETTINGS = settings(max_examples=200, deadline=None)
 
@@ -1199,6 +1200,22 @@ def _two_dollar_rows_reported_out_of_ticker_order():
             _row(SHOP, -40.0, 90.0, 104.0, 75.0, 3.0)]
 
 
+# Twenty stocks, for a book with more rows than pandas' default sort keeps in their order: it is stable up to
+# sixteen rows and not beyond. Twenty positions with one P&L are SHOWN in an order of the sort's own, which a
+# row map ranked by another sort of the same rows - a stable one, say - does not come to, although for every
+# book of sixteen it does. No generated book has more than six positions, so this one is given.
+_TWENTY = tuple(Listing(910003 + 37 * n, f'T{(n * 7) % 20:02d}', 'SMART', 'NYSE', 'USD') for n in range(20))
+
+
+def _twenty_positions(day):
+    """Twenty positions, long and short, reported in the order of ``_TWENTY``
+    (which is not the order of their tickers); ``day(n)`` is the day's P&L
+    of the n-th."""
+    return [_row(listing, float((n % 4 + 2) * 15 * (-1 if n % 3 == 1 else 1)), 12.5 + 3.25 * ((n * 11) % 20),
+                 9.75 + 2.5 * ((n * 13) % 20), 4.0 * ((n * 3) % 20) - 30.0, day(n))
+            for n, listing in enumerate(_TWENTY)]
+
+
 @st.composite
 def _books_whose_rows_the_sort_key_does_not_tell_apart(draw):
     """``_books_on_a_table`` with at most one BHP listing and two positions or
@@ -1302,6 +1319,13 @@ class TestARowNumberNamesTheRowThatWasShown:
             assert len(sent) == 1, f'`close {row["#"]}`, the row of {row["symbol"]}, sent nothing'
 
     @_SETTINGS
+    # A book of twenty (see above the class): every one of its numbers, the ones of two digits among them.
+    # One P&L for all twenty; two figures, ten positions each; a P&L known for every other position.
+    @example(holdings=_twenty_positions(lambda n: 0.0), tables=[('portfolio', '--table')], warm=False)
+    @example(holdings=_twenty_positions(lambda n: 4.0 if n % 2 else -2.5), tables=[('positions',), ('portfolio',)],
+             warm=True)
+    @example(holdings=_twenty_positions(lambda n: _NOT_KNOWN if n % 2 else 0.0), tables=[('portfolio', '--table')],
+             warm=False)
     @given(holdings=_books_whose_rows_the_sort_key_does_not_tell_apart(),
            tables=st.lists(st.sampled_from(_TABLES), min_size=1, max_size=3), warm=st.booleans())
     def test_the_same_where_the_sort_key_of_the_table_does_not_tell_the_rows_apart(self, holdings, tables, warm):
