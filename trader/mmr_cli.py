@@ -202,6 +202,38 @@ def print_dict(d, title=None):
     console.print(table)
 
 
+def _position_return_pct(df):
+    """The Return % column of `portfolio` and `watch`: each position's own return.
+
+    ``(mktPrice - avgCost) / avgCost * 100`` rounded to 2, with the sign turned
+    for a row whose ``position`` is negative: a short sold at 100 and marked at
+    90 has made 10%, and until 2026-12 it was shown as -10.00% beside an
+    unrealized gain of +1,000 (the expression never looked at the side).
+
+    Only a position that READS as a negative number turns the sign
+    (``pd.to_numeric(..., errors='coerce')``). A missing, NaN or non-numeric
+    position keeps the figure it always had; so does every row of a frame
+    that has no ``position`` column, or one that cannot be read as numbers at
+    all; and reading the position cannot raise. Only the sign is ever turned,
+    never the size of the figure, and a short at its cost shows 0.00, never
+    -0.00.
+
+    The sign is asserted for rows whose cost and price are in one unit: stock
+    and forex. For an option or a future IB's average cost includes the
+    multiplier and the market price does not, so the figure is meaningless
+    there on either side, before and after this (a short option reads about
+    +99% where it read about -99%).
+    """
+    import pandas as pd
+
+    pct = ((df['mktPrice'] - df['avgCost']) / df['avgCost'] * 100).round(2)
+    try:
+        short = (pd.to_numeric(df['position'], errors='coerce') < 0).fillna(False).to_numpy(dtype=bool)
+    except Exception:       # no position column, or one no number can be read from: no row is known to be short
+        return pct
+    return pct.where(~short, 0 - pct)           # 0 - x, not -x: a short at its cost shows 0.00
+
+
 def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
     """Build a renderable Group of portfolio cards from a DataFrame."""
     from rich.console import Group
@@ -2366,7 +2398,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 if 'position' in df.columns:
                     df = df[df['position'] != 0].reset_index(drop=True)
                 if 'avgCost' in df.columns and 'mktPrice' in df.columns:
-                    df['%'] = ((df['mktPrice'] - df['avgCost']) / df['avgCost'] * 100).round(2)
+                    df['%'] = _position_return_pct(df)
                 df.insert(0, '#', range(1, len(df) + 1))
             if getattr(args, 'table', False):
                 print_df(df, title='Portfolio')
@@ -15191,7 +15223,7 @@ def _handle_watch(mmr: MMR, args: argparse.Namespace | None = None):
                     if 'position' in df.columns:
                         df = df[df['position'] != 0].reset_index(drop=True)
                     if 'avgCost' in df.columns and 'mktPrice' in df.columns:
-                        df['%'] = ((df['mktPrice'] - df['avgCost']) / df['avgCost'] * 100).round(2)
+                        df['%'] = _position_return_pct(df)
                     df.insert(0, '#', range(1, len(df) + 1))
 
                 # Fetch account summary for footer

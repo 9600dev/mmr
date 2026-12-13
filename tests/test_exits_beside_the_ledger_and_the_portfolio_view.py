@@ -513,7 +513,7 @@ ORDER_PATH = ['trader/trading', 'trader/messaging', 'trader/strategy', 'trader/l
               'trader/lowfreq_live', 'trader/sdk.py', 'trader/trader_service.py', 'trader/strategy_service.py']
 # The functions that write the two reports, and the functions that read what they write.
 OF_THE_REPORTS = {'set_fill_exclusion', '_handle_fill_exclusion', 'realized_pnl_by_strategy',
-                  '_build_portfolio_cards', 'print_portfolio_cards', '_handle_watch'}
+                  '_position_return_pct', '_build_portfolio_cards', 'print_portfolio_cards', '_handle_watch'}
 
 
 def _spelled_in(path: Path):
@@ -618,3 +618,31 @@ def test_the_batches_the_exits_followed_were_refused_whole_or_applied_whole(tmp_
     assert len(failures) == refused and all(str(NO_SUCH_ID) in message for message in failures)
     assert len(said) - len(failures) == accepted
     assert len(_excluded(floor)) == left_excluded
+
+
+def test_the_view_the_operator_closed_from_showed_each_position_its_own_return(tmp_path, monkeypatch, capsys):
+    """BUG-58 (the fix part). In all four views the short in profit read +10.00% (it read
+    -10.00%), the long was unchanged - and the cover that followed was the short's own size."""
+    floor, *_ = _run('view: every view, then close the short by symbol', tmp_path, monkeypatch)
+    printed = capsys.readouterr().out
+
+    assert len(floor.shown) == 4                                         # cards, --table, --json, watch
+    for frame in floor.shown:
+        assert dict(zip(frame['symbol'], frame['%'])) == {'AUDIT': 25.0, 'OTHER': 10.0}
+        assert dict(zip(frame['symbol'], frame['position'])) == {'AUDIT': 100.0, 'OTHER': -40.0}
+    as_json = next(json.loads(line) for line in printed.splitlines() if line.startswith('{"data"'))
+    assert {row['symbol']: row['%'] for row in as_json['data']} == {'AUDIT': 25.0, 'OTHER': 10.0}
+    assert floor.sent() == [MKT('OTHER', 'BUY', 40)]
+
+
+def test_the_view_of_a_short_option_changed_too_and_its_close_did_not(tmp_path, monkeypatch, capsys):
+    """Disclosed with the repair: the figure of a contract with a multiplier is no return on
+    either side, and the sign of a SHORT option row is turned like any other (-98.75 before,
+    +98.75 now, for a call written at 2.00 and marked 2.50). The close is the same BUY 2."""
+    floor, *_ = _run('view: a short option position, closed by conId', tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert len(floor.shown) == 4
+    for frame in floor.shown:
+        assert list(frame['position']) == [-2.0] and list(frame['%']) == [98.75]
+    assert floor.sent() == [MKT('AUDIT', 'BUY', 2)]

@@ -197,8 +197,10 @@ def _ledger(mmr, monkeypatch, tmp_path):
 
 
 BUG_58 = pytest.mark.xfail(strict=True, reason=(
-    'BUG-58: `strategies pnl` and the `portfolio` header add amounts in different currencies '
-    'into one figure and do not say so'))
+    'decision needed: N15 (the part of BUG-58 that is not fixed) - `strategies pnl` and the '
+    '`portfolio` header add amounts in different currencies into one figure and do not say so. '
+    'Fixed: the sign of the Return % of a short. Undecided: per currency or converted, and '
+    'whether Positions is a net or a gross total'))
 
 
 # What each report must do with the two-currency book. The four that are right
@@ -611,8 +613,6 @@ def test_what_strategies_pnl_reports_for_the_two_currency_ledger_today(monkeypat
     assert not _says_what_it_adds(output)
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-58: the `portfolio` Return % is (price - cost) / cost '
-                                       'whatever the side, so a short in profit shows a loss')
 def test_a_short_in_profit_does_not_show_a_negative_return(monkeypatch, tmp_path):
     _text, frame = _portfolio_command(monkeypatch, _mmr(TWO_CURRENCIES, tmp_path), table=True)
     short = frame[frame['symbol'] == 'SHRT'].iloc[0]
@@ -674,7 +674,11 @@ def test_the_portfolio_table_numbers_the_open_positions_and_gives_their_return(m
 
 
 def test_watch_shows_the_same_return_as_portfolio(monkeypatch, tmp_path):
-    """`mmr watch` computes Return % in its own copy of the line."""
+    """`mmr watch` computes Return % in its own copy of the line.
+
+    (It did when this was written. Since the sign of a short's Return % was
+    fixed, both commands call ``mmr_cli._position_return_pct``; the test stands
+    as it was, and tests/test_position_return_pct.py shows a short to both.)"""
     from trader import mmr_cli
     monkeypatch.setattr(mmr_cli, 'console',
                         Console(file=io.StringIO(), width=200, force_terminal=False, color_system=None))
