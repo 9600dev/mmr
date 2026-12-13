@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import functools
 import itertools
 import json
 import pathlib
@@ -424,6 +425,158 @@ def test_a_trader_resolved_from_a_trader_yaml_without_the_key_has_the_24_hour_tt
     assert without_the_key.proposal_ttl == dt.timedelta(hours=24)
     assert with_the_key_left_empty.proposal_ttl == dt.timedelta(hours=24)
     assert with_six_hours.proposal_ttl == dt.timedelta(hours=6)
+
+
+def _proposals_thirty_and_twenty_hours_old(trader) -> tuple:
+    """In the server's own store: a PENDING proposal thirty hours old and one
+    twenty hours old, then a claim (an APPROVED row) of each age. Returns the
+    store and the four ids in that order."""
+    from trader.data.proposal_store import ProposalStore
+    from trader.trading.proposal import ExecutionSpec, TradeProposal
+    store = ProposalStore(trader.duckdb_path)
+
+    def a_row(instrument, hours_old, claimed=False):
+        proposal_id = store.add(TradeProposal(symbol=instrument.symbol, action='SELL', quantity=15.0,
+                                              execution=ExecutionSpec(), metadata={'con_id': instrument.con_id}))
+        if claimed:
+            assert store.try_transition(proposal_id, 'PENDING', 'APPROVED')
+        backdate(store, proposal_id, dt.timedelta(hours=hours_old))
+        return proposal_id
+
+    return (store, a_row(BHP_ADR, 30), a_row(SHOP, 20), a_row(NVDA, 30, claimed=True),
+            a_row(AMD, 20, claimed=True))
+
+
+def _the_servers_sweep_runs_on_the_24_hour_rule(trader) -> None:
+    """Where the server uses its TTL: the pulse's sweep expires a PENDING
+    proposal thirty hours old and reports a claim of that age; at twenty
+    hours it touches neither. (With no rule it would report nothing at all.)"""
+    store, old, young, old_claim, young_claim = _proposals_thirty_and_twenty_hours_old(trader)
+
+    assert trader.sweep_stale_proposals() == {'expired': [old], 'stale_approved': [old_claim]}
+    assert [store.get(proposal_id).status for proposal_id in (old, young, old_claim, young_claim)] == [
+        'EXPIRED', 'PENDING', 'APPROVED', 'APPROVED']
+
+
+@pytest.mark.parametrize('empty', ['', None], ids=["proposal_ttl_hours=''", 'proposal_ttl_hours=None'])
+def test_a_trader_handed_an_empty_proposal_ttl_has_the_24_hour_one(tmp_path, monkeypatch, empty):
+    """An EMPTY value that reaches the constructor is not "no rule" either.
+    The empty string is what the Container hands it for a trader.yaml line
+    ``proposal_ttl_hours: ''`` (the bare ``proposal_ttl_hours:`` of the test
+    above never gets this far: the Container replaces it by the default
+    itself); None is what a caller passes that has no value to give. Both are
+    the documented default of 24 hours - "a missing TTL means the default,
+    never disabled" - and the server's sweep runs on it."""
+    _set_env(monkeypatch, None)
+
+    trader = _construct_trader(tmp_path, proposal_ttl_hours=empty)
+
+    assert trader.proposal_ttl == dt.timedelta(hours=24)
+    _the_servers_sweep_runs_on_the_24_hour_rule(trader)
+
+
+class _NoHours:
+    """An object that is nothing in particular - and falsy, as an empty
+    container is."""
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return '<a falsy object>'
+
+
+@pytest.mark.parametrize('value, means', [
+    ('', '24 hours'), (None, '24 hours'),
+    (0, 'off'), (0.0, 'off'), (-0.0, 'off'), ('0', 'off'), (-3, 'off'),
+    (False, 'refused'), (' ', 'refused'), ([], 'refused'), ((), 'refused'), ({}, 'refused'), (b'', 'refused'),
+    (_NoHours(), 'refused'), ('none', 'refused'), ('null', 'refused'), ('off', 'refused'), ('false', 'refused'),
+], ids=repr)
+def test_what_each_value_that_looks_like_nothing_means_to_the_trader(tmp_path, monkeypatch, value, means):
+    """Every value Python reads as false, and the words a person reads as
+    "none". Exactly three kinds are answers. An EMPTY value - the empty
+    string, None - is the default of 24 hours. The NUMBER zero, or one below
+    it, is the documented off switch. Everything else is not a number of
+    hours and refuses to construct the Trader, naming the setting.
+
+    "If a TTL was given, parse it; else none" - `if proposal_ttl_hours:` in
+    the constructor - reads ALL of these as "off": the empty ones, where the
+    rule is the default, and the malformed ones, where a typo must not
+    silently disable it."""
+    _set_env(monkeypatch, None)
+    if means == 'refused':
+        with pytest.raises(ValueError, match='proposal_ttl_hours'):
+            _construct_trader(tmp_path, proposal_ttl_hours=value)
+        return
+
+    trader = _construct_trader(tmp_path, proposal_ttl_hours=value)
+
+    assert trader.proposal_ttl == (dt.timedelta(hours=24) if means == '24 hours' else None)
+    if means == '24 hours':
+        _the_servers_sweep_runs_on_the_24_hour_rule(trader)
+    else:
+        # The off switch is off where the server uses it: nothing expires, nothing is reported.
+        store, *the_four = _proposals_thirty_and_twenty_hours_old(trader)
+        assert trader.sweep_stale_proposals() == {'expired': [], 'stale_approved': []}
+        assert [store.get(proposal_id).status for proposal_id in the_four] == [
+            'PENDING', 'PENDING', 'APPROVED', 'APPROVED']
+
+
+@pytest.mark.parametrize('line, reaches_the_constructor', [
+    ("proposal_ttl_hours: ''", True), ('proposal_ttl_hours: ""', True),
+    ('proposal_ttl_hours:', False), ('proposal_ttl_hours: ~', False), ('proposal_ttl_hours: null', False),
+])
+def test_a_trader_resolved_from_a_trader_yaml_whose_ttl_line_is_empty_has_the_24_hour_ttl(
+        monkeypatch, test_config_file, line, reaches_the_constructor):
+    """The way trader_service builds it, for every way a trader.yaml can hold
+    the line with nothing on it. An empty STRING on the line is a value: the
+    Container hands it to the constructor (a YAML null it replaces by the
+    default itself, as in the test further up). Either way the server's TTL
+    is 24 hours and its sweep expires what is older - an operator who blanks
+    the line has not switched proposal expiry off; ``proposal_ttl_hours: 0``
+    is how that is said."""
+    from trader.container import Container
+    from trader.trading.trading_runtime import Trader
+    config = pathlib.Path(test_config_file)
+    config.write_text(config.read_text() + line + '\n')
+    for name in ('TRADER_CONFIG', 'PROPOSAL_TTL_HOURS'):
+        monkeypatch.delenv(name, raising=False)
+    _set_env(monkeypatch, None)
+    handed_over = []
+    real_init = Trader.__init__
+
+    @functools.wraps(real_init)            # the Container reads the constructor's signature
+    def init(self, *args, **kwargs):
+        handed_over.append(kwargs.get('proposal_ttl_hours', 'not passed'))
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(Trader, '__init__', init)
+
+    trader = Container(str(config)).resolve(Trader)
+
+    assert handed_over == ['' if reaches_the_constructor else 'not passed'], (
+        'the scenario: what the Container gives the constructor')
+    assert trader.proposal_ttl == dt.timedelta(hours=24)
+    _the_servers_sweep_runs_on_the_24_hour_rule(trader)
+
+
+@pytest.mark.parametrize('line, hours', [('', 24), ('proposal_ttl_hours: 6\n', 6)],
+                         ids=['no line in trader.yaml', 'six hours in trader.yaml'])
+def test_an_empty_environment_override_neither_disables_nor_replaces_the_servers_ttl(
+        monkeypatch, test_config_file, line, hours):
+    """``PROPOSAL_TTL_HOURS=`` in the service's environment (a compose file
+    that passes the variable through unset) is no value: the Trader resolved
+    from trader.yaml has the file's TTL, or the default of 24 hours when the
+    file has none - never "expiry disabled"."""
+    from trader.container import Container
+    from trader.trading.trading_runtime import Trader
+    config = pathlib.Path(test_config_file)
+    config.write_text(config.read_text() + line)
+    monkeypatch.delenv('TRADER_CONFIG', raising=False)
+    monkeypatch.setenv('PROPOSAL_TTL_HOURS', '')
+    _set_env(monkeypatch, None)
+
+    assert Container(str(config)).resolve(Trader).proposal_ttl == dt.timedelta(hours=hours)
 
 
 # --------------------------------------------------------------------------
