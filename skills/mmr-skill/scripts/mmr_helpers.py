@@ -271,19 +271,60 @@ async def _last_close_local_or_remote(symbol: str) -> Optional[float]:
 _last_close_local_or_massive = _last_close_local_or_remote
 
 
+# ---------------------------------------------------------------------------
+# The two vendor programs. They run with `python -c` in the mmr venv - inside
+# the container in container mode - outside the CLI, its role gate and the
+# proposal pipeline, so each is a CONSTANT: the same program whatever a helper
+# is handed. What a caller passes reaches it as DATA: one assignment per value
+# in front of the program (`SYMBOL = '...'`), the value written as ONE string
+# literal, `repr(str(value))`, which the program converts itself (a numeric
+# look-back, an integer limit).
+#
+# Until 2026-12-13 the symbol, the look-back and the limit were pasted into the
+# source, the symbol between quotes: a "symbol" that closed the quote was Python
+# that ran beside the trading services (BUG-78; implied_move() reaches both
+# programs from text a model may have taken from a news item). Now such a string
+# is a ticker the vendor does not know, and a look-back or a limit that is not a
+# number is no data, as it always was. The program says so in a word of its own
+# (NOT_A_NUMBER) and not with Python's error, which quotes the text it could
+# not convert: the helper below takes the first list of numbers in the program's
+# output for the closes, and a look-back of "[90]" would come back as a close.
+#
+# Never build one of these with an f-string, `%` or `.format`, and never paste a
+# value without repr(): tests/test_helper_vendor_programs.py reads this file and
+# fails on a program that is put together any other way.
+# ---------------------------------------------------------------------------
+_TWELVEDATA_LAST_CLOSE_SCRIPT = (
+    "import os, json\n"
+    "from twelvedata import TDClient\n"
+    "key = os.environ.get('TWELVEDATA_API_KEY')\n"
+    "if not key: raise SystemExit('NO_KEY')\n"
+    "c = TDClient(apikey=key)\n"
+    "q = c.quote(symbol=SYMBOL).as_json()\n"
+    "v = q.get('previous_close') or q.get('close')\n"
+    "print(json.dumps(float(v)) if v not in (None,'') else 'null')\n"
+)
+
+_MASSIVE_DAILY_CLOSES_SCRIPT = (
+    "import os, json, datetime as dt\n"
+    "from massive import RESTClient\n"
+    "key = os.environ.get('MASSIVE_API_KEY') or os.environ.get('POLYGON_API_KEY')\n"
+    "if not key: raise SystemExit('NO_KEY')\n"
+    "client = RESTClient(api_key=key)\n"
+    "try: days, limit = float(DAYS), int(LIMIT)\n"
+    "except ValueError: raise SystemExit('NOT_A_NUMBER')\n"
+    "end = dt.date.today()\nstart = end - dt.timedelta(days=days)\n"
+    "aggs = list(client.list_aggs(SYMBOL, 1, 'day', start.isoformat(),"
+    " end.isoformat(), limit=limit))\n"
+    "out = [a.close for a in aggs]\n"
+    "print(json.dumps(out))\n"
+)
+
+
 async def _twelvedata_last_close(symbol: str) -> Optional[float]:
     """Single ``/quote`` call to TwelveData; returns ``previous_close`` (the
     most recently completed session's close). Costs ~1 TD credit."""
-    script = (
-        "import os, json\n"
-        "from twelvedata import TDClient\n"
-        "key = os.environ.get('TWELVEDATA_API_KEY')\n"
-        "if not key: raise SystemExit('NO_KEY')\n"
-        "c = TDClient(apikey=key)\n"
-        f"q = c.quote(symbol='{symbol}').as_json()\n"
-        "v = q.get('previous_close') or q.get('close')\n"
-        "print(json.dumps(float(v)) if v not in (None,'') else 'null')\n"
-    )
+    script = "SYMBOL = " + repr(str(symbol)) + "\n" + _TWELVEDATA_LAST_CLOSE_SCRIPT
     raw = await _run_sdk_script(script, timeout=20)
     m = re.search(r"-?\d+\.\d+", raw or "")
     if m:
@@ -332,16 +373,10 @@ async def _massive_daily_closes(
     API key. Bypasses ``data_service`` (which doesn't always inherit the
     key from the user's shell)."""
     script = (
-        "import os, json, datetime as dt\n"
-        "from massive import RESTClient\n"
-        "key = os.environ.get('MASSIVE_API_KEY') or os.environ.get('POLYGON_API_KEY')\n"
-        "if not key: raise SystemExit('NO_KEY')\n"
-        "client = RESTClient(api_key=key)\n"
-        f"end = dt.date.today()\nstart = end - dt.timedelta(days={days})\n"
-        f"aggs = list(client.list_aggs('{symbol}', 1, 'day', start.isoformat(),"
-        f" end.isoformat(), limit={limit}))\n"
-        "out = [a.close for a in aggs]\n"
-        "print(json.dumps(out))\n"
+        "SYMBOL = " + repr(str(symbol)) + "\n"
+        + "DAYS = " + repr(str(days)) + "\n"
+        + "LIMIT = " + repr(str(limit)) + "\n"
+        + _MASSIVE_DAILY_CLOSES_SCRIPT
     )
     raw = await _run_sdk_script(script, timeout=30)
     # Pull the first JSON list out of stdout (uv may emit progress lines first)
