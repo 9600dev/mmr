@@ -42,12 +42,13 @@ WHAT THE GENERATORS REACH
     the age threshold that overflows - and not for a pyramid ADD. The opening
     it draws is always flat, so an add existed only when ``held_qty`` was among
     the replaced inputs, and an add with one gate alone in the way was drawn 0
-    to 9 times: for most gates, under most seeds, never. Seven decisions that
-    dropped ONE gate FOR ADDS ONLY - the cooldown, the live arm, RUNNING,
-    ``paper_only``, the stale age, ``auto_execute``, the per-bar dedup - passed
-    this file in 22 of 35 runs with the runtime contract switched off, each of
-    them in at least two runs of five. "The stale-bar, cooldown and double-arm
-    gates apply to adds" is documented behaviour; the spec said it by chance.
+    to 9 times - in 68 of the 120 counts (twelve gates, ten seeds) not once.
+    Seven decisions that dropped ONE gate FOR ADDS ONLY - the cooldown, the
+    live arm, RUNNING, ``paper_only``, the stale age, ``auto_execute``, the
+    per-bar dedup - passed this file in 22 of 35 runs with the runtime contract
+    switched off, each of them in at least two runs of five. "The stale-bar,
+    cooldown and double-arm gates apply to adds" is documented behaviour; the
+    spec said it by chance.
 
     What was added, and what each part is for:
 
