@@ -95,6 +95,12 @@ tests/test_option_reply_envelope.py).
      to the operator as "replaced"), and an exception in the answer is the
      one the server's answer carried - a refusal does not come back
      holding a timeout nobody raised.
+     For a reply that never arrives there are no server's words. The error
+     the caller sees says what the call raised and nothing else; and if an
+     ANSWER is given in its place (the fix of BUG-73), its words are those
+     - or they are the SDK's own UNKNOWN, whose wording and intent id stay
+     with BUG-73's examples. "<what was lost>. Nothing was sent to the
+     broker." is neither.
      NOT stated: what an answer may carry OUTSIDE these fields - the typed
      path adds `notes` to a market order that IB holds for the open, and
      the fix of BUG-73 adds the intent id the order was sent under.
@@ -752,6 +758,17 @@ def _a_lost_reply_is_told_as_neither(method, lost, quantity, price, symbol, expi
         assert told.exception is error or str(error) in str(told.error), (
             f'{order}: nobody answered for it ({lost}) and the answer does not say what was lost - it reads as '
             f'a refusal: {told.error!r}')
+    # 2c, for a reply that never arrived. Nothing above looked at the error
+    # the caller SEES: raised again as "option order refused", or with
+    # ". Nothing was sent to the broker." after its text, it passed.
+    if seen is not None:
+        assert str(seen) == str(error), (
+            f'{order}: the call raised {str(error)!r} ({lost}) and the caller sees {str(seen)!r} - not what was '
+            f'lost, or more than that')
+    if told is not None and told.error:
+        assert str(told.error) == str(error) or str(told.error).startswith('UNKNOWN'), (
+            f'{order}: nobody answered for it ({lost}: {str(error)!r}) and the answer says neither that nor '
+            f'UNKNOWN: {told.error!r}')
 
 
 @pytest.mark.parametrize('method', sorted(SIDES))
