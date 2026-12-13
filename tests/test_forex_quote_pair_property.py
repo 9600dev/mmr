@@ -22,9 +22,10 @@ not an order, but trader_service remembers what its catalogue answered until
 it writes a universe itself (BUG-96), and orders and a strategy's executor
 read what it remembers. The first version of this fix asked the catalogue for
 the pair's six-letter text instead, and in 29 of 93 measured sequences [quote;
-a catalogue edit by another process; order] an exit, a cover or a protective
-stop that went out before the fix no longer did (what reaches the broker is
-the subject of tests/test_forex_quote_orders_at_the_broker.py). The defect
+a catalogue edit by another process; order] what reached the broker changed:
+in 28 an exit, a cover or a protective stop that went out before the fix no
+longer did, and in one a close went out that had not (what reaches the broker
+is the subject of tests/test_forex_quote_orders_at_the_broker.py). The defect
 was never the question: it was that the answer was quoted whatever pair it
 was. So the question stays, the pair is picked out of the answer, and
 when the answer does not hold it the pair is asked of IB (contract details:

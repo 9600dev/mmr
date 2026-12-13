@@ -908,9 +908,10 @@ def test_today_a_strategys_exit_after_a_digits_only_quote_and_a_catalogue_edit_i
     texts and the guard asks for conId 4: nothing is remembered and nothing goes out [E13].
 
     That is what the tree before the fix did, and what a quote must go on doing. The first
-    version of the fix handed the guard the six characters instead: `4721USD` asked nothing,
-    so the close of [E11] and the stop of [E12] were no longer sent, and `004721` asked for
-    conId 4721, so [E13] sent a close the tree before the fix did not."""
+    version of the fix handed the guard the pair's whole text instead of its base: `4721USD`
+    is not digits and asked nothing, so the close of [E11] and the stop of [E12] were no
+    longer sent, and `004721` asked for conId 4721, so [E13] sent a close the tree before the
+    fix did not."""
     case = DIGITS[name]
     with a_strategys_holding(tmp_path, monkeypatch) as (world, executor, ts):
         the_service_writes_a_universe(world)
