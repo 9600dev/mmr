@@ -14,10 +14,14 @@ Two layers are driven, both through the real ``mmr_cli.dispatch``:
 Strict xfails assert the CORRECT behaviour for BUG-72 (a text that is not a
 date reaches IB as an expiry, and the first of several contracts is ordered).
 """
+import contextlib
+import datetime as dt
+import io
 import json
 from unittest.mock import MagicMock
 
 import pytest
+from hypothesis import example, given, settings, strategies as st
 from ib_async import Contract, Order, OrderStatus, Trade
 
 from non_stock_harness import OptionDesk, definition, sdk_over
@@ -457,6 +461,144 @@ def test_without_json_an_order_the_server_did_not_place_reads_as_failed(typed, c
 # of an answer that carries an exception, the other stream, and the words
 # and the orders that are on nobody's list.
 
+_PARSER = []
+
+
+def _typed_and_said(sdk, *words, as_json=True):
+    """The command as typed. Returns what it wrote to stdout and to stderr - both, whole. It takes no
+    fixture and builds the parser once (that takes a hundred times as long as running a command), so
+    a property can run it once per example."""
+    if not _PARSER:
+        _PARSER.append(mmr_cli.build_parser())
+    out, err = io.StringIO(), io.StringIO()
+    args = _PARSER[0].parse_args([*(['--json'] if as_json else []), *words])
+    mmr_cli._exit_code = 0
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        assert mmr_cli.dispatch(sdk, args) is True
+    return out.getvalue(), err.getvalue()
+
+
+def _documents(out):
+    """Every line of stdout as the JSON document it is; a line that is no document stays as its text,
+    so that it fails the comparison with what was expected instead of the parse."""
+    documents = []
+    for line in out.splitlines():
+        if line.strip():
+            try:
+                documents.append(json.loads(line))
+            except ValueError:
+                documents.append(line)
+    return documents
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('answer', ['refused', 'unknown', 'no reason given', "refused, in the journal's words"])
+@pytest.mark.parametrize('typed, case', [('spy', CASES[0]), ('BRK B', CASES[3])],
+                         ids=['a put at a limit', 'a put on a class share at market'])
+def test_under_json_the_document_is_all_that_is_said_of_an_order_that_was_not_placed(
+        typed, case, answer, side, action):
+    """Under --json the console's own lines go to stderr - and an operator at a terminal reads both
+    streams. A sentence about the order printed THERE ("Nothing was placed.") is as much something the
+    server did not say as one inside the document; so is a second document before the answer."""
+    words, expiry, strike, right = case[:4]
+    reply, said_by_the_server = NOT_PLACED[answer]
+    desk = OptionDesk(_answered_by_ib(typed), reply=reply())
+
+    out, err = _typed_and_said(sdk_over(desk), 'options', side, typed, *words)
+
+    assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
+    assert _documents(out) == [_failure_document(action, f'{typed.upper()} {expiry} {strike}{right}',
+                                                 said_by_the_server)]
+    assert out.count('\n') == 1, f'more than the one document is on stdout: {out!r}'
+    assert err == '', f'the server answered {answer!r} and the command adds, on stderr: {err!r}'
+    assert mmr_cli._exit_code == 1
+
+
+# Any words. Each of the wordings above is one somebody wrote down; a command that prints those as
+# given and treats the rest - a status it does not know, a long reason, a character outside ASCII,
+# a quote - differently has changed what the operator reads on the day the server says something
+# new. Text of any kind, alone and after each word the server opens an error text with.
+_OPENINGS = ['UNKNOWN: ', 'REJECTED: ', 'RETRYABLE: ', 'DEFERRED: ', 'PARTIAL: ', 'Order rejected - reason:',
+             'Direct order rejected: ']
+_ANY_WORDS = st.one_of(
+    st.text(max_size=300),
+    st.builds(lambda opening, rest: opening + rest, st.sampled_from(_OPENINGS), st.text(max_size=120)))
+# How the server builds a failure around its words: plainly, marked as having sent nothing, or from
+# the exception placement raised.
+_FAILED_AS = {
+    'failed': lambda words: SuccessFail.fail(error=words),
+    'failed, nothing was sent': lambda words: SuccessFail.never_sent(error=words),
+    'raised': lambda words: _raised(RuntimeError(words)),
+}
+# Any order. The tables above type four orders: a command that prints the answer as given for those,
+# and adds its sentence to an order for a hundred contracts, at a strike under 5 or at a limit above
+# 100, is met by none of them. The option and the order are drawn with the words.
+_ORDERS = st.fixed_dictionaries(dict(
+    typed=st.sampled_from(sorted(UNDERLYINGS_TYPED)),
+    expiry=st.dates(min_value=dt.date(2026, 1, 1), max_value=dt.date(2035, 12, 31)).map(dt.date.isoformat),
+    strike=st.integers(min_value=1, max_value=2_000_000).map(lambda cents: cents / 100),
+    right=st.sampled_from(['C', 'P']),
+    quantity=st.one_of(st.integers(min_value=1, max_value=5_000).map(float),
+                       st.floats(min_value=0.01, max_value=5_000, allow_nan=False, allow_infinity=False)),
+    limit=st.one_of(st.none(), st.integers(min_value=1, max_value=500_000).map(lambda cents: cents / 100)),
+))
+# Seven puts on SPY at 1.15; five hundred calls on a class share at five cents; half a put, far out, at market;
+# one call struck at fifty cents, at 250.00.
+_SEVEN_PUTS = dict(typed='spy', expiry='2026-06-19', strike=520.5, right='P', quantity=7.0, limit=1.15)
+_FIVE_HUNDRED_CALLS = dict(typed='BRK B', expiry='2027-01-15', strike=7.5, right='C', quantity=500.0, limit=0.05)
+_HALF_A_PUT = dict(typed='aapl', expiry='2031-12-19', strike=5125.0, right='P', quantity=0.5, limit=None)
+_A_CALL_DEEP_IN_THE_MONEY = dict(typed='spy', expiry='2028-03-17', strike=0.5, right='C', quantity=1.0, limit=250.0)
+# Words that open with a status no table above has, and hold a dash and an arrow outside ASCII - as the
+# real server's reasons do.
+_OPENS_WITH_PARTIAL = ('PARTIAL: the reduction was placed — the opening half was not; new trades go through '
+                       'propose → approve')
+
+
+def _as_typed(order):
+    """What an operator types after `options buy|sell` for ``order`` (no limit: at market), and the
+    line the command names the order by."""
+    price = ['--market'] if order['limit'] is None else ['--limit', str(order['limit'])]
+    words = [order['typed'], '-e', order['expiry'], '-s', str(order['strike']), '-r', order['right'],
+             '-q', str(order['quantity']), *price]
+    return words, f"{order['typed'].upper()} {order['expiry']} {order['strike']}{order['right']}"
+
+
+def _handed_over(desk, action, order):
+    """The premise of every example: the order typed is the ONE order the server was handed."""
+    sent, = desk.orders
+    assert (sent['action'], sent['quantity'], sent['limit_price'], sent['market_order']) == (
+        action, order['quantity'], order['limit'], order['limit'] is None)
+    assert (sent['contract'].conId, sent['contract'].strike, sent['contract'].right) == (
+        UNDERLYINGS_TYPED[order['typed']], order['strike'], order['right'])
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@settings(max_examples=300, deadline=None)
+@example(said_by_the_server='', failed_as='failed', order=_SEVEN_PUTS)
+@example(said_by_the_server=_JOURNAL_REJECTED + ': ' + 'the order would take the position above its cap; ' * 9,
+         failed_as='raised', order=_FIVE_HUNDRED_CALLS)
+@example(said_by_the_server='  UNKNOWN: "acknowledgement" timed out\n\treconcile \\ before retrying  ',
+         failed_as='failed, nothing was sent', order=_HALF_A_PUT)
+@example(said_by_the_server=_OPENS_WITH_PARTIAL, failed_as='failed', order=_A_CALL_DEEP_IN_THE_MONEY)
+@given(said_by_the_server=_ANY_WORDS, failed_as=st.sampled_from(sorted(_FAILED_AS)), order=_ORDERS)
+def test_under_json_whatever_the_server_s_words_the_document_holds_them_and_no_others(
+        side, action, said_by_the_server, failed_as, order):
+    """HARM. As in the table above - and neither the words nor the orders are a list. ONE document,
+    compared whole, and nothing on the other stream: for any words the server gives, however it
+    builds the failure around them, and any option, size and price instruction typed."""
+    words, line = _as_typed(order)
+    desk = OptionDesk(_answered_by_ib(order['typed']), reply=_FAILED_AS[failed_as](said_by_the_server))
+
+    out, err = _typed_and_said(sdk_over(desk), 'options', side, *words)
+
+    _handed_over(desk, action, order)
+    assert _documents(out) == [_failure_document(action, line, said_by_the_server)], (
+        f'{side} {" ".join(words)}: the server said {said_by_the_server!r} ({failed_as}) and the command '
+        f'printed {out!r}')
+    assert err == ''
+    assert mmr_cli._exit_code == 1
+
+
 @pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
 @pytest.mark.parametrize('answer', ['refused, nothing was sent', 'deferred', 'an approved proposal is required',
                                     "rejected by IB, in IB's words", 'an empty reason'])
@@ -502,6 +644,46 @@ def test_without_json_an_answer_built_from_an_exception_reads_in_the_server_s_wo
     assert text in (_failure_text(action, option, said_by_the_server),
                     _failure_text(action, option, said_by_the_server, said_by_the_server)), (
         f'the server answered {answer!r} - {said_by_the_server!r} - and the operator reads: {text!r}')
+    assert mmr_cli._exit_code == 1
+
+
+# Words the console prints as they are. Without --json the command prints through a console that reads
+# its text as markup: "[word]" is taken for a style and dropped, "[/word]" raises, a backslash escapes
+# the tag after it, and ":name:" becomes a pictogram. What that does to the server's words is pinned
+# below (NEW-WP-29-1, registered; NEW-WP-28-1); the property draws around it - no "[", no "\" and no ":"
+# inside a drawn word. The openings keep their colon: one followed by a blank starts nothing.
+_A_WORD = st.text(alphabet=st.characters(min_codepoint=33, max_codepoint=126, exclude_characters='[\\:'),
+                  min_size=1, max_size=24)
+_PRINTED_AS_GIVEN = st.builds(lambda opening, rest: opening + ' '.join(rest),
+                              st.sampled_from(['', *(opening for opening in _OPENINGS if opening.endswith(' '))]),
+                              st.lists(_A_WORD, max_size=8))
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@settings(max_examples=300, deadline=None)
+@example(said_by_the_server='', failed_as='failed', order=_SEVEN_PUTS)
+@example(said_by_the_server=_JOURNAL_RETRYABLE, failed_as='raised', order=_FIVE_HUNDRED_CALLS)
+@example(said_by_the_server=_IB_REJECTS, failed_as='failed, nothing was sent', order=_HALF_A_PUT)
+@example(said_by_the_server=_OPENS_WITH_PARTIAL, failed_as='failed', order=_A_CALL_DEEP_IN_THE_MONEY)
+@given(said_by_the_server=_PRINTED_AS_GIVEN, failed_as=st.sampled_from(sorted(_FAILED_AS)), order=_ORDERS)
+def test_without_json_whatever_the_server_s_words_the_text_is_the_failure_line_and_those_words(
+        side, action, said_by_the_server, failed_as, order):
+    """The same for the text an operator at the prompt reads: the line that says which order failed,
+    then the server's words - once, or twice when the answer carries them as its exception too - and
+    nothing else on either stream. For any order typed."""
+    words, line = _as_typed(order)
+    desk = OptionDesk(_answered_by_ib(order['typed']), reply=_FAILED_AS[failed_as](said_by_the_server))
+
+    out, err = _typed_and_said(sdk_over(desk), 'options', side, *words, as_json=False)
+
+    _handed_over(desk, action, order)
+    expected = {_failure_text(action, line, said_by_the_server)}
+    if failed_as == 'raised':
+        expected.add(_failure_text(action, line, said_by_the_server, said_by_the_server))
+    assert _one_line(out) in expected, (
+        f'{side} {" ".join(words)}: the server said {said_by_the_server!r} ({failed_as}) and the operator reads '
+        f'{_one_line(out)!r}')
+    assert err == ''
     assert mmr_cli._exit_code == 1
 
 
