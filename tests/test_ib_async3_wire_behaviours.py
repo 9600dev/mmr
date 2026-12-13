@@ -23,8 +23,8 @@ library's tables in memory, as the 2026-12 assessment ran) fails a test here.
 The codes are written out, not read from ib_async at collection time: a table
 emptied by an upgrade must fail a test, not shrink its parametrisation.
 
-The last two classes say what reaches the wire, order path by order path: for
-the orders MMR builds, driven through the real chokepoint and the real
+The last three classes say what reaches the wire, order path by order path:
+for the orders MMR builds, driven through the real chokepoint and the real
 ``IB.placeOrder``, the quantity and the prices on the wire are the decimals
 decided, a time in force is stated, and the account is the pinned one. The
 orders are the eight kinds of exit on each side, the protective legs of an
@@ -33,10 +33,13 @@ back after a rejected replacement. The exits are stated twice - as a property
 over the numbers, and as a table of numbers that a rounding would change,
 because a number rounded on one path is otherwise seen only by the run that
 happens to draw it there; the rest as tables of such numbers. The first of
-the two classes hands the orders to the Trader's methods; the second hands
+the three classes hands the orders to the Trader's methods; the second hands
 them to the RPC order entries above those methods, which is where every
 caller's order comes in - and where a number can be changed before the Trader
-has seen it.
+has seen it; the third hands them to the SDK methods above the entries, on
+the caller's side of the RPC, for the orders whose numbers nothing else held
+there (a protective order, an approved proposal, the emergency close, a
+resize).
 """
 import asyncio
 import logging
@@ -527,9 +530,9 @@ _EVERY_LEG_PATH = [(kind, side, tif) for kind in _LEG_KINDS for side in _SIDES f
 # tests behind every surviving mutant of order_lifecycle, order_structure and
 # ib_compat and constrain none. The property keeps there the sixty examples
 # it had before kind and side became parameters: four on each of sixteen paths.
-# (The class that hands the same orders to the RPC entries is kept out as
-# well: what it adds is trader_service_api.py, which is not in the scope
-# either.)
+# (The two classes that hand the same orders in further up - to the RPC
+# entries, to the SDK - are kept out as well: what they add is
+# trader_service_api.py and sdk.py, neither of them in the scope.)
 _UNDER_MUTMUT = 'MUTANT_UNDER_TEST' in os.environ
 not_in_the_mutation_oracle = pytest.mark.skipif(
     _UNDER_MUTMUT, reason='order construction sites outside the mutation scope; not under mutmut')
@@ -931,6 +934,23 @@ def _assert_names_its_intent_and_its_owner(order, owner):
         assert named == owner, order.orderRef
 
 
+def _assert_one_market_order(gateway, ib, side, quantity):
+    """The one frame written is a market order of ``side`` for ``quantity``
+    to the digit, for the day, on the pinned account."""
+    request, = gateway.place_requests()
+    order = request.order
+    assert (request.contract.conId, request.contract.exchange) == (100, 'SMART')
+    assert (order.orderType, order.action) == ('MKT', side)
+    assert _PLAIN_NUMBER.match(order.totalQuantity), order.totalQuantity
+    assert Decimal(order.totalQuantity) == Decimal(repr(quantity)), (
+        f'{side} {quantity!r} was decided and {order.totalQuantity} is on the wire')
+    assert not [field for field in ('lmtPrice', 'auxPrice', 'trailingPercent', 'trailStopPrice') if order.HasField(field)]
+    assert (order.tif, order.account, order.whatIf, order.transmit) == ('DAY', ACCOUNT, False, True)
+    trade, = ib.trades()
+    assert type(trade.order.totalQuantity) is Decimal and trade.order.totalQuantity == Decimal(repr(quantity))
+    return request
+
+
 @not_in_the_mutation_oracle
 class TestWhatAnRpcOrderEntryWasHandedIsWhatWasSent:
     """One call above the Trader's methods. The class above calls the Trader,
@@ -989,23 +1009,6 @@ class TestWhatAnRpcOrderEntryWasHandedIsWhatWasSent:
         for request in requests:
             assert split_order_reference(request.order.orderRef) == ('orb_x', 'wire-legs')
 
-    @staticmethod
-    def _assert_one_market_order(gateway, ib, side, quantity):
-        """The one frame written is a market order of ``side`` for
-        ``quantity`` to the digit, for the day, on the pinned account."""
-        request, = gateway.place_requests()
-        order = request.order
-        assert (request.contract.conId, request.contract.exchange) == (100, 'SMART')
-        assert (order.orderType, order.action) == ('MKT', side)
-        assert _PLAIN_NUMBER.match(order.totalQuantity), order.totalQuantity
-        assert Decimal(order.totalQuantity) == Decimal(repr(quantity)), (
-            f'{side} {quantity!r} was decided and {order.totalQuantity} is on the wire')
-        assert not [field for field in ('lmtPrice', 'auxPrice', 'trailingPercent', 'trailStopPrice') if order.HasField(field)]
-        assert (order.tif, order.account, order.whatIf, order.transmit) == ('DAY', ACCOUNT, False, True)
-        trade, = ib.trades()
-        assert type(trade.order.totalQuantity) is Decimal and trade.order.totalQuantity == Decimal(repr(quantity))
-        return request
-
     # The resize entry is handed a TARGET; what goes out is the difference between the position and it.
     # The third target is one as a caller computes it (a third of a hundred: 33.333333333333336).
     @pytest.mark.parametrize('held, target', [(100, 33.3333), (-250, -112.8766), (137.1234, 100 / 3)],
@@ -1020,7 +1023,7 @@ class TestWhatAnRpcOrderEntryWasHandedIsWhatWasSent:
         assert result.is_success(), result.error
         trim = abs(float(held) - target)
         assert round(trim, 2) != trim                           # a number a rounding would change
-        request = self._assert_one_market_order(gateway, ib, 'SELL' if held > 0 else 'BUY', trim)
+        request = _assert_one_market_order(gateway, ib, 'SELL' if held > 0 else 'BUY', trim)
         assert split_order_reference(request.order.orderRef)[1] == _RPC_INTENT
         assert result.obj['order_ids'] == [request.orderId] and result.obj['target_quantity'] == target
 
@@ -1039,7 +1042,7 @@ class TestWhatAnRpcOrderEntryWasHandedIsWhatWasSent:
         result = await TraderServiceApi(trader).emergency_close_position(100, asked, 'orb_x', _RPC_INTENT)
 
         assert result.is_success(), result.error
-        request = self._assert_one_market_order(gateway, ib, 'SELL' if Decimal(held) > 0 else 'BUY', sent)
+        request = _assert_one_market_order(gateway, ib, 'SELL' if Decimal(held) > 0 else 'BUY', sent)
         assert split_order_reference(request.order.orderRef) == ('orb_x', _RPC_INTENT)
 
     # The direct entry is also handed AMOUNTS: money in the account's currency, turned into whole shares at
@@ -1072,3 +1075,168 @@ class TestWhatAnRpcOrderEntryWasHandedIsWhatWasSent:
         else:
             assert order.HasField('lmtPrice') and order.lmtPrice == limit
         assert (order.tif, order.account) == ('DAY', ACCOUNT)
+
+
+# ---------------------------------------------------------------------------
+# One call further up: the SDK
+# ---------------------------------------------------------------------------
+
+_PROTECTIVE_PATHS = [path for path in _EVERY_PATH if _RPC_ENTRY_OF[path[0]] == 'place_standalone_order']
+_EXPRESSIVE_PATHS = [path for path in _EVERY_PATH if _RPC_ENTRY_OF[path[0]] == 'place_expressive_order']
+# An entry that opens, with each kind of legs, on each side: a BUY for the day, a SELL till cancelled.
+_APPROVED_LEG_PATHS = [(kind, side, 'DAY' if side == 'BUY' else 'GTC') for kind in _LEG_KINDS for side in _SIDES]
+
+
+def _sdk_over(trader):
+    """The production SDK (``trader.sdk.MMR``) with ``trader``'s own RPC API
+    as its trader_service, in process: ``command_harness.sdk_over`` binds
+    every call the SDK makes against the real endpoint's signature and runs
+    the endpoint to completion. The held instrument is in the SDK's cache as
+    a portfolio read leaves it, and in the Trader's catalogue (production's
+    resolver over an in-memory universe) for the one caller that looks it up
+    by conId."""
+    from command_harness import Listing, catalogue, sdk_over
+    record = _position_record()
+    trader.universe_accessor = catalogue(
+        (Listing(record.conId, record.symbol, 'SMART', record.primaryExchange, record.currency),))
+    mmr, _recorded = sdk_over(TraderServiceApi(trader))
+    mmr._contract_map[record.symbol] = record
+    return mmr
+
+
+def _send_protective_from_the_sdk(tmp, kind, side, quantity, price, percent, tif, owner):
+    """One protective order of ``kind`` handed to ``MMR.place_protective_order``.
+    Named, it is handed over as the executor hands its stop over (the
+    strategy's name and the executor's own intent id); not named, as
+    `mmr protect` does (neither: the SDK makes the intent id up). Returns
+    the frames written for it."""
+    held = 1_000_000 if side == 'SELL' else -1_000_000
+    trader, ib, gateway = trader_on_real_ib(tmp, held=held)
+    trader.ACCEPTANCE_TIMEOUT_S = 2.0
+    gateway.acknowledge_orders('PreSubmitted')
+    try:
+        prices = dict(aux_price=0.0, limit_price=0.0, trailing_percent=0.0)        # `mmr protect` states all three
+        prices.update({'STP': dict(aux_price=price), 'TRAIL %': dict(trailing_percent=percent),
+                       'TRAIL amount': dict(aux_price=price), 'LMT': dict(limit_price=price)}[kind])
+        named = {} if owner is None else dict(order_ref=owner, client_intent_id=_RPC_INTENT)
+        result = _sdk_over(trader).place_protective_order(
+            symbol='AUDIT', action=side, quantity=quantity, order_type=kind.split()[0], tif=tif,
+            exchange='', currency='USD', con_id=100, **prices, **named)
+        assert result.is_success(), result.error
+        return gateway.place_requests(), ib.trades()
+    finally:
+        close_trader(trader)
+
+
+def _approve_from_the_sdk(tmp, held, side, quantity, execution):
+    """One proposal of the strategy ``orb_x`` - ``side`` ``quantity`` with
+    the execution spec ``execution`` - stored as `propose` stores it and
+    handed to ``MMR.approve``. Returns the frames written for it and the
+    intent id the SDK gives its order."""
+    from trader.data.proposal_store import ProposalStore
+    from trader.trading.proposal import ExecutionSpec, TradeProposal
+    from trader.trading.risk_gate import RiskGate, RiskLimits
+    trader, ib, gateway = trader_on_real_ib(tmp, held=held)
+    trader.risk_gate = RiskGate(RiskLimits(), trader.event_store)       # an opening order needs a gate to say yes
+    gateway.acknowledge_orders('Submitted')
+    try:
+        mmr = _sdk_over(trader)
+        mmr._prop_store = ProposalStore(str(tmp / 'proposals.duckdb'))
+        proposal_id = mmr._prop_store.add(TradeProposal(
+            symbol='AUDIT', action=side, quantity=quantity, execution=ExecutionSpec(**execution),
+            metadata={'con_id': 100, 'strategy': 'orb_x'}))
+        result = mmr.approve(proposal_id)
+        assert result.is_success(), result.error
+        return gateway.place_requests(), ib.trades(), f'proposal:{proposal_id}'
+    finally:
+        close_trader(trader)
+
+
+@not_in_the_mutation_oracle
+class TestWhatTheSdkWasHandedIsWhatWasSent:
+    """One call further up again, on the caller's side of the RPC: the SDK
+    methods that hand an order to those entries - ``place_protective_order``
+    (every `mmr protect`, every executor stop), ``approve`` (every proposal;
+    the executor's opens and closes are proposals), ``emergency_close_position``
+    and ``execute_resize_plan``. What the SDK hands the RPC is the subject of
+    the files on tests/command_harness.py and of the approve pipeline's spec,
+    and for ``buy`` / ``sell`` they hold it with numbers that have digits.
+    For a protective order they ask for a stop at 120, a take-profit at 180
+    and a trail of 8, and a proposal's prices are all drawn through a
+    rounding to cents - numbers a rounding leaves alone: the stop's trigger
+    rounded to cents in ``place_protective_order``, or a proposal's prices
+    in ``approve``, passed every test that reaches the method. So these
+    orders are sent from the SDK method itself - the production ``MMR``, the
+    real RPC entry, the real stack, the wire - and the emergency close and
+    the resize plan with them."""
+
+    @pytest.mark.parametrize('owner', list(_OWNERS.values()), ids=list(_OWNERS))
+    @pytest.mark.parametrize('quantity, price, percent', list(_ROWS.values()), ids=list(_ROWS))
+    @pytest.mark.parametrize('kind, side, tif', _PROTECTIVE_PATHS, ids=[' '.join(path) for path in _PROTECTIVE_PATHS])
+    def test_a_protective_order_goes_out_as_the_sdk_was_handed_it(
+            self, tmp_path, kind, side, tif, quantity, price, percent, owner):
+        requests, trades = _send_protective_from_the_sdk(tmp_path, kind, side, quantity, price, percent, tif, owner)
+        _assert_sent_as_decided(requests, trades, kind, side, quantity, price, percent, tif)
+        named, intent = split_order_reference(requests[0].order.orderRef)
+        if owner is None:
+            assert named == '' and intent.startswith('protective:'), requests[0].order.orderRef
+        else:
+            assert (named, intent) == (owner, _RPC_INTENT), requests[0].order.orderRef
+
+    # A proposal that CLOSES: what was reviewed - the quantity, the limit, the time in force - is what goes out.
+    @pytest.mark.parametrize('quantity, price, percent', list(_ROWS.values()), ids=list(_ROWS))
+    @pytest.mark.parametrize('kind, side, tif', _EXPRESSIVE_PATHS, ids=[' '.join(path) for path in _EXPRESSIVE_PATHS])
+    def test_an_approved_proposal_that_closes_goes_out_as_it_was_stored(
+            self, tmp_path, kind, side, tif, quantity, price, percent):
+        execution = dict(order_type='MARKET', tif=tif) if kind == 'expressive MKT' else dict(
+            order_type='LIMIT', limit_price=price, tif=tif)
+        requests, trades, intent = _approve_from_the_sdk(
+            tmp_path, 1_000_000 if side == 'SELL' else -1_000_000, side, quantity, execution)
+        _assert_sent_as_decided(requests, trades, kind, side, quantity, price, percent, tif)
+        assert split_order_reference(requests[0].order.orderRef) == ('orb_x', intent)
+
+    # ... and one that OPENS, with its legs.
+    @pytest.mark.parametrize('numbers', list(_LEG_ROWS.values()), ids=list(_LEG_ROWS))
+    @pytest.mark.parametrize('kind, side, tif', _APPROVED_LEG_PATHS, ids=[' '.join(path) for path in _APPROVED_LEG_PATHS])
+    def test_an_approved_proposal_that_opens_goes_out_with_the_legs_it_was_stored_with(
+            self, tmp_path, kind, side, tif, numbers):
+        quantity, entry, above, below, percent, amount = numbers
+        target, stop = (above, below) if side == 'BUY' else (below, above)      # a short's bracket is mirrored
+        execution = dict(order_type='LIMIT', limit_price=entry, tif=tif, **{
+            'bracket': dict(exit_type='BRACKET', take_profit_price=target, stop_loss_price=stop),
+            'stop-loss leg': dict(exit_type='STOP_LOSS', stop_loss_price=stop),
+            'trailing leg %': dict(exit_type='TRAILING_STOP', trailing_stop_percent=percent),
+            'trailing leg amount': dict(exit_type='TRAILING_STOP', trailing_stop_amount=amount),
+        }[kind])
+        requests, trades, intent = _approve_from_the_sdk(tmp_path, 0, side, quantity, execution)
+        _assert_legs_sent_as_decided(requests, trades, kind, side, quantity, entry, target, stop, percent, amount, tif)
+        for request in requests:
+            assert split_order_reference(request.order.orderRef) == ('orb_x', intent)
+
+    @pytest.mark.parametrize('held, asked, sent', [
+        ('137.1234', 37.1234, 37.1234), ('137.1234', 100 / 3, 100 / 3), ('137.1234', 500.0, 137.1234),
+        ('-83.4321', 33.3333, 33.3333), ('-83.4321', 500.0, 83.4321),
+    ], ids=['part of a long', 'a computed part of a long', 'more than the long', 'part of a short', 'more than the short'])
+    def test_an_emergency_close_goes_out_for_what_the_sdk_was_asked(self, stack, held, asked, sent):
+        trader, ib, gateway = stack(held=held)
+        gateway.acknowledge_orders('Submitted')
+
+        result = _sdk_over(trader).emergency_close_position(100, asked, 'orb_x', _RPC_INTENT)
+
+        assert result.is_success(), result.error
+        request = _assert_one_market_order(gateway, ib, 'SELL' if Decimal(held) > 0 else 'BUY', sent)
+        assert split_order_reference(request.order.orderRef) == ('orb_x', _RPC_INTENT)
+
+    @pytest.mark.parametrize('held, target', [(100, 33.3333), (-250, -112.8766), (137.1234, 100 / 3)],
+                             ids=['a long', 'a short', 'a computed target'])
+    def test_a_resize_plan_trims_by_the_difference_to_the_target_it_names(self, stack, held, target):
+        trader, ib, gateway = stack(held=held)
+        gateway.acknowledge_orders('Submitted')
+        plan = {'adjustments': [{'symbol': 'AUDIT', 'conId': 100, 'target_qty': target, 'client_intent_id': _RPC_INTENT}]}
+
+        outcome = _sdk_over(trader).execute_resize_plan(plan)
+
+        assert outcome['failures'] == [] and len(outcome['successes']) == 1, outcome
+        request = _assert_one_market_order(gateway, ib, 'SELL' if held > 0 else 'BUY', abs(float(held) - target))
+        assert split_order_reference(request.order.orderRef)[1] == _RPC_INTENT
+        assert plan['adjustments'][0]['order_ids'] == [request.orderId]
