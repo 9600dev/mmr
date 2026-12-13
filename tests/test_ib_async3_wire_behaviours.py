@@ -23,8 +23,8 @@ library's tables in memory, as the 2026-12 assessment ran) fails a test here.
 The codes are written out, not read from ib_async at collection time: a table
 emptied by an upgrade must fail a test, not shrink its parametrisation.
 
-The last class says what reaches the wire, order path by order path: for the
-orders MMR builds, driven through the real chokepoint and the real
+The last two classes say what reaches the wire, order path by order path: for
+the orders MMR builds, driven through the real chokepoint and the real
 ``IB.placeOrder``, the quantity and the prices on the wire are the decimals
 decided, a time in force is stated, and the account is the pinned one. The
 orders are the eight kinds of exit on each side, the protective legs of an
@@ -32,7 +32,11 @@ entry that opens a position, the server resize's trim and the stop that is put
 back after a rejected replacement. The exits are stated twice - as a property
 over the numbers, and as a table of numbers that a rounding would change,
 because a number rounded on one path is otherwise seen only by the run that
-happens to draw it there; the rest as tables of such numbers.
+happens to draw it there; the rest as tables of such numbers. The first of
+the two classes hands the orders to the Trader's methods; the second hands
+them to the RPC order entries above those methods, which is where every
+caller's order comes in - and where a number can be changed before the Trader
+has seen it.
 """
 import asyncio
 import logging
@@ -61,6 +65,7 @@ from trader.objects import Action
 from trader.trading import order_acceptance as oa
 from trader.trading.execution_replay import replay_execution_history
 from trader.trading.order_lifecycle import OrderLifecycleTracker
+from trader.trading.order_reference import split_order_reference
 
 ACCOUNT = 'DU_REVIEW_FAKE'
 AAA = Stock('AAA', 'SMART', 'USD', conId=1)
@@ -522,19 +527,67 @@ _EVERY_LEG_PATH = [(kind, side, tif) for kind in _LEG_KINDS for side in _SIDES f
 # tests behind every surviving mutant of order_lifecycle, order_structure and
 # ib_compat and constrain none. The property keeps there the sixty examples
 # it had before kind and side became parameters: four on each of sixteen paths.
+# (The class that hands the same orders to the RPC entries is kept out as
+# well: what it adds is trader_service_api.py, which is not in the scope
+# either.)
 _UNDER_MUTMUT = 'MUTANT_UNDER_TEST' in os.environ
 not_in_the_mutation_oracle = pytest.mark.skipif(
     _UNDER_MUTMUT, reason='order construction sites outside the mutation scope; not under mutmut')
 
 
-async def _send_one(tmp, kind, side, quantity, price, percent, tif):
-    """Place one exit of ``kind`` through the real stack; return the frames written for it."""
+def _position_record():
+    """The held instrument as a caller of the RPC API holds it: a position
+    record - no exchange, its listing in ``primaryExchange``."""
+    return Stock('AUDIT', '', 'USD', conId=100, primaryExchange='NYSE')
+
+
+# The RPC entry each kind of exit comes in through, one call above the
+# Trader's method of the same name.
+_RPC_ENTRY_OF = {
+    'STP': 'place_standalone_order', 'TRAIL %': 'place_standalone_order', 'TRAIL amount': 'place_standalone_order',
+    'LMT': 'place_standalone_order',
+    'expressive MKT': 'place_expressive_order', 'expressive LMT': 'place_expressive_order',
+    'simple MKT': 'place_order_simple', 'simple LMT': 'place_order_simple',
+}
+_RPC_INTENT = 'wire-rpc'
+
+
+async def _through_its_rpc_entry(api, kind, side, quantity, price, percent, tif, owner):
+    """The exit of ``kind`` handed to the RPC entry its callers use, as they
+    hand it over: a position record, the side as text, the caller's intent
+    id, and - when ``owner`` is given - the name of the strategy that owns
+    the order (left out, the entry's own default stands)."""
+    contract, entry = _position_record(), _RPC_ENTRY_OF[kind]
+    if entry == 'place_standalone_order':
+        terms = {'STP': dict(aux_price=price), 'TRAIL %': dict(trailing_percent=percent),
+                 'TRAIL amount': dict(aux_price=price), 'LMT': dict(limit_price=price)}[kind]
+        named = {} if owner is None else {'order_ref': owner}
+        return await api.place_standalone_order(
+            contract, side, quantity, kind.split()[0], tif=tif, client_intent_id=_RPC_INTENT, **terms, **named)
+    named = {} if owner is None else {'algo_name': owner}
+    if entry == 'place_expressive_order':
+        spec = {'order_type': 'MARKET', 'tif': tif} if kind == 'expressive MKT' else {
+            'order_type': 'LIMIT', 'limit_price': price, 'tif': tif}
+        return await api.place_expressive_order(contract, side, quantity, spec, client_intent_id=_RPC_INTENT, **named)
+    return await api.place_order_simple(
+        contract, side, None, quantity, None if kind == 'simple MKT' else price,
+        market_order=kind == 'simple MKT', client_intent_id=_RPC_INTENT, **named)
+
+
+async def _send_one(tmp, kind, side, quantity, price, percent, tif, *, through_rpc=False, owner=None):
+    """Place one exit of ``kind`` through the real stack; return the frames written for it.
+
+    ``through_rpc`` hands it to the RPC order entry (``TraderServiceApi``)
+    instead of the Trader's method behind that entry."""
     held = 1_000_000 if side == 'SELL' else -1_000_000
     trader, ib, gateway = trader_on_real_ib(tmp, held=held)
     trader.ACCEPTANCE_TIMEOUT_S = 2.0
     gateway.acknowledge_orders('PreSubmitted')
     try:
-        if kind == 'STP':
+        if through_rpc:
+            result = await _through_its_rpc_entry(
+                TraderServiceApi(trader), kind, side, quantity, price, percent, tif, owner)
+        elif kind == 'STP':
             result = await trader.place_standalone_order(_stock(), side, quantity, 'STP', aux_price=price, tif=tif)
         elif kind == 'TRAIL %':
             result = await trader.place_standalone_order(_stock(), side, quantity, 'TRAIL', trailing_percent=percent, tif=tif)
@@ -561,9 +614,12 @@ async def _send_one(tmp, kind, side, quantity, price, percent, tif):
         close_trader(trader)
 
 
-async def _send_opening(tmp, kind, side, quantity, entry, target, stop, percent, amount, tif):
+async def _send_opening(tmp, kind, side, quantity, entry, target, stop, percent, amount, tif, *, through_rpc=False):
     """Place one LIMIT entry that OPENS a position, with the protective legs
-    of ``kind``, through the real stack; return the frames written for it."""
+    of ``kind``, through the real stack; return the frames written for it.
+
+    ``through_rpc`` hands it to the expressive RPC entry instead of the
+    Trader's method behind it (the two take the same arguments)."""
     from trader.trading.risk_gate import RiskGate, RiskLimits
     trader, ib, gateway = trader_on_real_ib(tmp, held=0)
     trader.risk_gate = RiskGate(RiskLimits(), trader.event_store)       # an opening order needs a gate to say yes
@@ -575,7 +631,8 @@ async def _send_opening(tmp, kind, side, quantity, entry, target, stop, percent,
         'trailing leg amount': dict(exit_type='TRAILING_STOP', trailing_stop_amount=amount),
     }[kind]}
     try:
-        result = await trader.place_expressive_order(
+        door = TraderServiceApi(trader) if through_rpc else trader
+        result = await door.place_expressive_order(
             _stock(), side, quantity, spec, algo_name='orb_x', client_intent_id='wire-legs')
         assert result.is_success(), result.error
         return gateway.place_requests(), ib.trades()
@@ -824,3 +881,194 @@ class TestWhatWasDecidedIsWhatWasSent:
         closing = [t for t in ib.trades() if t.order.orderType == 'MKT'][0]
         assert type(closing.order.totalQuantity) is Decimal
         assert closing.order.totalQuantity == Decimal(repr(clamped))
+
+
+# ---------------------------------------------------------------------------
+# One call up: the RPC order entries
+# ---------------------------------------------------------------------------
+
+# The Trader's doors for an order. Whatever sends one - the CLI, the SDK, the
+# auto-executor, the dashboard - comes into the trading service through an RPC
+# endpoint that hands it to one of these four.
+# (tests/test_rpc_surface_classification.py holds the whole RPC surface to
+# its table; what is read here is which endpoints of it carry an order's
+# numbers.)
+_TRADER_ORDER_DOORS = ('place_standalone_order', 'place_expressive_order', 'place_order_simple', 'resize_position')
+# The executor names the strategy that owns an order on every order it sends;
+# `mmr protect`, `mmr close` and `mmr buy` name nobody.
+_OWNERS = {'named by its owner': 'orb_x', 'not named': None}
+
+
+def _rpc_endpoints_that_hand_the_trader_an_order():
+    """Read from the source of ``TraderServiceApi``: the ``@rpcmethod``s in
+    which ``self.trader.<one of the order doors>`` occurs."""
+    import ast
+    import inspect
+
+    from trader.messaging import trader_service_api
+    api = next(node for node in ast.parse(inspect.getsource(trader_service_api)).body
+               if isinstance(node, ast.ClassDef) and node.name == 'TraderServiceApi')
+    found = set()
+    for method in api.body:
+        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not any(isinstance(decorator, ast.Name) and decorator.id == 'rpcmethod' for decorator in method.decorator_list):
+            continue
+        if any(isinstance(node, ast.Attribute) and node.attr in _TRADER_ORDER_DOORS
+               and isinstance(node.value, ast.Attribute) and node.value.attr == 'trader'
+               for node in ast.walk(method)):
+            found.add(method.name)
+    return found
+
+
+def _assert_names_its_intent_and_its_owner(order, owner):
+    """The order carries the intent id its caller gave (what a retry of the
+    same request is recognised by) and, when the caller named the strategy
+    that owns it, that name (what its fill is attributed by)."""
+    named, intent = split_order_reference(order.orderRef)
+    assert intent == _RPC_INTENT, order.orderRef
+    if owner is not None:
+        assert named == owner, order.orderRef
+
+
+@not_in_the_mutation_oracle
+class TestWhatAnRpcOrderEntryWasHandedIsWhatWasSent:
+    """One call above the Trader's methods. The class above calls the Trader,
+    so a number changed in an RPC ENTRY - a stop's trigger rounded to cents
+    in ``place_standalone_order``, which every ``mmr protect --stop`` and
+    every executor stop passes through - reached the wire changed with every
+    test above passing. Here the same orders are handed to the entries, as
+    their callers hand them over (a position record, the side as text, an
+    intent id, the owner's name or none), and held to the same statement
+    with the same rows of numbers: what the entry was handed is what was
+    sent. Two entries also work a number out themselves - the emergency
+    close its quantity, the direct entry the shares an amount buys when
+    proposals are required - and that number is held to the digit too."""
+
+    def test_the_entries_sent_through_here_are_every_rpc_endpoint_that_hands_the_trader_an_order(self):
+        # The eight kinds of exit come in through three entries; the resize and the emergency close have
+        # a test of their own below. An endpoint added tomorrow that places an order is one more place a
+        # number can be changed on its way in: it fails here until it is sent through as well.
+        assert set(_RPC_ENTRY_OF) == set(_KINDS)
+        sent_through = set(_RPC_ENTRY_OF.values()) | {'resize_position', 'emergency_close_position'}
+        assert _rpc_endpoints_that_hand_the_trader_an_order() == sent_through
+
+    @pytest.mark.parametrize('owner', list(_OWNERS.values()), ids=list(_OWNERS))
+    @pytest.mark.parametrize('quantity, price, percent', list(_ROWS.values()), ids=list(_ROWS))
+    @pytest.mark.parametrize('kind, side, tif', _EVERY_PATH, ids=[' '.join(path) for path in _EVERY_PATH])
+    def test_on_every_path_what_the_entry_was_handed_goes_out_unchanged(
+            self, tmp_path, kind, side, tif, quantity, price, percent, owner):
+        requests, trades = asyncio.run(_send_one(
+            tmp_path, kind, side, quantity, price, percent, tif, through_rpc=True, owner=owner))
+        _assert_sent_as_decided(requests, trades, kind, side, quantity, price, percent, tif)
+        _assert_names_its_intent_and_its_owner(requests[0].order, owner)
+
+    @pytest.mark.parametrize('side', _SIDES)
+    @pytest.mark.parametrize('kind', _KINDS)
+    @settings(max_examples=10, deadline=None)
+    @given(quantity=_QUANTITY, price=_PRICE, percent=_PERCENT, tif=st.sampled_from(_TIFS),
+           owner=st.sampled_from(tuple(_OWNERS.values())))
+    def test_whatever_the_numbers_the_entry_hands_them_on_as_they_are(
+            self, kind, side, quantity, price, percent, tif, owner):
+        with tempfile.TemporaryDirectory() as tmp:
+            requests, trades = asyncio.run(_send_one(
+                Path(tmp), kind, side, quantity, price, percent, tif, through_rpc=True, owner=owner))
+        _assert_sent_as_decided(requests, trades, kind, side, quantity, price, percent, tif)
+        _assert_names_its_intent_and_its_owner(requests[0].order, owner)
+
+    # The execution spec of the expressive entry carries four more prices: the legs of an entry that opens.
+    @pytest.mark.parametrize('numbers', list(_LEG_ROWS.values()), ids=list(_LEG_ROWS))
+    @pytest.mark.parametrize('kind, side, tif', _EVERY_LEG_PATH, ids=[' '.join(path) for path in _EVERY_LEG_PATH])
+    def test_the_legs_of_an_opening_order_go_out_as_the_expressive_entry_was_handed_them(
+            self, tmp_path, kind, side, tif, numbers):
+        quantity, entry, above, below, percent, amount = numbers
+        target, stop = (above, below) if side == 'BUY' else (below, above)      # a short's bracket is mirrored
+        requests, trades = asyncio.run(_send_opening(
+            tmp_path, kind, side, quantity, entry, target, stop, percent, amount, tif, through_rpc=True))
+        _assert_legs_sent_as_decided(requests, trades, kind, side, quantity, entry, target, stop, percent, amount, tif)
+        for request in requests:
+            assert split_order_reference(request.order.orderRef) == ('orb_x', 'wire-legs')
+
+    @staticmethod
+    def _assert_one_market_order(gateway, ib, side, quantity):
+        """The one frame written is a market order of ``side`` for
+        ``quantity`` to the digit, for the day, on the pinned account."""
+        request, = gateway.place_requests()
+        order = request.order
+        assert (request.contract.conId, request.contract.exchange) == (100, 'SMART')
+        assert (order.orderType, order.action) == ('MKT', side)
+        assert _PLAIN_NUMBER.match(order.totalQuantity), order.totalQuantity
+        assert Decimal(order.totalQuantity) == Decimal(repr(quantity)), (
+            f'{side} {quantity!r} was decided and {order.totalQuantity} is on the wire')
+        assert not [field for field in ('lmtPrice', 'auxPrice', 'trailingPercent', 'trailStopPrice') if order.HasField(field)]
+        assert (order.tif, order.account, order.whatIf, order.transmit) == ('DAY', ACCOUNT, False, True)
+        trade, = ib.trades()
+        assert type(trade.order.totalQuantity) is Decimal and trade.order.totalQuantity == Decimal(repr(quantity))
+        return request
+
+    # The resize entry is handed a TARGET; what goes out is the difference between the position and it.
+    # The third target is one as a caller computes it (a third of a hundred: 33.333333333333336).
+    @pytest.mark.parametrize('held, target', [(100, 33.3333), (-250, -112.8766), (137.1234, 100 / 3)],
+                             ids=['a long', 'a short', 'a computed target'])
+    @pytest.mark.asyncio
+    async def test_a_resize_trims_by_the_difference_to_the_target_its_entry_was_handed(self, stack, held, target):
+        trader, ib, gateway = stack(held=held)
+        gateway.acknowledge_orders('Submitted')
+
+        result = await TraderServiceApi(trader).resize_position(_position_record(), target, client_intent_id=_RPC_INTENT)
+
+        assert result.is_success(), result.error
+        trim = abs(float(held) - target)
+        assert round(trim, 2) != trim                           # a number a rounding would change
+        request = self._assert_one_market_order(gateway, ib, 'SELL' if held > 0 else 'BUY', trim)
+        assert split_order_reference(request.order.orderRef)[1] == _RPC_INTENT
+        assert result.obj['order_ids'] == [request.orderId] and result.obj['target_quantity'] == target
+
+    # The emergency close computes its quantity in the entry itself: what was asked for, or what is held
+    # when that is less. Both to the digit - a position of 137.1234 shares, a short of 83.4321.
+    @pytest.mark.parametrize('held, asked, sent', [
+        ('137.1234', 37.1234, 37.1234), ('137.1234', 100 / 3, 100 / 3), ('137.1234', 500.0, 137.1234),
+        ('-83.4321', 33.3333, 33.3333), ('-83.4321', 500.0, 83.4321),
+    ], ids=['part of a long', 'a computed part of a long', 'more than the long', 'part of a short', 'more than the short'])
+    @pytest.mark.asyncio
+    async def test_an_emergency_close_goes_out_for_what_was_asked_and_never_for_more_than_is_held(
+            self, stack, held, asked, sent):
+        trader, ib, gateway = stack(held=held)
+        gateway.acknowledge_orders('Submitted')
+
+        result = await TraderServiceApi(trader).emergency_close_position(100, asked, 'orb_x', _RPC_INTENT)
+
+        assert result.is_success(), result.error
+        request = self._assert_one_market_order(gateway, ib, 'SELL' if Decimal(held) > 0 else 'BUY', sent)
+        assert split_order_reference(request.order.orderRef) == ('orb_x', _RPC_INTENT)
+
+    # The direct entry is also handed AMOUNTS: money in the account's currency, turned into whole shares at
+    # the quote (10 here, on both sides). 1,239.999 buys 123 shares and a fraction; the same amount rounded
+    # to cents is 1,240.00 - and 124 shares. With `require_proposal_approval` on, the entry sizes the amount
+    # ITSELF, to ask how much of the order opens a position (none of it here: a close needs no proposal),
+    # and hands the Trader the shares instead of the money: the same sum, written a second time.
+    @pytest.mark.parametrize('proposals_required', [False, True], ids=['sized by the Trader', 'sized by the entry'])
+    @pytest.mark.parametrize('limit', [None, 12.3456], ids=['at the market', 'at a limit'])
+    @pytest.mark.parametrize('side', _SIDES)
+    @pytest.mark.asyncio
+    async def test_an_amount_handed_to_the_direct_entry_is_the_amount_that_is_sized(
+            self, stack, side, limit, proposals_required):
+        trader, ib, gateway = stack(held=1_000_000 if side == 'SELL' else -1_000_000)
+        trader.require_proposal_approval = proposals_required
+        gateway.acknowledge_orders('Submitted')
+
+        result = await TraderServiceApi(trader).place_order_simple(
+            _position_record(), side, 1239.999, None, limit, market_order=limit is None, client_intent_id=_RPC_INTENT)
+
+        assert result.is_success(), result.error
+        request, = gateway.place_requests()
+        order = request.order
+        assert (order.action, order.orderType) == (side, 'MKT' if limit is None else 'LMT')
+        assert _PLAIN_NUMBER.match(order.totalQuantity), order.totalQuantity
+        assert Decimal(order.totalQuantity) == 123, (
+            f'1239.999 at a quote of 10 is 123 whole shares and {order.totalQuantity} are on the wire')
+        if limit is None:
+            assert not order.HasField('lmtPrice')
+        else:
+            assert order.HasField('lmtPrice') and order.lmtPrice == limit
+        assert (order.tif, order.account) == ('DAY', ACCOUNT)
