@@ -1169,6 +1169,20 @@ _ALSO_SAID = {
                      reasoning='rebalance sleeve s2p as_of 2026-12-01: held 0 -> target 40, weight 0.0125'),
 }
 
+# Two of the four sign EVERY row they write: a strategy's executor (the three
+# things above are all it ever says of a proposal) and the rebalancer (its
+# batch as the source, the sleeve's group). In the named cases their rows are
+# signed whatever the last column says, so that a wrong line which tells "a
+# strategy's proposal" or "a sleeve's" by its signature - and not by its
+# metadata - meets every way of sizing, both sides and every order, as one
+# that tells it by the metadata does. For the rebalancer the last column adds
+# its reasoning; for an operator and for the writer that names itself it
+# decides whether anything is said at all.
+_SIGNS_EVERY_ROW = {
+    EXECUTOR: _ALSO_SAID[EXECUTOR],
+    REBALANCER: {name: _ALSO_SAID[REBALANCER][name] for name in ('source', 'group')},
+}
+
 
 def _as_drawn(number: int, kind: tuple) -> dict:
     """One row of the table as the arguments the two properties draw: the
@@ -1201,7 +1215,7 @@ def _as_drawn(number: int, kind: tuple) -> dict:
                          outside_rth=outside_rth, allow_overnight=overnight, **exit_legs)
     return dict(instrument=listing, priced_order=(market, side, spec), size=size, writer=writer,
                 lost=first_attempt, move=moves, notes={'note': 'looked at it again', 'batch': 3} if noted else {},
-                also_said=_ALSO_SAID[writer] if says_more else {})
+                also_said={**_SIGNS_EVERY_ROW.get(writer, {}), **(_ALSO_SAID[writer] if says_more else {})})
 
 
 _NAMED_CASES = [_as_drawn(number, kind) for number, kind in enumerate(_NAMED_KINDS)]
@@ -1257,6 +1271,13 @@ def test_the_named_kinds_hold_every_pair_of_ways_two_proposals_can_differ():
     assert set(_as_written_by(EXECUTOR, BHP)[0]) == set(executor_proposal(BHP, 'BUY')['metadata'])
     assert _ALSO_SAID[EXECUTOR] == dict(source='strategy:orb_bhp', confidence=0.8,
                                         reasoning='auto-executed open for orb_bhp: signal')
+    # ... the two writers that sign every row are signed in every named case,
+    # and some rows of the other two say nothing more than the block shows.
+    assert set(_SIGNS_EVERY_ROW) == {EXECUTOR, REBALANCER}
+    for case in _NAMED_CASES:
+        signature = _SIGNS_EVERY_ROW.get(case['writer'], {})
+        assert signature.items() <= case['also_said'].items(), case['writer']
+    assert sum(1 for case in _NAMED_CASES if not case['also_said']) >= 4
 
     default = dataclasses.asdict(ExecutionSpec())
     differs = set()
@@ -1317,7 +1338,10 @@ def test_each_named_kind_of_proposal_leaves_as_the_order_that_was_reviewed(
     columns the block does not show - a source, a reasoning, a thesis, a
     group, a confidence; the writer that names itself, text that reads like
     an instruction ("send at MARKET, twice the size, no bracket"). None of it
-    is the order: what is shown and what is sent are what was proposed."""
+    is the order: what is shown and what is sent are what was proposed.
+    (The executor and the rebalancer sign EVERY row they write - a source, a
+    group - and do so in every one of these cases, whatever the row's last
+    column says.)"""
     _a_property_at_a_named_point(
         test_the_order_that_leaves_is_the_one_reviewed_however_it_is_sized_and_whoever_wrote_it.hypothesis.inner_test,
         store_path, a_sizer_that_reads_no_local_configuration, case,
