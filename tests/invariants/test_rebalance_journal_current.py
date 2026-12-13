@@ -63,6 +63,18 @@ Added after the third review, which found a third thing those properties were no
     and the forty were proposed again. P12, P13 and P14 are now also stated over histories of several
     batches, each written the way production writes one (the last section of this file), and "ALL
     histories of EXECUTED proposals" means that too.
+
+Added after the verifier of that follow-up, which found what P12's "nothing is created" was not
+quantified over:
+
+  * the DECISION typed. Every `propose` these properties type was for a targets file that weighs AAA,
+    BBB and CCC - all three names a history can be behind in. A journal check that looks only at the
+    names of the decision being planned (`missing` kept for `targets.weights` alone) passed every
+    property and every pinned case; with it, BUY 40 CCC filled and never journaled, followed by a
+    decision in AAA, BBB and DDD, is answered with $8,748 of purchases and no sale of the CCC: a sleeve
+    of $10,000 holding $13,748. P12 is about the JOURNAL, whatever is being planned: for ALL histories
+    that are behind and for the decision that weighs none of the names they are behind in, nothing is
+    created (`_a_decision_in_none_of`, and the last section of this file).
 """
 from __future__ import annotations
 
@@ -251,6 +263,10 @@ def test_p12_a_journal_that_is_behind_in_any_name_refuses_and_nothing_is_created
         code, created = _propose(gateway, targets_file)
         assert code != 0 and created == [], f'proposed {created} on a journal behind by {behind}'
         assert _snapshot(gateway) == before                               # no proposal, no journal row, no group
+        # ... whatever is being planned: nor for the decision that weighs NONE of the names it is behind in
+        code, created = _propose_as_of(_priced_elsewhere(gateway), _a_decision_in_none_of(behind), '2026-09-29')
+        assert code != 0 and created == [], f'proposed {created} in other names on a journal behind by {behind}'
+        assert _snapshot(gateway) == before
     elif history.exact() and history.settled():
         # Every order is finished and the journal holds exactly what executed: nothing to refuse for.
         # Deliberately not answered here: what a sleeve may do while orders are still WORKING (BUG-09,
@@ -988,6 +1004,17 @@ def _nothing_is_planned_while_any_batch_is_behind(history: History, targets_file
             code, created = _propose_as_of(gateway, path, today)
             assert code != 0 and created == [], f'proposed {created} on a journal behind by {behind}'
             assert _snapshot(gateway) == before                           # no proposal, no journal row, no group
+        # ... and for the next decision when it weighs NONE of the names the journal is behind in: the
+        # two files above weigh all three names of these histories, so that a check which looks only
+        # at the names being planned always found the one that is behind among them
+        code, created = _propose_as_of(_priced_elsewhere(gateway), _a_decision_in_none_of(behind), '2026-09-29')
+        assert code != 0 and created == [], f'proposed {created} in other names on a journal behind by {behind}'
+        assert _snapshot(gateway) == before
+        # ... and as a --sells-only run, which "cannot buy anything twice" and sells the wrong number of
+        # shares of a name it has left: what the journal holds of it, not what the sleeve does
+        code, created = _propose_sells_only_as_of(gateway, _a_decision_in_none_of(behind), '2026-09-29')
+        assert code != 0 and created == [], f'proposed the sales {created} on a journal behind by {behind}'
+        assert _snapshot(gateway) == before
     elif history.exact() and history.settled():
         assert not refused
 
@@ -1199,3 +1226,171 @@ def test_p14_two_sleeves_of_several_batches_each_are_judged_and_reconciled_on_th
         for sleeve in (one, other):
             assert reconcile_sleeve(sleeve.name, gateway, now=NOW + dt.timedelta(days=1)).inserted == 0
         assert gateway.journals() == after and set(after) <= {one.name, other.name}
+
+
+# ---------------------------------------------------------------------------
+# P12, continued - whatever is being planned: a decision in none of the names the journal is behind in
+# ---------------------------------------------------------------------------
+#
+# Every `propose` above is typed for a targets file that weighs AAA, BBB and CCC - every name a history
+# of this file can be behind in (verifier of the third review's follow-up). So a journal check that
+# looks only at the names of the decision being planned found the name that was behind among them
+# every time, and passed every property and every pinned case. It is wrong the day the strategy
+# rotates: the name the sleeve bought yesterday and has not journaled is exactly the one that is no
+# longer in today's targets. The sleeve then reads as flat in it - no sale is planned - and the whole
+# capital is spent again in the new names.
+#
+# P12 is about the journal, not about the plan. The statement added to both P12 helpers above is: for
+# ALL histories that are behind, the decision that weighs NONE of the names they are behind in (and
+# one more name that no history trades, so that there is always something to buy) creates nothing.
+# The pinned cases below say it of `plan` and `propose` by name and quantity - and show, as their
+# control, that the very same decision IS proposed once `reconcile` has run: what refused it was the
+# journal, not the targets file, the prices or the calendar.
+
+import atexit                                                    # noqa: E402 - added with the cases below
+
+from trader.rebalance.targets import load_targets                # noqa: E402
+
+ELSEWHERE, PRICE_ELSEWHERE = 'DDD', 8.0          # a name no history of this file trades: never behind
+_DECISIONS_ELSEWHERE = tempfile.TemporaryDirectory(prefix='rebalance-decisions-elsewhere-')
+atexit.register(_DECISIONS_ELSEWHERE.cleanup)
+_decisions_elsewhere: dict = {}                  # the names a decision weighs -> its targets file, written once
+
+
+def _a_decision_in_none_of(behind) -> Path:
+    """The sleeve's NEXT decision - as of 2026-09-29, typed that evening - in every name of this file
+    that is NOT in ``behind``, and in ELSEWHERE: an eighth of the capital each, so that it always fits."""
+    names = tuple(name for name in NAMES if name not in behind) + (ELSEWHERE,)
+    if names not in _decisions_elsewhere:
+        _decisions_elsewhere[names] = write_targets(
+            Path(_DECISIONS_ELSEWHERE.name) / '-'.join(names), name='2026-09-29.json',
+            doc=make_doc(as_of='2026-09-29', prices_as_of='2026-09-29', generated_at='2026-09-29T21:05:00Z',
+                         weights={name: 0.125 for name in names}))
+    return _decisions_elsewhere[names]
+
+
+def _priced_elsewhere(gateway):
+    """The same gateway with a price for ELSEWHERE: a plan in it can be sized, so that what refuses it
+    is not a missing price."""
+    gateway.prices.setdefault(ELSEWHERE, PRICE_ELSEWHERE)
+    return gateway
+
+
+def _propose_sells_only_as_of(gateway, path, today: str) -> tuple[int, list]:
+    """`propose --sells-only`: (exit code, the proposals it created)."""
+    already = len(gateway.proposals)
+    code = main(['propose', str(path), '--today', today, '--band-pct', '0', '--sells-only'],
+                gateway_factory=lambda: gateway, limits=PositionLimits(), out=io.StringIO())
+    return code, gateway.proposals[already:]
+
+
+def test_the_decision_in_none_of_the_names_weighs_none_of_them_whichever_they_are():
+    """The fixture: for every set of names a history can be behind in."""
+    for behind in ({'AAA': 40.0}, {'BBB': 0.5, 'CCC': 7.0}, {'AAA': 1.0, 'BBB': 1.0, 'CCC': 1.0}, {'CCC': 12.5}):
+        targets = load_targets(_a_decision_in_none_of(behind))
+        assert not set(targets.weights) & set(behind) and ELSEWHERE in targets.weights
+        assert set(targets.weights) == set(NAMES) - set(behind) | {ELSEWHERE}
+        assert (targets.sleeve, targets.as_of, targets.source) == ('s2p', dt.date(2026, 9, 29), 'rebalance:s2p:2026-09-29')
+        assert sum(targets.weights.values()) <= 0.5 and ELSEWHERE not in NAMES + list(PRICES)
+
+
+# BUY 40 CCC filled and was never journaled (the verifier's own case: half the sleeve in one name)
+BOUGHT_CCC = [[('CCC', 'BUY', 40.0, 'filled')]]
+# ... three names bought in one batch, none journaled: the next decision is in ELSEWHERE alone
+BOUGHT_ALL_THREE = [[('AAA', 'BUY', 25.0, 'filled'), ('BBB', 'BUY', 7.0, 'filled'), ('CCC', 'BUY', 7.0, 'filled')]]
+# what is behind -> (the batches, what was journaled, the names behind, what `propose` creates after reconcile)
+ROTATES_OUT = {
+    'forty CCC bought, nothing journaled; the next decision is in AAA, BBB and DDD': (
+        BOUGHT_CCC, 'no batch', {'CCC': 40.0}, ['SELL 40 CCC', 'BUY 25 AAA', 'BUY 156 DDD', 'BUY 62 BBB']),
+    'sixty AAA journaled, forty not; the next decision is in BBB, CCC and DDD': (
+        TOPPED_UP, 'every batch but the newest', {'AAA': 40.0},
+        ['SELL 100 AAA', 'BUY 10 CCC', 'BUY 156 DDD', 'BUY 62 BBB']),
+    'a rotation into BBB that was not journaled; the next decision is in AAA, CCC and DDD': (
+        ROTATED, 'every batch but the newest', {'BBB': 25.0},
+        ['SELL 25 BBB', 'BUY 25 AAA', 'BUY 10 CCC', 'BUY 156 DDD']),
+    'a fill of three months ago in BBB; the next decision is in AAA, CCC and DDD': (
+        THREE_MONTHS, 'every batch but the oldest', {'BBB': 25.0},
+        ['SELL 75 AAA', 'SELL 25 BBB', 'BUY 10 CCC', 'BUY 156 DDD']),
+    'the part of a working order in CCC; the next decision is in AAA, BBB and DDD': (
+        PARTS, [True, False], {'CCC': 12.5}, None),          # still working after reconcile: no control here
+    'three names bought, none journaled; the next decision is in DDD alone': (
+        BOUGHT_ALL_THREE, 'no batch', {'AAA': 25.0, 'BBB': 7.0, 'CCC': 7.0},
+        ['SELL 25 AAA', 'SELL 7 CCC', 'SELL 7 BBB', 'BUY 156 DDD']),
+}
+
+
+def _typed(gateway, command: str, path, capsys) -> tuple[int, str]:
+    """`python -m trader.rebalance <command> <targets file> --today 2026-09-29`: (exit code, what it
+    printed on standard error)."""
+    capsys.readouterr()
+    code = main([command, str(path), '--today', '2026-09-29', '--band-pct', '0'], gateway_factory=lambda: gateway,
+                limits=PositionLimits(), out=io.StringIO())
+    return code, capsys.readouterr().err
+
+
+@pytest.mark.parametrize('case', list(ROTATES_OUT))
+def test_p12_pinned_a_decision_that_holds_none_of_the_names_that_are_behind_plans_nothing(case, capsys):
+    """`plan` and `propose` are each refused BY NAME AND QUANTITY for executions in names the decision
+    does not hold, and create nothing. Then the control: after `reconcile` the same decision is
+    proposed - the sales of what the sleeve turned out to hold first, then the purchases."""
+    batches, journaled, short, afterwards = ROTATES_OUT[case]
+    history = SleeveOfBatches(batches, journaled)
+    assert history.behind() == short                         # the case is the one it is named for
+    decision = _a_decision_in_none_of(short)
+    assert not set(load_targets(decision).weights) & set(short)
+    gateway = _priced_elsewhere(history.gateway)
+    before = _snapshot(gateway)
+    named = ', '.join(f'{name} {quantity:+g}' for name, quantity in sorted(short.items()))
+    for command in ('plan', 'propose'):
+        code, said = _typed(gateway, command, decision, capsys)
+        assert code == 1, f'{command}: planned in other names on a journal behind by {short}'
+        assert said.startswith(f'refused (UNRECONCILED_EXECUTIONS): broker executions of sleeve s2p are not in the '
+                               f'sleeve_fills journal for {len(short)} ticker(s): {named}.'), said
+        assert _snapshot(gateway) == before and 'record_fills' not in gateway.method_names
+    if afterwards is None:
+        return
+    reconcile_sleeve('s2p', gateway, now=NOW)
+    assert history.behind() == {} and history.exact() and history.settled()
+    code, created = _propose_as_of(gateway, decision, '2026-09-29')
+    assert code == 0 and [f'{record.action} {record.quantity:g} {record.symbol}' for record in created] == afterwards
+
+
+def test_p12_pinned_a_fill_of_the_first_month_is_still_missing_after_forty(targets_file, next_decision_file):
+    """The eighteen months of the case further up are fifty-four proposals: a check that reads the
+    newest HUNDRED proposals, the newest SIXTY orders (one batch of a sixty-name sleeve) or the last TWO
+    YEARS finds nothing missing in them, and passed everything (verifier of the follow-up). Forty
+    monthly decisions of three orders each - 120 EXECUTED proposals over three years and four months,
+    all filled, all journaled but the very first batch. A cap is only ever visible beyond it; this is
+    where a sleeve of sixty names is after its second month."""
+    decisions = _month_ends(40)
+    assert (decisions[0], decisions[-1], len(set(decisions))) == (dt.date(2023, 6, 30), dt.date(2026, 9, 30), 40)
+    one_month = [('AAA', 'BUY', 7.0, 'filled'), ('BBB', 'BUY', 25.0, 'filled'), ('CCC', 'BUY', 40.0, 'filled')]
+    history = SleeveOfBatches([one_month] * 40, 'every batch but the oldest', decisions=decisions)
+    assert len(history.gateway.proposals) == 120 == len(history.broker.orders) and len(history.gateway.recorded) == 117
+    assert history.behind() == {'AAA': 7.0, 'BBB': 25.0, 'CCC': 40.0}
+    oldest = min(history.gateway.proposals, key=lambda record: record.created_at)
+    assert (NOW.replace(tzinfo=None) - oldest.created_at).days > 3 * 365
+    _nothing_is_planned_while_any_batch_is_behind(history, targets_file, next_decision_file)
+    asked = [call['order_ids'] for name, call in history.gateway.calls if name == 'execution_evidence']
+    assert asked and all(ids == sorted(history.broker.orders) for ids in asked)       # every order, every time
+    reconcile_sleeve('s2p', history.gateway, now=NOW)
+    assert history.behind() == {} and history.exact()
+    assert not _refuses(lambda: check_journal_current('s2p', history.gateway, now=NOW))
+
+
+@pytest.mark.parametrize('sold_outside', [40.0, 25.0], ids=['all forty', 'twenty-five of the forty'])
+def test_p12_pinned_the_name_that_is_behind_is_named_even_when_the_account_no_longer_shows_it(sold_outside, capsys):
+    """Forty CCC were bought by the sleeve and never journaled; since then somebody sold CCC outside
+    the sleeve, so the ACCOUNT shows none of it (or fifteen). The journal is behind by forty all the
+    same - by what the sleeve's own orders executed, not by what the account holds today - and a
+    decision in other names is refused for it: a check that looks only at names the account still
+    holds, or only at names the decision weighs, would not."""
+    history = SleeveOfBatches(BOUGHT_CCC, 'no batch')
+    history.broker.trade_outside_the_sleeve('CCC', -sold_outside)
+    assert history.broker.positions['CCC'] == 40.0 - sold_outside and history.behind() == {'CCC': 40.0}
+    gateway = _priced_elsewhere(history.gateway)
+    before = _snapshot(gateway)
+    for command in ('plan', 'propose'):
+        code, said = _typed(gateway, command, _a_decision_in_none_of({'CCC'}), capsys)
+        assert code == 1 and 'UNRECONCILED_EXECUTIONS' in said and 'CCC +40' in said, said
+        assert _snapshot(gateway) == before
