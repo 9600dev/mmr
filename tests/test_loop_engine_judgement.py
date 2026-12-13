@@ -726,12 +726,18 @@ def test_a_helper_that_is_not_there_at_all_is_a_degraded_monitor_not_a_dead_hook
 
 @pytest.mark.parametrize('batch', [TIMED_OUT, UNPARSEABLE, {'data': [None, 'BHP 48.00', 7]}, {'data': GOOD_ROW},
                                    {'data': [{'symbol': ['BHP'], 'last': 48.0}]},
-                                   {'data': [{'symbol': 'BHP', 'last': 10 ** 400}]}],
+                                   {'data': [{'symbol': 'BHP', 'last': 10 ** 400}]},
+                                   {'data': [{'symbol': 'BHP', 'last': None, 'bid': None, 'ask': None, 'close': 50.0,
+                                              'previous_close': 50.0}]}],
                          ids=['timed out', 'not JSON', 'entries that are not rows', 'one quote, not a list',
-                              'a symbol that cannot be a key', 'a number too large for a float'])
+                              'a symbol that cannot be a key', 'a number too large for a float',
+                              'a closed venue: only the previous close'])
 def test_an_outage_is_reported_on_every_pass_for_as_long_as_it_lasts(batch):
     """Not once and then never again: each monitor interval of the outage puts the
-    alert before the model, and the pass after the quotes are back is judged."""
+    alert before the model, and the pass after the quotes are back is judged. A
+    venue that is closed is such an outage for as long as it is closed: its quote
+    has yesterday's close and nothing else, so every pass names the position - a
+    message, and a turn of the model, per pass."""
     loop = Loop([LONG_FROM_50], batch)
     interval = loop.engine.TradingLoop.config['monitor_interval_seconds']
     for _ in range(3):
@@ -932,3 +938,65 @@ def test_today_a_symbol_that_is_not_text_is_stored_and_every_cycle_pass_and_star
     asyncio.run(loop.engine.untrack_position(symbol))
     (prompt,) = loop.pass_().inject                                # start() made a cycle due: now it is injected
     assert prompt.startswith('[Trading Loop] Cycle 1 ')
+
+
+# --------------------------------------------------------------------------- what the repair costs, and when
+
+CLOSED_VENUE = {'data': [{'symbol': 'BHP', 'last': None, 'bid': None, 'ask': None, 'close': 50.0,
+                          'previous_close': 50.0}]}
+
+
+@pytest.mark.parametrize('scan_interval,cycles,checks', [(120, 30, 0), (900, 4, 16), (3600, 1, 19)],
+                         ids=['the shipped intervals', 'a cycle every 15 minutes', 'a cycle an hour'])
+def test_today_an_hour_of_a_closed_venue_is_a_message_per_position_check_and_none_with_the_shipped_intervals(
+        scan_interval, cycles, checks):
+    """What a position that cannot be priced costs, in turns of the model. One long
+    is tracked and its venue is closed for the hour: the quote has yesterday's
+    close and nothing else. Before the repair that close was taken for the price
+    and the monitor was silent; now every position check names the position, and
+    each such message is a turn of the model.
+
+    How many checks there are is the engine's scheduling, as it was before the
+    repair and not this unit's (TODAY, not endorsed): a cycle restarts the
+    monitor's timer, so a check is made only when cycles are further apart than
+    checks. With the shipped intervals - a cycle every 120 s, a check every 180 s
+    - no position check is EVER due: thirty cycles in the hour, and not one quote
+    is asked for the tracked position (the cycle's prompt asks for none either).
+    With a cycle every 15 minutes there are 16 checks, and 16 messages; with one
+    cycle an hour, 19."""
+    loop = Loop([LONG_FROM_50], CLOSED_VENUE)
+    loop.state['running'] = False
+    asyncio.run(loop.engine.start_trading_loop(scan_interval_seconds=scan_interval))
+    assert loop.engine.TradingLoop.config['monitor_interval_seconds'] == 180
+    named = message_of([f'{NO_PRICE_LINE}BHP — stop-loss/target checks were SKIPPED for these positions this cycle '
+                        '(data outage?). Verify prices manually.'])
+    started, seen = loop.clock.now, {'cycles': 0, 'messages': 0}
+    while loop.clock.now - started < 3600:
+        result = loop.pass_()
+        if not result.inject:
+            loop.clock.now += loop.slept[-1]                       # nothing was due: the hook slept, the model had no turn
+            continue
+        if result.inject == [named]:
+            seen['messages'] += 1
+        else:
+            assert result.inject[0].startswith('[Trading Loop] Cycle ')
+            seen['cycles'] += 1
+        loop.clock.now += 1                                        # the model's turn
+    assert seen == {'cycles': cycles, 'messages': checks} and len(loop.quotes.asked) == checks
+
+
+def test_today_the_watchlist_is_kept_in_the_loaded_module_and_nowhere_else():
+    """TODAY, as it was before the repair and not endorsed: the tracked positions
+    are state of the ``TradingLoop`` class of the module that was loaded, written
+    nowhere. Stopping and starting the loop keeps them. A module that is loaded
+    again - a new session, the skill loaded a second time - starts with none, and
+    nothing says that the positions tracked before are no longer watched."""
+    engine, _ = engine_tracking([LONG_FROM_50, ('PLS', 'SHORT', 4.58, 3800, -3.0, 3.5)], {'data': []})
+    for start_or_stop in (engine.start_trading_loop, engine.stop_trading_loop, engine.start_trading_loop):
+        asyncio.run(start_or_stop())
+    assert asyncio.run(engine.trading_loop_status())['tracked_symbols'] == ['BHP', 'PLS']
+
+    loaded_again = load_loop_engine(helpers=Quotes({'data': []}))
+    assert asyncio.run(loaded_again.trading_loop_status())['tracked_symbols'] == []
+    assert check(loaded_again) == []                               # nothing to say: nothing is watched
+    assert asyncio.run(engine.trading_loop_status())['tracked_symbols'] == ['BHP', 'PLS']
