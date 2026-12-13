@@ -136,16 +136,25 @@ class Holding:
     # by it from one that is not sorted at all.
     unrealized_pnl: float = 0.0
     realized_pnl: float = 0.0
+    # What a unit of the position cost; the price it is at now, unless a test
+    # says otherwise. For the same reason: both tables show the cost, and the
+    # portfolio table the return it makes with the price, and with a cost
+    # equal to the price that return is nothing for every row.
+    avg_cost: Optional[float] = None
 
     @property
     def market_value(self) -> float:
         multiplier = float(self.listing.multiplier or 1)
         return self.position * self.price * multiplier
 
+    @property
+    def cost(self) -> float:
+        return self.price if self.avg_cost is None else self.avg_cost
+
     def summary(self) -> PortfolioSummary:
         return PortfolioSummary(
             contract=self.listing.held_contract(), position=self.position, marketPrice=self.price,
-            marketValue=self.market_value, averageCost=self.price, unrealizedPNL=self.unrealized_pnl,
+            marketValue=self.market_value, averageCost=self.cost, unrealizedPNL=self.unrealized_pnl,
             realizedPNL=self.realized_pnl, account=self.account, dailyPNL=self.daily_pnl)
 
 
@@ -236,7 +245,7 @@ class Desk:
 
     def get_positions(self):
         # Every holding, whether or not IB has sent a portfolio item for it yet.
-        return [Position(holding.account, holding.listing.held_contract(), holding.position, holding.price)
+        return [Position(holding.account, holding.listing.held_contract(), holding.position, holding.cost)
                 for holding in self.holdings]
 
     def get_fx_rates(self):
@@ -471,3 +480,10 @@ def no_role_and_no_key():
 def number(value: Any) -> str:
     """A number as an operator types it; parses back to exactly ``value``."""
     return repr(float(value))
+
+
+def names_the_number(text: str, value: Any) -> bool:
+    """A reply SAYS a number: ``value`` stands in ``text`` as a number of its
+    own, with its sign - not as some digits of another one (a 0 inside 100003,
+    4391 inside -4391 or inside 14391.5)."""
+    return re.search(rf'(?<![\d.-]){re.escape(str(value))}(?![\d.]*\d)', text) is not None
