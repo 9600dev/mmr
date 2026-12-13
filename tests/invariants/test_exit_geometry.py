@@ -34,6 +34,9 @@ WHAT IS PINNED
      An entry whose position cannot be read opens too, at the server as at
      propose, whatever the instrument: a currency pair, which the size cap does
      not cover, is refused for a leg that fires on arrival by this rule alone.
+     "The quote" is the last trade, else the midpoint of a two-sided quote, else
+     nothing - never the previous session's close, nor anything else a snapshot
+     carries - and it is the quote of the proposal's own listing.
 
 Until 2026-12-10 section A had eight examples (every ``>=`` could be made
 strict, and the SELL inverted-bracket and trailing-amount rules deleted),
@@ -63,6 +66,7 @@ from hypothesis import Phase
 from ib_async import Forex
 
 from staged_broker import audit, staged_stack
+from trader.common.ib_compat import new_ticker
 from trader.sdk import MMR
 from trader.trading.proposal import ExecutionSpec, exit_geometry_errors
 
@@ -1741,6 +1745,13 @@ def _a_quote(draw, book):
         one_side = draw(st.sampled_from(['bid', 'ask', 'neither']))
         maybe('bid', _NEAR_TEN if one_side == 'bid' else _NOT_A_PRICE)
         maybe('ask', _NEAR_TEN if one_side == 'ask' else _NOT_A_PRICE)
+    # What else a snapshot answers with, in every kind of book, and none of it the market: the
+    # PREVIOUS session's close (it comes under both names), the session's open, high and low,
+    # and the sizes. Anywhere near ten, like the prices that count.
+    for elsewhere in ('close', 'previous_close', 'open', 'high', 'low'):
+        maybe(elsewhere, st.one_of(_NEAR_TEN, _NOT_A_PRICE))
+    for size in ('lastSize', 'bidSize', 'askSize', 'volume'):
+        maybe(size, st.one_of(_NEAR_TEN, st.sampled_from([0.0, 300.0, float('nan')])))
     return quote
 
 
@@ -1784,9 +1795,265 @@ def test_propose_stores_a_market_bracket_exactly_when_the_market_is_strictly_bet
         judge(quote, target=winning, stop=losing)
         judge(quote, target=losing, stop=winning)
         assert answers == {'stored': 1, 'refused': 1}
+        # ... and the first of the two once more beside everything else a snapshot carries - the
+        # previous close under both of its names, the session's open, high and low, the sizes -
+        # all of it at 10.50, OUTSIDE the bracket: were any of it the market - instead of the
+        # last trade, before the midpoint, or when there is nothing else - it would be refused.
+        elsewhere = dict.fromkeys(('close', 'previous_close', 'open', 'high', 'low', 'lastSize', 'bidSize',
+                                   'askSize', 'volume'), 10.5)
+        judge({**quote, **elsewhere}, target=winning, stop=losing)
+        assert answers == {'stored': 2, 'refused': 1}
 
         settings(max_examples=30, deadline=None, suppress_health_check=[HealthCheck.too_slow])(
             given(quote=_a_quote(book), target=_NEAR_TEN, stop=_NEAR_TEN)(judge))()
+    finally:
+        stack.close()
+
+
+# ---- what else a snapshot carries: the previous close is not the market ------------------
+#
+# Every quote above this line was made of `last`, `bid` and `ask` (the drawn ones too, until
+# 2026-12-13). A snapshot as the SDK answers it ALWAYS carries more: first of all `close`, the
+# PREVIOUS session's close - and the same number again as `previous_close` - then the
+# session's open, high and low, the sizes, the volume. The rebalancer's rule for the same
+# snapshot is "last, else the midpoint, else close". So "the last trade, else the midpoint,
+# else NOTHING" was held only for quotes no snapshot returns: the close could be the last
+# resort, stand in before the midpoint, or be preferred to the last trade, with every test
+# green (verification of 2026-12-13). Yesterday's close is where the market WAS: a stop the
+# last trade has reached is not rescued by it, and a proposal made while the market is shut
+# is not refused over it ("unknown is never treated as wrong").
+
+_THE_PREVIOUS_CLOSE_IS_NOT_THE_MARKET = [
+    # (id, quote, side, legs, is it stored?, why).  The close is none of the other prices, and
+    # judged against IT each row would get the other answer (the test checks both).
+    # -- beside a last trade: QUOTE is 9.98 / 10.02, last 10.00 ---------------------------------
+    ('buy-bracket-stop-11-last-10-close-12', {**QUOTE, 'close': 12.0}, 'BUY',
+     {'take_profit_price': 12.5, 'stop_loss_price': 11.0}, False, 'the last trade is through the stop; the close is not'),
+    ('buy-bracket-stop-9-last-10-close-8', {**QUOTE, 'close': 8.0}, 'BUY',
+     {'take_profit_price': 12.5, 'stop_loss_price': 9.0}, True, 'the stop is below the last trade, although above the close'),
+    ('buy-bracket-target-11-last-10-close-12', {**QUOTE, 'close': 12.0}, 'BUY',
+     {'take_profit_price': 11.0, 'stop_loss_price': 8.25}, True, 'the target is above the last trade, although below the close'),
+    ('buy-bracket-target-9-last-10-close-8', {**QUOTE, 'close': 8.0}, 'BUY',
+     {'take_profit_price': 9.0, 'stop_loss_price': 7.0}, False, 'the last trade is through the target; the close is not'),
+    ('sell-bracket-target-9-last-10-close-8', {**QUOTE, 'close': 8.0}, 'SELL',
+     {'take_profit_price': 9.0, 'stop_loss_price': 11.75}, True, 'the target is below the last trade, although above the close'),
+    ('sell-bracket-stop-9-last-10-close-8', {**QUOTE, 'close': 8.0}, 'SELL',
+     {'take_profit_price': 7.5, 'stop_loss_price': 9.0}, False, 'the last trade is through the stop; the close is not'),
+    ('buy-lone-stop-11-last-10-close-12', {**QUOTE, 'close': 12.0}, 'BUY', {'stop_loss_price': 11.0}, False,
+     'the last trade is through the stop; the close is not'),
+    ('buy-lone-stop-9-last-10-close-8', {**QUOTE, 'close': 8.0}, 'BUY', {'stop_loss_price': 9.0}, True,
+     'the stop is below the last trade, although above the close'),
+    ('sell-lone-stop-11-last-10-close-12', {**QUOTE, 'close': 12.0}, 'SELL', {'stop_loss_price': 11.0}, True,
+     'the stop is above the last trade, although below the close'),
+    ('sell-lone-stop-9-last-10-close-8', {**QUOTE, 'close': 8.0}, 'SELL', {'stop_loss_price': 9.0}, False,
+     'the last trade is through the stop; the close is not'),
+    # -- beside a two-sided quote and no last trade: NO_LAST is 9.96 / 10.02, midpoint 9.99 ------
+    ('no-last-buy-bracket-stop-9.5-close-9', {**NO_LAST, 'close': 9.0}, 'BUY',
+     {'take_profit_price': 12.5, 'stop_loss_price': 9.5}, True, 'the stop is below the midpoint, although above the close'),
+    ('no-last-buy-bracket-stop-11-close-12', {**NO_LAST, 'close': 12.0}, 'BUY',
+     {'take_profit_price': 12.5, 'stop_loss_price': 11.0}, False, 'the midpoint is through the stop; the close is not'),
+    ('no-last-sell-bracket-target-10.5-close-12', {**NO_LAST, 'close': 12.0}, 'SELL',
+     {'take_profit_price': 10.5, 'stop_loss_price': 13.0}, False, 'the midpoint is through the target; the close is not'),
+    ('no-last-sell-bracket-stop-11-close-12', {**NO_LAST, 'close': 12.0}, 'SELL',
+     {'take_profit_price': 7.5, 'stop_loss_price': 11.0}, True, 'the stop is above the midpoint, although below the close'),
+    ('no-last-buy-lone-stop-9.5-close-9', {**NO_LAST, 'close': 9.0}, 'BUY', {'stop_loss_price': 9.5}, True,
+     'the stop is below the midpoint, although above the close'),
+    ('no-last-buy-lone-stop-11-close-12', {**NO_LAST, 'close': 12.0}, 'BUY', {'stop_loss_price': 11.0}, False,
+     'the midpoint is through the stop; the close is not'),
+    ('no-last-sell-lone-stop-11-close-12', {**NO_LAST, 'close': 12.0}, 'SELL', {'stop_loss_price': 11.0}, True,
+     'the stop is above the midpoint, although below the close'),
+    ('no-last-sell-lone-stop-9.5-close-9', {**NO_LAST, 'close': 9.0}, 'SELL', {'stop_loss_price': 9.5}, False,
+     'the midpoint is through the stop; the close is not'),
+    ('nan-last-buy-lone-stop-11-close-12', {**NO_LAST, 'last': float('nan'), 'close': 12.0}, 'BUY',
+     {'stop_loss_price': 11.0}, False, 'a NaN last is no last trade: the midpoint stands in, not the close'),
+    ('minus-one-last-buy-bracket-stop-9.5-close-9', {**NO_LAST, 'last': -1, 'close': 9.0}, 'BUY',
+     {'take_profit_price': 12.5, 'stop_loss_price': 9.5}, True, "the broker's -1 is no last trade: the midpoint stands in"),
+    # -- alone: no last trade and no two-sided quote. There is nothing to judge against --------
+    ('only-a-close-buy-bracket-stop-11', {'close': 10.0}, 'BUY',
+     {'take_profit_price': 12.5, 'stop_loss_price': 11.0}, True, 'a stop above the close alone is not refused'),
+    ('only-a-close-buy-bracket-target-9', {'close': 10.0}, 'BUY',
+     {'take_profit_price': 9.0, 'stop_loss_price': 8.0}, True, 'a target below the close alone is not refused'),
+    ('only-a-close-sell-bracket-stop-9', {'close': 10.0}, 'SELL',
+     {'take_profit_price': 7.5, 'stop_loss_price': 9.0}, True, 'a stop below the close alone is not refused'),
+    ('only-a-close-buy-lone-stop-11', {'close': 10.0}, 'BUY', {'stop_loss_price': 11.0}, True,
+     'a stop above the close alone is not refused'),
+    ('only-a-close-sell-lone-stop-9', {'close': 10.0}, 'SELL', {'stop_loss_price': 9.0}, True,
+     'a stop below the close alone is not refused'),
+    ('a-bid-and-a-close-buy-lone-stop-11', {'bid': 9.96, 'close': 10.0}, 'BUY', {'stop_loss_price': 11.0}, True,
+     'one side of the book and a close are not a market'),
+    ('an-ask-and-a-close-sell-bracket-stop-9', {'ask': 10.02, 'close': 10.0}, 'SELL',
+     {'take_profit_price': 7.5, 'stop_loss_price': 9.0}, True, 'one side of the book and a close are not a market'),
+    ('a-market-that-is-shut-buy-lone-stop-11', {'last': float('nan'), 'bid': float('nan'), 'ask': float('nan'),
+                                                'close': 10.0}, 'BUY', {'stop_loss_price': 11.0}, True,
+     'what a snapshot answers at night: the close and nothing current'),
+    ('the-brokers-minus-ones-sell-lone-stop-9', {'last': -1, 'bid': -1, 'ask': -1, 'close': 10.0}, 'SELL',
+     {'stop_loss_price': 9.0}, True, "the broker's -1 is 'none': the close and nothing current"),
+]
+
+
+def _market_entry_with(legs):
+    """A MARKET entry with these legs: a bracket when there is a target, else a lone stop."""
+    return {'order_type': 'MARKET', 'exit_type': 'BRACKET' if 'take_profit_price' in legs else 'STOP_LOSS', **legs}
+
+
+def _stored_if_the_market_were(price, side, legs):
+    """The rule of this file for a MARKET entry judged against ``price``: every leg it has
+    strictly on its own side of it."""
+    stop, target = legs['stop_loss_price'], legs.get('take_profit_price')
+    if side == 'BUY':
+        return stop < price and (target is None or target > price)
+    return stop > price and (target is None or target < price)
+
+
+def _legs(proposals):
+    return [(p.action, p.execution.stop_loss_price, p.execution.take_profit_price) for p in proposals]
+
+
+@pytest.mark.parametrize('quote, side, legs, stored, why', [case[1:] for case in _THE_PREVIOUS_CLOSE_IS_NOT_THE_MARKET],
+                         ids=[case[0] for case in _THE_PREVIOUS_CLOSE_IS_NOT_THE_MARKET])
+def test_propose_does_not_take_the_previous_close_for_the_market(tmp_path, quote, side, legs, stored, why):
+    """The previous session's close beside a last trade, beside a two-sided quote with no last
+    trade, and alone - for a bracket (its stop, its target) and for a lone stop, on both
+    sides. It is never the price a MARKET entry is judged against: not instead of the last
+    trade, not before the midpoint, not when there is nothing else."""
+    market, close = _the_market(quote), quote['close']
+    # what each row is there for: a close that is a price of its own, against which the answer
+    # would have been the other one
+    assert close not in (quote.get('last'), quote.get('bid'), quote.get('ask'), market)
+    assert stored == (True if market is None else _stored_if_the_market_were(market, side, legs))
+    assert _stored_if_the_market_were(close, side, legs) != stored
+    stack = staged_stack(tmp_path)                 # flat: every entry opens
+    try:
+        sdk = _Sdk(stack, tmp_path, quote)
+        refusal = _refusal(lambda: sdk.propose(side, _market_entry_with(legs)))
+        assert (refusal is None) == stored, (why, refusal)
+        assert _legs(sdk.stored()) == (
+            [(side, legs['stop_loss_price'], legs.get('take_profit_price'))] if stored else []), why
+    finally:
+        stack.close()
+
+
+class _SdkWithTheBrokersTicker(_Sdk):
+    """``_Sdk`` with the quote where it comes from: ``MMR.snapshot`` itself - the real method and
+    its own normalisation, over the ticker the broker answers with. Whatever a snapshot
+    carries, this one carries, under the names and in the form propose meets them. (A field
+    the ticker was not given is unset: NaN, as on a live connection.)"""
+
+    def __init__(self, stack, directory, **ticker):
+        super().__init__(stack, directory, {})
+        mmr = self.mmr
+        quotes = self.quotes = []               # (symbol, exchange, currency) of every quote asked for
+        tickers = self.tickers = []             # the conId of every ticker the broker was asked for
+
+        class Rpc:
+            is_setup = True
+
+            def rpc(self, return_type=None):
+                class Calls:
+                    def get_positions(self):
+                        return stack.trader.get_positions()
+
+                    def get_snapshot(self, contract, delayed):
+                        tickers.append(contract.conId)
+                        return new_ticker(contract, **ticker)
+
+                    def get_trades(self):
+                        return {}                              # none of our own orders is the quote
+
+                    def __getattr__(self, name):
+                        raise ConnectionError(f'{name} is not part of this test')
+                return Calls()
+
+        def snapshot(symbol, **listing):
+            quotes.append((symbol, listing.get('exchange', ''), listing.get('currency', '')))
+            return MMR.snapshot(mmr, symbol, **listing)        # the method itself, not a fixed answer
+
+        mmr._client = Rpc()
+        mmr._resolve_contract = lambda symbol, **listing: audit()     # the one step of it that is not real here
+        mmr.snapshot = snapshot
+
+
+def _everything_else_at(level):
+    """Every number a snapshot carries beside last / bid / ask, all of them at ``level``."""
+    return dict(close=level, open=level, high=level, low=level, lastSize=level, bidSize=level, askSize=level,
+                volume=level)
+
+
+_A_WHOLE_SNAPSHOT = [
+    # (id, the broker's ticker, side, legs, is it stored?).  Everything that is not the last
+    # trade, the bid or the ask sits where - taken for the market - it would give the other answer.
+    ('last-10-everything-else-at-12-buy-lone-stop-11',
+     dict(last=10.0, bid=9.98, ask=10.02, **_everything_else_at(12.0)), 'BUY', {'stop_loss_price': 11.0}, False),
+    ('last-10-everything-else-at-8-buy-bracket-stop-9',
+     dict(last=10.0, bid=9.98, ask=10.02, **_everything_else_at(8.0)), 'BUY',
+     {'take_profit_price': 12.5, 'stop_loss_price': 9.0}, True),
+    ('no-last-everything-else-at-12-buy-bracket-stop-11',
+     dict(bid=9.96, ask=10.02, **_everything_else_at(12.0)), 'BUY',
+     {'take_profit_price': 12.5, 'stop_loss_price': 11.0}, False),
+    ('no-last-everything-else-at-12-sell-bracket-stop-11',
+     dict(bid=9.96, ask=10.02, **_everything_else_at(12.0)), 'SELL',
+     {'take_profit_price': 7.5, 'stop_loss_price': 11.0}, True),
+    ('no-last-everything-else-at-9-buy-lone-stop-9.5',
+     dict(bid=9.96, ask=10.02, **_everything_else_at(9.0)), 'BUY', {'stop_loss_price': 9.5}, True),
+    ('a-market-that-is-shut-everything-else-at-10-buy-lone-stop-11',
+     _everything_else_at(10.0), 'BUY', {'stop_loss_price': 11.0}, True),
+    ('the-brokers-minus-ones-everything-else-at-10-sell-bracket-stop-9',
+     dict(last=-1.0, bid=-1.0, ask=-1.0, **_everything_else_at(10.0)), 'SELL',
+     {'take_profit_price': 7.5, 'stop_loss_price': 9.0}, True),
+    ('one-side-of-the-book-everything-else-at-10-buy-bracket-target-9',
+     dict(bid=9.96, **_everything_else_at(10.0)), 'BUY', {'take_profit_price': 9.0, 'stop_loss_price': 8.0}, True),
+]
+
+
+@pytest.mark.parametrize('ticker, side, legs, stored', [case[1:] for case in _A_WHOLE_SNAPSHOT],
+                         ids=[case[0] for case in _A_WHOLE_SNAPSHOT])
+def test_propose_takes_nothing_else_that_a_snapshot_answers_for_the_market(tmp_path, ticker, side, legs, stored):
+    """The quote as ``MMR.snapshot`` really makes it from the broker's ticker: the previous
+    close (twice: `close` and `previous_close`), the session's open, high and low, three sizes
+    and the volume - all of them at one level, where any of them taken for the market would
+    turn the answer round. With a last trade, with a two-sided quote and no last trade, and
+    with neither."""
+    level = ticker['close']
+    stack = staged_stack(tmp_path)                 # flat: every entry opens
+    try:
+        sdk = _SdkWithTheBrokersTicker(stack, tmp_path, **ticker)
+        quote = sdk.mmr.snapshot('AUDIT')
+        # the premise: this IS the answer of a snapshot, and everything else in it is at the level
+        assert quote['source'] == 'ib' and quote['conId'] == audit().conId
+        elsewhere = ('close', 'previous_close', 'open', 'high', 'low', 'volume')
+        assert [quote[field] for field in elsewhere] == [level] * len(elsewhere)
+        for price, size in (('last', 'lastSize'), ('bid', 'bidSize'), ('ask', 'askSize')):
+            assert quote[size] == level or not quote[price] > 0      # a snapshot blanks the size of a price it lacks
+        market = _the_market(quote)
+        assert level not in (quote['last'], quote['bid'], quote['ask'], market)
+        assert stored == (True if market is None else _stored_if_the_market_were(market, side, legs))
+        assert _stored_if_the_market_were(level, side, legs) != stored
+
+        refusal = _refusal(lambda: sdk.propose(side, _market_entry_with(legs)))
+        assert (refusal is None) == stored, refusal
+        assert _legs(sdk.stored()) == (
+            [(side, legs['stop_loss_price'], legs.get('take_profit_price'))] if stored else [])
+        assert len(sdk.tickers) >= 2 and set(sdk.tickers) == {audit().conId}     # the premise's and propose's own
+    finally:
+        stack.close()
+
+
+def test_propose_asks_for_the_quote_of_the_proposals_own_listing(tmp_path):
+    """Whose quote. A name can trade in Sydney in AUD and in New York in USD at prices that have
+    nothing to do with each other: the quote a MARKET entry's legs are judged against is asked
+    for with the proposal's own symbol, exchange and currency - not the bare symbol, and not
+    another one. (No test of this file read what the quote was asked for: until 2026-12-13
+    the exchange and the currency could be dropped from the request, or another symbol asked
+    for, with every test here green.)"""
+    stack = staged_stack(tmp_path)                 # flat: every entry opens
+    try:
+        sdk = _SdkWithTheBrokersTicker(stack, tmp_path, last=10.0, bid=9.98, ask=10.02, close=12.0)
+        around = _market_entry_with({'take_profit_price': 12.5, 'stop_loss_price': 8.25})
+        sdk.mmr.propose('AUDIT', 'BUY', quantity=37, exchange='ASX', currency='AUD',
+                        execution=ExecutionSpec.from_dict(around), metadata={'con_id': audit().conId, 'strategy': OWNER})
+        assert sdk.quotes and set(sdk.quotes) == {('AUDIT', 'ASX', 'AUD')}
+        assert sdk.tickers and set(sdk.tickers) == {audit().conId}
+        assert _legs(sdk.stored()) == [('BUY', 8.25, 12.5)]
     finally:
         stack.close()
 
