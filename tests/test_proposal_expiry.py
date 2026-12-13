@@ -247,6 +247,11 @@ class TestRejectStaleApproved:
     def _approved(self, store):
         pid = _add(store, 'QBTS', age=100 * DAY)
         store.try_transition(pid, 'PENDING', 'APPROVED')
+        # A STALE claim, as the class says: #74 had been APPROVED for months.
+        # The transition stamps the row with the present, and a claim made an
+        # instant ago is not stale - its approval may still be in flight, which
+        # is the other half of reject (BUG-36: no minimum age on the claim).
+        _backdate(store, pid, 100 * DAY, 'updated_at')
         return pid
 
     def test_no_broker_evidence_marks_failed(self, tmp_duckdb_path):
@@ -290,6 +295,7 @@ class TestRejectStaleApproved:
         store = mmr._proposal_store()
         pid = self._approved(store)
         store.update_metadata(pid, {'client_intent_id': 'orb_pltr:open:abc'})
+        _backdate(store, pid, 100 * DAY, 'updated_at')     # the write above stamped the row with the present
         working = self._trade(9, 'orb_pltr|mmr:orb_pltr:open:abc', 'Submitted')
         with pytest.raises(ValueError, match='working broker order'):
             self._mmr(tmp_duckdb_path, trades={9: [working]}).reject(pid)
