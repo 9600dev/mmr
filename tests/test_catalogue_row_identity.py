@@ -1718,7 +1718,7 @@ def typed_beside_the_one_stored_ticker(db, ib, held, typed, meant, exchange=''):
 
 
 @pytest.mark.parametrize('first,second', [(BOEING, BAE_SYSTEMS), (BAE_SYSTEMS, BOEING), (ROGERS_NYSE, ROGERS_B),
-                                          (ROGERS_B, ROGERS_NYSE)],
+                                          (ROGERS_B, ROGERS_NYSE), (BCE, BCE_PR_A), (BCE_PR_A, BCE)],
                          ids=lambda row: row['symbol'])
 def test_a_ticker_and_the_same_text_with_a_dot_are_each_traded_as_themselves(db, first, second):
     """`BA` and `BA.` both stored - Boeing and BAE Systems - and `RCI` beside `RCI.B`, in the
@@ -1727,7 +1727,8 @@ def test_a_ticker_and_the_same_text_with_a_dot_are_each_traded_as_themselves(db,
     dotted ticker, on its exchange, is its own. Neither is found on the exchange only the other
     is listed on. Each order goes out for its own conId and IB is not asked. (The dotted ticker
     is typed with its exchange: typed bare beside a stored `BA`, `BA.` is the defect
-    NEW-WP-27-1 names.)"""
+    NEW-WP-27-1 names.) And the same for `BCE` beside `BCE.PR.A`, a preferred share of the same
+    company whose ticker has two dots (typed bare, that one is the defect NEW-WP-27-2 names)."""
     plain, dotted = (first, second) if '.' in second['symbol'] else (second, first)
     accessor = accessor_for(db)
     accessor.update(Universe('watch', [definition(**first), definition(**second)]))
@@ -1748,6 +1749,31 @@ def test_a_ticker_and_the_same_text_with_a_dot_are_each_traded_as_themselves(db,
     assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
         (plain['con_id'], text), (dotted['con_id'], with_dot)]
     assert service.ib_requests == []
+
+
+@pytest.mark.parametrize('held,typed,meant', [
+    (MAERSK_B, 'MAERSK', None), (ALIV_SDB, 'ALIV', None), (BCE_PR_A, 'BCE', BCE), (BCE_PR_A, 'BCE', None),
+    (BCE_PR_A, 'BCE.PR', None), (BCE_PR_A, 'PR', None), (MAERSK_B, 'B', None), (ALIV_SDB, 'SDB', None)],
+    ids=['MAERSK beside a stored MAERSK.B', 'ALIV beside a stored ALIV.SDB',
+         'BCE beside a stored BCE.PR.A, IB lists the New York BCE', 'BCE beside a stored BCE.PR.A, IB lists no BCE',
+         'BCE.PR beside a stored BCE.PR.A', 'PR beside a stored BCE.PR.A', 'B beside a stored MAERSK.B',
+         'SDB beside a stored ALIV.SDB'])
+def test_the_text_before_a_dot_of_a_longer_stored_ticker_is_the_listing_typed_or_nothing(db, held, typed, meant):
+    """The same on the order path for a dotted ticker that is longer than `BA.`, `BT.A` and `RCI.B` on one
+    count: the catalogue holds `MAERSK.B` (six characters before the dot), `ALIV.SDB` (three after it) or
+    `BCE.PR.A` (two dots), and the text typed is what stands before its dot - before the first, and for
+    `BCE.PR.A` also before the last - between its dots, or after one. IB lists the three dotted tickers and,
+    where the case says so, the New York listing whose WHOLE ticker `BCE` is.
+
+    The running service has answered the dotted ticker on its exchange and remembers it. For the text typed
+    it has no row - bare, as a stock, or on an exchange the dotted ticker answers on. Where IB lists the text
+    (`BCE`), the SDK resolves it to THAT listing and each order goes out for that conId and carries the text
+    typed: `buy BCE` beside a stored `BCE.PR.A` is an order for the common stock, never one for the preferred
+    share. Where IB lists none, the SDK resolves nothing, each order is refused and none reaches the order RPC:
+    `buy MAERSK` is not an order for `MAERSK.B`. IB is asked for the text as typed, never for the stored
+    neighbour; and the dotted ticker, typed whole on its exchange, is still itself."""
+    typed_beside_the_one_stored_ticker(db, listings(*LONGER_DOTTED, AMD, *([meant] if meant else [])), held, typed,
+                                       meant, exchange=held['primary'])
 
 
 @pytest.mark.parametrize('stored_too', [False, True],
@@ -1847,6 +1873,26 @@ def typed_beside_the_one_held_position(db, ib, held, typed, meant):
         (typed, 'STK', '', '')}, 'the held ticker was resolved again instead of traded from its remembered contract'
 
 
+@pytest.mark.parametrize('held,typed,meant', [
+    (MAERSK_B, 'MAERSK', None), (ALIV_SDB, 'ALIV', None), (BCE_PR_A, 'BCE', BCE), (BCE_PR_A, 'BCE.PR', None),
+    (BCE_PR_A, 'PR', None), (BCE, 'BCE.PR', None)],
+    ids=['MAERSK beside a held MAERSK.B', 'ALIV beside a held ALIV.SDB', 'BCE beside a held BCE.PR.A',
+         'BCE.PR beside a held BCE.PR.A', 'PR beside a held BCE.PR.A', 'BCE.PR beside a held BCE'])
+def test_the_contract_of_a_held_longer_dotted_position_is_not_used_for_the_text_before_a_dot(db, held, typed, meant):
+    """The SDK's memory of the positions it has shown, for a held ticker that is longer than `BA.`, `BT.A` and
+    `RCI.B` on one count. The catalogue is empty and one position is held and remembered.
+      - `buy MAERSK` beside a held `MAERSK.B` - six characters before the dot - and `buy ALIV` beside a held
+        `ALIV.SDB` - three after it - are refused and nothing is sent: not an order traded from the remembered
+        contract of the class share.
+      - Beside a held `BCE.PR.A`, which has two dots: `buy BCE` is the New York listing, from IB; `buy BCE.PR` -
+        the text before the last dot - and `buy PR` are refused.
+      - The other way round: `buy BCE.PR` beside a held `BCE` is refused too - a held ticker is not the text
+        before a dot of the text typed.
+    IB is asked for the text as typed. The held ticker, typed whole, is traded from the remembered contract
+    without the catalogue or IB being asked again."""
+    typed_beside_the_one_held_position(db, listings(*LONGER_DOTTED, BCE), held, typed, meant)
+
+
 # ... and one character past the pool's seven: `SCHW PR` beside a stored or a held `SCHW PRD`.
 
 @pytest.mark.parametrize('held,typed,meant', [
@@ -1891,10 +1937,12 @@ class ProtectingService(Service):
 
 @pytest.mark.parametrize('held,typed,meant', [
     (BAE_SYSTEMS, 'BA', BOEING), (BOEING, 'BA.', BAE_SYSTEMS), (ROGERS_B, 'RCI', ROGERS_NYSE), (BT_GROUP, 'BT', None),
-    (BRK_B, 'BRK', None), (GOOGL, 'GOOG', GOOG), (SCHW_PRD, 'SCHW PR', None), (SCHW_PRD, 'SCHW PRJ', SCHW_PRJ)],
+    (BRK_B, 'BRK', None), (GOOGL, 'GOOG', GOOG), (SCHW_PRD, 'SCHW PR', None), (SCHW_PRD, 'SCHW PRJ', SCHW_PRJ),
+    (MAERSK_B, 'MAERSK', None), (ALIV_SDB, 'ALIV', None), (BCE_PR_A, 'BCE', BCE), (BCE_PR_A, 'BCE.PR', None)],
     ids=['BA beside a held BA.', 'BA. beside a held BA', 'RCI beside a held RCI.B', 'BT beside a held BT.A',
          'BRK beside a held BRK B', 'GOOG beside a held GOOGL', 'SCHW PR beside a held SCHW PRD',
-         'SCHW PRJ beside a held SCHW PRD'])
+         'SCHW PRJ beside a held SCHW PRD', 'MAERSK beside a held MAERSK.B', 'ALIV beside a held ALIV.SDB',
+         'BCE beside a held BCE.PR.A', 'BCE.PR beside a held BCE.PR.A'])
 def test_a_protective_order_is_not_placed_on_the_held_position_a_text_is_only_near(db, held, typed, meant):
     """A stop is the order that must find the RIGHT holding: ``place_protective_order`` (`mmr
     protect`) looks the text up in the same memory of held positions before anything else. One
@@ -1904,9 +1952,12 @@ def test_a_protective_order_is_not_placed_on_the_held_position_a_text_is_only_ne
     the first word of a held class share, four of a held ticker's five characters, seven of
     eight, and the other series. Where IB lists no such ticker the stop is not sent and the
     answer says it never was. The held ticker, typed whole, gets its stop on the remembered
-    contract."""
+    contract. And the same for the text before the dot of a held ticker that is longer than
+    those: six characters before the dot of a held `MAERSK.B`, three after the dot of a held
+    `ALIV.SDB`, and the text before the first and before the last dot of a held `BCE.PR.A`."""
     service = ProtectingService(accessor_for(db), ib=listings(
-        BOEING, BAE_SYSTEMS, BT_GROUP, ROGERS_B, ROGERS_NYSE, BRK_A, BRK_B, GOOGL, GOOG, SCHW, SCHW_PRD, SCHW_PRJ))
+        BOEING, BAE_SYSTEMS, BT_GROUP, ROGERS_B, ROGERS_NYSE, BRK_A, BRK_B, GOOGL, GOOG, SCHW, SCHW_PRD, SCHW_PRJ,
+        *LONGER_DOTTED, BCE))
     sdk = sdk_for(service)
     holding = Contract(conId=held['con_id'], symbol=held['symbol'], secType='STK', exchange=held['primary'],
                        currency=held['currency'])                  # as IB reports a holding: on its listing exchange
@@ -1952,10 +2003,12 @@ class HoldingService(ProtectingService):
 
 @pytest.mark.parametrize('held,typed', [
     (BAE_SYSTEMS, 'BA'), (BOEING, 'BA.'), (ROGERS_B, 'RCI'), (BT_GROUP, 'BT'), (BRK_B, 'BRK'), (GOOGL, 'GOOG'),
-    (JPM_PRC, 'JPM'), (SCHW_PRD, 'SCHW PR')],
+    (JPM_PRC, 'JPM'), (SCHW_PRD, 'SCHW PR'), (MAERSK_B, 'MAERSK'), (ALIV_SDB, 'ALIV'), (BCE_PR_A, 'BCE'),
+    (BCE_PR_A, 'BCE.PR'), (BCE, 'BCE.PR.A')],
     ids=['BA beside a held BA.', 'BA. beside a held BA', 'RCI beside a held RCI.B', 'BT beside a held BT.A',
          'BRK beside a held BRK B', 'GOOG beside a held GOOGL', 'JPM beside a held JPM PRC',
-         'SCHW PR beside a held SCHW PRD'])
+         'SCHW PR beside a held SCHW PRD', 'MAERSK beside a held MAERSK.B', 'ALIV beside a held ALIV.SDB',
+         'BCE beside a held BCE.PR.A', 'BCE.PR beside a held BCE.PR.A', 'BCE.PR.A beside a held BCE'])
 def test_close_of_a_text_that_is_only_near_a_held_ticker_closes_nothing(db, capsys, held, typed):
     """`close` sells what is HELD, at market, and names the holding by its ticker. 140 shares of
     one instrument and 25 of AMD are held. Typed with a text that is only near the held ticker -
@@ -1963,7 +2016,10 @@ def test_close_of_a_text_that_is_only_near_a_held_ticker_closes_nothing(db, caps
     preferred, four of its five characters, seven of its eight - neither ``close_position`` nor
     `mmr close TEXT --yes` finds an open position, and nothing reaches the order RPC: not a sale
     of the neighbour's 140 shares. Nothing is asked of the catalogue or of IB about it. The held
-    ticker, typed whole, is closed: one market SELL of all 140 on the held contract."""
+    ticker, typed whole, is closed: one market SELL of all 140 on the held contract. And the same
+    where the held ticker is longer than those: six characters before the dot of a held
+    `MAERSK.B`, three after the dot of a held `ALIV.SDB`, the text before the first and before
+    the last dot of a held `BCE.PR.A` - and `BCE.PR.A` typed where `BCE` is held."""
     service = HoldingService(accessor_for(db), ib=listings(BOEING, BAE_SYSTEMS, ROGERS_NYSE, GOOG, JPM, SCHW),
                              held=[(held, 140.0), (AMD, 25.0)])
     sdk = sdk_for(service)
@@ -1983,15 +2039,19 @@ def test_close_of_a_text_that_is_only_near_a_held_ticker_closes_nothing(db, caps
 
 
 @pytest.mark.parametrize('held,typed', [
-    (BAE_SYSTEMS, 'BA'), (BOEING, 'BA.'), (ROGERS_B, 'RCI'), (BRK_B, 'BRK'), (GOOGL, 'GOOG'), (SCHW_PRD, 'SCHW PR')],
+    (BAE_SYSTEMS, 'BA'), (BOEING, 'BA.'), (ROGERS_B, 'RCI'), (BRK_B, 'BRK'), (GOOGL, 'GOOG'), (SCHW_PRD, 'SCHW PR'),
+    (MAERSK_B, 'MAERSK'), (ALIV_SDB, 'ALIV'), (BCE_PR_A, 'BCE'), (BCE_PR_A, 'BCE.PR'), (BCE, 'BCE.PR.A')],
     ids=['BA beside a held BA.', 'BA. beside a held BA', 'RCI beside a held RCI.B', 'BRK beside a held BRK B',
-         'GOOG beside a held GOOGL', 'SCHW PR beside a held SCHW PRD'])
+         'GOOG beside a held GOOGL', 'SCHW PR beside a held SCHW PRD', 'MAERSK beside a held MAERSK.B',
+         'ALIV beside a held ALIV.SDB', 'BCE beside a held BCE.PR.A', 'BCE.PR beside a held BCE.PR.A',
+         'BCE.PR.A beside a held BCE'])
 def test_protect_of_a_text_that_is_only_near_a_held_ticker_places_nothing(db, capsys, held, typed):
     """`mmr protect TEXT --stop P` sizes its stop from the holding the text names, and names it by
     its WHOLE ticker as `close` does. 140 shares of one instrument (marked 71.25) and 25 of AMD
     are held: typed with a text that is only near the held ticker, the command finds no open
     position and places nothing - not a stop for 140 shares of the neighbour. Typed whole, it
-    places one SELL stop for all 140 at the price given, on the held contract."""
+    places one SELL stop for all 140 at the price given, on the held contract. And the same
+    where the held ticker has six characters before its dot, three after it, or two dots."""
     service = HoldingService(accessor_for(db), ib=listings(BOEING, BAE_SYSTEMS, ROGERS_NYSE, GOOG, SCHW),
                              held=[(held, 140.0), (AMD, 25.0)])
     sdk = sdk_for(service)
