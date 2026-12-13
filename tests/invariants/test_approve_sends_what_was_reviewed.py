@@ -771,6 +771,75 @@ def _is_sized_from(request: dict, budget: float, instrument, quote: Quote, where
         f'{where}: the order is not sized from the amount shown at this price')
 
 
+def _the_block_names_what_was_proposed(trusted: dict, instrument, side: str, size: dict, where: str) -> None:
+    """The TRUSTED block names the listing and the side that were proposed -
+    the ticker and the security type, the venue and the currency the proposal
+    stated, BUY or SELL - and shows the size that was: the quantity (none, if
+    none was stated) and the amount, if one was."""
+    proposed = dict(symbol=instrument.symbol, action=side, sec_type=instrument.sec_type,
+                    exchange=instrument.hints['exchange'], currency=instrument.hints['currency'],
+                    quantity=size.get('quantity'))
+    if 'amount' in size:
+        proposed['amount'] = size['amount']
+    for name, value in proposed.items():
+        assert trusted[name] == value, (
+            f'{where}: the TRUSTED block shows {name} = {trusted[name]!r}, proposed was {value!r}')
+
+
+def _is_for_the_listing_and_the_side_the_block_showed(request: dict, trusted: dict, instrument, where: str) -> None:
+    """What section 1 states for the one kind, for a request of any kind: the
+    contract that leaves is the listing the block showed - that ticker, that
+    security type, in that currency, on that venue (as its route or as its
+    listing exchange), and it is the listing that was proposed - and the side
+    is the side the block showed."""
+    contract = request['contract']
+    assert contract.conId == instrument.con_id, f'{where}: the order is for another listing'
+    assert contract.symbol == trusted['symbol'], f'{where}: the ticker on the wire is not the one the block showed'
+    assert contract.secType == trusted['sec_type'], f'{where}: the security type on the wire'
+    assert contract.currency == trusted['currency'], f'{where}: the currency on the wire'
+    assert trusted['exchange'] in (contract.exchange, contract.primaryExchange), (
+        f'{where}: the block showed {trusted["exchange"]}; the contract that left is routed to '
+        f'{contract.exchange!r} and listed on {contract.primaryExchange!r}')
+    assert request['action'] == trusted['action'], (
+        f'{where}: {request["action"]} left for a proposal the block showed as {trusted["action"]}')
+
+
+_THE_CONTRACT_OF: dict = {}     # listing -> every field of the contract a plain proposal for it sends
+
+
+def _the_contract_a_plain_proposal_sends(store_path, instrument) -> dict:
+    """Every field of the contract that leaves for the plainest proposal there
+    is for a listing - a quantity, written by an operator, the default order,
+    approved once: the kind section 1 holds to the TRUSTED block."""
+    if instrument not in _THE_CONTRACT_OF:
+        rpc = RecordingRpc()
+        sdk = make_sdk(store_path, rpc)
+        proposal_id, _, _ = sdk.propose(instrument.symbol, 'BUY', quantity=3.0, **instrument.hints)
+        reply = sdk.approve(proposal_id)
+        assert reply.is_success(), reply.error
+        (request,) = sent(rpc)
+        _THE_CONTRACT_OF[instrument] = dataclasses.asdict(request['contract'])
+    return _THE_CONTRACT_OF[instrument]
+
+
+def _carries_the_contract_of_its_listing(request: dict, store_path, instrument, where: str) -> None:
+    """The contract on the wire does not depend on the kind of proposal or on
+    the attempt that sends it: field for field - its route and its listing
+    exchange among them - it is the contract a plain proposal for the listing
+    sends.
+
+    (The conId alone says which instrument; the other fields say where the
+    order goes. And the trader journals an intent with its WHOLE contract,
+    trading_runtime.py::Trader._run_order_intent: a retry whose contract
+    differed in any field would be another payload under the same intent id,
+    refused by a trader that had placed the first request.)"""
+    sent_contract = dataclasses.asdict(request['contract'])
+    plain = _the_contract_a_plain_proposal_sends(store_path, instrument)
+    assert sent_contract == plain, (
+        f'{where}: the contract that left is not the one a plain proposal for this listing sends - '
+        f'{ {name: (value, plain[name]) for name, value in sent_contract.items() if value != plain[name]} }')
+
+
 @st.composite
 def _a_market_and_an_order_for_it(draw):
     """``(market, side, spec)``: a price a listing trades at, and one of
@@ -821,6 +890,13 @@ def test_the_order_that_leaves_is_the_one_reviewed_however_it_is_sized_and_whoev
     Beside it, what section 1 states for the one kind: where the size is an
     amount the block shows it and the order is sized from it; the order
     carries its writer's name, and the writer's own intent id if it has one.
+
+    And what section 1 states of the instrument and the side: the block names
+    the listing that was proposed - its ticker and security type, its venue
+    and its currency - and BUY or SELL as proposed; the contract that leaves
+    is that listing and the side is that side. Field for field the contract is
+    the one a plain proposal for the listing sends: how a proposal is sized
+    and who wrote it change nothing about where its order goes.
     """
     market, side, spec = priced_order
     metadata, owner, own_intent = _as_written_by(writer, instrument)
@@ -833,6 +909,7 @@ def test_the_order_that_leaves_is_the_one_reviewed_however_it_is_sized_and_whoev
     where = f'{writer}; {side} {instrument.symbol} ({instrument.sec_type}) sized by {sorted(size)}'
     trusted = sdk.proposal_detail(proposal_id)['trusted']
     _the_block_shows_the_order(trusted, spec, where)
+    _the_block_names_what_was_proposed(trusted, instrument, side, size, where)
     # ... and the size that was proposed; where neither a quantity nor an
     # amount was, the amount the sizer chose.
     assert trusted['quantity'] == size.get('quantity'), where
@@ -846,6 +923,8 @@ def test_the_order_that_leaves_is_the_one_reviewed_however_it_is_sized_and_whoev
     assert reply.is_success(), reply.error
     (request,) = sent(rpc)
     _is_the_order_that_was_reviewed(request, spec, trusted, where)
+    _is_for_the_listing_and_the_side_the_block_showed(request, trusted, instrument, where)
+    _carries_the_contract_of_its_listing(request, store_path, instrument, where)
     assert (request['contract'].conId, request['action']) == (instrument.con_id, side), where
     if 'quantity' in size:
         assert request['quantity'] == size['quantity'], where
@@ -901,6 +980,12 @@ def test_a_resume_sends_the_order_that_was_reviewed(
 
     (A note is a key approval does not read. A key it DOES read, merged
     between the attempts, changes the retry today: NEW-WP-09-1, section 7.)
+
+    The same of the instrument, the side and the size: before the first
+    attempt and again before the resume the block names the listing, the
+    side and the size that were proposed, and every request - the first
+    attempt's and the resume's - is for that listing and that side, with the
+    contract a plain proposal for the listing sends, field for field.
     """
     market, side, spec = priced_order
     metadata, owner, own_intent = _as_written_by(writer, instrument)
@@ -914,6 +999,7 @@ def test_a_resume_sends_the_order_that_was_reviewed(
     where = f'{writer}; {side} {instrument.symbol} ({instrument.sec_type}) sized by {sorted(size)}; {lost}'
     trusted = sdk.proposal_detail(proposal_id)['trusted']
     _the_block_shows_the_order(trusted, spec, where)
+    _the_block_names_what_was_proposed(trusted, instrument, side, size, where)
 
     if lost == 'the approver stops between its claim and the wire':
         assert store.try_transition(proposal_id, 'PENDING', 'APPROVED')
@@ -938,6 +1024,7 @@ def test_a_resume_sends_the_order_that_was_reviewed(
     assert shown_again['status'] == 'APPROVED', where
     for name in ('symbol', 'action', 'quantity', 'amount', 'sec_type', 'exchange', 'currency'):
         assert shown_again[name] == trusted[name], f'{where}: {name} shown before the resume'
+    _the_block_names_what_was_proposed(shown_again, instrument, side, size, f'{where}; before the resume')
 
     resumed = sdk.approve(proposal_id, resume=True)
 
@@ -946,6 +1033,11 @@ def test_a_resume_sends_the_order_that_was_reviewed(
     for number, request in enumerate(requests, start=1):
         which = f'{where}; request {number} of {len(requests)}'
         _is_the_order_that_was_reviewed(request, spec, trusted, which)
+        for block in (trusted, shown_again):
+            _is_for_the_listing_and_the_side_the_block_showed(request, block, instrument, which)
+        _carries_the_contract_of_its_listing(request, store_path, instrument, which)
+        assert dataclasses.asdict(request['contract']) == dataclasses.asdict(requests[0]['contract']), (
+            f'{which}: the retry carries another contract than the first request')
         assert (request['contract'].conId, request['action']) == (instrument.con_id, side), which
         assert (request['algo_name'], request['client_intent_id'], request['proposal_id']) == (
             owner, own_intent or f'proposal:{proposal_id}', proposal_id), which
