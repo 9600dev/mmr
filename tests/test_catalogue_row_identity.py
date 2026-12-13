@@ -66,14 +66,16 @@ from ib_async import Contract, PortfolioItem
 
 import trader.trading.trading_runtime as trading_runtime
 from catalogue_harness import (
-    AAPL_PUT, AMD, BAE_SYSTEMS, BHP_ADR, BHP_ASX, BOEING, BT_GROUP, DOTTED, ES_DEC, EURGBP, EURUSD, EVERY_PART,
-    FIRST_WORD, LIBRARY, LONG_PREFIX, LONG_TICKERS, LONG_WORD, LONG_WORDS, LONGEST_CONID, MARKED_TICKERS, MARKS,
-    MAX_TICKER, NEAR_CONIDS, NEAR_TICKERS, NEAR_TYPES, NEAR_VENUES, ROGERS_B, ROGERS_NYSE, STM_MILAN, STM_PARIS,
-    STM_PARIS_LINE_2, TOKYO_4391, MemoryStore, Service, after_the_dot, as_numbers, before_the_dot,
-    catalogue_config, cuts, definition, details, dotted_tickers, every_part, first_word, idealpro, kinds_of_part,
-    listed_exactly, listings, long_pool, marked_pool, near_changes, near_instruments, near_parts, near_pool,
-    near_texts, proper_prefixes, proper_suffixes, quiet_logs, run_cli, sdk_for, sixteen_characters, stored,
-    stored_ids, venues_of,
+    AAPL_PUT, ALIV_SDB, AMD, BAE_SYSTEMS, BCE, BCE_PR_A, BEFORE_FIRST_OF_TWO, BEFORE_LAST_OF_TWO, BHP_ADR, BHP_ASX,
+    BOEING, BT_GROUP, DOTTED, DOTTED_SIZES, DOTTED_TICKERS, ES_DEC, EURGBP, EURUSD, EVERY_PART, FIRST_WORD,
+    KINDS_IN_EVERY_DRAW, LIBRARY, LONG_CLASS, LONG_PREFIX, LONG_ROOT, LONG_TICKERS, LONG_WORD, LONG_WORDS,
+    LONGER_DOTTED, LONGEST_CONID, MAERSK_B, MARKED_TICKERS, MARKS, MAX_TICKER, NEAR_CONIDS, NEAR_TICKERS,
+    NEAR_TYPES, NEAR_VENUES, ROGERS_B, ROGERS_NYSE, STM_MILAN, STM_PARIS, STM_PARIS_LINE_2, TOKYO_4391,
+    MemoryStore, Service, after_the_dot, as_numbers, before_the_dot, before_the_last_dot, catalogue_config, cuts,
+    definition, details, dot_pieces, dotted_cut, dotted_pool, dotted_tickers, every_part, first_word, idealpro,
+    kinds_of_dotted_part, kinds_of_part, listed_exactly, listings, long_pool, marked_pool, near_changes,
+    near_instruments, near_parts, near_pool, near_texts, proper_prefixes, proper_suffixes, quiet_logs, run_cli,
+    sdk_for, sixteen_characters, stems, stored, stored_ids, venues_of,
 )
 from trader.common.reactivex import SuccessFail
 from trader.data import universe as universe_module
@@ -830,6 +832,297 @@ def test_today_a_ticker_with_a_dot_is_compared_as_written_too(db):
                 assert accessor.resolve_symbol(text, **hints) == [], (text, hints)
 
 
+# ... and a ticker with a dot of ANY size. `BA.`, `BT.A` and `RCI.B` have at most three characters before the
+# dot, one after it, and one dot; `MAERSK.B` has six before it, `ALIV.SDB` three after it, `BCE.PR.A` two dots.
+
+def test_the_longer_dotted_tickers_are_longer_before_the_dot_after_it_and_in_dots():
+    """What the examples and sweeps of this part can ask is decided by what they store, so its shape is
+    pinned. (Once, every dotted ticker any test stored, held or generated had at most four characters before
+    its dot, at most two after it, and one dot: a lookup that takes the text before the dot for the ticker
+    only past one of those sizes passed everything.)
+      - The three named tickers are larger on one count each - SIX characters before the dot, THREE after it,
+        TWO dots - and of the one with two dots the text before its LAST dot is a part that is asked, as well
+        as the text before its first.
+      - The constructed ones (``DOTTED_TICKERS``) have a root of EVERY length from one character to fifteen,
+        every number of characters after the dot from none to fourteen, four that are long on both sides of
+        the dot, two dots and three; none is longer than ``MAX_TICKER``, and ten have exactly that many
+        characters."""
+    def size(ticker):
+        return len(before_the_dot(ticker)), len(ticker.split('.', 1)[1]), ticker.count('.')
+
+    assert [spec['symbol'] for spec in LONGER_DOTTED] == ['MAERSK.B', 'ALIV.SDB', 'BCE.PR.A']
+    assert [size(spec['symbol']) for spec in DOTTED] == [(2, 0, 1), (2, 1, 1), (3, 1, 1)]       # where those stop
+    assert [size(spec['symbol']) for spec in LONGER_DOTTED] == [(6, 1, 1), (4, 3, 1), (3, 4, 2)]
+    assert [before_the_dot(spec['symbol']) for spec in LONGER_DOTTED] == ['MAERSK', 'ALIV', 'BCE']
+    assert [after_the_dot(spec['symbol']) for spec in LONGER_DOTTED] == ['B', 'SDB', 'A']
+    assert [before_the_last_dot(spec['symbol']) for spec in LONGER_DOTTED] == [None, None, 'BCE.PR']
+    assert [stems(spec['symbol']) for spec in LONGER_DOTTED] == [['MAERSK'], ['ALIV'], ['BCE', 'BCE.PR']]
+    assert [venues_of(spec) for spec in LONGER_DOTTED] == [['CSE'], ['SFB'], ['SMART', 'TSE']]
+    assert BCE['symbol'] == before_the_dot(BCE_PR_A['symbol']) == 'BCE' and venues_of(BCE) == ['SMART', 'NYSE']
+    assert len({spec['con_id'] for spec in (*DOTTED, *LONGER_DOTTED, BCE, BOEING, ROGERS_NYSE, AMD)}) == 10
+    # the helpers that name and count the parts
+    assert dot_pieces('BCE.PR.A') == ['A', 'BCE', 'BCE.PR', 'PR', 'PR.A'] and dot_pieces('BT.A') == ['A', 'BT']
+    assert dot_pieces('BA.') == ['BA'] and dot_pieces('BHP') == [] == stems('BHP') and stems('BA.') == ['BA']
+    assert before_the_last_dot('RCI.B') is None and before_the_last_dot('BHP') is None
+    for ticker in [spec['symbol'] for spec in (*DOTTED, *LONGER_DOTTED)] + list(DOTTED_TICKERS):
+        assert set(dot_pieces(ticker)) <= set(near_parts(ticker)) and set(stems(ticker)) <= set(dot_pieces(ticker))
+        assert stems(ticker)[0] == before_the_dot(ticker)
+    assert kinds_of_dotted_part('MAERSK', 'MAERSK.B') == [LONG_ROOT]
+    assert kinds_of_dotted_part('ALIV', 'ALIV.SDB') == [LONG_CLASS]
+    assert kinds_of_dotted_part('BCE', 'BCE.PR.A') == [BEFORE_FIRST_OF_TWO]
+    assert kinds_of_dotted_part('BCE.PR', 'BCE.PR.A') == [BEFORE_LAST_OF_TWO]
+    assert kinds_of_dotted_part('BA', 'BA.') == kinds_of_dotted_part('RCI', 'RCI.B') == []     # the earlier shapes
+    assert kinds_of_dotted_part('B', 'MAERSK.B') == kinds_of_dotted_part('PR', 'BCE.PR.A') == []
+    assert kinds_of_dotted_part('ABCDE', 'ABCDE.FGH') == [LONG_ROOT, LONG_CLASS]
+    # the constructed tickers: every size up to sixteen characters
+    assert dotted_cut('ABCDEF', 3, 2, 1) == 'ABC.DE.F' and dotted_cut('ABCDEF', 3, 0) == 'ABC.'
+    one_dot = [ticker for ticker in DOTTED_TICKERS if ticker.count('.') == 1]
+    assert {size(ticker)[0] for ticker in one_dot} == set(range(1, 16))            # one character ... fifteen
+    assert {size(ticker)[1] for ticker in one_dot} == set(range(0, 15))            # none after the dot ... fourteen
+    assert collections.Counter(ticker.count('.') for ticker in DOTTED_TICKERS) == {1: 33, 2: 6, 3: 2}
+    assert [size(ticker)[:2] for ticker in one_dot if size(ticker)[0] >= 5 and size(ticker)[1] >= 3] == [
+        (5, 3), (8, 7), (12, 3), (5, 10)]                                          # long on both sides of the dot
+    assert {'A.B', 'AB.', 'ABCDEFGHJKLMNPQ.', 'A.BCDEFGHJKLMNPQ', 'ABC.DE.F', 'ABC.DE.', 'ABC.DE.F.G'} <= set(
+        DOTTED_TICKERS)
+    assert max(len(ticker) for ticker in DOTTED_TICKERS) == MAX_TICKER
+    assert sum(len(ticker) == MAX_TICKER for ticker in DOTTED_TICKERS) == 10
+    assert len(set(DOTTED_TICKERS)) == len(DOTTED_TICKERS) == len(DOTTED_SIZES) == 41
+    pool = dotted_pool()
+    assert [spec['symbol'] for spec in pool] == list(DOTTED_TICKERS)
+    assert len({spec['con_id'] for spec in pool}) == len(pool)
+    assert {tuple(venues_of(spec)) for spec in pool} == {('LSE',), ('SMART', 'TSE'), ('SMART', 'NYSE'), ('SEHK',)}
+    near_the_pool = {part for ticker in DOTTED_TICKERS for part in near_parts(ticker)}
+    assert not {POOL_BYSTANDER['symbol'], AMD['symbol']} & near_the_pool
+
+
+def test_the_text_before_a_dot_of_a_longer_stored_ticker_finds_no_row(db):
+    """`MAERSK.B` has six characters before its dot, `ALIV.SDB` three after it and `BCE.PR.A` two dots - sizes
+    none of `BA.`, `BT.A` and `RCI.B` has. The rule does not change with the size: the text before the dot is
+    another instrument or none. `BCE` is the New York listing of the company whose preferred share `BCE.PR.A`
+    is; `MAERSK` and `ALIV` are nothing here. With the three stored, none of those texts finds a row - and
+    neither does the text before the LAST dot of the ticker that has two (`BCE.PR`), the piece between its
+    dots (`PR`), or what follows a dot (`B`, `SDB`, `PR.A`, `A`).
+
+    Each ticker is first answered whole on its exchange, and so remembered - with the exchange stated: bare, a
+    text with a dot is `TICKER.EXCHANGE`, and one with two dots is the defect NEW-WP-27-2 names. Then every
+    piece its dots cut it into is asked:
+      - with the row's route or its listing venue stated - alone, and with the security type and the universe
+        for the first row only. A stated exchange switches the `TICKER.EXCHANGE` reading off, so there the
+        pieces that hold a dot are asked as tickers too, and so are the texts that keep a dot at one end:
+        `BCE.PR`, `PR.A`, `MAERSK.`, `.SDB`, `BCE.PR.`, `.PR.A`;
+      - bare, as a stock, within the universe and for the first row only, where the piece has no dot in it.
+    The whole ticker on its exchange still finds its own row, and only that. Nothing is drawn. (EVERY proper
+    part of each, and of constructed tickers of every size up to sixteen characters, is the sweeps below.)"""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**AMD)] + [definition(**spec) for spec in LONGER_DOTTED]))
+    asked = []
+    for spec, with_a_dot_at_an_end in zip(LONGER_DOTTED, (['MAERSK.', '.B'], ['ALIV.', '.SDB'],
+                                                          ['BCE.', 'BCE.PR.', '.PR.A', '.A'])):
+        row, ticker, venues = definition(**spec), spec['symbol'], venues_of(spec)
+        for venue in venues:
+            assert accessor.resolve_symbol(ticker, exchange=venue) == [row]          # answered, and remembered
+        with_its_exchange = [{'exchange': venue} for venue in venues] + [
+            {'exchange': venues[-1], 'sec_type': 'STK', 'universe': 'watch', 'first_only': True}]
+        bare = [{}, {'sec_type': 'STK'}, {'universe': 'watch'}, {'first_only': True}]
+        assert set(with_a_dot_at_an_end) <= set(near_parts(ticker)) - set(dot_pieces(ticker))
+        for part in dot_pieces(ticker) + with_a_dot_at_an_end:
+            for hints in with_its_exchange + (bare if '.' not in part else []):
+                answer = accessor.resolve_symbol(part, **hints)
+                assert answer == [], (f'{part!r} {hints}, a part of the stored {ticker!r}, was answered with '
+                                      f'{[(found.conId, found.symbol) for found in answer]}')
+            asked.append(part)
+        for venue in venues:
+            assert accessor.resolve_symbol(ticker, exchange=venue) == [row]
+            assert accessor.resolve_symbol(ticker, exchange=venue, first_only=True) == [row]
+    assert {'MAERSK', 'ALIV', 'BCE', 'BCE.PR', 'PR', 'PR.A', 'B', 'SDB', 'A'} <= set(asked) and len(asked) == 17, asked
+
+
+def every_part_of_each_dotted_ticker_finds_no_row(accessor, bystander, specs, asked):
+    """ONE catalogue - the ``bystander`` and a row for each of ``specs``, tickers with a dot - and EVERY proper
+    part of each of those tickers, under every hint:
+      - with the row's route or its listing venue stated (alone; with the security type and the universe; for
+        the first row only) every part is asked as a ticker, the dot and all, and finds no row;
+      - bare, as a stock, within the universe and for the first row only, every part that has no dot in it
+        finds no row (a bare text WITH a dot is `TICKER.EXCHANGE`, and with two it is NEW-WP-27-2);
+      - ``Universe.find_symbol``, which compares the whole text, finds nothing for any part.
+    The whole ticker is asked on its exchange first, so it is remembered when its parts come, and last. The
+    store is in memory (``MemoryStore``); the accessor is production's. Counted into ``asked``: the parts, how
+    many were asked bare, how many were a piece the ticker's dots cut it into, and the four kinds of
+    ``kinds_of_dotted_part``."""
+    rows = [bystander] + [definition(**spec) for spec in specs]
+    accessor.library = MemoryStore({'watch': rows})
+    accessor.invalidate_resolver_cache()
+    universe = Universe('watch', rows)
+    for spec in specs:
+        row, ticker, venues = definition(**spec), spec['symbol'], venues_of(spec)
+        for venue in venues:
+            assert accessor.resolve_symbol(ticker, exchange=venue) == [row]          # answered, and remembered
+        assert universe.find_symbol(ticker) == row
+        for part in near_parts(ticker):
+            with_its_exchange = [{'exchange': venue} for venue in venues] + [
+                {'exchange': venues[-1], 'sec_type': 'STK', 'universe': 'watch'},
+                {'exchange': venues[0], 'first_only': True}]
+            bare = [{}, {'sec_type': 'STK'}, {'universe': 'watch'}, {'first_only': True}] if '.' not in part else []
+            for hints in with_its_exchange + bare:
+                answer = accessor.resolve_symbol(part, **hints)
+                assert answer == [], (f'{part!r} {hints}, a part of the stored {ticker!r}, was answered with '
+                                      f'{[(found.conId, found.symbol) for found in answer]}')
+            found = universe.find_symbol(part)
+            assert found is None, f'{part!r}, a part of the held {ticker!r}, found {(found.conId, found.symbol)}'
+            asked['a part'] += 1
+            asked['bare'] += bool(bare)
+            asked['a piece its dots cut it into'] += part in dot_pieces(ticker)
+            for kind in kinds_of_dotted_part(part, ticker):
+                asked[kind] += 1
+        for venue in venues:
+            assert accessor.resolve_symbol(ticker, exchange=venue) == [row]
+            assert accessor.resolve_symbol(ticker, exchange=venue, first_only=True) == [row]
+
+
+def a_ticker_that_is_only_the_text_before_a_dot_is_not_the_dotted_ticker(accessor, bystander, spec, asked):
+    """The other way round. For each beginning of the dotted ticker that ends just before one of its dots
+    (``stems``: `BCE` and `BCE.PR` of BCE.PR.A), a catalogue that holds a row with THAT text as its ticker, on
+    the dotted ticker's listing, beside the ``bystander`` - and not the dotted ticker. The shorter text, asked on
+    each exchange of the row, finds its row. The dotted ticker, asked there - alone, and with the security type
+    and the universe - finds none, and ``Universe.find_symbol`` finds nothing for it: a stored ticker that is
+    the text before a dot of the question is not the question. Counted into ``asked``."""
+    ticker, venues = spec['symbol'], venues_of(spec)
+    for stem in stems(ticker):
+        stem_row = definition(**dict(spec, symbol=stem))
+        rows = [bystander, stem_row]
+        accessor.library = MemoryStore({'watch': rows})
+        accessor.invalidate_resolver_cache()
+        for venue in venues:
+            assert stem_row in accessor.resolve_symbol(stem, exchange=venue)         # answered, and remembered
+            for hints in ({'exchange': venue}, {'exchange': venue, 'sec_type': 'STK', 'universe': 'watch'}):
+                answer = accessor.resolve_symbol(ticker, **hints)
+                assert answer == [], (f'{ticker!r} {hints}, where only {stem!r} is stored, was answered with '
+                                      f'{[(found.conId, found.symbol) for found in answer]}')
+        found = Universe('watch', rows).find_symbol(ticker)
+        assert found is None, f'{ticker!r}, where only {stem!r} is held, found {(found.conId, found.symbol)}'
+        asked['only the text before a dot stored'] += 1
+
+
+@pytest.mark.parametrize('layout', ['each alone', 'all three'])
+def test_no_part_of_a_longer_ticker_with_a_dot_names_its_row(db, layout):
+    """The sweep: EVERY proper part of `MAERSK.B`, `ALIV.SDB` and `BCE.PR.A` - each stored alone beside a
+    bystander, and all three together - under every hint, and nothing drawn
+    (``every_part_of_each_dotted_ticker_finds_no_row``): with the row's exchange stated every part, the dot and
+    all; bare, every part without a dot; and nothing in ``Universe.find_symbol``. `MAERSK` - six characters -
+    does not find `MAERSK.B`, `ALIV` does not find `ALIV.SDB`, and neither `BCE` nor `BCE.PR` finds `BCE.PR.A`.
+
+    And the other way round, each alone: where only `MAERSK`, only `ALIV`, only `BCE` or only `BCE.PR` is
+    stored, the dotted ticker finds no row on its exchange and nothing in ``Universe.find_symbol``."""
+    accessor = accessor_for(db)
+    amd = definition(**AMD)
+    asked = collections.Counter()
+    for specs in ([[spec] for spec in LONGER_DOTTED] if layout == 'each alone' else [list(LONGER_DOTTED)]):
+        every_part_of_each_dotted_ticker_finds_no_row(accessor, amd, specs, asked)
+    for spec in LONGER_DOTTED if layout == 'each alone' else ():
+        a_ticker_that_is_only_the_text_before_a_dot_is_not_the_dotted_ticker(accessor, amd, spec, asked)
+    # eight characters each: 35, 35 and (the dot comes twice) 34 proper parts; 22, 16 and 10 of them without a dot
+    assert (asked['a part'], asked['bare']) == (35 + 35 + 34, 22 + 16 + 10), asked
+    assert asked['a piece its dots cut it into'] == 2 + 2 + 5, asked
+    assert [asked[kind] for kind in (LONG_ROOT, LONG_CLASS, BEFORE_FIRST_OF_TWO, BEFORE_LAST_OF_TWO)] == [1, 1, 1, 1]
+    assert asked['only the text before a dot stored'] == (4 if layout == 'each alone' else 0), asked
+
+
+def test_a_ticker_and_a_longer_text_with_dots_that_starts_with_it_are_two_tickers_whichever_is_stored(db):
+    """`BCE` is the New York listing of BCE Inc. and `BCE.PR.A` a preferred share of it in Toronto: the one
+    ticker is the text before the first dot of the other, which has two.
+      - Only `BCE` stored: `BCE.PR.A` finds no row on any exchange either of the two answers on - NYSE or
+        SMART, where the common stock is; TSE - and neither do `BCE.PR`, `BCE.` and `BCE.PR.`. A stored ticker
+        that is the text before a dot is not the text. (Each is asked with an exchange: bare, `BCE.PR.A` is the
+        defect NEW-WP-27-2 names, `BCE.` the one NEW-WP-27-1 names, and `BCE.PR` reads as BCE on an exchange
+        called PR.)
+      - Both stored, in either order: each text finds its own row and only that - `BCE` bare, for the first
+        row only and on each of its exchanges; `BCE.PR.A` on each of its own, SMART among them, where both are
+        routed - and neither is found on the exchange only the other is listed on: `BCE` is not on TSE,
+        `BCE.PR.A` not on NYSE. `BCE.PR`, the text before the last dot, finds neither on any of the three."""
+    accessor = accessor_for(db)
+    amd, common, preferred = definition(**AMD), definition(**BCE), definition(**BCE_PR_A)
+    of_the_common, of_the_preferred = venues_of(BCE), venues_of(BCE_PR_A)
+    assert (of_the_common, of_the_preferred) == (['SMART', 'NYSE'], ['SMART', 'TSE'])
+    accessor.update(Universe('watch', [common, amd]))
+    assert accessor.resolve_symbol('BCE') == [common]
+    for text in ('BCE.PR.A', 'BCE.PR', 'BCE.', 'BCE.PR.'):
+        for venue in ('NYSE', 'SMART', 'TSE'):
+            for hints in ({'exchange': venue}, {'exchange': venue, 'sec_type': 'STK', 'universe': 'watch'}):
+                answer = accessor.resolve_symbol(text, **hints)
+                assert answer == [], (f'{text!r} {hints} was answered with the row of `BCE`: '
+                                      f'{[(found.conId, found.symbol) for found in answer]}')
+    for rows in ([common, preferred, amd], [preferred, common, amd]):
+        accessor.update(Universe('watch', rows))
+        questions = [('BCE', {}, [common]), ('BCE', {'first_only': True}, [common])]
+        questions += [('BCE', {'exchange': venue}, [common]) for venue in of_the_common]
+        questions += [('BCE.PR.A', {'exchange': venue}, [preferred]) for venue in of_the_preferred]
+        questions += [('BCE.PR.A', {'exchange': venue, 'first_only': True}, [preferred]) for venue in of_the_preferred]
+        questions += [('BCE', {'exchange': 'TSE'}, []), ('BCE.PR.A', {'exchange': 'NYSE'}, [])]
+        questions += [('BCE.PR', {'exchange': venue}, []) for venue in ('NYSE', 'SMART', 'TSE')]
+        for question, hints, expected in questions:
+            answer = accessor.resolve_symbol(question, **hints)
+            assert answer == expected, (
+                f'{question!r} {hints}, with {[row.symbol for row in rows]} stored, was answered with '
+                f'{[(found.conId, found.symbol) for found in answer]}')
+
+
+def test_no_part_of_a_dotted_ticker_of_any_size_names_its_row(db):
+    """However many characters stand before the dot, however many after it, and with two dots or three - shown
+    for the 41 constructed tickers of ``DOTTED_TICKERS``, none longer than SIXTEEN characters: a root of EVERY
+    length from one character to fifteen, every number of characters after the dot from none to fourteen, four
+    that are long on both sides of the dot, six tickers with two dots and two with three. Each is stored alone
+    beside a bystander, on EACH of four listings in turn (routed directly; through SMART, listed in Toronto and
+    in New York; with no listing venue) - which listing a ticker of a given size is on is not left to the pool -
+    and EVERY proper part of it finds no row, with the row's exchange stated the dot and all, bare where it has
+    no dot, and nothing in ``Universe.find_symbol`` (``every_part_of_each_dotted_ticker_finds_no_row``). So
+    fourteen of the fifteen characters before a dot do not find the ticker, and neither do the fifteen; nor does
+    the text before the first dot, the second or the third.
+
+    And the other way round, for every beginning of every one of them that ends before a dot: where only a row
+    with that text as its ticker is stored, the dotted ticker finds no row.
+
+    Then all 41 in one catalogue: they begin alike, and each, asked whole on its exchange, finds its own row
+    and only that. Nothing is drawn: the same questions in every run, and what was asked is counted - a text
+    before a dot of every length from one character to fifteen among it. A lookup that changes its mind only
+    for a ticker of more than sixteen characters, or for one with four dots, is not told apart by this."""
+    accessor = accessor_for(db)
+    bystander = definition(**POOL_BYSTANDER)
+    asked, roots_asked = collections.Counter(), set()
+    for spec in dotted_pool():
+        for listing in DOTTED_LISTINGS:
+            on_that_listing = dict(spec, **listing)
+            every_part_of_each_dotted_ticker_finds_no_row(accessor, bystander, [on_that_listing], asked)
+            a_ticker_that_is_only_the_text_before_a_dot_is_not_the_dotted_ticker(accessor, bystander, on_that_listing,
+                                                                                 asked)
+        roots_asked.add(len(before_the_dot(spec['symbol'])))
+    assert roots_asked == set(range(1, 16)), sorted(roots_asked)                    # one character ... fifteen
+    listings_each = len(DOTTED_LISTINGS)
+    assert listings_each == 4 and {tuple(venues_of(listing)) for listing in DOTTED_LISTINGS} == {
+        tuple(venues_of(spec)) for spec in dotted_pool()}
+    assert asked['a part'] == listings_each * sum(len(near_parts(ticker)) for ticker in DOTTED_TICKERS), asked
+    assert (asked['a part'], asked['bare']) == (listings_each * 2908, listings_each * 1721), asked
+    # one dot: two pieces (one where the dot comes last); two dots: five (four); three dots: eight
+    assert asked['a piece its dots cut it into'] == listings_each * ((31 * 2 + 2 * 1) + (5 * 5 + 4) + 2 * 8), asked
+    # roots of five characters ... fifteen, four long on both sides, three with two dots; three characters after
+    # the one dot ... fourteen, and those four
+    assert (asked[LONG_ROOT], asked[LONG_CLASS]) == (listings_each * (11 + 4 + 3), listings_each * (12 + 4)), asked
+    assert asked[BEFORE_FIRST_OF_TWO] == asked[BEFORE_LAST_OF_TWO] == listings_each * 6, asked
+    assert asked['only the text before a dot stored'] == listings_each * (33 + 6 * 2 + 2 * 3), asked   # a stem per dot
+
+    pool = [definition(**spec) for spec in dotted_pool()]
+    accessor.library = MemoryStore({'watch': [bystander] + pool})
+    accessor.invalidate_resolver_cache()
+    universe = Universe('watch', [bystander] + pool)
+    for spec, row in zip(dotted_pool(), pool):
+        for venue in venues_of(spec):
+            for hints in ({'exchange': venue}, {'exchange': venue, 'first_only': True},
+                          {'exchange': venue, 'sec_type': 'STK', 'universe': 'watch'}):
+                answer = accessor.resolve_symbol(row.symbol, **hints)
+                assert answer == [row], (f'{row.symbol!r} {hints}, with all {len(pool)} stored, was answered with '
+                                         f'{[(found.conId, found.symbol) for found in answer]}')
+        assert universe.find_symbol(row.symbol) == row
+
+
 DOTTED_LISTINGS = (dict(exchange='LSE', primary='LSE', currency='GBP', valid='LSE,SMART'),      # routed directly
                    dict(exchange='SMART', primary='TSE', currency='CAD', valid='SMART,TSE'),    # through SMART
                    dict(exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE'),
@@ -837,10 +1130,16 @@ DOTTED_LISTINGS = (dict(exchange='LSE', primary='LSE', currency='GBP', valid='LS
 
 
 def test_for_all_tickers_with_a_dot_no_proper_part_names_the_row(db):
-    """The same for ALL tickers of the two shapes, each stored alone beside a bystander on a
-    drawn listing (directly routed, routed through SMART, with no listing venue): a root of one
-    to four letters with a dot after it (`BP.`), and the same root with a class after the dot
-    (`TECK.B`). Both shapes in every example - which of them is asked is not a draw.
+    """The same for ALL tickers of SEVEN shapes (``dotted_tickers``), each stored alone beside a
+    bystander on a drawn listing (directly routed, routed through SMART, with no listing venue):
+    a root of one to four letters with a dot after it (`BP.`), and the same root with a class
+    after the dot (`TECK.B`) - the two shapes this property once drew and no other, when a
+    lookup that read the text before the dot as the ticker from FIVE characters on, from three
+    characters after the dot on, or for two dots passed it - and: a root of five to thirteen
+    letters with a dot after it and with a class after the dot (`MAERSK.B`), a short root with
+    three to eleven characters after the dot (`ALIV.SDB`), a long root with a long class, and a
+    ticker with TWO dots (`BCE.PR.A`). All seven shapes in every example - which of them is asked
+    is not a draw.
 
     With the row's route or its listing venue stated, every proper part of the ticker finds no
     row in the catalogue; bare, every part that has no dot in it finds none; and
@@ -848,7 +1147,17 @@ def test_for_all_tickers_with_a_dot_no_proper_part_names_the_row(db):
     part. (A part that happens to be the bystander's whole ticker finds the bystander, and only
     it.) The whole ticker, asked first and last, finds its row on its exchange and in the
     universe. The store is in memory here, as in the properties below; the accessor is
-    production's. The test counts the parts it asked and how many were the text before a dot."""
+    production's. The test counts the parts it asked and how many were the text before a dot.
+
+    And the other way round, for every ticker drawn: where only a row whose ticker is the text
+    before one of its dots is stored, the dotted ticker finds no row on that row's exchanges.
+
+    It also counts, and asserts for EVERY example: a text of five or more characters before the
+    dot (three times: the long root alone, with a class and with a long class), the text before
+    the dot of a ticker with three or more characters after it (twice), and the text before the
+    first and before the last dot of the ticker with two. No drawn ticker is longer than sixteen
+    characters; how many characters the long root and the long class have is a draw, and every
+    length is the sweep above."""
     accessor = accessor_for(db)
     bystander = definition(**AMD)
     examples, asked = 60, collections.Counter()
@@ -856,6 +1165,10 @@ def test_for_all_tickers_with_a_dot_no_proper_part_names_the_row(db):
     @settings(max_examples=examples, deadline=None)
     @given(tickers=dotted_tickers(), listing=st.sampled_from(DOTTED_LISTINGS))
     def check(tickers, listing):
+        assert len(tickers) == 7 and max(len(ticker) for ticker in tickers) <= MAX_TICKER
+        assert collections.Counter(kind for ticker in tickers for part in near_parts(ticker)
+                                   for kind in kinds_of_dotted_part(part, ticker)) == KINDS_IN_EVERY_DRAW, (
+            f'not the seven shapes: {tickers}')                    # ... in THIS example
         for index, ticker in enumerate(tickers):
             spec = dict(listing, con_id=46681391 + index, symbol=ticker)
             row, venues = definition(**spec), venues_of(spec)
@@ -878,11 +1191,18 @@ def test_for_all_tickers_with_a_dot_no_proper_part_names_the_row(db):
                     f'{part!r}, a part of the held {ticker!r}, found {found and (found.conId, found.symbol)}')
                 asked['a part'] += 1
                 asked['before the dot'] += part == before_the_dot(ticker)
+                for kind in kinds_of_dotted_part(part, ticker):
+                    asked[kind] += 1
             for venue in venues:
                 assert accessor.resolve_symbol(ticker, exchange=venue) == [row]
+            a_ticker_that_is_only_the_text_before_a_dot_is_not_the_dotted_ticker(accessor, bystander, spec, asked)
 
     check()
     assert asked['before the dot'] >= 2 * examples and asked['a part'] >= 6 * examples, asked
+    assert asked['before the dot'] >= 7 * examples, asked                        # one for each of the seven tickers
+    for kind, in_every_example in KINDS_IN_EVERY_DRAW.items():
+        assert asked[kind] >= in_every_example * examples, (kind, asked)
+    assert asked['only the text before a dot stored'] >= 8 * examples, asked     # a stem per dot: 6 + 2
 
 
 def test_an_exchange_hint_that_is_only_near_a_stored_venue_finds_no_row(db):
@@ -2043,6 +2363,43 @@ def test_a_universe_does_not_find_a_ticker_by_the_text_before_or_after_its_dot()
     only_the_plain = Universe('watch', [boeing, rogers, amd])
     for text in ('BA.', 'RCI.B', 'RCI.', 'BA.L', 'BA.LSE'):
         found = only_the_plain.find_symbol(text)
+        assert found is None, f'{text!r} found {(found.conId, found.symbol)}'
+
+
+def test_a_universe_does_not_find_a_longer_ticker_by_the_text_before_a_dot():
+    """The same in a universe for dotted tickers that are longer than those three on one count each:
+    `MAERSK.B` - six characters before its dot - `ALIV.SDB` - three after it - and `BCE.PR.A`, which has two
+    dots, are held; `BCE`, the New York listing, is not. Each finds its own row, and EVERY proper part of each
+    finds nothing: `MAERSK`, `ALIV` and `BCE`; the text before the LAST dot, `BCE.PR`; the piece between the
+    dots; the text after a dot; the text with a dot at its end.
+      - With `BCE` held as well - before the preferred share, or after it - each text finds its OWN row, and
+        `BCE.PR`, `BCE.` and `PR.A` still find nothing.
+      - Where only `BCE` is held, `BCE.PR.A`, `BCE.PR`, `BCE.`, `BCE.PR.` and `BCE.TSE` find nothing: a held
+        ticker is not the text before a dot of the text asked for either.
+    (Constructed tickers of every size up to sixteen characters are asked the same way in
+    ``test_no_part_of_a_dotted_ticker_of_any_size_names_its_row``.)"""
+    maersk, autoliv, preferred, common, amd = (
+        definition(**row) for row in (MAERSK_B, ALIV_SDB, BCE_PR_A, BCE, AMD))
+    universe = Universe('watch', [amd, maersk, autoliv, preferred])
+    asked = []
+    for row in (maersk, autoliv, preferred):
+        assert universe.find_symbol(row.symbol) == row
+        for part in near_parts(row.symbol):
+            found = universe.find_symbol(part)
+            assert found is None, (
+                f'{part!r}, a part of the held {row.symbol!r}, found {(found.conId, found.symbol)}')
+            asked.append(part)
+    assert {'MAERSK', 'ALIV', 'BCE', 'BCE.PR', 'PR', 'PR.A', 'B', 'SDB', 'A', 'MAERSK.', 'BCE.PR.'} <= set(asked)
+    assert len(asked) == 35 + 35 + 34
+    for rows in ([common, preferred, amd], [preferred, common, amd]):
+        held = Universe('watch', rows)
+        for text, own in (('BCE', common), ('BCE.PR.A', preferred), ('BCE.PR', None), ('BCE.', None), ('PR.A', None)):
+            found = held.find_symbol(text)
+            assert found == own, (f'{text!r}, with {[row.symbol for row in rows]} held, found '
+                                  f'{found and (found.conId, found.symbol)}')
+    only_the_common = Universe('watch', [common, amd])
+    for text in ('BCE.PR.A', 'BCE.PR', 'BCE.', 'BCE.PR.', 'BCE.TSE'):
+        found = only_the_common.find_symbol(text)
         assert found is None, f'{text!r} found {(found.conId, found.symbol)}'
 
 
