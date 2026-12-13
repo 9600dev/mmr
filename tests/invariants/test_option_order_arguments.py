@@ -101,6 +101,18 @@ tests/test_option_reply_envelope.py).
      - or they are the SDK's own UNKNOWN, whose wording and intent id stay
      with BUG-73's examples. "<what was lost>. Nothing was sent to the
      broker." is neither.
+     Such an UNKNOWN stops where its instruction stops. It reads "UNKNOWN: "
+     - nothing, or what names the order's intent - what was lost -
+     "; reconcile before retrying", and no more: nothing follows the
+     instruction ("...; reconcile before retrying. Nothing was sent to the
+     broker." tells an order that may be working as one that is not),
+     nothing stands between what was lost and the instruction, and where
+     the intent is named there is no sentence and no word about what
+     became of the order. The exception such an answer carries is the one
+     the call raised, and it lists no working exit as displaced - no
+     server said so. Which words name the intent, and which intent id,
+     stay with BUG-73's examples; the typed path (`MMR.buy` / `MMR.sell`)
+     words its own answer to the same loss in this shape today.
      NOT stated: what an answer may carry OUTSIDE these fields - the typed
      path adds `notes` to a market order that IB holds for the open, and
      the fix of BUG-73 adds the intent id the order was sent under.
@@ -134,6 +146,7 @@ statements do not depend on how the SDK spells a call.
 """
 import datetime as dt
 import itertools
+import re
 
 import pytest
 from hypothesis import example, given, settings, strategies as st
@@ -809,6 +822,146 @@ def _a_lost_reply_is_told_as_neither(method, lost, quantity, price, symbol, expi
         assert str(told.error) == str(error) or str(told.error).startswith('UNKNOWN'), (
             f'{order}: nobody answered for it ({lost}: {str(error)!r}) and the answer says neither that nor '
             f'UNKNOWN: {told.error!r}')
+    # ... and an UNKNOWN stops where its instruction stops. The line above
+    # reads how the answer OPENS and nothing of what follows:
+    # 'UNKNOWN: ...; reconcile before retrying. Nothing was sent to the
+    # broker.' passed it, and so did the sentence put where the intent is
+    # named.
+    if told is not None and told.error and str(told.error) != str(error):
+        assert _is_unknown_and_no_more(str(told.error), str(error)), (
+            f'{order}: nobody answered for it ({lost}: {str(error)!r}) and the answer says more than UNKNOWN, '
+            f'what was lost and the instruction to reconcile: {told.error!r}')
+    # What else such an answer carries: the exception is what the call raised
+    # (the text view prints it under the words), and no line is listed as a
+    # displaced exit - there was no server's answer to list one.
+    if told is not None:
+        assert told.exception is None or (type(told.exception), str(told.exception)) == (type(error), str(error)), (
+            f'{order}: nobody answered for it ({lost}: {error!r}) and the answer carries {told.exception!r}, '
+            f'which the call did not raise')
+        assert not (told.warnings or []), (
+            f'{order}: nobody answered for it ({lost}) and the answer lists {told.warnings!r} as displaced exits')
+
+
+# What an UNKNOWN answer to a reply that never arrived reads (statement 2c):
+#
+#   'UNKNOWN: ' [what names the order's intent] <what was lost> '; reconcile before retrying'
+#
+# The typed path's answer to the same loss is that shape (`MMR._place_order`:
+# 'UNKNOWN: direct order intent <id>: <what was lost>; reconcile before
+# retrying' - tests/test_sdk_direct_order_unknown.py states it for the
+# orders `mmr buy|sell` send). What names the intent is two words at most,
+# then 'intent', the id and a colon ...
+_RECONCILE = '; reconcile before retrying'
+_NAMES_THE_INTENT = re.compile(r'(?:[A-Za-z]+ ){0,2}intent \S+: ')
+# ... and none of it is a word about what became of the order.
+_OF_THE_ORDER_S_FATE = re.compile(
+    r'(?<![A-Za-z])(?:sent|unsent|placed|unplaced|nothing|not|no|never|none|broker|refused|rejected|cancelled|'
+    r'canceled|failed|filled|working)(?![A-Za-z])', re.IGNORECASE)
+
+
+def _is_unknown_and_no_more(text, lost):
+    """Whether ``text`` - the words of an answer given for a reply that never
+    arrived - is an UNKNOWN that says what was lost (``lost``: the text of
+    what the call raised) and stops where its instruction stops. Nothing
+    after the instruction, nothing between what was lost and it; and what
+    names the intent is too short for a sentence and holds none of the
+    words that say what became of an order (the list above: sent, placed,
+    nothing, not, refused ...).
+    NOT read beyond that: which words name the intent, and which intent id
+    they name."""
+    opening, closing = 'UNKNOWN: ', f'{lost}{_RECONCILE}'
+    if not (text.startswith(opening) and text.endswith(closing) and len(text) >= len(opening) + len(closing)):
+        return False
+    names_the_intent = text[len(opening):len(text) - len(closing)]
+    return not names_the_intent or bool(
+        _NAMES_THE_INTENT.fullmatch(names_the_intent) and not _OF_THE_ORDER_S_FATE.search(names_the_intent))
+
+
+# The rule, on words written down. `buy_option` / `sell_option` give no answer
+# for a lost reply today (BUG-73: they let the error out), so the assertion
+# above is reached only once they do; these are the answers it then accepts,
+# and the ones it does not.
+_WHAT_WAS_LOST = 'RPC place_order_simple timed out after 30s; outcome UNKNOWN'
+_AN_INTENT = 'direct:5e0c1b6f2a9d4c33b1f0a7e8d2c4b6a9'
+_UNKNOWN_AND_NO_MORE = {
+    'what was lost, and the instruction': f'UNKNOWN: {_WHAT_WAS_LOST}; reconcile before retrying',
+    "the typed path's": f'UNKNOWN: direct order intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'an option order named': f'UNKNOWN: option order intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'the intent alone': f'UNKNOWN: intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying',
+}
+_UNKNOWN_AND_MORE = {
+    'a sentence after the instruction':
+        f'UNKNOWN: {_WHAT_WAS_LOST}; reconcile before retrying. Nothing was sent to the broker.',
+    'the same, under an intent':
+        f'UNKNOWN: option order intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying. Nothing was sent '
+        f'to the broker.',
+    'a line under the instruction':
+        f'UNKNOWN: {_WHAT_WAS_LOST}; reconcile before retrying\nNothing was sent to the broker.',
+    'a sentence between what was lost and the instruction':
+        f'UNKNOWN: {_WHAT_WAS_LOST}. Nothing was sent to the broker; reconcile before retrying',
+    'a sentence where the intent is named':
+        f'UNKNOWN: Nothing was sent to the broker: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'a sentence before the intent':
+        f'UNKNOWN: nothing was placed. option order intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying',
+    "two words about the order's fate where the order is named":
+        f'UNKNOWN: not sent intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'one such word':
+        f'UNKNOWN: unsent order intent {_AN_INTENT}: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'such words in the place of the id':
+        f'UNKNOWN: option order intent NOT-SENT: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'the instruction, and not what was lost': 'UNKNOWN: ; reconcile before retrying',
+    'another error in the place of what was lost': 'UNKNOWN: connection reset; reconcile before retrying',
+    'what was lost, and no instruction': f'UNKNOWN: {_WHAT_WAS_LOST}',
+    'what was lost, twice': f'UNKNOWN: {_WHAT_WAS_LOST}; reconcile before retrying {_WHAT_WAS_LOST}',
+    'not an UNKNOWN': f'REJECTED: {_WHAT_WAS_LOST}; reconcile before retrying',
+    'the word alone': 'UNKNOWN',
+}
+
+
+@pytest.mark.parametrize('worded', sorted(_UNKNOWN_AND_NO_MORE))
+def test_an_unknown_answer_to_a_lost_reply_that_stops_where_its_instruction_stops_is_read_as_such(worded):
+    assert _is_unknown_and_no_more(_UNKNOWN_AND_NO_MORE[worded], _WHAT_WAS_LOST)
+
+
+@pytest.mark.parametrize('worded', sorted(_UNKNOWN_AND_MORE))
+def test_an_unknown_answer_to_a_lost_reply_that_says_more_is_not_read_as_one_that_does_not(worded):
+    """HARM. The order left and nobody answered: it may be working. Each of
+    these but one OPENS with UNKNOWN - all that was asked of such an answer -
+    and goes on to tell the operator that nothing was sent, or tells it where
+    the intent is named, or leaves out what was lost or the instruction to
+    reconcile."""
+    assert not _is_unknown_and_no_more(_UNKNOWN_AND_MORE[worded], _WHAT_WAS_LOST)
+
+
+@pytest.mark.parametrize('method', ['buy', 'sell'])
+@pytest.mark.parametrize('lost', sorted(_LOST))
+def test_the_answer_the_typed_path_gives_for_a_lost_reply_is_of_the_shape_stated(lost, method):
+    """True today, and the witness that the shape is not this file's own: an
+    order for an option that goes through `MMR.buy` / `MMR.sell` (what
+    `mmr sell <option> --sectype OPT` calls) is answered, when its reply
+    never arrives, with the SDK's UNKNOWN - what was lost, the instruction,
+    and no more; the error the call raised, and no exit listed as displaced.
+    The rule above is run against a real answer here, for every way of
+    losing the reply."""
+    error = _LOST[lost]()
+    desk = _NoReply([], error)
+    sdk = sdk_over(desk)
+    # Seven puts on SPY, held: the typed path orders the contract in its book and asks IB nothing.
+    sdk._contract_map = {'SPY': Contract(conId=777, symbol='SPY', secType='OPT', exchange='SMART', currency='USD',
+                                         lastTradeDateOrContractMonth='20260619', strike=520.5, right='P',
+                                         multiplier='100')}
+
+    told = getattr(sdk, method)('SPY', quantity=7, limit_price=1.15, sec_type='OPT')
+
+    sent, = desk.orders                         # the case: the order did leave
+    assert (sent['action'], sent['quantity'], sent['limit_price'], sent['contract'].conId) == (
+        method.upper(), 7, 1.15, 777)
+    assert desk.asked == []
+    assert not told.is_success() and not told.not_submitted
+    assert _is_unknown_and_no_more(str(told.error), str(error)), (
+        f'the reply was lost ({lost}: {str(error)!r}) and the typed path answers {told.error!r}')
+    assert (type(told.exception), str(told.exception)) == (type(error), str(error))
+    assert not told.warnings
 
 
 @pytest.mark.parametrize('method', sorted(SIDES))
