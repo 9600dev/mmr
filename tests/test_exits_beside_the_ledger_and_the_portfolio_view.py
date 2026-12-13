@@ -10,10 +10,14 @@ repairs (4bbe2ef) and on the tree with them, and this file is that measurement
 with the orders written down: 22 scenarios, 42 orders at the broker, 3 cancels,
 the same on both trees.
 
-The file is committed BEFORE the two repairs and everything in it passes on
-the tree without them. Each repair's commit then appends, at the end, the test
-that shows its scenarios were in the state the repair changed: those two are
-the only tests here that fail on the tree before their repair.
+The file was committed BEFORE the two repairs, and what it held then passes
+on the tree without them. Each repair brought the tests that show its
+scenarios were in the state the repair changed - the only tests of these
+scenarios that fail on the tree before their repair. The two repairs' tests
+are kept in different files, neither using a name the other brought, so that
+either repair can be taken back without the other: BUG-57's test is the last
+one of this file; BUG-58's two are the last of
+tests/test_position_return_pct.py, which runs the scenarios of this file.
 
 Everything that decides is the production code. On the operator's side: the
 parser, the dispatcher, ``MMR.portfolio`` / ``MMR.close_position`` / ``MMR.sell``,
@@ -618,31 +622,3 @@ def test_the_batches_the_exits_followed_were_refused_whole_or_applied_whole(tmp_
     assert len(failures) == refused and all(str(NO_SUCH_ID) in message for message in failures)
     assert len(said) - len(failures) == accepted
     assert len(_excluded(floor)) == left_excluded
-
-
-def test_the_view_the_operator_closed_from_showed_each_position_its_own_return(tmp_path, monkeypatch, capsys):
-    """BUG-58 (the fix part). In all four views the short in profit read +10.00% (it read
-    -10.00%), the long was unchanged - and the cover that followed was the short's own size."""
-    floor, *_ = _run('view: every view, then close the short by symbol', tmp_path, monkeypatch)
-    printed = capsys.readouterr().out
-
-    assert len(floor.shown) == 4                                         # cards, --table, --json, watch
-    for frame in floor.shown:
-        assert dict(zip(frame['symbol'], frame['%'])) == {'AUDIT': 25.0, 'OTHER': 10.0}
-        assert dict(zip(frame['symbol'], frame['position'])) == {'AUDIT': 100.0, 'OTHER': -40.0}
-    as_json = next(json.loads(line) for line in printed.splitlines() if line.startswith('{"data"'))
-    assert {row['symbol']: row['%'] for row in as_json['data']} == {'AUDIT': 25.0, 'OTHER': 10.0}
-    assert floor.sent() == [MKT('OTHER', 'BUY', 40)]
-
-
-def test_the_view_of_a_short_option_changed_too_and_its_close_did_not(tmp_path, monkeypatch, capsys):
-    """Disclosed with the repair: the figure of a contract with a multiplier is no return on
-    either side, and the sign of a SHORT option row is turned like any other (-98.75 before,
-    +98.75 now, for a call written at 2.00 and marked 2.50). The close is the same BUY 2."""
-    floor, *_ = _run('view: a short option position, closed by conId', tmp_path, monkeypatch)
-    capsys.readouterr()
-
-    assert len(floor.shown) == 4
-    for frame in floor.shown:
-        assert list(frame['position']) == [-2.0] and list(frame['%']) == [98.75]
-    assert floor.sent() == [MKT('AUDIT', 'BUY', 2)]

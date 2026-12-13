@@ -22,7 +22,11 @@ What is held here:
     reading it never raises - the column is display, and an exception there
     would cost the operator the whole `portfolio` and end `watch`;
   * both commands through the production parser, dispatcher and SDK: the
-    cards, ``--table``, ``--json``, and ``watch``.
+    cards, ``--table``, ``--json``, and ``watch``;
+  * what the operator was looking at when they closed: two scenarios of
+    tests/test_exits_beside_the_ledger_and_the_portfolio_view.py - closes
+    placed from the view, through the real order stack - run once more, with
+    the figure every view showed (the last section).
 
 NOT fixed, and not asserted to be right: the figure of a contract with a
 multiplier. IB's average cost of an option or a future includes the multiplier
@@ -48,6 +52,7 @@ from rich.console import Console
 
 from command_harness import (AMD, AMD_CALL, BHP_ASX, SHOP, Desk, Holding, Listing, _the_cli, no_role_and_no_key,
                              run_cli, sdk_over)
+from test_exits_beside_the_ledger_and_the_portfolio_view import MKT, _run
 from trader.data.data_access import PortfolioSummary
 
 NAN = float('nan')
@@ -408,3 +413,43 @@ def test_what_the_figure_reads_for_an_option_on_either_side_is_not_a_return():
         frame = mmr.portfolio()
     frame['%'] = _return_pct(frame)
     assert list(frame['%']) == [98.75] and list(frame['unrealizedPNL']) == [-150.0]
+
+
+# ---------------------------------------------------------------------------
+# What the operator was looking at when they closed
+# ---------------------------------------------------------------------------
+# tests/test_exits_beside_the_ledger_and_the_portfolio_view.py states what reaches the broker
+# when a position is closed from the portfolio view, through the real order stack. Its
+# scenarios pass with and without this repair: the orders are the same either way. The two
+# tests below run two of those scenarios once more and show the state they were in - the
+# state the repair changed. They arrived with the repair and fail on the tree before it.
+# They are here, and not in that file under the test BUG-57's repair brought to it, and
+# they use nothing that test brought, so that either repair can be taken back without the
+# other.
+
+def test_the_view_the_operator_closed_from_showed_each_position_its_own_return(tmp_path, monkeypatch, capsys):
+    """BUG-58 (the fix part). In all four views the short in profit read +10.00% (it read
+    -10.00%), the long was unchanged - and the cover that followed was the short's own size."""
+    floor, *_ = _run('view: every view, then close the short by symbol', tmp_path, monkeypatch)
+    printed = capsys.readouterr().out
+
+    assert len(floor.shown) == 4                                         # cards, --table, --json, watch
+    for frame in floor.shown:
+        assert dict(zip(frame['symbol'], frame['%'])) == {'AUDIT': 25.0, 'OTHER': 10.0}
+        assert dict(zip(frame['symbol'], frame['position'])) == {'AUDIT': 100.0, 'OTHER': -40.0}
+    as_json = next(json.loads(line) for line in printed.splitlines() if line.startswith('{"data"'))
+    assert {row['symbol']: row['%'] for row in as_json['data']} == {'AUDIT': 25.0, 'OTHER': 10.0}
+    assert floor.sent() == [MKT('OTHER', 'BUY', 40)]
+
+
+def test_the_view_of_a_short_option_changed_too_and_its_close_did_not(tmp_path, monkeypatch, capsys):
+    """Disclosed with the repair: the figure of a contract with a multiplier is no return on
+    either side, and the sign of a SHORT option row is turned like any other (-98.75 before,
+    +98.75 now, for a call written at 2.00 and marked 2.50). The close is the same BUY 2."""
+    floor, *_ = _run('view: a short option position, closed by conId', tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert len(floor.shown) == 4
+    for frame in floor.shown:
+        assert list(frame['position']) == [-2.0] and list(frame['%']) == [98.75]
+    assert floor.sent() == [MKT('AUDIT', 'BUY', 2)]
