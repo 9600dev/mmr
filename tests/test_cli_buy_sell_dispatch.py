@@ -58,6 +58,18 @@ def _order(rpc):
     return order
 
 
+# Found while the two open items of the third review were closed (2026-12-13). None is in the register;
+# each is stated as it must be and marked xfail(strict), with a control beside it.
+NEW_WP_10_1 = ('NEW-WP-10-1: the `portfolio` table leaves a flat row out and numbers the rows it shows, while '
+               'the map `close N` reads numbers every row, so `close N` closes the position ANOTHER row shows')
+NEW_WP_10_2 = ('NEW-WP-10-2: every read of the portfolio or of the positions renumbers the rows `close N` '
+               'reads, also a read that shows no numbered table (the second read of a `close`, a close itself, '
+               'the card view), so a number read off the table on the screen closes another position')
+NEW_WP_10_3 = ('NEW-WP-10-3: the row map keeps a row\'s TICKER, not its conId, so `close N` of a `positions` '
+               'row whose ticker a second position shares closes that second position when the portfolio '
+               'summary lists it alone')
+
+
 # --------------------------------------------------------------------------- buy / sell
 
 class TestBuyAndSellSendWhatWasTyped:
@@ -1244,6 +1256,221 @@ class TestWhatElseHappensTodayToAPositionOnlyThePositionsReadLists:
 
         order = _order(rpc)
         assert (order['action'], order['quantity'], order.con_id) == ('BUY', 4, SHOP.con_id)
+
+
+class TestWhatARowNumberDoesNotSurviveToday:
+    """`close N` means row N of the table on the screen. That is held, for a
+    book of open positions and a `close N` typed straight after the table,
+    by ``TestCloseSendsTheReducingOrder`` above and over all books by the
+    spec (statement 5). In three situations it does not hold today, and in
+    each an order goes out for a position the operator did not point at:
+
+        NEW-WP-10-1   a flat row. The `portfolio` table leaves it out and
+                      numbers what it shows; the map `close N` reads numbers
+                      every row. Every number below the flat row closes the
+                      row ABOVE the one it is beside.
+        NEW-WP-10-2   something typed between the table and the `close N`.
+                      Every read of the portfolio or of the positions writes
+                      the map again, in its own order, whether or not it
+                      shows a numbered table: the second read of a `close`
+                      (also one that is refused), a close itself, the
+                      portfolio drawn as cards.
+        NEW-WP-10-3   two positions with one ticker, one of them not valued
+                      yet. The map keeps the row's TICKER, so `close N` of
+                      that row is a close by ticker - and the handler finds
+                      the other position, the one the summary lists.
+
+    The first two were recorded, unpinned, in the package's report ("the map
+    `close N` reads is written by reads the operator never sees"); the third
+    came out of stating the rule over books in which the two reads differ.
+    Each is stated as it must be - in terms of the harm only: what `close N`
+    sends is the close of the row the table shows under N, or nothing - and
+    marked xfail(strict), with a control that fails for nothing else."""
+
+    @staticmethod
+    def _sent(rpc, since=0):
+        return [(call.con_id, call.arguments.get('action'), call.arguments.get('quantity'))
+                for call in rpc.changes()[since:]]
+
+    @staticmethod
+    def _the_close_of(row):
+        """The one order that closes the position a row of a table shows."""
+        return [(row['conId'], 'SELL' if row['position'] > 0 else 'BUY', abs(row['position']))]
+
+    def _typed_off_the_table(self, book, number, capsys, table='portfolio --table'):
+        """Show ``table``, type `close <number>`: what the table showed, and what was sent."""
+        mmr, rpc = sdk_over(book())
+        run_cli(mmr, table.split(), interactive=True)
+        shown = {row['#']: row for row in json.loads(capsys.readouterr().out)['data']}
+        run_cli(mmr, ['close', str(number), '--yes'], interactive=True)
+        capsys.readouterr()
+        return shown, self._sent(rpc)
+
+    # -- NEW-WP-10-1: a flat row -------------------------------------------------
+
+    @staticmethod
+    def _amd_was_closed_earlier_today(its_day):
+        """SHOP (short 40, +3.0 on the day) and the call (long 2, +1.0) are
+        open. AMD was closed earlier today and its row is still reported,
+        flat, with the day's P&L it made. Such rows are what the table's
+        filter is for ("closed positions (qty=0) that IB still reports
+        in-session", the same filter says in `watch`); with the ib_async
+        this stack runs they come from the server's cache, which it answers
+        from when IB lists nothing for the account - the moments after a
+        reconnect, for one."""
+        def book():
+            desk = _book()
+            desk.holdings[0].position, desk.holdings[0].daily_pnl = 0.0, its_day
+            return desk
+        return book
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_10_1)
+    @pytest.mark.parametrize('number', [1, 2, 3])
+    def test_a_flat_row_the_table_leaves_out_does_not_shift_the_numbers(self, number, capsys):
+        """AMD made the most today, so its row sorts first - and is not
+        shown. The table reads 1: SHOP, 2: the call. Today `close 1` answers
+        "AMD: no open position", `close 2` BUYS 40 SHOP (row 2 is the call)
+        and `close 3`, a number the table does not have, sells the call."""
+        shown, sent = self._typed_off_the_table(self._amd_was_closed_earlier_today(its_day=5.0), number, capsys)
+
+        row = shown.get(number)
+        expected = self._the_close_of(row) if row is not None and row['position'] != 0 else []
+        assert sent == expected, f'close {number}: the table shows {row and row["conId"]}; sent {sent}'
+
+    def test_control_a_flat_row_below_the_others_shifts_nothing(self, capsys):
+        """The xfail above fails for the row left out ABOVE the others, not
+        for the flat row or the fixture: with the worst day of the three, the
+        same row is last in the map, and every number means what it shows."""
+        for number, expected in ((1, [(SHOP.con_id, 'BUY', 40.0)]), (2, [(AMD_CALL.con_id, 'SELL', 2.0)]), (3, [])):
+            shown, sent = self._typed_off_the_table(self._amd_was_closed_earlier_today(its_day=-9.0), number, capsys)
+            assert [(n, shown[n]['conId']) for n in sorted(shown)] == [(1, SHOP.con_id), (2, AMD_CALL.con_id)]
+            assert sent == expected, f'close {number}'
+
+        # ... and the table of the xfail shows the same two rows, the flat one left out. (Which numbers it
+        # should put beside them is the fix's to choose: its own, or the row map's.)
+        shown, _ = self._typed_off_the_table(self._amd_was_closed_earlier_today(its_day=5.0), 9, capsys)
+        assert [shown[n]['conId'] for n in sorted(shown)] == [SHOP.con_id, AMD_CALL.con_id]
+
+    # -- NEW-WP-10-2: something typed in between -----------------------------------
+
+    # name -> (the book, the table on the screen, what is typed next, then `close N`).
+    # What is typed next shows no numbered table; each of them reads the book.
+    TYPED_IN_BETWEEN = {
+        'a close that is refused, no such ticker': (_book, 'portfolio --table', 'close TYPO --yes', 1),
+        'a close that is refused, no such conId': (_book, 'portfolio --table', 'close --conid 4392 --yes', 1),
+        'a close of a position only the positions read lists': (
+            _half_reported_book, 'portfolio --table', 'close SHOP --quantity 4 --yes', 1),
+        'a close typed off the same table': (_book, 'positions', 'close 1 --quantity 4 --yes', 2),
+        'the portfolio, drawn as cards': (_book, 'positions', 'portfolio', 1),
+    }
+
+    def _typed_after_something_else(self, scenario, capsys, between=None):
+        book, table, typed_next, number = self.TYPED_IN_BETWEEN[scenario]
+        typed_next = typed_next if between is None else between
+        mmr, rpc = sdk_over(book())
+        run_cli(mmr, table.split(), interactive=True)
+        shown = {row['#']: row for row in json.loads(capsys.readouterr().out)['data']}
+        # Cards are what a person gets; a program asking for JSON gets the numbered rows instead.
+        run_cli(mmr, typed_next.split(), json_mode=(typed_next != 'portfolio'), interactive=True)
+        in_between = capsys.readouterr().out
+        already = len(rpc.changes())
+
+        run_cli(mmr, ['close', str(number), '--yes'], interactive=True)
+
+        capsys.readouterr()
+        return shown[number], self._sent(rpc, since=already), in_between
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_10_2)
+    @pytest.mark.parametrize('scenario', sorted(TYPED_IN_BETWEEN))
+    def test_what_is_typed_in_between_does_not_renumber_the_rows(self, scenario, capsys):
+        """The table is still the last numbered table on the screen, and the
+        number is read off it. Today: after a refused `close TYPO`, after a
+        refused `close --conid 4392` and after a `close SHOP --quantity 4`
+        that went through the second read, `close 1` buys 40 SHOP where row 1
+        shows AMD; after `close 1 --quantity 4` typed off the `positions`
+        table, `close 2` buys 40 SHOP where row 2 shows AMD; and after the
+        portfolio was drawn as cards, `close 1` sells the 11 AMD where row 1
+        of the `positions` table shows SHOP."""
+        row, sent, _ = self._typed_after_something_else(scenario, capsys)
+
+        assert sent in ([], self._the_close_of(row)), f'the row shows conId {row["conId"]}; sent {sent}'
+
+    @pytest.mark.parametrize('scenario', sorted(TYPED_IN_BETWEEN))
+    def test_control_typed_straight_after_the_table_the_same_number_closes_that_row(self, scenario, capsys):
+        """The xfail above fails for what is typed in between, not for the
+        books, the tables or the numbers."""
+        book, table, _, number = self.TYPED_IN_BETWEEN[scenario]
+
+        shown, sent = self._typed_off_the_table(book, number, capsys, table)
+
+        assert sent == self._the_close_of(shown[number])
+
+    @pytest.mark.parametrize('scenario', sorted(TYPED_IN_BETWEEN))
+    @pytest.mark.parametrize('between', ['orders', 'cancel 42'])
+    def test_control_a_command_that_reads_neither_leaves_the_numbers_alone(self, scenario, between, capsys):
+        """... and not for there being a command in between: one that reads
+        neither the portfolio nor the positions changes nothing."""
+        row, sent, _ = self._typed_after_something_else(scenario, capsys, between=between)
+
+        assert sent == self._the_close_of(row)
+
+    def test_control_the_cards_show_no_numbers(self, capsys):
+        """Why the card view counts as "shows no numbered table": drawn for a
+        person it has no row numbers at all (and is in ticker order). The
+        numbers on the screen are still those of the table before it. (Were
+        the cards given numbers, they would be the numbered table on the
+        screen, this would fail, and that scenario above would have to read
+        its numbers off them.)"""
+        _, _, cards = self._typed_after_something_else('the portfolio, drawn as cards', capsys)
+
+        assert 'cId: 4391' in cards and 'cId: 100003' in cards and 'cId: 700001' in cards     # it is the portfolio
+        assert '#' not in cards, 'the cards carry row numbers now: they are the numbered table on the screen'
+
+    # -- NEW-WP-10-3: one ticker, two positions, one of them not valued yet ----------
+
+    @staticmethod
+    def _bhp_twice(valued):
+        """BHP twice - long 300 on the ASX, short 20 of the New York ADR - and
+        IB has valued only ``valued``: the other is in the positions read
+        alone. AMD sits between them."""
+        def book():
+            held = {BHP_ASX: Holding(BHP_ASX, 300, 45.0, daily_pnl=10.0),
+                    BHP_ADR: Holding(BHP_ADR, -20, 60.0, daily_pnl=2.0)}
+            held[BHP_ADR if valued is BHP_ASX else BHP_ASX].in_summary = False
+            return Desk(holdings=[held[BHP_ASX], Holding(AMD, 11, 150.0, daily_pnl=5.0), held[BHP_ADR]])
+        return book
+
+    def _close_the_row_of(self, listing, valued, capsys):
+        """Show `positions`, type the number beside ``listing``'s row."""
+        mmr, _ = sdk_over(self._bhp_twice(valued)())
+        run_cli(mmr, ['positions'], interactive=True)
+        number = next(row['#'] for row in json.loads(capsys.readouterr().out)['data']
+                      if row['conId'] == listing.con_id)
+        shown, sent = self._typed_off_the_table(self._bhp_twice(valued), number, capsys, 'positions')
+        return shown[number], sent
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_10_3)
+    @pytest.mark.parametrize('valued', [BHP_ASX, BHP_ADR], ids=['asx-in-the-summary', 'adr-in-the-summary'])
+    def test_a_row_of_the_positions_table_is_not_closed_as_the_other_position_of_its_ticker(self, valued, capsys):
+        """The `positions` table shows both BHP rows. The number beside the
+        one IB has not valued yet is typed. Today the OTHER listing is
+        closed, in full: SELL 300 on the ASX where the row shows the ADR
+        short, BUY 20 of the ADR where the row shows the ASX long. (Typed as
+        `close BHP` the same lookup is the case the spec sets aside; a row
+        number names one row.)"""
+        other = BHP_ADR if valued is BHP_ASX else BHP_ASX
+
+        row, sent = self._close_the_row_of(other, valued, capsys)
+
+        assert sent in ([], self._the_close_of(row)), f'the row shows conId {row["conId"]}; sent {sent}'
+
+    @pytest.mark.parametrize('valued', [BHP_ASX, BHP_ADR], ids=['asx-in-the-summary', 'adr-in-the-summary'])
+    def test_control_the_row_of_the_listing_the_summary_lists_is_closed_as_itself(self, valued, capsys):
+        """The xfail above fails for the row the summary does not have, not
+        for the two BHP rows: the number beside the valued listing closes it."""
+        row, sent = self._close_the_row_of(valued, valued, capsys)
+
+        assert sent == self._the_close_of(row) and row['conId'] == valued.con_id
 
 
 class TestTheCloseHandlerItself:
