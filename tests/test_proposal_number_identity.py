@@ -5,19 +5,25 @@ records the number of the proposal it created. Numbers come from a DuckDB
 sequence in the trading database; the intent lives in the SQLite sidecar. When
 the proposal store is OLDER than the intent journal - one snapshot's own skew
 (gap G108), a restore, a hand-copied ``mmr.duckdb`` - the number names another
-proposal: an operator's, an LLM's, another strategy's. The executor then acts
-on that proposal by number:
+proposal: an operator's, an LLM's, another strategy's. As found, the executor
+then acted on that proposal by number:
 
 * a stuck OPEN from an earlier process REJECTS it ("never approved; resolved
-  on restart"), or takes its status as proof about its own order;
-* a retried CLOSE APPROVES it (``approve(N, resume=True)``) - and the trader's
+  on restart"), or takes its status as proof about its own order (it still
+  does);
+* a retried CLOSE APPROVED it (``approve(N, resume=True)``) - and the trader's
   own check under ``require_proposal_approval`` compares the order with the
-  stored proposal of that NUMBER, so it passes: an unreviewed BUY is placed.
+  stored proposal of that NUMBER, so it passed: an unreviewed BUY was placed.
 
 THE PROPERTY: for ALL executor retries and resolutions, the proposal that is
 approved, rejected or read as evidence is the one created for that intent
-(its ``client_intent_id``). Strict xfails naming BUG-82 for each stored status
-that is mishandled today, and for the close path through both real services.
+(its ``client_intent_id``). The retried CLOSE is fixed: before approving a
+recorded number the executor reads the row, and one that was not created for
+its intent is neither approved nor rejected - the close proposes afresh
+(the test of the close path through both real services, below, was a strict
+xfail until then; tests/test_executor_recorded_proposal_identity.py has the
+rest). The stuck OPEN is not: strict xfails for each stored status that is
+mishandled today, waiting for the owner's decision 13a.
 
 PASSING TODAY: the one place where identity IS used - the lookup of a stuck
 open's proposals by intent id - rejects only that intent's own proposal. With
@@ -43,8 +49,11 @@ from trader.objects import Action
 from trader.trading.proposal import ExecutionSpec, TradeProposal
 
 INVENTORY, JOURNAL = 'mmr.duckdb', 'mmr.duckdb.execution.sqlite3'
-BUG_82 = ('BUG-82: the executor approves, rejects or reads as evidence the proposal that carries the '
-          'NUMBER its intent recorded, without checking it was created for that intent')
+BUG_82 = ('decision needed: 13a (BUG-82, the part that is not fixed) - a stuck OPEN rejects, or reads as evidence '
+          'about its own order, the proposal that carries the NUMBER its intent recorded, without checking it was '
+          'created for that intent. Leaving that proposal alone keeps the OPEN unresolved where today it is '
+          'resolved (wrongly), and an unresolved OPEN makes an exit of that instrument wait: the owner\'s question '
+          'about an entry with no broker evidence. The retried CLOSE of the same defect is fixed')
 
 
 class _ProcessDies(BaseException):
@@ -212,7 +221,6 @@ def test_a_stuck_open_rejects_only_the_proposal_created_for_it(
 # The close path, through both real services.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason=BUG_82)
 def test_a_retried_close_does_not_approve_another_pending_proposal_that_carries_its_number(
         tmp_path, monkeypatch, clock):
     """The strategy holds 4 shares it bought through the real pipeline. An

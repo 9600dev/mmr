@@ -1,26 +1,31 @@
-"""The executor's proposal bookkeeping changes nothing an exit does (exit safety of BUG-13).
+"""The executor's proposal bookkeeping changes nothing an exit does (exit safety of BUG-13 and BUG-82).
 
-An opening that is refused, or fails, between ``propose`` and ``approve`` withdraws the
-proposal it created (BUG-13, tests/test_executor_refused_opening_proposal.py). That may not
-refuse, delay, shrink or resize an exit, or cancel a protective order that stays working.
-This file is the measurement behind it: every exit is driven twice - with the withdrawal,
-and with it switched off, which is the executor as it was before - and the two runs are
-compared.
+Two things were added to ``AutoExecutor._submit_intent``:
+
+* an opening that is refused, or fails, between ``propose`` and ``approve`` withdraws the
+  proposal it created (BUG-13, tests/test_executor_refused_opening_proposal.py);
+* before a recorded proposal number is approved the row is read, and a number that names
+  somebody else's proposal is dropped (BUG-82, tests/test_executor_recorded_proposal_identity.py).
+
+Neither may refuse, delay, shrink or resize an exit, or cancel a protective order that
+stays working. This file is the measurement behind that: every exit is driven twice - with
+the bookkeeping, and with it switched off, which is the executor as it was before - and
+the two runs are compared.
 
 OVER THE MODEL BROKER (a real AutoExecutor, tests/executor_model_broker.py), with the
 proposals ALSO written to a real ``ProposalStore`` in the executor's database, so that the
-withdrawal has rows to withdraw. Each exit comes AFTER an opening of the same strategy and
-instrument was refused between propose and approve - the state the withdrawal creates: a
-SELL signal, an operator's close, a time exit, a close clamped to what the account still
-holds, a close beside shares nobody attributes, a close deferred behind somebody else's
-order, the journal-independent emergency path, a part-filled close, a close after a
-restart, a pyramided stack, one of two strategies selling, a holding sold between two
-others, a holding bought on the next bar under a 300 s cooldown (a refused opening arms
-none). And the exits around a pyramid ADD that is refused, or fails, while the strategy
-holds: the stack sold by signal, by the operator, by its time exit, by the emergency path,
-by its own stop, after a later add that is bought; and a close that is RESUMED after a lost
-reply.
-Compared: every call the executor makes to the trader (name and arguments, in order),
+withdrawal has rows to withdraw and the identity check has rows to read. Each exit comes
+AFTER an opening of the same strategy and instrument was refused between propose and
+approve - the state the withdrawal creates: a SELL signal, an operator's close, a time
+exit, a close clamped to what the account still holds, a close beside shares nobody
+attributes, a close deferred behind somebody else's order, the journal-independent
+emergency path, a part-filled close, a close after a restart, a pyramided stack, one of two
+strategies selling, a holding sold between two others, a holding bought on the next bar
+under a 300 s cooldown (a refused opening arms none). And the exits around a pyramid ADD
+that is refused, or fails, while the strategy holds: the stack sold by signal, by the
+operator, by its time exit, by the emergency path, by its own stop, after a later add that
+is bought; and a close that is RESUMED after a lost reply (the path the identity check sits
+on). Compared: every call the executor makes to the trader (name and arguments, in order),
 every order at the broker, the executor's own tables, its intent journal and the model
 clock at the end - which moves on every reading, so one more or one fewer clock read would
 show. What differs is what the fix is: the abandoned proposal's own row (REJECTED instead
@@ -34,19 +39,27 @@ after a refused add, and for a resumed close - written out, and the same either 
 what is newly refused in that state beside what is not: a later approval of the abandoned
 add places nothing; an operator's pending close in the same store is approved and goes
 out; the strategy's own SELL goes out.
+
+ONE SCENARIO DIFFERS, AND IS MEANT TO: a close whose recorded number names another
+proposal. It is stated at the end, as it is with the check and as it was without - over
+the model broker, and through both real services for every status the other proposal can
+be in: that proposal is unchanged, no order goes out under its intent id, and the
+strategy's own SELL does.
 """
 import contextlib
 import functools
+import logging
 import threading
 from unittest import mock
 
 import pandas as pd
 import pytest
 
-from executor_model_broker import ALPHA, ExecutorHarness
+from executor_model_broker import ALPHA, BRAVO, ExecutorHarness
 from stale_state_support import Clock, executor_environment, native_stack
 from test_approve_exit_orders import cancelled, placed, record_the_wire
 from test_auto_executor import TS, native_submit_owner  # noqa: F401  (a fixture: the real SDK, store and Trader)
+from test_executor_recorded_proposal_identity import _drive, _foreign_warnings, _row, warning_line
 from test_executor_unpriceable_stop import OWNER, listening, open_holding
 from test_executor_unpriceable_stop_exits import (
     _a_pyramided_stack_is_sold_whole, _close_after_a_restart, _close_beside_shares_nobody_attributes,
@@ -63,10 +76,13 @@ REFUSAL = 'opening authority revoked before approval'
 
 
 def _the_bookkeeping_switched_off():
-    """The executor as it was before the fix: nothing is withdrawn."""
+    """The executor as it was before the fix: nothing is withdrawn, and no recorded number
+    is ever found to be somebody else's."""
     stack = contextlib.ExitStack()
     stack.enter_context(mock.patch.object(
-        AutoExecutor, '_withdraw_unapproved_proposals', lambda self, intent, reason: []))
+        AutoExecutor, '_withdraw_unapproved_proposals', lambda self, intent, reason: [], create=True))
+    stack.enter_context(mock.patch.object(
+        AutoExecutor, '_recorded_proposal_is_foreign', lambda self, intent, proposal_id: False, create=True))
     return stack
 
 
@@ -287,7 +303,8 @@ EXITS = {
 
 
 def _bookkeeping_heard(heard):
-    return [message for message in heard.loud() if 'could be withdrawn' in message]
+    return [message for message in heard.loud()
+            if 'could be withdrawn' in message or 'was not created for it' in message]
 
 
 def run_exit(name, *, bookkeeping=True):
@@ -351,21 +368,28 @@ def test_the_comparison_can_tell_two_runs_apart():
 
 def test_the_scenarios_pass_through_the_new_code():
     """So that "the same with as without" is about code that ran: the withdrawal is called
-    for the refused and for the failed add."""
-    withdrawals = []
-    withdraw = AutoExecutor._withdraw_unapproved_proposals
+    for the refused and for the failed add, and the identity check for the resumed close."""
+    withdrawals, checks = [], []
+    withdraw, check = AutoExecutor._withdraw_unapproved_proposals, AutoExecutor._recorded_proposal_is_foreign
 
     def withdrawing(self, intent, reason):
         answer = withdraw(self, intent, reason)
         withdrawals.append((intent['kind'], reason, answer))
         return answer
 
-    with mock.patch.object(AutoExecutor, '_withdraw_unapproved_proposals', withdrawing):
+    def checking(self, intent, proposal_id):
+        answer = check(self, intent, proposal_id)
+        checks.append((intent['kind'], intent['payload'].get('resume_approval'), answer))
+        return answer
+
+    with mock.patch.object(AutoExecutor, '_withdraw_unapproved_proposals', withdrawing), \
+            mock.patch.object(AutoExecutor, '_recorded_proposal_is_foreign', checking):
         for name in ('refused add, then a resumed close', 'failed add, then sell signal'):
             with executor_with_a_proposal_store() as (harness, _heard, _store):
                 EXITS[name][0](harness)
     assert withdrawals == [('OPEN', REFUSAL, []),
                            ('OPEN', 'opening failed before approval: authority unavailable', [])]
+    assert checks == [('CLOSE', True, False)]
 
 
 # ---------------------------------------------------------------------------
@@ -568,3 +592,144 @@ def test_exits_still_go_out_beside_an_opening_whose_proposal_was_withdrawn(
     assert trim.order.orderRef == f'proposal|mmr:proposal:{operators_close}'
     assert ctx.manager.state.open_position(ctx.owner, conid) is None
     assert ctx.manager.intents.all(strategy=ctx.owner, conid=conid, active=True) == []
+
+
+# ---------------------------------------------------------------------------
+# The one scenario that differs, and is meant to.
+# ---------------------------------------------------------------------------
+
+def _a_close_whose_number_is_another_proposals(harness):
+    """The strategy holds 140. An operator's BUY 9 of the OTHER instrument waits for review.
+    The close's reply is lost, and the number its intent recorded is the operator's
+    proposal's (a proposal store older than the intent journal)."""
+    broker = harness.broker
+    open_holding(harness)
+    harness.manage()
+    harness.clock.advance(60)
+    operators, _leverage, _snapshot = broker.propose(
+        symbol=BRAVO.symbol, action='BUY', quantity=9, source='manual', metadata={'con_id': BRAVO.conid},
+        sec_type=BRAVO.sec_type, exchange=BRAVO.exchange, currency=BRAVO.currency)
+    broker.faults['approve'] = 'vanish'
+    harness.sell(OWNER, ALPHA.conid)
+    close, = harness.intents(kind='CLOSE', active=True)
+    broker.claims[close['intent_id']] = 'RETRYABLE'
+    harness.executor.intents.update(close, proposal_id=operators)
+    for _ in range(3):
+        harness.clock.advance(61)
+        harness.manage()
+    return operators
+
+
+@pytest.mark.parametrize('bookkeeping', [True, False], ids=['with the check', 'as it was'])
+def test_a_close_whose_recorded_number_is_another_proposals(bookkeeping):
+    """WITH the check the operator's proposal is left alone and the strategy's 140 are sold.
+    AS IT WAS, the operator's BUY 9 is approved in the close's place and filed as the
+    close's order; the 140 are still held, with no close working and no stop."""
+    with contextlib.ExitStack() as stack:
+        if not bookkeeping:
+            stack.enter_context(_the_bookkeeping_switched_off())
+        harness, heard, store = stack.enter_context(executor_with_a_proposal_store())
+        operators = _a_close_whose_number_is_another_proposals(harness)
+        broker = harness.broker
+        bought = [(row['orderRef'], row['conId'], row['totalQuantity'])
+                  for row in broker.placed(action='BUY') if row['conId'] == BRAVO.conid]
+        sold = [(broker.fact(row)['kind'], row['orderType'], row['totalQuantity'], row['status'])
+                for row in broker.placed(owner=OWNER, conid=ALPHA.conid, action='SELL')]
+        approved = [number for number, _resume in broker.approve_calls]
+        said = _bookkeeping_heard(heard)
+        if bookkeeping:
+            assert operators not in approved and bought == []
+            assert sold == STOPPED_THEN_CLOSED
+            assert harness.holding(OWNER, ALPHA.conid) is None and broker.owned_by(OWNER, ALPHA.conid) == 0
+            assert broker.proposals[operators]['status'] == 'PENDING' and store.get(operators).status == 'PENDING'
+            assert len(said) == 1 and f'recorded proposal #{operators},' in said[0]
+        else:
+            assert approved[-1] == operators and bought == [('proposal', BRAVO.conid, 9.0)]
+            assert sold == STOPPED_THEN_CLOSED[:1], 'the stop was cancelled for a close that never went out'
+            assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140
+            assert broker.working_stops(OWNER, ALPHA.conid) == [] and said == []
+
+
+# ---------------------------------------------------------------------------
+# The same scenario through both real services, for every state of the other proposal.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = Clock()
+    executor_environment(monkeypatch, clock, protective_pct='0')
+    return clock
+
+
+@pytest.mark.parametrize('owner_of_the_row', ['nobody', 'another intent'])
+@pytest.mark.parametrize('status', ['PENDING', 'APPROVED', 'REJECTED', 'EXPIRED', 'EXECUTED', 'FAILED'])
+def test_a_retried_close_leaves_the_other_proposal_alone_and_sells_its_own_holding(
+        tmp_path, monkeypatch, clock, caplog, status, owner_of_the_row):
+    """The strategy holds 4 it bought through the real pipeline. Its journal holds a close
+    whose approve reply was lost; the trader's claim for it is RETRYABLE with no order; and
+    the number the close recorded is carried, in the (older) proposal store, by a BUY 9 that
+    is not the strategy's. Before the fix: PENDING - the BUY was approved and placed as the
+    close's order; APPROVED - it was re-sent; any other status - the close was refused or
+    stuck on a proposal that was never its own."""
+    ctx = native_stack(tmp_path, monkeypatch, held=100)
+    try:
+        conid = ctx.contract.conId
+        ctx.executor._process_signal(ctx.work())
+        opening, = ctx.server.placed
+        ctx.fill(opening)
+        ctx.executor.manage_positions()
+        position = ctx.executor.state.open_position(ctx.owner, conid)
+        assert position['quantity'] == 4
+
+        metadata = {'con_id': conid}
+        if owner_of_the_row == 'another intent':
+            metadata.update(strategy='beta', client_intent_id='auto-an-opening-of-beta')
+        other, _leverage, _snapshot = ctx.sdk.propose(
+            symbol=ctx.contract.symbol, action='BUY', quantity=9,
+            execution=ExecutionSpec(order_type='MARKET', exit_type='NONE'),
+            sec_type=ctx.contract.secType, exchange=ctx.contract.exchange, currency=ctx.contract.currency,
+            source='manual', reasoning='not reviewed yet', metadata=metadata)
+        _drive(ctx.proposals, other, status)
+        before = _row(ctx.proposals, other)
+        assert before[6].get('client_intent_id') == metadata.get('client_intent_id')
+
+        close = ctx.executor.intents.create(ctx.owner, conid, 'CLOSE', dict(
+            bar_ts=str(position['entry_bar_ts']), quantity=4.0, reason='SELL signal',
+            ident=ctx.executor._resolve_exact(conid), proposal_id=int(other),
+            ownership_epoch=position['ownership_epoch'],
+            ownership_started_at=position.get('ownership_started_at')), status='UNKNOWN')
+        journal = ctx.server.server_order_journal()
+        assert journal.claim(close['intent_id'], 'fingerprint-of-the-lost-close', ctx.server.ib_account)
+        journal.finish(close['intent_id'], 'RETRYABLE', 'transient refusal; nothing reserved')
+        assert ctx.sdk.execution_snapshot(intent_id=close['intent_id'])['retry_safe'] is True
+
+        with caplog.at_level(logging.WARNING):
+            ctx.executor._advance_close(close)
+            # The trader refuses the re-used intent id here (this journal row carries a made-up
+            # fingerprint): that attempt is filed REJECTED, and the standing request is retried.
+            for _pass in range(4):
+                ctx.executor.manage_positions()
+            closing, = [trade for trade in ctx.server.placed[1:] if trade.order.action == 'SELL']
+            ctx.fill(closing)
+            ctx.executor.manage_positions()
+
+        placed = [(trade.order.action, trade.order.orderType, float(trade.order.totalQuantity),
+                   trade.order.orderRef.split('|')[0]) for trade in ctx.server.placed]
+        references = [trade.order.orderRef for trade in ctx.server.placed]
+        holding = ctx.executor.state.open_position(ctx.owner, conid)
+        recorded = ctx.executor.intents.get(close['intent_id'])['payload']
+        warnings = _foreign_warnings(caplog)
+        after = _row(ctx.proposals, other)
+    finally:
+        ctx.stop()
+    # The other proposal is exactly as it was...
+    assert after == before
+    # ...no order went out for it - not under 'proposal:N', not under the intent it names...
+    assert not any(f'proposal:{other}' in reference or 'auto-an-opening-of-beta' in reference
+                   for reference in references), references
+    # ...and the broker received the strategy's entry and the strategy's exit, nothing else.
+    assert placed == [('BUY', 'MKT', 4.0, ctx.owner), ('SELL', 'MKT', 4.0, ctx.owner)]
+    assert holding is None and ctx.server.inventory == 100
+    # The number is dropped, on the record, and said once.
+    assert recorded['foreign_proposal_ids'] == [other] and recorded['proposal_id'] != other
+    assert warnings == [warning_line(close, other, status, metadata.get('client_intent_id'))]

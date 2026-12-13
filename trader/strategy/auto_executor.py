@@ -2044,6 +2044,18 @@ class AutoExecutor:
         proposal_id = None
         try:
             proposal_id = payload.get('proposal_id')
+            if proposal_id is not None and self._recorded_proposal_is_foreign(intent, proposal_id):
+                # The number this intent recorded names a proposal that was
+                # not created for it (BUG-82). That row is somebody else's and
+                # is neither approved nor rejected. The request itself stands:
+                # the number is dropped - kept for the record - and a proposal
+                # is created for this intent now, in the same pass.
+                foreign = list(payload.get('foreign_proposal_ids') or []) + [proposal_id]
+                self.intents.update(intent, proposal_id=None, resume_approval=False, foreign_proposal_ids=foreign)
+                # update() rebinds intent['payload']: the alias taken above
+                # still holds the number and still says resume_approval.
+                payload = intent['payload']
+                proposal_id = None
             if proposal_id is None:
                 proposal_id, _leverage, _snap = sdk.propose(
                     symbol=ident['symbol'], action=action, quantity=payload.get('quantity'),
@@ -2258,6 +2270,41 @@ class AutoExecutor:
                 ', '.join(f'#{number} {status}' if number is not None else f'number not recorded, {status}'
                           for number, status in left), failure)
         return left
+
+    def _recorded_proposal_is_foreign(self, intent: dict, proposal_id) -> bool:
+        """Does the proposal that carries this NUMBER belong to somebody else?
+
+        An intent records the number of the proposal it created. Numbers come
+        from a sequence in the trading database; the intent lives in the
+        SQLite sidecar. When the proposal store is OLDER than the intent
+        journal - one snapshot's own skew, a restore, a hand-copied file - the
+        number names another proposal: an operator's, another strategy's.
+        Approved by number, THAT order is placed and filed as this intent's.
+
+        True only on a positive read: the row exists and the intent id it
+        carries (``metadata.client_intent_id``) is not this intent's - another
+        one, or none. No store, no row, metadata that is not a mapping, a read
+        that fails: False. Unknown changes nothing; the caller then does
+        exactly what it did before this check existed.
+        """
+        try:
+            store = self._approval_proposal_store()
+            row = None if store is None else store.get(int(proposal_id))
+            if row is None or not isinstance(row.metadata, dict):
+                return False
+            owner = row.metadata.get('client_intent_id')
+        except Exception:
+            return False
+        if owner == intent['intent_id']:
+            return False
+        logging.warning(
+            'auto-executor: %s intent %s for %s conId %s recorded proposal #%s, but the proposal that carries '
+            'that number now (%s, client_intent_id %r) was not created for it - as when the proposal store is '
+            'older than the intent journal. It is neither approved nor rejected; the number is dropped and a '
+            'proposal is created for this intent',
+            intent['kind'], intent['intent_id'], intent['strategy'], intent['conid'], proposal_id,
+            row.status, owner)
+        return True
 
     @staticmethod
     def _deferral_text(message: str) -> Optional[str]:

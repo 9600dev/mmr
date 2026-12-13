@@ -67,7 +67,7 @@ class StoreSDK(SnapshotSDK):
             symbol=kwargs['symbol'], action=kwargs['action'], quantity=kwargs.get('quantity'),
             source=kwargs.get('source', ''), metadata=dict(kwargs.get('metadata') or {})))
         self.propose_calls.append(kwargs)
-        self.proposals[number] = SimpleNamespace(quantity=kwargs.get('quantity'),
+        self.proposals[number] = SimpleNamespace(quantity=kwargs.get('quantity'), action=kwargs['action'],
                                                  metadata=dict(kwargs.get('metadata') or {}))
         for hook in self.after_propose:
             hook(number)
@@ -141,9 +141,9 @@ def reason_of(cause):
     return f'opening failed before approval: {EXCEPTION_CAUSES[cause]}' if cause in EXCEPTION_CAUSES else REFUSAL
 
 
-def _world(tmp_path, monkeypatch, world):
+def _world(tmp_path, monkeypatch, world, sdk=None):
     """(executor, sdk, the store the test reads) for one row of WORLDS."""
-    sdk = StoreSDK()
+    sdk = sdk or StoreSDK()
     executor, path = build_executor(tmp_path, sdk, monkeypatch, protective_pct='0')
     if world == 'same file':
         sdk.store = ProposalStore(path)
