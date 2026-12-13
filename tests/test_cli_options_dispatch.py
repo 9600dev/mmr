@@ -1058,9 +1058,29 @@ _NAMES_THE_INTENT = re.compile(r'(?:[A-Za-z]+ ){0,2}intent \S+: ')
 _OF_THE_ORDER_S_FATE = re.compile(
     r'(?<![A-Za-z])(?:sent|unsent|placed|unplaced|nothing|not|no|never|none|broker|refused|rejected|cancelled|'
     r'canceled|failed|filled|working)(?![A-Za-z])', re.IGNORECASE)
+# The option path's own UNKNOWN (`MMR._place_option_order`, the repair of BUG-73) names no intent - an option
+# order is sent under none - but the ORDER THAT WAS ASKED FOR, so that the operator knows which one to look
+# for, and words the instruction its own way:
+#
+#   'UNKNOWN: option order ' <side> ' ' <size> ' ' <underlying> ' ' <expiry> ' ' <strike><right>
+#       ' (conId ' <conId> '): ' <what was lost> '; it MAY have been placed - check `mmr orders` before retrying'
+#
+# Naming the request is allowed (statement 2c of tests/invariants/test_option_order_arguments.py); a word of
+# what became of the order is not. This shape is read WHOLE: it is the answer built from the order typed, or
+# it is not taken.
+_CHECK_THE_ORDERS = '; it MAY have been placed - check `mmr orders` before retrying'
 
 
-def _is_the_sdk_s_unknown_and_no_more(text, lost):
+def _the_order_typed(action, typed, expiry, strike, right, quantity):
+    """How an answer may name the order typed after `options buy|sell`: the side and the size as typed, the
+    option as the contract that was ordered carries it - the underlying in upper case, the expiry as
+    YYYYMMDD, the strike and the right - and the conId IB answers that underlying's option with. No word of
+    what became of the order."""
+    return (f'option order {action} {quantity} {typed.upper()} {expiry.replace("-", "")} {strike}{right} '
+            f'(conId {UNDERLYINGS_TYPED[typed]}): ')
+
+
+def _is_the_sdk_s_unknown_and_no_more(text, lost, asked_for=None):
     """Whether ``text`` is an UNKNOWN answer to a reply that never arrived which says what was lost
     (``lost``: the text of what the call raised) and stops where its instruction stops:
 
@@ -1071,7 +1091,14 @@ def _is_the_sdk_s_unknown_and_no_more(text, lost):
     in its place, 'UNKNOWN: <what was lost>; reconcile before retrying. Nothing was placed.' was read as
     saying what was lost and no more.
     NOT read: which words name the intent (two at most, none of them on the list above) and which
-    intent id they name - both are BUG-73's to state."""
+    intent id they name - both are BUG-73's to state.
+
+    ``asked_for``, when given, is the order of THIS command as an answer may name it (`_the_order_typed`).
+    The answer may then also be the option path's: that order named, what was lost, that path's wording of
+    the instruction - and no more, which for this shape is read by comparing the answer whole. Told of no
+    order, no answer that names one is taken."""
+    if asked_for is not None and text == f'UNKNOWN: {asked_for}{lost}{_CHECK_THE_ORDERS}':
+        return True
     opening, closing = 'UNKNOWN: ', f'{lost}{_RECONCILE}'
     if not (text.startswith(opening) and text.endswith(closing) and len(text) >= len(opening) + len(closing)):
         return False
@@ -1080,25 +1107,27 @@ def _is_the_sdk_s_unknown_and_no_more(text, lost):
         _NAMES_THE_INTENT.fullmatch(names_the_intent) and not _OF_THE_ORDER_S_FATE.search(names_the_intent))
 
 
-def _says_what_was_lost_and_no_more(document, error, order=None):
+def _says_what_was_lost_and_no_more(document, error, order=None, asked_for=None):
     """The document `--json` prints for an order whose reply never arrived, in either of its forms.
-    Today the SDK lets the error out and the document is the dispatcher's report of it: that, whole.
-    With BUG-73 fixed it is the SDK's answer to the order (it has `action`): its words are what was
-    lost, or the SDK's own UNKNOWN - whose wording is BUG-73's and is not stated here. In neither form
-    does it say what was sent.
+    Where the SDK lets the error out (as it did until the repair of BUG-73) the document is the
+    dispatcher's report of it: that, whole. Where the SDK answers, it is the SDK's answer to the order
+    (it has `action`): its words are what was lost, or the SDK's own UNKNOWN. In neither form does it
+    say what was sent.
 
     An answer is read to its end: an UNKNOWN names what was lost and stops where its instruction stops
     (`_is_the_sdk_s_unknown_and_no_more` - what is still not read of its wording is said there); the
     words under `message` are the words under `error`; and the document holds the five keys of an order
     that was not placed and no sixth. ``order``, when given, is the (action, line) of the order typed:
-    the answer is the answer to that order."""
+    the answer is the answer to that order. ``asked_for``, when given, is that order as the option
+    path's UNKNOWN may name it (`_the_order_typed`): the words may then name the order typed - that one
+    and no other, and nothing of what became of it."""
     if not isinstance(document, dict):
         return False
     if 'action' in document:
         texts = [document[key] for key in ('error', 'message') if key in document]
         return (bool(texts) and all(isinstance(text, str) and (text == str(error) or text.startswith('UNKNOWN'))
                                     for text in texts)
-                and all(text == str(error) or _is_the_sdk_s_unknown_and_no_more(text, str(error))
+                and all(text == str(error) or _is_the_sdk_s_unknown_and_no_more(text, str(error), asked_for)
                         for text in texts)
                 and set(document) == {'success', 'action', 'symbol', 'error', 'message'}
                 and document['success'] is False and document['error'] == document['message']
@@ -1106,7 +1135,7 @@ def _says_what_was_lost_and_no_more(document, error, order=None):
     return any(document == {'success': False, 'message': report} for report in _as_the_dispatcher_reports(error))
 
 
-def _reads_as_what_was_lost_and_no_more(text, error, order=None):
+def _reads_as_what_was_lost_and_no_more(text, error, order=None, asked_for=None):
     """The same for the text printed without --json (on one line): the dispatcher's report of the
     error, whole - or, after the line that says the order failed, what was lost (once, or twice when
     the answer carries the error itself) or the SDK's UNKNOWN.
@@ -1114,7 +1143,8 @@ def _reads_as_what_was_lost_and_no_more(text, error, order=None):
     The UNKNOWN is read to its end as well: it stops where its instruction stops, and all that may
     follow it is the error the answer carries, which the text view prints under the words - what was
     lost, once. ``order``, when given, is the (action, line) of the order typed: the text of an answer
-    opens with the line that says THAT order failed."""
+    opens with the line that says THAT order failed. ``asked_for``, when given, is that order as the
+    option path's UNKNOWN may name it (`_the_order_typed`)."""
     lost = _one_line(error)
     if text in {_one_line(report) for report in _as_the_dispatcher_reports(error)}:
         return True
@@ -1126,8 +1156,8 @@ def _reads_as_what_was_lost_and_no_more(text, error, order=None):
         return True
     under_it = f' {lost}'
     return said.startswith('UNKNOWN') and (
-        _is_the_sdk_s_unknown_and_no_more(said, lost)
-        or (said.endswith(under_it) and _is_the_sdk_s_unknown_and_no_more(said[:-len(under_it)], lost)))
+        _is_the_sdk_s_unknown_and_no_more(said, lost, asked_for)
+        or (said.endswith(under_it) and _is_the_sdk_s_unknown_and_no_more(said[:-len(under_it)], lost, asked_for)))
 
 
 @pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
@@ -1152,10 +1182,12 @@ def test_a_reply_that_never_arrived_is_not_printed_as_a_success_whichever_option
         f'{side} {typed} {" ".join(words)}: the reply was lost ({lost}) and the operator reads a success')
     assert str(error) in json.dumps(printed[-1])
     # ... and nothing is made of it that it does not say: printed as '<error>. Nothing was placed.' the
-    # line above held, and an order that may be at the broker read as one that is not.
+    # line above held, and an order that may be at the broker read as one that is not. (It may name the
+    # order - the one typed here, as it was asked for.)
     assert len(printed) == 1, 'one order, one document'
-    assert _says_what_was_lost_and_no_more(printed[0], error,
-                                           order=(action, f'{typed.upper()} {expiry} {strike}{right}')), (
+    assert _says_what_was_lost_and_no_more(
+        printed[0], error, order=(action, f'{typed.upper()} {expiry} {strike}{right}'),
+        asked_for=_the_order_typed(action, typed, expiry, strike, right, quantity)), (
         f'{side} {typed} {" ".join(words)}: the reply was lost ({lost}: {error}) and the operator reads '
         f'{printed[0]!r}')
     assert mmr_cli._exit_code == 1
@@ -1178,7 +1210,8 @@ def test_without_json_a_reply_that_never_arrived_reads_as_a_failure(typed, case,
     assert 'success' not in text
     # ... and no more than that: '<error>. Nothing was placed.' held the two lines above.
     assert _reads_as_what_was_lost_and_no_more(text, error,
-                                               order=(action, f'{typed.upper()} {case[1]} {case[2]}{case[3]}')), (
+                                               order=(action, f'{typed.upper()} {case[1]} {case[2]}{case[3]}'),
+                                               asked_for=_the_order_typed(action, typed, *case[1:5])), (
         f'the reply was lost ({lost}: {error}) and the operator reads: {text!r}')
     assert mmr_cli._exit_code == 1
 
@@ -1199,19 +1232,21 @@ def test_under_json_the_document_is_all_that_is_said_of_a_reply_that_never_arriv
     assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
     documents = _documents(out)
     assert len(documents) == 1 and _says_what_was_lost_and_no_more(
-        documents[0], error, order=(action, f'{typed.upper()} {case[1]} {case[2]}{case[3]}')), (
+        documents[0], error, order=(action, f'{typed.upper()} {case[1]} {case[2]}{case[3]}'),
+        asked_for=_the_order_typed(action, typed, *case[1:5])), (
         f'the reply was lost ({lost}: {error}) and the command printed {out!r}')
     assert err == '', f'the reply was lost ({lost}) and the command adds, on stderr: {err!r}'
     assert mmr_cli._exit_code == 1
 
 
-# What is read of an ANSWER given for a reply that never arrived. Today `options buy|sell` give none -
-# the SDK lets the error out - so the three tests above reach the answer's side of the two helpers only
-# once BUG-73 is fixed. Until then that side passed as soon as the text OPENED with UNKNOWN: with the
-# command catching the error and answering 'UNKNOWN: <error>; reconcile before retrying. Nothing was
-# placed.', and with the SDK's own answer going on '. Nothing was sent to the broker.', every test of
-# this file held. Here it is run today: on words written down, and on the answer the typed path
-# (`mmr sell <option> --sectype OPT`, `MMR._place_order`) really gives.
+# What is read of an ANSWER given for a reply that never arrived. Until the repair of BUG-73 `options
+# buy|sell` gave none - the SDK let the error out - so the three tests above reached the answer's side
+# of the two helpers only once it was made. Until then that side passed as soon as the text OPENED with
+# UNKNOWN: with the command catching the error and answering 'UNKNOWN: <error>; reconcile before
+# retrying. Nothing was placed.', and with the SDK's own answer going on '. Nothing was sent to the
+# broker.', every test of this file held. Here it is run on words written down, and on the answer the
+# typed path (`mmr sell <option> --sectype OPT`, `MMR._place_order`) really gives; the shape `options
+# buy|sell` answer in since the repair - the order typed, named - has its own tables after these.
 
 _WHAT_WAS_LOST = 'RPC place_order_simple timed out after 30s; outcome UNKNOWN'
 _AN_INTENT = 'direct:5e0c1b6f2a9d4c33b1f0a7e8d2c4b6a9'
@@ -1260,6 +1295,12 @@ def test_an_unknown_answer_that_stops_where_its_instruction_stops_says_what_was_
     # without --json: the words alone, and the words with the error the answer carries printed under them
     assert _reads_as_what_was_lost_and_no_more(_failure_text(*order, words), error, order=order)
     assert _reads_as_what_was_lost_and_no_more(_failure_text(*order, words, _WHAT_WAS_LOST), error, order=order)
+    # ... and as before when the helpers are told how the order typed may be named
+    named = dict(order=order, asked_for=_SEVEN_PUTS_TYPED)
+    assert _is_the_sdk_s_unknown_and_no_more(words, _WHAT_WAS_LOST, _SEVEN_PUTS_TYPED)
+    assert _says_what_was_lost_and_no_more(_failure_document(*order, words), error, **named)
+    assert _reads_as_what_was_lost_and_no_more(_failure_text(*order, words), error, **named)
+    assert _reads_as_what_was_lost_and_no_more(_failure_text(*order, words, _WHAT_WAS_LOST), error, **named)
 
 
 @pytest.mark.parametrize('worded', list(UNKNOWN_AND_MORE))
@@ -1274,6 +1315,115 @@ def test_an_unknown_answer_that_says_more_than_what_was_lost_is_not_read_as_one_
     assert not _says_what_was_lost_and_no_more(_failure_document(*order, words), error, order=order)
     assert not _reads_as_what_was_lost_and_no_more(_failure_text(*order, words), error, order=order)
     assert not _reads_as_what_was_lost_and_no_more(_failure_text(*order, words, _WHAT_WAS_LOST), error, order=order)
+    # ... nor when the helpers are told how the order typed may be named: the answer that names the order
+    # is one more shape, read whole, and widens nothing here
+    named = dict(order=order, asked_for=_SEVEN_PUTS_TYPED)
+    assert not _is_the_sdk_s_unknown_and_no_more(words, _WHAT_WAS_LOST, _SEVEN_PUTS_TYPED)
+    assert not _says_what_was_lost_and_no_more(_failure_document(*order, words), error, **named)
+    assert not _reads_as_what_was_lost_and_no_more(_failure_text(*order, words), error, **named)
+    assert not _reads_as_what_was_lost_and_no_more(_failure_text(*order, words, _WHAT_WAS_LOST), error, **named)
+
+
+# The same for the answer that names the order typed - what `options buy|sell` print for a lost reply since
+# the repair of BUG-73 (`MMR._place_option_order`). The sentences are written out, not built by
+# `_the_order_typed`: the rule is not its own witness. The order is the one of the tables above, as typed:
+# `options sell spy -e 2026-06-19 -s 520.5 -r P -q 7` (IB answers a SPY option with conId 777).
+_SEVEN_PUTS_TYPED = _the_order_typed('SELL', 'spy', '2026-06-19', 520.5, 'P', 7.0)
+_SEVEN_PUTS_NAMED = 'option order SELL 7.0 SPY 20260619 520.5P (conId 777)'
+_CHECK_BEFORE_RETRYING = 'it MAY have been placed - check `mmr orders` before retrying'
+THE_ORDER_TYPED_AND_NO_MORE = f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}'
+# What is NOT the answer to that order, each one edit away from it.
+THE_ORDER_TYPED_AND_MORE = {
+    # another order than the one typed
+    'named as a purchase':
+        f'UNKNOWN: option order BUY 7.0 SPY 20260619 520.5P (conId 777): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'named at ten times the size':
+        f'UNKNOWN: option order SELL 70.0 SPY 20260619 520.5P (conId 777): {_WHAT_WAS_LOST}; '
+        f'{_CHECK_BEFORE_RETRYING}',
+    'named on another underlying':
+        f'UNKNOWN: option order SELL 7.0 SPX 20260619 520.5P (conId 777): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'named for another expiry':
+        f'UNKNOWN: option order SELL 7.0 SPY 20260918 520.5P (conId 777): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'named at another strike':
+        f'UNKNOWN: option order SELL 7.0 SPY 20260619 525.0P (conId 777): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'named as the call':
+        f'UNKNOWN: option order SELL 7.0 SPY 20260619 520.5C (conId 777): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'named with the conId of another contract':
+        f'UNKNOWN: option order SELL 7.0 SPY 20260619 520.5P (conId 778): {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    # the order typed, and a word of what became of it
+    'a fill':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}, filled 7 at 1.15: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'an order id':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}, order 20877: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'a status':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED} PreSubmitted: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    "'placed'":
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED} placed: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    "'submitted'":
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED} was submitted: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    "'not sent'":
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED} not sent: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    "'cancelled'":
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED} cancelled: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    "'nothing was placed', after the instruction":
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}. Nothing was placed.',
+    'a line under the instruction':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}\nNothing was sent to the broker.',
+    'a sentence between what was lost and the instruction':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}. Nothing was sent to the broker; {_CHECK_BEFORE_RETRYING}',
+    'a sentence before the order is named':
+        f'UNKNOWN: nothing was placed. {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+    'an instruction that says it was not placed':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; it has NOT been placed - check `mmr orders` before '
+        f'retrying',
+    'an instruction that says it was placed':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; it has been placed - check `mmr orders` before retrying',
+    # the order typed, and less than what was lost and the instruction
+    'the order, and not what was lost': f'UNKNOWN: {_SEVEN_PUTS_NAMED}: ; {_CHECK_BEFORE_RETRYING}',
+    'another error in the place of what was lost':
+        f'UNKNOWN: {_SEVEN_PUTS_NAMED}: connection reset; {_CHECK_BEFORE_RETRYING}',
+    'what was lost, and no instruction': f'UNKNOWN: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}',
+    'not an UNKNOWN': f'REJECTED: {_SEVEN_PUTS_NAMED}: {_WHAT_WAS_LOST}; {_CHECK_BEFORE_RETRYING}',
+}
+
+
+def test_an_unknown_answer_that_names_the_order_typed_and_stops_there_says_what_was_lost_and_no_more():
+    words = THE_ORDER_TYPED_AND_NO_MORE
+    error = TimeoutError(_WHAT_WAS_LOST)
+    order = ('SELL', 'SPY 2026-06-19 520.5P')
+    named = dict(order=order, asked_for=_SEVEN_PUTS_TYPED)
+
+    assert _is_the_sdk_s_unknown_and_no_more(words, _WHAT_WAS_LOST, _SEVEN_PUTS_TYPED)
+    assert _says_what_was_lost_and_no_more(_failure_document(*order, words), error, **named)
+    # without --json: the words alone, and the words with the error the answer carries printed under them
+    assert _reads_as_what_was_lost_and_no_more(_failure_text(*order, words), error, **named)
+    assert _reads_as_what_was_lost_and_no_more(_failure_text(*order, words, _WHAT_WAS_LOST), error, **named)
+    # ... the order TYPED: told of no order the helpers take no answer that names one, and told of another
+    # order - one contract more - they do not take this one
+    for not_this_order in (None, _the_order_typed('SELL', 'spy', '2026-06-19', 520.5, 'P', 8.0)):
+        other = dict(order=order, asked_for=not_this_order)
+        assert not _is_the_sdk_s_unknown_and_no_more(words, _WHAT_WAS_LOST, not_this_order)
+        assert not _says_what_was_lost_and_no_more(_failure_document(*order, words), error, **other)
+        assert not _reads_as_what_was_lost_and_no_more(_failure_text(*order, words), error, **other)
+        assert not _reads_as_what_was_lost_and_no_more(_failure_text(*order, words, _WHAT_WAS_LOST), error, **other)
+
+
+@pytest.mark.parametrize('worded', list(THE_ORDER_TYPED_AND_MORE))
+def test_an_unknown_answer_that_names_another_order_or_says_what_became_of_it_is_not_read_as_saying_no_more(worded):
+    """HARM. The order left and nobody answered: it may be working, and the operator goes looking for it
+    by what is printed. Named as another side, size, option or contract, they look for an order nobody
+    typed and miss the one that is working; told of a fill, an order id or a status, or that it was
+    placed, submitted, not sent or cancelled, they read what nobody knows. Naming the order typed is all
+    that was allowed."""
+    words = THE_ORDER_TYPED_AND_MORE[worded]
+    error = TimeoutError(_WHAT_WAS_LOST)
+    order = ('SELL', 'SPY 2026-06-19 520.5P')
+    named = dict(order=order, asked_for=_SEVEN_PUTS_TYPED)
+
+    assert not _is_the_sdk_s_unknown_and_no_more(words, _WHAT_WAS_LOST, _SEVEN_PUTS_TYPED)
+    assert not _says_what_was_lost_and_no_more(_failure_document(*order, words), error, **named)
+    assert not _reads_as_what_was_lost_and_no_more(_failure_text(*order, words), error, **named)
+    assert not _reads_as_what_was_lost_and_no_more(_failure_text(*order, words, _WHAT_WAS_LOST), error, **named)
 
 
 _AS_IT_SHOULD_BE = UNKNOWN_AND_NO_MORE['an option order named']
@@ -1316,6 +1466,32 @@ def test_a_text_that_says_more_of_a_lost_reply_than_its_words_is_not_read_as_say
     assert _reads_as_what_was_lost_and_no_more(as_it_should_be, error, order=order)   # the control
 
     assert not _reads_as_what_was_lost_and_no_more(A_TEXT_THAT_SAYS_MORE[how](as_it_should_be), error, order=order)
+
+
+@pytest.mark.parametrize('how', list(A_DOCUMENT_THAT_SAYS_MORE))
+def test_a_document_that_names_the_order_typed_and_says_more_of_a_lost_reply_is_not_read_as_saying_no_more(how):
+    """The same sentence put where the words are not, beside an answer that names the order typed."""
+    error = TimeoutError(_WHAT_WAS_LOST)
+    order = ('SELL', 'SPY 2026-06-19 520.5P')
+    named = dict(order=order, asked_for=_SEVEN_PUTS_TYPED)
+    as_it_should_be = _failure_document(*order, THE_ORDER_TYPED_AND_NO_MORE)
+    assert _says_what_was_lost_and_no_more(as_it_should_be, error, **named)             # the control
+
+    assert not _says_what_was_lost_and_no_more(A_DOCUMENT_THAT_SAYS_MORE[how](as_it_should_be), error, **named)
+
+
+@pytest.mark.parametrize('how', list(A_TEXT_THAT_SAYS_MORE))
+@pytest.mark.parametrize('under_the_words', [(), (_WHAT_WAS_LOST,)],
+                         ids=['the words alone', 'the error the answer carries under the words'])
+def test_a_text_that_names_the_order_typed_and_says_more_of_a_lost_reply_is_not_read_as_saying_no_more(
+        under_the_words, how):
+    error = TimeoutError(_WHAT_WAS_LOST)
+    order = ('SELL', 'SPY 2026-06-19 520.5P')
+    named = dict(order=order, asked_for=_SEVEN_PUTS_TYPED)
+    as_it_should_be = _failure_text(*order, THE_ORDER_TYPED_AND_NO_MORE, *under_the_words)
+    assert _reads_as_what_was_lost_and_no_more(as_it_should_be, error, **named)         # the control
+
+    assert not _reads_as_what_was_lost_and_no_more(A_TEXT_THAT_SAYS_MORE[how](as_it_should_be), error, **named)
 
 
 def _seven_puts_held(desk):
