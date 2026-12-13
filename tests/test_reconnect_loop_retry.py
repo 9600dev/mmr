@@ -925,8 +925,9 @@ def test_a_setup_that_fails_for_a_day_is_run_again_all_day_and_works_on_the_firs
 #   cause through the drop, and gives a silent link five times the patience
 #   under it: "the gateway has lost IBKR and will not tidy up";
 # * farms were reported broken on it, which the trader keeps by name until
-#   a new connection says otherwise; its market data had gone to a
-#   competing session (10197): "the other session has our id as well";
+#   the gateway says anything to a new connection (a refusal included); its
+#   market data had gone to a competing session (10197): "the other session
+#   has our id as well";
 # * and inside the outage itself: the trader had been let in once already,
 #   and lost that connection while it was being set up.
 #
@@ -1170,20 +1171,34 @@ def _what_the_trader_knows(world) -> tuple:
 def test_whatever_ib_had_said_on_the_link_that_died_a_trader_told_326_asks_again_as_itself(
         somebody, said, known_while_down):
     """What IB says on a link stays with the trader after the link has died:
-    the farms it reported broken (until a new connection says otherwise),
-    the market data a competing session took (10197), its own connectivity.
-    Each is in force - read off the trader in mid-outage - while four
-    attempts are told IB 326, and none of it changes who makes the fifth."""
+    the farms it reported broken, the market data a competing session took
+    (10197), its own connectivity. Each is in force when the trader starts
+    asking again - read off it once the link has died, before anything has
+    answered an attempt - and four attempts are told IB 326; none of it
+    changes who makes the fifth.
+
+    The farms stay until the gateway says ANYTHING to a new connection, and
+    IB 326 is something said. A farm report belongs to the connection that
+    made it: what an older IB object was told is dropped at the first
+    message from a new one (``Trader._farm_epoch``, since 2026-12-11, when a
+    new connection's own report - stated inside its handshake - stopped
+    being wiped by ``connected_event``). So the first refusal empties the
+    list, before the loop has seen that attempt fail; read again in
+    mid-outage, two refusals in, the trader holds no farm broken - and the
+    cause it gives and the market data it holds lost are as they were."""
     world = somebody
     gateway = world.gateway
     for what in said:
         _ib_says(world, what)
     gateway.connects.extend(['in_use'] * 4)
     dropped = _drop(world)
+    world.settle()
+    assert _what_the_trader_knows(world) == known_while_down    # the link has died; nothing has answered an attempt
     world.until(lambda: len(gateway.attempts) == 1 + 2)
     world.settle()
     assert gateway.attempt_outcomes[1:] == ['in_use'] * 2
-    assert _what_the_trader_knows(world) == known_while_down
+    cause, _the_dead_links_farms, market_data_lost = known_while_down
+    assert _what_the_trader_knows(world) == (cause, [], market_data_lost)   # Trader._farm_epoch: gone at the first 326
     world.reconnected()
     assert _gaps(world, dropped) == [2, 4, 8, 16, 32]
     _came_back_as_itself(world, 4)
