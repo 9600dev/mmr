@@ -23,7 +23,8 @@ REAL ``ProposalStore``:
 * a withdrawal by IDENTITY: the proposals of another intent (a close of the same strategy,
   an operator's, another strategy's) are not touched; a proposal of the intent whose
   number was never recorded is found.
-* a process that stops between the two writes is resolved by the next one.
+* PROPOSAL FIRST, INTENT SECOND - for every cause, so in both places the withdrawal is
+  called from; a process that stops between the two writes is resolved by the next one.
 * which store is asked: the one ``approve`` reads.
 
 The two pins of the defect itself are in tests/test_executor_pending_proposal.py (the
@@ -622,12 +623,17 @@ def test_the_proposals_of_other_intents_are_not_touched(tmp_path, monkeypatch, c
 
 
 # ---------------------------------------------------------------------------
-# Proposal first, intent second
+# Proposal first, intent second - in BOTH places the withdrawal is called from: the
+# re-check that refuses the opening (AUTHORITY_CAUSES) and the handler of an opening that
+# failed (EXCEPTION_CAUSES). Each place files the intent with a statement of its own, so
+# each is driven: with the two writes swapped in the handler alone, the tests of the
+# re-check could not tell.
 # ---------------------------------------------------------------------------
 
-def test_the_proposal_is_withdrawn_before_the_intent_is_filed(tmp_path, monkeypatch):
+@pytest.mark.parametrize('cause', CAUSES)
+def test_the_proposal_is_withdrawn_before_the_intent_is_filed(tmp_path, monkeypatch, cause):
     executor, sdk, store = _world(tmp_path, monkeypatch, 'same file')
-    _arrange('generation revoked', executor, sdk, monkeypatch)
+    _arrange(cause, executor, sdk, monkeypatch)
     order = []
     withdraw, update = executor._withdraw_unapproved_proposals, executor.intents.update
 
@@ -637,38 +643,48 @@ def test_the_proposal_is_withdrawn_before_the_intent_is_filed(tmp_path, monkeypa
 
     def updating(intent, **changes):
         if changes.get('status') == 'REJECTED':
-            order.append(('file', store.get(intent['payload']['proposal_id']).status))
+            # Read by identity: an opening whose number could not be written recorded none.
+            order.append(('file', [status for _number, status in _proposals_of(store, intent['intent_id'])]))
         return update(intent, **changes)
 
     monkeypatch.setattr(executor, '_withdraw_unapproved_proposals', withdrawing)
     monkeypatch.setattr(executor.intents, 'update', updating)
     try:
         executor._process_signal(make_work(quantity=4, deployment_generation=GENERATION))
-        assert order == [('withdraw', 'SUBMITTING'), ('file', 'REJECTED')]
+        # The intent still says SUBMITTING when its proposal is withdrawn, and the proposal
+        # says REJECTED when the intent is filed.
+        assert order == [('withdraw', 'SUBMITTING'), ('file', ['REJECTED'])]
+        opening, = executor.intents.all(kind='OPEN')
+        assert opening['status'] == 'REJECTED' and opening['payload']['error'] == error_of(cause)
     finally:
         executor.intents.journal.close()
 
 
-def test_a_process_that_stops_between_the_two_writes_is_resolved_by_the_next_one(tmp_path, monkeypatch):
+@pytest.mark.parametrize('cause', CAUSES)
+def test_a_process_that_stops_between_the_two_writes_is_resolved_by_the_next_one(tmp_path, monkeypatch, cause):
     """The proposal is REJECTED and the intent still says SUBMITTING. A later process finds
     an opening whose proposal never reached approval: it retires it, and the instrument is
     free again. (The other order of the two writes would leave a REJECTED intent beside a
-    PENDING proposal - the defect - for good.)"""
+    PENDING proposal - the defect - for good: a REJECTED intent is not looked at again.)"""
     executor, sdk, store = _world(tmp_path, monkeypatch, 'same file')
-    _arrange('generation revoked', executor, sdk, monkeypatch)
+    _arrange(cause, executor, sdk, monkeypatch)
     update = executor.intents.update
 
-    def dies_filing_the_refusal(intent, **changes):
+    def dies_filing_the_intent(intent, **changes):
         if changes.get('status') == 'REJECTED':
             raise ProcessDies()
         return update(intent, **changes)
 
-    monkeypatch.setattr(executor.intents, 'update', dies_filing_the_refusal)
+    monkeypatch.setattr(executor.intents, 'update', dies_filing_the_intent)
     with pytest.raises(ProcessDies):
         executor._process_signal(make_work(quantity=4, deployment_generation=GENERATION))
     stuck, = executor.intents.all(kind='OPEN')
-    number = stuck['payload']['proposal_id']
-    assert stuck['status'] == 'SUBMITTING' and store.get(number).status == 'REJECTED'
+    (number, status), = _proposals_of(store, stuck['intent_id'])
+    # The number the intent recorded - none when it was the write of the number that failed.
+    recorded = None if cause == 'the id write raises' else number
+    assert stuck['payload'].get('proposal_id') == recorded
+    assert stuck['status'] == 'SUBMITTING' and status == 'REJECTED'
+    assert store.get(number).rejection_reason == reason_of(cause)
     executor.intents.journal.close()
 
     path = store.duckdb_path
@@ -678,8 +694,12 @@ def test_a_process_that_stops_between_the_two_writes_is_resolved_by_the_next_one
         restarted.manage_positions()
         intent = restarted.intents.get(stuck['intent_id'])
         assert intent['status'] == 'RESOLVED' and intent['payload']['never_submitted'] is True
-        assert intent['payload']['never_submitted_proof'] == f'proposal #{number} is REJECTED; approval never happened'
+        # Found by the number the intent recorded, or - with none recorded - by its identity.
+        assert intent['payload']['never_submitted_proof'] == (
+            f'proposal #{number} is REJECTED; approval never happened' if recorded
+            else f'its proposal(s) [{number}] were never approved')
         assert restarted.intents.all(strategy=OWNER, conid=CONID, active=True) == []
+        assert _proposals_of(store, stuck['intent_id']) == [(number, 'REJECTED')]
         assert sdk.approve_calls == [] and sdk.broker == {}
     finally:
         restarted.intents.journal.close()
