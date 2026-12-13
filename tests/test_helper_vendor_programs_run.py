@@ -130,12 +130,16 @@ def _span(asked: dict) -> int:
 
 @pytest.mark.parametrize('symbol,days,limit', [
     ('BHP', 90, 250), ('BHP', 10, 5), ('GOOGL', '90', '250'), ('BRK B', 30, 250), ('BRK.B', 45.5, 100),
-    ('0700', ' 60 ', 250), (700, 365, 5000),
+    ('0700', ' 60 ', 250), (700, 365, 5000), (' BHP ', 30, 250), ('BHP', -5, 250),
 ], ids=['the defaults', 'the one-bar call', 'numbers as text', 'a blank in the symbol', 'a fractional look-back',
-        'blanks around the number', 'a symbol that is a number'])
+        'blanks around the number', 'a symbol that is a number', 'blanks around the symbol',
+        'a look-back that points forward'])
 def test_massive_is_asked_for_the_symbol_the_look_back_and_the_limit_that_were_passed(vendors, symbol, days, limit):
     """What worked before works now, and means the same: the ticker as text, a
-    look-back of that many days back from today, the limit as a whole number."""
+    look-back of that many days back from today, the limit as a whole number.
+    The program takes nothing away on the way: the blanks around a symbol and
+    the sign of a look-back reach the vendor as they were given, as they did
+    when the values were pasted."""
     answer = asyncio.run(vendors.helpers._massive_daily_closes(symbol, days=days, limit=limit))
     assert answer == (CLOSES, 'massive')
     (asked,) = vendors.asked()
@@ -145,7 +149,7 @@ def test_massive_is_asked_for_the_symbol_the_look_back_and_the_limit_that_were_p
     assert asked['args'][4] in (dt.date.today().isoformat(), (dt.date.today() - dt.timedelta(days=1)).isoformat())
 
 
-@pytest.mark.parametrize('symbol', ['BHP', 'BRK B', 'BRK.B', '0700', 700, 'EUR/USD'])
+@pytest.mark.parametrize('symbol', ['BHP', 'BRK B', 'BRK.B', '0700', 700, 'EUR/USD', ' BHP '])
 def test_twelvedata_is_asked_for_the_symbol_that_was_passed(vendors, symbol):
     assert asyncio.run(vendors.helpers._twelvedata_last_close(symbol)) == 41.62
     assert vendors.asked() == [{'vendor': 'twelvedata', 'kwargs': {'symbol': str(symbol)}, 'kinds': ['str']}]
@@ -219,6 +223,16 @@ def test_a_look_back_or_a_limit_that_carried_a_statement_does_not_run(vendors, f
 @pytest.mark.parametrize('value', ['abc', '', None, 'ninety', '90 days', '30+60', '0x10', 'nan', 'inf', '1e999'])
 def test_what_is_not_a_number_is_no_data_and_the_vendor_is_not_asked(vendors, value, argument):
     answer = asyncio.run(vendors.helpers._massive_daily_closes('BHP', **{'days': 90, 'limit': 250, argument: value}))
+    assert answer == ([], 'massive (parse failed)') and vendors.asked() == []
+
+
+@pytest.mark.parametrize('limit', [250.0, '250.0', '2.5e2', '250 5'])
+def test_a_limit_that_is_not_a_whole_number_is_no_data_and_the_vendor_is_not_asked(vendors, limit):
+    """The limit is a count. Text that is a whole number is one ('250', ' 250 '); a
+    number with a decimal point is not - `int()` does not take '250.0' - and it
+    is not rounded into one. (Pasted into the source, 250.0 reached the vendor
+    as a float.)"""
+    answer = asyncio.run(vendors.helpers._massive_daily_closes('BHP', days=90, limit=limit))
     assert answer == ([], 'massive (parse failed)') and vendors.asked() == []
 
 
