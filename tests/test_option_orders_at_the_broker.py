@@ -31,7 +31,9 @@ what is left at the exchange when the scenario ends; ``told`` is what each SDK
 call answered its caller: PLACED, PARTIAL (a failure: the reduction is at the
 broker, the opening half is not or may not be), UNKNOWN (a failure: the order
 may be at the broker), REFUSED (a failure in any other words) - or the name of
-the exception the call raised.
+the exception the call raised. One scenario states two answers for its call (a
+tuple) and holds whichever of them the caller gets: G05, at the end of this
+text.
 
 THE RESULT OF THE COMPARISON. 55 scenarios, 56 calls; 65 orders at the broker
 (ten of them the working stops a scenario starts with) and 9 cancels, on both
@@ -79,6 +81,21 @@ To repeat it for a later change to these paths: run this file before and
 after. Every scenario without ``told_before`` passes on 0b6513f as it does
 here; the fifteen with it fail there on ``told`` alone (and with them the
 test of what a half-placed order's answer names, for its two scenarios).
+
+THE ONE ANSWER THIS FILE DOES NOT DECIDE: G05, `close` with its reply lost.
+``MMR.close_position`` is not touched by the repair, and on both trees the
+close is at the broker once and the call raises what the transport raised.
+That raise is a registered defect, not a behaviour to keep: it is the other
+half of BUG-73 - a close has no UNKNOWN answer either - which
+tests/test_option_reply_envelope.py states as a strict xfail (a lost reply to
+a close is a failure that starts UNKNOWN), and it belongs to the repair of
+`close`, not to this one. A scenario that required the raise would be that
+defect written down as correct, and would fail on the day it is repaired. G05
+therefore states what holds on either side of that repair: one order at the
+broker, for the position, nothing cancelled - and a caller who is told the
+transport's exception OR a failure that says UNKNOWN. Never that the close
+was placed, and never a failure in other words: "it did not go out" is the
+sentence that sends a second close.
 """
 import datetime as dt
 
@@ -239,8 +256,9 @@ class Desk:
 
 def scenario(name, *, sent, told, cancels=(), working=(), told_before=None, **stack_kwargs):
     """Register a scenario with the orders and cancels it puts at the broker, the book it
-    leaves working and what each SDK call answers. ``told_before``: what the tree before
-    the repair answered instead - the only thing that differs between the two trees."""
+    leaves working and what each SDK call answers - one answer per call, or a tuple of the
+    answers the scenario holds for it (``_told_as_stated``). ``told_before``: what the tree
+    before the repair answered instead - the only thing that differs between the two trees."""
     def register(function):
         assert name not in SCENARIOS, name
         SCENARIOS[name] = (function, stack_kwargs, list(sent), list(cancels), sorted(working, key=str),
@@ -680,7 +698,12 @@ def _(desk):
     desk.tell(lambda: desk.sdk.close_position('AUDIT', con_id=100, _pos_size=100.0))
 
 
-@scenario('G05 close: the reply is lost (the call raises, as it did)', held=100, told=['TimeoutError'],
+# What a close whose reply is lost is TOLD is not decided here (the module docstring says why):
+# today the call raises what the transport raised; the open half of BUG-73 says it should answer
+# UNKNOWN. Either is this scenario's. What it holds: the close is at the broker once, nothing
+# is cancelled, and the caller is told neither that it was placed nor that it was refused.
+@scenario('G05 close: the reply is lost - one close at the broker, and the caller is not told it was placed',
+          held=100, told=[('TimeoutError', UNKNOWN)],
           sent=[mkt(audit(), 'SELL', 100)], working=[(100, 'SELL', 100.0, 'MKT')])
 def _(desk):
     desk.service.lose_reply = _TIMEOUT
@@ -745,6 +768,30 @@ def _request(request) -> dict:
                 kwargs={name: repr(value) for name, value in sorted(kwargs.items())})
 
 
+def _told_as_stated(told, stated) -> bool:
+    """What each call was told against what its scenario states, call for call: the answer
+    itself - or, where the scenario states a tuple for the call, any ONE of the answers in it."""
+    return len(told) == len(stated) and all(
+        answer in answers if isinstance(answers, tuple) else answer == answers
+        for answer, answers in zip(told, stated))
+
+
+def test_a_call_is_held_to_the_answer_its_scenario_states_or_to_one_of_the_answers_it_states():
+    """The comparison itself. A tuple is the short list of answers a scenario holds for one
+    call - it is not "anything goes" - and a call more or fewer than the scenario states is
+    not what it states either."""
+    either = ('TimeoutError', UNKNOWN)
+    assert _told_as_stated([PLACED], [PLACED]) and _told_as_stated([PARTIAL, PLACED], [PARTIAL, PLACED])
+    assert _told_as_stated(['TimeoutError'], [either]) and _told_as_stated([UNKNOWN], [either])
+    for answer in (PLACED, PARTIAL, REFUSED, 'ConnectionError', 'RuntimeError'):
+        assert not _told_as_stated([answer], [either]), answer
+    assert not _told_as_stated([PLACED], [PARTIAL]) and not _told_as_stated([PLACED, PARTIAL], [PARTIAL, PLACED])
+    assert not _told_as_stated([PLACED, PARTIAL], [PLACED, PLACED])           # one call of two is not both
+    assert not _told_as_stated([PARTIAL, PLACED], [PLACED, PLACED])
+    assert not _told_as_stated([], [PLACED]) and not _told_as_stated([PLACED, PLACED], [PLACED])
+    assert not _told_as_stated([], [either]) and not _told_as_stated([UNKNOWN, PLACED], [either])
+
+
 @pytest.mark.parametrize('name', list(SCENARIOS))
 def test_what_reaches_the_broker_and_what_the_caller_is_told(name, tmp_path, monkeypatch):
     GateClock(dt.datetime(2026, 12, 8, 10, 30)).install(monkeypatch)     # one trading day, whatever the wall clock
@@ -757,7 +804,7 @@ def test_what_reaches_the_broker_and_what_the_caller_is_told(name, tmp_path, mon
     assert seen['cancels'] == cancels
     assert seen['working'] == working
     assert {fields[0] for fields in seen['other_fields']} <= {ACCOUNT}
-    assert seen['told'] == told, seen['errors']
+    assert _told_as_stated(seen['told'], told), (seen['told'], seen['errors'])
 
 
 @pytest.mark.parametrize('name', [name for name in SCENARIOS if name[:3] in ('C10', 'C11')])
@@ -828,4 +875,9 @@ def test_the_set_is_the_one_that_was_compared():
         assert name[0] in 'CD', name
     assert not any(row[6] for name, row in SCENARIOS.items() if name[0] in 'FGH'), (
         'a stock order, a close or a strategy close is answered as it was')
+    # One call is held to either of two answers, and neither is "placed": the close whose reply is
+    # lost. Every other call of the set is held to the one answer written beside it.
+    either = {name[:3]: told for name, (*_rest, told, _before) in SCENARIOS.items()
+              if any(isinstance(stated, tuple) for stated in told)}
+    assert either == {'G05': [('TimeoutError', UNKNOWN)]}
     assert max(len(name) for name in SCENARIOS) <= 100, 'a longer name is not used as the test id'
