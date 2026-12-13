@@ -210,19 +210,21 @@ def test_an_option_order_the_server_refuses_is_printed_in_the_server_s_words_and
         state, side, action, capsys, tmp_path):
     """The same through `mmr options buy|sell --json`: the document the
     operator reads carries the server's words under `error` and `message`,
-    whole and alone. (The server runs in this process, so its log lines are
-    on stdout before the document; the document is the last line.)"""
+    whole and alone - and it is the one document printed. (The server runs
+    in this process, so its log lines are on stdout too, each under a
+    timestamp or indented: the documents are the lines that open a JSON
+    object, wherever a log line falls.)"""
     service = _refusing(tmp_path, state)
     args = mmr_cli.build_parser().parse_args(
         ['--json', 'options', side, 'AUDIT', '-e', '2026-12-18', '-s', '210', '-r', 'P', '-q', '3', '--limit', '0.4'])
 
     mmr_cli.dispatch(sdk_over(service), args)
 
-    printed = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    printed = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith('{')]
     said, = service.said
     assert not said['success'] and said['words'] and placed_orders(service.trader) == []      # the case: refused
-    assert printed == {'success': False, 'action': action, 'symbol': 'AUDIT 2026-12-18 210.0P',
-                       'error': said['words'], 'message': said['words']}, (
+    assert printed == [{'success': False, 'action': action, 'symbol': 'AUDIT 2026-12-18 210.0P',
+                        'error': said['words'], 'message': said['words']}], (
         f'{state}: the server said {said["words"]!r} and the command printed {printed!r}')
 
 
