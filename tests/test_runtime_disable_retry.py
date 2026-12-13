@@ -23,9 +23,12 @@ can check - each has its class below:
    long. The pass never does.
 3. The last instruction wins: a later enable takes the disable's place, a later
    disable that is saved settles it, an enable that was REFUSED changes
-   nothing. An ENABLE that could not be saved is NOT written again - it would
-   come back RUNNING after a restart, which is more than a restart gives it
-   today, and the answer is about a disable.
+   nothing. On two threads, which is how the service runs them, the pass
+   decides what to write, writes it and takes the name off its list under the
+   lock that enable, disable and load hold, so an instruction comes either
+   before the pass or after it. An ENABLE that could not be saved is NOT
+   written again - it would come back RUNNING after a restart, which is more
+   than a restart gives it today, and the answer is about a disable.
 4. Until it lands, the unsaved disable is also what a reload of the strategy's
    entry or source restores: DISABLED, whatever the store says or cannot say.
 5. It lives in memory. A restart of the service before it could be saved
@@ -874,6 +877,225 @@ class TestTheLastInstructionWins:
 
         stack.runtime._reconcile_sync()
         assert _stored(stack.database) is False
+        stack.start()
+        assert stack.runtime.get_strategy('alpha').state == DISABLED
+
+
+class _Watched:
+    """The deployment lock with a test's eyes on it; otherwise the lock it
+    stands in front of. Only a pass asks for it without waiting, which is how
+    a pass is told from an instruction here.
+
+    ``waited_for`` is set when a caller found the lock taken and had to WAIT
+    (and with it ``stirred``, an event of the test's own, if one was given).
+    ``just_before`` is called once, when the pass has asked for the lock and
+    has not been given it yet; ``just_after`` once, when the pass has given it
+    back. Each is the moment in which another thread's instruction can begin
+    and end."""
+
+    def __init__(self, lock, just_before=None, just_after=None, stirred=None):
+        self.lock, self.waited_for, self._stirred = lock, threading.Event(), stirred
+        self._just_before, self._just_after, self._the_pass_has_it = just_before, just_after, False
+
+    def acquire(self, blocking=True, timeout=-1):
+        if not blocking and self._just_before is not None:
+            just_before, self._just_before = self._just_before, None
+            just_before()
+        if self.lock.acquire(False):
+            if not blocking:
+                self._the_pass_has_it = True
+            return True
+        if not blocking:
+            return False
+        self.waited_for.set()
+        if self._stirred is not None:
+            self._stirred.set()
+        return self.lock.acquire(True, timeout)
+
+    def release(self):
+        by_the_pass, self._the_pass_has_it = self._the_pass_has_it, False
+        self.lock.release()
+        if by_the_pass and self._just_after is not None:
+            just_after, self._just_after = self._just_after, None
+            just_after()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *raised):
+        self.release()
+
+
+class _APassHeldAtItsWrite:
+    """A reconcile pass on a thread of its own, stopped where it is about to
+    write the disable that waits - until ``goes_on()``, or the end of the
+    ``with`` whatever happened inside it."""
+
+    def __init__(self, runtime):
+        write = runtime._persist_enabled
+        self._at_its_write, self._go = threading.Event(), threading.Event()
+
+        def held(name, enabled, *args, **kwargs):
+            if kwargs.get('single_attempt', args[0] if args else False):
+                self._at_its_write.set()
+                self._go.wait(120)
+            return write(name, enabled, *args, **kwargs)
+
+        runtime._persist_enabled = held
+        self._thread = threading.Thread(target=runtime._reconcile_sync, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        assert self._at_its_write.wait(60), 'the pass never came to its write'
+        return self
+
+    def goes_on(self):
+        self._go.set()
+        self._thread.join(60)
+        assert not self._thread.is_alive(), 'the pass did not end'
+
+    def __exit__(self, *raised):
+        self._go.set()
+        self._thread.join(60)
+
+
+def _on_another_thread(*instructions):
+    """Give ``instructions`` one after the other on a thread of their own, as
+    the service's RPC does, and wait for the last to be answered. Returns the
+    answers: what each returned, or the error it raised."""
+    answers = []
+
+    def give():
+        for instruction in instructions:
+            try:
+                answers.append(instruction())
+            except Exception as error:
+                answers.append(error)
+    thread = threading.Thread(target=give, daemon=True)
+    thread.start()
+    thread.join(60)
+    assert not thread.is_alive(), 'an instruction on another thread was never answered'
+    return answers
+
+
+class TestAnInstructionOnOneThreadAndAPassOnAnother:
+    """In the service an operator's enable or disable and a reconcile pass run
+    on two threads: ``StrategyServiceApi`` and ``_reconcile`` both hand their
+    work to ``asyncio.to_thread``. The last instruction wins there as well, and
+    what makes it so is one lock. Enable, disable and load hold the deployment
+    lock from their first line to their last; the pass decides what to write,
+    writes it and takes the name off its list while it holds that same lock.
+
+    The tests of rule 2 say how the pass ASKS for the lock (without waiting)
+    and that it gives it back. These say what it does while it has it: an
+    instruction that ends the moment before, one that arrives in the middle,
+    and two that are given the moment after."""
+
+    def test_an_enable_that_ends_just_before_the_pass_takes_the_lock_leaves_it_only_the_other_disable_to_write(
+            self, stack, monkeypatch, elsewhere):
+        """Two disables wait. An enable of alpha on another thread begins and
+        ends between the pass asking for the lock and being given it. What the
+        pass then writes is what waits NOW: beta's disable. A pass that had
+        made up its list before it had the lock would store 'disabled' for
+        alpha after the enable was stored - for a strategy that is running."""
+        alpha = _armed_and_running(stack, 'alpha')
+        _armed_and_running(stack, 'beta')
+        for name in ('alpha', 'beta'):
+            _disable_that_is_not_saved(stack, 'get_instance raises', monkeypatch, elsewhere, name)
+        runtime = stack.runtime
+        saves, answered = _record_saves(runtime), []
+        runtime._config_lock = _Watched(runtime._config_lock, just_before=lambda: answered.extend(
+            _on_another_thread(lambda: runtime.enable_strategy('alpha'))))
+
+        runtime._reconcile_sync()
+
+        assert answered == [RUNNING], 'the enable did come in before the pass had the lock'
+        assert saves == [('alpha', True, "the store's budget"), ('beta', False, 'one attempt')], (
+            'the pass wrote a disable the enable had taken the place of')
+        assert alpha.state == RUNNING and stack.authorized('alpha', alpha.ctx.deployment_generation)
+        assert (_stored(stack.database, 'alpha'), _stored(stack.database, 'beta')) == (True, False)
+        assert _unsaved(runtime) == []
+        stack.start()
+        assert [stack.runtime.get_strategy(name).state for name in ('alpha', 'beta')] == [RUNNING, DISABLED]
+
+    @pytest.mark.parametrize('instruction, answer, enabled', [('enable_strategy', RUNNING, True),
+                                                             ('disable_strategy', DISABLED, False)],
+                             ids=['enable_strategy', 'disable_strategy'])
+    def test_an_instruction_given_while_the_pass_is_writing_waits_for_it(
+            self, stack, monkeypatch, elsewhere, instruction, answer, enabled):
+        """The pass has the lock and is at its write when the instruction
+        arrives. The instruction is the LATER one: it waits for the pass, its
+        write follows the pass's, and it is what the store holds and what the
+        next process loads. A pass that had given the lock back before it wrote
+        would let an enable through, write 'disabled' over it and say that the
+        disable is saved: the strategy runs, the store says it is disabled."""
+        _unsaved_disable(stack, monkeypatch, elsewhere)
+        runtime = stack.runtime
+        saves = _record_saves(runtime)
+        stirred = threading.Event()
+        lock = runtime._config_lock = _Watched(runtime._config_lock, stirred=stirred)
+        answered = []
+
+        def instruct():
+            try:
+                answered.append(getattr(runtime, instruction)('alpha'))
+            finally:
+                stirred.set()
+        instructing = threading.Thread(target=instruct, daemon=True)
+
+        with _APassHeldAtItsWrite(runtime) as the_pass:
+            instructing.start()
+            # Either the instruction has to wait for the lock - or, if the pass
+            # holds none while it writes, nothing stops it and it is answered.
+            assert stirred.wait(60), 'the instruction neither had to wait for the lock nor was answered'
+            waits, answered_meanwhile = lock.waited_for.is_set(), list(answered)
+            the_pass.goes_on()
+            instructing.join(60)
+
+        assert answered == [answer]
+        assert waits and answered_meanwhile == [], (
+            'the instruction did not wait for the pass that was in the middle of writing the disable')
+        assert saves == [('alpha', False, 'one attempt'), ('alpha', enabled, "the store's budget")], (
+            "the pass's write first, the instruction's - the later one - last")
+        assert _stored(stack.database) is enabled, 'the store does not hold the last instruction'
+        assert _unsaved(runtime) == []
+        stack.start()
+        assert stack.runtime.get_strategy('alpha').state == answer
+
+    def test_instructions_given_just_after_the_pass_gave_the_lock_back_find_it_done_with_its_list(
+            self, stack, monkeypatch, elsewhere, caplog):
+        """The pass lands the disable. The moment it has given the lock back,
+        another thread enables the strategy and then disables it again, and the
+        store does not take that second disable. It is a NEW instruction and it
+        waits; the next pass saves it. A pass that took the name off its list
+        only after giving the lock back would take the new one off: nothing
+        would be written again, with the store saying 'enabled'."""
+        strategy = _unsaved_disable(stack, monkeypatch, elsewhere)
+        runtime = stack.runtime
+        answered = []
+
+        def a_disable_the_store_does_not_take():
+            with _the_state_cannot_be_saved(stack, 'get_instance raises', monkeypatch, elsewhere):
+                return runtime.disable_strategy('alpha')
+
+        runtime._config_lock = _Watched(runtime._config_lock, just_after=lambda: answered.extend(
+            _on_another_thread(lambda: runtime.enable_strategy('alpha'), a_disable_the_store_does_not_take)))
+
+        with caplog.at_level(logging.WARNING):
+            runtime._reconcile_sync()
+
+            assert len(answered) == 2, 'the pass never gave the lock back: nothing was instructed'
+            assert answered[0] == RUNNING and type(answered[1]) is RuntimeError, answered
+            assert 'the disable was NOT saved' in str(answered[1])
+            assert _landed(caplog) == [(logging.WARNING, LANDED.format('alpha'))], 'the pass did land the first one'
+            assert strategy.state == DISABLED and _stored(stack.database) is True, 'the enable was stored after it'
+            assert _unsaved(runtime) == ['alpha'], 'the pass took the NEW disable off its list'
+
+            runtime._reconcile_sync()
+
+        assert _stored(stack.database) is False and _unsaved(runtime) == []
+        assert [message for _level, message in _landed(caplog)] == [LANDED.format('alpha')] * 2
         stack.start()
         assert stack.runtime.get_strategy('alpha').state == DISABLED
 
