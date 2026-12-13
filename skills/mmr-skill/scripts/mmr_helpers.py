@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 
-_MMR_ROOT = str(Path(__file__).resolve().parent.parent.parent)
+# The repository: this file is <repo>/skills/mmr-skill/scripts/mmr_helpers.py.
+# (It was one directory short - <repo>/skills - from the day the skills moved
+# under skills/: `uv run --project` still found pyproject.toml by walking up, but
+# container-mode path translation and the child's working directory were wrong.)
+_MMR_ROOT = str(Path(__file__).resolve().parents[3])
 # uv run --project handles dep resolution without a local .venv.
 _UV_PREFIX = ["uv", "run", "--project", _MMR_ROOT]
 
@@ -109,11 +113,16 @@ def _py_prefix() -> List[str]:
 
 
 def _translate_paths(cmd: List[str]) -> List[str]:
-    """Rewrite host absolute paths (repo root, $HOME) to container paths."""
+    """Rewrite host absolute paths (repo root, $HOME) to container paths.
+
+    An argument is under the repository when it IS the root or goes on from it
+    after a path separator. `<root>-verify/x` only starts with the same text: it
+    is a sibling, and is translated as whatever else it is (a path under $HOME,
+    or nothing)."""
     home = str(Path.home())
     out: List[str] = []
     for a in cmd:
-        if a.startswith(_MMR_ROOT):
+        if a == _MMR_ROOT or a.startswith(_MMR_ROOT + "/"):
             a = _CONTAINER_ROOT + a[len(_MMR_ROOT):]
         elif a.startswith(home + "/"):
             a = _CONTAINER_HOME + a[len(home):]
