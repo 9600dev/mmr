@@ -822,6 +822,38 @@ LOST = {
 }
 
 
+def _as_the_dispatcher_reports(error):
+    """Every way the dispatcher words an error a command let out: under the error's type, or under one
+    of the two labels it has for an error it names itself."""
+    return {f'{type(error).__name__}: {error}', f'Error: {error}', f'Connection error: {error}'}
+
+
+def _says_what_was_lost_and_no_more(document, error):
+    """The document `--json` prints for an order whose reply never arrived, in either of its forms.
+    Today the SDK lets the error out and the document is the dispatcher's report of it: that, whole.
+    With BUG-73 fixed it is the SDK's answer to the order (it has `action`): its words are what was
+    lost, or the SDK's own UNKNOWN - whose wording is BUG-73's and is not stated here. In neither form
+    does it say what was sent."""
+    if not isinstance(document, dict):
+        return False
+    if 'action' in document:
+        texts = [document[key] for key in ('error', 'message') if key in document]
+        return bool(texts) and all(isinstance(text, str) and (text == str(error) or text.startswith('UNKNOWN'))
+                                   for text in texts)
+    return any(document == {'success': False, 'message': report} for report in _as_the_dispatcher_reports(error))
+
+
+def _reads_as_what_was_lost_and_no_more(text, error):
+    """The same for the text printed without --json (on one line): the dispatcher's report of the
+    error, whole - or, after the line that says the order failed, what was lost (once, or twice when
+    the answer carries the error itself) or the SDK's UNKNOWN."""
+    lost = _one_line(error)
+    if text in {_one_line(report) for report in _as_the_dispatcher_reports(error)}:
+        return True
+    _, failed, said = text.partition(': failed')
+    return bool(failed) and (said.strip() in (lost, f'{lost} {lost}') or said.strip().startswith('UNKNOWN'))
+
+
 @pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
 @pytest.mark.parametrize('lost', list(LOST))
 @pytest.mark.parametrize('words, expiry, strike, right, quantity, limit, market', CASES)
@@ -843,6 +875,12 @@ def test_a_reply_that_never_arrived_is_not_printed_as_a_success_whichever_option
     assert printed and not any(document.get('success') is not False for document in printed), (
         f'{side} {typed} {" ".join(words)}: the reply was lost ({lost}) and the operator reads a success')
     assert str(error) in json.dumps(printed[-1])
+    # ... and nothing is made of it that it does not say: printed as '<error>. Nothing was placed.' the
+    # line above held, and an order that may be at the broker read as one that is not.
+    assert len(printed) == 1, 'one order, one document'
+    assert _says_what_was_lost_and_no_more(printed[0], error), (
+        f'{side} {typed} {" ".join(words)}: the reply was lost ({lost}: {error}) and the operator reads '
+        f'{printed[0]!r}')
     assert mmr_cli._exit_code == 1
 
 
@@ -861,6 +899,30 @@ def test_without_json_a_reply_that_never_arrived_reads_as_a_failure(typed, case,
     assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
     assert str(error) in text
     assert 'success' not in text
+    # ... and no more than that: '<error>. Nothing was placed.' held the two lines above.
+    assert _reads_as_what_was_lost_and_no_more(text, error), (
+        f'the reply was lost ({lost}: {error}) and the operator reads: {text!r}')
+    assert mmr_cli._exit_code == 1
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('lost', list(LOST))
+@pytest.mark.parametrize('typed, case', [('spy', CASES[0]), ('BRK B', CASES[3])],
+                         ids=['a put at a limit', 'a put on a class share at market'])
+def test_under_json_the_document_is_all_that_is_said_of_a_reply_that_never_arrived(typed, case, lost, side, action):
+    """Both streams, for the loss: one document on stdout that says what was lost and no more, and
+    nothing on stderr - where a console line saying "Nothing was placed." would be read by the operator
+    and by no test above."""
+    error = LOST[lost]()
+    desk = _LostReplyDesk(_answered_by_ib(typed), error)
+
+    out, err = _typed_and_said(sdk_over(desk), 'options', side, typed, *case[0])
+
+    assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
+    documents = _documents(out)
+    assert len(documents) == 1 and _says_what_was_lost_and_no_more(documents[0], error), (
+        f'the reply was lost ({lost}: {error}) and the command printed {out!r}')
+    assert err == '', f'the reply was lost ({lost}) and the command adds, on stderr: {err!r}'
     assert mmr_cli._exit_code == 1
 
 
