@@ -143,6 +143,8 @@ _ORACLE_EXCLUSIONS = {
     # positions that only the positions read lists; the reason stands.)
     # (Twenty-nine since the two items the third review left open were closed:
     # a conId no position carries, and the row a number names; it stands.)
+    # (Thirty since the second round of that follow-up: the row a number names
+    # where the table's sort key does not tell the rows apart; it stands.)
     'tests/invariants/test_command_to_order.py',
     # WP-13: tick routing through StrategyRuntime.on_ticker_next / _reconcile_sync.
     # strategy_runtime.py is outside only_mutate, so no mutant is constrained by
