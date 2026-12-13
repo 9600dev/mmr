@@ -2706,12 +2706,46 @@ class Trader():
                     status = 'UNKNOWN'
                 failure = SuccessFail.fail(error=f'{status}: intent {intent_id}: {ex}')
                 failure.client_intent_id = intent_id
-                if status in ('REJECTED', 'RETRYABLE') and _CURRENT_JOURNAL.get() is journal:
-                    # The same statement the branch above makes for a refusal
-                    # that comes back as a result: this intent reserved no
-                    # broker order, so nothing was sent. The direct path hands
-                    # its refusals back as a throwing observable and always
-                    # ended here, where the flag was never set (BUG-30).
+                if (status == 'REJECTED' or (status == 'RETRYABLE' and operation == 'simple')) and _CURRENT_JOURNAL.get() is journal:
+                    # "Nothing was sent": the statement the branch above makes
+                    # for a refusal that comes back as a result, made here for
+                    # a placement that RAISED and whose intent holds no broker
+                    # order in the journal that was just read.
+                    #
+                    # It is made for a REJECTED status on every path, and for
+                    # a RETRYABLE one (the words of the refusal carry UNKNOWN:
+                    # or DEFERRED:) on the DIRECT path only - operation
+                    # 'simple': mmr buy / sell / close. That path hands every
+                    # refusal back as a throwing observable, so each one ends
+                    # here, where the flag was never set (BUG-30). There the
+                    # flag is a report: it words one sentence of the reply
+                    # and nothing reads it to decide an order.
+                    #
+                    # On the approve path ('expressive'), and for a protective
+                    # placement, the AutoExecutor READS the flag and files a
+                    # flagged attempt REJECTED. That frees an opening's key
+                    # (the next BUY signal opens, also inside the cooldown),
+                    # stops charging the attempt to the manifest's turnover
+                    # caps, and re-arms protective repair. Measured
+                    # 2026-12-13 through the real executor and trader: with
+                    # the flag set for RETRYABLE on every path, an opening
+                    # that raised 'UNKNOWN: competing reduction quantity is
+                    # unreadable' was followed by orders that are refused
+                    # without it. So a raised RETRYABLE refusal is NOT stated
+                    # as never sent on those paths, although the journal
+                    # reads the same there as on the direct path: the
+                    # executor goes on filing it by its words, UNKNOWN for an
+                    # UNKNOWN:-worded one. Whether it should be REJECTED for
+                    # the executor is the owner's decision - 'decision
+                    # needed: new (the exception arm of the intent wrapper,
+                    # review of fix units U19 and U05)'. A REJECTED status
+                    # changes nothing the executor does with an approval
+                    # (MMR.approve states "never sent" itself for every
+                    # server failure whose words carry no 'UNKNOWN:'); a
+                    # protective placement that raised in plain words is
+                    # filed REJECTED and retried, also where the executor
+                    # would have read those words as a transport failure
+                    # ('unknown', 'timeout', 'connection').
                     #
                     # Only when the journal that was just read is the one in
                     # force. reserve_broker_order moves an exit to the
