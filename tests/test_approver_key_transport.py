@@ -26,13 +26,14 @@ the real AutoExecutor, SDK, RPC API and tier.
 from __future__ import annotations
 
 import ast
+import datetime as dt
 import itertools
 import json
 import pathlib
 
 import pytest
 
-from approve_pipeline_fakes import AMD, BHP, BHP_ADR, NVDA, SHOP, RecordingRpc, make_sdk, sent
+from approve_pipeline_fakes import AMD, BHP, BHP_ADR, NVDA, SHOP, RecordingRpc, backdate, make_sdk, sent
 from test_auto_executor import _freeze_clock, native_submit_owner  # noqa: F401  (fixtures)
 from test_sdk_submission_receipt_persistence import _receipt_proposal, receipt_owner  # noqa: F401  (fixture)
 
@@ -364,6 +365,65 @@ def test_a_malformed_proposal_ttl_refuses_to_construct_the_trader(tmp_path, monk
     for bad in ('soon', float('nan'), True):
         with pytest.raises(ValueError):
             _construct_trader(tmp_path, proposal_ttl_hours=bad)
+
+
+def test_a_trader_built_without_a_proposal_ttl_has_the_24_hour_one(tmp_path, monkeypatch):
+    """The other end of that constructor line: no ``proposal_ttl_hours`` at
+    all - what an installation whose trader.yaml predates the setting hands
+    the constructor. The answer is the documented default of 24 hours, not
+    "expiry disabled".
+
+    And it is held where the server uses it: the pulse's sweep expires a
+    PENDING proposal thirty hours old and reports a claim of that age; at
+    twenty hours it touches neither."""
+    from trader.data.proposal_store import ProposalStore
+    from trader.trading.proposal import ExecutionSpec, TradeProposal
+    _set_env(monkeypatch, None)
+
+    trader = _construct_trader(tmp_path)
+
+    assert trader.proposal_ttl == dt.timedelta(hours=24)
+    store = ProposalStore(trader.duckdb_path)
+
+    def a_row(instrument, hours_old, claimed=False):
+        proposal_id = store.add(TradeProposal(symbol=instrument.symbol, action='BUY', quantity=40.0,
+                                              execution=ExecutionSpec(), metadata={'con_id': instrument.con_id}))
+        if claimed:
+            assert store.try_transition(proposal_id, 'PENDING', 'APPROVED')
+        backdate(store, proposal_id, dt.timedelta(hours=hours_old))
+        return proposal_id
+
+    old, young = a_row(BHP, 30), a_row(SHOP, 20)
+    old_claim, young_claim = a_row(NVDA, 30, claimed=True), a_row(AMD, 20, claimed=True)
+
+    assert trader.sweep_stale_proposals() == {'expired': [old], 'stale_approved': [old_claim]}
+    assert [store.get(proposal_id).status for proposal_id in (old, young, old_claim, young_claim)] == [
+        'EXPIRED', 'PENDING', 'APPROVED', 'APPROVED']
+
+
+def test_a_trader_resolved_from_a_trader_yaml_without_the_key_has_the_24_hour_ttl(
+        monkeypatch, test_config_file):
+    """The way trader_service builds it: ``Container.resolve(Trader)``. From a
+    trader.yaml with no ``proposal_ttl_hours`` line, and from one where the
+    line is there with nothing after the colon, the server's TTL is 24 hours;
+    a number on the line is that number."""
+    from trader.container import Container
+    from trader.trading.trading_runtime import Trader
+    config = pathlib.Path(test_config_file)
+    assert 'proposal_ttl' not in config.read_text(), 'the scenario: the file predates the setting'
+    for name in ('TRADER_CONFIG', 'PROPOSAL_TTL_HOURS'):
+        monkeypatch.delenv(name, raising=False)
+    _set_env(monkeypatch, None)
+
+    without_the_key = Container(str(config)).resolve(Trader)
+    config.write_text(config.read_text() + 'proposal_ttl_hours:\n')
+    with_the_key_left_empty = Container(str(config)).resolve(Trader)
+    config.write_text(config.read_text().replace('proposal_ttl_hours:\n', 'proposal_ttl_hours: 6\n'))
+    with_six_hours = Container(str(config)).resolve(Trader)
+
+    assert without_the_key.proposal_ttl == dt.timedelta(hours=24)
+    assert with_the_key_left_empty.proposal_ttl == dt.timedelta(hours=24)
+    assert with_six_hours.proposal_ttl == dt.timedelta(hours=6)
 
 
 # --------------------------------------------------------------------------
