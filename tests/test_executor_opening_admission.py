@@ -469,6 +469,101 @@ def test_an_add_is_refused_by_the_gate_that_would_refuse_a_first_entry(
 
 
 # ---------------------------------------------------------------------------
+# The same gates on a DAILY and on a WEEKLY bar
+# ---------------------------------------------------------------------------
+#
+# Every scenario above is on the one-minute bar of ``make_work``. A day and a
+# week are intervals the runtime hands the executor too, and the executor
+# already sets a daily-or-slower bar apart in one place: ``_execute_open`` does
+# not ask the regular-session rule of it ("decided after the close by design").
+# That it is set apart NOWHERE ELSE has two halves, like the adds above. The
+# decision's half is the spec, whose table has the bar interval as a dimension
+# since 2026-12-14. This is the worker's: the age it computes for the bar, its
+# cooldown, its per-bar dedup and its arming are what it hands the decision
+# whatever the bar's length. A worker that said "a daily bar is always fresh",
+# "a slow bar's age is counted in whole days", "no cooldown between daily
+# bars", "no dedup on a daily bar" or "a daily strategy is armed" agreed with
+# every test of this file, and with the older executor files that test
+# admission.
+
+_NOW = TS + pd.Timedelta(seconds=10)        # the worker's clock, as ``_executor`` sets it
+_SLOW_BARS = [('a daily bar', 86400.0), ('a weekly bar', 604800.0)]
+
+
+def _on_a_bar(interval, bars_old, seconds_more=0, **changes):
+    """A BUY for 37 shares from a strategy that declares two adds, on a bar of
+    ``interval`` seconds that is ``bars_old`` intervals (and ``seconds_more``
+    seconds) old on the worker's clock."""
+    bar_ts = _NOW - pd.Timedelta(seconds=bars_old * interval + seconds_more)
+    return make_work(**dict(dict(quantity=37, pyramid_max_adds=2, bar_size_seconds=interval, bar_ts=bar_ts),
+                            **changes))
+
+
+# (what is in the way; the service the strategy trades on; how it gets in the way; the bar the refused BUY
+#  arrives on - its age in bar intervals when the strategy holds its first lot and when it is flat again, and
+#  seconds on top; the words of its skip row; how it is cleared)
+IN_THE_WAY_ON_A_SLOW_BAR = [
+    # three days and a second on a daily bar, three weeks and a second on a weekly one
+    ('a bar one second past three intervals', dict(), None, (3.0, 3.0, 1), 'stale_bar: bar age', None),
+    ('the cooldown', dict(), lambda executor, patch: setattr(executor, 'cooldown_seconds', 3600.0),
+     (1.0, 1.0, 0), 'cooldown active', lambda executor, patch: setattr(executor, 'cooldown_seconds', 0)),
+    # the bar the first lot was bought on; the bar it was sold on
+    ('the bar it last traded on', dict(), None, (3.0, 2.0, 0), 'already executed for bar', None),
+    ('a live service that is no longer armed', dict(paper_trading=False, armed=True),
+     lambda executor, patch: patch.delenv('MMR_AUTO_EXECUTE_LIVE'),
+     (1.0, 1.0, 0), 'MMR_AUTO_EXECUTE_LIVE', lambda executor, patch: patch.setenv('MMR_AUTO_EXECUTE_LIVE', '1')),
+]
+
+
+@pytest.mark.parametrize('interval', [interval for _name, interval in _SLOW_BARS],
+                         ids=[name for name, _interval in _SLOW_BARS])
+@pytest.mark.parametrize('holding', [False, True], ids=['a first entry', 'an add'])
+@pytest.mark.parametrize('service,put_in_the_way,refused_on,words,clear',
+                         [row[1:] for row in IN_THE_WAY_ON_A_SLOW_BAR],
+                         ids=[row[0] for row in IN_THE_WAY_ON_A_SLOW_BAR])
+def test_a_buy_on_a_daily_or_a_weekly_bar_is_refused_by_the_gate_that_refuses_it_on_a_minute_bar(
+        tmp_path, monkeypatch, interval, holding, service, put_in_the_way, refused_on, words, clear):
+    """The strategy trades daily (weekly) bars. Its first lot is bought on a
+    bar EXACTLY as old as the stale threshold allows - three days, three weeks -
+    and goes out. Then, holding that lot (the next BUY is an add) or flat again
+    after selling it (a first entry), with ONE thing in the way the BUY is
+    refused by name before any proposal exists, and what the executor holds is
+    what it held; with that thing out of the way the same BUY goes out, on a
+    bar half an interval old."""
+    executor, sdk = _executor(tmp_path, monkeypatch, **service)
+    executor._process_signal(_on_a_bar(interval, 3.0))
+    position = executor.state.open_position(OWNER, CONID)
+    assert position is not None and (position['quantity'], position['lots']) == (37, 1), (
+        'a bar exactly three intervals old is not stale')
+    if not holding:
+        executor._process_signal(_on_a_bar(interval, 2.0, action=Action.SELL))
+        assert executor.state.open_position(OWNER, CONID) is None and sdk.broker[CONID] == 0
+    held = (37, 1) if holding else None
+    proposed, approved = len(sdk.propose_calls), list(sdk.approve_calls)
+
+    def holds():
+        position = executor.state.open_position(OWNER, CONID)
+        return None if position is None else (position['quantity'], position['lots'])
+
+    if put_in_the_way is not None:
+        put_in_the_way(executor, monkeypatch)
+    bars_old_holding, bars_old_flat, seconds_more = refused_on
+    executor._process_signal(_on_a_bar(interval, bars_old_holding if holding else bars_old_flat, seconds_more))
+
+    assert len(sdk.propose_calls) == proposed and sdk.approve_calls == approved, 'nothing was proposed'
+    assert holds() == held and sdk.broker[CONID] == (37 if holding else 0)
+    action, decision, reason = _decisions(executor)[-1]
+    assert (action, decision) == ('BUY', 'skip') and words in reason
+
+    if clear is not None:
+        clear(executor, monkeypatch)
+    executor._process_signal(_on_a_bar(interval, 0.5))
+
+    assert holds() == ((74, 2) if holding else (37, 1)) and sdk.broker[CONID] == (74 if holding else 37)
+    assert len(sdk.propose_calls) == proposed + 1 and len(sdk.approve_calls) == len(approved) + 1
+
+
+# ---------------------------------------------------------------------------
 # The decision is exactly its gates (the mutation oracle for decide_signal)
 # ---------------------------------------------------------------------------
 
@@ -557,6 +652,24 @@ class TestTheDecisionIsExactlyItsGates:
     @example(values=dict(_ALL_PASS, bar_age_seconds=180.0))                      # the boundary itself opens
     @example(values=dict(_ALL_PASS, held_qty=0.5, pyramid_max_adds=1, held_lots=1))  # the last allowed add
     @example(values=dict(_ALL_PASS, paper_trading=False, live_armed=True))
+    # 2026-12-14 - a daily and a weekly bar, which the generator above all but never draws (its interval ends
+    # at a day), for a first entry and for the second lot of three: exactly as old as the threshold allows -
+    # it opens - and one second past it, or a bar as old as it is long inside the cooldown - it does not.
+    @example(values=dict(_ALL_PASS, bar_size_seconds=86400.0, bar_age_seconds=259200.0))
+    @example(values=dict(_ALL_PASS, bar_size_seconds=86400.0, bar_age_seconds=259201.0))
+    @example(values=dict(_ALL_PASS, bar_size_seconds=86400.0, bar_age_seconds=86400.0, cooldown_active=True))
+    @example(values=dict(_ALL_PASS, bar_size_seconds=604800.0, bar_age_seconds=1814401.0))
+    @example(values=dict(_ALL_PASS, bar_size_seconds=604800.0, bar_age_seconds=604800.0, cooldown_active=True))
+    @example(values=dict(_ALL_PASS, held_qty=37.0, pyramid_max_adds=2, held_lots=1,
+                         bar_size_seconds=604800.0, bar_age_seconds=1814400.0))
+    @example(values=dict(_ALL_PASS, held_qty=37.0, pyramid_max_adds=2, held_lots=1,
+                         bar_size_seconds=604800.0, bar_age_seconds=1814401.0))
+    @example(values=dict(_ALL_PASS, held_qty=37.0, pyramid_max_adds=2, held_lots=1,
+                         bar_size_seconds=604800.0, bar_age_seconds=604800.0, cooldown_active=True))
+    @example(values=dict(_ALL_PASS, held_qty=37.0, pyramid_max_adds=2, held_lots=1,
+                         bar_size_seconds=86400.0, bar_age_seconds=259201.0))
+    @example(values=dict(_ALL_PASS, held_qty=37.0, pyramid_max_adds=2, held_lots=1,
+                         bar_size_seconds=86400.0, bar_age_seconds=86400.0, cooldown_active=True))
     def test_a_buy_opens_exactly_when_every_gate_holds(self, values):
         directive = _decide(values)
         assert (directive.kind == 'open') == _every_gate_holds(values), (values, directive)
