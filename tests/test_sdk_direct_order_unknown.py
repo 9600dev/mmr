@@ -1925,68 +1925,169 @@ def test_the_exception_an_answer_of_the_order_entry_carries_is_the_class_that_wa
     assert again.error == os.strerror(errno.EAGAIN)
 
 
+def _given(name: str, within: ast.AST) -> list:
+    """What the statements under ``within`` give the variable ``name``, as source and
+    in the order they are written: the value of each plain assignment - for a
+    conditional expression each thing it can come to (``a if x else b`` gives a,
+    then b). Whatever else binds the name - an unpacking, an assignment
+    expression, an augmented assignment, a loop, a ``with`` - is in the list as
+    ``<bound otherwise, line N>``: nothing that gives the name a value is left
+    out of what a test reads. (What a statement does to an object a name
+    already has - an attribute set on it - is not in the list: that is for a
+    walk to see.)"""
+    def comes_to(value):
+        if isinstance(value, ast.IfExp):
+            return comes_to(value.body) + comes_to(value.orelse)
+        return [ast.unparse(value)]
+
+    given, plain = [], set()
+    for node in ast.walk(within):
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == name):
+            plain.add(node.targets[0])
+            given.append((node.lineno, comes_to(node.value)))
+    for node in ast.walk(within):
+        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Store) and node not in plain:
+            given.append((node.lineno, [f'<bound otherwise, line {node.lineno}>']))
+    return [value for _, values in sorted(given) for value in values]
+
+
+def _returned(within: ast.AST) -> list:
+    """What the ``return`` statements under ``within`` return, as source, in the
+    order they are written."""
+    returns = sorted((node.lineno, '' if node.value is None else ast.unparse(node.value))
+                     for node in ast.walk(within) if isinstance(node, ast.Return))
+    return [value for _, value in returns]
+
+
 def test_what_the_placement_hands_the_order_entry_when_the_link_broke_is_the_services_own(tmp_path):
     """``the_link_broke_under_the_order`` and ``the_services_own_exception`` are the
-    service's. Asked of the service itself - its own Trader, intent journal and
-    placement chokepoint, run as they are over a broker link that raises under
-    the order (tests/staged_broker.py): a placement whose intent failed is
-    handed on as a RuntimeError of the verdict on the intent - the one the
-    harness makes for that intent, word for word - and an intent the caller
-    did not name is named ``<operation>:<32 hex digits>``, as its source says.
-    Read from its source: the executioner makes its own exception for a failed
-    placement with ``trader_exception``, which - called as it is - makes one
-    of the same class, with arguments of the same kinds in the same places.
+    service's: read from its source, and asked of the service itself.
+
+    READ. In ``Trader.place_order_simple`` ONE statement makes what a placement
+    whose intent failed is handed on as, ``failure = rx.throw(RuntimeError(error))``,
+    and that is what the function returns for it. ``error`` is
+    ``str(result.error)`` - the verdict on the intent, ``result`` being what the
+    intent wrapper answered and nothing else - and the one other statement that
+    gives ``error`` a value puts a sentence after the verdict for a close that
+    had cancelled working exits. An intent the caller did not name is named
+    ``<operation>:<32 hex digits>``. And the executioner makes its own exception
+    for a failed placement with ``trader_exception``, which - called as it is -
+    makes one of the same class, with arguments of the same kinds in the same
+    places.
+
+    ASKED. The service's own Trader, intent journal, placement chokepoint and
+    order entry, run as they are over a broker link that raises under the order
+    (tests/staged_broker.py), for the orders the tables of this file walk: each
+    of the three errnos a retry is keyed on, under a BUY that covers a short and
+    under a SELL that closes a long, at market and at a limit, for an intent the
+    service names (a `close` names none) and for one the caller names (`buy` /
+    `sell` do). Each is handed on as a RuntimeError of the verdict on the intent
+    - the one the harness makes for that intent, word for word.
 
     The exception is not all the order entry is handed. The observable that
     throws it carries what the service states about the intent: its id - also
     where the caller named none - whether nothing was sent (not here: an order
     was reserved and may be at the broker) and the working exits left to
-    account for (none). So the real order entry answers this placement as
-    ``as_the_order_entry_answers`` says once it is told the intent; with the
-    '' it has for an order that named none it is the answer to a placement
-    that hands on the exception and nothing else, as the stand-in above does.
+    account for: none. None also where the close HAD cancelled the operator's
+    working stop to make room for itself: the stop is accounted for in the
+    words, which are then the verdict and, after it, the service's one sentence
+    for the exits a failed placement cancelled - more than 200 characters,
+    handed on whole. So the real order entry answers each of these placements
+    as ``as_the_order_entry_answers`` says once it is told the intent (and, for
+    the last, the sentence); with the '' it has for an order that named none it
+    is the answer to a placement that hands on the exception and nothing else,
+    as the stand-in above does.
 
-    (The first of these was read from the source - ``return
-    rx.throw(RuntimeError(result.error))`` - until fix unit U19 (BUG-30)
-    rewrote that statement; what the observable carries is U19's. Since then a
-    close that had cancelled working exits to make room is handed on with one
-    sentence that names them after the verdict:
-    tests/test_direct_close_accounting.py. The close here cancelled none.)"""
-    from staged_broker import audit, staged_stack
+    What each of the two holds that the other does not. The statements, as
+    read, hold the handover for EVERY failed intent - any errno, instrument and
+    size, any verdict, a sentence of any length. The walk holds it for
+    twenty-five orders, and a class or words that depend on something those do
+    not differ in pass it. The walk holds what the statements do not say: that
+    they are what runs when the link breaks under a real order, what the
+    observable carries beside the exception, and what the order entry makes of
+    both.
+
+    (Until fix unit U19 (BUG-30) the handover was ONE statement, ``return
+    rx.throw(RuntimeError(result.error))``, and this test read that. What the
+    observable carries, and the sentence about cancelled exits in the
+    exception's words, are U19's; the sentence's wording, and when it calls the
+    outcome unknown, are held by tests/test_direct_close_accounting.py.)"""
+    from staged_broker import audit, names_order, staged_stack
     from trader.common.exceptions import TraderException, trader_exception
     from trader.trading import executioner
     from trader.trading.trading_runtime import Trader
 
-    async def the_link_breaks_under_the_shorts_close(name):
-        """Through the real order entry: what the real placement handed it, and its answer."""
-        stack = staged_stack(tmp_path, held=-340)
-        placement, handed_on = stack.trader.place_order_simple, []
+    as_written = ast.parse(textwrap.dedent(inspect.getsource(Trader.place_order_simple)))
+    assert _given('failure', as_written) == ['rx.throw(RuntimeError(error))']
+    words = _given('error', as_written)                  # the second puts the sentence after it: walked below
+    assert words[0] == 'str(result.error)' and len(words) == 2
+    assert [answer.partition('(')[0] for answer in _given('result', as_written)] == ['await self._run_order_intent']
+    # ... and it returns: the placement's own observable (no journal, no intent named), that, and a placed order's.
+    assert _returned(as_written)[1:] == ['failure', 'observable'] and len(_returned(as_written)) == 3
+
+    async def the_link_breaks(name, side, limit, named, directory, a_stop_is_working=False):
+        """Through the real order entry, an order for the 340 that are held - short for a
+        BUY, long for a SELL - while the broker link raises ``name`` under it: the
+        observable the real placement handed the order entry, what that throws, and
+        the order entry's answer as the real client reads it. And, where the
+        operator's stop was working on the position, the sentence the service has
+        for a failed placement that cancelled it - asked of it, for that order."""
+        directory.mkdir()
+        stack = staged_stack(directory, held=-340 if side == 'BUY' else 340)
+        placement, handed_on, about_the_stop = stack.trader.place_order_simple, [], None
 
         async def watched(**order):
             handed_on.append(await placement(**order))
             return handed_on[-1]
 
         stack.trader.place_order_simple = watched
-        stack.broker.lose_receipt(lambda sent: True, error=the_os_error(name))
         try:
-            answer = await stack.api.place_order_simple(audit(), 'BUY', equity_amount=None, quantity=340.0,
-                                                        limit_price=None, market_order=True)
+            if a_stop_is_working:
+                stop = await stack.api.place_standalone_order(audit(), side, 340, 'STP',
+                                                              aux_price=10.5 if side == 'BUY' else 9.5)
+                assert stop.is_success(), stop.error
+                about_the_stop = await stack.trader._account_for_displaced(
+                    [(audit(), stop.obj.order, 340.0)], 'AUDIT', restore=False)
+                assert names_order(about_the_stop, stop.obj.order.orderId)
+            stack.broker.lose_receipt(lambda sent: True, error=the_os_error(name))
+            answer = await stack.api.place_order_simple(audit(), side, equity_amount=None, quantity=340.0,
+                                                        limit_price=limit, market_order=limit is None,
+                                                        client_intent_id=named)
         finally:
             stack.close()
         (observable,) = handed_on
-        return observable, answer
+        thrown: list = []
+        observable.subscribe(on_error=thrown.append)
+        (raised,) = thrown
+        read = Replied('the real order entry, over the real placement', answer).of('place_order_simple')
+        return observable, raised, read, about_the_stop
 
-    observable, answer = asyncio.run(the_link_breaks_under_the_shorts_close('ECONNRESET'))
-    thrown: list = []
-    observable.subscribe(on_error=thrown.append)
-    (raised,) = thrown
+    orders = [(name, side, limit, named)
+              for name in ('EPIPE', 'ECONNRESET', 'EAGAIN')
+              for side in ('BUY', 'SELL')                # to cover the short; to close the long
+              for limit in (None, 10.0)                  # at market; at a limit
+              for named in ('', 'direct:5f0c9a1e77d24c1b9b0c6f3f2a8e4d10')]      # as `close` sends it; as buy / sell
+    for number, order in enumerate(orders):
+        observable, raised, read, _ = asyncio.run(the_link_breaks(*order, tmp_path / str(number)))
+        name, _, _, named = order
+        intent = observable.client_intent_id
+        assert intent == named or (not named and re.fullmatch(r'simple:[0-9a-f]{32}', intent)), order
+        for_that_intent = the_link_broke_under_the_order(OS_SAYS[name], intent=intent)
+        assert type(raised) is type(for_that_intent) is RuntimeError and raised.args == for_that_intent.args, order
+        assert (observable.not_submitted, observable.displaced) == (False, []), order
+        assert _as_it_reads(read) == _as_it_reads(as_the_order_entry_answers(for_that_intent, intent=intent)), order
+
+    # The short's close again, when it had cancelled the operator's working stop to make room for itself.
+    observable, raised, read, about_the_stop = asyncio.run(
+        the_link_breaks('ECONNRESET', 'BUY', None, '', tmp_path / 'stopped', a_stop_is_working=True))
     intent = observable.client_intent_id
-    assert re.fullmatch(r'simple:[0-9a-f]{32}', intent)
     for_that_intent = the_link_broke_under_the_order(OS_SAYS['ECONNRESET'], intent=intent)
-    assert type(raised) is type(for_that_intent) is RuntimeError and raised.args == for_that_intent.args
+    assert type(raised) is RuntimeError and raised.args == (f'{for_that_intent}.{about_the_stop}',)
+    assert len(str(raised)) > 200 and re.fullmatch(r'simple:[0-9a-f]{32}', intent)
     assert (observable.not_submitted, observable.displaced) == (False, [])
-    read = Replied('the real order entry, over the real placement', answer).of('place_order_simple')
-    assert _as_it_reads(read) == _as_it_reads(as_the_order_entry_answers(for_that_intent, intent=intent))
+    assert _as_it_reads(read) == _as_it_reads(as_the_order_entry_answers(raised, intent=intent))
+
     assert "intent_id = f'{operation}:{uuid.uuid4().hex}'" in inspect.getsource(Trader._run_order_intent)
     handed = the_link_broke_under_the_order(OS_SAYS['ECONNRESET'])
     assert type(handed) is RuntimeError and re.fullmatch(
@@ -2017,19 +2118,43 @@ def test_the_verdicts_on_an_intent_that_ended_in_an_exception_are_the_three_the_
     where it had reserved none), and what the operating system says by itself
     is not (REJECTED, with no order reserved).
 
-    And each of the three is what the service hands its order entry, class and
-    words, for an intent it names itself: its own direct path and intent
-    wrapper, run as they are over its real journal. What stands in is the
-    placement inside them, which ends in that exception with that much
-    reserved - by the real reservation.
+    READ, in the arm of ``Trader._run_order_intent`` where an intent that ended in
+    an exception is answered. ONE statement makes the answer, ``failure =
+    SuccessFail.fail(error=f'{status}: intent {intent_id}: {ex}')``, and the
+    arm returns it. Every statement of the arm that gives ``status`` a value
+    gives it one of the three - the expression of that rule, and UNKNOWN again
+    where the journal could not be told how the intent ended: no fourth. And
+    the intent and what was raised are in the answer as the arm was handed
+    them: nothing there gives either name another value.
 
-    (The words were read from the source - ``return
-    SuccessFail.fail(error=f'{status}: intent {intent_id}: {ex}')`` - until
-    fix unit U19 (BUG-30) and its narrowing rewrote that statement. They are
-    what they were. The answer of the wrapper now also carries the intent's id
-    and, where the journal it read is the one in force and filed the intent
-    REJECTED - on the direct path RETRYABLE as well - the statement that
-    nothing was sent: tests/test_intent_exception_arm_statement.py.)"""
+    ASKED. Each of the three is what the service hands its order entry, class
+    and words: its own direct path and intent wrapper, run as they are over
+    its real journal, for each of the three errnos a retry is keyed on, for an
+    intent the service names and for one the caller names. What stands in is
+    the placement inside them, which ends in that exception with that much
+    reserved - by the real reservation. And no fourth there either, whatever
+    else the placement ends in: put off (the service's ``DEFERRED:`` sentence)
+    with an order reserved or with none, or in the operating system's error
+    with one reserved, the verdict is one of the three.
+
+    What each of the two holds that the other does not. The statements, as
+    read, hold the answer for EVERY intent that ended in an exception: on
+    every path the wrapper is run under (an approval, a protective placement
+    and a resize end in the same arm), whatever was raised, whoever named the
+    intent, and where the journal fails under it. The walk is of the direct
+    path over a journal that works, and a verdict renamed, or a fourth one,
+    for anything it does not walk passes it. The walk holds what the
+    statements do not say: that they are what makes the three rows of
+    THE_LINK_BROKE, class and words, as the order entry is handed them.
+
+    (Until fix unit U19 (BUG-30) and its narrowing the arm answered in one
+    statement, ``return SuccessFail.fail(error=f'{status}: intent {intent_id}:
+    {ex}')``, and this test read that. The words are what they were. The answer
+    now also carries the intent's id and, where the journal the arm read is the
+    one in force and filed the intent REJECTED - on the direct path RETRYABLE
+    as well - the statement that nothing was sent:
+    tests/test_intent_exception_arm_statement.py, which walks every path and a
+    journal that fails.)"""
     from staged_broker import audit, staged_stack
     from trader.common.ib_compat import new_market_order
     from trader.objects import Action
@@ -2037,6 +2162,12 @@ def test_the_verdicts_on_an_intent_that_ended_in_an_exception_are_the_three_the_
     source = inspect.getsource(trading_runtime.Trader._run_order_intent)
     assert re.search(r"status = \('UNKNOWN' if reserved and reserved\['orders'\] else\s+"
                      r"'RETRYABLE' if _is_transient_refusal\(ex\) else 'REJECTED'\)", source)
+    (arm,) = [handler for node in ast.walk(ast.parse(textwrap.dedent(source))) if isinstance(node, ast.Try)
+              for handler in node.handlers if '_is_transient_refusal' in ast.unparse(handler)]
+    assert _given('failure', arm) == ["SuccessFail.fail(error=f'{status}: intent {intent_id}: {ex}')"]
+    assert _returned(arm) == ['failure']
+    assert _given('status', arm) == ["'UNKNOWN'", "'RETRYABLE'", "'REJECTED'", "'UNKNOWN'"]
+    assert _given('intent_id', arm) == _given('ex', arm) == []          # as the arm was handed them
     for name in OS_SAYS:
         assert trading_runtime._is_transient_refusal(RuntimeError(a_receipt_that_never_came(OS_SAYS[name])))
         assert not trading_runtime._is_transient_refusal(the_os_error(name))
@@ -2050,40 +2181,60 @@ def test_the_verdicts_on_an_intent_that_ended_in_an_exception_are_the_three_the_
                         said['its verdict that the intent was rejected'])
     assert len(said) == 3
 
-    # What the placement ends in, and whether the intent has reserved a broker order by then.
-    a_receipt_never_came = RuntimeError(a_receipt_that_never_came(OS_SAYS['ECONNRESET']))
-    ends_in = {"the service's verdict on the intent": (a_receipt_never_came, True),
-               'its verdict that the intent can be tried again': (a_receipt_never_came, False),
-               'its verdict that the intent was rejected': (the_os_error('ECONNRESET'), False)}
+    # What the placement ends in, and whether the intent has reserved a broker order by then: for the
+    # three rows of the table ...
+    def the_three(name):
+        a_receipt_never_came = RuntimeError(a_receipt_that_never_came(OS_SAYS[name]))
+        return {"the service's verdict on the intent": (a_receipt_never_came, True),
+                'its verdict that the intent can be tried again': (a_receipt_never_came, False),
+                'its verdict that the intent was rejected': (the_os_error(name), False)}
+
+    # ... and for what else it can end in, with the verdict the rule gives it: one of the three.
+    def and_no_fourth(name):
+        put_off = RuntimeError(broker_state_unavailable(OS_SAYS[name]))
+        return {'put off, with an order reserved': (put_off, True, 'UNKNOWN'),
+                'put off, with none reserved': (put_off, False, 'RETRYABLE'),
+                "the operating system's error, with an order reserved": (the_os_error(name), True, 'UNKNOWN')}
+
+    names, named_by = ('ECONNRESET', 'EPIPE', 'EAGAIN'), ('the service', 'the caller')
 
     async def as_the_real_placement_hands_each_on():
         stack, handed_on = staged_stack(tmp_path, held=-340), {}
         try:
-            for what, (raised, an_order_is_reserved) in ends_in.items():
-                async def ends(contract, action, equity_amount, quantity, *as_asked, **options):
-                    if an_order_is_reserved:             # the real reservation, as the chokepoint makes it
-                        order = new_market_order(str(action), quantity, account=stack.trader.ib_account,
-                                                 transmit=True, tif='DAY')
-                        await stack.trader.reserve_broker_order(order, is_exit=True, contract=contract)
-                    raise raised
+            for name in names:
+                for what, (raised, an_order_is_reserved, *_) in {**the_three(name), **and_no_fourth(name)}.items():
+                    for who in named_by:                 # the caller's: as buy / sell name theirs, new each time
+                        named = f'direct:{len(handed_on):032x}' if who == 'the caller' else ''
 
-                stack.trader._place_order_simple = ends
-                observable = await stack.trader.place_order_simple(
-                    contract=audit(), action=Action.BUY, equity_amount=None, quantity=340.0, limit_price=None,
-                    market_order=True, stop_loss_percentage=0.0)
-                thrown: list = []
-                observable.subscribe(on_error=thrown.append)
-                (handed_on[what],) = thrown
+                        async def ends(contract, action, equity_amount, quantity, *as_asked, **options):
+                            if an_order_is_reserved:     # the real reservation, as the chokepoint makes it
+                                order = new_market_order(str(action), quantity, account=stack.trader.ib_account,
+                                                         transmit=True, tif='DAY')
+                                await stack.trader.reserve_broker_order(order, is_exit=True, contract=contract)
+                            raise raised
+
+                        stack.trader._place_order_simple = ends
+                        observable = await stack.trader.place_order_simple(
+                            contract=audit(), action=Action.BUY, equity_amount=None, quantity=340.0,
+                            limit_price=None, market_order=True, stop_loss_percentage=0.0, client_intent_id=named)
+                        thrown: list = []
+                        observable.subscribe(on_error=thrown.append)
+                        (handed,) = thrown
+                        intent = observable.client_intent_id
+                        assert intent == named or (not named and re.fullmatch(r'simple:[0-9a-f]{32}', intent))
+                        handed_on[name, what, who] = (type(handed), str(handed).replace(intent, '<the intent>'))
         finally:
             stack.close()
         return handed_on
 
-    def whatever_the_intent(words):                      # the service names it: 32 hex digits, new each time
-        return re.sub(r'simple:[0-9a-f]{32}', 'simple:<32 hex digits>', words)
+    def whatever_the_intent(row):                        # the table names one intent of the service's own
+        return type(row), re.sub(r'simple:[0-9a-f]{32}', '<the intent>', str(row))
 
-    handed_on = asyncio.run(as_the_real_placement_hands_each_on())
-    assert {what: (type(raised), whatever_the_intent(str(raised))) for what, raised in handed_on.items()} == {
-        what: (type(THE_LINK_BROKE[what]('ECONNRESET')), whatever_the_intent(words)) for what, words in said.items()}
+    assert asyncio.run(as_the_real_placement_hands_each_on()) == {
+        **{(name, what, who): whatever_the_intent(THE_LINK_BROKE[what](name))
+           for name in names for what in the_three(name) for who in named_by},
+        **{(name, what, who): (RuntimeError, the_answer_to_an_intent(str(raised), verdict, '<the intent>'))
+           for name in names for what, (raised, _, verdict) in and_no_fourth(name).items() for who in named_by}}
 
 
 def test_words_that_answer_say_what_their_test_decides_whatever_they_are_made_of():
