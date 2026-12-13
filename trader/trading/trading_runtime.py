@@ -5755,12 +5755,22 @@ class Trader():
         REPORT-ONLY: fetches IB open orders, executions and positions, compares
         them to the proposal store and current positions, and returns a
         divergence report. Places/cancels nothing and mutates no proposal status.
+
+        Six reads feed the report. One that FAILS does not take the report
+        down - the others still say what they can - but it is not an empty
+        answer either: it is named in ``unreadable`` (input -> why), its input
+        is handed over empty (a half-built list is not a read), and
+        ``reconcile`` then says ``incomplete`` and draws no conclusion from
+        what is absent there. The positions count as read whenever
+        ``get_positions`` answered, whatever it answered from.
         """
         from trader.trading.reconciliation import reconcile
         from trader.data.proposal_store import ProposalStore
 
         def _action(o):
             return str(getattr(o, 'action', '') or '')
+
+        unreadable: Dict[str, str] = {}
 
         # Open orders — reqAllOpenOrders returns Trade objects (order+contract+status).
         open_orders = []
@@ -5779,6 +5789,8 @@ class Trader():
                 })
         except Exception as ex:
             logging.warning('reconcile: get_open_orders failed: %s', ex)
+            unreadable['open_orders'] = _named(ex)
+            open_orders = []
 
         executions = []
         try:
@@ -5795,6 +5807,8 @@ class Trader():
                 })
         except Exception as ex:
             logging.warning('reconcile: get_executions failed: %s', ex)
+            unreadable['executions'] = _named(ex)
+            executions = []
 
         positions = []
         try:
@@ -5807,6 +5821,8 @@ class Trader():
                 })
         except Exception as ex:
             logging.warning('reconcile: get_positions failed: %s', ex)
+            unreadable['positions'] = _named(ex)
+            positions = []
 
         proposals = []
         try:
@@ -5815,6 +5831,8 @@ class Trader():
                          + store.query(status='APPROVED', limit=100))
         except Exception as ex:
             logging.warning('reconcile: proposal query failed: %s', ex)
+            unreadable['proposals'] = _named(ex)
+            proposals = []
 
         # Rebalance-sleeve members hold without stops by design.
         sleeve_symbols: set = set()
@@ -5826,6 +5844,8 @@ class Trader():
                     sleeve_symbols.update(groups.get_members(g.name))
         except Exception as ex:
             logging.warning('reconcile: position-group query failed: %s', ex)
+            unreadable['position_groups'] = _named(ex)
+            sleeve_symbols = set()
 
         known_outcomes: dict = {}
         try:
@@ -5844,10 +5864,12 @@ class Trader():
                         mine, p.order_ids, qty, action=p.action)['outcome']
         except Exception as ex:
             logging.warning('reconcile: order-journal outcome lookup failed: %s', ex)
+            unreadable['order_journal'] = _named(ex)
+            known_outcomes = {}
 
         report = reconcile(proposals, open_orders, executions, positions,
                            unprotected_by_design=sleeve_symbols,
-                           known_outcomes=known_outcomes)
+                           known_outcomes=known_outcomes, unreadable=unreadable)
         for f in report.findings:
             if f.severity == 'info':
                 # Expected states (sleeve members without stops, journal-known

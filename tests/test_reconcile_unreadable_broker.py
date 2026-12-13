@@ -11,9 +11,11 @@ Here the reads go through the production stack to the scripted gateway
 short position with and without its buy-to-cover stop, and a second account
 of the same login holding and working the same instrument.
 
-BUG-47 is pinned at the end: a read that FAILED is turned into "the broker has
-nothing", and the report then says of an order that is working, or filled,
-"no matching IB order/fill found - safe to re-evaluate".
+BUG-47 is held at the end: a read that FAILED was turned into "the broker has
+nothing", and the report then said of an order that is working, or filled,
+"no matching IB order/fill found - safe to re-evaluate". Repaired 2026-12-14
+(the report names the read and says the proposal is not verified); what the
+repaired report says, read by read, is tests/test_reconcile_failed_reads.py.
 """
 import asyncio
 from unittest.mock import AsyncMock
@@ -202,12 +204,13 @@ UNREADABLE = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-47: a failed get_open_orders() / get_executions() becomes an empty list, so reconcile_with_broker '
-    'reports "no matching IB order/fill found - safe to re-evaluate" for an order it could not look for'))
 @pytest.mark.parametrize('case', list(UNREADABLE))
 async def test_a_broker_that_could_not_be_read_is_not_reported_as_a_broker_with_nothing(tmp_path, case):
-    """The read that would show the proposal's order - working, filled, or
+    """BUG-47: a failed get_open_orders() / get_executions() became an empty
+    list, and reconcile_with_broker reported "no matching IB order/fill found
+    - safe to re-evaluate" for an order it could not look for.
+
+    The read that would show the proposal's order - working, filled, or
     absent - fails. The report may say it does not know; it may not tell the
     operator - or a loop - that the proposal can be approved again. (With the
     reads working the first two cases are critical findings and the third is
@@ -223,9 +226,8 @@ async def test_a_broker_that_could_not_be_read_is_not_reported_as_a_broker_with_
         report = await stack.trader.reconcile_with_broker()
         # Nothing here says what a correct report looks like - one finding for
         # the proposal, a single "broker unreadable" marker and no finding, or
-        # something else: only what it may not say. (Today it has exactly one
-        # finding for the proposal, the one refused below. Were there none,
-        # this test would pass and its strict marker would say so.)
+        # something else: only what it may not say. (Before the repair it had
+        # exactly one finding for the proposal, the one refused below.)
         for finding in findings(report, proposal_id):
             assert finding['kind'] != 'approved_no_broker_record'
             assert 'safe to re-evaluate' not in finding['detail']
