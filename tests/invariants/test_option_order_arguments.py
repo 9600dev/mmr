@@ -113,6 +113,20 @@ tests/test_option_reply_envelope.py).
      nothing is ordered (xfail: BUG-72 - the answer is never compared with
      the request, and the contract sent claims a multiplier of 100 whatever
      IB said).
+  6. When the option could not be resolved - IB answers with NO contract
+     (it knows no such option), or the question itself fails (the
+     resolution call raises) - nothing is ordered, and the caller is told
+     THAT, as the error it is: a ValueError whose text is the refusal that
+     names the option as the caller named it, or the very error the
+     question raised - its type and its words, and no others. It is not
+     turned into an ANSWER. Nothing was handed over, so there is no
+     server's answer to tell; and "UNKNOWN: ...; reconcile before
+     retrying" - the order may be at the broker - sends the operator after
+     an order that never left, while the position stays as it is. That
+     holds whatever the question raised, a timeout included: it is the
+     outcome of a question that is unknown then, not of an order. (The fix
+     of BUG-73 puts the order call inside a `try` whose handler answers
+     UNKNOWN. The question is not part of the order call.)
 
 The server is a recording stand-in for the two RPCs involved; the SDK is the
 real one. Recorded calls are read by the SERVER's parameter names, so the
@@ -915,3 +929,153 @@ def test_an_answer_that_is_not_the_option_asked_for_is_not_ordered(method, other
     except ValueError:
         pass
     assert desk.orders == []
+
+
+# --------------------------------------------------------------------------
+# Statement 6: an option that could not be resolved
+# --------------------------------------------------------------------------
+#
+# The reproduced case: with `buy_option` / `sell_option` rewritten as the
+# typed path is (an intent id, the order call inside a `try`, an UNKNOWN
+# answer in the handler) and the resolution of the contract INSIDE that
+# `try`, an order for an option IB does not know was answered
+# 'UNKNOWN: option order intent direct:...: Could not resolve option
+# contract: AAPL 2026-03-20 250.0 C; reconcile before retrying' - and every
+# statement of this file held: the only test of an unresolved option calls
+# the resolution by itself (tests/test_option_contract_request.py).
+
+def _no_such_option(symbol, expiry, strike, right):
+    """The refusal of an order for an option IB does not know, whole: it
+    names the option as the caller named it and says nothing else."""
+    return f'Could not resolve option contract: {symbol} {expiry} {strike} {right}'
+
+
+class _NoAnswerToTheQuestion(OptionDesk):
+    """A server that is asked which option this is and does not answer: the
+    resolution call raises, as an RPC that timed out or lost its link does."""
+
+    def __init__(self, error):
+        super().__init__([])
+        self.error = error
+
+    def resolve_contract(self, contract):
+        super().resolve_contract(contract)
+        raise self.error
+
+
+def _an_unresolved_option_is_told_as_that(method, desk, expected, quantity, price, symbol, expiry, strike, right):
+    """One order for an option that could not be resolved over ``desk``.
+    ``expected`` is the error its caller has to see: (type, text)."""
+    limit, market = price
+    told = seen = None
+    try:
+        told = getattr(sdk_over(desk), method)(symbol, expiry, strike, right, quantity,
+                                               limit_price=limit, market=market)
+    except Exception as raised:
+        seen = raised
+    order = (f'{SIDES[method]} {quantity} {symbol} {expiry} {strike}{right} '
+             + ('at market' if market else f'at {limit}'))
+    assert len(desk.asked) == 1, (
+        f'{order}: IB is asked once which option this is, and was asked {len(desk.asked)} times')
+    question = desk.asked[0]
+    assert (question.symbol, question.lastTradeDateOrContractMonth, question.strike, question.right) == (
+        symbol, expiry.replace('-', ''), strike, right.upper()), f'{order}: IB was asked about another option'
+    assert desk.orders == [], f'{order}: the option could not be resolved and an order was handed over all the same'
+    assert told is None, (
+        f'{order}: the option could not be resolved, nothing was handed over, and the caller is given an ANSWER '
+        f'- told the order was {"placed" if told.is_success() else "not placed"}, in the words {told.error!r} - '
+        f'where there was no order to answer for')
+    assert seen is not None and (type(seen), str(seen)) == expected, (
+        f'{order}: the option could not be resolved - {expected[0].__name__}: {expected[1]!r} - and the caller '
+        f'sees {seen!r}')
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@pytest.mark.parametrize('order', [
+    dict(quantity=7, price=(1.15, False), symbol='SPY', expiry='2026-06-19', strike=520.5, right='P'),
+    dict(quantity=500, price=(None, True), symbol='BRK B', expiry='2027-01-15', strike=7.5, right='c'),
+], ids=['seven puts at 1.15', 'five hundred calls on a class share at market'])
+def test_an_order_for_an_option_ib_does_not_know_is_refused_by_name_and_not_answered(order, method):
+    """HARM. UNKNOWN means "the order may be at the broker: reconcile before
+    you retry". Told that of an order that was never handed over, the
+    operator goes looking for an order that does not exist - and the hedge
+    it was meant to buy, or the position it was meant to close, is not on
+    meanwhile."""
+    refusal = _no_such_option(order['symbol'], order['expiry'], order['strike'], order['right'])
+    _an_unresolved_option_is_told_as_that(method, OptionDesk([]), (ValueError, refusal), **order)
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@_SETTINGS
+@given(quantity=_quantities, price=_prices, symbol=_symbols, expiry=_expiries, strike=_strikes, right=_rights)
+def test_whichever_option_ib_does_not_know_its_caller_sees_the_refusal_that_names_it(
+        method, quantity, price, symbol, expiry, strike, right):
+    """For any option, size and price instruction: a ValueError whose text is
+    the refusal naming that option, one question put to IB, no order - and
+    no answer in its place."""
+    refusal = _no_such_option(symbol, expiry.isoformat(), strike, right)
+    _an_unresolved_option_is_told_as_that(method, OptionDesk([]), (ValueError, refusal), quantity, price, symbol,
+                                          expiry.isoformat(), strike, right)
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+def test_an_option_ib_does_not_know_is_refused_by_name_for_every_right_price_instruction_and_underlying(method):
+    """Not left to the draw: every right as a caller can give it, at market
+    and at two limits, on three underlyings. An SDK that answers UNKNOWN for
+    a put at market only, or for a right given in lower case, is met by
+    neither of the two named orders above."""
+    for n, (right, price, (symbol, _, _)) in enumerate(
+            itertools.product(_SWEPT_RIGHTS, _SWEPT_PRICES, _SWEPT_CONTRACTS)):
+        numbers = _numbers(n)
+        refusal = _no_such_option(symbol, numbers['expiry'], numbers['strike'], right)
+        _an_unresolved_option_is_told_as_that(method, OptionDesk([]), (ValueError, refusal), numbers['quantity'],
+                                              price, symbol, numbers['expiry'], numbers['strike'], right)
+
+
+# What the resolution call can raise: the RPC client's timeout (it words the
+# timeout of ANY call '...; outcome UNKNOWN' - of a question too), a link
+# with no route, a reply that cannot be decoded, and an error of the server's
+# handler - raised again under its own type when the client knows the type,
+# and as an RPCError when it does not.
+_QUESTION_NOT_ANSWERED = {
+    'timeout': lambda: TimeoutError('RPC resolve_contract timed out after 10.0s; outcome UNKNOWN'),
+    'no route': lambda: ConnectionError('RPC resolve_contract: no route before send deadline'),
+    'undecodable': lambda: RuntimeError('reply could not be decoded'),
+    'server error of a type the client does not know': lambda: RPCError(
+        'RPC error (TraderException): resolve_contract()', exc_type='TraderException'),
+    'server KeyError': lambda: KeyError('conId'),
+    'server ValueError': lambda: ValueError('Contract is missing its exchange'),
+    'socket error': lambda: OSError(57, 'Socket is not connected'),
+}
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@pytest.mark.parametrize('lost', sorted(_QUESTION_NOT_ANSWERED))
+def test_a_question_ib_does_not_answer_reaches_the_caller_as_that_error_whatever_was_ordered(lost, method):
+    """HARM. As above - and a timeout here is the same error an order call
+    that lost its reply raises. What differs is what was handed over: the
+    question was put and not answered, so there is no order anywhere, and
+    an answer of UNKNOWN is wrong for it whatever the question raised. Each
+    way of losing the answer, for every right as a caller can give it, at
+    market and at two limits, on three underlyings."""
+    for n, (right, price, (symbol, _, _)) in enumerate(
+            itertools.product(_SWEPT_RIGHTS, _SWEPT_PRICES, _SWEPT_CONTRACTS)):
+        error = _QUESTION_NOT_ANSWERED[lost]()
+        numbers = _numbers(n)
+        _an_unresolved_option_is_told_as_that(method, _NoAnswerToTheQuestion(error), (type(error), str(error)),
+                                              numbers['quantity'], price, symbol, numbers['expiry'],
+                                              numbers['strike'], right)
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@_SETTINGS
+@given(lost=st.sampled_from(sorted(_QUESTION_NOT_ANSWERED)), quantity=_quantities, price=_prices, symbol=_symbols,
+       expiry=_expiries, strike=_strikes, right=_rights)
+def test_whatever_the_question_raised_its_caller_sees_that_error_and_nothing_is_ordered(
+        method, lost, quantity, price, symbol, expiry, strike, right):
+    """For any option, size and price instruction, and every way of losing
+    the answer to the question: the error itself - its type and its words -
+    and no order."""
+    error = _QUESTION_NOT_ANSWERED[lost]()
+    _an_unresolved_option_is_told_as_that(method, _NoAnswerToTheQuestion(error), (type(error), str(error)),
+                                          quantity, price, symbol, expiry.isoformat(), strike, right)
