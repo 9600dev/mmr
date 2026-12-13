@@ -31,6 +31,7 @@ import pytest
 from command_harness import (AMD, AMD_CALL, AMD_CFD, BHP_ADR, BHP_ASX, LISTINGS, SHOP, Desk, Holding,
                              no_role_and_no_key, run_cli, sdk_over)
 from command_harness import TOYOTA
+from command_harness import names_the_number
 from trader.sdk import MMR
 
 BUG_33 = ('BUG-33: protect, buy and sell take the symbol-keyed contract cache (or the first matching '
@@ -153,6 +154,11 @@ class TestSdkClose:
         ('AMD', TOYOTA.con_id, 'a real listing that is not held'),
         ('SHOP', TOYOTA.con_id, 'the same, beside the short'),
         ('AMD', AMD_CALL.con_id, 'a real listing of the same NAME, the call on AMD, that is not held'),
+        # A conId with a minus sign. The sign of a SIZE is dropped (quantity=-40 asks for 40 shares); a conId's
+        # is not: -4391 is not AMD, and it is not "no conId" either.
+        ('AMD', -AMD.con_id, 'the conId of AMD itself with a minus sign'),
+        ('SHOP', -SHOP.con_id, 'the conId of SHOP with a minus sign, beside the short'),
+        ('SHOP', -1, 'a negative number that is no instrument'),
     ]
 
     @pytest.mark.parametrize('requested', [None, 5, -5], ids=['all of it', 'five', 'minus five'])
@@ -209,6 +215,148 @@ class TestSdkClose:
 
         closed = mmr.close_position('BHP', con_id=held.con_id)     # control: the listing that is held, by ITS conId
         assert closed.is_success() and rpc.only('place_order_simple').con_id == held.con_id
+
+    @pytest.mark.parametrize('requested', [None, 5, -5], ids=['all of it', 'five', 'minus five'])
+    @pytest.mark.parametrize('warm', [False, True], ids=['fresh-sdk', 'after-portfolio'])
+    @pytest.mark.parametrize('ticker', ['AMD', 'SHOP', 'BHP', 'NOSUCH', ''])
+    def test_conid_zero_is_a_conid_that_no_position_carries(self, ticker, warm, requested):
+        """0 is the one number that a test for truth - "was a conId given?" -
+        tells apart from every other. It is a conId no position carries, like
+        4392 in the test above: AMD is long 11 and SHOP short 40, and neither
+        is closed because 0 was passed beside its ticker. (Read as "no
+        conId", ``close_position('AMD', con_id=0)`` sold the 11 AMD and every
+        test passed: no test passed 0. Second round of the follow-up,
+        2026-12-14.)
+
+        What the refusal SAYS is not asserted here: it is "No position for
+        AMD", of a ticker that is open - NEW-WP-10-4 in the SDK, below."""
+        mmr, rpc = sdk_over(_book())
+        if warm:
+            mmr.portfolio()
+
+        refused = mmr.close_position(ticker, quantity=requested, con_id=0)
+
+        assert rpc.changes() == [], [(call.method, call.con_id, call.arguments.get('action')) for call in rpc.changes()]
+        assert not refused.is_success()
+
+    @pytest.mark.parametrize('warm', [False, True], ids=['fresh-sdk', 'after-portfolio'])
+    @pytest.mark.parametrize(('ticker', 'size'), [('AMD', 11.0), ('SHOP', -40.0)])
+    @pytest.mark.parametrize('con_id', [0, -AMD.con_id, AMD.con_id + 1],
+                             ids=['zero', 'the conId of AMD with a minus sign', 'one off the conId of AMD'])
+    def test_a_number_that_is_no_instrument_closes_nothing_when_the_caller_brings_the_size(
+            self, con_id, ticker, size, warm):
+        """The route the command line takes once it has found its row: the
+        size is handed over and the SDK reads no book. The contract is then
+        resolved by the conId, exactly, or not at all - also when the number
+        is 0. (An SDK that read ``con_id=0`` as "no conId" at the point where
+        it chooses the CONTRACT took the ticker's, and sold the 11 AMD.)"""
+        mmr, rpc = sdk_over(_book())
+        if warm:
+            mmr.portfolio()
+
+        refused = mmr.close_position(ticker, con_id=con_id, _pos_size=size)
+
+        assert rpc.changes() == [] and not refused.is_success()
+
+    # The conId of a row that is FLAT - a position closed earlier and still reported, at zero - passed beside
+    # the ticker of a position that is open, or beside none where the row's own ticker is also an open one's.
+    # In this book BHP on the ASX is long 300, AMD long 11, the BHP ADR long 20 and SHOP short 40.
+    FLAT_ROW_BESIDE_A_TICKER = [
+        (SHOP, 'AMD'),          # SHOP was closed earlier; AMD is long 11
+        (SHOP, 'SHOP'),         # beside its own ticker
+        (SHOP, 'NOSUCH'),
+        (SHOP, ''),
+        (AMD, 'SHOP'),          # AMD was closed earlier; SHOP is SHORT 40: taking the ticker's row would buy
+        (BHP_ASX, 'BHP'),       # the ASX listing was closed earlier; the ticker is right - and is the open ADR's
+        (BHP_ASX, ''),          # no ticker: the flat row's own is the ADR's as well
+        (BHP_ASX, 'AMD'),
+        (BHP_ADR, 'BHP'),       # the other way round: the ADR was closed earlier, the ASX listing is long 300
+        (BHP_ADR, 'SHOP'),
+    ]
+
+    @pytest.mark.parametrize('requested', [None, 5], ids=['all of it', 'five'])
+    @pytest.mark.parametrize('warm', [False, True], ids=['fresh-sdk', 'after-portfolio'])
+    @pytest.mark.parametrize('valued', [True, False], ids=['in the summary', 'in the positions read alone'])
+    @pytest.mark.parametrize('flat', [0.0, -0.0])
+    @pytest.mark.parametrize(('closed_earlier', 'ticker'), FLAT_ROW_BESIDE_A_TICKER)
+    def test_the_conid_of_a_flat_row_closes_nothing_whatever_ticker_is_passed_beside_it(
+            self, closed_earlier, ticker, flat, valued, warm, requested):
+        """The conId is the name, and what it names is no open position: the
+        row is there, at zero. The ticker passed beside it is not a second
+        name to try, and neither is the row's own ticker when another, open
+        position shares it. Until the second round of the follow-up every
+        conId "that no open position carries" was one that is not in the
+        book at all; with the open row of the ticker taken whenever the
+        conId's row was flat, ``close_position('AMD', con_id=<SHOP's>)``
+        sold the 11 AMD, ``close_position('BHP', con_id=<the flat
+        listing's>)`` closed the other listing, and every test passed.
+
+        Wherever the flat row is still reported: in the portfolio summary,
+        or - IB's last word on it - in the positions read alone, where the
+        SDK's own close does not look and the conId finds nothing at all.
+
+        Asked twice: an SDK is long-lived, and what it answers must not
+        depend on what it was asked before.
+
+        What the refusal SAYS is not asserted here: it is "Position for AMD
+        is zero", of a ticker that is long 11 - NEW-WP-10-4 in the SDK,
+        below."""
+        desk = _book()
+        closed = next(holding for holding in desk.holdings if holding.listing is closed_earlier)
+        closed.position, closed.in_summary = flat, valued
+        mmr, rpc = sdk_over(desk)
+        if warm:
+            mmr.portfolio()
+
+        for _ in range(2):
+            refused = mmr.close_position(ticker, quantity=requested, con_id=closed_earlier.con_id)
+
+            assert rpc.changes() == [], [(call.method, call.con_id, call.arguments.get('action'))
+                                         for call in rpc.changes()]
+            assert not refused.is_success()
+
+    @pytest.mark.parametrize(('closed_earlier', 'kwargs', 'expected'), [
+        (SHOP, dict(symbol='AMD'), (AMD.con_id, 'SELL', 11.0)),
+        (AMD, dict(symbol='SHOP'), (SHOP.con_id, 'BUY', 40.0)),
+        (BHP_ASX, dict(symbol='BHP', con_id=ADR), (ADR, 'SELL', 20.0)),
+        (BHP_ADR, dict(symbol='BHP', con_id=ASX, quantity=25), (ASX, 'SELL', 25)),
+    ], ids=['amd beside the flat shop', 'shop beside the flat amd', 'the adr beside the flat asx listing',
+            'the asx listing beside the flat adr'])
+    def test_control_the_positions_beside_a_flat_row_are_open(self, closed_earlier, kwargs, expected):
+        """The test above fails for the flat row, not because nothing was
+        there to close in its place: named for themselves, the positions
+        beside it are closed."""
+        desk = _book()
+        next(holding for holding in desk.holdings if holding.listing is closed_earlier).position = 0.0
+        mmr, rpc = sdk_over(desk)
+
+        assert mmr.close_position(**kwargs).is_success()
+
+        order = rpc.only('place_order_simple')
+        assert rpc.changes() == [order]
+        assert (order.con_id, order['action'], order['quantity']) == expected
+
+    @pytest.mark.parametrize('warm', [False, True], ids=['fresh-sdk', 'after-portfolio'])
+    @pytest.mark.parametrize('closed_earlier', [BHP_ASX, BHP_ADR], ids=['the asx listing is flat', 'the adr is flat'])
+    def test_today_a_flat_listing_still_makes_the_bare_ticker_two_listings(self, closed_earlier, warm):
+        """Why the control above names the open BHP listing by its conId.
+        ``close_position('BHP')`` finds two rows under the ticker - the flat
+        one and the open one - and is refused as two listings are: nothing
+        is sent, and both conIds are named. Recorded for the owner and
+        pinned as it stands (the command line does the same:
+        tests/test_cli_buy_sell_dispatch.py). Whether a ticker that names
+        ONE open position and one flat row should be closed is not decided
+        anywhere; the refusal is the side that sends nothing."""
+        desk = _book()
+        next(holding for holding in desk.holdings if holding.listing is closed_earlier).position = 0.0
+        mmr, rpc = sdk_over(desk)
+        if warm:
+            mmr.portfolio()
+
+        refused = mmr.close_position('BHP')
+
+        assert rpc.changes() == [] and not refused.is_success()
+        assert names_the_number(refused.error, ASX) and names_the_number(refused.error, ADR), refused.error
 
     def test_a_ticker_held_once_is_closed_by_name(self):
         """The refusal is about ambiguity, not about BHP's neighbours."""
