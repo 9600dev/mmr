@@ -24,6 +24,9 @@ oracle below is not imported from the implementation):
 
 The last section runs the rule where it matters, through ``MMR.approve``, a
 listing and the sweep.
+(The section after that one does the same for an SDK that was never told a
+TTL at all, and for an approval that is asked to "resume" a row nobody ever
+claimed.)
 
 This file is silent about HOW the module does it. The contracts the two
 functions carry, the exact wording of a refusal and the display helper
@@ -44,6 +47,7 @@ from approve_pipeline_fakes import (
 from trader.data.proposal_expiry import (
     DEFAULT_PROPOSAL_TTL_HOURS, is_expired, proposal_ttl, proposal_ttl_from_config,
 )
+from trader.sdk import MMR
 from trader.trading.proposal import ExecutionSpec
 
 DAY = dt.timedelta(hours=24)
@@ -442,3 +446,178 @@ def test_a_malformed_configured_ttl_stops_approval_before_anything_is_claimed(tm
         sdk.approve(proposal_id)
 
     assert sent(rpc) == [] and sdk._proposal_store().get(proposal_id).status == 'PENDING'
+
+
+# --------------------------------------------------------------------------
+# The rule nobody configured, and the flag that is not an exemption
+# --------------------------------------------------------------------------
+#
+# Every SDK above is TOLD its TTL. The harm named at the top of this file is
+# the opposite case - "a missing key read as anything but the default" - and
+# it is the ordinary one: ~/.config/mmr/trader.yaml is copied from the template
+# once and never updated, so an installation older than the setting runs
+# without the key. For it the documented default has to hold where it matters.
+
+# The ways an SDK can have been told nothing: no such key; the key left empty
+# (YAML reads `proposal_ttl_hours:` as None, an environment override as '');
+# and no configuration object at all.
+_NEVER_TOLD_A_TTL = {
+    'the configuration has no such key': {},
+    'the key is there with no value': {'proposal_ttl_hours': None},
+    'the key is an empty string': {'proposal_ttl_hours': ''},
+    'the SDK has no configuration at all': None,
+}
+
+
+def _an_sdk_that_was_never_told_a_ttl(path: str, rpc: RecordingRpc, how: str) -> MMR:
+    config = _NEVER_TOLD_A_TTL[how]
+    sdk = make_sdk(path, rpc, **(config or {}))
+    if config is None:
+        sdk._proposal_store()         # opened while there still is something that says where it is
+        del sdk._container
+        assert getattr(sdk, '_container', None) is None
+    else:
+        assert sdk._container.config().get('proposal_ttl_hours') in (None, '')
+    return sdk
+
+
+@pytest.mark.parametrize('via', ['approve', 'listing', 'sweep'])
+@pytest.mark.parametrize('how', list(_NEVER_TOLD_A_TTL))
+@settings(max_examples=12, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(instrument=st.sampled_from(CATALOGUE), side=st.sampled_from(['BUY', 'SELL']), size=_SIZES, writer=_WRITERS,
+       age_hours=st.one_of(st.floats(min_value=0.0, max_value=23.5), st.floats(min_value=24.5, max_value=2000.0)))
+# Either side of the default, half an hour away from it: 24 hours is the rule,
+# not "about a day" and not "some days".
+@example(instrument=BHP, side='BUY', size={'quantity': 40.0}, writer=None, age_hours=24.5)
+@example(instrument=BHP, side='BUY', size={'quantity': 40.0}, writer=None, age_hours=23.5)
+# The field incident's shape, and a strategy's amount: five weeks, thirty hours.
+@example(instrument=AAPL_CALL, side='SELL', size={'quantity': 2.0}, writer={'strategy': 'llm'}, age_hours=35 * 24.0)
+@example(instrument=BHP, side='BUY', size={'amount': 300_000.0}, writer=_STRATEGY_WRITTEN, age_hours=30.0)
+def test_an_installation_that_never_configured_a_ttl_has_the_24_hour_one(
+        how, via, instrument, side, size, writer, age_hours):
+    """For ALL the ways an SDK can have been told nothing about the TTL, ALL
+    kinds of proposal and ALL ages: the rule is the documented default of 24
+    hours. A PENDING proposal older than that places no order and ends
+    EXPIRED - whether approval meets it first, or a listing, or the sweep -
+    and a younger one is placed.
+
+    "No setting" read as "no rule" would switch the age rule off for every
+    installation whose trader.yaml predates it, with nobody having asked.
+    """
+    age = dt.timedelta(hours=age_hours)
+    stale = age > DAY
+    with scratch_duckdb() as path:
+        rpc = RecordingRpc()
+        sdk = _an_sdk_that_was_never_told_a_ttl(path, rpc, how)
+        proposal_id, _, _ = sdk.propose(instrument.symbol, side, metadata=dict(writer) if writer else None,
+                                        **size, **instrument.hints)
+        backdate(sdk._proposal_store(), proposal_id, age, fields=('created_at',))
+        if via == 'listing':
+            listed = sdk.proposals(status='PENDING')
+            on_offer = set(listed['id']) if len(listed) else set()
+            assert (proposal_id in on_offer) is (not stale), 'a listing offered a proposal that cannot be approved'
+        elif via == 'sweep':
+            swept = [row['id'] for row in sdk.expire_stale_proposals()['expired']]
+            assert swept == ([proposal_id] if stale else []), f'{how}: the sweep of a {age} old proposal'
+        if via != 'approve':
+            assert sdk._proposal_store().get(proposal_id).status == ('EXPIRED' if stale else 'PENDING'), via
+
+        reply = sdk.approve(proposal_id)
+
+        row = sdk._proposal_store().get(proposal_id)
+        if stale:
+            assert sent(rpc) == [] and rpc.trader.orders == [], (
+                f'{how}: a {age} old proposal was sent - with no TTL configured the rule is 24 hours, not none')
+            assert not reply.is_success()
+            assert row.status == 'EXPIRED' and row.order_ids == []
+        else:
+            assert reply.is_success(), f'{how}: a {age} old proposal was refused ({reply.error})'
+            assert len(sent(rpc)) == 1 and row.status == 'EXECUTED'
+
+
+@pytest.mark.parametrize('via', ['approve', 'listing', 'sweep'])
+def test_a_trader_yaml_older_than_the_setting_is_read_with_the_24_hour_rule(test_config_file, monkeypatch, via):
+    """The same through the real configuration loader: an SDK built from a
+    trader.yaml that has no ``proposal_ttl_hours`` line. A proposal thirty
+    hours old is expired and never sent; one twenty hours old, in the same
+    store, is placed."""
+    monkeypatch.delenv('TRADER_CONFIG', raising=False)        # it would replace the file named below
+    with open(test_config_file) as config:
+        assert 'proposal_ttl' not in config.read(), 'the scenario: the file predates the setting'
+    sdk = MMR(config_file=test_config_file)
+    assert 'proposal_ttl_hours' not in sdk._container.config()
+    rpc = RecordingRpc()
+    sdk._client = rpc
+    stale, _, _ = sdk.propose('BHP', 'BUY', quantity=40.0, **BHP.hints)
+    fresh, _, _ = sdk.propose('AAPL', 'SELL', quantity=2.0, **AAPL_CALL.hints)
+    store = sdk._proposal_store()
+    backdate(store, stale, dt.timedelta(hours=30), fields=('created_at',))
+    backdate(store, fresh, dt.timedelta(hours=20), fields=('created_at',))
+
+    if via == 'listing':
+        assert list(sdk.proposals(status='PENDING')['id']) == [fresh], 'a listing offers the fresh one only'
+    elif via == 'sweep':
+        assert [row['id'] for row in sdk.expire_stale_proposals()['expired']] == [stale], (
+            'the sweep expires the one that is thirty hours old')
+    refused, placed = sdk.approve(stale), sdk.approve(fresh)
+
+    assert [request['proposal_id'] for request in sent(rpc)] == [fresh], (
+        'with no proposal_ttl_hours in the file the rule is 24 hours: the proposal thirty hours old is not '
+        'sent, the one twenty hours old is')
+    assert not refused.is_success() and placed.is_success(), (refused.error, placed.error)
+    assert (store.get(stale).status, store.get(fresh).status) == ('EXPIRED', 'EXECUTED')
+
+
+@settings(max_examples=30, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(instrument=st.sampled_from(CATALOGUE), side=st.sampled_from(['BUY', 'SELL']), size=_SIZES,
+       writer=_WRITERS, order_type=st.sampled_from(['MARKET', 'LIMIT']),
+       ttl_hours=st.one_of(st.integers(1, 200), st.floats(min_value=0.5, max_value=200)),
+       age_fraction=st.one_of(st.floats(min_value=0.0, max_value=0.9), st.floats(min_value=1.1, max_value=30.0)),
+       resume=st.booleans())
+# A PENDING proposal three days old, approved with the resume flag.
+@example(instrument=BHP, side='BUY', size={'quantity': 40.0}, writer=None, order_type='MARKET',
+         ttl_hours=24, age_fraction=3.0, resume=True)
+@example(instrument=BHP, side='SELL', size={'amount': 300_000.0}, writer=_STRATEGY_WRITTEN, order_type='LIMIT',
+         ttl_hours=24, age_fraction=35.0, resume=True)
+@example(instrument=AAPL_CALL, side='BUY', size={'quantity': 2.0}, writer={'strategy': 'llm'},
+         order_type='LIMIT', ttl_hours=6, age_fraction=1.5, resume=True)
+# ... and the other way round: the flag does not get a fresh proposal refused.
+@example(instrument=BHP, side='SELL', size={'amount': 300_000.0}, writer=_STRATEGY_WRITTEN, order_type='LIMIT',
+         ttl_hours=24, age_fraction=0.5, resume=True)
+def test_asking_to_resume_exempts_no_proposal_that_was_never_claimed(
+        instrument, side, size, writer, order_type, ttl_hours, age_fraction, resume):
+    """For ALL proposals - as in the property above - ALL (ttl, age), and BOTH
+    ways of asking, ``approve(id)`` and ``approve(id, resume=True)``: a row
+    that is still PENDING is judged by its age. Past its TTL nothing is sent
+    and it ends EXPIRED; within it, the order is placed.
+
+    Only a claim somebody holds - an APPROVED row, which may already have an
+    order at the broker - is exempt from ageing out. The word "resume" on a
+    row nobody ever claimed is not a claim: it is a first approval, of a
+    proposal whose prices and sizing are as old as the proposal is.
+    """
+    ttl = dt.timedelta(hours=float(ttl_hours))
+    age = ttl * age_fraction
+    stale = age > ttl
+    assume(abs(age - ttl) > _MARGIN)
+    with scratch_duckdb() as path:
+        rpc = RecordingRpc()
+        sdk = make_sdk(path, rpc, proposal_ttl_hours=ttl_hours)
+        execution = ExecutionSpec(order_type=order_type, limit_price=104.5 if order_type == 'LIMIT' else None)
+        proposal_id, _, _ = sdk.propose(instrument.symbol, side, execution=execution,
+                                        metadata=dict(writer) if writer else None, **size, **instrument.hints)
+        backdate(sdk._proposal_store(), proposal_id, age, fields=('created_at',))
+        assert sdk._proposal_store().get(proposal_id).status == 'PENDING'
+
+        reply = sdk.approve(proposal_id, resume=resume)
+
+        row = sdk._proposal_store().get(proposal_id)
+        asked = 'approve(resume=True)' if resume else 'approve()'
+        if stale:
+            assert sent(rpc) == [] and rpc.trader.orders == [], (
+                f'{asked} sent a {age} old PENDING proposal against a TTL of {ttl}')
+            assert not reply.is_success()
+            assert row.status == 'EXPIRED' and row.order_ids == []
+        else:
+            assert reply.is_success(), f'{asked}: {reply.error}'
+            assert len(sent(rpc)) == 1 and row.status == 'EXECUTED'
