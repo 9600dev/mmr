@@ -732,6 +732,70 @@ async def test_the_reconnect_loop_asks_again_until_a_positions_read_completes_an
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('the_read', ['is never answered', 'fails with an error'])
+async def test_an_answer_that_reached_a_row_of_ours_before_the_read_failed_has_not_said_what_else_we_hold(
+        tmp_path, monkeypatch, the_read):
+    """The answer that never ended can have reached OUR account too. Nothing
+    closed during this outage: the account is long 100 AAA and short 40 BBB.
+    On the new connection the master's rows arrive, then the first of ours -
+    the long - and then nothing: no row for the short, no end, and MMR's own
+    read fails. ib_async's table lists this account now, and every account of
+    the login. It is still not a read: it has said nothing about the short.
+
+    Then the long's stop fills, and TWS says so. The one row of ours this
+    connection was ever given is gone and its list for the account is empty,
+    while the account is short 40 BBB. A failed read counted as a read
+    "because the table listed us" reads that empty list as flat: the BUY that
+    covers the short is then an opening order, and is gated - or refused - as
+    one.
+
+    Only the short is this test's statement. The long that has just been sold
+    is still in today's answer: the cache that stands in for a connection
+    which has not read is not fed by that connection's position messages (MMR
+    subscribes to them after its read), so it has not heard of the sale. What
+    that cache may hold is the owner's (decision 6) - see the pin of
+    NEW-WP-07-1 further down."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        _entry, stop, _cover, _foreign = script_book(gateway)
+        first = await stack.connect()
+        before = {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -40.0}
+        control(holdings(trader) == before, 'both positions are known before the outage')
+
+        gateway.drop()                                      # nothing happens at the broker meanwhile
+        gateway.hold('positions')
+        with monkeypatch.context() as impatient:
+            shorten_startup_sync(impatient, 1.0)
+            await trader.client.connect_async()
+            fresh = stack.ib
+            control(fresh is not first and fresh.isConnected() and fresh.positions() == [],
+                    'a new connection that has been told nothing about positions')
+            gateway.position_rows(MASTER)                   # an answer begins: the master's rows ...
+            gateway.position_rows(ACCOUNT, first=1)         # ... and the first of ours. No second row, no end.
+            control(table(fresh) == [(MASTER, 'AAA'), (ACCOUNT, 'AAA')],
+                    'ib_async\'s table lists the master\'s row and our long, and not our short')
+            if the_read == 'is never answered':
+                give_up_on_the_positions_read_after(impatient, 0.05)
+            else:
+                fresh.reqPositionsAsync = AsyncMock(side_effect=ConnectionError('positions unavailable'))
+            ended = await how_it_ended(trader.connected_event())
+        control(isinstance(ended, Exception) and stack.ib is fresh and fresh.isConnected(),
+                'MMR\'s own read failed, and the socket is still up')
+
+        gateway.execute(stop, 100, '9.41', exec_id='stopped-out', at=SESSION.at)       # the stop sells the long
+        await stack.settled()
+        control(table(fresh) == [(MASTER, 'AAA')], 'the one row of ours this connection was given is gone')
+
+        assert holdings(trader).get((ACCOUNT, 'BBB')) == -40.0, (
+            'this connection has said nothing about the short: a read that failed has not said it is gone')
+
+        gateway.drop()
+        gateway.release('positions')                        # from here on the gateway answers
+        await stack.connect()
+        assert holdings(trader) == {(ACCOUNT, 'BBB'): -40.0}, 'a read has completed: the broker\'s answer stands'
+
+
+@pytest.mark.asyncio
 async def test_a_position_list_that_cannot_be_read_is_not_flat(tmp_path):
     """The read of ib_async's position table itself raises. That is not an
     answer either: the last known holdings stand in for it. Read as flat, a
