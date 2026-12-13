@@ -312,6 +312,91 @@ def venues_of(spec: dict) -> List[str]:
     return list(dict.fromkeys(venue for venue in (spec['exchange'], spec['primary']) if venue))
 
 
+# ---------------------------------------------------------------------------
+# LONGER tickers with a dot. `BA.`, `BT.A` and `RCI.B` have two or three letters
+# before the dot, at most ONE character after it, and one dot - and for a while
+# no dotted ticker anything here stored, held or generated was larger on any
+# count than four letters, two characters and one dot. A lookup that reads the
+# text before the dot as the ticker only when that text has five or more
+# characters, only when three or more follow the dot, or only for a ticker with
+# two dots, passed everything then.
+#
+# Class and preferred shares elsewhere are longer on each count. As IB is
+# believed to write them - from memory, not checked against IB here, and the
+# rule does not depend on it: `MAERSK.B`, a class share in Copenhagen, has SIX
+# characters before its dot; `ALIV.SDB`, a Swedish depositary receipt, THREE
+# after it; and Toronto's preferred shares have TWO dots: `BCE.PR.A` is a
+# preferred share of the company whose New York listing is `BCE`. The text
+# before the first dot is another instrument or none, as before; and of a
+# ticker with two dots so is the text before the LAST one (`BCE.PR`). The
+# conIds and the venue codes are illustrative.
+# ---------------------------------------------------------------------------
+
+MAERSK_B = dict(con_id=3152342, symbol='MAERSK.B', exchange='CSE', primary='CSE', currency='DKK', valid='CSE,SMART')
+ALIV_SDB = dict(con_id=3691937, symbol='ALIV.SDB', exchange='SFB', primary='SFB', currency='SEK', valid='SFB,SMART')
+BCE_PR_A = dict(con_id=42354512, symbol='BCE.PR.A', exchange='SMART', primary='TSE', currency='CAD',
+                valid='SMART,TSE')
+BCE = dict(con_id=4458782, symbol='BCE', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
+LONGER_DOTTED = (MAERSK_B, ALIV_SDB, BCE_PR_A)    # six characters before the dot; three after it; two dots
+
+
+def stems(text: str) -> List[str]:
+    """The beginnings of a ticker that end just before one of its dots, shortest first: `BCE` and `BCE.PR` of
+    BCE.PR.A, `BA` of BA., nothing of a ticker without a dot. The first is ``before_the_dot``."""
+    return [text[:at] for at, character in enumerate(text) if character == '.' and at]
+
+
+def before_the_last_dot(text: str) -> Optional[str]:
+    """The text before the LAST dot of a ticker that has two dots or more (`BCE.PR` of BCE.PR.A); None for a
+    ticker with one dot or none - there it is ``before_the_dot``."""
+    return text.rsplit('.', 1)[0] if text.count('.') >= 2 else None
+
+
+def dot_pieces(text: str) -> List[str]:
+    """What its dots cut a ticker into - every text a lookup that gives a dot a meaning could take for the
+    ticker: for each dot the text before it and the text after it, and each piece between two dots. `BCE`,
+    `BCE.PR`, `PR`, `PR.A` and `A` of BCE.PR.A; `BT` and `A` of BT.A; `BA` of BA.; nothing of a ticker without a
+    dot. Each is a proper part of the ticker and none is empty."""
+    pieces = set(text.split('.')) if '.' in text else set()
+    for at, character in enumerate(text):
+        if character == '.':
+            pieces |= {text[:at], text[at + 1:]}
+    return sorted(pieces - {'', text})
+
+
+# Tickers with a dot of EVERY size up to sixteen characters. Nothing in a lookup knows how many characters a
+# ticker has before its dot, how many after it, or how many dots it has. ``DOTTED_SIZES`` are the sizes of the
+# pieces between the dots, cut from sixteen different characters (``LONG_WORD``, below):
+#   - a root of EVERY length from one character to fourteen, a dot, and one character more (`A.B`, `AB.C`, ...);
+#   - a root of fifteen characters and a dot at its end, which makes sixteen;
+#   - two characters, a dot, and a class of EVERY length from none (`AB.`) to thirteen characters; one character,
+#     a dot and fourteen more;
+#   - BOTH long - five or more characters before the dot and three or more after it - four ways, three of them
+#     of sixteen characters in all;
+#   - two dots, six ways: the shape of `BCE.PR.A`; one character in each piece; a dot at the end (`ABC.DE.`); a
+#     root of five characters; and two of sixteen characters in all, one of them with a root of ten;
+#   - three dots, in ten characters and in sixteen.
+# They are constructed and claim no listing. ``MAX_TICKER`` (sixteen characters) and three dots are as far as
+# "the text before a dot is not the ticker" is SHOWN for a ticker with a dot; a lookup that changes its mind
+# only for a longer ticker, or for one with four dots, is not told apart.
+DOTTED_SIZES = tuple(dict.fromkeys(
+    [(root, 1) for root in range(1, 15)] + [(15, 0)]
+    + [(2, after) for after in range(0, 14)] + [(1, 14)]
+    + [(5, 3), (8, 7), (12, 3), (5, 10)]
+    + [(3, 2, 1), (1, 1, 1), (3, 2, 0), (5, 3, 2), (10, 1, 3), (6, 4, 4)]
+    + [(3, 2, 1, 1), (4, 4, 3, 2)]))
+
+
+def dotted_cut(text: str, *sizes: int) -> str:
+    """``text`` cut into consecutive pieces of the ``sizes`` given, with a dot between two pieces:
+    ``dotted_cut('ABCDEF', 3, 2, 1)`` is `ABC.DE.F`. A last size of 0 is a dot at the end (`ABC.`)."""
+    pieces, at = [], 0
+    for size in sizes:
+        pieces.append(text[at:at + size])
+        at += size
+    return '.'.join(pieces)
+
+
 # Any OTHER mark. A space and a dot are the two marks in the stock tickers above; other sources write a
 # class share with a hyphen or a slash (`BF-B`, `BF/B` for IB's `BF B`). Nothing in a lookup may give
 # such a mark a meaning: the text before it is not the ticker, whichever mark it is. These tickers are
@@ -329,13 +414,57 @@ def marked_pool() -> List[dict]:
 
 @st.composite
 def dotted_tickers(draw):
-    """Hypothesis strategy: the two shapes of a ticker with a dot, on one root - ``(ROOT., ROOT.CLASS)``
-    with a root of one to four letters and a class of one or two letters or digits: `BP.` and `BP.A`,
-    `TECK.` and `TECK.B`. Both shapes come with every draw, so which is asked is not a draw."""
+    """Hypothesis strategy: SEVEN tickers with a dot, of seven shapes, and every shape comes with every draw -
+    so which shape is asked is not a draw:
+
+        ROOT.               a root of one to four letters and a dot                       `BP.`
+        ROOT.CLASS          that root and a class of one or two letters or digits         `BP.A`, `TECK.B`
+        LONGROOT.           a root of FIVE to thirteen letters and a dot                  `MAERSK.`
+        LONGROOT.CLASS      that root and a class of one or two                           `MAERSK.B`
+        ROOT.LONGCLASS      the short root and THREE to eleven characters after the dot   `ALIV.SDB`
+        LONGROOT.LONGCLASS  both long: five to eight letters, three to seven characters   `ABCDE.FGH`
+        ROOT.MID.CLASS      TWO dots: the short root, one to three characters, a class    `BCE.PR.A`
+
+    The first two are the shapes of `BA.` and `BT.A`, and were once all this strategy drew. None is longer
+    than ``MAX_TICKER``, sixteen characters. How MANY characters a long root or a long class has is a draw;
+    that every length is asked is the statement of the sweeps over ``DOTTED_TICKERS``."""
     letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
     root = draw(st.text(alphabet=letters, min_size=1, max_size=4))
     share_class = draw(st.text(alphabet=letters + '0123456789', min_size=1, max_size=2))
-    return root + '.', root + '.' + share_class
+    characters = letters + '0123456789'
+    long_root = draw(st.text(alphabet=letters, min_size=5, max_size=13))
+    long_class = draw(st.text(alphabet=characters, min_size=3, max_size=11))
+    middle = draw(st.text(alphabet=characters, min_size=1, max_size=3))
+    last = draw(st.text(alphabet=characters, min_size=1, max_size=2))
+    return (root + '.', root + '.' + share_class,
+            long_root + '.', long_root + '.' + share_class,
+            root + '.' + long_class,
+            long_root[:8] + '.' + long_class[:7],
+            root + '.' + middle + '.' + last)
+
+
+# What a property that draws ``dotted_tickers`` counts, to show that each new shape was asked in EVERY example.
+LONG_ROOT = 'five or more characters before the dot of a stored ticker'
+LONG_CLASS = 'the text before the dot of a stored ticker that has three or more characters after it'
+BEFORE_FIRST_OF_TWO = 'the text before the first dot of a stored ticker with two dots'
+BEFORE_LAST_OF_TWO = 'the text before the last dot of a stored ticker with two dots'
+# ... and how many of each ONE draw gives it to ask: three long roots (alone, with a class, with a long class),
+# two long classes (after the short root, after a long one), and the one ticker with two dots.
+KINDS_IN_EVERY_DRAW = {LONG_ROOT: 3, LONG_CLASS: 2, BEFORE_FIRST_OF_TWO: 1, BEFORE_LAST_OF_TWO: 1}
+
+
+def kinds_of_dotted_part(part: str, ticker: str) -> List[str]:
+    """Which of the four counted kinds the ``part`` of a ``ticker`` with a dot is: `MAERSK` of MAERSK.B is
+    LONG_ROOT, `ALIV` of ALIV.SDB is LONG_CLASS, `BCE` of BCE.PR.A is BEFORE_FIRST_OF_TWO and `BCE.PR`
+    BEFORE_LAST_OF_TWO; `BA` of BA. and `RCI` of RCI.B are none of them."""
+    kinds = []
+    if part == before_the_dot(ticker):
+        kinds += [LONG_ROOT] if len(part) >= 5 else []
+        kinds += [LONG_CLASS] if len(ticker) - len(part) - 1 >= 3 and ticker.count('.') == 1 else []
+        kinds += [BEFORE_FIRST_OF_TWO] if ticker.count('.') == 2 else []
+    if part == before_the_last_dot(ticker) and ticker.count('.') == 2:
+        kinds.append(BEFORE_LAST_OF_TWO)
+    return kinds
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +514,21 @@ def long_pool() -> List[dict]:
     con_ids = (LONGEST_CONID,) + tuple(418893644 + 104729 * index for index in range(1, len(LONG_TICKERS)))
     return [dict(con_id=con_id, symbol=symbol, **venues[index % len(venues)])
             for index, (con_id, symbol) in enumerate(zip(con_ids, LONG_TICKERS))]
+
+
+DOTTED_TICKERS = tuple(dotted_cut(LONG_WORD, *sizes) for sizes in DOTTED_SIZES)
+
+
+def dotted_pool() -> List[dict]:
+    """``DOTTED_TICKERS`` as stocks, one instrument per ticker, as row specs - for sweeps that draw nothing. The
+    listings are of four kinds - routed directly in London; routed through SMART and listed in Toronto, and in
+    New York; routed in Hong Kong with no listing venue - and every conId is different (and illustrative)."""
+    venues = (dict(exchange='LSE', primary='LSE', currency='GBP', valid='LSE,SMART'),
+              dict(exchange='SMART', primary='TSE', currency='CAD', valid='SMART,TSE'),
+              dict(exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE'),
+              dict(exchange='SEHK', primary='', currency='HKD', valid='SEHK'))
+    return [dict(con_id=63000019 + 7919 * index, symbol=symbol, **venues[index % len(venues)])
+            for index, symbol in enumerate(DOTTED_TICKERS)]
 
 
 @st.composite
