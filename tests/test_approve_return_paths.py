@@ -82,7 +82,7 @@ import pytest
 
 from approve_pipeline_fakes import (
     AAPL_CALL, AMD, BHP, BHP_ADR, CATALOGUE, ES_FUTURE, FX, NAN, NVDA, SHOP, Quote, RecordingRpc, backdate,
-    execution_specs_for, make_sdk, quote_each_listing, sent,
+    execution_specs_for, executor_proposal, make_sdk, quote_each_listing, sent,
 )
 from trader.common.reactivex import SuccessFail
 from trader.sdk import MMR
@@ -797,6 +797,22 @@ def _(ctx):
     return _approve(ctx, proposal_id, resume=True)
 
 
+@path("resume flag on a stale pending row: the executor's own close", success=False, flagged=True,
+      status='EXPIRED', requests=0, orders=0, **_BUG_51)
+def _(ctx):
+    # The caller that asks to resume in production is a strategy's executor,
+    # for a proposal it wrote itself (auto_executor.py::AutoExecutor._submit_intent).
+    # The row above is an operator's proposal; this one is written argument for
+    # argument the way the executor writes its close - signed with the
+    # strategy's name, marked auto-executed, the conId pinned, its own intent
+    # id - and it is three days old all the same: the flag exempts the
+    # executor's own no more than anybody else's.
+    proposal_id, _, _ = ctx.sdk.propose(**executor_proposal(SHOP, 'SELL', quantity=12.0, reason='time exit'))
+    ctx.reviewed[proposal_id] = ExecutionSpec().to_dict()         # the executor's orders are plain market orders
+    backdate(ctx.store, proposal_id, THREE_DAYS)
+    return _approve(ctx, proposal_id, resume=True)
+
+
 @path('resume flag on an executed row', success=False, flagged=False, status='EXECUTED', requests=0, orders=1)
 def _(ctx):
     proposal_id = ctx.quantity_proposal()
@@ -927,6 +943,7 @@ def test_the_defect_rows_are_the_ones_this_file_knows():
         "pending past its ttl: a strategy's amount-sized BUY": 'BUG-51',
         'already expired': 'BUG-51',
         'resume flag on a stale pending row': 'BUG-51',
+        "resume flag on a stale pending row: the executor's own close": 'BUG-51',
         'final transition lost to another writer': 'BUG-36',
         'resume: the resumed request is placed, final transition lost to another writer': 'BUG-36',
         'resume: reply was lost, catalogue now unreachable': 'BUG-35',
