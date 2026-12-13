@@ -35,7 +35,7 @@ from broker_truth_harness import (SESSION, broker_order, broker_stack, control, 
                                   skip_reconnect_backoff, stock, until)
 from trader.data.event_store import EventType
 from trader.listeners import ibreactive
-from trader.trading import trading_runtime
+from trader.trading import execution_replay, trading_runtime
 from trader.trading.order_lifecycle import OrderLifecycleTracker
 from trader.trading.trading_runtime import Trader
 
@@ -937,13 +937,42 @@ async def test_a_position_the_last_read_no_longer_listed_is_not_held_again_when_
 OWN_REQUEST_AFTER = {'positions': 'positions', 'openOrders': 'allOpenOrders', 'completedOrders': 'completedOrders'}
 
 
+def give_up_on_mmr_s_own_request_after(monkeypatch, own: str, seconds: float) -> None:
+    """MMR bounds every request setup_subscriptions makes: 30 s for its own
+    positions read and for the open orders the book is primed with
+    (``single_flight``), 5 s for each request of the replay. A test in which
+    one of them goes unheard shortens THAT bound, so that waiting it out takes
+    ``seconds``; the request is still really sent and really withdrawn."""
+    if own == 'positions':
+        give_up_on_the_positions_read_after(monkeypatch, seconds)
+    elif own == 'allOpenOrders':
+        waits = trading_runtime.single_flight
+
+        async def impatient(ib, key, call, timeout=10.0):
+            return await waits(ib, key, call, seconds if key == 'openOrders' else timeout)
+
+        monkeypatch.setattr(trading_runtime, 'single_flight', impatient)
+    else:
+        control(own == 'completedOrders', f'no bound is known for a {own} request')
+        patient = execution_replay.replay_execution_history
+
+        async def impatient(ib, tracker, timeout=5.0):
+            return await patient(ib, tracker, timeout=seconds)
+
+        monkeypatch.setattr(execution_replay, 'replay_execution_history', impatient)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('startup_fetch', list(OWN_REQUEST_AFTER))
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW-WP-07-2: a startup fetch ib_async gave up on is never withdrawn, so ib_async takes the answer to MMR\'s '
-    'own next request of that key for the abandoned fetch\'s and discards it - the positions read and the open '
-    'orders read wait out 30 s and fail setup_subscriptions, the replay waits out 5 s and fails, although the '
-    'broker answered each of them'))
+    'decision needed: with BUG-69 (owner decision 21, the reconnect contract) - WP-22\'s open question whether MMR '
+    'should withdraw the start-up request ib_async\'s own connect abandons, as it withdraws its own, so that '
+    'setup\'s request is heard. A REGISTERED defect, not a new one: nothing withdraws a startup fetch ib_async gave '
+    'up on, so ib_async takes the answer to MMR\'s own next request of that key for the abandoned fetch\'s and '
+    'discards it. Pinned by name for the positions key in tests/test_connect_async_replacement.py and '
+    'tests/test_reconnect_loop_retry.py. What this file adds (NEW-WP-07-2): the open-orders and the '
+    'completed-orders keys lose their answer the same way - the open orders the book is primed with wait out 30 s '
+    'and fail setup_subscriptions as the positions read does, the replay waits out 5 s and fails'))
 async def test_mmr_s_own_request_is_answered_although_the_startup_fetch_of_its_kind_never_was(
         tmp_path, monkeypatch, startup_fetch):
     """The gateway drops ONE request of ib_async's startup sync (it never
@@ -958,10 +987,31 @@ async def test_mmr_s_own_request_is_answered_although_the_startup_fetch_of_its_k
     nobody withdraws the ones the startup sync abandoned. So the answer MMR
     asked for is thrown away, and its request waits out its own bound.
 
-    No clock decides here: once the gateway has answered, the rest of
-    setup_subscriptions needs a handful of turns of the event loop, and is
-    given five hundred. (Were the bound to run out in that time, the request
-    would have failed - which is not "answered" either.)"""
+    This is not a new defect. For the positions key it is registered, pinned
+    by name where the reconnect path is tested
+    (tests/test_connect_async_replacement.py::test_today_the_answer_to_the_
+    next_request_is_taken_for_the_abandoned_start_up_one,
+    tests/test_reconnect_loop_retry.py::test_today_a_start_up_request_the_
+    gateway_never_answers_costs_the_first_setup_as_well), and waits for the
+    owner: withdraw the abandoned request or not, to be decided with BUG-69.
+    What this file adds is the reach of it: the open orders and the completed
+    orders share a key with a startup fetch too, and lose their answer the
+    same way. The statement is the one the decision is about - the request
+    MMR makes is heard - for each of the three.
+
+    The test waits for the connect attempt to END, not for a number of turns
+    of the event loop: once the replay's requests are answered it hands a
+    wait for the journal to a thread, and how many turns the loop makes
+    meanwhile is anybody's guess (from a few dozen to well over a thousand
+    were measured). So that today's outcome does not take thirty seconds,
+    MMR's patience with the one request at stake is a second, and that
+    second is what is waited out today. An answer that is taken is taken
+    within a turn or two of the loop, whatever the bound.
+
+    And ONE request has to be enough. A second request of the same kind
+    would be heard - the first answer used up what ib_async was owed - while
+    the answer MMR asked for had still been thrown away, and its bound waited
+    out."""
     async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
         gateway, trader = stack.gateway, stack.trader
         script_book(gateway)
@@ -972,18 +1022,23 @@ async def test_mmr_s_own_request_is_answered_although_the_startup_fetch_of_its_k
         own, answered = OWN_REQUEST_AFTER[startup_fetch], []
         control(gateway.count(startup_fetch) == 1 and (own == startup_fetch or gateway.count(own) == 0),
                 'the startup sync asked once, and MMR has not asked yet')
+        asked = gateway.count(own)
         gateway.then(own, lambda: answered.append(own))
-        connecting = asyncio.create_task(trader.connected_event())
-        try:
-            await until(lambda: answered, f'the gateway to answer MMR\'s own {own} request')
-            for _turn in range(500):
-                await asyncio.sleep(0)
-            set_up = connecting.done() and connecting.exception() is None and trader._execution_history_ready
-            assert set_up, f'the gateway answered MMR\'s {own} request, and MMR did not take the answer'
-        finally:
-            connecting.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await connecting
+        with monkeypatch.context() as impatient:
+            give_up_on_mmr_s_own_request_after(impatient, own, 1.0)
+            connecting = asyncio.create_task(how_it_ended(trader.connected_event()))
+            try:
+                await until(lambda: answered, f'the gateway to answer MMR\'s own {own} request')
+                await until(connecting.done, 'the connect attempt to end')
+            finally:
+                connecting.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await connecting
+        ended, requests = connecting.result(), gateway.count(own) - asked
+        heard = ended is None and trader._execution_history_ready and requests == 1
+        assert heard, (f'the gateway answered MMR\'s {own} request, and MMR did not take the answer: the connect '
+                       f'attempt ended in {ended!r} after {requests} such request(s), history read: '
+                       f'{trader._execution_history_ready}')
 
 
 @pytest.mark.asyncio
