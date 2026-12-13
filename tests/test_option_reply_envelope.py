@@ -32,6 +32,7 @@ import pytest
 from non_stock_harness import (
     coordinated_trader, definition, limits_at_the_broker, option, pair, placed_orders, run, sdk_over,
 )
+from non_stock_harness import GATE_STATES, floor_value
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
 from trader import mmr_cli
 from trader.messaging.clientserver import pack, unpack
@@ -138,6 +139,91 @@ def test_an_option_order_placed_in_full_is_at_the_broker_at_the_price_that_was_g
     assert told.is_success(), told.error
     assert placed_orders(trader) == [(action, 2.0, 'LMT')]
     assert limits_at_the_broker(trader) == [1.0]
+
+
+# --------------------------------------------------------------------------
+# An order the server refuses outright: its words, and no others (true today)
+# --------------------------------------------------------------------------
+#
+# The spec (tests/invariants/test_option_order_arguments.py, statement 2c) and
+# tests/test_cli_options_dispatch.py state this over a stand-in server and
+# words that were written down. Here the words are the real server's, as it
+# gives them on this path - `REJECTED: intent <id>: <reason>` and, under most
+# of them, the block `trader_exception()` appends (start-up time, connection
+# state, call stack): long, on several lines, different for every order.
+
+class _Transcribed(_Service):
+    """``_Service``, and a transcript: what each reply said as it came off the
+    wire, written down BEFORE the SDK is handed the reply. An SDK that
+    rewords the reply it was given returns that very object; the transcript
+    is what it is compared with."""
+
+    def __init__(self, trader, rows=()):
+        super().__init__(trader, rows)
+        self.said: list = []
+
+    def place_order_simple(self, **kwargs):
+        reply = super().place_order_simple(**kwargs)
+        self.said.append(dict(success=reply.is_success(), words=reply.error, nothing_sent=bool(reply.not_submitted)))
+        return reply
+
+
+# Every gate state of the harness in which the server refuses an option order
+# that opens, at a limit. ('no quote' is not one of them: at a limit the order
+# is placed - what a limit order is valued at when there is no quote is the
+# subject of tests/test_tier_wiring.py, not of this file.)
+REFUSED_OUTRIGHT = sorted(set(GATE_STATES) - {'no quote'})
+# Three puts at 0.40, struck at 210: not the call the rest of this file orders.
+PUT_ROW = dict(OPTION_ROW, conId=201)
+
+
+def _refusing(tmp_path, state):
+    contract = option(right='P', con_id=201, strike=210.0)
+    trader = coordinated_trader(tmp_path, contract, held=0, gate_enabled=True)
+    GATE_STATES[state](trader, contract, floor_value(contract, 3, 0.4))
+    return _Transcribed(trader, rows=[definition(**PUT_ROW)])
+
+
+@pytest.mark.parametrize('state', REFUSED_OUTRIGHT)
+@pytest.mark.parametrize('method', ['buy_option', 'sell_option'])
+def test_an_option_order_the_server_refuses_is_told_in_the_server_s_words_and_no_others(state, method, tmp_path):
+    """HARM. A refusal told as "UNKNOWN: ...; reconcile before retrying" sends
+    the operator after an order that does not exist; one told with "Nothing
+    was sent to the broker." after it says more than the server did (on this
+    path the server marks no refusal as unsent). Either was possible while
+    the server's words only had to be somewhere IN what the caller is told."""
+    service = _refusing(tmp_path, state)
+
+    told = getattr(sdk_over(service), method)('AUDIT', '2026-12-18', 210.0, 'P', 3, limit_price=0.4)
+
+    said, = service.said
+    assert not said['success'] and said['words'] and placed_orders(service.trader) == []      # the case: refused
+    assert not told.is_success()
+    assert told.error == said['words'], (
+        f'{state}: the server said {said["words"]!r} and the caller was told {told.error!r}')
+    assert bool(told.not_submitted) is said['nothing_sent']
+
+
+@pytest.mark.parametrize('state', REFUSED_OUTRIGHT)
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+def test_an_option_order_the_server_refuses_is_printed_in_the_server_s_words_and_no_others(
+        state, side, action, capsys, tmp_path):
+    """The same through `mmr options buy|sell --json`: the document the
+    operator reads carries the server's words under `error` and `message`,
+    whole and alone. (The server runs in this process, so its log lines are
+    on stdout before the document; the document is the last line.)"""
+    service = _refusing(tmp_path, state)
+    args = mmr_cli.build_parser().parse_args(
+        ['--json', 'options', side, 'AUDIT', '-e', '2026-12-18', '-s', '210', '-r', 'P', '-q', '3', '--limit', '0.4'])
+
+    mmr_cli.dispatch(sdk_over(service), args)
+
+    printed = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    said, = service.said
+    assert not said['success'] and said['words'] and placed_orders(service.trader) == []      # the case: refused
+    assert printed == {'success': False, 'action': action, 'symbol': 'AUDIT 2026-12-18 210.0P',
+                       'error': said['words'], 'message': said['words']}, (
+        f'{state}: the server said {said["words"]!r} and the command printed {printed!r}')
 
 
 # --------------------------------------------------------------------------
