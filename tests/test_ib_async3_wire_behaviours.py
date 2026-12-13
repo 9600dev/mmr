@@ -489,22 +489,28 @@ _PLAIN_NUMBER = re.compile(r'^\d+(\.\d+)?$')
 # passes through `round(price, 2)` unharmed, and a limit price rounded to
 # cents on the direct path alone passed seven seeded runs in twenty while kind
 # and side were draws too. So every path - kind, side and, where the caller
-# chooses it, the time in force - is sent with three rows of numbers:
+# chooses it, the time in force - is sent with four rows of numbers:
 _TYPED = (137.1234, 12.3456, 7.25)                  # as typed: shares; a price or a trail amount; a trailing percent
 _COMPUTED = (100 - 33.3333, 0.1 + 0.2, 1.1 * 3)     # as arithmetic leaves them: 66.66669999999999, 0.30000000000000004,
 #                                                     3.3000000000000003
 _LARGE = (12345.678, 4321.0987, 37.125)             # the same digits behind four and five figures
-_ROWS = {'typed': _TYPED, 'computed': _COMPUTED, 'large': _LARGE}
+_SMALL = (0.4567, 0.0067, 0.15)                     # under one share, under one cent, under one percent: what a FLOOR
+#                                                     lifts (`max(price, 0.01)`, "at least one share") and no row
+#                                                     above can show
+_ROWS = {'typed': _TYPED, 'computed': _COMPUTED, 'large': _LARGE, 'small': _SMALL}
 # The direct path takes no time in force from its caller (it states DAY).
 _EVERY_PATH = [(kind, side, tif) for kind in _KINDS for side in _SIDES
                for tif in (_TIFS[:1] if kind.startswith('simple') else _TIFS)]
 
 # ... and the legs of an entry that opens: (shares, the entry's limit, a price
 # above it, a price below it, a trailing percent, a trailing amount). The gate
-# values an opening at shares x price, so these stay small.
+# values an opening at shares x price and allows a tenth of the account
+# (10,000), so the row of large prices is a little over one share.
 _LEG_ROWS = {
     'typed': (37.1234, 12.3456, 14.5678, 9.8765, 7.25, 1.2345),
     'computed': (100 - 33.3333, 1.1 * 3, 1.1 * 3 * 1.1, 0.1 + 0.2, 1.1 * 3, 0.1 + 0.2),
+    'large': (1.2345, 4321.0987, 4567.8912, 4012.3456, 37.125, 1234.5678),
+    'small': (0.4567, 0.0567, 0.0789, 0.0067, 0.15, 0.0061),
 }
 _LEG_KINDS = ('bracket', 'stop-loss leg', 'trailing leg %', 'trailing leg amount')
 _EVERY_LEG_PATH = [(kind, side, tif) for kind in _LEG_KINDS for side in _SIDES for tif in _TIFS]
@@ -658,6 +664,13 @@ class TestWhatWasDecidedIsWhatWasSent:
             assert all(round(number, places) != number for places in range(14)), number
             assert float(f'{number:g}') != number and float(f'{number:.4f}') != number
             assert int(number * 100) / 100 != number
+        # ... and the small row to a FLOOR - at least one share, one cent, one percent - which lifts each of
+        # its numbers and leaves the three rows above alone (it loses digits to a rounding as well)
+        floors = (1.0, 0.01, 1.0)
+        assert all(number < floor for number, floor in zip(_SMALL, floors))
+        assert all(number >= floor for row in (_TYPED, _COMPUTED, _LARGE) for number, floor in zip(row, floors))
+        quantity, price, percent = _SMALL
+        assert round(quantity, 2) != quantity and round(price, 2) != price and 0 < round(percent, 1) != percent
         # and none of them rounds to nothing: a zero price or quantity is refused before the wire, which
         # would fail the table for another reason than the one it is there for
         assert all(round(number, 2) > 0 for row in _ROWS.values() for number in row)
@@ -667,6 +680,11 @@ class TestWhatWasDecidedIsWhatWasSent:
             assert 0 < below < entry < above
             assert all(0 < round(number, 2) != number for number in (quantity, entry, above, below, amount))
             assert round(percent, 1) != percent
+        # ... with a row whose every price has four figures before the point, and one in which a stop and a
+        # trailing amount are under a cent, the shares under one and the percent under one
+        assert all(number >= 1000 for number in _LEG_ROWS['large'][1:4] + _LEG_ROWS['large'][5:])
+        quantity, _entry, _above, below, percent, amount = _LEG_ROWS['small']
+        assert quantity < 1 and below < 0.01 and amount < 0.01 and 0 < round(percent, 1) != percent < 1
         # every path is in the table: each kind on both sides, and with both
         # times in force wherever the caller states one
         assert {(kind, side) for kind, side, _ in _EVERY_PATH} == {(kind, side) for kind in _KINDS for side in _SIDES}
