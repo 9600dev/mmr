@@ -15,6 +15,11 @@ proposal that reads FAILED, REJECTED or EXPIRED with no order ids says "this
 never traded"; if an order for it is at the broker, that order is invisible to
 the ledger, to `mmr proposals`, and to anyone deciding whether to re-propose.
 The second harm is the duplicate: more than one order set for one proposal.
+The third is an order that is not the one reviewed: a retry that leaves
+without its exit legs, a strategy's limit order sent at the market. Every
+proposal here is for one of six orders - the default execution spec and five
+that differ from it in every field - and every request that leaves, and every
+order at the broker, is held to the one its proposal was reviewed with.
 
 Three machines, one rule set apart:
 
@@ -58,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import datetime as dt
 import inspect
 import itertools
@@ -75,10 +81,11 @@ from hypothesis.stateful import (
 
 from approve_pipeline_fakes import (
     AAPL_CALL, AMD, BHP, BHP_ADR, CATALOGUE, ES_FUTURE, NVDA, SHOP, FakeTrader, Quote, RecordingRpc, backdate,
-    make_sdk, sent,
+    execution_specs_for, make_sdk, sent,
 )
 from test_sdk_submission_receipt_persistence import _receipt_proposal, receipt_owner  # noqa: F401  (fixture)
 from trader.data.duckdb_store import DuckDBConnection
+from trader.trading.proposal import ExecutionSpec
 
 TTL_HOURS = 24
 STALE = dt.timedelta(days=100)
@@ -102,6 +109,13 @@ EVERY_FATE = (
 # carries its name (the order's owner label) and the intent id the executor
 # journals the submission under; a manual one is `proposal` / `proposal:<id>`.
 STRATEGIES = ('orb_bhp', 'vwap_reclaim', 'rebalance:s2p')
+# Which order a proposal is for: an index into ``execution_specs_for`` (the
+# fakes). 0 is the default execution spec - at the market, no exit legs, DAY -
+# and with that one alone a retry that dropped the exit legs, lost its limit or
+# changed its time in force would be the SAME request: there is nothing to
+# drop. The other five are a limit order, a stop, a bracket at the market and
+# at a limit, and a trailing stop, GTC / GTD among them.
+EVERY_ORDER = range(6)
 
 
 # --------------------------------------------------------------------------
@@ -145,6 +159,30 @@ class ApprovalMachine(RuleBasedStateMachine):
         return [request for request in self.all_requests + sent(self.rpc)
                 if request['proposal_id'] == proposal_id]
 
+    def _the_order(self, side: str, order: int) -> ExecutionSpec:
+        """The ``order``-th execution spec for ``side``, its prices placed
+        around the market as it is NOW (the price moves in this machine, and a
+        stop has to be on its own side of the entry when it is proposed).
+
+        Below a price of one the cents of a leg can land on the entry; the
+        proposal is then for the plain market order, as every proposal of this
+        machine used to be."""
+        market = self.rpc.quote.last
+        spec = execution_specs_for(side, market)[order]
+        return spec if spec.validate(action=side, reference_price=market) == [] else ExecutionSpec()
+
+    def _every_request_is_for_the_order_that_was_reviewed(self, proposal_id: int) -> None:
+        """Whatever attempt sent it - the first, a resume, a resume after a
+        restart: the execution spec on the wire is the one the proposal was
+        reviewed with. Its order type and limit, its exit legs, its time in
+        force."""
+        reviewed = self.reviewed[proposal_id]
+        for number, request in enumerate(self._requests_for(proposal_id), start=1):
+            assert request['execution_spec'] == reviewed['spec'], (
+                f'proposal #{proposal_id} ({reviewed["side"]} {reviewed["size"]} written by {reviewed["owner"]}): '
+                f'request {number} for it carries another order than the one reviewed - sent '
+                f'{request["execution_spec"]}, reviewed {reviewed["spec"]}')
+
     def _attempt(self, proposal_id: int, delivery: str, *, resume: bool):
         """One approve / resume call under one fate of its placement request."""
         store = self.sdk._proposal_store()
@@ -179,6 +217,7 @@ class ApprovalMachine(RuleBasedStateMachine):
             self.rpc.lose_replies.clear()
             self.rpc.faults.pop('place_expressive_order', None)
             store.__dict__.pop('update_metadata', None)
+        self._every_request_is_for_the_order_that_was_reviewed(proposal_id)
         row = self.sdk._proposal_store().get(proposal_id)
         placed_now = len(self.trader.orders_for(proposal_id)) - orders_before
         if reply.is_success():
@@ -195,16 +234,19 @@ class ApprovalMachine(RuleBasedStateMachine):
     @rule(target=proposals, instrument=st.sampled_from(CATALOGUE), side=st.sampled_from(['BUY', 'SELL']),
           size=st.one_of(st.integers(1, 900).map(lambda q: ('quantity', float(q))),
                          st.integers(150_000, 900_000).map(lambda a: ('amount', float(a)))),
-          strategy=st.one_of(st.none(), st.sampled_from(STRATEGIES)))
-    def propose(self, instrument, side, size, strategy=None):
+          strategy=st.one_of(st.none(), st.sampled_from(STRATEGIES)),
+          order=st.sampled_from(EVERY_ORDER))
+    def propose(self, instrument, side, size, strategy=None, order=0):
         metadata = None
         if strategy is not None:
             metadata = {'strategy': strategy, 'client_intent_id': f'{strategy}:open:{len(self.reviewed) + 1}'}
-        proposal_id, _, _ = self.sdk.propose(instrument.symbol, side, metadata=metadata, **dict([size]),
-                                             **instrument.hints)
+        execution = self._the_order(side, order)
+        proposal_id, _, _ = self.sdk.propose(instrument.symbol, side, metadata=metadata, execution=execution,
+                                             **dict([size]), **instrument.hints)
         self.reviewed[proposal_id] = dict(
             instrument=instrument, side=side, size=size, owner=strategy or 'proposal',
-            intent=metadata['client_intent_id'] if metadata else f'proposal:{proposal_id}')
+            intent=metadata['client_intent_id'] if metadata else f'proposal:{proposal_id}',
+            spec=execution.to_dict())
         self.age[proposal_id] = 0.0
         return proposal_id
 
@@ -286,10 +328,17 @@ class ApprovalMachine(RuleBasedStateMachine):
                 # The order is its writer's: a strategy's fills are attributed by
                 # this label, and reject looks for evidence under this intent id.
                 assert (order['owner'], order['intent_id']) == (reviewed['owner'], reviewed['intent']), where
+                # ... and it is the order that was reviewed: at that limit or at
+                # the market, with those exit legs, for that long.
+                assert order['execution_spec'] == reviewed['spec'], (
+                    f'{where}: the order at the broker is not the one reviewed - '
+                    f'{order["execution_spec"]} against {reviewed["spec"]}')
             # Every request for one proposal is the SAME request (a retry never re-sizes).
             requests = self._requests_for(proposal_id)
             assert len({(r['contract'].conId, r['action'], r['quantity'], r['client_intent_id'], r['algo_name'])
                         for r in requests}) <= 1, f'{where}: retries differ: {requests}'
+            # ... the same ORDER too, and that order is the reviewed one.
+            self._every_request_is_for_the_order_that_was_reviewed(proposal_id)
 
 
 class _FromEveryFateOfAnApproval(ApprovalMachine):
@@ -300,7 +349,10 @@ class _FromEveryFateOfAnApproval(ApprovalMachine):
     path (a lost reply filed "never sent"; a retry that re-sizes; a payload
     that is never made durable) each survived five to eight runs in ten. So
     every example begins with one approval per fate of its placement request -
-    amounts, so that a re-sizing shows, half of them written by a strategy -
+    amounts, so that a re-sizing shows, half of them written by a strategy,
+    each for another order (a stop, two brackets, a trailing stop, the plain
+    market order, a limit), so that a retry which is not the order reviewed
+    shows as well -
     then the price moves and each one is resumed twice: first under the NEXT
     fate in the list, so that every fate is also the fate of a resume (a
     resume whose own request was lost, filed "never sent" beside the order,
@@ -316,12 +368,23 @@ class _FromEveryFateOfAnApproval(ApprovalMachine):
     def one_approval_of_every_fate_resumed_after_the_price_moved(self):
         started = []
         for index, fate in enumerate(EVERY_FATE):
+            # Each for another order - the fate's own number plus two, so that the
+            # three approvals that stay ambiguous and are resumed twice (a lost
+            # reply, a lost request, a dropped connection) carry exit legs: a
+            # bracket at the market, a bracket at a limit, a trailing stop. A
+            # resume that sent the entry without its legs, or a strategy's limit
+            # order at the market, is then ANOTHER request than the first.
             proposal_id = self.propose(
                 CATALOGUE[index % len(CATALOGUE)], 'BUY' if index % 2 == 0 else 'SELL',
                 ('amount', 400_000.0 + 37_000.0 * index),
-                STRATEGIES[index // 2] if index % 2 else None)
+                STRATEGIES[index // 2] if index % 2 else None,
+                order=(index + 2) % len(EVERY_ORDER))
             self._attempt(proposal_id, fate, resume=False)
             started.append(proposal_id)
+        assert [(self.reviewed[proposal_id]['spec']['order_type'], self.reviewed[proposal_id]['spec']['exit_type'])
+                for proposal_id in started] == [
+            ('MARKET', 'STOP_LOSS'), ('MARKET', 'BRACKET'), ('LIMIT', 'BRACKET'), ('LIMIT', 'TRAILING_STOP'),
+            ('MARKET', 'NONE'), ('LIMIT', 'NONE')], 'the six proposals are for six different orders'
         self.the_price_moves(0.4)                 # every amount now buys 2.5 times as many
         for index, proposal_id in enumerate(started):
             self._attempt(proposal_id, EVERY_FATE[(index + 1) % len(EVERY_FATE)], resume=True)
@@ -348,8 +411,8 @@ class _FromEveryFateOfAnApproval(ApprovalMachine):
         # Two proposals nobody approved in time: a strategy's amount-sized BUY
         # and an operator's SELL of a quantity. Approval expires each and sends
         # nothing (the invariant holds every such attempt to that).
-        stale = [self.propose(BHP, 'BUY', ('amount', 300_000.0), STRATEGIES[0]),
-                 self.propose(NVDA, 'SELL', ('quantity', 7.0))]
+        stale = [self.propose(BHP, 'BUY', ('amount', 300_000.0), STRATEGIES[0], order=4),
+                 self.propose(NVDA, 'SELL', ('quantity', 7.0), order=2)]
         for proposal_id in stale:
             self.time_passes(proposal_id, 30.0)
             self._attempt(proposal_id, 'delivered', resume=False)
@@ -418,8 +481,54 @@ def test_no_interleaving_of_one_client_records_never_sent_beside_an_order():
     """approve / lose the reply / lose the request / die / resume / reject /
     sweep / restart, in any order: at most one order per proposal, and no
     proposal reads "never traded" beside it. Every example starts from one
-    approval of each fate, resumed after the price has moved."""
+    approval of each fate, resumed after the price has moved. Every request
+    that leaves, on a first attempt or on a resume, is for the order the
+    proposal was reviewed with - one of six, drawn with the proposal."""
     run_state_machine_as_test(_FromEveryFateOfAnApproval, settings=settings(max_examples=10, **_MACHINE_SETTINGS))
+
+
+@pytest.mark.parametrize('market', [Quote().last, 41.37, 2.56], ids=['at 100.00', 'at 41.37', 'at 2.56'])
+def test_the_six_orders_of_the_machine_differ_from_the_default_in_every_field_an_order_has(market):
+    """What the order dimension of the machine and of the pair test rests on.
+    If the six were the default spec six times - or differed from it only in
+    their limit, say - a retry without its exit legs would again be the same
+    request as the first, and nothing above would notice.
+
+    At each of three prices: six different specs per side, the first the
+    default; ``propose`` accepts every one for an opening entry at that price;
+    and over the two sides EVERY field of an execution spec takes a value the
+    default does not have."""
+    default = dataclasses.asdict(ExecutionSpec())
+    differs = set()
+    for side in ('BUY', 'SELL'):
+        specs = execution_specs_for(side, market)
+        assert len(specs) == len(EVERY_ORDER) and specs[0] == ExecutionSpec()
+        assert len({tuple(sorted(spec.to_dict().items())) for spec in specs}) == len(specs), 'six DIFFERENT orders'
+        for spec in specs:
+            assert spec.validate(action=side, reference_price=market) == [], (side, spec)
+            differs |= {name for name, value in dataclasses.asdict(spec).items() if value != default[name]}
+        assert [spec.exit_type for spec in specs] == ['NONE', 'NONE', 'STOP_LOSS', 'BRACKET', 'BRACKET',
+                                                      'TRAILING_STOP']
+        assert [spec.order_type for spec in specs] == ['MARKET', 'LIMIT', 'MARKET', 'MARKET', 'LIMIT', 'LIMIT']
+    assert differs == set(default), f'no order differs from the default in {sorted(set(default) - differs)}'
+
+
+def test_at_a_price_of_cents_the_machine_proposes_the_plain_market_order():
+    """The price of the machine can fall to where a cent is no room for a
+    stop (0.4 x, step after step). ``_the_order`` then falls back to the
+    default spec instead of proposing a leg that sits on its entry; at an
+    ordinary price it is the order asked for."""
+    machine = ApprovalMachine()
+    try:
+        machine.rpc.quote = Quote(last=0.01, ask=0.02, bid=0.01)
+        built = {side: [machine._the_order(side, order) for order in EVERY_ORDER] for side in ('BUY', 'SELL')}
+        for side, specs in built.items():
+            assert all(spec.validate(action=side, reference_price=0.01) == [] for spec in specs), side
+            assert specs[2:5] == [ExecutionSpec()] * 3, 'a stop that rounds onto its entry is not proposed'
+        machine.rpc.quote = Quote(last=41.37, ask=41.4, bid=41.3)
+        assert [machine._the_order('SELL', order) for order in EVERY_ORDER] == list(execution_specs_for('SELL', 41.37))
+    finally:
+        machine.teardown()
 
 
 @pytest.mark.xfail(strict=True, reason=(
@@ -453,14 +562,16 @@ def test_no_approval_and_resume_whatever_becomes_of_each_records_never_sent_besi
     """Exhaustive where the machine above samples: for EVERY fate of an
     approval's placement request and EVERY fate of its resume's (6 x 6 pairs,
     the price moving in between), then an operator's reject, a third resume
-    that is delivered, and the expiry sweep.
+    that is delivered, and the expiry sweep. Each of the six orders a proposal
+    can be for meets each fate of an approval and each fate of a resume once.
 
     After every step the ledger is compared with the broker (the machine's
     invariant), and the step with what must have happened, written out here
     from first principles and not read from the SDK:
 
       * a request leaves the SDK unless the row is already terminal or the
-        process dies before the wire;
+        process dies before the wire - and it is for the order that was
+        reviewed, whichever attempt sends it;
       * the broker has one order from the first request the trader sees, and
         never a second;
       * the row is EXECUTED only if that first request was answered and the
@@ -480,7 +591,8 @@ def test_no_approval_and_resume_whatever_becomes_of_each_records_never_sent_besi
             size = ('amount', 400_000.0 + 37_000.0 * index) if index % 3 else ('quantity', 40.0 + index)
             proposal_id = machine.propose(
                 CATALOGUE[(EVERY_FATE.index(first) + index) % len(CATALOGUE)], 'BUY' if index % 2 == 0 else 'SELL',
-                size, STRATEGIES[index % len(STRATEGIES)] if index % 2 else None)
+                size, STRATEGIES[index % len(STRATEGIES)] if index % 2 else None,
+                order=(EVERY_FATE.index(first) + index) % len(EVERY_ORDER))
             placed = False                        # has the trader seen a request for it?
 
             def status():
