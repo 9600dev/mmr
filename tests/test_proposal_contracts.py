@@ -83,6 +83,27 @@ def test_the_contracts_are_postconditions_only(function, count):
     assert all(contract.message for contract in deal.introspection.get_contracts(function))
 
 
+def test_nothing_the_module_defines_carries_a_decorator_that_patches():
+    """The same, read off the module instead of off two names: no function, no helper and no
+    method of ``ExecutionSpec`` or ``TradeProposal`` is wrapped by ``has()`` / ``pure``. A
+    decorated helper replaces the three for the length of each call to it, whichever path
+    makes that call - including one that no call watched further down takes."""
+    def defined_here():
+        for name, value in vars(proposal).items():
+            if inspect.isclass(value) and value.__module__ == proposal.__name__:
+                for member, attribute in vars(value).items():
+                    yield f'{name}.{member}', getattr(attribute, '__func__', attribute)
+            elif getattr(value, '__module__', None) == proposal.__name__:
+                yield name, value
+
+    functions = {name: value for name, value in defined_here() if inspect.isfunction(value)}
+    assert {'exit_geometry_errors', 'protective_trigger_error', '_price', '_reaches', 'ExecutionSpec.validate',
+            'ExecutionSpec.from_dict', 'ExecutionSpec.to_dict'} <= set(functions)
+    patching = sorted(name for name, function in functions.items()
+                      if any(type(contract).__name__ == 'Has' for contract in deal.introspection.get_contracts(function)))
+    assert patching == []
+
+
 def _process_wide():
     """The three process-wide objects ``deal.has()`` / ``deal.pure`` replace for as long as a
     function that carries them runs."""
