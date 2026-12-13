@@ -68,9 +68,14 @@ dotted ticker - or a part of one that holds a dot - asked of the catalogue
 WITH an exchange: asked bare, a text with a dot is `TICKER.EXCHANGE`, pinned
 as today's behaviour, and the two NEW-WP-27 defects.
 A part of a ticker WITHOUT a dot - a first word (`BRK` of `BRK B`), the text
-before another mark, a beginning - is typed with the ticker's own exchange and
-currency too, for eight named examples: through the SDK and the order RPC
-(`buy BRK --exchange NYSE` beside a stored `BRK B`), and beside a held position.
+before another mark, a beginning or an end - is typed with the ticker's own
+exchange and currency too: through the SDK and the order RPC for eight named
+examples (`buy BRK --exchange NYSE` beside a stored `BRK B`); and beside a
+held position for those and, held on NYSE in USD, for every part of every
+ticker of the near pool and every marked ticker and every beginning and end
+of every long one. The sweeps of the pools through the SDK for a STORED
+ticker type each part bare; with an exchange it is a draw there (the
+generated order-path property).
 
 An exchange names a row's route or its listing venue, never a venue the row is
 merely VALID on: Apple, routed through SMART and listed on NASDAQ, is not
@@ -4205,6 +4210,76 @@ def test_a_dispatched_order_for_a_text_near_a_held_ticker_on_its_exchange_is_not
     assert service.local_questions == [(typed, exchange, '', 'STK')] * 3, (
         f'the catalogue was asked {service.local_questions}: only the text as typed, once for each of the three '
         f'commands that reached the SDK with it, and nothing for the held ticker')
+
+
+def test_no_part_of_a_held_ticker_is_traded_from_its_remembered_contract_on_the_exchange_it_is_held_on(db):
+    """The sweep of the SDK's memory of held positions once more, with what is the holding's own typed beside
+    each part. For EVERY ticker of the near pool, every marked ticker, every ticker of the long pool and every
+    dotted ticker, named or constructed - held on NYSE in USD and remembered, alone, with the catalogue empty
+    and IB listing nothing - every proper part of it (of a long ticker every beginning and every end; of a
+    named dotted one every part without a dot; of a constructed dotted one the text before its first dot, one
+    character to fifteen) is typed three ways: on NYSE, on NYSE in USD, and in USD alone - each a hint the
+    remembered contract satisfies. Each way `buy PART` is refused and nothing reaches the order RPC. And where
+    the part is the first word of the held ticker or the text before its mark, a stop for it on NYSE
+    (``place_protective_order``, which reads the same memory) is not sent, and the answer says it never was.
+
+    No part of a held ticker - its first word, the text before its dot or any other mark, fifteen of its
+    sixteen characters - is traded from the remembered contract because the exchange it is held on, or its
+    currency, was typed with it. IB is asked for the part as typed, on the exchange and in the currency typed,
+    and the catalogue for the part on the exchange typed - and neither for anything else. The whole ticker,
+    typed last on NYSE in USD, is traded from the remembered contract, and neither is asked about it. Nothing
+    is drawn."""
+    accessor = accessor_for(db)
+    accessor.library = MemoryStore({})
+    named_dotted = [spec['symbol'] for spec in (*DOTTED, *LONGER_DOTTED)]
+    held_tickers = list(NEAR_TICKERS) + list(MARKED_TICKERS) + list(LONG_TICKERS) + named_dotted + list(DOTTED_TICKERS)
+    ways = ({'exchange': 'NYSE'}, {'exchange': 'NYSE', 'currency': 'USD'}, {'currency': 'USD'})
+    asked, before_a_dot = collections.Counter(), set()
+    with quiet_logs():                                             # the service logs every question it is put
+        for index, ticker in enumerate(held_tickers):
+            service = ProtectingService(accessor)                  # an IB that lists nothing
+            sdk = sdk_for(service)
+            holding = Contract(conId=61000007 + 104729 * index, symbol=ticker, secType='STK', exchange='NYSE',
+                               currency='USD')
+            sdk._contract_map[ticker] = sdk._to_contract(holding)   # what portfolio() keeps for the row
+            parts = (proper_prefixes(ticker) + proper_suffixes(ticker) if ticker in LONG_TICKERS
+                     else [before_the_dot(ticker)] if ticker in DOTTED_TICKERS
+                     else [part for part in near_parts(ticker) if '.' not in part])
+            for part in parts:
+                beside = f'beside a held {ticker!r}'
+                for hints in ways:
+                    refusal = refused(lambda: sdk.buy(part, quantity=140, market=True, **hints))
+                    assert service.orders == [], (f'`buy {part}` {hints} {beside} was traded from the remembered '
+                                                  f'contract: an order for conId {service.sent_conids()}')
+                    assert refusal == f'Could not resolve symbol: {part}'
+                before_a_mark = part in (first_word(ticker), before_the_dot(ticker)) or (
+                    ticker in MARKED_TICKERS and part == 'BF')
+                if before_a_mark:
+                    stop = sdk.place_protective_order(part, 'SELL', quantity=140, order_type='STP', aux_price=37.25,
+                                                      exchange='NYSE')
+                    assert service.orders == [], (f'a stop for {part!r} on NYSE {beside} was placed on the remembered '
+                                                  f'contract: conId {service.sent_conids()}')
+                    assert not stop.is_success() and stop.not_submitted
+                    assert f'Could not resolve symbol {part}' in stop.error
+                asked['a part'] += 1
+                asked['seven or more characters it starts with'] += part in proper_prefixes(ticker, at_least=7)
+                asked['a first word, or the text before a mark'] += before_a_mark
+            assert set(service.asked_of_ib()) == {
+                (part, 'STK', hints.get('exchange', ''), hints.get('currency', '')) for part in parts for hints in ways}
+            assert set(service.local_questions) == {
+                (part, hints.get('exchange', ''), '', 'STK') for part in parts for hints in ways}, (
+                f'beside a held {ticker!r} the catalogue was asked for more than the parts typed')
+            asked_the_catalogue, asked_ib = len(service.local_questions), len(service.ib_requests)
+            sdk.sell(ticker, quantity=25, market=True, exchange='NYSE', currency='USD')
+            assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+                (holding.conId, ticker)]
+            assert (len(service.local_questions), len(service.ib_requests)) == (asked_the_catalogue, asked_ib), (
+                f'the held {ticker!r} was resolved again')
+            before_a_dot.add(len(before_the_dot(ticker)) if ticker in DOTTED_TICKERS else 0)
+    assert (asked['a part'], asked['seven or more characters it starts with']) == (579, 78), asked
+    assert asked['a first word, or the text before a mark'] == (
+        3 + len(MARKED_TICKERS) + 6 + len(named_dotted) + len(DOTTED_TICKERS)), asked
+    assert before_a_dot == set(range(0, 16)), sorted(before_a_dot)                 # one character ... fifteen
 
 
 def test_for_all_tickers_of_up_to_sixteen_characters_no_proper_part_names_the_row(db):
