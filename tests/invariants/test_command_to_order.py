@@ -951,6 +951,9 @@ def _a_book_and_a_conid_none_of_its_positions_carries(draw):
         numbers.append(st.sampled_from(sorted(-con_id for con_id in held)))
     tickers = sorted({holding.listing.local_symbol or holding.listing.symbol for holding in holdings}
                      | {listing.local_symbol or listing.symbol for listing in LISTINGS} | {'NOSUCH'})
+    # Added 2026-12-14: or, beside it, a ROW NUMBER. Typed alone at the REPL a number names a row of the last
+    # table (statement 5); beside a conId it is no more a second name than a ticker is.
+    tickers += ['1', '2', '3']
     return holdings, draw(st.one_of(numbers)), draw(st.one_of(st.none(), st.sampled_from(tickers)))
 
 
@@ -1026,6 +1029,16 @@ class TestAConIdThatNoOpenPositionCarries:
              requested=None, warm=True, route='sdk', joined=False)
     @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0)], -AMD.con_id, 'AMD'),
              requested=None, warm=False, route='command line', joined=False)
+    # A row number beside the conId, at a REPL whose last table numbered AMD 1 and SHOP 2: beside 0, beside a
+    # number one off AMD's conId, and beside the conId of a flat row. (With a conId that closes nothing
+    # replaced by the row typed beside it, each of the three closed a position and every test passed; with
+    # `--conid 0` taken for no conId from the handler's first line on, the first buys back the SHOP short.)
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0)], 0, '2'),
+             requested=None, warm=True, route='repl', joined=False)
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0)], AMD.con_id + 1, '1'),
+             requested=None, warm=True, route='repl', joined=False)
+    @example(case=([Holding(AMD, 11.0, 150.0), Holding(SHOP, -40.0, 90.0), Holding(TOYOTA, 0.0, 2500.0)],
+                   TOYOTA.con_id, '2'), requested=None, warm=True, route='repl', joined=False)
     @given(case=_a_book_and_a_conid_none_of_its_positions_carries(), requested=_requested_anything,
            warm=st.booleans(), route=st.sampled_from(['sdk', 'command line', 'repl']), joined=st.booleans())
     def test_a_close_that_names_it_sends_nothing_whatever_ticker_is_beside_it(
