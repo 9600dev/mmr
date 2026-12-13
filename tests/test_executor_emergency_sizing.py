@@ -23,6 +23,7 @@ the request and answers UNKNOWN, so no fill is invented). Written before the
 sizing moved into ``trader/trading/emergency_quantity.py``; it must read the
 same after.
 """
+import itertools
 import math
 
 import pandas as pd
@@ -512,7 +513,7 @@ def test_TODAY_a_request_already_attempted_is_kept_when_a_later_entry_makes_it_o
 # ---------------------------------------------------------------------------
 
 import deal  # noqa: E402
-from hypothesis import given, settings, strategies as st  # noqa: E402
+from hypothesis import example, given, settings, strategies as st  # noqa: E402
 
 from trader.strategy import auto_executor as auto_executor_module  # noqa: E402
 from trader.trading import emergency_quantity as emergency_quantity_module  # noqa: E402
@@ -738,6 +739,26 @@ class TestFactsReadOnDemand:
 
 
 class TestABookReadAsFarAsItIsReached:
+    # More items than any book here holds. Every read "to the end" in this
+    # class stops there, so a book that has NO end fails the comparison it is
+    # read for instead of being collected until the machine is out of memory.
+    # That is not hypothetical. Two of the nine mutants mutmut makes of
+    # ``AsReached.__iter__`` have no end: ``position += 1`` -> ``position = 1``
+    # repeats the second item of a two-item book for ever, and ``append(None)``
+    # in place of ``append(next(self._source))`` never asks the source at all.
+    # The one test here that read such a book with a bare ``list(book)`` passed
+    # 1 GB in under four seconds alone, and held 12 GB of a shared machine in a
+    # mutation run before it was killed by hand (review of 2026-12). Whether
+    # that test or a bounded one ran first - "killed", or a runaway that the
+    # score does not count - was decided by microseconds of timing noise.
+    BOUND = 16
+
+    @classmethod
+    def _to_the_end(cls, book):
+        """Everything ``book`` yields - cut off at BOUND items, which is more
+        than any expected answer below has."""
+        return list(itertools.islice(book, cls.BOUND))
+
     @staticmethod
     def _source(taken, items=('a', 'b', 'c')):
         for item in items:
@@ -761,13 +782,43 @@ class TestABookReadAsFarAsItIsReached:
         assert next(again) == 'a' and next(again) == 'b' and taken == ['a', 'b'], 'replayed, not taken twice'
         assert next(again) == 'c' and taken == ['a', 'b', 'c']
         assert next(first) == 'c', 'the first reader sees what the second one took'
-        assert list(book) == ['a', 'b', 'c'] and list(book) == ['a', 'b', 'c'] and taken == ['a', 'b', 'c']
+        assert next(first, 'ended') == 'ended' and next(again, 'ended') == 'ended', \
+            'both readers end where the source ends'
+        assert self._to_the_end(book) == ['a', 'b', 'c'] and self._to_the_end(book) == ['a', 'b', 'c']
+        assert taken == ['a', 'b', 'c']
         assert book.reached() == ('a', 'b', 'c')
 
     def test_an_empty_book_and_a_plain_sequence(self):
-        assert list(AsReached(())) == [] and AsReached(()).reached() == ()
+        assert self._to_the_end(AsReached(())) == [] and AsReached(()).reached() == ()
         book = AsReached(['x', 'y'])
-        assert list(book) == ['x', 'y'] and list(book) == ['x', 'y']
+        assert self._to_the_end(book) == ['x', 'y'] and self._to_the_end(book) == ['x', 'y']
+
+    @settings(max_examples=300, deadline=None)
+    @given(items=st.lists(st.integers(-9, 9), max_size=12), turns=st.lists(st.booleans(), max_size=40))
+    @example(items=[7, 9], turns=[False, False, False])           # two items, one reader, read past its end
+    @example(items=[4], turns=[True, False, True, False])
+    @example(items=[3, 3, 3], turns=[False] * 5 + [True] * 5)     # items that cannot be told apart
+    @example(items=[], turns=[False, True])
+    def test_a_book_ends_where_its_source_ends_for_every_reader_and_on_every_replay(self, items, turns):
+        """For ANY book of up to a dozen items and two readers advanced in ANY
+        order: each reader is given the source's items, in order, and then the
+        end - never an item twice, never one more; nothing is taken from the
+        source ahead of the reader that is furthest along; and a replay, read
+        to the end, is the same items again. No read here can run away."""
+        taken = []
+        book = AsReached(self._source(taken, items))
+        readers, given_to = [iter(book), iter(book)], [[], []]
+        for turn in turns:
+            reader = int(turn)
+            item = next(readers[reader], 'ended')
+            if item == 'ended':
+                assert given_to[reader] == items, 'a reader ended before it had been given every item'
+            else:
+                given_to[reader].append(item)
+                assert given_to[reader] == items[:len(given_to[reader])], 'an item out of order, twice, or too many'
+            assert taken == items[:max(len(given_to[0]), len(given_to[1]))], 'taken ahead of the readers, or twice'
+        assert self._to_the_end(book) == items and self._to_the_end(book) == items
+        assert taken == items and book.reached() == tuple(items)
 
     def test_a_source_that_fails_fails_the_reader_and_keeps_what_was_reached(self):
         def source():
@@ -779,7 +830,7 @@ class TestABookReadAsFarAsItIsReached:
         assert next(reader) == 'a'
         with pytest.raises(KeyError, match='strategy'):
             next(reader)
-        assert book.reached() == ('a',) and list(book) == ['a']
+        assert book.reached() == ('a',) and self._to_the_end(book) == ['a']
 
 
 def _on_demand(observation, log, index):
