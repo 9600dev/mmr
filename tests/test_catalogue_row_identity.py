@@ -3682,6 +3682,145 @@ def test_no_part_of_a_held_ticker_is_traded_from_its_remembered_contract(db):
     assert asked['a first word, or the text before a mark'] == 3 + len(DOTTED) + len(MARKED_TICKERS) + 6, asked
 
 
+def typed_texts_of(ticker: str) -> list:
+    """What the order-path sweeps type of a ticker with a dot: every piece its dots cut it into, every proper
+    beginning and every proper end of it - the texts that a lookup which gives a dot a meaning, a "starts
+    with" or an "ends with" anywhere between the command and the catalogue would take for the ticker."""
+    return list(dict.fromkeys(dot_pieces(ticker) + proper_prefixes(ticker) + proper_suffixes(ticker)))
+
+
+def test_no_piece_beginning_or_end_of_a_dotted_ticker_of_any_size_is_resolved_or_ordered_as_that_ticker(db):
+    """The order-path sweep for a ticker with a dot of ANY size: `MAERSK.B`, `ALIV.SDB`, `BCE.PR.A` and the 41
+    constructed tickers of ``DOTTED_TICKERS`` (a root of every length from one character to fifteen, every
+    number of characters after the dot from none to fourteen, two dots and three; none longer than sixteen
+    characters). Each is stored alone beside a bystander and answered whole on its exchange first, so that the
+    running service remembers it. IB lists nothing near it (``listed_exactly``).
+
+    Typed: every piece the ticker's dots cut it into, every proper beginning and every proper end of it -
+      - bare, where the text has no dot (typed bare, a text with a dot is the catalogue's `TICKER.EXCHANGE`);
+      - WITH each exchange the stored ticker answers on - its route and its listing venue - the dot and all.
+        There the stored row is the one row the exchange leaves, and it would pass the SDK's own listing
+        check, which looks at the venue and never at the symbol.
+    Each way trader_service answers with no row, the SDK resolves nothing, the order is refused and never
+    reaches the order RPC, and the catalogue and IB are asked for the text as typed, on the exchange typed, and
+    for nothing else.
+
+    And the other way round, for every beginning of the ticker that ends before one of its dots: where the
+    row STORED is one whose ticker is that text (`ABC` stored, `ABC.DE.F` typed on its exchange), the same -
+    no row, nothing resolved, the order refused, and only the text as typed asked for. Nothing is drawn; the
+    test counts what it typed, and how often that was the text before a dot."""
+    accessor = accessor_for(db)
+    asked = collections.Counter()
+
+    def nothing_is_resolved_or_ordered(text, exchange, what, listed):
+        """One order, `buy TEXT` on ``exchange``, through the SDK: what went out, what it was refused with, and
+        what the SDK asked on the way - trader_service once, for the text as typed, and was answered with no
+        row; then IB once, for the same."""
+        service = Service(accessor, ib=listed_exactly(listed, POOL_BYSTANDER))     # IB lists what is stored, only
+        refusal = refused(lambda: sdk_for(service).buy(text, quantity=140, market=True, exchange=exchange))
+        assert service.orders == [], f'{what}: sent {service.sent_conids()}'
+        assert refusal == f'Could not resolve symbol: {text}', what                # ... what resolving nothing says
+        assert service.local_questions == [(text, exchange, '', 'STK')], (
+            f'{what}: the catalogue was asked {service.local_questions}')
+        assert service.local_answers == [[]], f'{what}: trader_service answered with {service.local_answers}'
+        assert service.asked_of_ib() == [(text, 'STK', exchange, '')], f'{what}: IB was asked {service.asked_of_ib()}'
+
+    with quiet_logs():                                             # the service logs every question it is put
+        for about in list(LONGER_DOTTED) + dotted_pool():
+            ticker, venues = about['symbol'], venues_of(about)
+            accessor.library = MemoryStore({'watch': [definition(**POOL_BYSTANDER), definition(**about)]})
+            accessor.invalidate_resolver_cache()
+            for venue in venues:
+                assert accessor.resolve_symbol(ticker, exchange=venue) == [definition(**about)]   # ... and remembered
+            for text in typed_texts_of(ticker):
+                for exchange in ([''] if '.' not in text else []) + venues:
+                    way = ('bare' if not exchange else 'on its listing venue' if exchange == venues[-1]
+                           else 'on its route')
+                    nothing_is_resolved_or_ordered(
+                        text, exchange, f'{text!r} on {exchange!r}, a part of the stored {ticker!r}', listed=about)
+                    asked[way] += 1
+                    asked[('before a dot', way)] += text in stems(ticker)
+            for stem in stems(ticker):
+                only_the_stem = dict(about, symbol=stem)
+                accessor.library = MemoryStore({'watch': [definition(**POOL_BYSTANDER), definition(**only_the_stem)]})
+                accessor.invalidate_resolver_cache()
+                for venue in venues:
+                    assert accessor.resolve_symbol(stem, exchange=venue) == [definition(**only_the_stem)]
+                    nothing_is_resolved_or_ordered(
+                        ticker, venue, f'{ticker!r} on {venue!r}, where only {stem!r} is stored', listed=only_the_stem)
+                asked['only the text before a dot stored'] += 1
+    # 43 texts of the three named tickers and 810 of the constructed ones; 19 + 377 of them have no dot
+    assert (asked['on its listing venue'], asked['bare']) == (43 + 810, 19 + 377), asked
+    # ... and once more on the route, for the tickers that are routed through SMART and listed elsewhere:
+    # `BCE.PR.A`, and twenty of the constructed ones
+    assert asked['on its route'] == sum(len(typed_texts_of(spec['symbol'])) for spec in (
+        *LONGER_DOTTED, *dotted_pool()) if len(venues_of(spec)) == 2) == 15 + 396, asked
+    assert sum(len(venues_of(spec)) == 2 for spec in dotted_pool()) == 20
+    # a stem for every dot: 4 + 51; the 3 + 41 that end before a ticker's FIRST dot have no dot themselves
+    assert (asked[('before a dot', 'on its listing venue')], asked[('before a dot', 'bare')]) == (4 + 51, 3 + 41), asked
+    assert asked['only the text before a dot stored'] == 4 + 51, asked
+
+
+def test_no_piece_beginning_or_end_of_a_held_dotted_ticker_of_any_size_is_traded_from_its_remembered_contract(db):
+    """The SDK's memory of held positions, swept for a ticker with a dot of ANY size - the same 44 tickers.
+    Each is held alone beside AMD, on the exchange it is listed on, and remembered - by ``portfolio()``, the
+    writer of that memory - with the catalogue empty and IB listing nothing. `buy TEXT` for every piece its
+    dots cut it into, every proper beginning and every proper end:
+      - bare, where the text has no dot;
+      - WITH the exchange the position is held on, the dot and all - a hint the remembered contract
+        satisfies: the SDK's check of a remembered contract looks at the venue and never at the symbol.
+    Each is refused, nothing reaches the order RPC, and IB is asked for the text as typed, on the exchange
+    typed. The whole ticker, typed last on its exchange, is traded from the remembered contract, and neither
+    the catalogue nor IB is asked about it.
+
+    And the other way round, for every beginning of the ticker that ends before one of its dots: where the
+    position HELD is one whose ticker is that text (`ABC` held, `ABC.DE.F` typed on the exchange it is held
+    on), the order is refused and nothing is sent - a held ticker is not the text before a dot of the text
+    typed. Nothing is drawn."""
+    accessor = accessor_for(db)
+    accessor.library = MemoryStore({})
+    asked = collections.Counter()
+    with quiet_logs():                                             # the service logs every question it is put
+        for about in list(LONGER_DOTTED) + dotted_pool():
+            ticker, held_on = about['symbol'], venues_of(about)[-1]
+            service, sdk = holding_sdk(accessor, dict(about, primary=held_on))           # an IB that lists nothing
+            typed = [(text, exchange) for text in typed_texts_of(ticker)
+                     for exchange in ([''] if '.' not in text else []) + [held_on]]
+            for text, exchange in typed:
+                way = 'with its exchange' if exchange else 'bare'
+                refusal = refused(lambda: sdk.buy(text, quantity=140, market=True, exchange=exchange))
+                assert service.orders == [], (
+                    f'`buy {text}` on {exchange!r} beside a held {ticker!r} was traded from the remembered '
+                    f'contract: an order for conId {service.sent_conids()}')
+                assert refusal == f'Could not resolve symbol: {text}', (text, exchange, ticker)
+                asked[way] += 1
+                asked[('before a dot', way)] += text in stems(ticker)
+            assert set(service.asked_of_ib()) == {(text, 'STK', exchange, '') for text, exchange in typed}
+            beyond = set(service.local_questions) - {(text, exchange, '', 'STK') for text, exchange in typed}
+            assert not beyond, (f'beside a held {ticker!r} the catalogue was asked for more than the texts typed: '
+                                f'{sorted(beyond)}')
+            assert len(set(service.local_questions)) == len(typed)
+            asked_the_catalogue = len(service.local_questions)
+            sdk.sell(ticker, quantity=25, market=True, exchange=held_on)
+            assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+                (about['con_id'], ticker)]
+            assert len(service.local_questions) == asked_the_catalogue, f'the held {ticker!r} was resolved again'
+            for stem in stems(ticker):
+                service, sdk = holding_sdk(accessor, dict(about, symbol=stem, primary=held_on))
+                refusal = refused(lambda: sdk.buy(ticker, quantity=140, market=True, exchange=held_on))
+                assert service.orders == [], (
+                    f'`buy {ticker}` on {held_on!r} beside a held {stem!r} was traded from the remembered '
+                    f'contract: an order for conId {service.sent_conids()}')
+                assert refusal == f'Could not resolve symbol: {ticker}', (ticker, stem)
+                assert service.asked_of_ib() == [(ticker, 'STK', held_on, '')]
+                assert service.local_questions == [(ticker, held_on, '', 'STK')], (
+                    f'beside a held {stem!r} the catalogue was asked {service.local_questions}')
+                asked['only the text before a dot held'] += 1
+    assert (asked['with its exchange'], asked['bare']) == (43 + 810, 19 + 377), asked
+    assert (asked[('before a dot', 'with its exchange')], asked[('before a dot', 'bare')]) == (4 + 51, 3 + 41), asked
+    assert asked['only the text before a dot held'] == 4 + 51, asked
+
+
 def test_for_all_tickers_of_up_to_sixteen_characters_no_proper_part_names_the_row(db):
     """For ALL texts of sixteen characters written as IB writes a ticker (``sixteen_characters``:
     upper-case letters and digits in one to four words) and EVERY ticker such a text gives when
