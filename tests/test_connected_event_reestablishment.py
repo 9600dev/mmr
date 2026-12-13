@@ -563,13 +563,19 @@ def _heard_by_the_trader(monkeypatch) -> list:
     return heard
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW-WP-22-5: Trader.connected_event wipes the farms a NEW connection reported broken while it was being '
-    'made. The gateway states them inside the handshake; the trader hears and records them; and the reconnect '
-    'then calls connected_event, which resets the farm list "for a new connection" (trading_runtime.py '
-    '851-860) - after that connection has spoken. IB says a farm\'s state once, so a trader that reconnects '
-    'to a gateway with every farm broken reports none, and the one alert there is for a gateway cut off from '
-    'IBKR is never raised.'))
+# NEW-WP-22-5, repaired 2026-12-11 ("a connection's farm report belongs to the
+# connection that made it"). What was wrong: Trader.connected_event wiped the
+# farms a NEW connection reported broken while it was being made. The gateway
+# states them inside the handshake; the trader heard and recorded them; and the
+# reconnect then called connected_event, which reset the farm list "for a new
+# connection" - after that connection had spoken. IB says a farm's state once,
+# so a trader that reconnected to a gateway with every farm broken reported
+# none, and the one alert there is for a gateway cut off from IBKR was never
+# raised. Since the repair the list is the connection's from its first message
+# (Trader._farm_epoch) and connected_event resets only a connection that has
+# said nothing. The test below was written as a strict expected failure, on a
+# tree without the repair; with the repair it is a plain test.
+
 def test_the_farms_a_reconnect_is_told_are_broken_while_it_connects_are_known_to_the_trader(
         world, monkeypatch, caplog):
     """The gateway comes back from a drop cut off from IBKR, and tells the
