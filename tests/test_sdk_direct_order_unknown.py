@@ -2007,7 +2007,7 @@ def test_what_the_placement_hands_the_order_entry_when_the_link_broke_is_the_ser
     assert str(ours).endswith(f"inner_exception:\n    <class 'BrokenPipeError'>: {OS_SAYS['EPIPE']}")
 
 
-def test_the_verdicts_on_an_intent_that_ended_in_an_exception_are_the_three_the_service_has():
+def test_the_verdicts_on_an_intent_that_ended_in_an_exception_are_the_three_the_service_has(tmp_path):
     """THE_LINK_BROKE has the service's verdict on the intent three times - UNKNOWN,
     RETRYABLE, REJECTED - and not one. Read from the service's source, those
     are the verdicts it has for an intent that ended in an exception; and
@@ -2015,12 +2015,28 @@ def test_the_verdicts_on_an_intent_that_ended_in_an_exception_are_the_three_the_
     errno: its sentence for a receipt that never came is something it could
     not know (UNKNOWN where the intent had reserved a broker order, RETRYABLE
     where it had reserved none), and what the operating system says by itself
-    is not (REJECTED, with no order reserved)."""
+    is not (REJECTED, with no order reserved).
+
+    And each of the three is what the service hands its order entry, class and
+    words, for an intent it names itself: its own direct path and intent
+    wrapper, run as they are over its real journal. What stands in is the
+    placement inside them, which ends in that exception with that much
+    reserved - by the real reservation.
+
+    (The words were read from the source - ``return
+    SuccessFail.fail(error=f'{status}: intent {intent_id}: {ex}')`` - until
+    fix unit U19 (BUG-30) and its narrowing rewrote that statement. They are
+    what they were. The answer of the wrapper now also carries the intent's id
+    and, where the journal it read is the one in force and filed the intent
+    REJECTED - on the direct path RETRYABLE as well - the statement that
+    nothing was sent: tests/test_intent_exception_arm_statement.py.)"""
+    from staged_broker import audit, staged_stack
+    from trader.common.ib_compat import new_market_order
+    from trader.objects import Action
     from trader.trading import trading_runtime
     source = inspect.getsource(trading_runtime.Trader._run_order_intent)
     assert re.search(r"status = \('UNKNOWN' if reserved and reserved\['orders'\] else\s+"
                      r"'RETRYABLE' if _is_transient_refusal\(ex\) else 'REJECTED'\)", source)
-    assert "return SuccessFail.fail(error=f'{status}: intent {intent_id}: {ex}')" in source
     for name in OS_SAYS:
         assert trading_runtime._is_transient_refusal(RuntimeError(a_receipt_that_never_came(OS_SAYS[name])))
         assert not trading_runtime._is_transient_refusal(the_os_error(name))
@@ -2033,6 +2049,41 @@ def test_the_verdicts_on_an_intent_that_ended_in_an_exception_are_the_three_the_
     assert re.fullmatch(r'REJECTED: intent simple:[0-9a-f]{32}: ' + re.escape(OS_SAYS['ECONNRESET']),
                         said['its verdict that the intent was rejected'])
     assert len(said) == 3
+
+    # What the placement ends in, and whether the intent has reserved a broker order by then.
+    a_receipt_never_came = RuntimeError(a_receipt_that_never_came(OS_SAYS['ECONNRESET']))
+    ends_in = {"the service's verdict on the intent": (a_receipt_never_came, True),
+               'its verdict that the intent can be tried again': (a_receipt_never_came, False),
+               'its verdict that the intent was rejected': (the_os_error('ECONNRESET'), False)}
+
+    async def as_the_real_placement_hands_each_on():
+        stack, handed_on = staged_stack(tmp_path, held=-340), {}
+        try:
+            for what, (raised, an_order_is_reserved) in ends_in.items():
+                async def ends(contract, action, equity_amount, quantity, *as_asked, **options):
+                    if an_order_is_reserved:             # the real reservation, as the chokepoint makes it
+                        order = new_market_order(str(action), quantity, account=stack.trader.ib_account,
+                                                 transmit=True, tif='DAY')
+                        await stack.trader.reserve_broker_order(order, is_exit=True, contract=contract)
+                    raise raised
+
+                stack.trader._place_order_simple = ends
+                observable = await stack.trader.place_order_simple(
+                    contract=audit(), action=Action.BUY, equity_amount=None, quantity=340.0, limit_price=None,
+                    market_order=True, stop_loss_percentage=0.0)
+                thrown: list = []
+                observable.subscribe(on_error=thrown.append)
+                (handed_on[what],) = thrown
+        finally:
+            stack.close()
+        return handed_on
+
+    def whatever_the_intent(words):                      # the service names it: 32 hex digits, new each time
+        return re.sub(r'simple:[0-9a-f]{32}', 'simple:<32 hex digits>', words)
+
+    handed_on = asyncio.run(as_the_real_placement_hands_each_on())
+    assert {what: (type(raised), whatever_the_intent(str(raised))) for what, raised in handed_on.items()} == {
+        what: (type(THE_LINK_BROKE[what]('ECONNRESET')), whatever_the_intent(words)) for what, words in said.items()}
 
 
 def test_words_that_answer_say_what_their_test_decides_whatever_they_are_made_of():
