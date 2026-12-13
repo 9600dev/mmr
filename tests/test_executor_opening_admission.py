@@ -384,6 +384,91 @@ def test_the_lots_the_executor_holds_reach_the_decision(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# The same gates when the BUY is an ADD
+# ---------------------------------------------------------------------------
+#
+# "The stale-bar, cooldown and double-arm gates apply to adds." The decision's
+# half of that is the spec (tests/invariants/test_open_implies_every_gate.py).
+# This is the worker's half: the facts it hands the decision - the kill switch,
+# its mode and arming, the executed bar, the cooldown, the bar's age - are its
+# own, and every scenario above reaches them with the strategy FLAT. A worker
+# that hid one of them from the decision for a BUY while it held a lot ("no
+# dedup for an add", "every bar is fresh for an add", "a live service is paper
+# for an add") agreed with all of those - and, the cooldown apart, with the
+# older executor files that test admission (786 tests, 2026-12-13).
+
+_ADD_AT = TS + pd.Timedelta(minutes=1)
+
+
+def _an_add(**changes):
+    """The second lot of a strategy that declares two adds: 37 more shares."""
+    return make_work(**dict(dict(quantity=37, pyramid_max_adds=2, bar_ts=_ADD_AT), **changes))
+
+
+def _go_live(executor, monkeypatch):
+    executor.paper_trading = False
+    monkeypatch.setenv('MMR_AUTO_EXECUTE_LIVE', '1')
+
+
+# (what is in the way; the service the first lot was bought on and whether the strategy is paper_only;
+#  how it gets in the way of the add; the add as it then arrives; the words of its skip row; how it is cleared)
+IN_THE_WAY_OF_AN_ADD = [
+    # (the worker stops at its own switch before it asks the decision, so there is no skip row to read;
+    #  the decision has the same switch behind it, and which of the two refuses is not pinned)
+    ('the kill switch', dict(), lambda executor, patch: patch.setenv('MMR_AUTO_EXECUTE_DISABLED', '1'),
+     dict(), None, lambda executor, patch: patch.delenv('MMR_AUTO_EXECUTE_DISABLED')),
+    ('the cooldown', dict(), lambda executor, patch: setattr(executor, 'cooldown_seconds', 3600.0),
+     dict(), 'cooldown active', lambda executor, patch: setattr(executor, 'cooldown_seconds', 0)),
+    ('the bar the first lot was bought on', dict(), None, dict(bar_ts=TS), 'already executed for bar', None),
+    ('a bar half an hour old', dict(), None, dict(bar_ts=TS - pd.Timedelta(minutes=30)), 'stale_bar: bar age', None),
+    ('a live service that is no longer armed', dict(paper_trading=False, armed=True),
+     lambda executor, patch: patch.delenv('MMR_AUTO_EXECUTE_LIVE'),
+     dict(), 'MMR_AUTO_EXECUTE_LIVE', lambda executor, patch: patch.setenv('MMR_AUTO_EXECUTE_LIVE', '1')),
+    ('a paper_only strategy whose service went live', dict(paper_only=True), _go_live,
+     dict(paper_only=True), 'paper_only strategy in live trading mode',
+     lambda executor, patch: setattr(executor, 'paper_trading', True)),
+    ('a strategy that is not RUNNING', dict(), None, dict(state_running=False), 'strategy is not RUNNING', None),
+    ('a strategy that is disarmed', dict(), None, dict(auto_execute=False), 'auto_execute is false', None),
+]
+
+
+@pytest.mark.parametrize('first_lot,put_in_the_way,arrives_as,words,clear', [row[1:] for row in IN_THE_WAY_OF_AN_ADD],
+                         ids=[row[0] for row in IN_THE_WAY_OF_AN_ADD])
+def test_an_add_is_refused_by_the_gate_that_would_refuse_a_first_entry(
+        tmp_path, monkeypatch, first_lot, put_in_the_way, arrives_as, words, clear):
+    """The executor holds the first lot. With ONE thing in the way the add is
+    refused before any proposal exists - by name, where a skip row is written -
+    and the holding is what it was; with that thing out of the way the same add
+    goes out: it was that gate and nothing else."""
+    paper_only = first_lot.get('paper_only', False)
+    executor, sdk = _executor(tmp_path, monkeypatch,
+                              **{key: value for key, value in first_lot.items() if key != 'paper_only'})
+    executor._process_signal(make_work(quantity=37, pyramid_max_adds=2, paper_only=paper_only))
+    position = executor.state.open_position(OWNER, CONID)
+    assert (position['quantity'], position['lots']) == (37, 1) and len(sdk.propose_calls) == 1
+
+    if put_in_the_way is not None:
+        put_in_the_way(executor, monkeypatch)
+    executor._process_signal(_an_add(**arrives_as))
+
+    assert len(sdk.propose_calls) == 1 and sdk.approve_calls == [100], 'nothing was proposed for the add'
+    position = executor.state.open_position(OWNER, CONID)
+    assert (position['quantity'], position['lots']) == (37, 1) and sdk.broker[CONID] == 37
+    assert [decision[1] for decision in _decisions(executor)].count('open') == 1, 'only the first lot was opened'
+    if words is not None:
+        action, decision, reason = _decisions(executor)[-1]
+        assert (action, decision) == ('BUY', 'skip') and words in reason
+
+    if clear is not None:
+        clear(executor, monkeypatch)
+    executor._process_signal(_an_add(paper_only=paper_only, bar_ts=_ADD_AT + pd.Timedelta(minutes=1)))
+
+    position = executor.state.open_position(OWNER, CONID)
+    assert (position['quantity'], position['lots']) == (74, 2) and sdk.broker[CONID] == 74
+    assert len(sdk.propose_calls) == 2 and sdk.approve_calls == [100, 101]
+
+
+# ---------------------------------------------------------------------------
 # The decision is exactly its gates (the mutation oracle for decide_signal)
 # ---------------------------------------------------------------------------
 
