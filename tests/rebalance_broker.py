@@ -63,6 +63,9 @@ class Broker:
         self.positions: dict[str, float] = {str(s): float(q) for s, q in (positions or {}).items()}
         self._next_order_id = first_order_id
         self._executions = 0
+        # The day executions are stamped with. One day (T0) unless a test moves it: a sleeve that has
+        # traded for months has receipts of several trade dates, and a batch's are of its own day.
+        self.clock: dt.datetime = T0
 
     # -- the operator's approval reaches the broker --------------------------------------------
     def submit(self, proposal_id: int, symbol: str, action: str, quantity: float) -> BrokerOrder:
@@ -81,7 +84,7 @@ class Broker:
         self._executions += 1
         receipt = Execution(exec_id=f'0000e.{order_id}.{len(order.receipts) + 1:02d}', order_id=order_id,
                             shares=float(shares), cum_qty=order.filled + float(shares), price=100.0,
-                            time=T0 + dt.timedelta(minutes=self._executions), account=ACCOUNT,
+                            time=self.clock + dt.timedelta(minutes=self._executions), account=ACCOUNT,
                             perm_id=order_id * 10)
         order.receipts.append(receipt)
         order.status = 'Filled' if order.total - order.filled <= 1e-9 else 'Submitted'
