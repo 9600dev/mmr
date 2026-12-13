@@ -5852,13 +5852,15 @@ class Trader():
             executed = [p for p in proposals if p.status == 'EXECUTED' and p.order_ids]
             if executed:
                 from trader.data.event_store import EventStore
-                from trader.trading.proposal_outcome import fill_outcome
+                from trader.trading.proposal_outcome import events_for_proposal, fill_outcome
                 created = [p.created_at for p in executed if p.created_at]
                 since = (min(created) - dt.timedelta(days=1)) if created else None
                 events = EventStore(self.duckdb_path).query_by_order_ids(
                     [o for p in executed for o in p.order_ids], since=since)
                 for p in executed:
-                    mine = [e for e in events if e.order_id in set(p.order_ids)]
+                    # `since` is the OLDEST proposal's bound; each proposal has
+                    # its own, the same one the SDK reads its outcome through.
+                    mine = events_for_proposal(events, p.order_ids, p.created_at)
                     qty = p.quantity if (p.quantity is not None and p.quantity == p.quantity) else None
                     known_outcomes[p.id] = fill_outcome(
                         mine, p.order_ids, qty, action=p.action)['outcome']

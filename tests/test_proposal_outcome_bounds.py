@@ -8,17 +8,21 @@ so the events it reads from the journal are bounded in time:
 
     sdk._proposal_fill_outcomes   since = oldest proposal - 1 day, and a
                                   per-proposal floor of its own creation - 1 day
-    Trader.reconcile_with_broker  since = oldest proposal - 1 day, no floor
+    Trader.reconcile_with_broker  since = oldest proposal - 1 day, and the same
+                                  floor (it had none until 2026-12-14: BUG-45)
     EventStore.query_by_order_ids applies `since`
 
 None of the three was reached by a test whose events were not stamped "now":
 `since=None` in either caller, the floor removed, and the SQL clause never
 applied each passed everything.
 
-Two defects sit beside the guard and are pinned as strict xfails (BUG-45):
-there is no UPPER bound, so an old proposal reads a newer order's fill; and
-reconcile has no per-proposal floor, so one old EXECUTED proposal in the batch
-lets a recent one be settled from a 90-day-old order.
+Two defects sat beside the guard (BUG-45). There is no UPPER bound, so an old
+proposal reads a newer order's fill: still pinned as a strict xfail, for the
+owner's decision N14. And reconcile had no per-proposal floor, so one old
+EXECUTED proposal in the batch let a recent one be settled from a 90-day-old
+order: repaired, both readers now select through
+``proposal_outcome.events_for_proposal`` (tests/test_proposal_event_selection.py),
+and its test here is a plain one.
 
 Instants are fixed. `reconcile` reads the clock to decide which EXECUTED
 proposals are recent enough to check; it is pinned for those tests.
@@ -267,9 +271,11 @@ def test_reconcile_judges_filled_against_the_shares_the_proposal_asked_for(book,
 # BUG-45: the bounds that are missing
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason='BUG-45: a proposal\'s order events have no upper bound, so a '
-                                       'proposal whose order was cancelled unfilled reports the fill '
-                                       'of a later order that re-uses the id')
+@pytest.mark.xfail(strict=True, reason='decision needed: N14 (what ends a proposal\'s order events when IB '
+                                       're-issues its order number; the undecided part of BUG-45) - a '
+                                       'proposal\'s order events have no upper bound, so a proposal whose '
+                                       'order was cancelled unfilled reports the fill of a later order '
+                                       'that re-uses the id')
 @pytest.mark.parametrize('through', ['detail', 'listing'])
 def test_a_proposal_does_not_report_the_fill_of_a_newer_order_that_got_its_id(book, through):
     old = book.executed(OLD)
@@ -285,11 +291,10 @@ def test_a_proposal_does_not_report_the_fill_of_a_newer_order_that_got_its_id(bo
         assert book.listing()[old] == 'cancelled_unfilled'
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-45: reconcile reads order events from the oldest EXECUTED '
-                                       'proposal on with no per-proposal floor, so a recent proposal '
-                                       'is settled (warning downgraded to info) from a 90-day-old '
-                                       'order that had its id')
 def test_reconcile_does_not_settle_a_recent_proposal_from_an_older_proposal_s_order(book, monkeypatch):
+    """BUG-45, the floor: reconcile read order events from the oldest EXECUTED
+    proposal on with no per-proposal floor, so a recent proposal was settled
+    (warning downgraded to info) from a 90-day-old order that had its id."""
     book.executed(OLD)
     book.filled(OLD + dt.timedelta(seconds=1), 5.0, 8.0)
     new = book.executed(NOW)             # its own order left no journal event; IB no longer reports it

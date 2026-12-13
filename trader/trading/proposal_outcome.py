@@ -8,9 +8,12 @@ EXECUTED, so the ledger alone can't tell a filled trade from a dud.
 Rather than mutate the audit trail, the outcome is DERIVED at read time from
 the order events trader_service persists in ``trading_events``
 (ORDER_FILLED rows are fill deltas; ORDER_CANCELLED / ORDER_REJECTED carry
-the broker status). Pure function — no I/O.
+the broker status). Two pure functions, no I/O: which journal events are a
+proposal's own (``events_for_proposal``), and what they add up to
+(``fill_outcome``).
 """
-from typing import Any, Iterable, Optional
+import datetime as dt
+from typing import Any, Iterable, List, Optional
 
 from trader.data.fill_pairing import fill_price_or_none
 
@@ -33,6 +36,36 @@ def _side(value: Any) -> str:
     """``'BUY'`` / ``'SELL'``, or ``''`` when ``value`` names neither."""
     side = str(value or '').strip().upper()
     return side if side in ('BUY', 'SELL') else ''
+
+
+def events_for_proposal(events: Iterable[Any], order_ids: Iterable[Any],
+                        created_at: Optional[dt.datetime]) -> List[Any]:
+    """The journal events that are a proposal's own: those of its order ids
+    that are not older than a day before the proposal was created.
+
+    A proposal records bare order ids, and IB has handed the same id out
+    again (after a gateway recreate; a paper-account reset restarts the
+    sequence), so an id alone also names an older order. The proposal table
+    and the journal are stamped by different processes: a day of slack absorbs
+    their zone difference, and beyond it an event is a stranger's. An event
+    with no timestamp is kept, and with ``created_at`` None there is no floor.
+
+    ONE rule for the two readers of a proposal's outcome - the SDK
+    (``MMR._proposal_fill_outcomes``: `mmr proposals`, `proposals show`) and
+    ``Trader.reconcile_with_broker`` - which is why it is a function. The
+    SDK had the floor; reconcile read the same journal for the same purpose
+    without it, and settled a recent proposal ("the order journal records the
+    outcome: filled", info) from a 90-day-old order that had carried its
+    number (BUG-45).
+
+    The events keep the order they were given in. Ids are compared as they
+    are stored, with no coercion. There is no UPPER bound: a newer order that
+    re-uses the id is still read as the proposal's (decision N14).
+    """
+    ids = set(order_ids)
+    floor = (created_at - dt.timedelta(days=1)) if created_at else None
+    return [e for e in events if e.order_id in ids
+            and (floor is None or e.timestamp is None or e.timestamp >= floor)]
 
 
 def fill_outcome(events: Iterable[Any], order_ids: Iterable[int],

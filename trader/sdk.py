@@ -2336,7 +2336,7 @@ class MMR:
             return {}
         try:
             from trader.data.event_store import EventStore
-            from trader.trading.proposal_outcome import fill_outcome
+            from trader.trading.proposal_outcome import events_for_proposal, fill_outcome
             cfg = self._container.config()
             store = EventStore(cfg.get('duckdb_path', ''))
             created = [p.created_at for p in executed if p.created_at]
@@ -2350,9 +2350,9 @@ class MMR:
             return {}
         out = {}
         for p in executed:
-            floor = (p.created_at - dt.timedelta(days=1)) if p.created_at else None
-            mine = [e for e in events if e.order_id in set(p.order_ids)
-                    and (floor is None or e.timestamp is None or e.timestamp >= floor)]
+            # The per-proposal bound (its own creation less a day), by the one
+            # rule reconcile reads the same journal through.
+            mine = events_for_proposal(events, p.order_ids, p.created_at)
             qty = p.quantity if (p.quantity is not None and p.quantity == p.quantity) else None
             # The proposal's action names the entry side: bracket / stop legs
             # trade the other side and are not fills of the proposal.
