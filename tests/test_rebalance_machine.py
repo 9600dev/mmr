@@ -60,11 +60,22 @@ check reads): 3 of 5; nothing changed: 5 of 5 pass. Each of them fails a pinned 
 
 A sleeve also DECIDES more than once, and until the third review every sleeve here had one targets
 file: `propose` was typed again and again for the same decision, and the only earlier batch was one
-journaled before the first step. A journal check that looks at the newest batch only (sixty shares
-journaled last month hide forty bought this morning) failed no pinned sequence because of it - only
-the machine, in about half its runs. `Sleeve.decide_again` writes the sleeve's next targets file (the
-next session, the same weights unless told otherwise) - a new batch to everything that tells batches
-apart; the machine has a rule for it; and that defect has pinned sequences below.
+journaled before the first step. Two things passed because of it. A journal check that looks at the
+newest batch only (sixty shares journaled last month hide forty bought this morning) failed no pinned
+sequence - only the machine, in about half its runs. And a HALF fix of BUG-09, which refuses a batch
+while orders of THAT batch are working, made all four BUG-09 markers expire exactly as the right fix
+does and left the machine green, while the next decision - a new targets file, so a new batch - was
+still proposed in full beside the working orders. `Sleeve.decide_again` writes the sleeve's next
+targets file (the next session, the same weights unless told otherwise); the machine has a rule for
+it; and both defects have pinned sequences below, the second as strict xfails that name BUG-09 and
+outlive the half fix.
+
+Measured with that rule (2026-12-14, ten fresh example databases each, the shrink phase off): nothing
+changed, 0 of 10 runs fail; the right fix of BUG-09 (any working order of the sleeve refuses), 0 of 10;
+the half fix keyed on the batch - told apart by its source, or by the as_of in its metadata - 10 of 10
+each, where it was 0 of 6 without the rule; the three journal checks that look at the newest batch
+only, 7, 5 and 5 of 10 - a search still finds those about every other time, and what finds them every
+time is the pinned sequences and the spec's histories of several batches.
 """
 from __future__ import annotations
 
@@ -911,6 +922,221 @@ def test_on_the_real_stack_last_months_journal_does_not_hide_this_mornings_fill(
     assert typed('reconcile', *sleeve[:2])[0] == 0 and journal.holdings('s2p') == {'AAPL': 25.0}
     assert typed('propose', *sleeve, '--today', '2026-09-29') == (1, '')
     assert capsys.readouterr().err.startswith('refused (NOTHING_TO_DO)') and len(store.query(limit=50)) == 2
+
+
+# ---------------------------------------------------------------------------
+# A sleeve decides again (2): BUG-09, the half a fix keyed on the batch leaves open
+# ---------------------------------------------------------------------------
+#
+# Every BUG-09 sequence above types `propose` twice for the SAME decision. A fix that refuses a batch
+# while orders of that batch are working - the shape DUPLICATE_BATCH already has - stops all of them,
+# and the next decision, which is a new batch, is still proposed in full beside the working orders
+# (third review: such a fix expired the four markers above exactly as the right one does, and nothing
+# else failed). The markers below are BUG-09's as well and stay red under that fix. Each states harm in
+# shares or dollars, not the way a fix must reach it: "create nothing" and "size net of what is still
+# working" both satisfy them.
+
+def _the_next_decision_while_the_previous_batch_is_working(partly_filled: bool, weights=None) -> Sleeve:
+    """The first batch (BUY 100 AAA, BUY 125 BBB) is approved after the close and rests at the broker.
+    The strategy decides again - the next session's targets file - and `propose` is typed for it."""
+    sleeve = _first_batch_working()
+    if partly_filled:
+        aaa, bbb = sorted(sleeve.broker.working_orders(), key=lambda order: order.symbol)
+        sleeve.broker.fill(aaa.order_id, 80)                 # 80 of 100 AAA: still working
+        sleeve.broker.fill(bbb.order_id, 125)                # BBB complete
+        sleeve.reconcile()                                   # ... and journaled
+    sleeve.decide_again(weights)
+    sleeve.propose()
+    return sleeve
+
+
+def test_the_scenario_the_next_decision_is_another_batch_than_the_one_resting_at_the_broker():
+    sleeve = _first_batch_working()
+    try:
+        sleeve.decide_again()
+        assert {record.source for record in sleeve.gateway.proposals} == {'rebalance:s2p:2026-09-28'}
+        assert (sleeve.targets.source, sleeve.targets.as_of.isoformat(), sleeve.today) == (
+            'rebalance:s2p:2026-09-29', '2026-09-29', '2026-09-29')
+        assert sleeve.target == {'AAA': 100, 'BBB': 125, 'CCC': 0, 'DDD': 0}             # the same weights
+        assert [(o.symbol, o.status, o.remaining) for o in sleeve.broker.working_orders()] == [
+            ('AAA', 'PreSubmitted', 100.0), ('BBB', 'PreSubmitted', 125.0)]
+        sleeve.check()                                       # deciding again asks for nothing
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: the NEXT decision (a new targets file, so a new batch) proposed while the '
+                          'previous batch\'s orders are still working at the broker creates the whole batch '
+                          'again - BUY 100 AAA and BUY 125 BBB beside the working 100 and 125. A fix that '
+                          'refuses only while orders of the batch being planned are working leaves this open')
+@pytest.mark.parametrize('partly_filled', [False, True], ids=['nothing filled', '80 of 100 filled and journaled'])
+def test_the_next_decision_proposed_while_the_previous_batch_is_working_asks_for_no_share_twice(partly_filled):
+    """Either answer is right: create nothing, or size net of what is still working."""
+    sleeve = _the_next_decision_while_the_previous_batch_is_working(partly_filled)
+    try:
+        assert sleeve.asked_twice() == {}
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: the dry run of the NEXT decision, made while the previous batch\'s orders '
+                          'are working, sizes the working shares again (BUY 100 AAA beside a working BUY 100 '
+                          'AAA), with no warning')
+def test_a_plan_of_the_next_decision_made_while_the_previous_batch_is_working_does_not_size_it_again():
+    sleeve = _first_batch_working()
+    try:
+        sleeve.decide_again()
+        twice = {}
+        for action, shares, name in sleeve.planned() or []:
+            held, target = sleeve.held(name), sleeve.target[name]
+            asking = held + sleeve.working(name) + (shares if action == 'BUY' else -shares)
+            if not min(held, target) <= asking <= max(held, target):
+                twice[name] = f'{action} {shares:g} beside {sleeve.working(name):+g} working: would end at {asking:g}'
+        assert twice == {}
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: a next decision that wants MORE of a name whose order is still working is '
+                          'sized as if nothing were working - BUY 100 AAA beside a working BUY 50 AAA, where '
+                          'the target is 100. A fix that refuses only an order identical to a working one '
+                          'leaves this open')
+def test_a_next_decision_that_wants_more_of_a_working_name_asks_only_for_the_difference():
+    """The first decision targets 50 AAA and its order rests at the broker; the next targets 100 AAA and
+    125 BBB. Fifty are already asked for: the sleeve may ask for fifty more, or wait."""
+    sleeve = Sleeve({'AAA': 0.25})
+    try:
+        _, (first,) = sleeve.propose()
+        sleeve.operator.approve(first)
+        assert (sleeve.working('AAA'), sleeve.target['AAA']) == (50.0, 50)
+        sleeve.decide_again({'AAA': 0.5, 'BBB': 0.25})
+        assert (sleeve.target['AAA'], sleeve.target['BBB']) == (100, 125)
+        sleeve.propose()
+        assert sleeve.asked_twice() == {}
+    finally:
+        sleeve.close()
+
+
+def _asked_for_in_dollars(sleeve: Sleeve) -> float:
+    """What the sleeve holds, plus everything it has asked the broker and the operator for, at the
+    prices it plans at: its exposure once all of it has executed."""
+    return float(sum((sleeve.held(name) + sleeve.working(name) + sleeve.proposed(name)) * price
+                     for name, price in PRICES.items()))
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: a next decision in OTHER names, proposed while the previous batch is working, '
+                          'is sized on the whole capital - $8,748 of new buys beside a working $5,000 order, in '
+                          'a sleeve of $10,000 (D15 refuses a plan whose exposure exceeds the capital). A fix '
+                          'that refuses only when a planned NAME has a working order leaves this open')
+def test_a_next_decision_in_other_names_does_not_spend_the_capital_the_working_batch_is_spending():
+    """The first decision puts half the sleeve into CCC and its order rests at the broker. The strategy
+    then rotates completely: AAA, BBB and DDD for $8,748. No share is asked for twice - and if all of it
+    executes the sleeve holds $13,748 of a capital of $10,000."""
+    sleeve = Sleeve({'CCC': 0.5})
+    try:
+        _, (first,) = sleeve.propose()
+        sleeve.operator.approve(first)
+        assert _asked_for_in_dollars(sleeve) == 5_000.0      # 40 CCC at $125, working
+        sleeve.decide_again({'AAA': 0.5, 'BBB': 0.25, 'DDD': 0.125})
+        sleeve.propose()
+        assert _asked_for_in_dollars(sleeve) <= CAPITAL
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: a SELL that rests at the broker is proposed again - SELL 100 AAA beside a '
+                          'working SELL 100 AAA of the 100 the sleeve holds - for the same decision and for the '
+                          'next. Every other BUG-09 sequence is a purchase: a fix that looks only at working BUYs '
+                          'leaves this open')
+@pytest.mark.parametrize('typed_for', ['the same decision', 'the next decision'])
+def test_a_sale_resting_at_the_broker_is_not_proposed_a_second_time(typed_for):
+    """The sleeve holds 100 AAA and AAA has left its targets. `propose --sells-only` creates SELL 100
+    AAA; it is approved after the close and rests at the broker. Typed again, the command may create
+    nothing or wait - it may not ask to sell the same hundred shares twice."""
+    sleeve = Sleeve(WEIGHTS[2], seed={'AAA': 100}, band='0')                 # targets: BBB, CCC, DDD
+    try:
+        _, (sale,) = sleeve.propose(sells_only=True)
+        sleeve.operator.approve(sale)
+        assert (sleeve.held('AAA'), sleeve.working('AAA'), sleeve.asked_twice()) == (100.0, -100.0, {})
+        if typed_for == 'the next decision':
+            sleeve.decide_again()
+        sleeve.propose(sells_only=True)
+        assert sleeve.asked_twice() == {}
+    finally:
+        sleeve.close()
+
+
+def test_control_once_the_previous_batch_has_filled_and_is_journaled_the_next_decision_has_nothing_to_do():
+    sleeve = _first_batch_working()
+    try:
+        for order in list(sleeve.broker.working_orders()):
+            sleeve.broker.fill(order.order_id, order.remaining)
+        assert sleeve.reconcile() == 0
+        sleeve.decide_again()
+        code, created = sleeve.propose()
+        assert (code, created) == (1, []) and 'NOTHING_TO_DO' in sleeve.refusal
+        assert _asked_for_in_dollars(sleeve) == 100 * 50.0 + 125 * 20.0
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+def test_control_once_the_previous_batch_has_expired_unfilled_the_next_decision_asks_for_it_once():
+    """Nothing is working any more and nothing filled: the next decision is the whole batch, exactly
+    once, under its own source. (A fix of BUG-09 that refused every later decision of a sleeve that
+    has ever sent an order would expire the markers above too - and fail here.)"""
+    sleeve = _first_batch_working()
+    try:
+        for order in list(sleeve.broker.working_orders()):
+            sleeve.broker.cancel(order.order_id)
+        sleeve.decide_again()
+        code, created = sleeve.propose()
+        assert code == 0 and sorted((r.action, r.quantity, r.symbol, r.source) for r in created) == [
+            ('BUY', 100.0, 'AAA', 'rebalance:s2p:2026-09-29'), ('BUY', 125.0, 'BBB', 'rebalance:s2p:2026-09-29')]
+        assert _asked_for_in_dollars(sleeve) == 7_500.0
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+def test_control_an_open_proposal_of_the_previous_decision_blocks_the_next_one_as_another_batch():
+    """Not BUG-09: PENDING / APPROVED proposals of an earlier decision are counted today (SLEEVE_BUSY),
+    which is why the defect needs the batch to be at the broker."""
+    sleeve = Sleeve(WEIGHTS[0])
+    try:
+        _, batch = sleeve.propose()
+        sleeve.decide_again()
+        code, created = sleeve.propose()
+        assert (code, created) == (1, []) and 'SLEEVE_BUSY' in sleeve.refusal
+        assert 'rebalance:s2p:2026-09-28' in sleeve.refusal and len(batch) == 2
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-09: through the real ProposalStore, MMR.propose and SdkGateway, with the broker '
+                          'rows the real order tracker builds for two orders IB is holding, a propose of the '
+                          'NEXT decision exits 0 and stores BUY 25 AAPL and BUY 7 MSFT a second time, under '
+                          'the new batch source')
+def test_on_the_real_stack_the_next_decision_proposed_while_the_orders_rest_at_the_broker_stores_nothing_new(
+        tmp_path, tmp_duckdb_path):
+    gateway, store, _, first = _real_stack_after_the_first_batch_was_approved(tmp_path, tmp_duckdb_path)
+    assert first == 0
+    next_decision = write_targets(tmp_path, make_doc(as_of='2026-09-29', prices_as_of='2026-09-29',
+                                                     generated_at='2026-09-29T21:05:00Z'), name='2026-09-29.json')
+    with contextlib.redirect_stderr(io.StringIO()):
+        main(['propose', str(next_decision), '--today', '2026-09-29'], gateway_factory=lambda: gateway,
+             limits=PositionLimits(), out=io.StringIO())
+    asked = {}
+    for proposal in store.query(limit=50):                   # EXECUTED and resting, or PENDING
+        asked[proposal.symbol] = asked.get(proposal.symbol, 0.0) + float(proposal.quantity)
+    assert asked == {'AAPL': 25.0, 'MSFT': 7.0}
 
 
 # ---------------------------------------------------------------------------
