@@ -1138,6 +1138,87 @@ def _is_closed_by_its_number(held, holdings):
     return len(named) == 1 and (held.in_summary or held.listing.sec_type == 'STK')
 
 
+# Added 2026-12-14 (second round of the follow-up). Every book above has a P&L of its own for every position:
+# the floats `_books` draws are equal only by chance and are never NaN, and the examples of the first property
+# below were written with three different figures. So the key the `portfolio` table is ordered by decided the
+# order of every pair of rows, and a row map that ranked the rows by that key THROUGH A SORT OF ITS OWN -
+# ties broken by ticker, or a P&L that is not known counted as zero - numbered them exactly as the table did
+# and passed every test. Where the key does not decide, the two part: the table shows such rows as they were
+# reported, and `close 1` sold the 11 AMD where row 1 showed the SHOP short.
+#
+# That is no corner. trader_service reports NaN as the day's P&L of a position its P&L feed has not answered
+# for - of every position, after a connect - and 0.0 for one that has not moved. And the `positions` table is
+# ordered by currency: every row of a one-currency account shares that key.
+
+_NOT_KNOWN = float('nan')
+# What the day's P&L can be across a book in which it tells little: the figures its positions have between them.
+_DAYS_THAT_TELL_LITTLE = (
+    (_NOT_KNOWN,),                      # the P&L feed has answered for none of them
+    (0.0,),                             # for all of them, and nothing has moved
+    (_NOT_KNOWN, 0.0),                  # for some of them ...
+    (_NOT_KNOWN, -2.5),                 # ... which lost
+    (_NOT_KNOWN, 4.0),                  # ... or made
+    (0.0, -0.0),                        # nothing, with either sign
+    (_NOT_KNOWN, -0.0, 0.0),
+    (4.0, -2.5),                        # two figures: every row shares its own with some other
+    (_NOT_KNOWN, 4.0, -2.5),
+)
+
+
+def _row(listing, position, price, cost, realized, day):
+    """A position with a size, a price, a cost and a realized P&L of its own -
+    and with them a value, a return and an unrealized P&L of its own. In a
+    book of these no column of a table is the same for two rows but the one
+    a case is about, so no other column put the rows in the order they are
+    shown in."""
+    unrealized = (price - cost) * position * float(listing.multiplier or 1)
+    return Holding(listing, position, price, daily_pnl=day, avg_cost=cost, unrealized_pnl=unrealized,
+                   realized_pnl=realized)
+
+
+def _one_pnl_for_all_three(pnl):
+    """SHOP, AMD and the call, reported in that order - which is not the order
+    of their tickers, of their conIds or of their signed sizes - with one
+    day's P&L for all three, or with none."""
+    return [_row(SHOP, -40.0, 90.0, 104.0, 75.0, pnl), _row(AMD, 11.0, 150.0, 120.0, -15.0, pnl),
+            _row(AMD_CALL, 2.0, 5.0, 6.5, 30.0, pnl)]
+
+
+def _a_pnl_that_is_not_known_beside_a_loss():
+    """AMD made 5.0 today and SHOP lost 2.0; for Toyota the P&L feed has not
+    answered. Not known is neither more nor less than a loss: the table puts
+    it last, where a row map that counted it as zero had it second."""
+    return [_row(AMD, 11.0, 150.0, 120.0, -15.0, 5.0), _row(SHOP, -40.0, 90.0, 104.0, 75.0, -2.0),
+            _row(TOYOTA, 300.0, 2500.0, 2380.0, -1200.0, _NOT_KNOWN)]
+
+
+def _two_dollar_rows_reported_out_of_ticker_order():
+    """The BHP ADR is reported before AMD, and both are in dollars: the
+    `positions` table, which is ordered by currency, shows them as they came."""
+    return [_row(BHP_ADR, -20.0, 60.0, 55.5, 12.5, 2.0), _row(AMD, 11.0, 150.0, 120.0, -15.0, 5.0),
+            _row(SHOP, -40.0, 90.0, 104.0, 75.0, 3.0)]
+
+
+@st.composite
+def _books_whose_rows_the_sort_key_does_not_tell_apart(draw):
+    """``_books_on_a_table`` with at most one BHP listing and two positions or
+    more, in which the day's P&L of every position is one of the one, two or
+    three figures of a day that tells little: rows share the key of the
+    `portfolio` table, or have none. Three positions in four are in the
+    summary, so that the `portfolio` table has rows to show, and each has a
+    cost of its own, so that no other column is the same for all of them.
+    (Rows of one currency share the key of the `positions` table in most
+    books as they are: three of the six listings are in dollars.)"""
+    holdings = draw(_books_on_a_table(both_bhp=False))
+    assume(len(holdings) >= 2)
+    the_day = draw(st.sampled_from(_DAYS_THAT_TELL_LITTLE))
+    for holding in holdings:
+        holding.daily_pnl = draw(st.sampled_from(the_day))
+        holding.in_summary = holding.in_summary or draw(st.booleans())
+        holding.avg_cost = draw(st.floats(min_value=0.5, max_value=500.0))
+    return holdings
+
+
 class TestARowNumberNamesTheRowThatWasShown:
     """5. Each property is the same sentence over a wider set of books or of
     things typed; the first holds today."""
@@ -1177,6 +1258,32 @@ class TestARowNumberNamesTheRowThatWasShown:
                        Holding(SHOP, -40.0, 90.0, daily_pnl=1.0, unrealized_pnl=-200.0, realized_pnl=75.0),
                        Holding(AMD_CALL, 2.0, 5.0, daily_pnl=5.0, unrealized_pnl=120.0, realized_pnl=30.0)],
              tables=[('portfolio',), ('positions',)], pick=1, warm=False)
+    # Added 2026-12-14 (second round of the follow-up): books in which the sort key of the table does not
+    # tell the rows apart (see above the class). Every row of each, by its number.
+    # One P&L for all three - a day on which nothing has moved. The table reads SHOP, AMD, the call.
+    @example(holdings=_one_pnl_for_all_three(0.0), tables=[('portfolio', '--table')], pick=1, warm=False)
+    @example(holdings=_one_pnl_for_all_three(0.0), tables=[('portfolio', '--table')], pick=2, warm=False)
+    @example(holdings=_one_pnl_for_all_three(0.0), tables=[('portfolio', '--table')], pick=3, warm=True)
+    # No P&L known for any of them: the book as trader_service reports it until its P&L feed answers.
+    @example(holdings=_one_pnl_for_all_three(_NOT_KNOWN), tables=[('portfolio', '--table')], pick=1, warm=False)
+    @example(holdings=_one_pnl_for_all_three(_NOT_KNOWN), tables=[('portfolio',)], pick=2, warm=True)
+    @example(holdings=_one_pnl_for_all_three(_NOT_KNOWN), tables=[('portfolio', '--table')], pick=3, warm=False)
+    # The same three reported the other way round - the call, AMD, SHOP - and shown that way round: nothing
+    # that a row carries puts them in both orders, so a row map ordered by any of it is wrong in one.
+    @example(holdings=_one_pnl_for_all_three(_NOT_KNOWN)[::-1], tables=[('portfolio', '--table')], pick=1,
+             warm=False)
+    @example(holdings=_one_pnl_for_all_three(0.0)[::-1], tables=[('positions',), ('portfolio',)], pick=3, warm=True)
+    # One P&L not known, beside a loss: the table reads AMD, SHOP, Toyota.
+    @example(holdings=_a_pnl_that_is_not_known_beside_a_loss(), tables=[('portfolio', '--table')], pick=1,
+             warm=False)
+    @example(holdings=_a_pnl_that_is_not_known_beside_a_loss(), tables=[('portfolio', '--table')], pick=2,
+             warm=False)
+    @example(holdings=_a_pnl_that_is_not_known_beside_a_loss(), tables=[('portfolio',)], pick=3, warm=True)
+    # `positions`: SHOP, then the two dollar rows as they were reported - the BHP ADR, AMD.
+    @example(holdings=_two_dollar_rows_reported_out_of_ticker_order(), tables=[('positions',)], pick=1, warm=False)
+    @example(holdings=_two_dollar_rows_reported_out_of_ticker_order(), tables=[('positions',)], pick=2, warm=False)
+    @example(holdings=_two_dollar_rows_reported_out_of_ticker_order(),
+             tables=[('portfolio', '--table'), ('positions',)], pick=3, warm=True)
     @given(holdings=_books_on_a_table(), tables=st.lists(st.sampled_from(_TABLES), min_size=1, max_size=3),
            pick=st.integers(min_value=0, max_value=20), warm=st.booleans())
     def test_close_n_closes_the_position_row_n_of_the_last_table_shows(self, holdings, tables, pick, warm):
@@ -1193,6 +1300,29 @@ class TestARowNumberNamesTheRowThatWasShown:
         held = _nothing_but_the_close_of(row, sent, holdings)
         if held is not None and _is_closed_by_its_number(held, holdings):
             assert len(sent) == 1, f'`close {row["#"]}`, the row of {row["symbol"]}, sent nothing'
+
+    @_SETTINGS
+    @given(holdings=_books_whose_rows_the_sort_key_does_not_tell_apart(),
+           tables=st.lists(st.sampled_from(_TABLES), min_size=1, max_size=3), warm=st.booleans())
+    def test_the_same_where_the_sort_key_of_the_table_does_not_tell_the_rows_apart(self, holdings, tables, warm):
+        """The sentence above over the books it met only by chance: positions
+        that share the day's P&L, or for which it is not known. In whatever
+        order a table shows rows its key does not tell apart, the number
+        beside a row is that row's - for EVERY number on the table, each
+        typed at a REPL of its own, and for the two beside them: what `close
+        N` sends is the reducing order, in full, for the position row N
+        shows and for no other, and where the row's ticker names that
+        position alone, it is sent."""
+        for pick in range(len(holdings) + 2):                   # 0, every number the table can have, one more
+            typed = _close_by_number(holdings, tables, pick, warm)
+            assume(typed is not None)
+            row, sent = typed
+
+            held = _nothing_but_the_close_of(row, sent, holdings)
+            if held is not None and _is_closed_by_its_number(held, holdings):
+                assert len(sent) == 1, f'`close {row["#"]}`, the row of {row["symbol"]}, sent nothing'
+            if pick and row is None:                            # one past the last row: the table is done
+                break
 
     @pytest.mark.xfail(strict=True, reason=NEW_WP_10_1)
     @_SETTINGS
