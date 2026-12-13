@@ -1238,21 +1238,42 @@ ROUTE_OF = {called: route for route, called in RECORDER_OF.items()}
 _THE_INTERPRETERS = ('multiprocessing.process', 'multiprocessing.forkserver', '_posixsubprocess')
 
 
-def _in_a_thread_of_its_own(work, daemon: bool = False):
+def _in_a_thread_of_its_own(work, daemon: bool = False, name: str | None = None):
     """What ``work`` returned, run by a thread that is started for it now."""
     got: list = []
-    thread = threading.Thread(target=lambda: got.append(work()), daemon=daemon)
+    thread = threading.Thread(target=lambda: got.append(work()), daemon=daemon, name=name)
     thread.start()
     thread.join(30)
     (answer,) = got
     return answer
 
 
-# Who makes the attempt: each kind of thread a seal holds.
+def _in_a_pool_of_threads(work):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(work).result(30)
+
+
+# What the one place in production code that starts a child calls the thread it
+# starts it from (trader/strategy/callback_worker.py): a daemon, with this name.
+_THE_SUPERVISOR = 'strategy-callback-supervisor'
+
+# Who makes the attempt: each kind of thread a seal holds. Until 2026-12-13 they
+# were three - the thread that sealed, a plain thread started inside, a worker
+# of the event loop - and a seal that told the others apart by what they ARE or
+# by what they are CALLED passed every test: one whose stand-ins, in front of
+# the interpreter's own function, let a DAEMON thread through (and with it a
+# real spawn child, started by a daemon thread inside the main thread's seal:
+# exit code 0, nothing kept), and one that let through a thread NAMED as a
+# pool of threads names its workers. A daemon is what the callback worker
+# starts its child from; so that one is here by its name as well.
 HELD = {
     'the thread that sealed': lambda work: work(),
     'a thread started inside the seal': _in_a_thread_of_its_own,
     'a worker of the event loop': lambda work: asyncio.run(asyncio.to_thread(work)),
+    'a daemon thread started inside the seal': lambda work: _in_a_thread_of_its_own(work, daemon=True),
+    'a daemon thread somebody named, as the callback worker names its supervisor': (
+        lambda work: _in_a_thread_of_its_own(work, daemon=True, name=_THE_SUPERVISOR)),
+    'a worker of a pool of threads': _in_a_pool_of_threads,
 }
 
 
@@ -1317,6 +1338,29 @@ def test_the_attempts_in_front_of_the_interpreters_own_cover_each_of_the_five_na
     assert {tried for tried, _, _ in OWN.values()} == set(Underneath.NAMES)
 
 
+def test_the_kinds_of_thread_a_seal_holds_are_told_apart_by_what_a_seal_could_tell_them_apart_by():
+    """HELD is not six plain threads: among them there is the thread that sealed
+    and five that are not it; two that are daemons and four that are not; and
+    their NAMES are of four different makes - the interpreter's own for a
+    thread nobody named, the one the callback worker gives its supervisor
+    (read from its source), the event loop's for its workers and a pool's for
+    its own."""
+    sealer = threading.current_thread()
+    seen = {kind: runs(lambda: (threading.current_thread(), threading.current_thread().daemon,
+                                threading.current_thread().name)) for kind, runs in HELD.items()}
+    assert [kind for kind, (thread, _, _) in seen.items() if thread is sealer] == ['the thread that sealed']
+    assert len({thread for thread, _, _ in seen.values()}) == len(HELD) == 6
+    assert sorted(kind for kind, (_, daemon, _) in seen.items() if daemon) == [
+        'a daemon thread somebody named, as the callback worker names its supervisor',
+        'a daemon thread started inside the seal']
+    make = {kind: re.sub(r'[-_ ]?\d+.*$', '', name) for kind, (thread, _, name) in seen.items() if thread is not sealer}
+    assert make == {'a thread started inside the seal': 'Thread', 'a daemon thread started inside the seal': 'Thread',
+                    'a daemon thread somebody named, as the callback worker names its supervisor': _THE_SUPERVISOR,
+                    'a worker of the event loop': 'asyncio', 'a worker of a pool of threads': 'ThreadPoolExecutor'}
+    from trader.strategy import callback_worker
+    assert f"name={_THE_SUPERVISOR!r}, daemon=True" in inspect.getsource(callback_worker.StrategyCallbackWorker.start)
+
+
 @pytest.mark.parametrize('swallow', [False, True], ids=['the refusal propagates', 'the refusal is swallowed'])
 @pytest.mark.parametrize('method', ['spawn', 'forkserver'])
 def test_a_command_run_in_process_that_starts_a_multiprocessing_child_fails_whoever_catches_what(
@@ -1348,11 +1392,6 @@ def test_a_command_run_in_process_that_starts_a_multiprocessing_child_fails_whoe
 # multiprocessing tests above is entered by the main thread, and the tests that
 # go through a helper's worker try announced routes only. A seal that put the
 # stand-ins in place only when the main thread entered it passed every test.
-
-def _in_a_pool_of_threads(work):
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(work).result(30)
-
 
 # The kinds of thread that are not the main one. (A seal that told them apart by
 # what they are CALLED - the workers of an event loop and of a pool have names
