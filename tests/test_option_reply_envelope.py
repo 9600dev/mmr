@@ -48,6 +48,12 @@ def _cli_state(monkeypatch):
     monkeypatch.setattr(mmr_cli, '_exit_code', 0)
     monkeypatch.delenv('MMR_ROLE', raising=False)
     monkeypatch.delenv('MMR_APPROVER_KEY', raising=False)
+    # What is printed without --json is compared on one line. The console cuts a word longer than
+    # itself in two (a line of the server's call stack is 58 characters): the width of the caller's
+    # terminal is not what is tested, and is fixed wider than any word printed here - on the console
+    # itself, which reads COLUMNS once, at import.
+    monkeypatch.setattr(mmr_cli.console, '_width', 200)
+    monkeypatch.setattr(mmr_cli.console, '_height', 50)
 
 
 OPTION_ROW = dict(conId=200, symbol='AUDIT', secType='OPT', exchange='SMART', currency='USD', multiplier='100')

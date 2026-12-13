@@ -39,6 +39,20 @@ def _cli_state(monkeypatch):
     monkeypatch.delenv('MMR_ROLE', raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _a_console_wider_than_any_word(monkeypatch):
+    """What a command prints without --json is compared on one line: the console wraps a long line at
+    a blank, and that is undone. A word LONGER than the console is cut in two, and that is not - an
+    intent id is 39 characters, a line of the call stack the server appends 58. With COLUMNS=50 in
+    the caller's environment (or `pytest -s` in a narrow terminal) the tests of words on several
+    lines failed while the command printed the very same words. The width of the caller's terminal
+    is not what is tested: it is fixed here, wider than any word the tests print. (On the console
+    itself: it reads COLUMNS once, when the module is imported, so setting the variable here would
+    be too late for a caller who had set it.)"""
+    monkeypatch.setattr(mmr_cli.console, '_width', 200)
+    monkeypatch.setattr(mmr_cli.console, '_height', 50)
+
+
 def _recording_sdk(expirations=None):
     sdk = MagicMock()
     sdk.buy_option.return_value = SuccessFail.success()
