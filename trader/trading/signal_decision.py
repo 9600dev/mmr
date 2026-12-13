@@ -107,6 +107,11 @@ def decide(
     a bounded lot), a SELL closes exactly the attributed holding, a SELL while
     flat is a no-op.
 
+    ``auto_execute`` and RUNNING are gates on OPENS: with either unset a SELL
+    of an attributed holding still closes it, and everything else is skipped.
+    The kill switch and the per-bar dedup stop every signal, that SELL
+    included; so does ``paper_only`` on a live service.
+
     ``action`` is 'BUY', 'SELL' or anything else (a no-op). ``held_qty`` is the
     executor-attributed quantity for the (strategy, instrument) - not the
     broker position. ``bar_label`` and ``action_label`` are only printed into
@@ -121,7 +126,16 @@ def decide(
         if not (action == 'SELL' and held_qty > 0):
             return ('skip', 'auto_execute is false', None)
     if not state_running:
-        return ('skip', 'strategy is not RUNNING', None)
+        # RUNNING is an OPENING gate too. The runtime hands a strategy's SELL
+        # over whatever the strategy's state - still waiting for its history,
+        # disabled or failed just after it computed the signal, replaced by a
+        # reload - and refusing it here lost the strategy's own exit of what
+        # the executor holds for it (BUG-39; owner decision 36). A BUY, and a
+        # SELL while flat, are refused as before. The kill switch above and
+        # the per-bar dedup below still stop the close, as they stop every
+        # signal.
+        if not (action == 'SELL' and held_qty > 0):
+            return ('skip', 'strategy is not RUNNING', None)
     if paper_only and not paper_trading:
         return ('skip', 'paper_only strategy in live trading mode', None)
     if already_executed_bar:
