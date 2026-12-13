@@ -31,6 +31,7 @@ FILES = [
     'tests/test_approve_state_machine.py',
     'tests/test_approver_key_transport.py',
     'tests/test_proposal_expiry_contracts.py',
+    'tests/test_proposals_listing.py',
     'tests/test_propose_sizer_wiring.py',
 ]
 _SEARCHED = ('trader', 'web', 'tests', 'scripts', 'pycron')
