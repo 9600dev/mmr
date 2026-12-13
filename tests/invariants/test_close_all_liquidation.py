@@ -155,6 +155,9 @@ from agent_surface_harness import (OS_SAYS, WordsThatAnswer, a_receipt_that_neve
                                    the_answer_to_an_intent)
 from agent_surface_harness import NOT_AN_ANSWER, Replied
 from agent_surface_harness import CANCEL_ALL_ANSWERS, WorkingOrders
+from agent_surface_harness import (THE_LINK_BROKE, answer_in_words_that_answer, as_the_order_entry_answers,
+                                   every_exception_class_there_is, raised_on_the_far_side, the_os_error,
+                                   the_services_own_exception)
 import errno
 import os
 from hypothesis import event
@@ -718,6 +721,16 @@ _WORDS_THAT_ANSWER = st.builds(WordsThatAnswer, _MADE_OF, _SAYS)
 _AS_A_FAR_SIDE_FAILURE = {
     "in the far side's words": lambda name: far_side('RuntimeError', a_receipt_that_never_came(OS_SAYS[name])),
     'as the error itself': lambda name: far_side('OSError', getattr(errno, name), os.strerror(getattr(errno, name))),
+    # ... and three more, in which what the SDK is handed is - for most errnos, or for all - the client's
+    # RPCError, which keeps what the far side said in its ``exc_type`` and ``exc_args``: the far side's
+    # sentence under the name of a class the client does not know; the error raised as the class a socket
+    # really raises it as, which the real server sends by that class's name; and the service's own exception
+    # around the error, which carries it as one of seven arguments.
+    'in its words, under a class the client does not know': lambda name: far_side(
+        'TraderConnectionException', a_receipt_that_never_came(OS_SAYS[name])),
+    'as the error itself, raised as the class it is': lambda name: raised_on_the_far_side(the_os_error(name)),
+    "inside the service's own exception": lambda name: raised_on_the_far_side(
+        the_services_own_exception(the_os_error(name))),
 }
 
 
@@ -961,6 +974,172 @@ class TestTheWordsOfTheFarSide:
         rpc = AccountRpc(_READABLE, cancel_all=_never_answers(in_words_that_answer(lost, says) or lost))
         _nothing_twice_and_nothing_else(rpc, _READABLE, _liquidate(rpc, '--yes'))
         assert rpc.more_than_reads.count('cancel_all') == 1
+
+
+# --------------------------------------------------------------------------- statements 4 and 5: every place the words are in
+
+# In the class above the far side's words are in an answer's ``error`` and in
+# the one sentence of what a call raised. The real client hands the SDK the
+# same words in more places (the docstring, under statement 5). The wrong
+# implementations this class was written against, each of which passed every
+# test of this file before it was written: a ``close_position``, and a
+# liquidation, that sent the close again when the EXCEPTION an answer carried
+# said 'Broken pipe' or '[Errno'; one that did when that exception was a
+# ConnectionError or a TimeoutError; one that did when the arguments the
+# client's RPCError KEPT said 'Connection reset'; and one that did when the
+# name it kept was 'Again' or 'TraderConnectionException'.
+
+# The service's sentence for a pipe that broke under the order: what the
+# far-side failure of every name, below, says.
+_A_PIPE_BROKE = a_receipt_that_never_came(OS_SAYS['EPIPE'])
+
+
+class TestEveryPlaceTheWordsAreIn:
+    """Statements 4 and 5 where they say "any words", for every place the real
+    client hands the far side's words on in: the exception an answer carries
+    beside its error, whatever else an answer carries, and the name and the
+    arguments the client's RPCError keeps of a far-side failure."""
+
+    @pytest.mark.parametrize('ended_in', THE_LINK_BROKE)
+    @pytest.mark.parametrize('name', sorted(OS_SAYS))
+    def test_a_close_answered_as_the_order_entry_answers_a_link_that_broke_goes_out_once(self, name, ended_in):
+        """The short's close is answered as the real ORDER ENTRY answers a placement
+        that ended in a broken link - the words in its error and the exception
+        itself beside them - for every errno the operating system has, and for
+        each thing the placement ends in then: the service's verdict on the
+        intent, the operating system's error as the class it is, the service's
+        own exception around it. The order may be working. Every close of the
+        book went out exactly once, after the one cancel-all, and nothing else
+        was asked for; what the operating system said reached the caller;
+        exit status 1."""
+        def place(**order):
+            if int(order['contract'].conId) != _SPOKEN_OF:
+                return SuccessFail.success()
+            return as_the_order_entry_answers(THE_LINK_BROKE[ended_in](name))
+
+        rpc = AccountRpc(_READABLE, place_order_simple=place)
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, _READABLE)
+        assert OS_SAYS[name] in result.flat and result.returncode == 1
+
+    def test_the_answers_walked_above_carry_the_words_twice_and_the_classes_a_retry_is_keyed_on(self):
+        """So that the walk above is what it says: each of those answers is a failure
+        that has what the operating system said in its error AND in what its
+        exception says; and the exceptions carried are, for the errnos that
+        mean "the link broke" and "try again", the classes of their own that
+        a second attempt would be keyed on."""
+        for ended_in, raised in THE_LINK_BROKE.items():
+            for name in ('EPIPE', 'ECONNRESET', 'EAGAIN'):
+                answer = as_the_order_entry_answers(raised(name))
+                assert type(answer) is SuccessFail and not answer.is_success(), ended_in
+                assert OS_SAYS[name] in answer.error and OS_SAYS[name] in str(answer.exception), ended_in
+        carried = {type(as_the_order_entry_answers(the_os_error(name)).exception) for name in OS_SAYS}
+        assert {BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionRefusedError,
+                BlockingIOError, InterruptedError, TimeoutError} <= carried
+
+    @pytest.mark.parametrize('says', [True, False], ids=['yes to everything', 'no to everything'])
+    @pytest.mark.parametrize('answer', _EVERY_KIND)
+    @pytest.mark.parametrize('one', [None, *(h.con_id for h in _READABLE)],
+                             ids=['every close', *(h.symbol for h in _READABLE)])
+    def test_each_kind_of_answer_saying_yes_and_saying_no_wherever_it_says_anything(self, one, answer, says):
+        """Walked: each kind of answer - the order entry's own among them - for every
+        close of the book and for each in turn, EVERY word the answer carries
+        (its error, its exception's, a warning's, the outcome's, the intent's,
+        the broker's status on the trade) saying yes to whatever it is asked,
+        and no. Each position's own closing order went out exactly once, after
+        the one cancel-all, and nothing else was asked of trader_service."""
+        def place(**order):
+            if one in (None, int(order['contract'].conId)):
+                return answer_in_words_that_answer(_EVERY_KIND[answer](), says)
+            return ANSWERS['placed']()
+
+        rpc = AccountRpc(_READABLE, place_order_simple=place)
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, _READABLE)
+        assert result.returncode == (0 if _EVERY_KIND[answer]().is_success() else 1)
+
+    @pytest.mark.parametrize('says', [True, False], ids=['yes to everything', 'no to everything'])
+    @pytest.mark.parametrize('answer', _EVERY_KIND)
+    def test_the_cancel_all_answered_with_each_kind_saying_yes_and_saying_no_wherever_it_says_anything(self, answer,
+                                                                                                         says):
+        """The same for the first call of the liquidation: asked for once, and the
+        closes go out after it, each once."""
+        rpc = AccountRpc(_READABLE, cancel_all=lambda: answer_in_words_that_answer(_EVERY_KIND[answer](), says))
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, _READABLE)
+        assert result.returncode == 0
+
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data())
+    def test_wherever_the_answers_say_it_and_whatever_that_answers_every_close_goes_out_exactly_once(self, book,
+                                                                                                    data):
+        """Drawn: every close is answered with a kind of its own, and so is the
+        cancel-all, every word each answer carries answering by a coin of its
+        own (or yes, or no). Each position's own closing order went out exactly
+        once, after the one cancel-all; nothing else was asked of
+        trader_service; and the exit status is 0 exactly when every close was
+        placed."""
+        kinds = sorted(_EVERY_KIND)
+        open_ids = [h.con_id for h in book if h.position != 0]
+        answered = {con_id: (data.draw(st.sampled_from(kinds)), data.draw(_SAYS)) for con_id in open_ids}
+        cancelled = (data.draw(st.sampled_from(kinds)), data.draw(_SAYS))
+
+        def the_answer(kind_and_says):
+            kind, says = kind_and_says
+            return answer_in_words_that_answer(_EVERY_KIND[kind](), says)
+
+        rpc = AccountRpc(book, place_order_simple=lambda **order: the_answer(answered[int(order['contract'].conId)]),
+                         cancel_all=lambda: the_answer(cancelled))
+        result = _liquidate(rpc, '--yes')
+        _each_close_once_and_nothing_else(rpc, book)
+        placed = all(_EVERY_KIND[kind]().is_success() for kind, _ in answered.values())
+        assert result.returncode == (0 if placed else 1)
+
+    def test_the_words_that_answer_reach_the_exception_and_what_the_rpcerror_kept(self):
+        """So that the three tests above, and the ones of the class before this that
+        put an ending of the client into such words, ask what they say they
+        ask: the exception an answer carries says yes; and of the client's
+        RPCError the sentence, the kept name and the kept arguments each say
+        yes - where a draw of the endings meets one, and where the walk does."""
+        answer = answer_in_words_that_answer(as_the_order_entry_answers(the_os_error('EPIPE')), True)
+        assert type(answer.exception) is BrokenPipeError and 'no such words' in answer.exception.strerror
+        answer = answer_in_words_that_answer(as_the_order_entry_answers(THE_LINK_BROKE[
+            "the service's verdict on the intent"]('EPIPE')), True)
+        assert 'no such words' in str(answer.exception) and 'no such words' in answer.error
+        kept = [in_words_that_answer(ending.of('place_order_simple'), True) for ending in UNANSWERED]
+        kept = [error for error in kept if type(error).__name__ == 'RPCError']
+        assert len(kept) >= 8
+        assert all('no such words' in str(error) and error.exc_type == 'no such name' for error in kept)
+        assert all('no such words' in word for error in kept for word in error.exc_args if isinstance(word, str))
+        assert {''.join(error.exc_type) for error in kept} >= {
+            'BrokenPipeError', 'ConnectionResetError', 'Again', 'TraderException', 'TraderConnectionException'}
+
+    @pytest.mark.parametrize('how', ['a close', 'the cancel-all'])
+    def test_whatever_the_far_sides_exception_is_called_nothing_is_sent_twice(self, how):
+        """The far side fails on the short's close - and, the other time, on the
+        cancel-all - under the NAME of every exception class there is to raise
+        (the interpreter's, the trading stack's, those of everything it depends
+        on), saying that a pipe broke under the order. For the names the
+        client knows that is a class of its own; for every other, its RPCError
+        with that name kept. Under none of them was a position sent a second
+        order, anything else sent, or the cancel-all asked for twice; and
+        under every one the liquidation exited 1."""
+        names = every_exception_class_there_is()
+        assert len(names) > 300
+        assert {'Again', 'TraderConnectionException', 'BrokenPipeError', 'IOException'} <= set(names)
+        wrong = {}
+        for name in names:
+            lost = far_side(name, _A_PIPE_BROKE)
+            rpc = (AccountRpc(_READABLE, raises={_SPOKEN_OF: lost.of('place_order_simple')}) if how == 'a close'
+                   else AccountRpc(_READABLE, cancel_all=_never_answers(lost.of('cancel_all'))))
+            result = _liquidate_through_the_console(rpc)
+            try:
+                _nothing_twice_wherever_it_ended(rpc, _READABLE)
+                assert result is None or result.returncode == 1
+                assert how != 'a close' or rpc.orders.count(_ITS_CLOSE) == 1
+            except AssertionError as told:
+                wrong[name] = (rpc.more_than_reads, str(told).splitlines()[0])
+        assert wrong == {}
 
 
 # --------------------------------------------------------------------------- statement 4: a call that comes back with no answer
