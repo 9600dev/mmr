@@ -272,6 +272,62 @@ NOT_PLACED = {
     'an empty reason': (lambda: SuccessFail.fail(error=''), ''),
 }
 
+# The same in the words this path really answers in once the order has a journal entry -
+# `<status>: intent <id>: <reason>`, built from the exception placement raised - and the refusals
+# that open with a word of their own. None of the wordings above opens with REJECTED, RETRYABLE or
+# DEFERRED: a command that adds "Nothing was sent to the broker." after those three (the journal's
+# words for "no broker order is recorded") printed every answer above as the server gave it.
+_JOURNAL_REJECTED = 'REJECTED: intent simple:5f0c2a71: risk gate rejected: position concentration too high'
+_JOURNAL_RETRYABLE = 'RETRYABLE: intent simple:91be07d4: DEFERRED: complete broker state unavailable'
+_DEFERRED = 'DEFERRED: another owner is reducing this position'
+_APPROVAL = 'Direct order rejected: require_proposal_approval is true'
+# A gate's refusal whole, as the real server gives it on this path (tests/test_option_reply_envelope.py
+# runs it): under the reason, the block `trader_exception()` appends - long, and on several lines.
+_WITH_ITS_CALL_STACK = (
+    'REJECTED: intent simple:d142382f25f74047a6d62513e8ee0dca: risk gate rejected: position concentration too '
+    'high: 0.20% > 0.04%\n'
+    'startup_time: 2026-12-08 00:00:00\n'
+    'last_connect_time: 0001-01-01 00:00:00\n'
+    'storage_connected: True\n'
+    'ib_connected: False\n'
+    'call_stack:\n'
+    '    trader.common.exceptions.trader_exception\n'
+    '    trader.trading.executioner.place_order\n'
+    '    trader.trading.trading_runtime._place_order_simple\n')
+# IB's own wording of an order it rejects for margin: it opens with no word this system uses.
+_IB_REJECTS = ('Order rejected - reason:YOUR ORDER IS NOT ACCEPTED. IN ORDER TO OBTAIN THE DESIRED POSITION YOUR '
+               'EQUITY WITH LOAN VALUE [45123.41 USD] MUST EXCEED THE INITIAL MARGIN [61234.23 USD]')
+NOT_PLACED.update({
+    "refused, in the journal's words": (lambda: _raised(RuntimeError(_JOURNAL_REJECTED)), _JOURNAL_REJECTED),
+    "retryable, in the journal's words": (lambda: _raised(RuntimeError(_JOURNAL_RETRYABLE)), _JOURNAL_RETRYABLE),
+    'deferred': (lambda: SuccessFail.fail(error=_DEFERRED), _DEFERRED),
+    'an approved proposal is required': (lambda: SuccessFail.fail(error=_APPROVAL), _APPROVAL),
+    'refused, with the call stack the server appends': (lambda: _raised(RuntimeError(_WITH_ITS_CALL_STACK)),
+                                                        _WITH_ITS_CALL_STACK),
+    "rejected by IB, in IB's words": (lambda: SuccessFail.fail(error=_IB_REJECTS), _IB_REJECTS),
+})
+
+
+def _failure_document(action, option, said_by_the_server):
+    """The ONE document `options buy|sell --json` prints for an order the server did not place, whole:
+    that it failed, which order it was, the server's words under `error`, and under `message` those
+    words again - or 'failed' when the server gave none (every failure the CLI reports carries a
+    message). Nothing else: a key more, or a word more in either text, is something the server did not
+    say about the order. ``option`` is the order's line, e.g. 'SPY 2026-03-20 250.0P'."""
+    return {'success': False, 'action': action, 'symbol': option, 'error': said_by_the_server,
+            'message': said_by_the_server or 'failed'}
+
+
+def _one_line(text):
+    """Text as it is compared here: on one line (the console wraps long lines and indents the reason)."""
+    return ' '.join(str(text).split())
+
+
+def _failure_text(action, option, *said_by_the_server):
+    """ALL the text `options buy|sell` prints without --json for an order the server did not place: the
+    line that says which order failed, then what the server said. Nothing before, between or after."""
+    return _one_line(' '.join([f'{action} {option}: failed', *said_by_the_server]))
+
 
 def _everything_printed(capsys):
     return [json.loads(line) for line in capsys.readouterr().out.strip().splitlines() if line.strip()]
@@ -314,6 +370,13 @@ def test_an_order_the_server_did_not_place_is_printed_as_a_failure_whichever_opt
     assert (said.get('action'), said.get('symbol')) == (action, f'{typed.upper()} {expiry} {strike}{right}'), (
         'what is printed is not the answer to this order')
     assert said_by_the_server in str(said.get('error')), 'the operator is not told why, in the words the server gave'
+    # ... in those words and no others, and in nothing beside them: ONE document, compared whole. With the
+    # server's words only required to be contained in `error`, every refusal printed as 'UNKNOWN: <reason>;
+    # reconcile before retrying', or with '. Nothing was placed.' after its reason - an UNKNOWN answer too -
+    # passed.
+    assert printed == [_failure_document(action, f'{typed.upper()} {expiry} {strike}{right}', said_by_the_server)], (
+        f'{side} {typed} {" ".join(words)}: the server answered {answer!r} - {said_by_the_server!r} - and what '
+        f'is printed says something else, or more')
     assert mmr_cli._exit_code == 1, 'the command says the order failed and exits as if it had not'
 
 
@@ -353,6 +416,7 @@ def test_an_order_typed_with_a_relative_expiry_and_not_placed_is_printed_as_a_fa
     assert printed and not any(document.get('success') is not False for document in printed)
     assert (printed[-1].get('action'), printed[-1].get('symbol')) == (action, 'SPY 2027-01-15 520.5P')
     assert said_by_the_server in str(printed[-1].get('error'))
+    assert printed == [_failure_document(action, 'SPY 2027-01-15 520.5P', said_by_the_server)]    # and nothing more
     assert mmr_cli._exit_code == 1
 
 
@@ -375,6 +439,69 @@ def test_without_json_an_order_the_server_did_not_place_reads_as_failed(typed, c
     assert f'{action} {typed.upper()} {expiry} {strike}{right}: failed' in text
     assert 'success' not in text
     assert said_by_the_server in text
+    # ... and that is ALL the text: the line that says the order failed, then the server's words.
+    assert text == _failure_text(action, f'{typed.upper()} {expiry} {strike}{right}', said_by_the_server), (
+        f'the server answered {answer!r} - {said_by_the_server!r} - and the operator reads: {text!r}')
+    assert mmr_cli._exit_code == 1
+
+
+# --------------------------------------------------------------------------
+# The server's words, and no others - in nothing the command says
+# --------------------------------------------------------------------------
+#
+# What the operator reads of an order the server did not place is the server's
+# answer and nothing the command (or the SDK under it) made of it: a refusal
+# is not printed as UNKNOWN, and nothing printed gains a sentence about what
+# was sent. The three tests above compare the document and the text whole;
+# here is what they do not reach - the text view of the other wordings and
+# of an answer that carries an exception, the other stream, and the words
+# and the orders that are on nobody's list.
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('answer', ['refused, nothing was sent', 'deferred', 'an approved proposal is required',
+                                    "rejected by IB, in IB's words", 'an empty reason'])
+@pytest.mark.parametrize('typed, case', [('aapl', CASES[3]), ('BRK B', CASES[2])],
+                         ids=['a put at market', 'a call on a class share at a limit'])
+def test_without_json_the_text_is_the_failure_line_and_the_server_s_words_whatever_they_open_with(
+        typed, case, answer, side, action, capsys):
+    """The text view, for the wordings the test above does not give it: a refusal the server marked as
+    having sent nothing (the text has no word for the mark, and gains none), the words a refusal opens
+    with on this path, IB's own, and no words at all."""
+    words, expiry, strike, right = case[:4]
+    reply, said_by_the_server = NOT_PLACED[answer]
+    desk = OptionDesk(_answered_by_ib(typed), reply=reply())
+
+    text = _run_without_json(sdk_over(desk), capsys, 'options', side, typed, *words)
+
+    assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
+    assert text == _failure_text(action, f'{typed.upper()} {expiry} {strike}{right}', said_by_the_server), (
+        f'the server answered {answer!r} - {said_by_the_server!r} - and the operator reads: {text!r}')
+    assert mmr_cli._exit_code == 1
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('answer', ['raised', 'raised without text', "refused, in the journal's words",
+                                    "retryable, in the journal's words"])
+@pytest.mark.parametrize('typed, case', [('spy', CASES[0]), ('aapl', CASES[3])],
+                         ids=['a put at a limit', 'a put at market'])
+def test_without_json_an_answer_built_from_an_exception_reads_in_the_server_s_words_and_no_others(
+        typed, case, answer, side, action, capsys):
+    """The text view prints the exception an answer carries, after its words. The answers the test of the
+    text view above gives carry none - and a refusal arrives on this path built FROM an exception
+    (`fail(error=str(ex), exception=ex)`), so its words are in the answer twice. Printed once or twice,
+    they are the server's; "- outcome UNKNOWN" after them, or the exception's type before them, is not."""
+    words, expiry, strike, right = case[:4]
+    reply, said_by_the_server = NOT_PLACED[answer]
+    desk = OptionDesk(_answered_by_ib(typed), reply=reply())
+    assert desk.reply.exception is not None      # the case: an answer that carries the exception it was built from
+
+    text = _run_without_json(sdk_over(desk), capsys, 'options', side, typed, *words)
+
+    option = f'{typed.upper()} {expiry} {strike}{right}'
+    assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
+    assert text in (_failure_text(action, option, said_by_the_server),
+                    _failure_text(action, option, said_by_the_server, said_by_the_server)), (
+        f'the server answered {answer!r} - {said_by_the_server!r} - and the operator reads: {text!r}')
     assert mmr_cli._exit_code == 1
 
 
