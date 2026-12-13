@@ -505,6 +505,47 @@ def test_without_json_an_answer_built_from_an_exception_reads_in_the_server_s_wo
     assert mmr_cli._exit_code == 1
 
 
+@pytest.mark.xfail(strict=True, reason=(
+    "NEW-WP-29-1 (registered as BUG-141), here for `options buy|sell`, which print through the same function: "
+    "without --json the server's words go to the console as markup - words in [lower-case brackets] are dropped "
+    "from what the operator reads and a '[/...]' ends the command in MarkupError"))
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('said_by_the_server', [
+    'DEFERRED: SELL 7 of conId 777 not placed: all held are reserved by working reductions [stop 1090, trail 1091]',
+    'REJECTED: the order journal is not writable - see [/home/trader/.local/share/mmr/logs/trader_service.log]',
+], ids=['a style: the orders that hold the contracts', 'a closing tag: a path'])
+def test_without_json_the_server_s_words_are_read_whole_whatever_is_in_brackets_in_them(
+        said_by_the_server, side, action, capsys):
+    desk = OptionDesk(_answered_by_ib('spy'), reply=SuccessFail.fail(error=said_by_the_server))
+
+    text = _run_without_json(sdk_over(desk), capsys, 'options', side, 'spy', *CASES[0][0])
+
+    assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
+    assert text == _failure_text(action, 'SPY 2026-03-20 250.0P', said_by_the_server)
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "NEW-WP-28-1: without --json the CLI prints the server's words through a console that replaces ':name:' "
+    "with a pictogram (':100:', ':x:', ':on:' - any case), so a number, a ticker or a word that stands between "
+    "two colons in the server's reason is missing from what the operator reads; escaping the markup (the "
+    "repair sketched for BUG-141) does not stop it"))
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('said_by_the_server', [
+    'REJECTED: the order journal could not be read - order_journal.py:100: database is locked',
+    'DEFERRED: 7 of OPT:X:SMART not placed: another owner is reducing this position',
+], ids=['a line number', 'a ticker'])
+def test_without_json_the_server_s_words_are_read_whole_whatever_stands_between_colons_in_them(
+        said_by_the_server, side, action, capsys):
+    """The right behaviour, stated: text from the far side is data. Today 'order_journal.py:100: database
+    is locked' is printed with a pictogram where ':100:' was, and 'OPT:X:SMART' with one where ':X:' was."""
+    desk = OptionDesk(_answered_by_ib('spy'), reply=SuccessFail.fail(error=said_by_the_server))
+
+    text = _run_without_json(sdk_over(desk), capsys, 'options', side, 'spy', *CASES[0][0])
+
+    assert len(desk.orders) == 1 and desk.orders[0]['action'] == action
+    assert text == _failure_text(action, 'SPY 2026-03-20 250.0P', said_by_the_server)
+
+
 _WITHDRAWN = 'cancelled working TRAIL SELL 2 at 10% (order 57): exits may not exceed the position'
 
 
