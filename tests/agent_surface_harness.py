@@ -1331,13 +1331,23 @@ def the_os_error(name: str) -> OSError:
     return OSError(getattr(errno, name), os.strerror(getattr(errno, name)))
 
 
-def the_link_broke_under_the_order(why, intent: str = 'simple:9c41f0b27a8e4d53b1f6c20e7d3a85f4') -> RuntimeError:
+# An intent trader_service named itself, as it does for a close, which names none.
+_AN_INTENT_OF_ITS_OWN = 'simple:9c41f0b27a8e4d53b1f6c20e7d3a85f4'
+
+
+def the_link_broke_under_the_order(why, intent: str = _AN_INTENT_OF_ITS_OWN, verdict: str = 'UNKNOWN') -> RuntimeError:
     """What trader_service's placement ENDS IN when the broker link raised ``why``
     under an order it had begun to submit: its sentence for a receipt that never
     came, inside its verdict on the intent - raised, as its order entry is
     handed it (trader/trading/trading_runtime.py: ``Trader.place_order_simple``).
-    The intent is one the service names itself, as it does for a close."""
-    return RuntimeError(the_answer_to_an_intent(a_receipt_that_never_came(str(why)), intent=intent))
+    The intent is one the service names itself, as it does for a close.
+
+    The verdict is UNKNOWN where the intent had reserved a broker order (it may
+    be working) and RETRYABLE where it had reserved none: the service's own
+    two for these words. (For an exception that does not say UNKNOWN or
+    DEFERRED - the operating system's error itself - its third is REJECTED:
+    :data:`THE_LINK_BROKE`.)"""
+    return RuntimeError(the_answer_to_an_intent(a_receipt_that_never_came(str(why)), status=verdict, intent=intent))
 
 
 def the_services_own_exception(inner: Exception, message: str = 'place_order()') -> TraderException:
@@ -1725,10 +1735,23 @@ def as_the_order_entry_answers(raised: Exception, intent: str = '') -> SuccessFa
 # service that runs); the operating system's error itself; and the service's
 # own exception around it (the executioner's, for a failure before the
 # submission had begun).
+#
+# The service has THREE verdicts on an intent that ended in an exception, and
+# the first row is one of them: UNKNOWN (the intent had reserved a broker
+# order). Where it had reserved none the verdict is RETRYABLE for the same
+# words - "the same intent can be claimed again" - and REJECTED for the
+# operating system's error by itself. A liquidation that sent the close again
+# when the answer BEGAN with RETRYABLE, matched and not asked, passed every
+# test while every verdict walked was UNKNOWN: a second close is a new intent,
+# and "an answer is final" does not except this one.
 THE_LINK_BROKE = {
     "the service's verdict on the intent": lambda name: the_link_broke_under_the_order(OS_SAYS[name]),
     "the operating system's error itself": the_os_error,
     "the service's own exception around it": lambda name: the_services_own_exception(the_os_error(name)),
+    'its verdict that the intent can be tried again': lambda name: the_link_broke_under_the_order(
+        OS_SAYS[name], verdict='RETRYABLE'),
+    'its verdict that the intent was rejected': lambda name: RuntimeError(the_answer_to_an_intent(
+        OS_SAYS[name], status='REJECTED', intent=_AN_INTENT_OF_ITS_OWN)),
 }
 
 
