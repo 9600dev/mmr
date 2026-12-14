@@ -32,16 +32,24 @@ restarted executor.
 
 WHAT THE JOURNAL-FIRST ORDER COSTS, pinned beside it: the restored journal
 predates the stop (and, for an open in flight, the fill), so the holding's
-stop is adopted with its attribution unresolved and the strategy's exit - an
-operator's close routed through the executor included - waits for an operator
-(`mmr strategies adopt`, or `mmr strategies resolve-intent` for an entry the
-journal copy caught mid-flight). Named, never silent; the stop it had goes on
-working at the broker meanwhile. In the fill case the inventory-first order
-had no exit to send at all. In its neighbour it had: a holding that is in both
-copies and whose stop is placed (or re-placed) between them. Inventory first,
-the restored journal knew that stop and the strategy's close went out; journal
-first, the same close waits for `mmr strategies adopt`
+stop is adopted with its attribution unresolved and the STRATEGY's own exit
+waits for an operator (`mmr strategies adopt`, or `mmr strategies
+resolve-intent` for an entry the journal copy caught mid-flight). Named, never
+silent; the stop it had goes on working at the broker meanwhile. In the fill
+case the inventory-first order had no exit to send at all. In its neighbour it
+had: a holding that is in both copies and whose stop is placed (or re-placed)
+between them. Inventory first, the restored journal knew that stop and the
+strategy's close went out; journal first, the same close waits for `mmr
+strategies adopt`
 (test_a_stop_placed_between_the_two_copies_of_a_holding_both_copies_hold_...).
+
+WHAT DOES NOT WAIT (the owner's answer to Q13, 2026-12-15: "A full `mmr close`
+is sent directly, without it"): an operator's full close routed through the
+executor. With the holding restored, its stop on record and no entry still
+being resolved, that close is sent - the recorded stop cancelled, the lot sold
+- as the inventory-first order sent it. What releases the strategy's own
+close, and what happens once the recorded stop is gone, is
+tests/test_restored_stop_release.py.
 
 ALSO PINNED (they pass): each order's restart outcome on a hand-built pair -
 what copying one lost file back by hand still produces - and the rule the
@@ -307,10 +315,11 @@ def test_an_open_in_flight_while_the_journal_is_copied_waits_for_the_operator_an
     assert 'attribution unresolved' in blocks['PROTECTIVE'][1]
 
 
-def test_a_stop_placed_between_the_two_copies_of_a_holding_both_copies_hold_leaves_its_exits_waiting_for_adopt(
+def test_a_stop_placed_between_the_two_copies_of_a_holding_both_copies_hold_leaves_the_strategys_close_waiting_for_adopt(
         site, monkeypatch):
     """The neighbour of the fill case, and the one state in which the
-    journal-first order HOLDS BACK exits that the inventory-first order sent.
+    journal-first order HOLDS BACK an exit that the inventory-first order sent:
+    the strategy's own close.
 
     The entry has filled before the snapshot: the holding and its FILLED open
     are in BOTH copies. Its stop is placed BETWEEN the two copies - here the
@@ -322,24 +331,26 @@ def test_a_stop_placed_between_the_two_copies_of_a_holding_both_copies_hold_leav
 
     Restored and restarted:
 
-    * nothing is sent - no order, no cancel: the stop goes on working at the
-      broker and still protects the lot, and the holding is attributed;
-    * the strategy's SELL is a durable CLOSE that WAITS, and an operator's
-      close routed through the executor answers PENDING with no order; the
-      stop is listed with its attribution unresolved and names what releases
-      both: `mmr strategies adopt`.
+    * the strategy's SELL sends nothing - no order, no cancel: it is a durable
+      CLOSE that WAITS, the stop goes on working at the broker and still
+      protects the lot, the holding is attributed, and the stop is listed with
+      its attribution unresolved and names what releases the close: `mmr
+      strategies adopt`;
+    * an operator's full close routed through the executor does NOT wait for
+      it: the recorded stop is cancelled and the lot is sold.
 
     MEASURED ON THE INVENTORY-FIRST TREE (9e1b0fd1), same events at the same
     points: the journal copy - then the later one - held the stop's WORKING
     intent, the restart knew the stop as the strategy's own, and the
     strategy's SELL cancelled stop 900 and sent SELL 140 (order 1001); the
-    operator's routed close answered SUBMITTED [1001]. So this is a difference
-    in what reaches the broker after such a restore, in the direction "an exit
-    waits for an operator", and it is inherent in copying the journal first.
-    The sentence that accepts it is the recommendation the owner took for
-    decision 10 (17iv): "copy the order journal first, so a skewed snapshot
-    leaves the exit waiting for `strategies adopt`". The release is D118's;
-    this order is never deployed without D116 / D118."""
+    operator's routed close answered SUBMITTED [1001]. So the strategy's own
+    close is a difference in what reaches the broker after such a restore, in
+    the direction "an exit waits for an operator", and it is inherent in
+    copying the journal first. The sentence that accepts it is the owner's
+    answer to Q13 (2026-12-15): "After a restore only, the attested `adopt`
+    shows the recorded stop and ties it to the position". The operator's close
+    is the same answer's "A full `mmr close` is sent directly, without it":
+    cancel 900, SELL 140 (order 1001), the rows of the inventory-first tree."""
     place = site.broker.place_protective_order
 
     def refused(**kwargs):
@@ -373,11 +384,9 @@ def test_a_stop_placed_between_the_two_copies_of_a_holding_both_copies_hold_leav
 
     site.sell()                                  # the strategy's exit
     restarted.manage_positions()
-    report = restarted._operator_close_on_worker('alpha', WDS.conId, 'flatten')
     restarted.manage_positions()
 
     assert site.broker.sent[sent_before_the_restore:] == [], 'nothing is sent after the restore: no order, no cancel'
-    assert report['status'] == 'PENDING' and report['order_ids'] == []
     assert site.broker.own('alpha', WDS.conId) == LOT == site.broker.broker[WDS.conId], 'the lot is still held'
     assert sorted(site.broker.active_stops) == [900] and not site.broker.cancelled_stops, (
         'the stop is still working and was never cancelled')
@@ -388,6 +397,14 @@ def test_a_stop_placed_between_the_two_copies_of_a_holding_both_copies_hold_leav
     assert blocks['PROTECTIVE'][0] == 'UNKNOWN'
     assert 'blocks exits' in blocks['PROTECTIVE'][1] and 'attribution unresolved' in blocks['PROTECTIVE'][1]
     assert 'strategies adopt' in blocks['PROTECTIVE'][1], 'the block names what releases it'
+
+    report = restarted._operator_close_on_worker('alpha', WDS.conId, 'flatten')     # a full `mmr close`
+    restarted.manage_positions()
+
+    assert report['status'] == 'SUBMITTED' and report['order_ids'] == [1001]
+    assert [(row['kind'], row['order_id']) for row in site.broker.sent[sent_before_the_restore:]] == [
+        ('cancel', 900), ('order', 1001)], 'what the inventory-first tree sent: the stop cancelled, the lot sold'
+    assert site.broker.own('alpha', WDS.conId) == 0.0 and restarted.state.open_position('alpha', WDS.conId) is None
 
 
 # ---------------------------------------------------------------------------
@@ -415,19 +432,26 @@ def test_one_backup_copies_the_intent_journal_before_the_inventory(site, monkeyp
     assert site.broker.own('alpha', WDS.conId) == LOT, 'no second lot'
 
     # What it costs: the journal that would prove the stop is the strategy's
-    # own predates the stop. The strategy's exit, and an operator's close
-    # routed through the executor, wait behind it for an attested adoption.
+    # own predates the stop. The strategy's exit waits behind it for an
+    # attested adoption.
     site.sell()
     restarted.manage_positions()
-    report = restarted._operator_close_on_worker('alpha', WDS.conId, 'flatten')
-    restarted.manage_positions()
-    assert report['status'] == 'PENDING' and report['order_ids'] == []
     assert site.broker.own('alpha', WDS.conId) == LOT, 'the exit has not been sent'
     assert sorted(site.broker.active_stops) == [900], 'and the stop it waits behind still protects the lot'
     assert [row['kind'] for row in site.broker.sent] == ['order', 'stop'], 'nothing was sent after the restore'
     blocks = {row['kind']: row['blocking'] for row in restarted.list_execution_intents()}
     assert 'attribution unresolved' in blocks['PROTECTIVE'] and 'strategies adopt' in blocks['PROTECTIVE']
     assert blocks['CLOSE'] == 'blocks opens; exit pending'
+
+    # An operator's full close does not wait (the owner's answer to Q13: "A
+    # full `mmr close` is sent directly, without it"): the position came back
+    # with its stop on record, and the close cancels that stop and sells the
+    # lot.
+    report = restarted._operator_close_on_worker('alpha', WDS.conId, 'flatten')
+    restarted.manage_positions()
+    assert report['status'] == 'SUBMITTED' and report['order_ids'] == [1001]
+    assert [(row['kind'], row['order_id']) for row in site.broker.sent[2:]] == [('cancel', 900), ('order', 1001)]
+    assert site.broker.own('alpha', WDS.conId) == 0.0
 
 
 def _hand_built_pair(site, first, second):

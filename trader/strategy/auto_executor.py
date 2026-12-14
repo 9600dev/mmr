@@ -67,6 +67,8 @@ import deal
 import duckdb
 
 from trader.common.logging_helper import setup_logging
+from trader.data.db_backup import ACKNOWLEDGED_MARKER_PREFIX as _ACKNOWLEDGED_MARKER_PREFIX
+from trader.data.db_backup import RESTORE_MARKER as _RESTORE_MARKER
 from trader.data.duckdb_store import DuckDBConnection
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.market_session import close_by_on, intraday_open_refusal, order_calendar
@@ -137,6 +139,8 @@ _DEFERRED_ORDER_ID = re.compile(r'(\d+) \(owner ')
 # ends with these words; the trader's verdicts never do.
 _PREDICTED_DEFERRAL_ENDING = '(predicted before cancelling own protection)'
 _WORKING_STATUSES = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel'})
+_ENDED_STATUSES = frozenset({'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'})
+_CANCELLED_STATUSES = frozenset({'Cancelled', 'ApiCancelled', 'Inactive'})
 
 
 # ---------------------------------------------------------------------------
@@ -1571,8 +1575,22 @@ class AutoExecutor:
     def _operator_close_on_worker(self, strategy: str, conid: int, reason: str) -> dict:
         self._snapshot_cache = None
         self._reconcile_intents(strategy, conid)
+        # After a restore the holding's recorded stop can be on record without
+        # being tied to it. The operator's full close does not wait for
+        # `strategies adopt` in that state: it is sent (below), and the stop
+        # it cancels on the way is the one the holding's row records.
+        booked = self._tie_restored_stop_for_operator_close(strategy, conid)
         position = self.state.open_position(strategy, conid)
         pending = self.intents.all(strategy=strategy, conid=conid, kind='OPEN', active=True)
+        if position is None and not pending and booked is not None:
+            # The recorded stop had already filled: tying it booked its fill
+            # and the holding is closed. Nothing is left to sell.
+            self._load_open_view()
+            return dict(strategy=strategy, conid=int(conid), quantity=0.0, status='CLOSED', order_ids=[],
+                        intent_id=None, emergency_pending=False,
+                        detail=(f'the recorded protective stop {booked["order_id"]} had already ended '
+                                f'({booked["status"]}, {booked["filled"]:g} filled); its fill is booked '
+                                f'and nothing of {strategy}/{conid} is left to close'))
         if position is None and not pending:
             raise AutoExecutionError(
                 f'{strategy}/{conid} has no attributed OPEN holding and no pending entry to close')
@@ -1630,11 +1648,271 @@ class AutoExecutor:
             report['waits_for'] = waits_for
         return report
 
+    # -- a restored holding whose recorded stop is not tied to it ---------------
+    #
+    # A snapshot copies the intent journal before the inventory. A stop placed
+    # between the two copies restores as a holding whose row records the
+    # stop's order id while the journal has never heard of it: the stop is
+    # adopted from the broker's report with its attribution unresolved, and an
+    # unresolved stop holds back the strategy's close and the stop's own
+    # repair. The owner's answer (Q13, 2026-12-15): after a restore only, the
+    # attested `strategies adopt` shows the recorded stop and ties it to the
+    # holding - also one that already filled, so that its fill is booked -
+    # and refuses when size or trigger do not fit; a full `mmr close` is sent
+    # without it. Nothing here exists without a restore record beside the
+    # database: outside a restore an unresolved stop keeps every refusal.
+
+    def _restore_record_beside_database(self) -> bool:
+        """A restore's marker, or its acknowledged record, beside this executor's database."""
+        path = getattr(self, '_duckdb_path', None)
+        if not isinstance(path, (str, os.PathLike)) or not os.fspath(path):
+            return False
+        try:
+            names = os.listdir(os.path.dirname(os.path.abspath(os.fspath(path))))
+        except OSError:
+            return False
+        return any(name == _RESTORE_MARKER
+                   or (name.startswith(_ACKNOWLEDGED_MARKER_PREFIX) and name.endswith('.json'))
+                   for name in names)
+
+    def _restored_stop(self, strategy: str, conid: int, position: Optional[dict]) -> Optional[dict]:
+        """The recorded stop of a restored holding that is not tied to it, or None.
+
+        The holding has an owner (an ownership epoch), its row records a stop
+        by order id, an active PROTECTIVE intent carrying that id has its
+        attribution unresolved (and is bound to no other holding), and a
+        restore record is beside the database. Reads nothing at the broker.
+        """
+        if position is None or position.get('ownership_epoch') is None:
+            return None
+        tracked = position.get('protective_order_id')
+        if not tracked or int(tracked) <= 0:
+            return None
+        epoch = position['ownership_epoch']
+        intents = [intent for intent in self.intents.all(strategy=strategy, conid=conid,
+                                                         kind='PROTECTIVE', active=True)
+                   if intent['payload'].get('attribution_unresolved')
+                   and int(tracked) in [int(oid) for oid in intent['payload'].get('order_ids', []) or []]
+                   and intent['payload'].get('ownership_epoch') in (None, epoch)]
+        if not intents or not self._restore_record_beside_database():
+            return None
+        return dict(order_id=int(tracked), intents=intents, epoch=epoch,
+                    started=position.get('ownership_started_at'))
+
+    def _observe_recorded_stop(self, strategy: str, conid: int, order_id: int) -> dict:
+        """What a COMPLETE broker read says of the stop a holding's row records.
+
+        Raises ``AutoExecutionError`` naming what is missing: an incomplete
+        read, an order that is not reported as this strategy's SELL stop for
+        the instrument exactly once, an ambiguous identity, or a quantity
+        that cannot be read.
+        """
+        snapshot = self._execution_snapshot()
+        if not snapshot.get('complete', False):
+            raise AutoExecutionError('broker order snapshot is incomplete; retry once the trader is connected')
+        rows = [row for row in self._records(snapshot.get('orders', []))
+                if int(row.get('orderId', 0) or 0) == int(order_id)
+                and self._is_owned_protective(row, strategy, conid)]
+        if len(rows) != 1:
+            raise AutoExecutionError(
+                f'the recorded protective order {order_id} is reported {len(rows)} time(s) as a {strategy} '
+                f'SELL stop for conId {conid}; exactly one report is required')
+        row = rows[0]
+        if row.get('identityAmbiguous', False):
+            raise AutoExecutionError(f'the identity of the recorded protective order {order_id} is ambiguous')
+        statuses = {str(value) for value in (row.get('status'), row.get('brokerStatus'))
+                    if isinstance(value, str) and value}
+        working = bool(statuses) and statuses <= _WORKING_STATUSES
+        ended = bool(statuses) and statuses <= _ENDED_STATUSES
+        if not working and not ended:
+            raise AutoExecutionError(
+                f'the recorded protective order {order_id} is neither working nor ended at the broker '
+                f'({sorted(statuses)})')
+        try:
+            quantity = float(row.get('totalQuantity'))
+            filled = float(row.get('filled') or 0.0)
+        except (TypeError, ValueError):
+            raise AutoExecutionError(f'the size of the recorded protective order {order_id} cannot be read')
+        if (not math.isfinite(quantity) or quantity <= 0 or not math.isfinite(filled) or filled < 0
+                or row.get('fillQuantityKnown') is False):
+            raise AutoExecutionError(f'the size of the recorded protective order {order_id} cannot be read')
+        return dict(order_id=int(order_id), quantity=quantity, filled=filled, working=working,
+                    cancelled_unfilled=statuses <= _CANCELLED_STATUSES and filled == 0,
+                    status='/'.join(sorted(statuses)))
+
+    def _working_stop_trigger(self, order_id: int) -> Optional[float]:
+        """The trigger price of a working order, from the trader's order book; None when unreadable."""
+        reader = getattr(self._get_sdk(), 'working_order_trigger', None)
+        if not callable(reader):
+            return None
+        try:
+            trigger = float(reader(int(order_id)))
+        except Exception as exc:
+            logging.warning('auto-executor: the trigger of working order %s could not be read: %s', order_id, exc)
+            return None
+        return trigger if math.isfinite(trigger) and trigger > 0 else None
+
+    def _tie_restored_stop(self, strategy: str, conid: int, restored: dict, attestation: str,
+                           observed: dict) -> list[str]:
+        """Bind the recorded stop's unresolved intents to the holding's EXISTING epoch.
+
+        No epoch is assigned and the cost basis is not touched. The intents
+        are then read again at once, so a stop that has ended has its fill
+        booked (and the holding reduced or closed) before anything else runs.
+        """
+        tied: list[str] = []
+        for intent in restored['intents']:
+            binding: dict[str, Any] = {}
+            if intent['payload'].get('ownership_epoch') is None:
+                binding = dict(ownership_epoch=restored['epoch'], ownership_started_at=restored['started'])
+            self.intents.update(intent, status='WORKING' if observed['working'] else 'UNKNOWN',
+                                attribution_unresolved=False, adopted_by_attestation=attestation,
+                                adopted_stop=dict(order_id=observed['order_id'], quantity=observed['quantity'],
+                                                  filled=observed['filled'], status=observed['status'],
+                                                  trigger=observed.get('trigger')),
+                                **binding)
+            self._ownership_warnings.discard((strategy, conid, intent['intent_id']))
+            tied.append(intent['intent_id'])
+        logging.warning(
+            'auto-executor: TIED the recorded protective order %s (%s, %s of %s filled) to the restored holding '
+            '%s/%s (ownership epoch %s unchanged; %s; intents %s); its fills are booked to the holding, and '
+            'closes and protective repair may proceed',
+            observed['order_id'], observed['status'], f'{observed["filled"]:g}', f'{observed["quantity"]:g}',
+            strategy, conid, restored['epoch'], attestation, tied)
+        self._snapshot_cache = None
+        for intent in restored['intents']:
+            self._reconcile_intent(intent)
+        return tied
+
+    def _tie_restored_stop_for_operator_close(self, strategy: str, conid: int) -> Optional[dict]:
+        """An operator's full close of a restored holding does not wait for `adopt`.
+
+        Returns what was tied, or None when the state is not this one (no
+        restore record, no recorded stop, nothing unresolved, an entry still
+        being resolved) or the stop cannot be observed - the close then stays
+        the durable request it was.
+        """
+        try:
+            if self.intents.all(strategy=strategy, conid=conid, kind='OPEN', active=True):
+                return None     # an entry still being resolved has its own release (resolve-intent)
+            restored = self._restored_stop(strategy, conid, self.state.open_position(strategy, conid))
+            if restored is None:
+                return None
+            self._snapshot_cache = None
+            observed = self._observe_recorded_stop(strategy, conid, restored['order_id'])
+            stamp = dt.datetime.now(dt.timezone.utc).isoformat()
+            self._tie_restored_stop(strategy, conid, restored, f'operator-close:{stamp}', observed)
+            return observed
+        except Exception as exc:
+            logging.warning('auto-executor: operator close of %s/%s: the recorded protective order could not '
+                            'be tied to the restored holding (%s); the close stays a durable request',
+                            strategy, conid, exc)
+            return None
+
+    def _release_restored_stops_that_ended_unfilled(self, strategy=None, conid=None) -> None:
+        """Protective repair does not wait behind a recorded stop that is gone.
+
+        A restored holding's recorded stop that a COMPLETE read shows ended
+        with nothing filled (cancelled at the broker) has no fill whose owner
+        could be in doubt and reserves nothing: it is tied to the holding, the
+        ordinary replay calls it CANCELLED, and the holding gets a new stop on
+        this pass - as it did when the restored journal knew the stop. A stop
+        that filled, in whole or in part, is not touched here: booking its
+        fill is the attested adoption's.
+        """
+        if not any(intent['payload'].get('attribution_unresolved')
+                   for intent in self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE', active=True)):
+            return
+        for owner, instrument, _qty, _entry, _tracked in self.state.all_open():
+            if (strategy is not None and owner != strategy) or (conid is not None and int(instrument) != conid):
+                continue
+            try:
+                restored = self._restored_stop(owner, int(instrument),
+                                               self.state.open_position(owner, int(instrument)))
+                if restored is None:
+                    continue
+                observed = self._observe_recorded_stop(owner, int(instrument), restored['order_id'])
+                if not observed['cancelled_unfilled']:
+                    continue
+                stamp = dt.datetime.now(dt.timezone.utc).isoformat()
+                self._tie_restored_stop(owner, int(instrument), restored,
+                                        f'restored-stop-ended-unfilled:{stamp}', observed)
+            except AutoExecutionError:
+                continue    # not observable as ended and unfilled on this read; nothing changes
+            except Exception:
+                logging.exception('auto-executor: the recorded stop of restored holding %s/%s could not be '
+                                  'judged; nothing was changed', owner, instrument)
+
+    def _adopt_restored_stop_on_worker(self, strategy: str, conid: int, position: dict, restored: dict,
+                                       avg_cost: Optional[float]) -> dict:
+        """The attested adoption of a restored holding's recorded stop (no new epoch)."""
+        epoch = position['ownership_epoch']
+        if avg_cost is not None:
+            raise AutoExecutionError(
+                f'--avg-cost is refused for {strategy}/{conid}: the holding already has ownership epoch '
+                f'{epoch} and its cost basis; this adoption only ties its recorded protective order '
+                f'{restored["order_id"]} to it')
+        self._snapshot_cache = None  # an attestation corroborates against a FRESH broker read
+        broker, complete = self._position_snapshot()
+        if not complete:
+            raise AutoExecutionError('broker position snapshot is incomplete; retry once the trader is connected')
+        observed = self._observe_recorded_stop(strategy, conid, restored['order_id'])
+        attributed = float(position['quantity'])
+        held = broker.get(conid, 0.0)
+        # Shares the recorded stop has already sold were the holding's.
+        if not math.isfinite(held) or held + observed['filled'] < attributed:
+            raise AutoExecutionError(
+                f'broker holds {held:g} of conId {conid} and the recorded protective order '
+                f'{observed["order_id"]} has sold {observed["filled"]:g}, less than the {attributed:g} '
+                f'attributed to {strategy}; reconcile before adopting')
+        if abs(observed['quantity'] - attributed) > 1e-9:
+            raise AutoExecutionError(
+                f'the recorded protective order {observed["order_id"]} is for {observed["quantity"]:g}, not '
+                f'the {attributed:g} attributed to {strategy}; its size does not fit the holding and it is '
+                f'not tied')
+        cost = position.get('avg_cost')
+        if observed['working']:
+            # A stop that is still working stays working after this: its
+            # trigger has to be one this holding could have placed.
+            trigger = self._working_stop_trigger(observed['order_id'])
+            if trigger is None:
+                raise AutoExecutionError(
+                    f'the trigger of the recorded protective order {observed["order_id"]} cannot be read; '
+                    f'it is not tied')
+            if not isinstance(cost, (int, float)) or not math.isfinite(cost) or not trigger < cost:
+                raise AutoExecutionError(
+                    f'the recorded protective order {observed["order_id"]} triggers at {trigger:g}, which is '
+                    f'not below the holding\'s cost {cost}; its trigger does not fit the holding and it is '
+                    f'not tied')
+            observed['trigger'] = trigger
+        attestation = f'restore-adoption:{dt.datetime.now(dt.timezone.utc).isoformat()}'
+        tied = self._tie_restored_stop(strategy, conid, restored, attestation, observed)
+        self._snapshot_cache = None
+        self._load_open_view()
+        self.submit_management()
+        return dict(strategy=strategy, conid=int(conid), quantity=attributed, avg_cost=cost,
+                    ownership_epoch=epoch, ownership_started_at=position.get('ownership_started_at'),
+                    restored_stop=True, adopted_protective_intents=tied, attestation=attestation,
+                    adopted_stop=dict(order_id=observed['order_id'], quantity=observed['quantity'],
+                                      filled=observed['filled'], status=observed['status'],
+                                      trigger=observed.get('trigger')))
+
     def _adopt_legacy_holding_on_worker(self, strategy: str, conid: int, avg_cost: Optional[float]) -> dict:
         position = self.state.open_position(strategy, conid)
         if position is None:
             raise AutoExecutionError(f'{strategy}/{conid} has no attributed OPEN holding to adopt')
         if position.get('ownership_epoch') is not None:
+            if self._restore_record_beside_database():
+                # After a restore only: the holding has its owner, and what
+                # the attestation can still settle is its recorded stop.
+                self._snapshot_cache = None
+                self._reconcile_intents(strategy, conid)
+                position = self.state.open_position(strategy, conid)
+                if position is None:
+                    raise AutoExecutionError(f'{strategy}/{conid} has no attributed OPEN holding to adopt')
+                restored = self._restored_stop(strategy, conid, position)
+                if restored is not None:
+                    return self._adopt_restored_stop_on_worker(strategy, conid, position, restored, avg_cost)
             raise AutoExecutionError(
                 f'{strategy}/{conid} already has ownership epoch {position["ownership_epoch"]}')
         self._snapshot_cache = None  # an attestation corroborates against a FRESH broker read
@@ -4727,6 +5005,7 @@ class AutoExecutor:
         of one round-trip per historical intent forever.
         """
         self._adopt_observed_protectives(strategy, conid)
+        self._release_restored_stops_that_ended_unfilled(strategy, conid)
         # Terminal observations are replayed too: IB can report Cancelled and
         # then a late fill. Atomic checkpoints make both restart and late-fill
         # replay harmless, without deleting broker truth on cancellation.

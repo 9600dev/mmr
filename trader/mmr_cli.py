@@ -5864,6 +5864,18 @@ def _handle_strategies(mmr: MMR, args: argparse.Namespace):
         result = mmr.adopt_legacy_holding(args.name, args.conid, args.avg_cost)
         if result.is_success():
             adopted = result.obj or {}
+            stop = adopted.get('adopted_stop') if adopted.get('restored_stop') else None
+            if stop:
+                # After a restore: the holding kept its owner and its cost;
+                # what was tied to it is the stop its row records.
+                trigger = stop.get('trigger')
+                print_status(
+                    f'Tied protective order {stop.get("order_id")} (SELL STP {stop.get("quantity")}'
+                    f'{"" if trigger is None else f" @ {trigger}"}, {stop.get("status")}, '
+                    f'{stop.get("filled")} filled) to {args.name} conId {args.conid}: '
+                    f'{adopted.get("quantity")} @ {adopted.get("avg_cost")} '
+                    f'(ownership epoch {adopted.get("ownership_epoch")} unchanged)')
+                return
             print_status(f'Adopted {args.name} conId {args.conid}: {adopted.get("quantity")} @ '
                          f'{adopted.get("avg_cost")} (ownership epoch {adopted.get("ownership_epoch")})')
         else:

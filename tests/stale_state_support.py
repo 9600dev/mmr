@@ -257,6 +257,12 @@ class AccountBroker(SnapshotSDK):
         snapshot.update(account=self.account, account_confirmed=True)
         return snapshot
 
+    def working_order_trigger(self, order_id):
+        """MMR.working_order_trigger: the trigger of a WORKING order in the
+        trader's book (the execution snapshot's rows carry none), else None."""
+        stop = self.active_stops.get(int(order_id))
+        return None if stop is None else float(stop['aux_price'])
+
     # -- things that happen at the broker with no order of the executor's ---
 
     def manual_trade(self, conid: int, quantity: float) -> None:
@@ -454,6 +460,7 @@ def native_stack(directory, monkeypatch, *, held, first_order_id: int = 1,
         place_standalone_order=place_standalone_order,
         cancel_order=cancel_order,
         execution_snapshot=lambda **kwargs: asyncio.run(api.execution_snapshot(**kwargs)),
+        get_trades=lambda: api.get_trades(),
         get_snapshot=lambda contract, generic: server.client.ib.tickers()[0],
         get_fx_rates=lambda: {'USD': 1.0},
         get_account_values=lambda: {},

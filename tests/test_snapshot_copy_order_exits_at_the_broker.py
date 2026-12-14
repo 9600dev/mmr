@@ -29,18 +29,25 @@ file's expectations:
     nothing differs;
   * a stack started on a restore of a snapshot that STRADDLED THE PLACEMENT
     OF THE STOP of a holding both copies hold - the second state that
-    differs, and the ONE IN WHICH AN EXIT THE INVENTORY-FIRST TREE SENT IS NO
-    LONGER SENT. Inventory first, the restored journal (the later copy) knew
-    the stop as the strategy's own: the strategy's close cancelled it and
-    sold the lot, and an operator's close routed through the executor was
-    that close. Journal first, the restored journal predates the stop: the
-    stop's attribution is unresolved, it stays working, and both closes WAIT
-    for `mmr strategies adopt`. The direct path - `mmr close`, a partial
-    close, a stop, a limit exit, a flip's reduction - is sent exactly as
-    before. Accepted by the recommendation the owner took for decision 10
-    (17iv): "copy the order journal first, so a skewed snapshot leaves the
-    exit waiting for `strategies adopt`". It is inherent in the order: the
-    journal copy cannot know what was placed after it.
+    differs, and the ONE IN WHICH AN EXIT THE INVENTORY-FIRST TREE SENT
+    WAITS: the STRATEGY's own close. Inventory first, the restored journal
+    (the later copy) knew the stop as the strategy's own and the strategy's
+    close cancelled it and sold the lot. Journal first, the restored journal
+    predates the stop: the stop's attribution is unresolved, it stays
+    working, and the strategy's close WAITS for the attested `mmr strategies
+    adopt`, which ties the recorded stop to the lot and lets the close go
+    out. The owner's answer to Q13 (2026-12-15) is the sentence that accepts
+    it: "After a restore only, the attested `adopt` shows the recorded stop
+    and ties it to the position". Everything else in that state reaches the
+    broker as on the inventory-first tree, row for row:
+
+      - an operator's full close routed through the executor is SENT without
+        the adopt ("A full `mmr close` is sent directly, without it"): the
+        stop cancelled, the lot sold;
+      - the direct path - a partial close, a stop, a limit exit, a flip's
+        reduction - as before;
+      - when the recorded stop is cancelled at the broker, the next
+        management pass places a new one (protective repair does not wait).
 
 Both real services on one trading database (``stale_state_support.native_stack``):
 the real ``TraderServiceApi``, coordinated ``Trader``, journals, order tracker,
@@ -219,7 +226,9 @@ class Lost:
         return stack
 
 
-def _restored_session(root: Path, monkeypatch, fill: str, stop: str = 'with the fill') -> dict:
+def _restored_session(root: Path, monkeypatch, fill: str, stop: str = 'with the fill', then=None) -> dict:
+    """``then(stack, clock)``: what happens instead of the six exits; it
+    returns what was said."""
     lost = Lost(root, monkeypatch, fill, stop)
     target = root / 'volume'
     restore_snapshot(lost.snapshot, target)
@@ -228,7 +237,7 @@ def _restored_session(root: Path, monkeypatch, fill: str, stop: str = 'with the 
         assert (target / RESTORE_MARKER).exists() and stack.server.opening_restore_error(), (
             'the stack is not behind an unacknowledged restore marker')
         owned = _owned(stack)
-        said = _exits(stack, lost.clock)
+        said = (then or _exits)(stack, lost.clock)
         return dict(copied=lost.copied, owned_at_start=owned, said=said, orders=_at_the_broker(stack),
                     owned_at_end=_owned(stack), inventory=stack.server.inventory)
     finally:
@@ -325,9 +334,13 @@ def test_a_stack_restored_from_a_snapshot_that_straddled_the_entrys_fill_sends_t
     executor was refused - "no attributed OPEN holding". Journal first, the
     lot is the strategy's and keeps its stop; the restored journal predates
     that stop, so the stop's attribution is unresolved and the strategy's
-    close and the operator's routed close WAIT for an attested adoption, as
-    durable requests that say what they wait for. Accepted by the owner's
-    decision 10 (17iv): "snapshots copy the order journal first"."""
+    close and the operator's routed close WAIT, as durable requests that say
+    what they wait for. Accepted by the owner's decision 10 (17iv):
+    "snapshots copy the order journal first". (Here the journal copy caught
+    the entry itself in flight - claimed, its order working - so the entry
+    is still being resolved after the restore and the operator's close waits
+    on it like any close. The operator's close that does NOT wait is the next
+    test's: a holding whose entry is settled and whose stop is on record.)"""
     seen = _restored_session(tmp_path, monkeypatch, 'between')
 
     assert seen['copied'] == [JOURNAL, INVENTORY]
@@ -343,43 +356,90 @@ def test_a_stack_restored_from_a_snapshot_that_straddled_the_entrys_fill_sends_t
     assert (seen['owned_at_end'], seen['inventory']) == (LOT, 94.0), 'the lot and its stop are still there'
 
 
-def test_a_stack_restored_from_a_snapshot_that_straddled_the_stops_placement_holds_the_strategys_close_for_adopt(
+def test_a_stack_restored_from_a_snapshot_that_straddled_the_stops_placement_sends_every_exit_and_only_the_strategys_own_close_waits(
         tmp_path, monkeypatch):
-    """The second state the copy order changes, and the one in which it holds
-    back an exit. The entry filled before the snapshot (the lot is in both
-    copies); its stop was placed between the two copies.
+    """The second state the copy order changes. The entry filled before the
+    snapshot (the lot is in both copies); its stop was placed between the two
+    copies.
 
     ON THE INVENTORY-FIRST TREE (measured with this file's scenario at
     9e1b0fd1) this state sent what a quiet snapshot sends - ``SAID`` and
     ``[THE_STRATEGYS_STOP + ('Cancelled',), *EXITS]``, the lot sold, 90 left:
     the journal copy was the later one and held the stop's intent.
 
-    JOURNAL FIRST, two rows differ, both on the executor's path:
+    JOURNAL FIRST, AT THE BROKER THE SAME ROWS, and one line of ``said``
+    differs:
 
-    * the strategy's close is not sent (``EXITS[1]``, SELL 4 MKT, is absent)
-      and its stop is not cancelled: it is a durable request that waits;
-    * an operator's close routed through the executor answers PENDING with no
-      order, where it answered SUBMITTED.
+    * the strategy's own SELL signal sends nothing: its close is a durable
+      request that WAITS for the attested `mmr strategies adopt`, and its
+      stop is not cancelled meanwhile. Accepted by the owner's answer to Q13
+      (2026-12-15): "After a restore only, the attested `adopt` shows the
+      recorded stop and ties it to the position";
+    * an operator's full close routed through the executor does not wait
+      ("A full `mmr close` is sent directly, without it"): it answers
+      SUBMITTED, the strategy's stop is cancelled and SELL 4 MKT is sent in
+      the strategy's name, as it was.
 
     Every exit on the direct path - the partial close, the stop, the limit
-    exit, the reduction of the flip - is sent as it was; that reduction is
-    for all 90 shares outside the strategy's lot, and the lot stays behind
-    its stop (94 held, 4 of them the strategy's, the stop Submitted).
-
-    The sentence that accepts it: the recommendation the owner took for
-    decision 10 (17iv), "copy the order journal first, so a skewed snapshot
-    leaves the exit waiting for `strategies adopt`". The release is D118's
-    (`mmr strategies adopt`); `mmr close` on the direct path is not held."""
+    exit, the reduction of the flip - is sent as it was."""
     seen = _restored_session(tmp_path, monkeypatch, 'before', stop='between')
 
     assert seen['copied'] == [JOURNAL, INVENTORY]
     assert seen['owned_at_start'] == LOT, 'the lot is in both copies'
-    assert seen['said'] == [('a partial close', True, None),
-                            ("the strategy's close", False, None),
-                            ("an operator's close of the strategy's lot", False, 'PENDING'),
-                            ('a protective stop', True, None),
-                            ('a limit exit beside the stop', True, None),
-                            ('a sell of more than is held', True, 'PARTIAL')]
-    assert seen['orders'] == [THE_STRATEGYS_STOP + ('Submitted',), EXITS[0], *EXITS[2:]], (
-        "the strategy's stop was cancelled, or an exit of the direct path is missing")
-    assert (seen['owned_at_end'], seen['inventory']) == (LOT, 94.0), 'the lot and its stop are still there'
+    assert seen['said'] == [SAID[0], ("the strategy's close", False, None), *SAID[2:]]
+    assert seen['orders'] == [THE_STRATEGYS_STOP + ('Cancelled',), *EXITS], (
+        'not the rows the inventory-first tree sent in this state')
+    assert (seen['owned_at_end'], seen['inventory']) == (0.0, 90.0)
+
+
+def test_in_that_state_the_attested_adopt_ties_the_recorded_stop_and_the_strategys_close_goes_out(
+        tmp_path, monkeypatch):
+    """The release of the one exit that waits, on both real services: the
+    strategy's SELL signal sends nothing; `mmr strategies adopt --attest`
+    (the executor's side of it) shows the recorded stop - read from the
+    trader's order book through the real ``MMR.working_order_trigger`` - and
+    ties it to the lot; the next management pass cancels that stop and sends
+    the strategy's close. The rows are the ones the inventory-first tree sent
+    for the strategy's close in this state."""
+    def the_strategys_close_then_the_adopt(stack, clock):
+        said = []
+        stack.executor._process_signal(stack.work(action=Action.SELL, bar_ts=clock.next_bar()))
+        stack.executor.manage_positions()
+        said.append(("the strategy's close", len(stack.server.placed) > 1, None))
+        adopted = stack.executor._adopt_legacy_holding_on_worker(stack.owner, stack.contract.conId, None)
+        shown = dict(adopted['adopted_stop'])
+        assert shown.pop('order_id') == stack.server.placed[0].order.orderId
+        said.append(('the attested adopt', shown))
+        stack.executor.manage_positions()
+        _fill_the_last(stack)
+        stack.executor.manage_positions()
+        return said
+
+    seen = _restored_session(tmp_path, monkeypatch, 'before', stop='between',
+                             then=the_strategys_close_then_the_adopt)
+
+    assert seen['said'] == [("the strategy's close", False, None),
+                            ('the attested adopt', dict(quantity=float(LOT), filled=0.0, status='Submitted',
+                                                        trigger=9.2))]
+    assert seen['orders'] == [THE_STRATEGYS_STOP + ('Cancelled',), EXITS[1]]
+    assert (seen['owned_at_end'], seen['inventory']) == (0.0, float(HELD))
+
+
+def test_in_that_state_a_recorded_stop_cancelled_at_the_broker_is_replaced_on_the_next_pass(
+        tmp_path, monkeypatch):
+    """Protective repair does not wait for the adopt. The recorded stop is
+    cancelled at the broker (by hand) after the restore: the next management
+    pass places SELL 4 STP 9.2 again - on the inventory-first tree (measured
+    at 9e1b0fd1 with this scenario) and here, the same two rows."""
+    def the_stop_is_cancelled_by_hand(stack, clock):
+        stack.fill(stack.server.placed[0], 0, status='Cancelled')
+        for _ in range(3):
+            clock.next_bar()
+            stack.executor.manage_positions()
+        return []
+
+    seen = _restored_session(tmp_path, monkeypatch, 'before', stop='between',
+                             then=the_stop_is_cancelled_by_hand)
+
+    assert seen['orders'] == [THE_STRATEGYS_STOP + ('Cancelled',), THE_STRATEGYS_STOP + ('Submitted',)]
+    assert (seen['owned_at_end'], seen['inventory']) == (LOT, float(HELD + LOT)), 'the lot is held, behind a stop'

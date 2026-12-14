@@ -1439,6 +1439,30 @@ class MMR:
             df = df.sort_values(by='orderId', ascending=True)
         return df
 
+    def working_order_trigger(self, order_id: int) -> Optional[float]:
+        """The trigger (auxPrice) of a WORKING order in the trader's book.
+
+        None when the book has no working order of that id or the order has
+        no trigger. Read by the executor's attested adoption of a restored
+        holding's recorded stop, which refuses a stop whose trigger does not
+        fit the holding (the execution snapshot's rows carry no trigger).
+        """
+        trades_raw: dict[int, list[Trade]] = self._rpc.rpc(
+            return_type=dict[int, list[Trade]]
+        ).get_trades()
+        for trade_list in (trades_raw or {}).values():
+            if not trade_list:
+                continue
+            trade = trade_list[0]
+            if int(getattr(trade.order, 'orderId', 0) or 0) != int(order_id):
+                continue
+            if trade.orderStatus.status in ('Cancelled', 'Filled', 'Inactive', 'ApiCancelled'):
+                continue
+            trigger = num_or_none(trade.order.auxPrice)
+            if trigger is not None and math.isfinite(trigger) and trigger > 0:
+                return float(trigger)
+        return None
+
     # ------------------------------------------------------------------
     # Trading
     # ------------------------------------------------------------------
