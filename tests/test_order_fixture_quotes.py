@@ -6,7 +6,10 @@ quote of unknown age, or one IBKR did not report as live (the owner's decision
 7 of 2026-12-13). Almost every order test of this suite gets its quote from
 one of a dozen shared fixtures; until 2026-12-14 each handed over prices and
 nothing else. Each of them now says, at the moment the quote is read, that it
-was received just now and is live data (``tests/quote_support.py``).
+was received just now and is live data (``tests/quote_support.py``). One says
+it differently: the approve pipeline's RPC, whose quotes ``MMR.propose``
+stores, dates every quote of one world at the instant the world was built
+(its own section below).
 
 This file reads a quote from each of those fixtures THE WAY AN ORDER PATH
 READS IT - ``await trader.client.get_snapshot(contract)`` on the server's
@@ -253,7 +256,12 @@ def test_the_quote_a_fixture_hands_an_order_says_when_it_was_received_and_that_i
         _held_to_the_rule(fixture.__name__, read())
 
 
-@each_fixture
+#: Fixtures whose quote is dated when it is READ. One is not: the approve pipeline's RPC gives every quote
+#: of one world ONE receive time (below), and the minute between two reads is that world's test's to state.
+STAMPED_AT_THE_READ = [fixture for fixture in FIXTURES if fixture is not the_approve_pipeline_s_rpc]
+
+
+@pytest.mark.parametrize('fixture', STAMPED_AT_THE_READ, ids=lambda fixture: fixture.__name__)
 def test_the_quote_is_stamped_when_it_is_read_not_when_the_fixture_was_built(fixture, tmp_path):
     """A world is built at the start of a test and its quote may be read a
     minute into it: a property runs hundreds of orders through one world, and
@@ -269,6 +277,95 @@ def test_the_quote_is_stamped_when_it_is_read_not_when_the_fixture_was_built(fix
                 quote.timestamp -= 61.0
         assert [why_not_usable(quote, time.time()) for quote in first] == ['it is older than the bound'] * len(first)
         _held_to_the_rule(fixture.__name__, read())
+
+
+# --------------------------------------------------------------------------- the approve pipeline: one world, one instant
+# ``MMR.propose`` STORES the quote it read, receive time included, and the spec compares what two proposals
+# of one test stored, whole (tests/invariants/test_approve_sends_what_was_reviewed.py::
+# test_a_metadata_dict_is_not_a_channel_between_two_proposals). Stamped at each read, the quotes of two
+# proposals made milliseconds apart carried two receive times and that property failed on a difference no
+# proposal made (2026-12-14: '...12:24:02.856969+00:00' beside '...12:24:02.895765+00:00'). So the quotes of
+# one ``RecordingRpc`` were all received at ONE instant - when the world was built - and that instant moves
+# only when the test says so (``rpc.quotes_arrive()``). Time passes in these tests because they move the
+# clock the stamp is read from; nothing sleeps.
+class _Clock:
+    """``time.time``, started at the real instant and moved by the test."""
+
+    def __init__(self, patch):
+        self.now = time.time()
+        patch.setattr(time, 'time', lambda: self.now)
+
+    def passes(self, seconds):
+        self.now += seconds
+
+
+def _approve_world():
+    from approve_pipeline_fakes import AMD, NVDA, RecordingRpc
+    rpc = RecordingRpc()
+
+    def read(instrument=AMD):
+        return rpc.rpc().get_snapshot(SimpleNamespace(conId=instrument.con_id, symbol=instrument.symbol), False)
+
+    return rpc, read, NVDA
+
+
+def test_every_quote_of_one_approve_world_was_received_at_one_instant(monkeypatch):
+    """Two reads, of one instrument or of two, a second or most of a minute
+    apart: one receive time, the instant the world was built - and each read
+    is a quote an opening can be sized on."""
+    clock = _Clock(monkeypatch)
+    built = dt.datetime.fromtimestamp(clock.now, dt.timezone.utc)
+    rpc, read, other = _approve_world()
+
+    clock.passes(1.0)
+    first = read()
+    clock.passes(40.0)
+    second, third = read(), read(other)
+
+    assert first is not second, 'each read answers its own object, as before'
+    assert [quote.time for quote in (first, second, third)] == [built] * 3
+    _held_to_the_rule('the approve pipeline, 41 s into its world', [first, second, third])
+
+
+def test_two_proposals_of_one_approve_world_store_the_same_quote(monkeypatch, tmp_path):
+    """What the spec's property needs of the fixture, through the real
+    ``MMR.propose``: the same listing proposed twice, three seconds apart,
+    stores the same snapshot - receive time included - and it has one."""
+    from approve_pipeline_fakes import AMD, make_sdk
+    clock = _Clock(monkeypatch)
+    rpc, _read, _other = _approve_world()
+    sdk = make_sdk(str(tmp_path / 'proposals.duckdb'), rpc)
+
+    one, _, _ = sdk.propose(AMD.symbol, 'BUY', quantity=2.0, **AMD.hints)
+    clock.passes(3.0)
+    two, _, _ = sdk.propose(AMD.symbol, 'BUY', quantity=2.0, **AMD.hints)
+
+    store = sdk._proposal_store()
+    stored = [store.get(proposal).metadata['snapshot'] for proposal in (one, two)]
+    assert stored[0] == stored[1]
+    assert stored[0]['time'] == str(rpc.received), 'the stored quote says when it was received'
+
+
+def test_a_test_that_needs_a_later_quote_in_the_approve_world_says_that_quotes_arrive(monkeypatch):
+    """What the census holds for every other fixture - a minute after the
+    first read, the next read is not a minute old - is here the TEST's
+    statement: without it the world's quotes have aged with the clock, and
+    with it they were received at the new instant, all of them."""
+    clock = _Clock(monkeypatch)
+    rpc, read, other = _approve_world()
+    first = read()
+    _held_to_the_rule('the approve pipeline', [first])
+
+    clock.passes(61.0)
+    assert why_not_usable(first, time.time()) == 'it is older than the bound'
+    assert why_not_usable(read(), time.time()) == 'it is older than the bound', (
+        'no quote has arrived in this world since it was built: a read does not make one')
+
+    rpc.quotes_arrive()
+    later = [read(), read(other)]
+    _held_to_the_rule('the approve pipeline, after its quotes arrive again', later)
+    assert [quote.time for quote in later] == [dt.datetime.fromtimestamp(clock.now, dt.timezone.utc)] * 2
+    assert first.time < later[0].time and why_not_usable(first, time.time()) == 'it is older than the bound'
 
 
 # --------------------------------------------------------------------------- a quote nothing can be written on
