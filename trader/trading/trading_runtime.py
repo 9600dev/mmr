@@ -831,38 +831,88 @@ class Trader():
 
     @log_method
     async def shutdown(self):
-        self._invalidate_account_pnl()
-        self.client.ib.connectedEvent -= self.connected_event
-        self.client.ib.disconnectedEvent -= self.disconnected_event
-        self.client.ib.disconnect()
+        # Every closing step runs, in this order, whatever an earlier one did:
+        # the IB socket first, then the subscriptions and the messaging
+        # endpoints, the request server, the order record, the IB client. A
+        # step that raises is logged at ERROR by name and the FIRST failure is
+        # raised again at the end (trader_service reports it). Until
+        # 2026-12-15 the steps were a plain list: one that raised - or an
+        # object the start had not built yet - skipped everything after it, so
+        # the order record was neither written out nor closed and requests
+        # were still answered until the process exited. An object that does
+        # not exist is skipped (the IB client of a Trader that never
+        # connected; the request server of a start still inside its connect).
+        failures: List[Exception] = []
+
+        def failed(step: str, ex: Exception) -> None:
+            logging.error('shutdown: closing %s failed (%s: %s); the closing steps after it still run',
+                          step, type(ex).__name__, ex)
+            failures.append(ex)
+
+        def close_now(step: str, close: Callable[[], Any]) -> None:
+            try:
+                close()
+            except Exception as ex:
+                failed(step, ex)
+
+        async def close_off_loop(step: str, close: Callable[[], Any]) -> None:
+            try:
+                await asyncio.to_thread(close)
+            except Exception as ex:
+                failed(step, ex)
+
+        close_now('the account PnL subscription', self._invalidate_account_pnl)
+        client = getattr(self, 'client', None)
+        ib = getattr(client, 'ib', None)
+        if ib is not None:
+            def detach() -> None:
+                ib.connectedEvent -= self.connected_event
+                ib.disconnectedEvent -= self.disconnected_event
+
+            close_now('the IB event handlers', detach)
+            close_now('the IB socket', lambda: ib.disconnect())
         _writer = getattr(self, '_gateway_marker', None)
         if _writer is not None:
-            self._publish_gateway_state()        # 'down': the socket is closed
-            await asyncio.to_thread(_writer.drain, 2.0)
+            close_now('the gateway statement', self._publish_gateway_state)     # 'down': the socket is closed
+            await close_off_loop('the gateway statement', lambda: _writer.drain(2.0))
 
-        for contract, sink in self.contract_subscriptions.items():
-            sink.dispose()
+        for contract, sink in list(self.contract_subscriptions.items()):
+            close_now('a ticker sink', lambda sink=sink: sink.dispose())
 
-        self.zmq_pubsub_contract_subscription.dispose()
+        close_now('the ticker publication', lambda: self.zmq_pubsub_contract_subscription.dispose())
 
         # for security_definition, security_datastream in self.market_data_subscriptions.items():
         #   security_datastream.dispose()
 
-        for disposable in self.disposables:
-            disposable.dispose()
+        for disposable in list(self.disposables):
+            close_now('a subscription', lambda disposable=disposable: disposable.dispose())
 
-        self.book.dispose()
-        for name, method in (('zmq_pubsub_server', 'stop'), ('zmq_messagebus', 'stop'),
-                             ('zmq_strategy_client', 'close')):
+        close_now('the order book', lambda: self.book.dispose())
+        for step, name, method in (('the publisher', 'zmq_pubsub_server', 'stop'),
+                                   ('the message bus', 'zmq_messagebus', 'stop'),
+                                   ('the strategy client', 'zmq_strategy_client', 'close')):
             resource = getattr(self, name, None)
             close = getattr(resource, method, None)
             if callable(close):
-                await asyncio.to_thread(close)
+                await close_off_loop(step, close)
         # ROUTER socket/task ownership belongs to this asyncio thread.
-        self.zmq_rpc_server.close()
+        rpc_server = getattr(self, 'zmq_rpc_server', None)
+        if rpc_server is not None:
+            close_now('the RPC server', lambda: rpc_server.close())
         if getattr(self, 'order_tracker', None) is not None:
-            await asyncio.to_thread(self.order_tracker.close)
-        await self.client.shutdown()
+            try:
+                # With close()'s own default budget, spelled as it always was
+                # (tests/test_service_entrypoints.py pins the call).
+                await asyncio.to_thread(self.order_tracker.close)
+            except Exception as ex:
+                failed('the order record', ex)
+        if client is not None:
+            try:
+                await client.shutdown()
+            except Exception as ex:
+                failed('the IB client', ex)
+        if failures:
+            raise failures[0]
 
     @log_method
     def reconnect(self):

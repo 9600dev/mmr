@@ -14,18 +14,26 @@ really shut down. What a stop must leave behind:
     * every broker observation received before the stop durable: the tracker flushed and closed;
     * no order sent and none cancelled: stops and resting limits stay working at the broker.
 
-Two things do not hold today and are pinned BY NAME (``test_today_...``), with the property
-stated as ``xfail(strict)`` 'decision needed: 21' (the reconnect and stop contract):
-a close that raises ends shutdown there, before RPC is closed and the tracker flushed; and a
+A close that raises does not end the stop (BUG-432, fix unit C52): every closing step runs in
+its own guard, in the same order, a failure is logged at ERROR by the step's name and the FIRST
+one is raised again at the end; an object the start has not built yet is skipped. Until then
+there was no guard at all, and the first failure - or a missing request server - skipped the
+order tracker's flush and close and left RPC serving.
+
+One thing does not hold today and is pinned BY NAME (``test_today_...``), with the property
+stated as ``xfail(strict)`` 'decision needed: 21' (the reconnect and stop contract): a
 reconnect that was already waiting when the stop began connects again afterwards.
 """
+import contextlib
 import datetime as dt
 from types import SimpleNamespace
 
 import pytest
+from ib_async import IB
 from reactivex.internal.exceptions import DisposedException
 
 from trader.data.event_store import EventStore, EventType
+from trader.trading import trading_runtime
 from trader_connect_harness import PAPER_ACCOUNT, POSITIONS, WORKING_ORDERS, Stage
 
 A_LATER_FILL = dict(order_id=43, perm_id=880043, con_id=4391, symbol='AMD', action='SELL', quantity='40',
@@ -39,6 +47,23 @@ def stage(tmp_path, monkeypatch):
     stage.gateway.orders = WORKING_ORDERS
     yield stage
     stage.close()
+
+
+@pytest.fixture
+def said(monkeypatch):
+    """What the trader logs at WARNING and ERROR, as ``(level, message)``, read off its own
+    logger. Not caplog: the first stage a process builds configures logging while it is being
+    built (``setup_logging`` runs ``dictConfig`` for each module it meets for the first time),
+    which takes caplog's handler off the root logger - the first such test of a process, or of
+    an xdist worker, would see no line at all."""
+    lines, logger = [], trading_runtime.logging
+    for level in ('warning', 'error'):
+        def record(message, *args, _level=level, _real=getattr(logger, level), **kwargs):
+            lines.append((_level, message % args if args else message))
+            return _real(message, *args, **kwargs)
+
+        monkeypatch.setattr(logger, level, record)
+    return lines
 
 
 def _started(stage):
@@ -224,6 +249,12 @@ def _stop_with_a_failing(stage, resource):
     return trader
 
 
+def _failed_steps(said) -> list[str]:
+    """The closing steps shutdown() said had failed, by the name it gave each, in order."""
+    return [message[len('shutdown: closing '):message.index(' failed (')] for level, message in said
+            if level == 'error' and message.startswith('shutdown: closing ')]
+
+
 class TestAResourceThatRaisesOnClose:
     @pytest.mark.parametrize('resource', BEFORE_THE_TRACKER_IS_CLOSED)
     def test_whatever_raises_the_socket_is_already_closed_and_nothing_reconnects(self, stage, resource):
@@ -234,33 +265,123 @@ class TestAResourceThatRaisesOnClose:
         assert not getattr(trader, '_reconnecting', False) and stage.gateway.connections == 1
 
     @pytest.mark.parametrize('resource', BEFORE_THE_TRACKER_IS_CLOSED)
-    def test_today_a_close_that_raises_ends_the_stop_there(self, stage, resource):
-        """Pinned by name, not endorsed: there is no try / finally in shutdown(). What comes
-        after the failing step - closing RPC, flushing the tracker, shutting the client down -
-        does not happen (trader_service then logs the error and stops the loop)."""
+    def test_a_close_that_raises_is_logged_by_name_and_every_step_after_it_still_runs(self, stage, resource,
+                                                                                      said):
+        """BUG-432. It read "today a close that raises ends the stop there": the failing step was
+        the last one, RPC stayed open, the tracker was neither flushed nor closed and the client
+        was not shut down. Now the failure is said once, by the step's name, and the stop goes on
+        to its end in the order of a clean stop."""
         trader = _stop_with_a_failing(stage, resource)
         stopped = _stop_steps(stage)
-        assert stopped[-1] == f'raised:{resource}'
-        assert 'tracker.close' not in stopped and not trader.order_tracker._closed.is_set()
-        assert trader.client._shutdown is False
-        if resource in BEFORE_RPC_IS_CLOSED:
-            assert 'RPCServer.close' not in stopped
+        assert stopped.count(f'raised:{resource}') == 1
+        closed_rpc = 'raised:the RPC server' if resource == 'the RPC server' else 'RPCServer.close'
+        assert stopped.index(f'raised:{resource}') <= stopped.index(closed_rpc) < stopped.index('tracker.close')
+        assert stopped.count('tracker.close') == 1 and trader.order_tracker._closed.is_set()
+        assert trader.client._shutdown is True
+        assert _failed_steps(said) == [resource]
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'decision needed: 21 (shutdown() has no try / finally: a close that raises skips the order '
-        'tracker\'s flush and close, leaving non-terminal journal rows behind - the input of G92)'))
     @pytest.mark.parametrize('resource', BEFORE_THE_TRACKER_IS_CLOSED)
     def test_whatever_raised_before_it_the_order_tracker_is_flushed_and_closed(self, stage, resource):
         trader = _stop_with_a_failing(stage, resource)
         assert 'tracker.close' in _stop_steps(stage) and trader.order_tracker._closed.is_set()
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'decision needed: 21 (shutdown() has no try / finally: a close that raises before the RPC '
-        'server is closed leaves it serving)'))
     @pytest.mark.parametrize('resource', BEFORE_RPC_IS_CLOSED)
     def test_whatever_raised_before_it_rpc_stops_being_served(self, stage, resource):
         _stop_with_a_failing(stage, resource)
         assert 'RPCServer.close' in _stop_steps(stage)
+
+    def test_two_steps_that_raise_are_both_logged_the_rest_still_runs_and_the_first_error_is_the_one_raised(
+            self, stage, said):
+        trader = _started(stage)
+        _record_the_stop(stage, trader)
+        first = _make_raise(stage, trader, 'the order book')
+        _make_raise(stage, trader, 'the strategy client')
+        with pytest.raises(TimeoutError) as raised:
+            stage.run(trader.shutdown())
+        assert raised.value is first                             # the book is disposed on the loop: no copy
+        assert _failed_steps(said) == ['the order book', 'the strategy client']
+        stopped = _stop_steps(stage)
+        assert {'PubSub.stop', 'MessageBus.stop', 'RPCServer.close', 'tracker.close'} <= set(stopped)
+        assert stopped.index('raised:the strategy client') < stopped.index('RPCServer.close') < stopped.index(
+            'tracker.close')
+        assert trader.order_tracker._closed.is_set() and trader.client._shutdown is True
+
+    def test_when_every_step_raises_the_order_record_is_still_closed_and_the_first_error_is_raised(
+            self, stage, said):
+        """Every resource of the stop fails, the order record's own close and the client's
+        shutdown included. Each is tried once, in the order of a clean stop; the tracker's real
+        close has still run (the failure is raised after it)."""
+        trader = _started(stage)
+        _record_the_stop(stage, trader)
+        first = _make_raise(stage, trader, BEFORE_THE_TRACKER_IS_CLOSED[0])
+        for resource in BEFORE_THE_TRACKER_IS_CLOSED[1:]:
+            _make_raise(stage, trader, resource)
+        recorded_close = trader.order_tracker.close
+
+        def close_then_fail():
+            recorded_close()
+            stage.log.append('raised:the order record')
+            raise OSError('the journal could not be closed')
+
+        async def client_fails():
+            stage.log.append('raised:the IB client')
+            raise RuntimeError('the client did not shut down')
+
+        trader.order_tracker.close = close_then_fail
+        trader.client.shutdown = client_fails
+        with pytest.raises(TimeoutError) as raised:
+            stage.run(trader.shutdown())
+        assert raised.value is first                             # a ticker sink is disposed on the loop
+        everything = BEFORE_THE_TRACKER_IS_CLOSED + ['the order record', 'the IB client']
+        assert _failed_steps(said) == everything
+        stopped = _stop_steps(stage)
+        assert [step[len('raised:'):] for step in stopped if step.startswith('raised:')] == everything
+        assert stopped.index('raised:the RPC server') < stopped.index('tracker.close')
+        assert trader.order_tracker._closed.is_set()
+        assert trader.client.ib.isConnected() is False
+
+
+# --------------------------------------------------------------------------------------------
+# A stop before the start has finished
+# --------------------------------------------------------------------------------------------
+
+class TestAStopBeforeTheStartHasBuiltEverything:
+    def test_a_trader_that_never_connected_is_shut_down_without_raising(self, stage):
+        """It has no IB client and no request server (the constructor only declares them): both
+        are skipped - shutdown used to raise AttributeError at its second statement - and the
+        order record is closed. It goes on having no ``client``."""
+        trader = stage.build()
+        tracker = trader.order_tracker
+        stage.run(trader.shutdown())
+        assert tracker._closed.is_set()
+        assert not hasattr(trader, 'client') and not hasattr(trader, 'zmq_rpc_server')
+        assert stage.log == [] and stage.endpoints == {}
+
+    def test_a_stop_acted_on_while_the_start_is_inside_its_ib_connect_closes_the_socket_and_the_order_record(
+            self, stage):
+        """trader_service's signal handler runs on the loop, and the synchronous IB connect of
+        the start RUNS the loop: a stop can be acted on inside it, when the IB client exists and
+        no request server does. What the start does once its connect returns to a Trader that
+        has been shut down is not under test."""
+        trader = stage.build()
+        connect_as_staged, stops = IB.connect, []
+
+        def connect_and_be_stopped(ib, *args, **kwargs):
+            connected = connect_as_staged(ib, *args, **kwargs)
+            try:
+                stage.run(trader.shutdown())
+                stops.append('returned')
+            except BaseException as error:               # noqa: BLE001 - the outcome is the assertion
+                stops.append(error)
+            return connected
+
+        stage.monkeypatch.setattr(IB, 'connect', connect_and_be_stopped)
+        with contextlib.suppress(Exception):
+            trader.connect()
+        assert stops == ['returned']
+        assert 'RPCServer' not in stage.endpoints and 'RPCServer.close' not in stage.log
+        assert 'ib.disconnect' in stage.log and trader.client.ib.isConnected() is False
+        assert trader.order_tracker._closed.is_set() and trader.client._shutdown is True
 
 
 # --------------------------------------------------------------------------------------------
