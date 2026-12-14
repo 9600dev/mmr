@@ -498,11 +498,22 @@ async def test_a_taken_id_keeps_the_plain_refusal_only_when_its_claim_ended_with
 
 
 @pytest.mark.asyncio
-async def test_a_taken_id_whose_record_cannot_be_read_is_not_answered_as_a_plain_refusal(servers):
+@pytest.mark.parametrize('reserved', [False, True], ids=['no order', 'an order'])
+async def test_a_taken_id_whose_record_cannot_be_read_keeps_the_plain_refusal(servers, reserved):
+    """The read that names the order under a taken id is new, and it can fail.
+    Then no order can be named and the answer is the journal's own sentence,
+    as it was before the read existed. Answered UNKNOWN with an empty list -
+    nothing to reconcile against - a strategy's close was held for good after
+    one 'database is locked', its stop already cancelled
+    (tests/test_intent_wrapper_exits.py). The next request under the id, with
+    the journal readable again, is answered from the record."""
     server = servers(held=100)
     journal = server.server_order_journal()
     journal.claim('taken', 'the-checksum-of-another-request', server.ib_account)
+    if reserved:
+        journal.reserve_order('taken', 17, 7, **SCOPE)
     journal.finish('taken', 'REJECTED', 'why it ended')
+    before = journal.get('taken')
     read = journal.get
 
     def unavailable(*args, **kwargs):
@@ -514,7 +525,10 @@ async def test_a_taken_id_whose_record_cannot_be_read_is_not_answered_as_a_plain
     finally:
         journal.get = read
 
-    assert str(result.error) == (
-        'UNKNOWN: intent taken is already claimed; reconcile reserved broker orders [] '
-        f'(the order journal could not be read: database is locked) ({REUSED})')
-    assert result.not_submitted is False and server.placed == []
+    assert str(result.error) == REUSED
+    assert result.not_submitted is False and result.client_intent_id == 'taken'
+    assert server.placed == [] and journal.get('taken') == before
+
+    again = await _send(server, 'expressive', 'SELL', 40, 'taken')
+    assert str(again.error) == (_told_to_reconcile('taken', [17]) if reserved else REUSED)
+    assert again.not_submitted is False and server.placed == []

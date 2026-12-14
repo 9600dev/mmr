@@ -3260,14 +3260,17 @@ class Trader():
                 if not claimed:
                     try:
                         prior = await asyncio.to_thread(journal.get, intent_id)
-                    except Exception as read_error:
+                    except Exception:
                         if taken is None:
                             raise
-                        # What the taken id holds cannot be read: it cannot be
-                        # called a claim that ended with no order.
-                        return answered_before_any_placement(
-                            f'UNKNOWN: intent {intent_id} is already claimed; reconcile reserved broker orders '
-                            f'[] (the order journal could not be read: {read_error}) ({taken})')
+                        # What the taken id holds cannot be read, so no order
+                        # can be named: the journal's own sentence, as it was
+                        # answered before this read was made. Answered UNKNOWN
+                        # with no order to reconcile against, a strategy's
+                        # close was held for good after ONE storage error -
+                        # its stop already cancelled, no exit sent. A plain
+                        # refusal is retried on the executor's next pass.
+                        return answered_before_any_placement(str(taken))
                     if taken is not None:
                         # A taken id is a plain refusal - which `approve`
                         # files as "never sent" - only when the claim that

@@ -16,7 +16,9 @@ Trader), each in the very states the four repairs newly report:
 What reaches the broker in each cell is stated in ``AT_THE_BROKER`` /
 ``STRATEGY_CLOSE``. The tables were recorded on the unit's base tree (a
 scratch worktree of e26c7fba, where the same file was run) and on its tip
-with ``MMR_C12_EXIT_TRACE`` set: all 24 cells are the same on both. What
+with ``MMR_C12_EXIT_TRACE`` set: all 24 cells are the same on both, and so
+is the cell of a strategy's close beside its working stop under a taken id
+whose record cannot be read (the last test of this file). What
 differs between the trees is what the caller is TOLD, which
 ``tests/test_intent_wrapper_answers.py`` pins.
 """
@@ -272,3 +274,80 @@ def test_a_strategys_close_reaches_the_broker_as_it_did(tmp_path, monkeypatch, c
         ['REJECTED', 'WORKING'] if state == 'the id is taken, nothing reserved' else ['WORKING']), closes
     if state == 'the id is taken by a working order':
         assert closes[0][1].startswith('UNKNOWN: intent auto-') and ' is already claimed; reconcile' in closes[0][1]
+
+
+# ---------------------------------------------------------------------------
+# A strategy's close whose id is taken by a claim that holds NO order, with the
+# strategy's protective stop working (review of C12). The executor cancels its
+# stop BEFORE it sends the close, so a close that is answered UNKNOWN here -
+# with no order under the id to reconcile against - leaves the position held
+# with no stop and no exit, for good. A plain refusal is retried on the next
+# management pass. The cells were measured on the base tree e26c7fba: stop
+# cancelled, close filed REJECTED, SELL 4 on the next pass.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def protected_clock(monkeypatch):
+    clock = Clock()
+    executor_environment(monkeypatch, clock)              # the protective stop at its default 8%
+    return clock
+
+
+def _the_closes_id_is_taken_with_no_order(ctx, state):
+    forward, taken = ctx.rpc.place_expressive_order, []
+
+    def place_expressive_order(**kwargs):
+        if kwargs.get('action') != 'SELL' or taken:
+            return forward(**kwargs)
+        taken.append(kwargs['client_intent_id'])
+        journal = ctx.server.server_order_journal()
+        journal.claim(kwargs['client_intent_id'], 'the-checksum-of-another-request', ctx.server.ib_account)
+        if state != 'claimed and never finished':
+            journal.finish(kwargs['client_intent_id'],
+                           'UNKNOWN' if state == 'ended unknown' else 'REJECTED', 'how it ended')
+        if state != 'ended refused, and its record cannot be read once':
+            return forward(**kwargs)
+        read = journal.get
+
+        def unavailable(*args, **kwargs):
+            raise OSError('database is locked')
+
+        journal.get = unavailable                          # one transient storage error
+        try:
+            return forward(**kwargs)
+        finally:
+            journal.get = read
+
+    ctx.rpc.place_expressive_order = place_expressive_order
+    return taken
+
+
+@pytest.mark.parametrize('state', ['ended refused, and its record cannot be read once'])
+def test_a_strategys_close_under_a_taken_id_that_holds_no_order_is_retried_as_it_was(
+        tmp_path, monkeypatch, protected_clock, state):
+    clock = protected_clock
+    ctx = native_stack(tmp_path, monkeypatch, held=100)
+    try:
+        executor = ctx.executor
+        executor._process_signal(ctx.work(bar_ts=clock.bar))
+        opening, = ctx.server.placed
+        ctx.fill(opening)
+        executor.manage_positions()
+        assert [row[:3] for row in _orders(ctx)] == [['BUY', 'MKT', 4.0], ['SELL', 'STP', 4.0]]
+        taken = _the_closes_id_is_taken_with_no_order(ctx, state)
+
+        executor._process_signal(ctx.work(action=Action.SELL, bar_ts=clock.next_bar()))
+        for _pass in range(4):
+            executor.manage_positions()
+
+        broker = _orders(ctx)
+        closes = [(intent['status'], intent['payload'].get('error') or '')
+                  for intent in executor.intents.all(kind='CLOSE')]
+    finally:
+        ctx.stop()
+
+    _trace(f"a strategy's close beside its stop / {state}", [broker, [status for status, _error in closes]])
+    assert len(taken) == 1
+    assert broker == [_BOUGHT, ['SELL', 'STP', 4.0, 'native_owner', 'Cancelled'], _SOLD], closes
+    assert [status for status, _error in closes] == ['REJECTED', 'WORKING'], closes
+    assert closes[0][1] == 'intent ID reused with a different account or payload'
