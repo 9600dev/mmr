@@ -172,6 +172,14 @@ def _num(value: Any) -> float:
     return number if math.isfinite(number) else 0.0
 
 
+def _reads_as_a_number(value: Any) -> bool:
+    """Whether ``value`` reads as a finite number - what :func:`_num` turns into 0.0 when it does not."""
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
 def _price(value: Any) -> Optional[float]:
     number = _num(value)
     # ib_async's UNSET_DOUBLE (sys.float_info.max) is finite and positive: not a price.
@@ -198,6 +206,15 @@ def evidence_from_snapshot(snap: Mapping[str, Any], order_ids: Iterable[int]) ->
     Completeness flags — including the runtime's overall ``complete`` verdict —
     are copied, never inferred: a missing key reads as False. Receipts and
     observations for other order ids or another account are dropped.
+
+    A fill quantity the row vouches for (``fillQuantityKnown``) and that does
+    not read as a finite number - None, NaN, an infinity, text - is handed on
+    as NaN, never as 0.0. ``_num`` used to turn it into "0 filled, known":
+    positive evidence that nothing filled, which ``fills.match_executions``
+    resolved as an unfilled order, and whose own refusal of a known quantity
+    that is not a finite number could never fire through this adapter. The
+    flag itself stays copied. A row that does not vouch keeps 0.0: it refuses
+    on the flag, whatever its number.
     """
     wanted = {int(o) for o in order_ids}
     account = str(snap.get('account') or '')
@@ -212,10 +229,13 @@ def evidence_from_snapshot(snap: Mapping[str, Any], order_ids: Iterable[int]) ->
         row_account = str(row.get('account') or '')
         if account and row_account and row_account != account:
             continue
+        known = bool(row.get('fillQuantityKnown', False))
+        filled = row.get('filled')
         orders.append(OrderObservation(
             order_id=oid, symbol=str(row.get('symbol') or '').upper(), action=str(row.get('action') or '').upper(),
-            status=str(row.get('status') or ''), filled=_num(row.get('filled')),
-            fill_quantity_known=bool(row.get('fillQuantityKnown', False)), con_id=int(row.get('conId') or 0),
+            status=str(row.get('status') or ''),
+            filled=_num(filled) if not known or _reads_as_a_number(filled) else float('nan'),
+            fill_quantity_known=known, con_id=int(row.get('conId') or 0),
             identity_ambiguous=bool(row.get('identityAmbiguous', False)),
             total_quantity=_num(row.get('totalQuantity'))))
     executions: list[Execution] = []

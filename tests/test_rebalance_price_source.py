@@ -584,16 +584,79 @@ def test_an_unreadable_fill_quantity_the_tracker_marked_unknown_refuses(tmp_duck
     assert _refuses(lambda: reconcile_sleeve('s2p', _sleeve(tmp_duckdb_path, reply)))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='WP16-F2 (G62 / S14-D64; the register gives this defect no BUG id): the adapter turns a fill '
-                          'quantity it cannot read into "0 filled, known", so match_executions resolves the order '
-                          'as positively unfilled instead of refusing; latent - the order tracker normalises '
-                          'such a report to fillQuantityKnown=False before it reaches the snapshot')
 @pytest.mark.parametrize('filled', UNREADABLE)
 def test_an_unreadable_fill_quantity_is_never_evidence_that_nothing_filled(tmp_duckdb_path, filled):
     reply = snapshot_reply(orders=[order_row(901, 'AAPL', 'BUY', 'Submitted', filled=filled, known=True,
                                              totalQuantity=25.0)])
     assert _refuses(lambda: reconcile_sleeve('s2p', _sleeve(tmp_duckdb_path, reply)))
+
+
+# BUG-137: the adapter's own rule. "Known" is the row's word AND a number that reads.
+
+@pytest.mark.parametrize('status', ['Submitted', 'Cancelled', 'Inactive', 'Filled'])
+@pytest.mark.parametrize('filled', UNREADABLE)
+def test_a_row_that_vouches_for_a_fill_quantity_it_does_not_carry_is_unknown_and_journals_nothing(
+        tmp_duckdb_path, tmp_path, status, filled):
+    """The row says ``fillQuantityKnown`` beside a ``filled`` that is None, NaN, an infinity or text. It
+    reaches the matcher as what it is - a vouched-for quantity that is not a number - and not as "0,
+    known": the matcher's own rule for that (spec: test_regression_bug_a_non_finite_broker_fill_quantity_
+    is_not_evidence) refuses, so `reconcile` answers EXECUTIONS_INCOMPLETE with nothing journaled, and a
+    live `propose` answers JOURNAL_UNCONFIRMED and proposes nothing. Also for an order that is OVER
+    (Cancelled / Inactive), the state in which nothing else held the next batch off and the order's
+    shares were bought again."""
+    reply = snapshot_reply(orders=[order_row(901, 'AAPL', 'BUY', status, filled=filled, known=True,
+                                             totalQuantity=25.0)])
+    observation, = evidence_from_snapshot(reply, [901]).orders
+    assert observation.fill_quantity_known is True and math.isnan(observation.filled)
+    gateway = _sleeve(tmp_duckdb_path, reply)
+    with pytest.raises(Refusal) as refusal:
+        reconcile_sleeve('s2p', gateway)
+    assert refusal.value.code == 'EXECUTIONS_INCOMPLETE'
+    assert 'order 901 (proposal #1): the broker tracker reports a fill quantity that is not a finite number' \
+        in refusal.value.message
+    assert gateway.sleeve_holdings('s2p') == {}
+    with pytest.raises(Refusal) as unconfirmed:
+        check_journal_current('s2p', gateway)
+    assert unconfirmed.value.code == 'JOURNAL_UNCONFIRMED'
+    targets = write_targets(tmp_path, make_doc(weights={'AAPL': 0.5}))
+    code = main(['propose', str(targets), '--today', '2026-09-29'], gateway_factory=lambda: gateway,
+                limits=PositionLimits(), out=io.StringIO())
+    assert code == 1 and 'propose' not in gateway._mmr.calls
+
+
+@pytest.mark.parametrize('filled, reads', [(0.0, 0.0), (10.0, 10.0), ('10', 10.0), (Decimal('25'), 25.0),
+                                           (0, 0.0)])
+def test_a_fill_quantity_that_reads_as_a_number_is_known_when_the_row_says_so_and_only_then(filled, reads):
+    """The other side of the rule: a readable number is not made unknown, and a readable number the
+    row does not vouch for is not made known."""
+    def observed(known):
+        row = order_row(901, 'AAPL', 'BUY', 'Submitted', filled=filled, known=known, totalQuantity=25.0)
+        observation, = evidence_from_snapshot(snapshot_reply(orders=[row]), [901]).orders
+        return observation.fill_quantity_known, observation.filled
+    assert observed(True) == (True, reads) and observed(False) == (False, reads)
+
+
+@pytest.mark.parametrize('filled', UNREADABLE)
+def test_a_row_that_does_not_vouch_keeps_its_zero_and_refuses_on_the_flag(filled):
+    """Only a VOUCHED-FOR quantity is handed on as "not a number". A row that does not vouch is refused
+    for that, with the message the operator knows, whatever its number reads as."""
+    row = order_row(901, 'AAPL', 'BUY', 'Unknown', filled=filled, known=False, totalQuantity=25.0)
+    observation, = evidence_from_snapshot(snapshot_reply(orders=[row]), [901]).orders
+    assert (observation.fill_quantity_known, observation.filled) == (False, 0.0)
+
+
+def test_one_unreadable_row_beside_a_readable_one_for_the_same_order_refuses(tmp_duckdb_path):
+    """Two rows for order 901: Filled 25 with its receipt, and one that vouches for a quantity it does
+    not carry. It used to be journaled on the first row's word (the second read "0, known")."""
+    rows = [order_row(901, 'AAPL', 'BUY', 'Filled', filled=25.0, known=True, totalQuantity=25.0),
+            order_row(901, 'AAPL', 'BUY', 'Submitted', filled=NAN, known=True, totalQuantity=25.0)]
+    reply = snapshot_reply(orders=rows, executions=[receipt_row('e1', 901, 25.0, 200.0)])
+    gateway = _sleeve(tmp_duckdb_path, reply)
+    with pytest.raises(Refusal) as refusal:
+        reconcile_sleeve('s2p', gateway)
+    assert refusal.value.code == 'EXECUTIONS_INCOMPLETE' and gateway.sleeve_holdings('s2p') == {}
+    control = snapshot_reply(orders=rows[:1], executions=[receipt_row('e1', 901, 25.0, 200.0)])
+    assert reconcile_sleeve('s2p', _sleeve(tmp_duckdb_path, control)).holdings == {'AAPL': 25.0}
 
 
 def test_control_a_known_zero_fill_is_evidence_that_nothing_filled(tmp_duckdb_path):
