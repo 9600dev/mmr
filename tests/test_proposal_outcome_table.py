@@ -456,6 +456,58 @@ def test_the_price_of_a_read_with_a_delta_row_missing_is_the_price_of_the_rows_r
         11.0, 5.0, 12.0)
 
 
+def test_the_price_of_a_proposal_with_an_order_that_has_no_price_is_the_price_of_its_other_orders():
+    """Today's behaviour, written out. A proposal placed as two orders on its
+    side (a position-crossing order: the reduction and the opening
+    remainder). One is proven to have filled 10 shares with no price - the
+    row the order tracker writes for it holds a price of zero, marked
+    unproven - and the other filled 10 @ 12.00. The proposal filled 20 and
+    its price is 12.00: the price of the ten shares that have one, not what
+    they cost spread over all twenty (6.00, below every fill). The spec
+    (tests/invariants/test_fill_outcome_average.py) would also accept the
+    price withheld; a price nobody traded at, never."""
+    no_price = ev('ORDER_FILLED', 1, 10.0, 0.0, 1, 'SELL', cumulative_filled=10.0, remaining=0.0,
+                  price_evaluable=False)
+    priced = ev('ORDER_FILLED', 2, 10.0, 12.0, 2, 'SELL', cumulative_filled=10.0, remaining=0.0)
+    for events in ([no_price, priced], [priced, no_price]):
+        result = fill_outcome(events, [1, 2], 20.0, action='SELL')
+        assert (result['outcome'], result['filled_quantity'], result['avg_fill_price']) == (FILLED, 20.0, 12.0)
+        assert result['orders'] == {1: {'filled_quantity': 10.0, 'state': 'filled', 'role': 'entry'},
+                                    2: {'filled_quantity': 10.0, 'state': 'filled', 'role': 'entry'}}
+
+
+def test_the_price_of_the_exit_legs_with_a_leg_that_has_no_price_is_the_price_of_the_other_leg():
+    """Today's behaviour, written out, for the other side. The entry bought
+    12 @ 9.50; one exit leg is proven to have sold 5 with no price, the other
+    sold 5 @ 14.00. The legs sold 10 at 14.00 - not at 7.00 - and the entry's
+    price is its own 9.50: the leg with no price weighs on neither."""
+    entry = ev('ORDER_FILLED', 1, 12.0, 9.5, 1, 'BUY', cumulative_filled=12.0, remaining=0.0)
+    no_price = ev('ORDER_FILLED', 2, 5.0, 0.0, 2, 'SELL', cumulative_filled=5.0, remaining=0.0,
+                  price_evaluable=False)
+    priced = ev('ORDER_FILLED', 3, 5.0, 14.0, 3, 'SELL', cumulative_filled=5.0, remaining=0.0)
+    result = fill_outcome([entry, no_price, priced], [1, 2, 3], 12.0, action='BUY')
+    assert (result['outcome'], result['filled_quantity'], result['avg_fill_price']) == (FILLED, 12.0, 9.5)
+    assert (result['exit_filled_quantity'], result['exit_avg_fill_price']) == (10.0, 14.0)
+    # The mirror: an entry order with no price beside a priced one, and a priced leg.
+    unpriced_entry = ev('ORDER_FILLED', 4, 30.0, None, 0, 'BUY', cumulative_filled=30.0, remaining=0.0)
+    result = fill_outcome([entry, unpriced_entry, priced], [1, 4, 3], 42.0, action='BUY')
+    assert (result['filled_quantity'], result['avg_fill_price']) == (42.0, 9.5)
+    assert (result['exit_filled_quantity'], result['exit_avg_fill_price']) == (5.0, 14.0)
+
+
+def test_an_order_with_no_price_between_two_priced_orders_takes_no_price_from_either():
+    """Today's behaviour, written out. 8 @ 12.00, then an order of 30 with no
+    price, then 4 @ 18.00: the twelve shares with a price cost 168.00, 14.00 a
+    share. Not 4.00 (their cost over all 42), and not 12.57 or 16.86 (the 30
+    valued at the order before or after them): each of those is between the
+    fills or below them, and none is known to have traded."""
+    events = [ev('ORDER_FILLED', 1, 8.0, 12.0, 1, 'BUY', cumulative_filled=8.0, remaining=0.0),
+              ev('ORDER_FILLED', 2, 30.0, -1.0, 2, 'BUY', cumulative_filled=30.0, remaining=0.0),
+              ev('ORDER_FILLED', 3, 4.0, 18.0, 3, 'BUY', cumulative_filled=4.0, remaining=0.0)]
+    result = fill_outcome(events, [1, 2, 3], 42.0, action='BUY')
+    assert (result['outcome'], result['filled_quantity'], result['avg_fill_price']) == (FILLED, 42.0, 14.0)
+
+
 def test_the_largest_cumulative_figure_is_the_one_that_stands():
     events = [ev('ORDER_FILLED', 1, 1.0, 10.0, 1, 'BUY', cumulative_filled=4.0, remaining=1.0),
               ev('ORDER_FILLED', 1, 1.0, 10.0, 2, 'BUY', cumulative_filled=2.0, remaining=1.0)]
