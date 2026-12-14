@@ -115,9 +115,6 @@ def test_the_planned_stop_is_on_the_grid_of_an_instrument_that_ticks_in_cents_or
 # 2. Every tick (BUG-111)
 # --------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason='BUG-111: the planned stop price is on a one-cent grid whatever the '
-                                       'instrument\'s minimum tick (decision needed: 18 - where the tick '
-                                       'comes from)')
 @_SETTINGS
 @example(holding=(5.13, 8.0, '0.05'))               # an option above 3.00 -> 4.71
 @example(holding=(5001.25, 8.0, '0.25'))            # ES -> 4601.15
@@ -148,8 +145,6 @@ def test_the_stop_that_is_sent_is_the_one_that_was_planned(tmp_path, monkeypatch
     assert stop['aux_price'] == 113.57 and _on_grid(stop['aux_price'], '0.01')
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-111: the planned stop price is on a one-cent grid whatever the '
-                                       'instrument\'s minimum tick')
 @pytest.mark.parametrize('entry, tick', [(5.13, '0.05'), (5001.25, '0.25'), (123.40, '0.1')])
 def test_the_stop_sent_for_a_coarser_tick_is_a_price_the_exchange_has(tmp_path, monkeypatch, entry, tick):
     stop = _sent_stop(tmp_path, monkeypatch, entry, tick)
