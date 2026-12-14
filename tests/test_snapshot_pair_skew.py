@@ -36,7 +36,12 @@ stop is adopted with its attribution unresolved and the strategy's exit - an
 operator's close routed through the executor included - waits for an operator
 (`mmr strategies adopt`, or `mmr strategies resolve-intent` for an entry the
 journal copy caught mid-flight). Named, never silent; the stop it had goes on
-working at the broker meanwhile.
+working at the broker meanwhile. In the fill case the inventory-first order
+had no exit to send at all. In its neighbour it had: a holding that is in both
+copies and whose stop is placed (or re-placed) between them. Inventory first,
+the restored journal knew that stop and the strategy's close went out; journal
+first, the same close waits for `mmr strategies adopt`
+(test_a_stop_placed_between_the_two_copies_of_a_holding_both_copies_hold_...).
 
 ALSO PINNED (they pass): each order's restart outcome on a hand-built pair -
 what copying one lost file back by hand still produces - and the rule the
@@ -53,7 +58,7 @@ from pathlib import Path
 import pytest
 
 from stale_state_support import (
-    AMD, WDS, AccountBroker, Clock, executor_environment, signal, start_executor, stop_executor)
+    AMD, WDS, AccountBroker, Clock, FakeResult, executor_environment, signal, start_executor, stop_executor)
 from test_intent_support import age_opening_fills
 from trader.data import db_backup
 from trader.data.db_backup import (
@@ -300,6 +305,89 @@ def test_an_open_in_flight_while_the_journal_is_copied_waits_for_the_operator_an
     assert blocks['OPEN'] == ('UNKNOWN', 'blocks opens')
     assert blocks['CLOSE'] == ('WAITING', 'blocks opens; exit pending')
     assert 'attribution unresolved' in blocks['PROTECTIVE'][1]
+
+
+def test_a_stop_placed_between_the_two_copies_of_a_holding_both_copies_hold_leaves_its_exits_waiting_for_adopt(
+        site, monkeypatch):
+    """The neighbour of the fill case, and the one state in which the
+    journal-first order HOLDS BACK exits that the inventory-first order sent.
+
+    The entry has filled before the snapshot: the holding and its FILLED open
+    are in BOTH copies. Its stop is placed BETWEEN the two copies - here the
+    placement was refused at the open and the next management pass heals it;
+    the same holds for the stop of an ordinary open that is placed after the
+    journal copy, and for a stop re-placed (a pyramid add) between the copies.
+    The journal copy (the earlier one) predates the stop; the inventory copy
+    has the holding with that stop's id.
+
+    Restored and restarted:
+
+    * nothing is sent - no order, no cancel: the stop goes on working at the
+      broker and still protects the lot, and the holding is attributed;
+    * the strategy's SELL is a durable CLOSE that WAITS, and an operator's
+      close routed through the executor answers PENDING with no order; the
+      stop is listed with its attribution unresolved and names what releases
+      both: `mmr strategies adopt`.
+
+    MEASURED ON THE INVENTORY-FIRST TREE (9e1b0fd1), same events at the same
+    points: the journal copy - then the later one - held the stop's WORKING
+    intent, the restart knew the stop as the strategy's own, and the
+    strategy's SELL cancelled stop 900 and sent SELL 140 (order 1001); the
+    operator's routed close answered SUBMITTED [1001]. So this is a difference
+    in what reaches the broker after such a restore, in the direction "an exit
+    waits for an operator", and it is inherent in copying the journal first.
+    The sentence that accepts it is the recommendation the owner took for
+    decision 10 (17iv): "copy the order journal first, so a skewed snapshot
+    leaves the exit waiting for `strategies adopt`". The release is D118's;
+    this order is never deployed without D116 / D118."""
+    place = site.broker.place_protective_order
+
+    def refused(**kwargs):
+        refusal = FakeResult(ok=False, error='refused: not submitted')
+        refusal.not_submitted = True
+        return refusal
+
+    monkeypatch.setattr(site.broker, 'place_protective_order', refused)
+    site.buy()
+    assert site.broker.own('alpha', WDS.conId) == LOT and not site.broker.active_stops
+    assert site.executor.state.open_position('alpha', WDS.conId)['quantity'] == LOT
+
+    def the_stop_is_placed():
+        monkeypatch.setattr(site.broker, 'place_protective_order', place)
+        for _ in range(3):
+            site.clock.next_bar()
+            site.executor.manage_positions()
+        assert sorted(site.broker.active_stops) == [900]
+
+    summary, order = _backup_with_an_event_between_the_copies(site, monkeypatch, the_stop_is_placed)
+    assert order == [JOURNAL, INVENTORY]
+    sent_before_the_restore = len(site.broker.sent)
+    assert [row['kind'] for row in site.broker.sent] == ['order', 'stop']
+
+    restarted = _restore_and_restart(site, summary)
+
+    assert [(intent['kind'], intent['status']) for intent in restarted.intents.all(kind='OPEN')] == [
+        ('OPEN', 'FILLED')], 'the entry is in both copies'
+    holding = restarted.state.open_position('alpha', WDS.conId)
+    assert holding is not None and holding['quantity'] == LOT == site.broker.own('alpha', WDS.conId)
+
+    site.sell()                                  # the strategy's exit
+    restarted.manage_positions()
+    report = restarted._operator_close_on_worker('alpha', WDS.conId, 'flatten')
+    restarted.manage_positions()
+
+    assert site.broker.sent[sent_before_the_restore:] == [], 'nothing is sent after the restore: no order, no cancel'
+    assert report['status'] == 'PENDING' and report['order_ids'] == []
+    assert site.broker.own('alpha', WDS.conId) == LOT == site.broker.broker[WDS.conId], 'the lot is still held'
+    assert sorted(site.broker.active_stops) == [900] and not site.broker.cancelled_stops, (
+        'the stop is still working and was never cancelled')
+    holding = restarted.state.open_position('alpha', WDS.conId)
+    assert holding is not None and holding['quantity'] == LOT, 'and the holding is still attributed'
+    blocks = {row['kind']: (row['status'], row['blocking']) for row in restarted.list_execution_intents()}
+    assert blocks['CLOSE'] == ('WAITING', 'blocks opens; exit pending')
+    assert blocks['PROTECTIVE'][0] == 'UNKNOWN'
+    assert 'blocks exits' in blocks['PROTECTIVE'][1] and 'attribution unresolved' in blocks['PROTECTIVE'][1]
+    assert 'strategies adopt' in blocks['PROTECTIVE'][1], 'the block names what releases it'
 
 
 # ---------------------------------------------------------------------------

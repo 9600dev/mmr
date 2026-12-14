@@ -3,11 +3,12 @@
 ``run_backup`` copies the execution journal before the trading database, and
 ``restore_snapshot`` writes into the marker when each was copied. Neither is
 on an order path: no service calls them while it trades. What changes is the
-state a stack STARTS in after one particular restore - of a snapshot whose two
-copies had a fill of a strategy's entry between them. This file drives exits
-through the real stack in the states around the change and holds what reaches
-the broker to literal lists, so that a difference between two trees is a diff
-of this file's expectations:
+state a stack STARTS in after a restore of a SKEWED snapshot - one whose two
+copies had an executor write between them: the fill of a strategy's entry, or
+the placement of a holding's stop. This file drives exits through the real
+stack in the states around the change and holds what reaches the broker to
+literal lists, so that a difference between two trees is a diff of this
+file's expectations:
 
   * a stack that is RUNNING while its snapshot is taken sends its exits as it
     does with no backup at all (control: the same session, no snapshot);
@@ -17,14 +18,29 @@ of this file's expectations:
     the journal-first snapshot; here the same book with the strategy's
     protective stop working, and an operator's close routed through the
     executor added;
-  * a stack started on a restore of a snapshot that STRADDLED the fill - the
-    one state that differs, and the owner's decision 10 (17iv: "snapshots copy
+  * a stack started on a restore of a snapshot that STRADDLED THE FILL - a
+    state that differs, and the owner's decision 10 (17iv: "snapshots copy
     the order journal first") is the sentence that accepts it. Before, the
     restored journal called the entry FILLED and the restored inventory did
     not have it: the strategy's shares had no owner, its SELL signal and an
     operator's routed close found nothing to close, and its stop was a
     stranger's. Now the holding is the strategy's and keeps the stop it had.
-    Every exit on the direct path is sent exactly as before.
+    Every exit on the direct path is sent exactly as before; AT THE BROKER
+    nothing differs;
+  * a stack started on a restore of a snapshot that STRADDLED THE PLACEMENT
+    OF THE STOP of a holding both copies hold - the second state that
+    differs, and the ONE IN WHICH AN EXIT THE INVENTORY-FIRST TREE SENT IS NO
+    LONGER SENT. Inventory first, the restored journal (the later copy) knew
+    the stop as the strategy's own: the strategy's close cancelled it and
+    sold the lot, and an operator's close routed through the executor was
+    that close. Journal first, the restored journal predates the stop: the
+    stop's attribution is unresolved, it stays working, and both closes WAIT
+    for `mmr strategies adopt`. The direct path - `mmr close`, a partial
+    close, a stop, a limit exit, a flip's reduction - is sent exactly as
+    before. Accepted by the recommendation the owner took for decision 10
+    (17iv): "copy the order journal first, so a skewed snapshot leaves the
+    exit waiting for `strategies adopt`". It is inherent in the order: the
+    journal copy cannot know what was placed after it.
 
 Both real services on one trading database (``stale_state_support.native_stack``):
 the real ``TraderServiceApi``, coordinated ``Trader``, journals, order tracker,
@@ -44,6 +60,7 @@ from stale_state_support import Clock, executor_environment, native_stack
 from trader.data import db_backup
 from trader.data.db_backup import RESTORE_MARKER, restore_snapshot, run_backup
 from trader.objects import Action
+from trader.common.reactivex import SuccessFail
 
 INVENTORY, JOURNAL = 'mmr.duckdb', 'mmr.duckdb.execution.sqlite3'
 HELD, LOT = 100, 4
@@ -140,9 +157,15 @@ class Lost:
 
     ``fill``: when the entry's fill reaches the executor (which then books the
     lot and places its stop) - ``'before'`` the snapshot (a quiet one) or
-    ``'between'`` its two copies."""
+    ``'between'`` its two copies.
 
-    def __init__(self, root: Path, monkeypatch, fill: str):
+    ``stop``: when the lot's stop is placed - ``'with the fill'``, or
+    ``'between'`` the two copies of a snapshot the fill came before: the
+    placement is refused when the lot is booked (nothing sent), and the next
+    management pass, between the copies, places it."""
+
+    def __init__(self, root: Path, monkeypatch, fill: str, stop: str = 'with the fill'):
+        assert stop == 'with the fill' or fill == 'before'
         self.root, self.monkeypatch, self.clock = root, monkeypatch, Clock()
         executor_environment(monkeypatch, self.clock, protective_pct='8')
         live = root / 'live'
@@ -159,12 +182,27 @@ class Lost:
             before.server.server_order_journal()
             assert before.server.order_tracker.flush(timeout=2)
 
+        place = before.sdk.place_protective_order
+
+        def the_stop_is_placed():
+            before.sdk.place_protective_order = place
+            for _ in range(3):
+                self.clock.next_bar()
+                before.executor.manage_positions()
+            before.server.server_order_journal()
+            assert before.server.order_tracker.flush(timeout=2)
+
+        if stop == 'between':
+            before.sdk.place_protective_order = lambda **kwargs: SuccessFail.never_sent(
+                error='refused: not submitted')
         if fill == 'before':
             the_entry_fills()
+        if stop == 'between':
+            assert not [trade for trade in before.server.placed if trade.order.orderType == 'STP']
         before.server.server_order_journal()
         assert before.server.order_tracker.flush(timeout=2)
-        summary, self.copied = _backup(live, root / 'backups', monkeypatch,
-                                       between=the_entry_fills if fill == 'between' else None)
+        between = the_entry_fills if fill == 'between' else (the_stop_is_placed if stop == 'between' else None)
+        summary, self.copied = _backup(live, root / 'backups', monkeypatch, between=between)
         self.snapshot = Path(summary['dir'])
         self.stop, = [trade for trade in before.server.placed if trade.order.orderType == 'STP']
         assert (self.stop.order.action, float(self.stop.order.totalQuantity)) == ('SELL', float(LOT))
@@ -181,8 +219,8 @@ class Lost:
         return stack
 
 
-def _restored_session(root: Path, monkeypatch, fill: str) -> dict:
-    lost = Lost(root, monkeypatch, fill)
+def _restored_session(root: Path, monkeypatch, fill: str, stop: str = 'with the fill') -> dict:
+    lost = Lost(root, monkeypatch, fill, stop)
     target = root / 'volume'
     restore_snapshot(lost.snapshot, target)
     stack = lost.started_on(target)
@@ -302,4 +340,46 @@ def test_a_stack_restored_from_a_snapshot_that_straddled_the_entrys_fill_sends_t
                             ('a sell of more than is held', True, 'PARTIAL')]
     assert seen['orders'] == [THE_STRATEGYS_STOP + ('Submitted',), EXITS[0], *EXITS[2:]], (
         'not the rows the inventory-first tree sent in this state')
+    assert (seen['owned_at_end'], seen['inventory']) == (LOT, 94.0), 'the lot and its stop are still there'
+
+
+def test_a_stack_restored_from_a_snapshot_that_straddled_the_stops_placement_holds_the_strategys_close_for_adopt(
+        tmp_path, monkeypatch):
+    """The second state the copy order changes, and the one in which it holds
+    back an exit. The entry filled before the snapshot (the lot is in both
+    copies); its stop was placed between the two copies.
+
+    ON THE INVENTORY-FIRST TREE (measured with this file's scenario at
+    9e1b0fd1) this state sent what a quiet snapshot sends - ``SAID`` and
+    ``[THE_STRATEGYS_STOP + ('Cancelled',), *EXITS]``, the lot sold, 90 left:
+    the journal copy was the later one and held the stop's intent.
+
+    JOURNAL FIRST, two rows differ, both on the executor's path:
+
+    * the strategy's close is not sent (``EXITS[1]``, SELL 4 MKT, is absent)
+      and its stop is not cancelled: it is a durable request that waits;
+    * an operator's close routed through the executor answers PENDING with no
+      order, where it answered SUBMITTED.
+
+    Every exit on the direct path - the partial close, the stop, the limit
+    exit, the reduction of the flip - is sent as it was; that reduction is
+    for all 90 shares outside the strategy's lot, and the lot stays behind
+    its stop (94 held, 4 of them the strategy's, the stop Submitted).
+
+    The sentence that accepts it: the recommendation the owner took for
+    decision 10 (17iv), "copy the order journal first, so a skewed snapshot
+    leaves the exit waiting for `strategies adopt`". The release is D118's
+    (`mmr strategies adopt`); `mmr close` on the direct path is not held."""
+    seen = _restored_session(tmp_path, monkeypatch, 'before', stop='between')
+
+    assert seen['copied'] == [JOURNAL, INVENTORY]
+    assert seen['owned_at_start'] == LOT, 'the lot is in both copies'
+    assert seen['said'] == [('a partial close', True, None),
+                            ("the strategy's close", False, None),
+                            ("an operator's close of the strategy's lot", False, 'PENDING'),
+                            ('a protective stop', True, None),
+                            ('a limit exit beside the stop', True, None),
+                            ('a sell of more than is held', True, 'PARTIAL')]
+    assert seen['orders'] == [THE_STRATEGYS_STOP + ('Submitted',), EXITS[0], *EXITS[2:]], (
+        "the strategy's stop was cancelled, or an exit of the direct path is missing")
     assert (seen['owned_at_end'], seen['inventory']) == (LOT, 94.0), 'the lot and its stop are still there'
