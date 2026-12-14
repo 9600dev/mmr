@@ -60,10 +60,25 @@ be in: that proposal is unchanged, no order goes out under its intent id, and th
 strategy's own SELL does. Two corners of it are stated by themselves, because "the exit
 was not sent at all before" is not the whole of either:
 
-* the other proposal can itself be an EXIT - an operator's SELL nobody has approved. As
-  it was, the executor's resume sent it, on nobody's request; with the check it stays
-  PENDING and goes out when its owner approves it, and the strategy's own SELL goes out
-  meanwhile;
+* the other proposal can itself be an EXIT. Then the check takes an order the server
+  classifies as an exit out of the executor's hand - an order that went out before, and
+  went out only through the defect itself: the executor approving a proposal that is not
+  its own. There are TWO such exits, and they end differently:
+
+  - one that NOBODY HAS APPROVED (an operator's PENDING SELL of the instrument; an
+    operator's PENDING BUY that covers a short in another one). As it was, the executor's
+    resume sent it, on nobody's request. With the check it stays PENDING and goes out
+    when its owner approves it;
+  - one that ITS OWNER HAS APPROVED AND THAT WAS NEVER SENT (the row APPROVED with nothing
+    at the broker: the trader refused the operator's own placement transiently, or the
+    approval never reached the trader). As it was, the executor's resume sent it, under
+    the close's name. With the check it STAYS UNSENT: the executor leaves it alone, and
+    the operator's own second approval is answered 'Proposal #N is APPROVED, not PENDING'
+    and places nothing - exactly as when no number is crossed at all, which is the
+    control beside it.
+
+  In both, the strategy's own SELL goes out in the pass that drops the number, where
+  before it was never sent;
 * for a REJECTED other proposal the strategy's SELL went out before the check too, one
   attempt later. With the check it is on the wire in the same management pass, never a
   later one.
@@ -72,10 +87,12 @@ import contextlib
 import functools
 import logging
 import threading
+from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
 import pytest
+from ib_async import Contract, Position
 
 from executor_model_broker import ALPHA, BRAVO, ExecutorHarness
 from stale_state_support import Clock, executor_environment, native_stack
@@ -831,7 +848,8 @@ def test_a_retried_close_leaves_the_other_proposal_alone_and_sells_its_own_holdi
 
 
 # ---------------------------------------------------------------------------
-# The other proposal is itself an exit: an operator's SELL that nobody has approved.
+# The other proposal is itself an exit. Two exits leave the executor's hand with the check:
+# one that nobody has approved, and one that its owner approved and that was never sent.
 # ---------------------------------------------------------------------------
 
 TRANSIENT = 'UNKNOWN: cancellation coordination pending; no order submitted'
@@ -840,6 +858,23 @@ TRANSIENT = 'UNKNOWN: cancellation coordination pending; no order submitted'
 def _orders(trades):
     return [(trade.order.action, trade.order.orderType, float(trade.order.totalQuantity), trade.order.orderRef)
             for trade in trades]
+
+
+def _the_trader_refuses_the_next_placement(ctx, monkeypatch):
+    """The next expressive placement that reaches the trader is refused transiently, before
+    anything is reserved; the ones after it go through. Returns the list the refusal is
+    noted in."""
+    real, refusals = ctx.server._place_expressive_order, []
+
+    @functools.wraps(real)          # the trader fingerprints an intent by the callable's signature
+    async def transient_once(*args, **kwargs):
+        if not refusals:
+            refusals.append(1)
+            raise RuntimeError(TRANSIENT)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(ctx.server, '_place_expressive_order', transient_once)
+    return refusals
 
 
 def _a_holding_whose_close_was_refused_once(ctx, monkeypatch, clock):
@@ -851,29 +886,26 @@ def _a_holding_whose_close_was_refused_once(ctx, monkeypatch, clock):
     opening, = ctx.server.placed
     ctx.fill(opening)
     executor.manage_positions()
-    real, refusals = ctx.server._place_expressive_order, []
-
-    @functools.wraps(real)          # the trader fingerprints an intent by the callable's signature
-    async def transient_once(*args, **kwargs):
-        if not refusals:
-            refusals.append(1)
-            raise RuntimeError(TRANSIENT)
-        return await real(*args, **kwargs)
-
-    monkeypatch.setattr(ctx.server, '_place_expressive_order', transient_once)
+    refusals = _the_trader_refuses_the_next_placement(ctx, monkeypatch)
     executor._process_signal(ctx.work(action=Action.SELL, bar_ts=clock.next_bar()))
     close, = executor.intents.all(kind='CLOSE', active=True)
     assert refusals == [1] and close['status'] == 'UNKNOWN' and close['payload']['proposal_id'] is not None
     return close
 
 
-def _operators_proposal(ctx, action, quantity, reasoning):
+def _operators_proposal(ctx, action, quantity, reasoning, contract=None):
+    contract = contract or ctx.contract
     number, _leverage, _snapshot = ctx.sdk.propose(
-        symbol=ctx.contract.symbol, action=action, quantity=quantity,
+        symbol=contract.symbol, action=action, quantity=quantity,
         execution=ExecutionSpec(order_type='MARKET', exit_type='NONE'),
-        sec_type=ctx.contract.secType, exchange=ctx.contract.exchange, currency=ctx.contract.currency,
-        source='manual', reasoning=reasoning, metadata={'con_id': ctx.contract.conId})
+        sec_type=contract.secType, exchange=contract.exchange, currency=contract.currency,
+        source='manual', reasoning=reasoning, metadata={'con_id': contract.conId})
     return number
+
+
+def _stamps(ctx, trades):
+    """What the trader recorded when it sent each of ``trades``: (action, quantity, stamped exit-class)."""
+    return [stamp for trade in trades for stamp in _submitted(ctx, trade)]
 
 
 @pytest.mark.parametrize('held,moved_to,operators_orders,as_it_was', [
@@ -888,7 +920,9 @@ def _operators_proposal(ctx, action, quantity, reasoning):
 @pytest.mark.parametrize('bookkeeping', [True, False], ids=['with the check', 'as it was'])
 def test_a_close_whose_recorded_number_is_an_operators_unapproved_sell(
         tmp_path, monkeypatch, clock, caplog, bookkeeping, held, moved_to, operators_orders, as_it_was):
-    """The other proposal can itself be an exit. The strategy holds 4; its close was refused
+    """The other proposal can itself be an exit - here one that NOBODY HAS APPROVED (the next
+    test: such an exit that is a BUY; the one after it: an exit its owner HAS approved and
+    that was never sent, which ends differently). The strategy holds 4; its close was refused
     transiently and waits to be resumed; the number it recorded is carried - a proposal store
     older than the intent journal - by an operator's SELL 10 of the same instrument that
     nobody has approved; one share is sold outside MMR meanwhile.
@@ -954,6 +988,290 @@ def test_a_close_whose_recorded_number_is_an_operators_unapproved_sell(
         assert holding['quantity'] == 4, "the strategy's own shares were never sold"
         assert not approval.is_success() and approval.error == f'Proposal #{operators} is EXECUTED, not PENDING'
         assert sent_on_the_operators_approval == [] and warnings == []
+
+
+def _a_short_in_a_second_instrument(ctx, quantity):
+    """The account is also short ``quantity`` of a second stock: the trader's position read,
+    the quotes and the catalogue answer for both instruments. Returns (the contract, the
+    broker filling an order in it, what the account holds of it)."""
+    server = ctx.server
+    other = Contract(secType='STK', conId=101, symbol='OTHER', exchange='SMART', currency='USD')
+    both = {ctx.contract.conId: ctx.contract, other.conId: other}
+    quotes = {con_id: SimpleNamespace(contract=contract, last=10, close=10, ask=10, bid=10)
+              for con_id, contract in both.items()}
+    held = [-float(quantity)]
+    server.get_positions = lambda: [Position(server.ib_account, ctx.contract, server.inventory, 10),
+                                    Position(server.ib_account, other, held[0], 10)]
+    server.client.ib.reqPositionsAsync = mock.AsyncMock(side_effect=lambda: server.get_positions())
+    server.client.ib.tickers = lambda: list(quotes.values())
+    server.client.get_snapshot = mock.AsyncMock(side_effect=lambda contract, *args, **kwargs: quotes[contract.conId])
+    ctx.rpc.get_snapshot = lambda contract, generic: quotes[contract.conId]
+    ctx.rpc.resolve_contract = lambda wanted: [contract for contract in both.values()
+                                               if wanted.symbol == contract.symbol or wanted.conId == contract.conId]
+    ctx.sdk.resolve = lambda symbol, **kwargs: [contract for contract in both.values()
+                                                if symbol in (contract.conId, contract.symbol)]
+
+    def fill(trade):
+        assert trade.contract.conId == other.conId and any(existing is trade for existing in server.placed)
+        filled = float(trade.order.totalQuantity)
+        held[0] += filled if trade.order.action == 'BUY' else -filled
+        trade.order.filledQuantity = filled
+        trade.orderStatus.filled, trade.orderStatus.remaining = filled, 0.0
+        trade.orderStatus.avgFillPrice, trade.orderStatus.status = 10, 'Filled'
+        server.order_tracker.on_trade(trade)
+        assert server.order_tracker.flush(timeout=2)
+
+    return other, fill, lambda: held[0]
+
+
+@pytest.mark.parametrize('bookkeeping', [True, False], ids=['with the check', 'as it was'])
+def test_a_close_whose_recorded_number_is_an_operators_unapproved_cover_of_a_short(
+        tmp_path, monkeypatch, clock, caplog, bookkeeping):
+    """An exit nobody has approved need not be a SELL, nor of the strategy's instrument. The
+    account is short 50 of a SECOND instrument, and the operator's BUY 50 that covers it
+    waits for review. The strategy holds 4 of the first; its close was refused transiently,
+    and the number it recorded is carried by that cover.
+
+    AS IT WAS - and on 4e44d43, the unit's base, where there is no check, measured in a
+    tree of it: the same orders, stamps and rows - the executor's resume approved the
+    operator's proposal: BUY 50 of the other instrument went out with nobody having approved
+    it, stamped exit-class (it only reduces the short), and was filed as the close's order;
+    the strategy's own 4 were never sold, and the operator's later approval was refused
+    ('is EXECUTED, not PENDING').
+
+    WITH the check the cover is left PENDING, the strategy's SELL 4 goes out in the pass
+    that drops the number, and the cover goes out - the same BUY 50, stamped exit-class -
+    when the operator approves it."""
+    with contextlib.ExitStack() as stack:
+        if not bookkeeping:
+            stack.enter_context(_the_bookkeeping_switched_off())
+        ctx = native_stack(tmp_path, monkeypatch, held=100)
+        try:
+            conid, executor = ctx.contract.conId, ctx.executor
+            other, fill_in_the_other, short = _a_short_in_a_second_instrument(ctx, 50)
+            close = _a_holding_whose_close_was_refused_once(ctx, monkeypatch, clock)
+            cover = _operators_proposal(ctx, 'BUY', 50, 'cover the short', contract=other)
+            executor.intents.update(close, proposal_id=int(cover))
+            assert ctx.server.order_reduces_exposure(other, 'BUY', 50.0) is True, 'premise: an exit'
+            assert ctx.server.split_for_order(other, 'BUY', 50.0) == SplitPlan(50.0, 0.0)
+
+            with caplog.at_level(logging.WARNING):
+                for _pass in range(5):
+                    executor.manage_positions()
+            by_the_executor = list(ctx.server.placed[1:])
+            sent_by_the_executor = [(trade.contract.conId, *order, *stamp) for trade, order, stamp in zip(
+                by_the_executor, _orders(by_the_executor), _stamps(ctx, by_the_executor), strict=True)]
+            covers_row = ctx.proposals.get(cover)
+            before_the_operator_decides = (covers_row.status, list(covers_row.order_ids))
+            for trade in by_the_executor:
+                (fill_in_the_other if trade.contract.conId == other.conId else ctx.fill)(trade)
+            for _pass in range(2):
+                executor.manage_positions()
+            holding = executor.state.open_position(ctx.owner, conid)
+            closed = executor.intents.get(close['intent_id'])
+            mark = len(ctx.server.placed)
+            approval = ctx.sdk.approve(cover)
+            on_the_approval = list(ctx.server.placed[mark:])
+            sent_on_the_operators_approval = [(trade.contract.conId, *order, *stamp) for trade, order, stamp in zip(
+                on_the_approval, _orders(on_the_approval), _stamps(ctx, on_the_approval), strict=True)]
+            for trade in on_the_approval:
+                fill_in_the_other(trade)
+            warnings = _foreign_warnings(caplog)
+            account = (ctx.server.inventory, short())
+        finally:
+            ctx.stop()
+
+    own, the_covers = f"{ctx.owner}|mmr:{close['intent_id']}", f'proposal|mmr:proposal:{cover}'
+    the_cover_as_sent = (other.conId, 'BUY', 'MKT', 50.0, the_covers, 'BUY', 50.0, True)    # stamped exit-class
+    if bookkeeping:
+        # The executor sent the strategy's exit and nothing else; the cover is untouched.
+        assert sent_by_the_executor == [(conid, 'SELL', 'MKT', 4.0, own, 'SELL', 4.0, True)]
+        assert before_the_operator_decides == ('PENDING', [])
+        assert holding is None and closed['status'] == 'FILLED'
+        assert closed['payload']['foreign_proposal_ids'] == [cover]
+        assert warnings == [warning_line(close, cover, 'PENDING', None)]
+        # The operator's exit goes out when the operator approves it.
+        assert approval.is_success() and sent_on_the_operators_approval == [the_cover_as_sent]
+        assert account == (100, 0)
+    else:
+        # The cover went out on nobody's approval, as the close's order.
+        assert sent_by_the_executor == [the_cover_as_sent]
+        assert before_the_operator_decides[0] == 'EXECUTED'
+        assert closed['payload']['order_ids'] == before_the_operator_decides[1]
+        assert holding['quantity'] == 4, "the strategy's own shares were never sold"
+        assert not approval.is_success() and approval.error == f'Proposal #{cover} is EXECUTED, not PENDING'
+        assert sent_on_the_operators_approval == [] and warnings == []
+        assert account == (104, 0)
+
+
+# How an exit its owner approved comes to be APPROVED in the store with nothing at the broker.
+NEVER_SENT = ['the trader refused it transiently', 'the approval never reached the trader']
+
+
+def _an_operators_sell_approved_and_never_sent(ctx, monkeypatch, never_sent):
+    """An operator's SELL 10 of the strategy's instrument that ITS OWNER HAS APPROVED and
+    that is not at the broker. Returns (its number, its row as it then is)."""
+    operators = _operators_proposal(ctx, 'SELL', 10, 'trim ten')
+    if never_sent == 'the trader refused it transiently':
+        # The operator approves; the trader refuses that placement before anything is
+        # reserved. The claim it keeps for the operator's order ended with nothing sent.
+        refusals = _the_trader_refuses_the_next_placement(ctx, monkeypatch)
+        first = ctx.sdk.approve(operators)
+        assert refusals == [1] and not first.is_success()
+        assert str(first.error) == f'RETRYABLE: intent proposal:{operators}: {TRANSIENT}'
+        assert ctx.sdk.execution_snapshot(intent_id=f'proposal:{operators}')['retry_safe'] is True
+    else:
+        # The approving process stopped between its claim and the placement call: the row
+        # says APPROVED and the trader has never heard of the order.
+        assert never_sent == 'the approval never reached the trader'
+        assert ctx.proposals.try_transition(operators, 'PENDING', 'APPROVED')
+        assert [call for call in ctx.rpc_calls if call.get('client_intent_id') == f'proposal:{operators}'] == []
+        heard = ctx.sdk.execution_snapshot(intent_id=f'proposal:{operators}')
+        assert (heard['intent_outcome'], heard['retry_safe'], heard['orders']) == (None, False, [])
+    row = _row(ctx.proposals, operators)
+    assert (row[3], row[5]) == ('APPROVED', []), 'premise: approved by its owner, and not at the broker'
+    assert ctx.server.order_reduces_exposure(ctx.contract, 'SELL', 10.0) is True, 'premise: an exit'
+    assert ctx.server.split_for_order(ctx.contract, 'SELL', 10.0) == SplitPlan(10.0, 0.0)
+    return operators, row
+
+
+@pytest.mark.parametrize('never_sent', NEVER_SENT)
+@pytest.mark.parametrize('bookkeeping', [True, False], ids=['with the check', 'as it was'])
+def test_a_close_whose_recorded_number_is_an_operators_approved_sell_that_was_never_sent(
+        tmp_path, monkeypatch, clock, caplog, bookkeeping, never_sent):
+    """The SECOND exit the check takes out of the executor's hand: one ITS OWNER HAS APPROVED
+    and that is not at the broker. The strategy holds 4 of the account's 104; its close was
+    refused transiently and waits to be resumed; the number it recorded is carried by an
+    operator's SELL 10 of the same instrument whose row is APPROVED with no order - the
+    trader refused the operator's own placement transiently (its claim ended with nothing
+    reserved), or the approval never reached the trader.
+
+    AS IT WAS - and on 4e44d43, the unit's base, where there is no check, measured in a
+    tree of it: the same orders, stamps and rows - the executor's resume RE-SENT the
+    operator's proposal: SELL 10 went out, stamped exit-class, as the close's order; the
+    account went 104 -> 94; the proposal ended EXECUTED; the strategy's own 4 were never
+    sold; and the operator's second approval was answered 'is EXECUTED, not PENDING'.
+
+    WITH the check the row stays APPROVED with no order, the strategy's SELL 4 goes out in
+    the pass that drops the number - and the operator's SELL 10 is NOT sent: not by the
+    executor, and not by the operator's second approval either, which is answered
+    'Proposal #N is APPROVED, not PENDING'. So this exit-class order went out before the
+    check and does not go out with it. What sent it was the executor's approval of a
+    proposal that was not its own; where no number is crossed nothing sends it, with the
+    check or without (the test after this one). The operator's own second approval places
+    nothing either way - as it was because the executor had already sent the order, with
+    the check because an APPROVED proposal is not approved a second time."""
+    with contextlib.ExitStack() as stack:
+        if not bookkeeping:
+            stack.enter_context(_the_bookkeeping_switched_off())
+        ctx = native_stack(tmp_path, monkeypatch, held=100)
+        try:
+            conid, executor = ctx.contract.conId, ctx.executor
+            close = _a_holding_whose_close_was_refused_once(ctx, monkeypatch, clock)
+            operators, before = _an_operators_sell_approved_and_never_sent(ctx, monkeypatch, never_sent)
+            executor.intents.update(close, proposal_id=int(operators))
+
+            with caplog.at_level(logging.WARNING):
+                for _pass in range(5):
+                    executor.manage_positions()
+            by_the_executor = list(ctx.server.placed[1:])
+            sent_by_the_executor, stamped = _orders(by_the_executor), _stamps(ctx, by_the_executor)
+            after = _row(ctx.proposals, operators)
+            for trade in by_the_executor:
+                ctx.fill(trade)
+            for _pass in range(2):
+                executor.manage_positions()
+            holding = executor.state.open_position(ctx.owner, conid)
+            closed = executor.intents.get(close['intent_id'])
+            account = ctx.server.inventory
+            mark = len(ctx.server.placed)
+            second = ctx.sdk.approve(operators)
+            sent_on_the_second_approval = _orders(ctx.server.placed[mark:])
+            warnings = _foreign_warnings(caplog)
+        finally:
+            ctx.stop()
+
+    own, the_operators = f"{ctx.owner}|mmr:{close['intent_id']}", f'proposal|mmr:proposal:{operators}'
+    if bookkeeping:
+        # The executor sent the strategy's exit and nothing else; the operator's proposal is as it was.
+        assert sent_by_the_executor == [('SELL', 'MKT', 4.0, own)] and stamped == [('SELL', 4.0, True)]
+        assert after == before
+        assert holding is None and closed['status'] == 'FILLED' and account == 100
+        assert closed['payload']['foreign_proposal_ids'] == [operators]
+        assert warnings == [warning_line(close, operators, 'APPROVED', None)]
+        # The operator's exit stays unsent: a second approval does not send it either.
+        assert not second.is_success() and second.error == f'Proposal #{operators} is APPROVED, not PENDING'
+        assert sent_on_the_second_approval == []
+    else:
+        # The operator's SELL - an exit, stamped as one - went out by the executor's hand, as the close's order.
+        assert sent_by_the_executor == [('SELL', 'MKT', 10.0, the_operators)] and stamped == [('SELL', 10.0, True)]
+        assert (after[3], len(after[5])) == ('EXECUTED', 1) and closed['payload']['order_ids'] == after[5]
+        assert holding['quantity'] == 4 and account == 94, "the strategy's own shares were never sold"
+        assert not second.is_success() and second.error == f'Proposal #{operators} is EXECUTED, not PENDING'
+        assert sent_on_the_second_approval == [] and warnings == []
+
+
+@pytest.mark.parametrize('never_sent', NEVER_SENT)
+def test_an_operators_approved_sell_that_was_never_sent_stays_unsent_when_no_number_is_crossed(
+        tmp_path, monkeypatch, clock, caplog, never_sent):
+    """The control of the test before this one: the same operator's SELL 10, approved and
+    never sent, and the same refused close - which recorded ITS OWN number. Nothing sends
+    the operator's order: the close is resumed on its own proposal and sells the strategy's
+    4, the operator's row stays APPROVED with no order, and the operator's second approval
+    is answered 'Proposal #N is APPROVED, not PENDING'. That is what "it stays unsent" means
+    for the crossed number with the check: what happens to such an order anyway.
+
+    Identical with the check and as it was - and on 4e44d43, the unit's base, measured in a
+    tree of it: the same orders, stamps, rows and answers."""
+    def run(bookkeeping):
+        with contextlib.ExitStack() as stack:
+            if not bookkeeping:
+                stack.enter_context(_the_bookkeeping_switched_off())
+            directory = tmp_path / ('with' if bookkeeping else 'without')
+            directory.mkdir()
+            ctx = native_stack(directory, monkeypatch, held=100)
+            try:
+                executor = ctx.executor
+                close = _a_holding_whose_close_was_refused_once(ctx, monkeypatch, clock)
+                own_number = close['payload']['proposal_id']
+                operators, before = _an_operators_sell_approved_and_never_sent(ctx, monkeypatch, never_sent)
+                assert own_number != operators
+                with caplog.at_level(logging.WARNING):
+                    for _pass in range(5):
+                        executor.manage_positions()
+                by_the_executor = list(ctx.server.placed[1:])
+                for trade in by_the_executor:
+                    ctx.fill(trade)
+                for _pass in range(2):
+                    executor.manage_positions()
+                closed = executor.intents.get(close['intent_id'])
+                mark = len(ctx.server.placed)
+                second = ctx.sdk.approve(operators)
+                return dict(
+                    sent_by_the_executor=[(action, order_type, quantity, reference.split('|')[0])
+                                          for action, order_type, quantity, reference in _orders(by_the_executor)],
+                    stamped=_stamps(ctx, by_the_executor),
+                    resumed_on_its_own=(closed['payload']['proposal_id'] == own_number,
+                                        closed['payload'].get('resume_approval'),
+                                        closed['payload'].get('foreign_proposal_ids')),
+                    close=closed['status'], holding=executor.state.open_position(ctx.owner, ctx.contract.conId),
+                    account=ctx.server.inventory,
+                    operators_row_unchanged=_row(ctx.proposals, operators) == before,
+                    second_approval=(second.is_success(),
+                                     str(second.error).replace(f'#{operators}', '#N')),
+                    sent_on_the_second_approval=_orders(ctx.server.placed[mark:]),
+                    warnings=_foreign_warnings(caplog))
+            finally:
+                ctx.stop()
+
+    with_the_check, as_it_was = run(True), run(False)
+
+    assert with_the_check == as_it_was == dict(
+        sent_by_the_executor=[('SELL', 'MKT', 4.0, 'native_owner')], stamped=[('SELL', 4.0, True)],
+        resumed_on_its_own=(True, True, None), close='FILLED', holding=None, account=100,
+        operators_row_unchanged=True,
+        second_approval=(False, 'Proposal #N is APPROVED, not PENDING'),
+        sent_on_the_second_approval=[], warnings=[])
 
 
 # ---------------------------------------------------------------------------
