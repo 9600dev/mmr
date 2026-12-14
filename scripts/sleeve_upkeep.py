@@ -162,6 +162,19 @@ def sleeve_spec(targets_dir: Path, sleeve: str) -> SleeveSpec:
                       params=dict(strategy.get('params') or {}), newest_as_of=newest_as_of)
 
 
+def capital_argument(capital: float) -> str:
+    """``--capital`` for the next ``targets`` command: text that reads back as exactly ``capital``.
+
+    ``f'{capital:g}'`` keeps six significant digits: 1,234,567.89 was passed on
+    as ``1.23457e+06`` and the next decision sized on 1,234,570. Where that text
+    does not read back as the same number, ``repr`` is used - the shortest text
+    that does. A capital the six digits already carry is written exactly as it
+    always was (50000.0 is ``50000``, 25000.5 is ``25000.5``).
+    """
+    text = f'{capital:g}'
+    return text if float(text) == capital else repr(capital)
+
+
 def plan_steps(session: dt.date, sleeves: Sequence[str], targets_dir: Path, *, first_of_month: bool,
                python: str = sys.executable, reports_dir: Path = REPORTS, skip_bars: bool = False) -> List[Step]:
     """The commands for one run, in order. Pure: reads the targets directory, runs nothing."""
@@ -186,7 +199,7 @@ def plan_steps(session: dt.date, sleeves: Sequence[str], targets_dir: Path, *, f
     for sleeve in due:
         spec = sleeve_spec(targets_dir, sleeve)
         argv = [python, '-m', 'trader.lowfreq_live', 'targets', spec.candidate, '--sleeve', sleeve,
-                '--capital', f'{spec.capital:g}', '--as-of', day]
+                '--capital', capital_argument(spec.capital), '--as-of', day]
         if spec.params:
             argv += ['--params', json.dumps(spec.params, sort_keys=True)]
         steps.append(Step('targets', tuple(argv), sleeve))

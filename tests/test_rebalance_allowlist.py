@@ -1546,7 +1546,8 @@ def test_the_only_file_the_upkeep_script_writes_is_the_dry_run_it_saves():
 #
 # So the definitions that stand between a targets file and a process are held to the text those rules
 # were established for: what a step is, where a sleeve's candidate, capital and parameters are read,
-# the plan, the loop that runs it and the function that starts a process. They are compared as syntax
+# how the capital is written on a command line, the plan, the loop that runs it and the function that
+# starts a process. They are compared as syntax
 # trees - layout, comments and docstrings stay free. And the names that text reads cannot be given
 # another meaning behind its back: each name of the module is bound once in the whole file, the module
 # binds no builtin, and nothing assigns an attribute or an item. (Two edits that leave the text alone
@@ -1555,8 +1556,9 @@ def test_the_only_file_the_upkeep_script_writes_is_the_dry_run_it_saves():
 #
 # The branches of that text are few, and the drawn runs take each of them both ways: the bars are
 # skipped or not; a sleeve is due (a month's first session and no decision yet) or not; any sleeve is
-# due or none; a decision has parameters or none. Reading a targets file either raises or takes one
-# path. The loop's branches (a failed step, a step that may fail, a saved dry run) are the subject of
+# due or none; a decision has parameters or none; a capital is carried by six significant digits or is
+# not (the bands draw whole dollars and floats alike). Reading a targets file either raises or takes
+# one path. The loop's branches (a failed step, a step that may fail, a saved dry run) are the subject of
 # tests/test_sleeve_upkeep.py::TestRunning and can skip a planned step, never add one.
 #
 # To change one of these definitions: change it, read the rules of section 9 against the new text (is
@@ -1606,6 +1608,11 @@ def sleeve_spec(targets_dir: Path, sleeve: str) -> SleeveSpec:
                       params=dict(strategy.get('params') or {}), newest_as_of=newest_as_of)
 
 
+def capital_argument(capital: float) -> str:
+    text = f'{capital:g}'
+    return text if float(text) == capital else repr(capital)
+
+
 def plan_steps(session: dt.date, sleeves: Sequence[str], targets_dir: Path, *, first_of_month: bool,
                python: str = sys.executable, reports_dir: Path = REPORTS, skip_bars: bool = False) -> List[Step]:
     day = session.isoformat()
@@ -1626,7 +1633,7 @@ def plan_steps(session: dt.date, sleeves: Sequence[str], targets_dir: Path, *, f
     for sleeve in due:
         spec = sleeve_spec(targets_dir, sleeve)
         argv = [python, '-m', 'trader.lowfreq_live', 'targets', spec.candidate, '--sleeve', sleeve,
-                '--capital', f'{spec.capital:g}', '--as-of', day]
+                '--capital', capital_argument(spec.capital), '--as-of', day]
         if spec.params:
             argv += ['--params', json.dumps(spec.params, sort_keys=True)]
         steps.append(Step('targets', tuple(argv), sleeve))
@@ -1716,8 +1723,8 @@ def _binds(node: ast.AST) -> list[str]:
 def test_what_stands_between_a_targets_file_and_a_process_is_the_text_these_rules_were_established_for():
     tree = _tree(UPKEEP_KEY)
     reviewed = {node.name: node for node in ast.parse(UPKEEP_CHAIN).body}
-    assert set(reviewed) == {'Step', 'SleeveSpec', '_as_of', 'sleeve_spec', 'plan_steps', 'run_steps',
-                             '_subprocess_runner'}
+    assert set(reviewed) == {'Step', 'SleeveSpec', '_as_of', 'sleeve_spec', 'capital_argument', 'plan_steps',
+                             'run_steps', '_subprocess_runner'}
     here = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
     found, differences = [], []          # everything that is wrong, one line; then what differs, in full
     for name, text in reviewed.items():

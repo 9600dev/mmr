@@ -9,8 +9,9 @@ Two places copy them and neither was pinned beyond the round numbers the fixture
   then plans for whatever sleeve the file itself names (S14-D73).
 
 BUG-60 is both: the capital is written with six significant digits, and the sleeve is never compared.
-The sleeve half is fixed: ``plan`` / ``propose --sleeve NAME`` now refuse such a file (``WRONG_SLEEVE``),
-as ``status NAME`` always did, and its test below passes. The capital half is still pinned (strict xfail).
+Both halves are fixed. ``plan`` / ``propose --sleeve NAME`` refuse such a file (``WRONG_SLEEVE``), as
+``status NAME`` always did; the capital is passed on as text that reads back as exactly the number the
+file declared (``sleeve_upkeep.capital_argument``).
 """
 from __future__ import annotations
 
@@ -89,23 +90,69 @@ def test_the_capital_is_that_of_the_sleeves_newest_decision_not_of_an_older_one(
 CHANGED_TODAY = [1_234_567.89, 123_456.78, 1_000_001.0, 12_345.67, 100_000.5, 2_500_000.25]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-60: sleeve_upkeep re-serialises the capital with six significant digits '
-                          "(f'{capital:g}'), so next month's decision is sized on 1,234,570 where the file "
-                          'declared 1,234,567.89')
 @pytest.mark.parametrize('capital', CHANGED_TODAY)
 def test_the_capital_next_months_decision_is_sized_on_is_the_capital_the_file_declared(capital):
     assert float(_capital_argument(capital)) == capital
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-60: for ALL capitals a targets file can declare, the --capital the upkeep job '
-                          'passes on must read back as the same number; six significant digits are kept')
 @settings(max_examples=200, deadline=None, report_multiple_bugs=False)
 @example(capital=1_234_567.89)
 @given(capital=st.floats(min_value=0.01, max_value=1e9, allow_nan=False, allow_infinity=False))
 def test_every_capital_a_targets_file_can_declare_survives_the_upkeep_command_line(capital):
     assert float(_capital_argument(capital)) == capital
+
+
+# What the text is, capital by capital. The six digits `:g` keeps are enough for every capital the job
+# had ever carried, and those are written exactly as they always were; only where they are not enough
+# is the text another one - the shortest that reads back as the same number.
+WRITTEN_AS = [
+    (50_000.0, '50000'), (10_000.0, '10000'), (25_000.5, '25000.5'), (1_000_000.0, '1e+06'), (0.5, '0.5'),
+    (123_456.0, '123456'), (9_999.99, '9999.99'), (999_999.0, '999999'),              # six digits carry these
+    (1_234_567.89, '1234567.89'), (123_456.78, '123456.78'), (1_000_001.0, '1000001.0'), (12_345.67, '12345.67'),
+    (100_000.5, '100000.5'), (2_500_000.25, '2500000.25'), (0.1 + 0.2, '0.30000000000000004'),
+    (1_234_567.0, '1234567.0'), (123_456.7, '123456.7'),
+]
+
+
+@pytest.mark.parametrize('capital, text', WRITTEN_AS)
+def test_a_capital_is_written_as(capital, text):
+    assert upkeep.capital_argument(capital) == text == _capital_argument(capital)
+    assert float(text) == capital
+
+
+@settings(max_examples=2000, deadline=None)
+@example(capital=5e-324)                           # the smallest positive double
+@example(capital=1.7976931348623157e308)           # the largest
+@example(capital=999_999.5)                        # six digits round it UP to a million
+@example(capital=0.1 + 0.2)
+@given(capital=st.floats(min_value=0, exclude_min=True, allow_nan=False, allow_infinity=False))
+def test_for_every_finite_positive_capital_the_text_reads_back_exactly_and_is_the_old_text_where_that_did(capital):
+    text = upkeep.capital_argument(capital)
+    assert float(text) == capital
+    old_text = f'{capital:g}'
+    assert text == (old_text if float(old_text) == capital else repr(capital))
+    assert text == text.strip() and not any(character.isspace() for character in text)      # one argv word
+
+
+@settings(max_examples=300, deadline=None)
+@example(capital=1_234_567.89)
+@example(capital=50_000.0)
+@given(capital=st.floats(min_value=0.01, max_value=1e12, allow_nan=False, allow_infinity=False))
+def test_the_command_the_job_issues_is_read_by_the_targets_command_as_the_capital_the_file_declared(capital):
+    """End to end over the seam the text crosses: the argv the upkeep job plans, parsed by the REAL
+    parser of `python -m trader.lowfreq_live targets`, whose --capital sizes the next decision."""
+    from trader.lowfreq_live.__main__ import build_parser
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / 'paper_s2p'
+        folder.mkdir()
+        document = make_doc(sleeve='paper_s2p', capital_usd=capital, as_of='2026-08-31', prices_as_of='2026-08-31')
+        (folder / '2026-08-31.json').write_text(json.dumps(document), encoding='utf-8')
+        steps = upkeep.plan_steps(SESSION, ['paper_s2p'], Path(tmp), first_of_month=True, skip_bars=True,
+                                  python='python3', reports_dir=Path(tmp) / 'reports')
+    (targets,) = [step for step in steps if step.name == 'targets']
+    assert list(targets.argv[:3]) == ['python3', '-m', 'trader.lowfreq_live']
+    read = build_parser().parse_args(list(targets.argv[3:]))
+    assert (read.cmd, read.sleeve, read.capital, read.as_of) == ('targets', 'paper_s2p', capital, SESSION.isoformat())
 
 
 # ---------------------------------------------------------------------------
