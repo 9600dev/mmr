@@ -76,6 +76,32 @@ OPENING_AUTHORITY_WITHHELD = (
     'no share of this order reduces the position held now')
 
 
+#: What a refusal adds to its own reason when its audit row could not be
+#: written. One sentence, with none of the words a caller files a reply by
+#: (the database's own text goes to the log, never into the reply).
+REFUSAL_NOT_RECORDED = '; the audit record of this decision could not be written'
+
+
+def _refusal_not_recorded(trader: 'Trader', ex: Exception, contract: Contract, order: Order) -> str:
+    """The audit row of an order that is being REFUSED could not be written.
+
+    What the stale-claim site of subscribe_place_order_direct has always done
+    with the same failure: an ERROR line, the journal marked degraded - and
+    the refusal goes on. Until 2026-12 the four refusal sites of place_order
+    awaited the row with no guard, so the storage error left before the
+    refusal was built: the caller of a refused `mmr buy` / `mmr sell` read
+    only 'IO Error: Could not set lock on file ...' and so did the intent
+    journal (BUG-281). Answers the sentence the refusal appends to its own
+    reason. The order is not sent either way."""
+    trader._journal_degraded = str(ex)
+    logging.error(
+        'the audit row of a refused opening order (%s %s %s) could not be written; the order is '
+        'still not sent and is answered with its own reason: %s',
+        getattr(order, 'action', '?'), getattr(order, 'totalQuantity', '?'),
+        getattr(contract, 'symbol', '?'), ex)
+    return REFUSAL_NOT_RECORDED
+
+
 def position_for_the_log(trader: 'Trader', contract: Contract) -> str:
     """The signed position of ``contract`` in the pinned account, as a log line
     states it. For a log line only: nothing is decided by it, and it never
@@ -841,13 +867,17 @@ class TradeExecutioner():
                 primary_exchange=getattr(contract, 'primaryExchange', '') or '',
             )
             if not instrument_result.approved:
-                await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
+                unrecorded = ''
+                try:
+                    await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
+                except Exception as ex:
+                    unrecorded = _refusal_not_recorded(self.trader, ex, contract, order)
                 logging.warning(f'trading filter rejected order: {instrument_result.reason}')
                 return rx.throw(
                     trader_exception(
                         trader=self.trader,
                         exception_type=TraderException,
-                        message=f'trading filter rejected: {instrument_result.reason}'
+                        message=f'trading filter rejected: {instrument_result.reason}{unrecorded}'
                     )
                 )
 
@@ -931,13 +961,17 @@ class TradeExecutioner():
             except WorkingOrdersUnreadableError as ex:
                 # The concentration check needs the working openings on this
                 # instrument. Unreadable is not zero: refuse the open.
-                await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
+                unrecorded = ''
+                try:
+                    await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
+                except Exception as storage_error:
+                    unrecorded = _refusal_not_recorded(self.trader, storage_error, contract, order)
                 logging.error('refusing open (fail-closed): %s', ex)
                 return rx.throw(
                     trader_exception(
                         trader=self.trader,
                         exception_type=TraderException,
-                        message=f'risk gate rejected: concentration unevaluable — {ex}'
+                        message=f'risk gate rejected: concentration unevaluable — {ex}{unrecorded}'
                     )
                 )
             result = gate.evaluate(
@@ -953,13 +987,17 @@ class TradeExecutioner():
                 aggregate_position_value=aggregate_value,
             )
             if not result.approved:
-                await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
+                unrecorded = ''
+                try:
+                    await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
+                except Exception as ex:
+                    unrecorded = _refusal_not_recorded(self.trader, ex, contract, order)
                 logging.warning(f'risk gate rejected order: {result.reason}')
                 return rx.throw(
                     trader_exception(
                         trader=self.trader,
                         exception_type=TraderException,
-                        message=f'risk gate rejected: {result.reason}'
+                        message=f'risk gate rejected: {result.reason}{unrecorded}'
                     )
                 )
             gate_checks = {**result.checks, **margin_result.checks}
@@ -996,13 +1034,17 @@ class TradeExecutioner():
             num_or_none(getattr(order, 'lmtPrice', None)), approver_key,
             force_open=force_open)
         if tier_error:
-            await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
+            unrecorded = ''
+            try:
+                await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
+            except Exception as ex:
+                unrecorded = _refusal_not_recorded(self.trader, ex, contract, order)
             logging.warning('approver tier rejected order: %s', tier_error)
             return rx.throw(
                 trader_exception(
                     trader=self.trader,
                     exception_type=TraderException,
-                    message=tier_error,
+                    message=f'{tier_error}{unrecorded}',
                 )
             )
 

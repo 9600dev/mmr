@@ -17,8 +17,9 @@ Two things about that row were unpinned:
 
 Plain tests: each of the five sites leaves exactly one row describing the order;
 a refusal hands exactly one job to a worker thread; a refusal whose row cannot be
-written still places nothing; a stale close whose row cannot be written is still
-sent. Strict xfail (the owner's decision 20): a refusal, and the exit queued
+written still places nothing and is still answered with its own reason (BUG-281:
+until 2026-12 the caller read the storage error instead); a stale close whose row
+cannot be written is still sent. Strict xfail (the owner's decision 20): a refusal, and the exit queued
 behind it, are answered while the row is still being written.
 
 What the plain tests say about the row's COST is structural, not a duration: the
@@ -30,6 +31,7 @@ test here times it. That statement is the strict xfails at the end, whose store
 says how long it is held.
 """
 import asyncio
+import logging
 
 import duckdb
 import pytest
@@ -38,6 +40,7 @@ from order_lock_harness import (CALLS, FOREIGN, LONG, SHORT, UNHELD, book_trader
                                 placements_over, run_on_virtual_clock)
 from trader.data.event_store import EventType
 from trader.messaging.trader_service_api import TraderServiceApi
+from trader.trading.executioner import REFUSAL_NOT_RECORDED
 from trader.trading.trading_filter import TradingFilter
 
 # long 100, short 40, three calls (multiplier 100); nothing in the US listing or the AUD one
@@ -49,9 +52,10 @@ def _refused_rows(trader):
     return [event for event in trader.event_store.events if event.event_type == EventType.RISK_GATE_REJECTED]
 
 
-def _open(trader, contract=UNHELD, quantity=40):
+def _open(trader, contract=UNHELD, quantity=40, **more):
     """`mmr buy OPEN --quantity 40 --market`: every share is new exposure."""
-    return TraderServiceApi(trader).place_order_simple(contract, 'BUY', None, quantity, None, market_order=True)
+    return TraderServiceApi(trader).place_order_simple(contract, 'BUY', None, quantity, None, market_order=True,
+                                                       **more)
 
 
 #: (contract, quantity, what the order is worth in the account's currency at the last trade)
@@ -202,22 +206,147 @@ def test_a_refusal_hands_one_job_to_a_worker_thread_and_it_is_the_row(refuse, re
     run_on_virtual_clock(main)
 
 
+LOCKED = 'IO Error: Could not set lock on file "mmr.duckdb": Conflicting lock is held'
+
+# Words a caller files a failed reply by (rule R9 of the fix plan). The sentence a refusal
+# appends when its row could not be written brings none of them.
+_FILING_WORDS = ('UNKNOWN:', 'DEFERRED:', 'PARTIAL:', 'unknown', 'timeout', 'timed out', 'connection',
+                 'reject', 'refus', 'risk gate', 'margin', 'leverage')
+
+
+def _filed(refuse):
+    """How the intent journal files each refusal - by the refusal's own words, whether or not
+    its row could be written: unreadable working orders are worded UNKNOWN: (a condition that
+    can change, so the same intent may be asked again), the others are plain refusals."""
+    return 'RETRYABLE' if refuse is _working_orders_unreadable else 'REJECTED'
+
+
+def _store_refuses_the_refusals_row(trader):
+    """The trading database is locked by another process: the append of a refusal's row
+    raises. Every other row is written as before."""
+    append = trader.event_store.append
+
+    def held(event):
+        if event.event_type == EventType.RISK_GATE_REJECTED:
+            raise duckdb.IOException(LOCKED)
+        append(event)
+
+    trader.event_store.append = held
+
+
 @pytest.mark.parametrize('refuse, reason', REFUSALS)
-def test_a_refusal_whose_row_cannot_be_written_still_places_nothing(tmp_path, refuse, reason):
-    """With the durable intent journal, as in production: the storage error
-    replaces the gate's reason in the reply, and the order is still not sent."""
+def test_a_refusal_whose_row_cannot_be_written_still_places_nothing(tmp_path, refuse, reason, caplog):
+    """With the durable intent journal, as in production: the order is still not sent, and
+    the reply - and the intent journal's error - still say why it was refused, with one
+    sentence saying that the refusal could not be recorded. Until 2026-12 the storage error
+    replaced the gate's reason in both (BUG-281). The storage error itself is an ERROR line,
+    and the journal is marked degraded - what the stale-claim site does with the same
+    failure.
+
+    The intent is filed as this refusal is filed when its row IS written (the control below
+    holds the same table): until then the storage error's words filed all four REJECTED, so
+    an opening refused over unreadable working orders, which may be asked again under its
+    intent id once they can be read, replayed "IO Error ..." for good."""
     async def main(loop):
         trader = book_trader(BOOK, journal_dir=tmp_path)
         try:
             refuse(trader)
-
-            def held(event):
-                raise duckdb.IOException('IO Error: Could not set lock on file "mmr.duckdb": Conflicting lock is held')
-
-            trader.event_store.append = held
-            refused = await _open(trader)
+            _store_refuses_the_refusals_row(trader)
+            with caplog.at_level(logging.ERROR):
+                refused = await _open(trader, client_intent_id='the-buy')
             assert not refused.is_success()
             assert trader.sent == []
+            # nothing was sent, and the reply says so in its field
+            assert refused.not_submitted is True
+            # ... and why: the gate's own reason, then the one sentence (a refusal of the
+            # direct path carries the trader's state after its message, as it always did)
+            stored = trader.server_order_journal().get('the-buy')
+            assert (stored['status'], stored['orders']) == (_filed(refuse), [])
+            for told in (str(refused.error), stored['error']):
+                assert reason in told, told
+                assert told.count(REFUSAL_NOT_RECORDED) == 1, told
+                assert told.index(reason) < told.index(REFUSAL_NOT_RECORDED), told
+                assert 'Could not set lock' not in told, told
+            # the storage error is not lost: an ERROR line, and the journal marked degraded
+            assert trader._journal_degraded == LOCKED
+            said = [record.getMessage() for record in caplog.records
+                    if record.levelno == logging.ERROR and 'audit row of a refused' in record.getMessage()]
+            assert len(said) == 1 and LOCKED in said[0] and 'BUY' in said[0] and UNHELD.symbol in said[0]
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('refuse, reason', REFUSALS)
+def test_a_refusal_whose_row_is_written_says_nothing_about_its_record(tmp_path, refuse, reason):
+    """The control: the sentence belongs to the failed write. A refusal whose row is written
+    is answered as it always was, and the journal is not marked degraded."""
+    async def main(loop):
+        trader = book_trader(BOOK, journal_dir=tmp_path)
+        try:
+            refuse(trader)
+            refused = await _written(_open(trader, client_intent_id='the-buy'))
+            assert not refused.is_success() and reason in str(refused.error)
+            assert 'audit record' not in str(refused.error)
+            assert trader.server_order_journal().get('the-buy')['status'] == _filed(refuse)
+            assert not getattr(trader, '_journal_degraded', '')
+            assert len(_refused_rows(trader)) == 1
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+def test_the_sentence_a_refusal_appends_brings_no_word_a_caller_files_a_reply_by():
+    lowered = REFUSAL_NOT_RECORDED.lower()
+    assert not [word for word in _FILING_WORDS if word.lower() in lowered]
+    assert 'IO Error' not in REFUSAL_NOT_RECORDED       # the database's own text stays in the log
+
+
+@pytest.mark.parametrize('refuse, reason', [
+    # not the unreadable working orders: those defer the exit itself, for its own reason
+    param for param in REFUSALS if param.values[0] is not _working_orders_unreadable])
+def test_an_exit_asked_for_while_refusal_rows_cannot_be_written_is_sent_as_before(tmp_path, refuse, reason):
+    """The state this file's refusals are answered in - a gate that refuses openings, a store
+    that cannot take a refusal's row - costs an exit nothing: after the refused open (which
+    marks the journal degraded) the close of the long and the cover of the short go out
+    whole."""
+    async def main(loop):
+        trader = book_trader(BOOK, journal_dir=tmp_path)
+        try:
+            refuse(trader)
+            _store_refuses_the_refusals_row(trader)
+            assert not (await _open(trader)).is_success()
+            assert trader._journal_degraded == LOCKED
+            closed = await _close(trader)
+            covered = await TraderServiceApi(trader).place_order_simple(
+                SHORT, 'BUY', None, 40, None, market_order=True)
+            assert closed.is_success() and covered.is_success(), (closed.error, covered.error)
+            assert [(a, q, c) for a, q, c, _when in trader.sent] == [
+                ('SELL', 100.0, LONG.conId), ('BUY', 40.0, SHORT.conId)]
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+def test_the_degraded_mark_a_failed_row_leaves_does_not_outlive_a_journal_that_answers(tmp_path):
+    """The mark is the one the stale-claim site sets. It does not switch openings off: the
+    next opening asks the intent journal a real question first, and a journal that answers
+    clears it. (The store that failed here is the audit trail, not the journal.)"""
+    async def main(loop):
+        trader = book_trader(BOOK, journal_dir=tmp_path)
+        try:
+            _gate_refuses(trader)
+            _store_refuses_the_refusals_row(trader)
+            assert not (await _open(trader)).is_success()
+            assert trader._journal_degraded == LOCKED
+            trader.risk_gate.limits.max_open_orders = 10
+            placed = await _open(trader)
+            assert placed.is_success(), placed.error
+            assert [(a, q, c) for a, q, c, _when in trader.sent] == [('BUY', 40.0, UNHELD.conId)]
+            assert trader._journal_degraded == ''
         finally:
             close_trader(trader)
 
