@@ -306,17 +306,19 @@ def test_only_the_gateway_imports_the_sdk_and_only_the_cli_imports_the_gateway()
                        'trader.research.lowfreq.config'}   # the offline dry run's bars database path
 
 
-# One word the package spells today that it is NOT allowed: `deal.has`, on sdk_gateway.price_from_snapshot.
-# It is a production defect, pinned as NEW-WP-16-1 in tests/test_rebalance_contracts.py: deal's purity
-# markers replace sys.stdout, sys.stderr and socket.socket for the whole PROCESS while the decorated
-# call runs, which is why the project's rule for contracts is `pre` / `ensure` / `safe` and never `has`
-# or `pure`. These lists used to hold the word (`'deal': {'ensure', 'has'}` and `has` among the
-# adapter's attribute names), so that an allowlist blessed what the rule forbids and taking the
-# decorator off failed two rules here (and with them one case of the evasion bench, which expects
-# the first to have nothing to say of the package). The word is now on neither list; the two rules
-# that compare a list with the package leave exactly this spelling out of what they compare, so that
-# they are green with the decorator and without it; and that it is spelled at all is a strict xfail
-# in that file, which is the one thing that changes when the decorator goes. Nothing else is let
+# One word the package is NOT allowed and that these lists leave out of what they compare: `deal.has`,
+# on sdk_gateway.price_from_snapshot. The package spelled it there until the contract fix R-01
+# (589c5949) took the decorator off. It was a production defect, pinned as NEW-WP-16-1 in
+# tests/test_rebalance_contracts.py: deal's purity markers replace sys.stdout, sys.stderr and
+# socket.socket for the whole PROCESS while the decorated call runs, which is why the project's rule
+# for contracts is `pre` / `ensure` / `safe` and never `has` or `pure`. These lists used to hold the
+# word (`'deal': {'ensure', 'has'}` and `has` among the adapter's attribute names), so that an
+# allowlist blessed what the rule forbids and taking the decorator off failed two rules here (and with
+# them one case of the evasion bench, which expects the first to have nothing to say of the package).
+# The word is now on neither list; the two rules that compare a list with the package leave exactly
+# this spelling out of what they compare, so that they are green with the decorator and without it;
+# and that it is not spelled at all is asserted in that file - by strict xfails while the decorator
+# stood, by plain tests since it went, which was the one thing that changed. Nothing else is let
 # through: `deal.pure`, `deal.has` in another module, or one more member of `deal`, fails here as before.
 # (A second `deal.has` in the adapter ITSELF was let through by these two rules until the rule that
 # follows them was added: PINNED_ON, below.)
@@ -370,10 +372,10 @@ def test_an_imported_module_is_used_only_for_the_members_listed_and_is_never_han
 # every order row and every receipt, so that the process's streams and socket class are swapped while
 # the broker's evidence is read - passed both rules, and the scan in tests/test_rebalance_contracts.py
 # with them, which looked for the literal name `deal` (verifier of the follow-up, 2026-12-14). What is
-# left out of the lists is ONE spelling in ONE place - the function the defect is pinned on - and this
+# left out of the lists is ONE spelling in ONE place - the function the defect was pinned on - and this
 # rule holds it to that: at most once, spelled plainly, among the decorators of the function named
-# here. ("At most": with the decorator gone this rule is as green as the other two.)
-PINNED_ON = {('sdk_gateway.py', 'deal', 'has'): 'price_from_snapshot'}     # where a pinned spelling may stand
+# here. ("At most": the decorator is gone since R-01, and this rule is as green as the other two.)
+PINNED_ON = {('sdk_gateway.py', 'deal', 'has'): 'price_from_snapshot'}     # where the spelling left out may stand
 
 
 def _read_off(name: str, module: str, word: str) -> list[ast.Attribute]:
@@ -612,7 +614,7 @@ def _listed_kind(names: set[str]) -> set[str]:
 @pytest.mark.parametrize('name', _modules())
 def test_a_module_spells_exactly_the_attribute_names_listed_for_it(name):
     found, listed = _listed_kind(_attributes(name)), ATTRIBUTES.get(name, set())
-    found -= {word for file, _, word in SPELLED_AND_NOT_ALLOWED if file == name}      # pinned, not listed: see above
+    found -= {word for file, _, word in SPELLED_AND_NOT_ALLOWED if file == name}      # left out, not listed: see above
     assert found == listed, (
         f'trader/rebalance/{name}: not listed {sorted(found - listed)}; listed but no longer used '
         f'{sorted(listed - found)}. A name new to a module is added to ATTRIBUTES after a look at what it is '
