@@ -411,8 +411,14 @@ def a_strategys_holding(tmp_path, monkeypatch, before_the_entry=lambda world: No
 
     monkeypatch.delenv('MMR_AUTO_EXECUTE_DISABLED', raising=False)
     monkeypatch.setenv('MMR_PROTECTIVE_STOP_PCT', '8')
+    # The strategy's instrument is the New York ADR, so its bar is an aware instant inside the
+    # NYSE's regular session - 10:39 in New York - and the clock is ten seconds after it, in
+    # the same zone. (It was the bare 10:39 beside a clock showing those digits in UTC: 06:39
+    # in New York, "in session" only because a bar without a zone is read as the venue's own
+    # wall clock.)
+    bar = TS.tz_localize('America/New_York')
     monkeypatch.setattr(AutoExecutor, '_now_utc',
-                        lambda self: (TS.tz_localize('UTC') + pd.Timedelta(seconds=10)).to_pydatetime())
+                        lambda self: (bar + pd.Timedelta(seconds=10)).tz_convert('UTC').to_pydatetime())
     world = a_world(tmp_path, monkeypatch, holdings=[(TRADED, 100, 60.0)],
                     catalogue=dict(downloads=[TRADED], portfolio=[TRADED]), quoted=[(BHP_ASX, 45.0)], gate=True)
     sdk = world.sdk()                                   # the strategy service's SDK: one for its life
@@ -424,7 +430,7 @@ def a_strategys_holding(tmp_path, monkeypatch, before_the_entry=lambda world: No
     assert executor._worker is threading.current_thread()
     try:
         before_the_entry(world)
-        executor._process_signal(make_work(strategy_name=STRATEGY, conid=TRADED['con_id'], quantity=4))
+        executor._process_signal(make_work(strategy_name=STRATEGY, conid=TRADED['con_id'], quantity=4, bar_ts=bar))
         entry_id = world.broker.sent[-1].order_id
         world.broker.trades[entry_id].orderStatus.avgFillPrice = Decimal('60.0')
         world.broker.fill(entry_id, 4)
@@ -433,7 +439,7 @@ def a_strategys_holding(tmp_path, monkeypatch, before_the_entry=lambda world: No
         executor.manage_positions()
         assert rows(world.orders) == [ENTRY, STOP_FOR_4]
         assert world.working() == [(4721, 'SELL', 4.0, 'STP')] and world.broker.cancels == []
-        yield world, executor, TS
+        yield world, executor, bar
     finally:
         executor.intents.journal.close()
         world.close()

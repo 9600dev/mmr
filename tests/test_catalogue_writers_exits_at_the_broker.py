@@ -583,8 +583,14 @@ def play_executor(tmp_path, monkeypatch, state: str, act_name: str) -> dict:
     first_fill = act.get('first_fill', 4)
     monkeypatch.delenv('MMR_AUTO_EXECUTE_DISABLED', raising=False)
     monkeypatch.setenv('MMR_PROTECTIVE_STOP_PCT', str(act.get('stop', 0)))
+    # The strategy's instrument is the New York ADR, so its bar is an aware instant inside the
+    # NYSE's regular session - 10:39 in New York - and the clock is ten seconds after it, in
+    # the same zone. (It was the bare 10:39 beside a clock showing those digits in UTC: 06:39
+    # in New York, "in session" only because a bar without a zone is read as the venue's own
+    # wall clock.)
+    bar = TS.tz_localize('America/New_York')
     monkeypatch.setattr(AutoExecutor, '_now_utc',
-                        lambda self: (TS.tz_localize('UTC') + pd.Timedelta(seconds=10)).to_pydatetime())
+                        lambda self: (bar + pd.Timedelta(seconds=10)).tz_convert('UTC').to_pydatetime())
     sizing = PositionSizingConfig(base_position_usd=1000, min_position_usd=1, max_position_usd=10000,
                                   min_confidence_scale=0, volatility_adjustment=False)
     monkeypatch.setattr(PositionSizingConfig, 'load', staticmethod(lambda path=None: sizing))
@@ -599,7 +605,8 @@ def play_executor(tmp_path, monkeypatch, state: str, act_name: str) -> dict:
     world.attach(executor)
     try:
         extra = dict(max_hold_bars=act['max_hold_bars']) if 'max_hold_bars' in act else {}
-        executor._process_signal(make_work(strategy_name=STRATEGY, conid=TRADED['con_id'], quantity=4, **extra))
+        executor._process_signal(make_work(strategy_name=STRATEGY, conid=TRADED['con_id'], quantity=4, bar_ts=bar,
+                                           **extra))
         entry, = world.orders
         assert (entry['conId'], entry['action'], entry['quantity']) == (TRADED['con_id'], 'BUY', 4.0)
         entry_id = world.broker.sent[-1].order_id
@@ -616,7 +623,7 @@ def play_executor(tmp_path, monkeypatch, state: str, act_name: str) -> dict:
         for step in scenario['steps']:
             step(world)
         sent, cancelled = len(world.orders), len(world.broker.cancels)
-        answer = act['act'](world, executor, TS)
+        answer = act['act'](world, executor, bar)
         closing = executor.intents.all(strategy=STRATEGY, conid=TRADED['con_id'], kind='CLOSE')
         return dict(sent=rows(world.orders[sent:]), cancels=world.broker.cancels[cancelled:], answer=answer,
                     close_intents=[intent['status'] for intent in closing], working=world.working(),
