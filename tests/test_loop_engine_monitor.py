@@ -597,6 +597,174 @@ def test_a_quote_outage_reaches_the_model_as_monitoring_degraded(batch):
     assert result.inject and 'MONITORING DEGRADED' in result.inject[0] and 'BHP' in result.inject[0]
 
 
+# --------------------------------------------------------------------------- BUG-341: when the check is made
+
+BUG_341 = pytest.mark.xfail(strict=True, reason=(
+    'BUG-341: a cycle that is due restarts the monitor\'s clock and makes no position check (its prompt asks for no '
+    'quote of a tracked position either), and the only call of the check needs a whole monitor interval without a '
+    'cycle. With the intervals the loop ships with - a cycle every 120 s, a check every 180 s - no tracked position '
+    'is ever checked: a long that falls through its stop is never reported'))
+
+QUIET_AT_50 = {'data': [{'symbol': 'BHP', 'last': 50.10}]}          # inside the thresholds of the long from 50
+THROUGH_ITS_STOP = {'data': [{'symbol': 'BHP', 'last': 48.00}]}
+THE_LONG = ('BHP', 'LONG', 50.00, 350, -1.5, 2.0)
+
+
+def _started(batch, positions, **intervals):
+    """A loop that was just started, as `start_trading_loop(**intervals)` leaves it:
+    a cycle is due at once."""
+    loop = _Loop(batch, positions, running=False)
+    asyncio.run(loop.engine.start_trading_loop(**intervals))
+    return loop
+
+
+def _an_hour(loop, changes=()) -> tuple:
+    """One hour of the loop's clock, the hook called as the runtime calls it: after a
+    pass that injected something the model has its turn (a second here), after one
+    that injected nothing the hook has slept. ``changes`` are (seconds from the
+    start, the quote helper's answer from then on).
+
+    Returns the seconds from the start at which the tracked positions were asked a
+    quote for, and every message that was injected with its second."""
+    started, checks, said, changes = loop.clock.now, [], [], sorted(changes)
+    while (at := loop.clock.now - started) < 3600:
+        while changes and changes[0][0] <= at:
+            loop.quotes.batch = changes.pop(0)[1]
+        asked, slept = len(loop.quotes.asked), len(loop.slept)
+        result = loop.pass_()
+        checks += [at] * (len(loop.quotes.asked) - asked)
+        if result.inject:
+            said += [(at, message) for message in result.inject]
+            loop.clock.now += 1
+        else:
+            assert len(loop.slept) == slept + 1                       # nothing to say: the hook slept, once
+            loop.clock.now += max(loop.slept[-1], 0)
+    return checks, said
+
+
+@BUG_341
+@pytest.mark.parametrize('scan_interval,monitor_interval', [(120, 180), (900, 180), (120, 600), (120, 120), (300, 45)],
+                         ids=['the shipped intervals', 'a check every 180 s and a cycle every 15 minutes',
+                              'a cycle every 120 s and a check every 10 minutes', 'the two intervals the same',
+                              'a check every 45 s and a cycle every 5 minutes'])
+def test_in_an_hour_no_monitor_interval_passes_without_a_position_check(scan_interval, monitor_interval):
+    """Whatever the two intervals are - the monitor's the longer (as shipped), the
+    shorter, or the same - a tracked position is asked a quote for at least once in
+    every monitor interval of the hour: from the start to the first check, from each
+    check to the next, and from the last to the end. (A second is allowed for the
+    model's turn.) The cycles are the ones there were: one per scan interval, and
+    with nothing through a threshold they are all the model is told.
+
+    (Before the repair: with the shipped intervals 30 cycles and not one check; with
+    a cycle every 15 minutes no check for 360 s around every cycle.)"""
+    loop = _started(QUIET_AT_50, [THE_LONG], scan_interval_seconds=scan_interval,
+                    monitor_interval_seconds=monitor_interval)
+    checks, said = _an_hour(loop)
+    assert checks, 'no position check in an hour'
+    gaps = [later - earlier for earlier, later in zip([0, *checks], [*checks, 3600])]
+    assert max(gaps) <= monitor_interval + 1, (checks, gaps)
+    assert len(checks) >= 3600 // monitor_interval
+    assert len(said) == 3600 // scan_interval
+    assert all(message.startswith('[Trading Loop] Cycle ') for _, message in said)
+
+
+@BUG_341
+@pytest.mark.parametrize('falls_at', [7, 1207, 1260, 1319, 3000], ids=lambda second: f'{second} s after the start')
+def test_with_the_shipped_intervals_a_long_that_falls_through_its_stop_is_reported_within_one_monitor_interval(falls_at):
+    """The case the monitor is for. The loop runs with the intervals it ships with
+    and tracks a long from 50.00 with a stop 1.5% below. The price is 50.10 until
+    it falls to 48.00: the model is told STOP-LOSS, in a [Position Monitor] message,
+    no later than one monitor interval after the fall - and not before it.
+    (Before the repair: never.)"""
+    loop = _started(QUIET_AT_50, [THE_LONG])
+    config = loop.engine.TradingLoop.config
+    assert (config['scan_interval_seconds'], config['monitor_interval_seconds']) == (120, 180)
+    _, said = _an_hour(loop, changes=[(falls_at, THROUGH_ITS_STOP)])
+    told = [at for at, message in said if message.startswith('[Position Monitor]') and 'STOP-LOSS BHP' in message]
+    assert told and falls_at <= told[0] <= falls_at + 180, told
+    assert not [message for _, message in said if 'MONITORING DEGRADED' in message]
+
+
+@BUG_341
+def test_a_due_cycle_checks_the_tracked_positions_and_its_alerts_follow_the_cycles_prompt():
+    """A cycle that is due makes the position check itself, at its start: one batch
+    is asked, the cycle's prompt is injected first - the message it always was - and
+    the monitor's message after it, word for word the one a check between two cycles
+    injects. The cycle is counted, nothing is slept, and the monitor's clock
+    restarts because the check was made."""
+    positions = [THE_LONG, ('PLS', 'SHORT', 4.58, 3800)]
+    between_cycles = _hook(THROUGH_ITS_STOP, positions).inject
+    loop = _Loop(THROUGH_ITS_STOP, positions, last_cycle_time=0, last_monitor_time=_Clock().now - 60)
+    result = loop.pass_()
+    prompt, alerts = result.inject
+    assert prompt.startswith('[Trading Loop] Cycle 1 ') and '[Position Monitor]' not in prompt
+    assert [alerts] == between_cycles and alerts.startswith('[Position Monitor] 2 alert(s) detected:')
+    assert type(alerts) is loop.engine.User and result.continue_loop is True
+    assert loop.quotes.asked == [('batch', ['BHP', 'PLS'], '', '')] and loop.slept == []
+    assert loop.state['cycle'] == 1 and loop.state['last_monitor_time'] == loop.clock.now
+
+
+@BUG_341
+def test_a_due_cycle_with_nothing_through_a_threshold_is_its_prompt_alone_and_the_check_was_made():
+    loop = _Loop(QUIET_AT_50, [THE_LONG], last_cycle_time=0, last_monitor_time=_Clock().now - 60)
+    (prompt,) = loop.pass_().inject
+    assert prompt.startswith('[Trading Loop] Cycle 1 ')
+    assert len(loop.quotes.asked) == 1 and loop.state['last_monitor_time'] == loop.clock.now
+
+
+@BUG_341
+def test_a_cycle_that_made_no_check_leaves_the_monitors_clock_where_it_was():
+    """Only a check that was made restarts the monitor's clock. A cycle with nothing
+    tracked makes none and asks for no quote; a position that is tracked after it is
+    checked on the next pass of the hook - not a monitor interval after a cycle
+    that never looked at it."""
+    loop = _Loop(THROUGH_ITS_STOP, [], last_cycle_time=0)
+    last_check = loop.state['last_monitor_time'] = loop.clock.now - 500
+    (prompt,) = loop.pass_().inject
+    assert prompt.startswith('[Trading Loop] Cycle 1 ') and loop.quotes.asked == []
+    assert loop.state['last_monitor_time'] == last_check
+
+    asyncio.run(loop.engine.track_position(*THE_LONG))
+    loop.clock.now += 1
+    (message,) = loop.pass_().inject
+    assert message.startswith('[Position Monitor] 1 alert(s) detected:') and 'STOP-LOSS BHP' in message
+    assert loop.state['cycle'] == 1 and loop.state['last_monitor_time'] == loop.clock.now
+
+
+@BUG_341
+def test_a_check_that_raises_at_the_start_of_a_cycle_is_told_and_the_cycle_starts_all_the_same():
+    """The check is guarded at a cycle as it is between two: an exception out of it
+    does not leave the hook. The cycle's prompt is injected, and after it the one
+    alert that says no stop was looked at, and for which positions."""
+    loop = _Loop(QUIET_AT_50, [THE_LONG], last_cycle_time=0)
+
+    async def broken(cls):
+        raise RuntimeError('the watchlist changed size during iteration')
+
+    loop.engine.TradingLoop._check_tracked_positions = classmethod(broken)
+    prompt, alerts = loop.pass_().inject
+    assert prompt.startswith('[Trading Loop] Cycle 1 ')
+    assert alerts.startswith('[Position Monitor] 1 alert(s) detected:\n\nMONITORING DEGRADED: the position check failed '
+                             '(RuntimeError: the watchlist changed size during iteration)')
+    assert 'SKIPPED for BHP this cycle' in alerts
+    assert loop.state['cycle'] == 1 and loop.state['last_monitor_time'] == loop.clock.now
+
+
+@BUG_341
+def test_a_hook_cancelled_during_the_check_of_a_due_cycle_has_not_started_the_cycle():
+    """A cancellation is not an alert, at a cycle as between two: it leaves the hook.
+    The check is made BEFORE the cycle is counted, so the cycle the cancelled pass
+    would have started is still due - on the next pass it is cycle 1, with the
+    first preset, and nothing was skipped."""
+    loop = _Loop(asyncio.CancelledError(), [THE_LONG], last_cycle_time=0)
+    with pytest.raises(asyncio.CancelledError):
+        loop.pass_()
+    assert (loop.state['cycle'], loop.state['preset_index'], loop.state['last_cycle_time']) == (0, 0, 0)
+    loop.quotes.batch = QUIET_AT_50
+    (prompt,) = loop.pass_().inject
+    assert prompt.startswith('[Trading Loop] Cycle 1 ') and loop.state['cycle'] == 1
+
+
 # --------------------------------------------------------------------------- BUG-100: yesterday's close
 
 def _quote_as_the_cli_emits_it(**fields) -> dict:
