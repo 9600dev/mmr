@@ -429,16 +429,16 @@ def test_whatever_the_answer_closing_everything_sends_each_close_once(answer):
     assert result.returncode == (0 if ANSWERS[answer]().is_success() else 1)
 
 
-# Found while writing the tests above that draw the words of a failure: the CLI
-# prints the far side's words between console tags and does not escape them
-# (`print_status`, the report of a failed buy / sell; elsewhere - the gauntlet's
-# warnings - it does). What the liquidation loses by it is pinned in
-# tests/invariants/test_close_all_liquidation.py; here, a single order.
-NEW_WP_29_1 = pytest.mark.xfail(strict=True, reason=(
-    "NEW-WP-29-1: the CLI prints the far side's words between console tags without escaping them (print_status, "
-    "_print_trade_result), so words that contain a closing tag ('[/stop 1090]', a path in brackets) raise "
-    "MarkupError out of the command - a traceback where the reason should be - and words in [lower-case brackets] "
-    "are dropped from what the caller reads"))
+# Found while writing the tests above that draw the words of a failure
+# (NEW-WP-29-1, registered as BUG-141 and repaired; the tests below were strict
+# expected failures until then): the CLI printed the far side's words between
+# console tags and did not escape them (`print_status`, the report of a failed
+# buy / sell; elsewhere - the gauntlet's warnings - it did), so words that
+# contain a closing tag ('[/stop 1090]', a path in brackets) raised MarkupError
+# out of the command - a traceback where the reason should be - and words in
+# [lower-case brackets] were dropped from what the caller read. What the
+# liquidation lost by it is in tests/invariants/test_close_all_liquidation.py;
+# here, a single order.
 
 IN_BRACKETS = {
     'a closing tag: the stop that holds the shares': (
@@ -459,13 +459,75 @@ def test_a_refused_close_tells_its_caller_why_whatever_is_in_brackets_in_the_rea
     assert result.returncode == 1 and words in result.flat
 
 
-@NEW_WP_29_1
 @pytest.mark.parametrize('words', IN_BRACKETS.values(), ids=list(IN_BRACKETS))
 def test_a_refused_buy_tells_its_caller_why_whatever_is_in_brackets_in_the_reason(words):
     sdk, rpc = _sdk(lambda **order: SuccessFail.fail(error=words))
     result = run_mmr(['buy', 'BHP', '--limit', '41.5', '--quantity', '300'], sdk)
     assert len(rpc.made('place_order_simple')) == 1
     assert result.returncode == 1 and words in result.flat
+
+
+# The report of a direct order has more lines that carry the far side's words
+# than the reason of a refusal (BUG-141): the exception beside the error, the
+# working exits the order replaced - for an order that was placed and for the
+# reduction half of one whose opening half was refused - and the notes. Each
+# is printed as it was given, and the order was sent once.
+_REPLACED = 'cancelled working STP SELL 300 at 39.5 (order 1090) [/stop 1090]: exits may not exceed the position'
+
+
+def _a_trade():
+    return SimpleNamespace(order=SimpleNamespace(orderId=1091), orderStatus=SimpleNamespace(status='Submitted'), log=[])
+
+
+@pytest.mark.parametrize('words', IN_BRACKETS.values(), ids=list(IN_BRACKETS))
+def test_a_failed_buy_prints_the_exception_beside_the_reason_whatever_is_in_brackets_in_it(words):
+    sdk, rpc = _sdk(lambda **order: SuccessFail.fail(error='REJECTED: the order entry raised',
+                                                     exception=RuntimeError(words)))
+    result = run_mmr(['buy', 'BHP', '--limit', '41.5', '--quantity', '300'], sdk)
+    assert len(rpc.made('place_order_simple')) == 1
+    assert 'REJECTED: the order entry raised' in result.flat and words in result.flat and result.returncode == 1
+
+
+def test_a_sell_placed_beside_a_stop_says_which_exit_it_replaced_whatever_is_in_brackets_in_the_words():
+    def placed(**order):
+        answer = SuccessFail.success(obj=_a_trade())
+        answer.warnings = [_REPLACED]
+        return answer
+
+    sdk, rpc = _sdk(placed)
+    result = run_mmr(['sell', 'BHP', '--limit', '41.5', '--quantity', '300'], sdk)
+    assert len(rpc.made('place_order_simple')) == 1
+    assert f'replaced: {_REPLACED}' in result.flat and '1091' in result.flat and result.returncode == 0
+
+
+def test_the_reduction_half_of_a_crossing_sell_says_which_exit_it_replaced_whatever_is_in_brackets():
+    """SELL 300 against 100 held: the reduction was placed (and displaced the
+    stop), the opening remainder was refused. The command fails, and says which
+    order is working and which exit is gone."""
+    def partial(**order):
+        answer = SuccessFail.fail(error='PARTIAL: reduction of 100 submitted (order 1091); the opening remainder of '
+                                        '200 was refused: [reduce-only] require_proposal_approval')
+        answer.obj = {'reduction': {'status': 'SUBMITTED', 'order_ids': [1091], 'quantity': 100.0},
+                      'opening': {'status': 'REFUSED', 'quantity': 200.0}}
+        answer.warnings = [_REPLACED]
+        return answer
+
+    sdk, rpc = _sdk(partial)
+    result = run_mmr(['sell', 'BHP', '--limit', '41.5', '--quantity', '300'], sdk)
+    assert len(rpc.made('place_order_simple')) == 1
+    assert 'was refused: [reduce-only] require_proposal_approval' in result.flat
+    assert 'reduction order(s) working: [1091]' in result.flat and f'replaced: {_REPLACED}' in result.flat
+    assert result.returncode == 1
+
+
+def test_a_note_on_a_placed_order_is_printed_whatever_is_in_brackets_in_it():
+    answer = SuccessFail.success(obj=_a_trade())
+    answer.notes = ['IB holds a market order until the next open [/see market-hours]']
+    sdk, rpc = _sdk(lambda **order: SuccessFail.success(obj=_a_trade()))
+    sdk.buy = lambda *args, **kwargs: answer
+    result = run_mmr(['buy', 'BHP', '--market', '--quantity', '300'], sdk)
+    assert 'note: IB holds a market order until the next open [/see market-hours]' in result.flat
+    assert result.returncode == 0
 
 
 @pytest.mark.parametrize('words', IN_BRACKETS.values(), ids=list(IN_BRACKETS))

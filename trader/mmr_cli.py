@@ -3239,20 +3239,24 @@ def _print_trade_result(result, action: str, symbol: str):
                 'orderId': getattr(result.obj, 'orderId', getattr(getattr(result.obj, 'order', None), 'orderId', '')),
                 'status': status or '',
             })
+        # The lines below carry the server's words (and an exception's): they
+        # are printed as text. Read as markup, a "[/...]" in them ended the
+        # command in a traceback after the order had been sent, and a
+        # "[lower-case]" word was cut from the reason.
         for line in replaced:
-            console.print(f'[yellow]  replaced: {line}[/yellow]')
+            _print_words(f'  replaced: {line}', 'yellow')
         for line in notes:
-            console.print(f'[yellow]  note: {line}[/yellow]')
+            _print_words(f'  note: {line}', 'yellow')
     else:
         console.print(f'[red]{action} {symbol}: failed[/red]')
         if result.error:
-            console.print(f'[red]  {result.error}[/red]')
+            _print_words(f'  {result.error}', 'red')
         if result.exception:
-            console.print(f'[red]  {result.exception}[/red]')
+            _print_words(f'  {result.exception}', 'red')
         if outcome is not None:
             console.print(f'[yellow]  reduction order(s) working: {reduction_ids}[/yellow]')
             for line in replaced:
-                console.print(f'[yellow]  replaced: {line}[/yellow]')
+                _print_words(f'  replaced: {line}', 'yellow')
 
 
 def _handle_propose(mmr: MMR, args: argparse.Namespace):

@@ -898,10 +898,9 @@ def test_every_answer_of_the_table_is_read_without_json_too():
         f'given to no text-view test: {sorted(set(NOT_PLACED) - in_a_text_view)}')
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "NEW-WP-29-1 (registered as BUG-141), here for `options buy|sell`, which print through the same function: "
-    "without --json the server's words go to the console as markup - words in [lower-case brackets] are dropped "
-    "from what the operator reads and a '[/...]' ends the command in MarkupError"))
+# NEW-WP-29-1 (registered as BUG-141, repaired), here for `options buy|sell`, which print through the same
+# function: without --json the server's words went to the console as markup - words in [lower-case brackets]
+# were dropped from what the operator read and a '[/...]' ended the command in MarkupError.
 @pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
 @pytest.mark.parametrize('said_by_the_server', [
     'DEFERRED: SELL 7 of conId 777 not placed: all held are reserved by working reductions [stop 1090, trail 1091]',
