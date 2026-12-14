@@ -75,7 +75,7 @@ pip install -e ".[test]"
 ./start_mmr.sh               # Start services
 ```
 
-On first run, `start_mmr.sh` auto-launches the setup wizard to configure IB Gateway host/port, account numbers, Massive.com API key, and trading mode. Re-run anytime with `./start_mmr.sh --setup`. The wizard's trading-mode prompt accepts `paper` or `live` and nothing else: any other answer (`~` and `null` included) is asked again and nothing is written; when the input ends with the question open the wizard exits 1 with the file as it was. Settings are saved to `~/.config/mmr/trader.yaml`.
+On first run, `start_mmr.sh` auto-launches the setup wizard to configure IB Gateway host/port, account numbers, Massive.com API key, and trading mode. Re-run anytime with `./start_mmr.sh --setup`. The wizard's trading-mode prompt accepts `paper` or `live` and nothing else: any other answer (`~` and `null` included) is asked again and nothing is written; when the input ends with the question open the wizard exits 1 with the file as it was. On a first run started with `--paper` or `--live` the prompt offers that mode; if the mode the wizard wrote is not the one the launcher would start (its flag, or paper with none), nothing is started, the exit status is 1 and both modes are named with the command for each. A `trader.yaml` that states no `trading_mode`, read with no `TRADING_MODE` set, is paper. Settings are saved to `~/.config/mmr/trader.yaml`.
 
 ### Requirements
 
