@@ -50,6 +50,7 @@ import datetime as dt
 import hashlib
 import os
 import math
+import numbers
 import re
 import sys
 import time
@@ -57,6 +58,7 @@ import uuid
 import queue
 import threading
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from trader.common.logging_helper import setup_logging
@@ -108,6 +110,9 @@ RECONCILE_BACKOFF_SECONDS: tuple[float, ...] = (2.0, 5.0, 15.0, 60.0)
 # complete snapshot it is settled for reconciliation purposes and never read
 # again (its fills are already checkpointed; an operator can still list it).
 TERMINAL_SETTLE_SECONDS = 300.0
+# "Price the stop on the increment the instrument's catalogue row states":
+# AutoExecutor._protective_plan's default, as distinct from None (the cent grid).
+_CATALOGUE_TICK = object()
 # A server DEFERRED verdict names foreign working orders that reserve the
 # shares. The close stays pending and is retried on this schedule.
 DEFERRED_RETRY_SECONDS: tuple[float, ...] = (5.0, 10.0, 20.0, 40.0, 60.0)
@@ -4021,7 +4026,10 @@ class AutoExecutor:
                 rows = rows.to_dict('records')
             own = self._protective_rows(rows, strategy, conid)
             sdk = self._get_sdk()
-            plan = self._protective_plan(conid, pos, snapshot)
+            # Whether there is anything to cover, and how much: asked on every
+            # pass, of the cent grid, with no catalogue lookup. The instrument's
+            # own increment is read below, where a stop is about to be placed.
+            plan = self._protective_plan(conid, pos, snapshot, tick=None)
             if plan is None:
                 self._warn_cost_pending(strategy, conid, pos)
                 if not own:
@@ -4077,7 +4085,7 @@ class AutoExecutor:
                 rows = rows.to_dict('records')
             if self._protective_rows(rows, strategy, conid):
                 return  # a replacement appeared while cancellation was in flight
-            plan = self._protective_plan(conid, pos, snapshot)
+            plan = self._protective_plan(conid, pos, snapshot, tick=None)
             if plan is None:
                 self._warn_cost_pending(strategy, conid, pos)
                 self._warn_stop_unpriceable(strategy, conid, pos)
@@ -4088,6 +4096,18 @@ class AutoExecutor:
             # Resolve BEFORE claiming the intent: a failure here used to leave a
             # SUBMITTING intent with no order id, which nothing could resolve.
             ident = self._resolve_exact(conid)
+            # A stop is about to be placed: price it on the instrument's own
+            # increment where the catalogue states one coarser than a cent
+            # (the cent price is then one the exchange may not have, and IB
+            # rejects the stop). Read here and nowhere earlier, so a pass that
+            # places nothing costs no lookup; anything else keeps the cent plan.
+            tick = self._stop_increment(conid)
+            if tick is not None:
+                plan = self._protective_plan(conid, pos, snapshot, tick=tick)
+                if plan is None:
+                    self._warn_cost_pending(strategy, conid, pos)
+                    self._warn_stop_unpriceable(strategy, conid, pos, tick)
+                    return
             intent = self.intents.create(strategy, conid, 'PROTECTIVE',
                                         dict(bar_ts=timestamp_text(pos['entry_bar_ts']), quantity=plan.quantity,
                                              stop_price=plan.stop_price, ownership_epoch=pos['ownership_epoch'],
@@ -4121,8 +4141,9 @@ class AutoExecutor:
             self.intents.update(intent, status='WORKING', order_ids=[order_id])
             self.state.set_protective(strategy, conid, order_id)
             self._retry_cleared('protective', strategy, conid)
-            logging.info('auto-executor: protective stop placed for %s conId %s - SELL %s STP %s GTC (order %s)',
-                         strategy, conid, f'{plan.quantity:g}', f'{plan.stop_price:g}', order_id)
+            logging.info('auto-executor: protective stop placed for %s conId %s - SELL %s STP %s GTC (order %s)%s',
+                         strategy, conid, f'{plan.quantity:g}', f'{plan.stop_price:g}', order_id,
+                         '' if tick is None else f", priced on the instrument's minimum tick of {tick:g}")
         except Exception:
             logging.exception('auto-executor: protection repair deferred for %s conId %s', strategy, conid)
 
@@ -4138,7 +4159,37 @@ class AutoExecutor:
                 if not (item['status'] == 'WAITING' and item['payload'].get('deferred_at') is not None
                         and not item['payload'].get('order_ids') and not item['payload'].get('proposal_id'))]
 
-    def _protective_plan(self, conid, position, snapshot):
+    def _stop_increment(self, conid) -> Optional[float]:
+        """The price increment a stop of ``conid`` is priced on, when the
+        catalogue states one coarser than a cent; otherwise None (the cent grid).
+
+        The number is ``minTick`` of the instrument's catalogue row: the
+        SMALLEST increment of its price bands. Coarser than a cent, a cent
+        price can be one the exchange does not have (an index future in 0.25, a
+        Hong Kong stock in 0.1). A cent or finer is not used: the increment at
+        the stop's own price can be coarser than it (the ASX schedule), and a
+        cent is a multiple of every finer tick. No row, a value that is not a
+        finite number above 0.01, a lookup that fails: None, never an
+        exception - what a stop is priced on must not decide whether there is
+        one. Nothing is remembered: the row is read each time a stop is about
+        to be placed, so a row that appears or changes is seen at the next
+        placement.
+        """
+        try:
+            definitions = self._get_sdk().resolve(int(conid), sec_type='')
+            stated = getattr(definitions[0], 'minTick', None) if definitions else None
+            if isinstance(stated, bool) or not isinstance(stated, (numbers.Real, Decimal)):
+                return None
+            tick = float(stated)
+        except Exception:
+            return None
+        return tick if math.isfinite(tick) and tick > 0.01 else None
+
+    def _protective_plan(self, conid, position, snapshot, tick: Any = _CATALOGUE_TICK):
+        """The stop for ``position``, or None. ``tick`` is the price increment
+        it is priced on (None: the cent grid); left out, it is the one the
+        instrument's catalogue row states (``_stop_increment``), read only
+        once there is a position to plan for."""
         sdk = self._get_sdk()
         if callable(getattr(sdk, 'execution_snapshot', None)):
             if not snapshot.get('positions_complete', False) or snapshot.get('positions') is None:
@@ -4154,8 +4205,9 @@ class AutoExecutor:
         mine = frame[frame['conId'] == conid]
         if mine.empty:
             return None
+        increment: Optional[float] = self._stop_increment(conid) if tick is _CATALOGUE_TICK else tick
         return protective_stop_plan(position['quantity'], mine.iloc[0]['position'],
-                                    position.get('avg_cost'), self.protective_stop_pct)
+                                    position.get('avg_cost'), self.protective_stop_pct, increment)
 
     def _warn_cost_pending(self, strategy, conid, position):
         if position.get('cost_evaluable', False):
@@ -4170,7 +4222,7 @@ class AutoExecutor:
             strategy, conid, position.get('ownership_epoch'),
             position.get('cost_unavailable_reason', 'owned fill cost is unknown'))
 
-    def _warn_stop_unpriceable(self, strategy, conid, position):
+    def _warn_stop_unpriceable(self, strategy, conid, position, tick=None):
         """Say, once per holding, that its disaster stop cannot be priced.
 
         ``protective_stop_plan`` answers None for every reason a stop must not
@@ -4187,6 +4239,10 @@ class AutoExecutor:
         the broker's. A None is then the price and nothing else, so a None
         that came from the position read stays as quiet as it was.
 
+        ``tick`` is the price increment the stop was to be priced on, when
+        that is not the cent (``_stop_increment``): the plan is asked on that
+        grid, and the line says that no multiple of the increment fits.
+
         A report and nothing more: no order, cancellation, intent or holding
         is touched, and every pass still retries.
         """
@@ -4194,7 +4250,15 @@ class AutoExecutor:
             return  # the owned cost is what is missing; _warn_cost_pending has said so
         pct = self.protective_stop_pct
         quantity = position['quantity']
-        if protective_stop_plan(quantity, quantity, position.get('avg_cost'), pct) is not None:
+        if protective_stop_plan(quantity, quantity, position.get('avg_cost'), pct, tick) is not None:
+            return
+        if tick is not None:
+            self._warn_once(
+                ('unpriceable', strategy, conid, position.get('ownership_epoch'), pct, tick), logging.warning,
+                'auto-executor: NO protective stop can be placed for %s conId %s: no multiple of the '
+                "instrument's minimum tick %s lies strictly between 0 and the entry cost %s at a stop distance "
+                'of %s%% (MMR_PROTECTIVE_STOP_PCT); the holding has no broker-side disaster stop',
+                strategy, conid, f'{tick:g}', position.get('avg_cost'), pct)
             return
         self._warn_once(
             ('unpriceable', strategy, conid, position.get('ownership_epoch'), pct), logging.warning,
