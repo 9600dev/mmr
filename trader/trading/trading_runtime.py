@@ -28,7 +28,7 @@ from trader.data.market_data import SecurityDataStream
 from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.base_amount import NO_RATE, local_amount
-from trader.trading.config_findings import held_findings, refusal_text
+from trader.trading.config_findings import TIER_REFUSAL, held_findings, refusal_text, usable_threshold
 from trader.trading.exit_class import reduces_exposure
 from trader.trading.gate_valuation import (
     aggregate_exposure, direct_opening_valuation, exposure_readable, opening_needs_live_price,
@@ -741,7 +741,17 @@ class Trader():
             # the active threshold and flag the operational footgun where the
             # position sizer's own cap could size an auto-executor trade ABOVE
             # the threshold (which would then be refused for lack of a key).
-            if self.approver_required_above_usd > 0:
+            # Only for a threshold that IS one. A value that is no amount is a
+            # configuration finding (said at ERROR when this Trader was built,
+            # every opening refused): comparing it here raised for text, which
+            # ended the start and took the service's exits with it.
+            _tier_threshold = usable_threshold(self.approver_required_above_usd)
+            if _tier_threshold is None:
+                logging.error(
+                    "approver notional tier: 'approver_required_above_usd' is not an amount (%r); no opening "
+                    'is sent until trader_service is restarted on a usable value (exits are served)',
+                    self.approver_required_above_usd)
+            elif _tier_threshold > 0:
                 logging.info(
                     'approver notional tier ACTIVE: opens above $%.2f require an '
                     'approver key (key source: %s; exits always exempt)',
@@ -2683,9 +2693,29 @@ class Trader():
         the live market) — a proposer cannot forge it downward with a lowball
         limit.
         """
-        threshold = getattr(self, 'approver_required_above_usd', 0.0) or 0.0
-        if threshold <= 0:
+        # A threshold that is no amount - NaN, an infinity, text, a boolean - is
+        # not "off" and is not a threshold either (owner decision 15: 0 is the
+        # only off): `notional > nan` is False for every order, so no key was
+        # ever asked (BUG-28), and text ended the comparison with an exception.
+        # Such a value refuses every opening below, after the exit exemption.
+        held = getattr(self, 'approver_required_above_usd', 0.0)
+        threshold = usable_threshold(held)
+        if threshold is not None and threshold == 0:
             return None  # feature OFF
+        if (threshold is None and isinstance(held, (int, float)) and not isinstance(held, bool)
+                and math.isfinite(held) and held < 0):
+            # A NEGATIVE number is still read as off AT THIS POINT, as it
+            # always was. The decision says it should refuse like the values
+            # above; tests/test_tier_wiring.py::
+            # test_a_threshold_of_zero_or_less_is_the_tier_switched_off[-1.0]
+            # requires this reading and the unit that built the decision was
+            # not given that test to revise - handed back to the owner
+            # ("decision needed: 15, the negative threshold at the tier"). A
+            # service STARTED with a negative threshold, from the file or the
+            # environment, holds a configuration finding for it and sends no
+            # opening at all (opening_config_error); this branch is reached
+            # with one only on a Trader whose attribute was set afterwards.
+            return None
         # Exit-class orders are NEVER gated, using the same server-side
         # classifier the rest of the system trusts. The reason to keep asking
         # `order_reduces_exposure` here rather than recomputing an opening
@@ -2707,6 +2737,11 @@ class Trader():
         # decompose upstream — so this is defence in depth for the remainder.
         if not force_open and self.order_reduces_exposure(contract, action, quantity):
             return None
+        if threshold is None:
+            # After the exit exemption, and with or without a key: a close
+            # never needs the tier, and no key answers a threshold nobody can
+            # compare a notional with.
+            return TIER_REFUSAL
         notional, evaluable = await self._tier_notional(
             contract, action, quantity, order_type, limit_price)
         if not evaluable:

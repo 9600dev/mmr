@@ -385,6 +385,68 @@ class TestFromTheFileToTheTrader:
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
+# The approver tier (rule 5)
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+def _tier(threshold, held=0, key='', configured='', force_open=False, action='BUY'):
+    """``Trader.enforce_approver_tier`` on a Trader holding ``threshold``, with ``held`` shares
+    of the instrument and an order worth 1,010 (10 at 101)."""
+    trader = object.__new__(Trader)
+    trader.approver_required_above_usd = threshold
+    trader.approver_key = configured
+    trader.order_reduces_exposure = lambda contract, act, quantity: (held > 0 and act == 'SELL') or (held < 0 and act == 'BUY')
+
+    async def notional(*_arguments):
+        return 1010.0, True
+    trader._tier_notional = notional
+    return asyncio.run(trader.enforce_approver_tier(_stock(), action, 10, 'MARKET', None, key, force_open=force_open))
+
+
+class TestTheApproverTier:
+    @pytest.mark.parametrize('threshold', [0, 0.0, -0.0])
+    def test_zero_switches_it_off(self, threshold):
+        assert _tier(threshold) is None and _tier(threshold, force_open=True) is None
+
+    @pytest.mark.parametrize('threshold, asks', [(100, True), (100.5, True), (1009.99, True), (1010, False), (5000, False)])
+    def test_a_usable_threshold_above_zero_works_as_before(self, threshold, asks):
+        refused = _tier(threshold)
+        assert (refused is not None and 'approver key is required' in refused) if asks else refused is None
+        assert _tier(threshold, key='K', configured='K') is None
+
+    @pytest.mark.parametrize('threshold', [NAN, INF, -INF, True, False, '5000', '0', '', '5,000', None, [5000]],
+                             ids=lambda value: repr(value))
+    def test_a_value_that_is_no_amount_refuses_every_opening_with_or_without_a_key(self, threshold):
+        assert _tier(threshold) == TIER_REFUSAL
+        assert _tier(threshold, key='K', configured='K') == TIER_REFUSAL
+        assert _tier(threshold, held=500, action='SELL', force_open=True) == TIER_REFUSAL    # the opening half of a flip
+
+    @pytest.mark.parametrize('threshold', [NAN, INF, -INF, True, False, '5000', '', None, 100, -5000])
+    @pytest.mark.parametrize('held, action', [(500, 'SELL'), (-500, 'BUY')])
+    def test_an_exit_is_never_asked_whatever_the_threshold_is(self, threshold, held, action):
+        """The exit exemption stands BEFORE the refusal of a value that is no amount: a close
+        never needs the tier."""
+        assert _tier(threshold, held=held, action=action) is None
+
+    def test_a_negative_threshold_at_this_point_is_still_read_as_off(self):
+        """NOT the owner's decision ("0 is the only off"): today's reading, kept at this one
+        point because tests/test_tier_wiring.py::test_a_threshold_of_zero_or_less_is_the_tier_
+        switched_off[-1.0] requires it and was not given to this unit to revise - handed back
+        ('decision needed: 15, the negative threshold at the tier'). A service STARTED with a
+        negative threshold sends no opening all the same: the value is a finding."""
+        assert _tier(-1.0) is None and _tier(-5000) is None
+        assert held_findings(False, -1.0) == (Finding(NOT_AN_AMOUNT, TIER),)
+
+    def test_a_text_threshold_no_longer_ends_the_start(self, site):
+        """``Trader.connect()`` compared it with 0 and raised; the tier's start-up diagnostics
+        now run only for a threshold that is one. (The start itself, to a service that serves
+        exits: tests/test_exits_with_a_trader_yaml_that_is_not_understood.py, state TEXT.)"""
+        source = inspect.getsource(Trader.connect)
+        assert 'if self.approver_required_above_usd > 0' not in source
+        assert '_tier_threshold = usable_threshold(self.approver_required_above_usd)' in source
+        assert start(site({TIER: 'five thousand'})).opening_config_error() is not None
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
 # The placement chokepoint: a non-exit token is refused, an exit token is never asked
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 

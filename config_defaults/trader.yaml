@@ -55,6 +55,11 @@ gateway_lost_after_s: 600
 # forge the valuation downward with a lowball marketable limit. It fails CLOSED
 # when the notional can't be valued (no usable price).
 # 0 (default) => feature OFF, byte-identical to prior behaviour.
+# 0 is the ONLY way to say off. A value that is not an amount - negative, .nan,
+# .inf, text ('5,000'), true / false - is not "off" and not a threshold: the
+# file is then not understood, and trader_service STARTS, says so at ERROR and
+# sends no OPENING order (exits are always served) until it is restarted on a
+# usable value.
 # Exit-class orders (any order_reduces_exposure order — closes AND an oversized
 # "flip" that crosses zero) are EXEMPT and never gated (roadmap principle 2 —
 # a reduction is never blocked by an approval requirement). A flip's net-new
