@@ -2333,6 +2333,9 @@ _ROLE_OPERATOR_ONLY = ('operator-only (an order that can open exposure, a resize
 _ROLE_NO_ROW = ('the role allow-list has no row for it, and a command or sub-action the gate does '
                 'not know is not permitted')
 
+# Answered by main() and _dispatch before the gate is asked: they do nothing.
+_ROLE_UNGATED_COMMANDS = frozenset({'help', 'h', '?', 'exit', 'quit', 'q', None})
+
 
 def role_verdict(role: str, capability: Optional[str]) -> Optional[str]:
     """Why ``role`` is refused a command of ``capability``, or None (allowed).
@@ -2526,10 +2529,12 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
         build_parser().print_help()
         return True
 
-    # MMR_ROLE capability gate (defense-in-depth). This single insertion covers
-    # both non-interactive main() and the REPL — both route through dispatch().
-    # On denial we emit a role-named refusal and return True WITHOUT invoking
-    # any handler, so the denied capability is never exercised.
+    # MMR_ROLE capability gate (defense-in-depth). This insertion covers the
+    # REPL and every in-process caller of dispatch(); non-interactive main()
+    # asks the same gate once more, earlier - before a DB-backed command can
+    # be handed to the container. On denial we emit a role-named refusal and
+    # return True WITHOUT invoking any handler, so the denied capability is
+    # never exercised.
     _role_refusal = _role_allows(cmd, args)
     if _role_refusal:
         _print_role_refusal(_role_refusal, _json_mode)
@@ -15908,9 +15913,22 @@ def _maybe_proxy_to_container(cmd: Optional[str]) -> None:
     if sys.stdin.isatty() and sys.stdout.isatty():
         # With a pty, Ctrl-C / hangup reach the in-container process directly.
         os.execvp(docker, [docker, 'exec', '-i', '-t', '-u', 'trader', '-w', '/home/trader/mmr',
-                           name, 'mmr', *sys.argv[1:]])
+                           *_forwarded_role_args(), name, 'mmr', *sys.argv[1:]])
         return                          # unreachable unless execvp is stubbed
     sys.exit(_run_proxied(docker, name, sys.argv[1:]))
+
+
+def _forwarded_role_args() -> List[str]:
+    """``docker exec`` options that hand this shell's role to the proxied command.
+
+    ``['-e', 'MMR_ROLE']`` - the NAME only, so docker copies the value from this
+    process's environment and no role is ever written into an argv - when the
+    variable is set, else nothing (an operator's argv is unchanged). The
+    in-container CLI then judges the command as the same role this one did;
+    without it that CLI has no role and runs everything as operator. Nothing
+    else travels: never ``MMR_APPROVER_KEY``.
+    """
+    return ['-e', 'MMR_ROLE'] if 'MMR_ROLE' in os.environ else []
 
 
 def _run_proxied(docker: str, name: str, argv: List[str]) -> int:
@@ -15929,7 +15947,9 @@ def _run_proxied(docker: str, name: str, argv: List[str]) -> int:
     pidfile = f'/tmp/mmr-proxy-{uuid.uuid4().hex[:12]}.pid'
     base = [docker, 'exec', '-u', 'trader', '-w', '/home/trader/mmr', name]
     inner = ['sh', '-c', f'echo $$ > {pidfile}; exec mmr "$@"', 'mmr', *argv]
-    proc = subprocess.Popen([docker, 'exec', '-i', *base[2:], *inner])
+    # Only the command itself carries the role (see _forwarded_role_args); the
+    # signal relay and the pidfile cleanup below run no mmr.
+    proc = subprocess.Popen([docker, 'exec', '-i', *base[2:-1], *_forwarded_role_args(), name, *inner])
 
     def _relay(sig: int) -> None:
         try:
@@ -15984,6 +16004,17 @@ def main():
         args = parser.parse_args(sys.argv[1:])
 
         cmd = getattr(args, 'command', None)
+        # The role gate, BEFORE the container proxy: on a Docker host a
+        # DB-backed command is re-run in the container, and until 2026-12-14
+        # that happened before any gate was asked - `MMR_ROLE=proposer mmr
+        # approve 3` approved, as operator (BUG-74). A refused command prints
+        # the refusal dispatch() prints and nothing runs, here or there.
+        # `help` / `exit` carry no capability and are not asked about.
+        if cmd not in _ROLE_UNGATED_COMMANDS:
+            refusal = _role_allows(cmd, args)
+            if refusal:
+                _print_role_refusal(refusal, bool(getattr(args, 'json', False)))
+                sys.exit(_exit_code or 1)
         _maybe_proxy_to_container(cmd)
         is_local = cmd in _LOCAL_ONLY_COMMANDS
         if cmd in ('strategies', 'strat'):

@@ -5,11 +5,18 @@ approver cannot propose, an unknown role can do nothing. WHICH commands each rol
 is refused is another file's subject (tests/test_role_gate.py; the full matrix is
 G01). This file is about whether the refusal is ever reached.
 
-On a Docker install it is not, for the commands that matter. ``main()`` hands every
+On a Docker install it was not, for the commands that matter. ``main()`` handed every
 DB-backed command to the container (``docker exec ... mmr <argv>``) BEFORE dispatch,
-where the gate lives, and the docker argv forwards no environment - so the
-in-container CLI has no ``MMR_ROLE`` and runs as operator. ``MMR_ROLE=proposer mmr
-approve 3`` approves.
+where the gate lives, and the docker argv forwarded no environment - so the
+in-container CLI had no ``MMR_ROLE`` and ran as operator. ``MMR_ROLE=proposer mmr
+approve 3`` approved (BUG-74).
+
+By the owner's decision 13 (2026-12-13: "roles are an allow-list checked before the
+container proxy and forwarded") both repairs are in place: ``main()`` asks the gate
+after the parse and before the proxy - a refused command prints its refusal on the
+host and starts no docker process - and both docker command lines carry ``-e
+MMR_ROLE``, the NAME only, when the shell has a role, so the container's own gate
+judges an allowed command as the same role. The approver key is never forwarded.
 
 Everything goes through the real ``cli.main()``. The host is the one
 tests/test_cli_container_proxy.py builds (a trader.yaml that names a DuckDB file,
@@ -58,11 +65,6 @@ PROXIED_TODAY = frozenset({
     'backtest', 'bt', 'backtests', 'bts', 'bt-sweep', 'sweep', 'walk-forward',
     'portfolio-diff', 'pdiff', 'portfolio-risk', 'prisk',
 })
-
-BUG_74 = pytest.mark.xfail(strict=True, reason=(
-    'BUG-74: on a Docker host a DB-backed command is re-executed in the container, with no '
-    'environment, before the role gate is asked - it runs as operator whatever MMR_ROLE says'))
-
 
 def _refused(role: str) -> list:
     """The rows the REAL gate refuses ``role`` - asked of the gate, so that this
@@ -228,9 +230,8 @@ def _installs():
     for role, row in REFUSED:
         label = f'{role}: {row.label}'
         yield pytest.param(role, row, False, False, id=f'{label} [host db]')
-        marks = [BUG_74] if row.command in PROXIED_TODAY else []
-        yield pytest.param(role, row, True, False, id=f'{label} [docker, pipe]', marks=marks)
-        yield pytest.param(role, row, True, True, id=f'{label} [docker, terminal]', marks=marks)
+        yield pytest.param(role, row, True, False, id=f'{label} [docker, pipe]')
+        yield pytest.param(role, row, True, True, id=f'{label} [docker, terminal]')
 
 
 @pytest.mark.parametrize('role,row,docker_install,terminal', list(_installs()))
@@ -287,7 +288,6 @@ def test_help_and_exit_carry_no_capability(host, role, row):
 
 # --------------------------------------------------------------------------- BUG-74 by name
 
-@BUG_74
 @pytest.mark.parametrize('role,argv', [
     ('proposer', ['approve', '3']),
     ('proposer', ['approve', '--all']),
@@ -342,7 +342,6 @@ def _asked_before(function, gate: str, *later: str) -> bool:
     return gate in names and all(names.index(gate) < names.index(name) for name in later if name in names)
 
 
-@BUG_74
 def test_the_gate_stands_before_the_proxy_or_the_role_travels_with_the_command():
     """The static shadow of the property above (which is the behaviour, and the one
     to trust): either the gate is asked before anything is handed to docker, or
@@ -353,6 +352,113 @@ def test_the_gate_stands_before_the_proxy_or_the_role_travels_with_the_command()
     sources = [inspect.getsource(function) for function in (cli._maybe_proxy_to_container, cli._run_proxied)]
     role_travels = all(("'-e'" in source and 'MMR_' in source) or 'MMR_ROLE' in source for source in sources)
     assert gate_first or role_travels
+
+
+# --------------------------------------------------------------------------- decision 13: both repairs, each by itself
+
+@pytest.mark.parametrize('role,argv', [
+    ('proposer', ['approve', '3']),
+    ('proposer', ['approve', '--all']),
+    ('proposer', ['strategies', 'enable', 'orb_googl']),
+    ('proposer', ['strat', 'disable', 'orb_googl']),
+    ('proposer', ['strategies', 'deploy', 'orb_googl']),
+    ('proposer', ['session', 'set', 'risk', 'aggressive']),
+    ('approver', ['propose', 'BHP', 'BUY', '--limit', '41.5', '--quantity', '300']),
+    ('approver', ['strategies', 'reload']),
+    ('approver', ['strategies', 'adopt', 'orb_googl', '208813719', '--attest']),
+    ('intern', ['proposals']),
+    ('intern', ['data', 'summary']),
+], ids=lambda value: ' '.join(value) if isinstance(value, list) else value)
+@pytest.mark.parametrize('terminal', [False, True], ids=['pipe', 'terminal'])
+def test_a_refused_db_backed_command_starts_no_docker_process(host, role, argv, terminal):
+    """The gate is asked BEFORE the proxy: a command the role is refused is answered
+    on the host - the refusal dispatch prints, exit status 1 - and docker is not
+    even asked whether the container runs. (Forwarding the role alone would hand
+    the command over and leave the refusal to the container's CLI.)"""
+    host.marker.write_text('marker')
+    result = host.run(argv, role=role, tty=terminal)
+    assert host.execs == [] and host.docker_calls == []
+    assert host.handlers == [] and host.sdk.calls == []              # not even a connection to the service
+    assert 'Refused by role policy' in result.text and role in result.text
+    assert result.returncode == 1
+
+
+def test_a_refused_db_backed_command_in_json_mode_is_one_document(host):
+    import json
+    host.marker.write_text('marker')
+    result = host.run(['--json', 'approve', '3'], role='proposer')
+    document = json.loads(result.stdout)
+    assert document['success'] is False and document['error'] is True and document['role'] == 'proposer'
+    assert 'approve capability is absent from the proposer role' in document['message']
+    assert result.returncode == 1 and host.execs == [] and host.docker_calls == []
+
+
+_PIPE_SCRIPT = re.compile(r'echo \$\$ > /tmp/mmr-proxy-[0-9a-f]{12}\.pid; exec mmr "\$@"')
+
+
+def _todays_argv(exec_argv: list, argv: list, terminal: bool) -> bool:
+    """The docker command line as it was before the role travelled, byte for byte
+    (the pipe's pid file has a random name)."""
+    if terminal:
+        return exec_argv == [DOCKER, 'exec', '-i', '-t', '-u', 'trader', '-w', '/home/trader/mmr',
+                             CONTAINER, 'mmr', *argv]
+    head, script, tail = exec_argv[:10], exec_argv[10], exec_argv[11:]
+    return (head == [DOCKER, 'exec', '-i', '-u', 'trader', '-w', '/home/trader/mmr', CONTAINER, 'sh', '-c']
+            and _PIPE_SCRIPT.fullmatch(script) is not None and tail == ['mmr', *argv])
+
+
+@pytest.mark.parametrize('argv', [
+    ['approve', '3'], ['proposals'], ['strategies', 'enable', 'orb_googl'], ['--json', 'session'],
+], ids=lambda argv: ' '.join(argv))
+@pytest.mark.parametrize('terminal', [False, True], ids=['pipe', 'terminal'])
+def test_with_no_role_set_the_docker_argv_is_todays(host, argv, terminal):
+    host.marker.write_text('marker')
+    host.run(argv, tty=terminal)
+    (exec_argv, client_role), = host.execs
+    assert client_role is None
+    assert _todays_argv(exec_argv, argv, terminal), exec_argv
+
+
+@pytest.mark.parametrize('role,argv', [
+    ('proposer', ['proposals']), ('proposer', ['propose', 'BHP', 'BUY', '--market', '--quantity', '300']),
+    ('proposer', ['reject', '3', '--reason', 'changed thesis']), ('proposer', ['strategies', 'pnl']),
+    ('approver', ['approve', '3']), ('approver', ['proposals', 'expire']), ('approver', ['session']),
+    (' Proposer\n', ['proposals']), ('operator', ['approve', '3']),
+], ids=lambda value: ' '.join(value) if isinstance(value, list) else repr(value))
+@pytest.mark.parametrize('terminal', [False, True], ids=['pipe', 'terminal'])
+def test_an_allowed_command_takes_the_role_into_the_container_by_name(host, role, argv, terminal):
+    """A command the role IS allowed goes to the container with `-e MMR_ROLE` and no
+    value: docker copies the variable from this process, so the CLI in there judges
+    the same role (what it would refuse there - nothing the host allowed - it
+    refuses), and no role is written into a command line. Everything else about the
+    argv is today's."""
+    host.marker.write_text('marker')
+    host.run(argv, role=role, tty=terminal)
+    (exec_argv, client_role), = host.execs
+    assert client_role == role                                         # the docker client has the shell's role
+    options = exec_argv[2:exec_argv.index(CONTAINER)]
+    assert options[-2:] == ['-e', 'MMR_ROLE']                          # after exec's own options, the NAME only
+    assert not any('MMR_ROLE=' in part for part in exec_argv)
+    assert [part for part in exec_argv if 'MMR_' in part] == ['MMR_ROLE']
+    assert _role_in_container(exec_argv, client_role) == role.strip().lower()
+    without = exec_argv[:exec_argv.index(CONTAINER) - 2] + exec_argv[exec_argv.index(CONTAINER):]
+    assert _todays_argv(without, argv, terminal), exec_argv
+    # the proxy's own housekeeping (docker ps, the pid file's removal) runs no mmr and carries nothing
+    assert host.docker_calls and not any('-e' in call or 'MMR_ROLE' in ' '.join(call) for call in host.docker_calls)
+
+
+@pytest.mark.parametrize('role', [None, 'approver'], ids=['no role', 'approver'])
+@pytest.mark.parametrize('terminal', [False, True], ids=['pipe', 'terminal'])
+def test_the_approver_key_is_not_forwarded_by_name_either(host, role, terminal):
+    """Only the role travels. The key is delivered out of band (`--approver-key`, or
+    a services-only file): neither its value nor its NAME is in any docker argv, so
+    a key in the host shell's environment does not reach the container through the
+    proxy."""
+    host.marker.write_text('marker')
+    host.run(['approve', '3'], role=role, tty=terminal, MMR_APPROVER_KEY='s3cr3t-out-of-band')
+    assert host.execs
+    for argv in [exec_argv for exec_argv, _ in host.execs] + host.docker_calls:
+        assert not any('s3cr3t-out-of-band' in part or 'MMR_APPROVER_KEY' in part for part in argv), argv
 
 
 # --------------------------------------------------------------------------- what the proxy does today
