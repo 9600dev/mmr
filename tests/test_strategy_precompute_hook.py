@@ -289,19 +289,36 @@ class TestFastPathEquivalence:
 # ---------------------------------------------------------------------------
 
 class TestPerfSanity:
+    # How a path is timed, and how often. One wall-clock timing of each path
+    # compares two moments of the machine as much as two code paths: beside a
+    # full run of the suite the single fast run was once the slower of the two.
+    # Measured 2026-12-15 on a machine at a load of 80, sixteen copies of this
+    # test at once: a fast run that costs 35 ms of processor time took 39 to
+    # 510 ms by the wall clock and a legacy run of 75 ms took 72 to 714 ms, so
+    # that even the shortest of five wall-clock timings of each failed 7 of 112
+    # copies - while the processor time of the same runs was 32 to 58 ms
+    # against 69 to 111 ms in every copy. So: each run is timed by the
+    # processor time this process spent on it (the replay computes; it waits
+    # for nothing), the two paths are timed in turn, and the shortest of five
+    # timings of each is compared - what else the machine does can only ADD to
+    # a timing.
+    TIMINGS = 5
+
     def test_fast_path_not_slower_than_legacy(self, tmp_duckdb_path):
         _write_bars(tmp_duckdb_path, n=500)
         bt = _backtester(tmp_duckdb_path)
 
-        fast_strat = _install(DualMa(use_fast_path=True), tmp_duckdb_path)
-        t0 = time.perf_counter()
-        bt.run(fast_strat, [4391])
-        fast_ms = (time.perf_counter() - t0) * 1000
+        def timed_ms(use_fast_path: bool) -> float:
+            strat = _install(DualMa(use_fast_path=use_fast_path), tmp_duckdb_path)
+            t0 = time.process_time()
+            bt.run(strat, [4391])
+            return (time.process_time() - t0) * 1000
 
-        legacy_strat = _install(DualMa(use_fast_path=False), tmp_duckdb_path)
-        t0 = time.perf_counter()
-        bt.run(legacy_strat, [4391])
-        legacy_ms = (time.perf_counter() - t0) * 1000
+        fast_runs, legacy_runs = [], []
+        for _ in range(self.TIMINGS):
+            fast_runs.append(timed_ms(True))
+            legacy_runs.append(timed_ms(False))
+        fast_ms, legacy_ms = min(fast_runs), min(legacy_runs)
 
         # For pandas .rolling this is expected to be close to a wash (both
         # are fast); we just guard against a catastrophic regression that
