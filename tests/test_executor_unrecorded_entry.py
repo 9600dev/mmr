@@ -30,15 +30,19 @@ WHAT IT MUST NOT DO, each held by a test below:
   decision log's own store (a ``duckdb.IOException`` - for a file another process holds,
   raised only after the store's 55-110 s of retries), the line is said and the store is
   NOT written to. The executor has ONE worker thread: a second wait there is a wait in
-  front of every exit queued behind the BUY.
+  front of every exit queued behind the BUY. For the same reason a BUY that the intent
+  journal dropped (``sqlite3.OperationalError`` - a held journal, after its 5 s) does not
+  have the journal read again: nothing is said for it, as before the change.
 
 Everything here goes through the real SDK (propose / approve), the proposal store, the
 request handlers and the coordinated Trader over a fake broker transport
 (``native_submit_owner`` of tests/test_auto_executor.py).
 """
 import asyncio
+import contextlib
 import datetime as dt
 import logging
+import sqlite3
 import threading
 from decimal import Decimal
 
@@ -484,6 +488,100 @@ def test_control_an_exit_queued_behind_a_buy_the_failing_store_dropped_waits_no_
         ctx, monkeypatch, lambda first_use: _the_store_fails(ctx, monkeypatch, first_use=first_use)[0])
 
     assert spent == ['auto-executor'] * STORE_USES_BEFORE_THE_EXIT_BEFORE_THE_CHANGE
+    assert ctx.manager._emergency_exits[key]['reason'] == 'SELL signal (local state unavailable)'
+    assert ctx.manager._emergency_exits[key]['attempted'] is True
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'MKT')]           # the exit is at the broker
+    assert len(ctx.rpc_calls) == 1                          # and no add is: the BUY of the holding only
+    assert _all_rows(ctx) == [('BUY', 'open')]
+
+
+# The same for the intent journal (SQLite, a 5 s busy timeout), counted on the tree before
+# the change (54fec27c), where both tests below pass as they stand: a BUY asks a held
+# journal once, and the worker has asked it JOURNAL_USES_BEFORE_THE_EXIT_BEFORE_THE_CHANGE
+# times when the exit queued behind a dropped add is attempted.
+JOURNAL_USES_OF_A_BUY_BEFORE_THE_CHANGE = 1
+JOURNAL_USES_BEFORE_THE_EXIT_BEFORE_THE_CHANGE = 3
+
+
+@contextlib.contextmanager
+def _the_journal_is_held(ctx, monkeypatch, first_use=None):
+    """The intent journal's file is write-locked by another connection, as by another
+    process: every transaction the executor asks for raises SQLite's own 'database is
+    locked' - on a service after the journal's 5 s busy timeout, here at once (the timeout
+    is set to 0 and the waits are counted). Yields the uses, one thread name per
+    transaction asked for; ``first_use`` is called inside the worker thread's first."""
+    journal = ctx.manager.intents.journal
+    journal._connection.execute('PRAGMA busy_timeout=0')
+    holder = sqlite3.connect(journal.path)
+    holder.execute('BEGIN IMMEDIATE')
+    uses = []
+    transaction = journal.transaction
+
+    def counted():
+        uses.append(threading.current_thread().name)
+        if first_use is not None and uses.count('auto-executor') == 1 and uses[-1] == 'auto-executor':
+            first_use()
+        return transaction()
+
+    monkeypatch.setattr(journal, 'transaction', counted)
+    try:
+        yield uses
+    finally:
+        holder.rollback()
+        holder.close()
+        journal._connection.execute('PRAGMA busy_timeout=5000')
+
+
+def test_a_buy_a_held_intent_journal_dropped_does_not_ask_the_journal_again(native_submit_owner, monkeypatch, caplog):
+    """Whether the entry's record exists cannot be told without the journal, and the journal
+    has just refused: nothing is said, nothing is written, the same exception is raised -
+    and the journal's 5 s are not waited a second time in front of the exits."""
+    ctx = native_submit_owner
+    with _the_journal_is_held(ctx, monkeypatch) as uses:
+        with caplog.at_level(logging.INFO), pytest.raises(sqlite3.OperationalError, match='database is locked'):
+            ctx.manager._process_signal(ctx.work())
+
+    assert len(uses) == JOURNAL_USES_OF_A_BUY_BEFORE_THE_CHANGE
+    assert _rows(ctx) == [] and _lines(caplog) == []
+    _nothing_was_sent_or_recorded(ctx)
+
+
+def test_a_journal_error_that_is_not_its_file_failing_still_leaves_its_row(native_submit_owner, monkeypatch, caplog):
+    """Only the journal's file failing (OperationalError) ends it before the read: any other
+    SQLite error - the journal's own refusal of a nested transaction is a ProgrammingError
+    and costs no wait - is an exception like the rest, and the entry gets its row."""
+    ctx = native_submit_owner
+    error = sqlite3.ProgrammingError('journal transactions do not nest; nothing was begun')
+
+    def refused(strategy, conid):
+        raise error
+
+    monkeypatch.setattr(ctx.manager.state, 'open_position', refused)
+    with caplog.at_level(logging.INFO), pytest.raises(sqlite3.ProgrammingError) as raised:
+        ctx.manager._process_signal(ctx.work())
+
+    assert raised.value is error
+    (action, decision, reason), = _rows(ctx)
+    assert (action, decision) == ('BUY', 'refused') and 'ProgrammingError' in reason
+    line, = _lines(caplog)
+    assert reason in line
+
+
+def test_control_an_exit_queued_behind_a_buy_the_held_journal_dropped_waits_no_longer_than_before(
+        native_submit_owner, monkeypatch):
+    """The intent journal is held by another process while an add is in the handler and the
+    strategy's SELL is queued behind it. The exit reaches the broker by the journal-
+    independent route - after as many journal waits on the worker thread as before the
+    change, not one more."""
+    ctx = native_submit_owner
+    key = (ctx.owner, ctx.contract.conId)
+
+    with contextlib.ExitStack() as held:
+        spent = _uses_before_the_exit_queued_behind_a_dropped_add(
+            ctx, monkeypatch,
+            lambda first_use: held.enter_context(_the_journal_is_held(ctx, monkeypatch, first_use)))
+
+    assert spent == ['auto-executor'] * JOURNAL_USES_BEFORE_THE_EXIT_BEFORE_THE_CHANGE
     assert ctx.manager._emergency_exits[key]['reason'] == 'SELL signal (local state unavailable)'
     assert ctx.manager._emergency_exits[key]['attempted'] is True
     assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'MKT')]           # the exit is at the broker

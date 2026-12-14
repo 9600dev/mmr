@@ -53,6 +53,7 @@ import os
 import math
 import numbers
 import re
+import sqlite3
 import sys
 import time
 import uuid
@@ -2221,10 +2222,14 @@ class AutoExecutor:
         execute_atomic's 55-110 s of retries), the line is said and the row
         is not attempted: it could not be written, and trying would wait that
         budget a second time on the one worker thread, in front of every exit
-        queued behind this BUY.
+        queued behind this BUY. When it is the intent journal's (a SQLite
+        OperationalError - a held journal, after its 5 s), the journal is not
+        read again for the same reason, and without it nothing can be said.
         """
         try:
             if work.action != Action.BUY:
+                return
+            if isinstance(exc, sqlite3.OperationalError):
                 return
             bar = timestamp_text(work.bar_ts)
             if any(intent['payload'].get('bar_ts') == bar for intent in self.intents.all(
