@@ -2,9 +2,9 @@
 
 ``TraderServiceApi.place_order_simple`` ends with a bounded wait:
 
-    await asyncio.wait_for(task.wait(), timeout=self._placement_deadline_s())     # 23 s
+    await asyncio.wait_for(task.wait(), timeout=self._placement_deadline_s())     # 27 s
 
-and answers ``UNKNOWN: order placement did not confirm within 23s; the order MAY
+and answers ``UNKNOWN: order placement did not confirm within 27s; the order MAY
 have been placed`` when it expires, so that a caller hears from the server before
 its own 30 s RPC timeout. The existing test of that arm
 (``tests/test_reservation_rpc_deadline.py``) replaces the Trader with a mock that
@@ -23,7 +23,7 @@ five seconds, pinned in ``tests/test_placement_await_budget.py``): the figure
 stands for the SUM a placement can lose over its sidecar calls - the claim, the
 reservations read, the order-id reservation, the row read back, the final write -
 each waiting out its own five seconds. They run on a virtual clock
-(``tests/order_lock_harness.py``), so the REAL 23 s deadline is the one tested and
+(``tests/order_lock_harness.py``), so the REAL deadline (27 s) is the one tested and
 a 60 s stall costs no time.
 
 Plain tests: a placement that ends inside the deadline is answered with its own
@@ -41,9 +41,11 @@ still sends a stale open has not fixed the stale open, and one that answers in
 time by dropping a queued exit has broken the exit.
 """
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 import reactivex as rx
+from ib_async import Order, OrderStatus, Trade
 
 from order_lock_harness import (LONG, SHORT, UNHELD, Quotes, book_trader, close_trader, named, placements_over,
                                 run_on_virtual_clock, use_virtual_monotonic)
@@ -55,8 +57,15 @@ BOOK = {LONG: 100, SHORT: -40, UNHELD: 0}
 DEADLINE = TraderServiceApi._placement_deadline_s()
 
 
-def test_the_deadline_under_test_is_the_documented_twenty_three_seconds():
-    assert DEADLINE == TradeExecutioner.placement_deadline_s() == 23.0
+def test_the_deadline_under_test_is_the_sum_of_the_documented_waits():
+    """8 s for a cancel, 8 s for the receipt, 5 s for the submission audit, 4 s
+    for the all-clients open-order re-read an exit makes before it is deferred
+    or cut down behind an order this client did not place (owner decision 12),
+    and 2 s of slack: 27 s, still under the SDK's 30 s."""
+    assert DEADLINE == TradeExecutioner.placement_deadline_s() == (
+        TradeExecutioner.CANCEL_WAIT_TIMEOUT_S + TradeExecutioner.RECEIPT_TIMEOUT_S
+        + TradeExecutioner.AUDIT_TIMEOUT_S + TradeExecutioner.OPEN_ORDER_REREAD_TIMEOUT_S + 2.0) == 27.0
+    assert TradeExecutioner.OPEN_ORDER_REREAD_TIMEOUT_S == 4.0
 
 
 # --------------------------------------------------------------------------- the stalls
@@ -89,12 +98,40 @@ def _sidecar_held(trader, loop, seconds):
     journal.claim = held
 
 
-def _every_wait_just_inside_its_bound(trader, loop, monkeypatch, inside=7.9):
+OWN_CLIENT, OTHER_CLIENT = 7, 9
+
+
+def _every_wait_just_inside_its_bound(trader, loop, monkeypatch, inside=7.9, reread=3.9):
     """Two working stops of the operator's own on the long, each cancel
     confirmed ``inside`` seconds after it was asked for (the wait is 8 s PER
     order), and a broker receipt that arrives ``inside`` seconds after the
-    hand-off (the receipt wait is 8 s)."""
+    hand-off (the receipt wait is 8 s).
+
+    Beside them a working SELL 10 that ANOTHER API client placed for another
+    owner, listed by every all-clients open-order answer. A close of the
+    whole long does not fit behind it, so every client's open orders are
+    read again before anything is cancelled (owner decision 12) - and IB
+    answers that read ``reread`` seconds after it is asked (it is given 4 s).
+    The order is still listed: the close goes out for the 90 it leaves."""
     use_virtual_monotonic(monkeypatch, loop, executioner_module)
+    trader.trading_runtime_ib_client_id = OWN_CLIENT
+    for trade in trader.placed:
+        trade.order.clientId = OWN_CLIENT
+    theirs = Trade(LONG, Order(orderId=41, clientId=OTHER_CLIENT, permId=9041, action='SELL', totalQuantity=10,
+                               orderType='LMT', lmtPrice=20.0, account=trader.ib_account, orderRef='orb_theirs'),
+                   OrderStatus(orderId=41, status='Submitted', filled=0, remaining=10))
+    trader.client.ib.openTrades = lambda: [theirs]
+    trader.client.ib.isConnected = lambda: True
+    trader.client.ib.runtimeState = lambda: SimpleNamespace(
+        counters=SimpleNamespace(requestsAbandoned=0, requestsWithdrawn=0))
+    trader.rereads = []
+
+    async def every_clients_open_orders():
+        trader.rereads.append(loop.time())
+        await asyncio.sleep(reread)
+        return [theirs]
+
+    trader.client.ib.reqAllOpenOrdersAsync = every_clients_open_orders
 
     def slow_cancel(order):
         def confirm():
@@ -160,10 +197,11 @@ def test_a_placement_that_ends_inside_the_deadline_is_answered_with_its_own_resu
 
 def test_the_documented_waits_each_inside_its_bound_add_up_to_more_than_the_deadline(monkeypatch):
     """What `placement_deadline_s()` is derived from, measured below the RPC
-    handler, on the Trader itself: 8 s for a cancel is 8 s PER own order. Two
-    stops confirming at 7.9 s each and a receipt at 7.9 s keep the order lock
-    23.7 s with every wait inside its own bound - so the deadline is not the
-    upper bound of a placement its docstring says it is."""
+    handler, on the Trader itself: 8 s for a cancel is 8 s PER own order. An
+    all-clients re-read answered at 3.9 s, two stops confirming at 7.9 s each
+    and a receipt at 7.9 s keep the order lock 27.6 s with every wait inside
+    its own bound - so the deadline is not the upper bound of a placement its
+    docstring says it is."""
     async def main(loop):
         trader = book_trader(BOOK)
         try:
@@ -171,8 +209,11 @@ def test_the_documented_waits_each_inside_its_bound_add_up_to_more_than_the_dead
             _every_wait_just_inside_its_bound(trader, loop, monkeypatch)
             result = await named('close', trader.place_expressive_order(LONG, 'SELL', 100, {'order_type': 'MARKET'}))
             assert result.is_success(), result.error
+            assert len(trader.rereads) == 1, 'one all-clients re-read, before anything was cancelled'
+            assert trader.sent[-1][:3] == ('SELL', 90.0, LONG.conId), 'the close, around the 10 held elsewhere'
             held = trader.lock.held_for('close')
-            assert 3 * 7.9 - 1e-6 <= held <= 3 * 7.95 + 1e-6      # the cancel wait is polled every 0.05 s
+            # the cancel wait is polled every 0.05 s
+            assert 3.9 + 3 * 7.9 - 1e-6 <= held <= 3.9 + 3 * 7.95 + 1e-6
             assert held > DEADLINE
         finally:
             close_trader(trader)
@@ -211,7 +252,7 @@ def test_an_exit_that_queued_for_a_minute_is_still_placed(contract, action, quan
     The statement is about the ORDER, not about the reply. Today the reply is
     the placement's own, at 60 s. With a deadline that fires (BUG-67 below for
     the direct path, decision 20 for the other two) the caller is answered
-    UNKNOWN 23 s into this queue - and that answer is true only if the exit
+    UNKNOWN 27 s into this queue - and that answer is true only if the exit
     then goes out. So: the exit is at the broker in the end, and nothing told
     its caller that it was refused. A deadline that gives up ON the exit -
     cancels it while it queues - fails here.
@@ -240,7 +281,7 @@ def test_an_exit_that_queued_for_a_minute_is_still_placed(contract, action, quan
 
 # --------------------------------------------------------------------------- BUG-67: the direct path
 
-_BUG_67 = ('BUG-67: the 23 s placement deadline never fires - the handler awaits the whole placement '
+_BUG_67 = ('BUG-67: the 27 s placement deadline never fires - the handler awaits the whole placement '
            'before it starts its bounded wait (trader_service_api.py:229-252), so a stalled placement is '
            'answered when it ends, or by the client\'s own 30 s transport timeout')
 
@@ -274,7 +315,7 @@ def test_a_placement_waiting_for_a_held_sidecar_is_answered_unknown_within_the_d
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason=_BUG_67 + '. Here no single wait exceeds its bound: 7.9 + 7.9 + 7.9 = 23.7 s')
+                   reason=_BUG_67 + '. Here no single wait exceeds its bound: 3.9 + 7.9 + 7.9 + 7.9 = 27.6 s')
 def test_a_placement_whose_waits_each_end_inside_their_bound_is_still_answered_within_the_deadline(monkeypatch):
     async def main(loop):
         trader = book_trader(BOOK)

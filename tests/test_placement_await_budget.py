@@ -47,7 +47,7 @@ from pathlib import Path
 
 import pytest
 import reactivex as rx
-from ib_async import OrderStatus, Trade
+from ib_async import Order, OrderStatus, Trade
 
 from order_lock_harness import (CALLS, FOREIGN, LONG, SHORT, UNHELD, book_trader, close_trader, named,
                                 run_on_virtual_clock, use_virtual_monotonic)
@@ -184,6 +184,10 @@ SNAPSHOT_S = 17.0        # IBAIORx.get_snapshot: 15 s for a first tick, then 2 s
 CENSUS = [
     # ---- timers of this path
     ('TradeExecutioner._coordinate_reduction', 'asyncio.sleep(0.05)', 1, 8.0, HERE),     # polls for 8 s PER own order
+    # the all-clients open-order re-read an exit makes before it is deferred or cut down behind an
+    # order this client did not place (owner decision 12, D37): one per pass, and only in such a pass
+    ('TradeExecutioner._reread_other_clients_orders',
+     'asyncio.wait_for(reread, timeout=self.OPEN_ORDER_REREAD_TIMEOUT_S)', 1, 4.0, HERE),
     ('TradeExecutioner.subscribe_place_order_direct',
      'asyncio.wait_for(observable.pipe, timeout=self.RECEIPT_TIMEOUT_S)', 1, 8.0, HERE),
     ('Trader._place_expressive_order', 'asyncio.wait_for(event.wait, timeout=8.0)', 1, 8.0, HERE),
@@ -646,6 +650,40 @@ def test_a_cancel_that_is_never_confirmed_is_unknown_after_exactly_eight_seconds
             assert not result.is_success()
             assert 'UNKNOWN: competing reduction cancellation not confirmed' in result.error
             assert [t.order.orderType for t in trader.placed] == ['STP'], 'the close must not be sent beside the stop'
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('place', [_direct, _approve_path], ids=['direct path', 'approve path'])
+def test_an_all_clients_reread_that_is_never_answered_holds_the_lock_exactly_four_seconds(place):
+    """An exit that does not fit behind an order this client did not place
+    reads every client's open orders again before it is deferred (owner
+    decision 12). IB never answers: the read is given up after its four
+    seconds, the exit is judged on the view there was - DEFERRED, as it
+    always was - and its answer says that the re-read did not complete."""
+    async def main(loop):
+        trader = book_trader(BOOK)
+        try:
+            trader.trading_runtime_ib_client_id = 7
+            theirs = Trade(LONG, Order(orderId=41, clientId=9, permId=9041, action='SELL', totalQuantity=100,
+                                       orderType='LMT', lmtPrice=20.0, account=trader.ib_account,
+                                       orderRef='orb_theirs'),
+                           OrderStatus(orderId=41, status='Submitted', filled=0, remaining=100))
+            trader.client.ib.openTrades = lambda: [theirs]
+            asked = []
+
+            async def never_answered():
+                asked.append(loop.time())
+                await asyncio.Event().wait()
+
+            trader.client.ib.reqAllOpenOrdersAsync = never_answered
+            result = await named('close', place(trader, LONG, 'SELL', 100))
+            assert trader.lock.held_for('close') == TradeExecutioner.OPEN_ORDER_REREAD_TIMEOUT_S == 4.0
+            assert not result.is_success() and 'DEFERRED' in result.error
+            assert 'the open-order re-read did not complete; orders that have ended may still be counted' in result.error
+            assert len(asked) == 1 and trader.sent == [] and not trader.client.ib.cancelOrder.called
         finally:
             close_trader(trader)
 

@@ -181,6 +181,9 @@ async def control_a_later_read_that_fails_changes_nothing(d):
 
 
 async def control_an_answer_on_a_socket_that_is_not_connected_changes_nothing(d):
+    """The link is still reported gone when the exit is asked for: the read
+    the exit makes itself before it is deferred (the rest of D37, rule 3) is
+    answered on the same socket and records nothing either."""
     theirs = d.gateway.other_order(AAA, 'SELL', 100, order_id=THEIRS, owner='orb_theirs')
     await _all_clients_read(d)
     d.gateway.ends_elsewhere(theirs)
@@ -188,10 +191,10 @@ async def control_an_answer_on_a_socket_that_is_not_connected_changes_nothing(d)
     d.ib.isConnected = lambda: False            # the answer arrives as the link goes
     try:
         await _all_clients_read(d)
+        before = len(d.gateway.placed)
+        return _outcome(d, await d.exit(AAA, 100, 'global'), before)
     finally:
         d.ib.isConnected = connected
-    before = len(d.gateway.placed)
-    return _outcome(d, await d.exit(AAA, 100, 'global'), before)
 
 
 async def _an_open_order_read_is_given_up(d):

@@ -76,7 +76,7 @@ import pytest
 from ib_async.order import OrderState
 
 from test_coordination_wire_identity import (  # noqa: F401  (``desk`` is a fixture)
-    AAA, BBB, OTHER_CLIENT, OWN, REQ_COMPLETED_ORDERS, TWS, _decode, _require, desk)
+    AAA, BBB, OTHER_CLIENT, OWN, REQ_ALL_OPEN_ORDERS, REQ_COMPLETED_ORDERS, TWS, _decode, _require, desk)
 
 THEIRS, OURS = 55, 12        # order numbers: client 9's order, and this client's stop from an earlier session
 
@@ -178,9 +178,16 @@ async def test_today_a_close_is_sent_in_the_pass_that_learns_the_other_clients_o
       lists the order, which its owner cancelled after our connect-time read.
       Nothing is poked into ib_async on this route.
 
-    TODAY the close is sent, in full, in that same pass: one SELL 100 MKT.
-    (It follows a cancel written for #55, and client 9's order is recorded as
-    the protection the close displaced. Neither is stated here.)
+    The close is sent, in full, in that same pass: one SELL 100 MKT.
+
+    Until the second half of D37 (owner decision 12) it followed a cancel
+    written for #55, with client 9's order recorded as the protection the
+    close displaced. Now the close does not fit behind an order this client
+    did not place, so every client's open orders are read again BEFORE
+    anything is cancelled; the news arrives during that read (or is that
+    read's answer), the pass starts again with nothing competing, and the
+    close goes out with no cancel written for anybody's order. (What is
+    done about an order of another client that is still working is D38's.)
 
     The withdrawn fix answered at once, before the news could arrive:
     'DEFERRED: SELL 100 not placed: all 100 held are reserved by working
@@ -228,6 +235,9 @@ async def test_today_a_close_is_sent_in_the_pass_that_learns_the_other_clients_o
         f'{result.error}')
     assert _written(d, before) == [('SELL', 100, 'MKT')]
     assert d.gateway.working_at_the_broker(AAA, 'SELL') == 100
+    # ... after one all-clients read and no cancel (D37, rule 3: the read comes before any cancel).
+    assert d.gateway.cancels == [] and d.gateway.requests.count(REQ_ALL_OPEN_ORDERS) == 2, (
+        d.gateway.cancels, d.gateway.requests)
     # ... and it was sent for the reason this case is about, not for another.
     _require(trade.orderStatus.status == 'Cancelled'
              and (how != _REPLAYED or REQ_COMPLETED_ORDERS in d.gateway.requests),

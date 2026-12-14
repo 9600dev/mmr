@@ -320,7 +320,14 @@ async def test_a_late_answer_to_an_own_orders_read_does_not_end_another_clients_
     assert not result.is_success() and 'DEFERRED' in str(result.error), result.error
     assert d.gateway.placed == [] and d.gateway.cancels == []
     assert d.gateway.working_at_the_broker(AAA, 'SELL') == 100
-    assert REQ_ALL_OPEN_ORDERS not in d.gateway.requests[requests:]     # and no read was added to the exit
+    # The exit would be deferred behind an order this client did not place, so
+    # it makes its ONE all-clients re-read (the rest of D37, rule 3) - and on
+    # this connection that answer is not an all-clients answer either: it
+    # records nothing, the view stays, and the reply says the re-read did not
+    # complete (rule 5).
+    assert d.gateway.requests[requests:].count(REQ_ALL_OPEN_ORDERS) == 1
+    assert d.trader._all_clients_view is view and d.trader.ended_elsewhere(trade) is False
+    assert 'the open-order re-read did not complete; orders that have ended may still be counted' in str(result.error)
 
 
 # --------------------------------------------------------------------------- two clauses nothing held

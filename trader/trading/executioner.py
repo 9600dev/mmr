@@ -22,6 +22,7 @@ from trader.objects import Action, Basket, ContractOrderPair, ExecutorCondition
 from trader.trading.approved_order import ApprovedOrder, ExitReason, mint_approved_order
 from trader.trading.gate_decision import ORDER_HISTORY_UNREADABLE
 from trader.trading.gate_evidence import record_refusal
+from trader.trading.order_identity import placed_by
 from trader.trading.order_math import order_notional, whole_shares_for_notional
 from trader.trading.order_structure import rejection_for_order
 from trader.trading.order_reference import order_owner, split_order_reference
@@ -524,6 +525,15 @@ _RESERVATION_TOOLING_HINT = (
     'on the current connection)')
 
 
+#: What the answer for an exit says when the all-clients open-order re-read
+#: made before it was deferred or cut down did not complete (owner decision
+#: 12: "If the re-read fails, today's view is used and the reply says so").
+#: It makes no statement about the outcome, so it carries none of the words a
+#: reply is filed by (UNKNOWN, DEFERRED, PARTIAL, 'unknown', 'timeout', 'timed
+#: out', 'connection', 'reject', 'refus', 'risk gate', 'margin', 'leverage').
+OPEN_ORDER_REREAD_NOTE = 'the open-order re-read did not complete; orders that have ended may still be counted'
+
+
 def _working_reduction_quantity(trade: Trade) -> float:
     # ib_async 3: an order's quantity is Decimal | None, and an OrderStatus
     # holds None for filled / remaining until TWS reports a status (2.x: 0.0).
@@ -550,11 +560,15 @@ class TradeExecutioner():
     CANCEL_WAIT_TIMEOUT_S = 8.0   # own competing reduction confirmed terminal
     RECEIPT_TIMEOUT_S = 8.0       # broker submission receipt
     AUDIT_TIMEOUT_S = 5.0         # durable ORDER_SUBMITTED before the send
+    # The all-clients open-order re-read an exit makes before it is deferred or
+    # cut down behind an order this client did not place (owner decision 12).
+    OPEN_ORDER_REREAD_TIMEOUT_S = 4.0
 
     @classmethod
     def placement_deadline_s(cls) -> float:
         """Upper bound for one placement through the chokepoint, plus slack."""
-        return cls.CANCEL_WAIT_TIMEOUT_S + cls.RECEIPT_TIMEOUT_S + cls.AUDIT_TIMEOUT_S + 2.0
+        return (cls.CANCEL_WAIT_TIMEOUT_S + cls.RECEIPT_TIMEOUT_S + cls.AUDIT_TIMEOUT_S
+                + cls.OPEN_ORDER_REREAD_TIMEOUT_S + 2.0)
 
     def __init__(
         self,
@@ -708,37 +722,31 @@ class TradeExecutioner():
         # a trader that cannot say (a stand-in, an older one) counts every
         # order, as before.
         ended_elsewhere = getattr(self.trader, 'ended_elsewhere', None)
+        own_client_id = getattr(self.trader, 'trading_runtime_ib_client_id', None)
 
         def counted(trade) -> bool:
             return not (callable(ended_elsewhere) and ended_elsewhere(trade) is True)
 
-        try:
-            unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
-            working = [t for t in self.trader.working_trades(contract)
-                       if t.order.action == order.action and t.order.orderId != order.orderId and counted(t)]
-        except WorkingOrdersUnreadableError as ex:
+        def placed_elsewhere(trade) -> bool:
+            # The orders ``ended_elsewhere`` can judge. A client id of this
+            # trader that cannot be read tells nothing apart: every order is
+            # then treated as it always was, and no re-read is made for it.
+            return (isinstance(own_client_id, int) and not isinstance(own_client_id, bool)
+                    and not placed_by(getattr(trade.order, 'clientId', None), trade.order.orderId, own_client_id))
+
+        # The first read of a pass. Written once; made again when the pass
+        # starts again after a re-read (below).
+        competing = lambda: [t for t in self.trader.working_trades(contract)  # noqa: E731
+                             if t.order.action == order.action and t.order.orderId != order.orderId and counted(t)]
+
+        def unreadable(ex) -> RuntimeError:
             # Nothing has been sent, so this is a clean deferral, not an
             # UNKNOWN: the broker's working set is what decides whether this
             # close would be a second executable reduction of the same shares.
-            raise RuntimeError(
+            return RuntimeError(
                 f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: '
-                f'{str(ex).removeprefix("UNKNOWN: ")}; retry once the broker order book is readable') from ex
-        if not working and not unobserved:
-            return
-        # Shares held ONLY because the record of their automatic release could
-        # not be written (see _held_for_want_of_a_record). 0 everywhere else,
-        # and then nothing below differs from what it was.
-        unrecorded = self._held_for_want_of_a_record()
-        # Never more than the evaluation itself counted (claims that share one
-        # physical order are counted once there).
-        held_back = min(sum(item['quantity'] for item in unrecorded), unobserved)
-        held = self.trader._signed_position(int(contract.conId or 0))
-        if held is None or not math.isfinite(held):
-            if unrecorded and not working and unobserved - held_back <= 0:
-                # With those shares released this order went out without the
-                # position being read. It cannot be shown to fit beside them.
-                raise RuntimeError(self._waits_whole(order, unrecorded, 'the position cannot be read'))
-            raise RuntimeError('UNKNOWN: cannot coordinate reductions without broker inventory')
+                f'{str(ex).removeprefix("UNKNOWN: ")}; retry once the broker order book is readable')
+
         def capacity(trades):
             # Blocking OCA alternatives reserve their maximum, not their sum.
             # Type 3 lacks overfill protection and must remain additive.
@@ -751,14 +759,82 @@ class TradeExecutioner():
                  trade.order.ocaType if trade.order.ocaGroup else 0)
                 for trade in trades])
 
-        reserved = capacity(working) + unobserved
-        if order.ocaGroup and order.ocaType in (1, 2):
-            matching = [t for t in working if t.order.ocaGroup == order.ocaGroup
-                        and t.order.ocaType == order.ocaType]
-            if matching:
-                reserved -= min(num(order.totalQuantity), capacity(matching))
-        if reserved + num(order.totalQuantity) <= abs(held):
+        # What a reading (below) found beside the position: the shares held
+        # ONLY because the record of their automatic release could not be
+        # written (see _held_for_want_of_a_record; none everywhere else, and
+        # then nothing below differs from what it was), how many of them the
+        # evaluation counted, and what the order has to fit beside. They
+        # belong to the reading: a pass that starts again reads them again.
+        unrecorded: list = []
+        held_back = 0.0
+        reserved = 0.0
+
+        def position_it_does_not_fit(working, unobserved) -> Optional[float]:
+            """The signed position when the order does NOT fit beside what is
+            working and unconfirmed on this reading; None when nothing
+            competes or it fits - the order then goes out as requested."""
+            nonlocal unrecorded, held_back, reserved
+            if not working and not unobserved:
+                return None
+            unrecorded = self._held_for_want_of_a_record()
+            # Never more than the evaluation itself counted (claims that share
+            # one physical order are counted once there).
+            held_back = min(sum(item['quantity'] for item in unrecorded), unobserved)
+            held = self.trader._signed_position(int(contract.conId or 0))
+            if held is None or not math.isfinite(held):
+                if unrecorded and not working and unobserved - held_back <= 0:
+                    # With those shares released this order went out without the
+                    # position being read. It cannot be shown to fit beside them.
+                    raise RuntimeError(self._waits_whole(order, unrecorded, 'the position cannot be read'))
+                raise RuntimeError('UNKNOWN: cannot coordinate reductions without broker inventory')
+            reserved = capacity(working) + unobserved
+            if order.ocaGroup and order.ocaType in (1, 2):
+                matching = [t for t in working if t.order.ocaGroup == order.ocaGroup
+                            and t.order.ocaType == order.ocaType]
+                if matching:
+                    reserved -= min(num(order.totalQuantity), capacity(matching))
+            if reserved + num(order.totalQuantity) <= abs(held):
+                return None
+            return held
+
+        try:
+            unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
+            working = competing()
+        except WorkingOrdersUnreadableError as ex:
+            raise unreadable(ex) from ex
+        held = position_it_does_not_fit(working, unobserved)
+        if held is None:
             return
+        # The exit does not fit. Before it is deferred or cut down behind an
+        # order this client did not place - and before anything is cancelled -
+        # every client's open orders are read once more (owner decision 12:
+        # "after a fresh re-read of every client's open orders ... so an order
+        # that has ended stops holding shares"). IB sends this client no
+        # status for such an order; a later all-clients answer that no longer
+        # lists it is the only evidence that it ended. No read is made in any
+        # other pass: nothing placed elsewhere competes, or the exit fits.
+        #
+        # When the answer changes what competes, the pass starts again from
+        # its first read, once. When it changes nothing, the pass goes on
+        # from the reading it had: asking again could only answer the same.
+        # A read that fails or does not complete in its bound changes nothing
+        # either - the pass goes on with the view it had, and the answer says
+        # so ("If the re-read fails, today's view is used and the reply says
+        # so").
+        reread_note = ''
+        if any(placed_elsewhere(trade) for trade in working):
+            if await self._reread_other_clients_orders():
+                try:
+                    if [id(trade) for trade in competing()] != [id(trade) for trade in working]:
+                        unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
+                        working = competing()
+                        held = position_it_does_not_fit(working, unobserved)
+                except WorkingOrdersUnreadableError as ex:
+                    raise unreadable(ex) from ex
+                if held is None:
+                    return
+            else:
+                reread_note = f'; {OPEN_ORDER_REREAD_NOTE}'
         # Only the caller's own working reductions may be displaced, whatever
         # the exit reason. Cancelling another owner's order (typically a
         # strategy's disaster stop under a manual close) and then refusing
@@ -800,8 +876,8 @@ class TradeExecutioner():
                     f"are reserved by this owner's own working order(s) [{named}], which IB has not "
                     f'acknowledged yet ({unobserved:g} by unconfirmed earlier sends: these orders, counted until '
                     "IB's first status for them); nothing has to be released for them - repeat the request "
-                    'once IB has acknowledged them (`mmr reservations` lists them while they wait)')
-            competing = ', '.join(
+                    f'once IB has acknowledged them (`mmr reservations` lists them while they wait){reread_note}')
+            competing_orders = ', '.join(
                 f'{t.order.orderId} (owner {split_order_reference(t.order.orderRef)[0] or "operator"})'
                 for t in foreign)
             claims = f' and {unobserved:g} by unconfirmed earlier sends' if unobserved else ''
@@ -812,8 +888,8 @@ class TradeExecutioner():
                 claims += self._unobserved_reservation_hint()
             raise RuntimeError(
                 f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: all {abs(held):g} held '
-                f'are reserved by working reductions owned elsewhere [{competing}]{claims}; '
-                'that owner must retire them (or cancel them explicitly) before this close')
+                f'are reserved by working reductions owned elsewhere [{competing_orders}]{claims}; '
+                f'that owner must retire them (or cancel them explicitly) before this close{reread_note}')
         for trade in own:
             self.trader.client.ib.cancelOrder(trade.order)
             deadline = time.monotonic() + getattr(self, '_cancel_wait_timeout', self.CANCEL_WAIT_TIMEOUT_S)
@@ -875,8 +951,8 @@ class TradeExecutioner():
             # two numbers and no order - as its only trace (BUG-206).
             cut = self._record_cut(contract, order, requested, available, held, remaining, holding, unobserved)
             logging.warning(
-                'reduction %s %g clamped to %g: %g reserved by other working reductions or unconfirmed sends%s',
-                order.action, requested, available, remaining, f': {cut["line"]}' if cut else '')
+                'reduction %s %g clamped to %g: %g reserved by other working reductions or unconfirmed sends%s%s',
+                order.action, requested, available, remaining, reread_note, f': {cut["line"]}' if cut else '')
         if left_out > 0 and min(requested, available) > available - left_out:
             # Said where it made a difference: cut to what those shares
             # leave, this order would have gone out smaller, or not at all.
@@ -959,6 +1035,28 @@ class TradeExecutioner():
         cuts = self.__dict__.get('_cuts', [])
         self._cuts = []
         return cuts
+
+    async def _reread_other_clients_orders(self) -> bool:
+        """One all-clients open-order read, bounded here by
+        ``OPEN_ORDER_REREAD_TIMEOUT_S``: True when a complete answer was
+        taken (the trader's view of the orders this client did not place is
+        that answer), False when the read failed, did not complete in its
+        bound, was not recorded as an all-clients answer, or cannot be made
+        (a trader without the reader). Never raises for a read that failed:
+        the pass that asked goes on with the view it had."""
+        reread = getattr(self.trader, 'reread_all_open_orders', None)
+        if not callable(reread):
+            return False
+        before = getattr(self.trader, '_all_clients_view', None)
+        try:
+            await asyncio.wait_for(reread(self.OPEN_ORDER_REREAD_TIMEOUT_S), timeout=self.OPEN_ORDER_REREAD_TIMEOUT_S)
+        except Exception as ex:
+            logging.warning(
+                'the all-clients open-order re-read made before an exit is deferred or cut down did not '
+                'complete (%s: %s); the exit is judged on the view there was', type(ex).__name__, ex)
+            return False
+        after = getattr(self.trader, '_all_clients_view', None)
+        return after is not None and after is not before
 
     def _record_unconfirmed_cancel(self, trade: Trade) -> None:
         """Put the order whose cancel was requested and not confirmed on the
