@@ -1933,8 +1933,32 @@ class StrategyRuntime():
             if (name, conid) not in getattr(self, '_managed_contexts', {}):
                 self._invalidate_history(conid, bar_size)
         self._managed_contexts = contexts
+        # Last, after the contexts are in place: it only reports.
+        self._note_policy_known(records)
 
     def _note_policy_unknown(self, name: str, conid: int) -> None:
+        """Say, once per deferral, that a holding's time exits are deferred.
+
+        REPORT ONLY: the caller has already decided to defer, and defers
+        whatever this says. Two things decide WHEN it is said:
+
+        Not while a service start has not loaded strategy_runtime.yaml yet
+        (``_configuration_loaded_once`` is False - put up by ``_run_services``
+        before it starts the management loop, taken down when its start-up
+        load has returned). Until then no strategy is loaded for ANY holding,
+        and nobody knows which will be: the line used to be said at every
+        start for holdings whose strategy loaded a moment later. Nothing is
+        marked as said meanwhile, so the first pass after the load says what
+        is then true. A runtime nobody started as a service has no start-up
+        load to wait for and says it at once.
+
+        Once per (strategy, conId) until a strategy of that name is loaded
+        again (``_note_policy_known`` takes the mark back): a later deferral -
+        the entry removed, or edited into something that does not load - is
+        said again. The mark used to stay for the life of the process.
+        """
+        if self.__dict__.get('_configuration_loaded_once') is False:
+            return
         logged = getattr(self, '_policy_unknown_logged', None)
         if logged is None:
             logged = self._policy_unknown_logged = set()
@@ -1944,6 +1968,24 @@ class StrategyRuntime():
         logging.error('exit policy for %s conId %s has no recorded interval/session and the strategy is not '
                       'loaded; time exits are deferred (redeploy the strategy or close the holding manually)',
                       name, conid)
+
+    def _note_policy_known(self, records) -> None:
+        """Take back the 'deferral was said' mark of every (strategy, conId)
+        whose strategy is loaded, and say once that the deferral has ended for
+        a holding that is still there. REPORT ONLY: it reads the marks, the
+        loaded strategies and the executor's records, and decides nothing."""
+        logged = getattr(self, '_policy_unknown_logged', None)
+        if not logged:
+            return
+        held = {(record['strategy_name'], record['conid']) for record in records}
+        for name, conid in list(logged):
+            if self.get_strategy(name) is None:
+                continue
+            logged.discard((name, conid))
+            if (name, conid) in held:
+                logging.warning('exit policy for %s conId %s: strategy %s is loaded; its time exits are no longer '
+                                'deferred (they are evaluated on that strategy\'s interval and session)',
+                                name, conid, name)
 
     def _check_time_exit(self, strategy: Strategy, conId: int, frame, last_bar) -> bool:
         """If this (strategy, conid) has an open auto position, report the new
@@ -3314,6 +3356,13 @@ class StrategyRuntime():
         logging.info('starting strategy_runtime')
         logging.debug('StrategyRuntime.run()')
         self._loop = asyncio.get_running_loop()
+        # The management loop's passes begin before strategy_runtime.yaml is
+        # loaded below. Until that load has returned no strategy is loaded
+        # for any holding, and "its strategy is not loaded; time exits are
+        # deferred" is not yet known to be true of one: the line waits for
+        # the load (``_note_policy_unknown``). Only the line - what a pass
+        # defers and what it exits is the same.
+        self._configuration_loaded_once = False
         self._management_task = asyncio.create_task(self._management_loop())
 
         # Async setup that used to happen inside connect() via asyncio.run():
@@ -3350,6 +3399,9 @@ class StrategyRuntime():
 
         logging.debug('loading {} config file'.format(self.strategy_config_file))
         await asyncio.to_thread(self.config_loader, self.strategy_config_file)
+        # From here a holding whose strategy is not loaded is one whose
+        # strategy did not load: the next management pass says so.
+        self._configuration_loaded_once = True
 
         # Every holding the executor attributes to a strategy gets its own exit
         # feed NOW - before the strategies' subscriptions and before the
