@@ -331,7 +331,14 @@ async def test_a_pair_whose_position_was_not_read_at_classification_is_sent_as_i
     """20,000 EURUSD against 50,000 really held on the other side - a close, if the server
     could know. It could not when it classified the order, so the order is "opening", keeps
     its legs and (a pair has no size cap) is sent: the entry and its stop, as before the
-    rule. The stop is through the market; refusing here would refuse what may be a close."""
+    rule. The stop is through the market; refusing FOR THE STOP here would refuse what may
+    be a close on a judgement the server does not make of a position it did not read.
+
+    One cell is no longer sent. Where the position cannot be read THROUGHOUT - the read
+    made to value the order fails as well - a currency-pair order is refused since the
+    owner's answer of 2026-12-15 ("Refuse, as for stocks ... a forex close typed as a plain
+    sell is refused during a failed read"). It is refused for the position, and still not
+    for its stop. Where a later read answers, the order goes out as it did."""
     stack = staged_stack(tmp_path, gate=True)
     broker = stack.broker
     try:
@@ -341,6 +348,12 @@ async def test_a_pair_whose_position_was_not_read_at_classification_is_sent_as_i
         state = _UNREADABLE[how](stack, pair, really_held)
         result = await _expressive(stack, pair, side, 20_000, spec, intent='unread')
         assert state is None or state['failed'] >= 1                       # the staged failure did happen
+        if how == 'unreadable-throughout':
+            assert not result.is_success()
+            assert 'the position could not be read' in str(result.error), result.error
+            assert 'Invalid execution spec' not in str(result.error)
+            assert _orders(broker) == [] and broker.cancels == []
+            return
         assert result.is_success(), result.error
         other_side = 'BUY' if side == 'SELL' else 'SELL'
         assert _orders(broker) == [

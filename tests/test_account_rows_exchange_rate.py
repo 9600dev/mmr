@@ -543,27 +543,32 @@ def test_with_readable_rates_a_resize_plan_trims_in_proportion_or_not_at_all(tmp
 # 3. A forex order whose position cannot be read, with the approver tier on
 # --------------------------------------------------------------------------
 #
-# NOT COVERED BY THE OWNER'S ANSWER (decision 54; stage D plan, D130 "Not
-# covered" 1 / N26) - to be shown to the owner. It is not one of the two
-# states above, and it is inside what the repair says it refuses: an order
-# the server calls an open, above a tier that cannot value it. It is recorded
-# because the review found it, and because the order may be the close of a
-# position nobody could read.
+# This state was "NOT COVERED BY THE OWNER'S ANSWER" (decision 54; stage D
+# plan, D130 "Not covered" 1 / N26) and was recorded here until the owner had
+# seen it: with no USD rate the tier refused the order ('the order notional
+# could not be valued'), and on readable rows - or before the repair - it was
+# placed, while it may be the close of a position nobody could read.
+#
+# The owner has answered (2026-12-15, question 15): "Refuse, as for stocks -
+# Refused in both cases with the reason 'the position could not be read'; it
+# goes out when sent again once the read works." Both cases are below; the
+# rule itself is tests/test_pair_position_unread.py.
 
 def _usdcad() -> Forex:
     return Forex('USDCAD', conId=15016062)
 
 
-async def _sell_usdcad_unread_with_the_tier_on(trader, books, path):
-    """SELL 20,000 USD.CAD at 1.35 / 1.37 while the position cannot be read,
-    the tier at 50,000 USD and no key. The server classifies an order whose
-    position it cannot read as an OPEN, by design; a currency conversion skips
-    the margin and concentration checks, so only the tier stands in its way."""
+async def _sell_usdcad_with_the_tier_on(trader, books, path, unread=True):
+    """SELL 20,000 USD.CAD at 1.35 / 1.37, the tier at 50,000 USD and no key
+    - while the position cannot be read, unless told otherwise. The server
+    classifies an order whose position it cannot read as an OPEN, by design;
+    a currency conversion skips the margin and concentration checks."""
     def positions():
         raise ConnectionError('positions unavailable')
 
     books.quote(_usdcad(), bid=1.35, ask=1.37)
-    trader.get_positions = positions
+    if unread:
+        trader.get_positions = positions
     trader.approver_required_above_usd = 50_000.0
     trader.approver_key = 'the-approver-key'
     return await place(trader, path, _usdcad(), 'SELL', 20_000)
@@ -572,37 +577,48 @@ async def _sell_usdcad_unread_with_the_tier_on(trader, books, path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
 @pytest.mark.parametrize('state', ['USD-row', 'USD-row-and-NetLiquidation'])
-async def test_not_covered_by_the_answer_a_forex_order_whose_position_cannot_be_read_is_refused_by_the_tier(
+async def test_a_forex_order_whose_position_cannot_be_read_is_refused_for_the_position_not_by_the_tier(
         tmp_path, path, state):
-    """NOT COVERED BY THE OWNER'S ANSWER - recorded until the owner has seen
-    it. The order is about 27,000 CAD. With no USD rate the tier has no USD
-    figure for it and refuses: "the order notional could not be valued",
-    nothing sent. That is the tier's rule for any order the server calls an
-    opening, and the server calls an order whose position it cannot read an
-    opening, by design.
-
-    Before the repair the amount was divided by a USD row of 2,147,483,647,
-    was next to nothing to the tier, and the order was placed without a key -
-    as it is on readable rows, where it is about 19,000 USD and under the
-    threshold (the control below). Physically it may be the close of a
-    position nobody could read."""
+    """The order is about 27,000 CAD, and with no USD rate the tier has no
+    USD figure for it. Until the owner's answer the tier refused it ("the
+    order notional could not be valued"); before the repair of the rate rows
+    the amount was divided by a USD row of 2,147,483,647 and the order was
+    placed without a key. It is refused before the tier is asked, with the
+    reason the owner named: nothing sent, nothing cancelled."""
     options, apply = SENTINEL_STATES[state]
     trader, books = _trader(durable_dir=tmp_path, **options)
     apply(trader, books)
-    result = await _sell_usdcad_unread_with_the_tier_on(trader, books, path)
+    result = await _sell_usdcad_with_the_tier_on(trader, books, path)
     shut_down(trader)
     assert not result.is_success()
-    assert 'the order notional could not be valued' in result.error, result.error
+    assert 'the position could not be read' in result.error, result.error
+    assert 'the order notional could not be valued' not in result.error
     assert _sent(trader) == [] and submissions(trader.event_store.events) == []
     assert trader.client.ib.cancelOrder.call_count == 0
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
-async def test_the_same_forex_order_is_placed_on_readable_rows(tmp_path, path):
-    """The control."""
+async def test_the_same_forex_order_is_refused_on_readable_rows_too(tmp_path, path):
+    """The other case of the answer. On readable rows the order is about
+    19,000 USD, under the threshold, and was placed without a key while its
+    position could not be read (this was the control of the test above). It
+    is refused for the position."""
     trader, books = _trader(durable_dir=tmp_path)
-    result = await _sell_usdcad_unread_with_the_tier_on(trader, books, path)
+    result = await _sell_usdcad_with_the_tier_on(trader, books, path)
+    shut_down(trader)
+    assert not result.is_success()
+    assert 'the position could not be read' in result.error, result.error
+    assert _sent(trader) == [] and trader.client.ib.cancelOrder.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+async def test_with_its_position_read_the_same_forex_order_is_placed_on_readable_rows(tmp_path, path):
+    """The control: flat, read as flat, valued by the tier under its
+    threshold."""
+    trader, books = _trader(durable_dir=tmp_path)
+    result = await _sell_usdcad_with_the_tier_on(trader, books, path, unread=False)
     shut_down(trader)
     assert result.is_success(), result.error
     assert _sent(trader) == [(15016062, 'SELL', 20_000.0, 'MKT', None, None, 'Submitted')]

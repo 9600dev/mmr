@@ -32,6 +32,7 @@ from trader.trading.config_findings import (
     MARKET_DATA_TYPE, NOT_A_MARKET_DATA_TYPE, NOT_A_QUOTE_AGE, QUOTE_AGE, TIER_REFUSAL, Finding, held_findings, refusal_text, usable_threshold,
 )
 from trader.trading.exit_class import reduces_exposure
+from trader.trading.gate_decision import is_forex
 from trader.trading.gate_valuation import (
     aggregate_exposure, direct_opening_valuation, exposure_readable, opening_needs_live_price,
     opening_part_exposure, opening_position, opening_valuation, tier_live_price, tier_valuation,
@@ -61,6 +62,7 @@ from trader.trading.executioner import (
 from trader.trading.executioner import EXCHANGE_RATES_UNREADABLE, exchange_rates_unreadable
 from trader.trading.executioner import take_cuts
 from trader.trading.executioner import order_left_working_line
+from trader.trading.executioner import POSITION_UNREAD, OpeningPositionUnreadError
 from trader.trading.portfolio import Portfolio
 from trader.trading.strategy import Strategy, StrategyConfig, StrategyState
 from typing import Any, Callable, cast, Dict, List, NamedTuple, Optional, Tuple, Union
@@ -2687,6 +2689,13 @@ class Trader():
         not looked at (a currency pair) that is the only refusal there is in
         that state. The answer is NaN either way.
 
+        A currency pair whose position READ FAILED gets no answer at all:
+        ``OpeningPositionUnreadError``, which both order paths refuse the
+        order on. NaN refuses a stock there and never refused a pair, whose
+        concentration is not looked at (owner's answer of 2026-12-15:
+        "Refuse, as for stocks"). For every other instrument, and for a pair
+        in every other state, nothing is raised that was not.
+
         ``opening_part`` is said by the two order paths for the part of a
         position-crossing order that the server itself split off as opening
         (``force_open``), and for nothing else. Such a part is never judged
@@ -2699,6 +2708,17 @@ class Trader():
         for any other order it is the figure it was.
         """
         held, as_classified = self._opening_position_read(int(contract.conId or 0))
+        if as_classified is None and is_forex(getattr(contract, 'secType', '') or ''):
+            # The read FAILED (the second answer is None in that state and in
+            # no other), and the order is in a currency pair. The answer
+            # below would be NaN, which the gate refuses for every instrument
+            # whose concentration it looks at - and it does not look at a
+            # pair's, so that order went out, a close as much as an opening:
+            # the server could not tell which it was. It is refused where the
+            # stock's is, by both order paths (owner's answer of 2026-12-15).
+            # A size-less row, and a row that is not a number, are not this
+            # state: they answer as they did.
+            raise OpeningPositionUnreadError(POSITION_UNREAD)
         pending = 0.0
         every = 0.0
         # The book is only read when the position was READ (and the order has
@@ -6126,6 +6146,16 @@ class Trader():
                 # concentration input. Unreadable is unevaluable: refuse.
                 logging.error('refusing open (fail-closed): %s', ex)
                 return SuccessFail.fail(error=f'Risk gate: concentration unevaluable — {ex}')
+            except OpeningPositionUnreadError as ex:
+                # A currency pair whose position read failed: refused where
+                # the gate below refuses a stock in that state, in the same
+                # sentence with the reason (a pair is exempt from the check
+                # that refuses the stock, and was placed). Opens only: this
+                # is the non-exit branch. Nothing has been reserved or sent.
+                logging.error(
+                    'refusing open (fail-closed): %s %s %s (conId %s): %s',
+                    action, quantity, getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'), ex)
+                return SuccessFail.fail(error=f'Risk gate: {ex}')
             # The gate reads the order history from the trading database. On
             # this thread - the event loop, inside the account order lock -
             # that read stopped the whole service for as long as another

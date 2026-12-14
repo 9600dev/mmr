@@ -422,6 +422,33 @@ class WorkingOrdersUnreadableError(RuntimeError):
     """
 
 
+#: What an OPENING order in a currency pair is answered with when the position
+#: read made to value it failed. The first half is the sentence a stock gets in
+#: that state from the concentration check; the second is the reason. None of
+#: the words a caller files a reply by (it is a refusal: nothing was sent).
+POSITION_UNREAD = ('aggregate position could not be valued: the position could not be read; '
+                   'the order was not sent')
+
+
+class OpeningPositionUnreadError(RuntimeError):
+    """The position an opening order in a CURRENCY PAIR is valued against
+    could not be read: the read itself failed.
+
+    Raised by ``Trader.aggregate_position_value``, for a ``CASH`` contract
+    only, instead of the not-a-number it answers for every other instrument.
+    That figure refuses a stock (the concentration check has nothing to
+    judge: 'aggregate position could not be valued'), and a pair, which that
+    check does not apply to, was PLACED on it - while the server, unable to
+    read the position, could not tell whether the order was a close or an
+    opening. Both order paths catch this and refuse the order where they
+    refuse the stock's (owner's answer of 2026-12-15: "Refuse, as for
+    stocks"). Sent again once the read works, the order goes out.
+
+    Never raised for an order the server classified as an exit: only the
+    opening branch of an order path asks for the valuation.
+    """
+
+
 class OrderNotSentRefusal(RuntimeError):
     """The placement chokepoint's answer for an order that provably was not
     sent: ib_async refused the hand-over on a socket that was not connected
@@ -1758,6 +1785,30 @@ class TradeExecutioner():
                         trader=self.trader,
                         exception_type=TraderException,
                         message=f'risk gate rejected: concentration unevaluable — {ex}{unrecorded}'
+                    )
+                )
+            except OpeningPositionUnreadError as ex:
+                # A currency pair whose position read failed. A stock is
+                # refused by the gate just below in this state (the exposure
+                # is not a number); a pair is exempt from that check and was
+                # placed. It is refused here, in the stock's sentence with
+                # the reason, and recorded as the gate's refusal is. Opens
+                # only: this is the non-exit branch. Nothing has been
+                # reserved or sent.
+                unrecorded = ''
+                try:
+                    await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
+                except Exception as storage_error:
+                    unrecorded = _refusal_not_recorded(self.trader, storage_error, contract, order)
+                logging.error(
+                    'refusing open (fail-closed): %s %s %s (conId %s): %s',
+                    order.action, order.totalQuantity, getattr(contract, 'symbol', '?'),
+                    getattr(contract, 'conId', '?'), ex)
+                return rx.throw(
+                    trader_exception(
+                        trader=self.trader,
+                        exception_type=TraderException,
+                        message=f'risk gate rejected: {ex}{unrecorded}'
                     )
                 )
             # The gate reads the order history from the trading database. On

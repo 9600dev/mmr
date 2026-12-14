@@ -34,8 +34,11 @@ this file is that statement measured:
     half is refused;
   * `protect`, the emergency close and the resize, which never ask for a
     valuation, answer what they answered;
-  * a currency pair, whose concentration is not checked, is placed as it is
-    when the position read fails.
+  * a currency pair, whose concentration is not checked, is placed beside a
+    size-less row as it was. (When the position read FAILS a pair order is
+    refused since the owner's answer of 2026-12-15 - "Refuse, as for stocks":
+    tests/test_pair_position_unread.py. That is another change; this one
+    gave the pair nothing and took nothing from it.)
 
 THE ONE ORDER THAT IS IN TRUTH A CLOSE. In that state a SELL of a holding the
 account really has is an opening to the server - before this change and after
@@ -419,17 +422,32 @@ def _a_pair_beside(unknown, book_unreadable=False, before=False):
 
 
 @pytest.mark.parametrize('path', ['direct', 'expressive'])
-@pytest.mark.parametrize('unknown', ['a row with no size', 'the read fails'])
-def test_a_currency_pair_is_placed_as_it_is_when_the_position_read_fails(path, unknown):
+def test_a_currency_pair_beside_a_size_less_row_is_placed_as_it_was(path):
     """A pair's concentration is not checked (owner decision 18 pins that
     exemption), so the exposure - a number or not - is never looked at: an
-    opening pair order beside a size-less row goes out, exactly as it does
-    when the position cannot be read at all. This change gives a size-less
-    row the meaning of a failed read; it adds no check of its own."""
-    trader, contract = _a_pair_beside(unknown)
+    opening pair order beside a size-less row goes out. This change adds no
+    check of its own.
+
+    Until 2026-12-15 this test also said "exactly as it does when the
+    position cannot be read at all". That half is no longer so: the owner
+    answered that a pair order is refused while the position read FAILS
+    ("Refuse, as for stocks"), and the test below says it. A size-less row
+    is not that state, and is not covered by that answer."""
+    trader, contract = _a_pair_beside('a row with no size')
     result = run(send(trader, path, contract, 'BUY', 20_000))
     assert result.is_success(), result.error
     assert placed_orders(trader) == [('BUY', 20_000.0, 'MKT')]
+
+
+@pytest.mark.parametrize('path', ['direct', 'expressive'])
+def test_a_currency_pair_whose_position_read_fails_is_refused_for_the_position(path):
+    """Owner's answer of 2026-12-15 (question 15): refused "with the reason
+    'the position could not be read'" - where this cell was "placed as it
+    is". The rule and its edges: tests/test_pair_position_unread.py."""
+    trader, contract = _a_pair_beside('the read fails')
+    result = run(send(trader, path, contract, 'BUY', 20_000))
+    assert not result.is_success() and 'the position could not be read' in str(result.error), result.error
+    assert placed_orders(trader) == []
 
 
 @pytest.mark.parametrize('path', ['direct', 'expressive'])
@@ -453,15 +471,20 @@ def test_a_currency_pair_beside_a_size_less_row_is_still_refused_when_the_workin
 
 
 @pytest.mark.parametrize('path', ['direct', 'expressive'])
-def test_a_currency_pair_whose_position_read_fails_is_placed_whatever_the_book_as_it_was(path):
-    """The neighbouring cell, left exactly as it was: with the position read
-    FAILED the book is not consulted, before this change or after it, so an
-    unreadable book refuses nothing there."""
+def test_a_currency_pair_whose_position_read_fails_is_refused_whatever_the_book(path):
+    """The neighbouring cell. With the position read FAILED the book is not
+    consulted - by either reader - so an unreadable book refuses nothing
+    there, and until 2026-12-15 the pair order was PLACED "whatever the
+    order book says" (this test said so, and the cell went to the owner as
+    question 15). The answer: "Refuse, as for stocks". It is refused for the
+    position, not for the book, with either reader."""
     for before in (True, False):
         trader, contract = _a_pair_beside('the read fails', book_unreadable=True, before=before)
         result = run(send(trader, path, contract, 'BUY', 20_000))
-        assert result.is_success(), result.error
-        assert placed_orders(trader) == [('BUY', 20_000.0, 'MKT')]
+        assert not result.is_success(), 'a pair order was sent while its position could not be read'
+        assert 'the position could not be read' in str(result.error), result.error
+        assert 'working orders unreadable' not in str(result.error)
+        assert placed_orders(trader) == []
 
 
 @pytest.mark.asyncio
