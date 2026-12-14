@@ -3108,14 +3108,8 @@ class StrategyRuntime():
         # Every holding the executor attributes to a strategy gets its own exit
         # feed NOW - before the strategies' subscriptions and before the
         # history backfill, which can take minutes - and not from the first
-        # reconcile pass thirty seconds after that backfill returns. The
-        # managed contexts are built first, explicitly, so that they and their
-        # exit policy exist when the backfill is planned, not a second later.
-        try:
-            self._refresh_management_contexts()
-        except Exception:
-            logging.exception('could not build the managed exit-policy contexts at startup; the '
-                              'management loop builds them on its next pass')
+        # reconcile pass thirty seconds after that backfill returns. It reads
+        # the executor's own list of holdings: no managed context is needed.
         self._restore_exit_feeds()
 
         # Before any tick can be dispatched: hold every instrument whose
