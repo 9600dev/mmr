@@ -46,8 +46,9 @@ the propose gate disabled or inverted, with the suite green (register gap G46;
 S04 'no_geometry' / 'geometry_on_exits' / 'geo_boundaries', S09 P1-P13,
 S17-S19).
 
-The server judges a MARKET entry's legs against nothing, although it fetches
-the price moments later: BUG-44, stated at the end as a strict xfail.
+Until 2026-12 the server judged a MARKET entry's legs against nothing,
+although it fetched the price moments later (BUG-44). It judges them against
+its own quote now: stated at the end.
 
 When ONE of the server's reads of the position fails and the next one answers,
 an order that crosses the position goes out whole as an exit - its opening
@@ -69,9 +70,6 @@ from staged_broker import audit, staged_stack
 from trader.common.ib_compat import new_ticker
 from trader.sdk import MMR
 from trader.trading.proposal import ExecutionSpec, exit_geometry_errors
-
-BUG_44 = ("BUG-44: the server never judges a MARKET entry's exit legs against the market, although it "
-          'fetches the live price moments later for the concentration check')
 
 _SETTINGS = settings(max_examples=300, deadline=None)
 _PRICES = st.floats(min_value=0.01, max_value=1e6, allow_nan=False, allow_infinity=False)
@@ -1616,9 +1614,9 @@ def test_propose_judges_a_market_entry_against_the_last_trade_else_the_midpoint(
 
 # ---- a MARKET entry with a BRACKET, at propose -------------------------------------------
 #
-# `propose X BUY --market --bracket TARGET STOP` is the documented form, and propose is the
-# one place where the legs of a MARKET entry are judged against the market at all today (the
-# server does not: BUG-44, at the end). Every MARKET proposal above this line that meets a
+# `propose X BUY --market --bracket TARGET STOP` is the documented form, and until 2026-12
+# propose was the one place where the legs of a MARKET entry were judged against the market
+# at all (the server did not: BUG-44, at the end). Every MARKET proposal above this line that meets a
 # quote carries a LONE STOP; the one MARKET bracket is inverted and meets no quote. So the
 # quote could reach the judgement for a lone stop only - `reference_price=_reference if
 # spec.exit_type == 'STOP_LOSS' else None` - and a bracket with its stop above the market, or
@@ -2077,8 +2075,8 @@ def test_propose_stores_a_market_entry_when_no_quote_can_be_had(tmp_path, spec, 
     """propose needs no service. With the quote source down - no answer, a timeout, nothing -
     there is no market to judge a MARKET entry against, and "unknown is never treated as
     wrong": its legs are not refused over a price nobody has, and the request for the quote
-    failing is not the proposal failing. (Where such a proposal should be judged again is the
-    server, which does not do it today: BUG-44.) What needs no price is refused as ever."""
+    failing is not the proposal failing. (Such a proposal is judged again at the server,
+    against the server's own quote: BUG-44, at the end.) What needs no price is refused as ever."""
     stack = staged_stack(tmp_path)                 # flat: every entry opens
     try:
         sdk = _Sdk(stack, tmp_path, QUOTE)
@@ -2202,10 +2200,9 @@ def test_what_propose_accepts_the_server_places(tmp_path):
 
 
 # ===========================================================================
-# BUG-44, as the behaviour it should be
+# BUG-44: the server judges a MARKET entry's legs against its own quote
 # ===========================================================================
 
-@pytest.mark.xfail(strict=True, reason=BUG_44)
 @pytest.mark.asyncio
 @pytest.mark.parametrize('side, spec', [
     ('BUY', WRONG_SIDE_MARKET),
@@ -2214,9 +2211,9 @@ def test_what_propose_accepts_the_server_places(tmp_path):
 ], ids=['buy-stop-above-the-market', 'buy-bracket-above-the-market', 'sell-stop-below-the-market'])
 async def test_the_server_judges_a_market_entry_against_its_own_quote(tmp_path, side, spec):
     """AUDIT is quoted 9.98 / 10.02 (last 10.00) by the server's own snapshot, which it reads
-    moments later to value the order. BUY 37 MARKET with a stop at 50: today the entry and a
-    SELL STP at 50 are both placed - a round trip at market for a raw RPC caller, or for a
-    proposal whose market moved through its stop before it was approved."""
+    moments later to value the order. BUY 37 MARKET with a stop at 50: until 2026-12 the entry
+    and a SELL STP at 50 were both placed - a round trip at market for a raw RPC caller, or
+    for a proposal whose market moved through its stop before it was approved."""
     stack = staged_stack(tmp_path, gate=True)
     try:
         result = await stack.api.place_expressive_order(audit(), side, 37, dict(spec), algo_name=OWNER)
