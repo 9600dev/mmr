@@ -4863,18 +4863,40 @@ class Trader():
                 # concentration input. Unreadable is unevaluable: refuse.
                 logging.error('refusing open (fail-closed): %s', ex)
                 return SuccessFail.fail(error=f'Risk gate: concentration unevaluable — {ex}')
-            gate_result = self.risk_gate.evaluate(
-                signal=signal,
-                open_order_count=inputs.open_order_count,
-                daily_pnl=inputs.daily_pnl,
-                portfolio_value=inputs.portfolio_value,
-                position_value=position_value,
-                daily_pnl_evaluable=inputs.daily_pnl_evaluable,
-                portfolio_value_evaluable=inputs.portfolio_value_evaluable,
-                position_value_evaluable=position_value_evaluable,
-                sec_type=contract.secType or '',
-                aggregate_position_value=aggregate_value,
-            )
+            # The gate reads the order history from the trading database. On
+            # this thread - the event loop, inside the account order lock -
+            # that read stopped the whole service for as long as another
+            # process held the file (BUG-68). RiskGate makes it in a worker
+            # thread under a deadline and refuses the opening when it is not
+            # back (owner decision 16a): evaluate_off_loop, the same question
+            # with the same inputs. A gate whose class has no such method
+            # reads no history off the loop and is asked as before.
+            if hasattr(type(self.risk_gate), 'evaluate_off_loop'):
+                gate_result = await self.risk_gate.evaluate_off_loop(
+                    signal=signal,
+                    open_order_count=inputs.open_order_count,
+                    daily_pnl=inputs.daily_pnl,
+                    portfolio_value=inputs.portfolio_value,
+                    position_value=position_value,
+                    daily_pnl_evaluable=inputs.daily_pnl_evaluable,
+                    portfolio_value_evaluable=inputs.portfolio_value_evaluable,
+                    position_value_evaluable=position_value_evaluable,
+                    sec_type=contract.secType or '',
+                    aggregate_position_value=aggregate_value,
+                )
+            else:
+                gate_result = self.risk_gate.evaluate(
+                    signal=signal,
+                    open_order_count=inputs.open_order_count,
+                    daily_pnl=inputs.daily_pnl,
+                    portfolio_value=inputs.portfolio_value,
+                    position_value=position_value,
+                    daily_pnl_evaluable=inputs.daily_pnl_evaluable,
+                    portfolio_value_evaluable=inputs.portfolio_value_evaluable,
+                    position_value_evaluable=position_value_evaluable,
+                    sec_type=contract.secType or '',
+                    aggregate_position_value=aggregate_value,
+                )
             if not gate_result.approved:
                 return SuccessFail.fail(error=f'Risk gate: {gate_result.reason}')
             # New dict, not gate_result.checks by reference — mutating that would

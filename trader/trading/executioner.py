@@ -1284,18 +1284,40 @@ class TradeExecutioner():
                         message=f'risk gate rejected: concentration unevaluable — {ex}{unrecorded}'
                     )
                 )
-            result = gate.evaluate(
-                signal=signal,
-                open_order_count=inputs.open_order_count,
-                daily_pnl=inputs.daily_pnl,
-                portfolio_value=inputs.portfolio_value,
-                position_value=position_value_hint or 0.0,
-                daily_pnl_evaluable=inputs.daily_pnl_evaluable,
-                portfolio_value_evaluable=inputs.portfolio_value_evaluable,
-                position_value_evaluable=position_value_hint is not None,
-                sec_type=contract.secType or '',
-                aggregate_position_value=aggregate_value,
-            )
+            # The gate reads the order history from the trading database. On
+            # this thread - the event loop, inside the account order lock -
+            # that read stopped the whole service for as long as another
+            # process held the file (BUG-68). RiskGate makes it in a worker
+            # thread under a deadline and refuses the opening when it is not
+            # back (owner decision 16a): evaluate_off_loop, the same question
+            # with the same inputs. A gate whose class has no such method
+            # reads no history off the loop and is asked as before.
+            if hasattr(type(gate), 'evaluate_off_loop'):
+                result = await gate.evaluate_off_loop(
+                    signal=signal,
+                    open_order_count=inputs.open_order_count,
+                    daily_pnl=inputs.daily_pnl,
+                    portfolio_value=inputs.portfolio_value,
+                    position_value=position_value_hint or 0.0,
+                    daily_pnl_evaluable=inputs.daily_pnl_evaluable,
+                    portfolio_value_evaluable=inputs.portfolio_value_evaluable,
+                    position_value_evaluable=position_value_hint is not None,
+                    sec_type=contract.secType or '',
+                    aggregate_position_value=aggregate_value,
+                )
+            else:
+                result = gate.evaluate(
+                    signal=signal,
+                    open_order_count=inputs.open_order_count,
+                    daily_pnl=inputs.daily_pnl,
+                    portfolio_value=inputs.portfolio_value,
+                    position_value=position_value_hint or 0.0,
+                    daily_pnl_evaluable=inputs.daily_pnl_evaluable,
+                    portfolio_value_evaluable=inputs.portfolio_value_evaluable,
+                    position_value_evaluable=position_value_hint is not None,
+                    sec_type=contract.secType or '',
+                    aggregate_position_value=aggregate_value,
+                )
             if not result.approved:
                 unrecorded = ''
                 try:

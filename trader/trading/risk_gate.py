@@ -7,10 +7,12 @@ from trader.data.event_store import EventStore, EventType
 # checked symbolically. They are re-exported here because this is where every
 # caller has always imported them from.
 from trader.trading.gate_decision import (
+    HISTORY_UNREADABLE,
     GateInputs,
     GateLimits,
     RiskGateResult,
     TurnoverHistory,
+    UnreadableHistory,
     coerce_limit,
     gate_decision,
     is_forex,
@@ -18,8 +20,10 @@ from trader.trading.gate_decision import (
 )
 from trader.trading.order_math import order_notional
 from trader.trading.strategy import Signal
-from typing import Dict, Optional, Tuple, TYPE_CHECKING, Union
+from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING, Union
 
+import asyncio
+import concurrent.futures
 import datetime as dt
 import math
 import os
@@ -123,13 +127,46 @@ class RiskInputs:
     portfolio_value_evaluable: bool = False
 
 
+@dataclass(frozen=True)
+class OrderHistory:
+    """What was read of the event store's order history FOR ONE ORDER, by
+    ``RiskGate.evaluate_off_loop``, to be handed to ``RiskGate.evaluate``.
+
+    ``None`` = that history was not asked for (the decision never got as far
+    as needing it); ``HISTORY_UNREADABLE`` = asked for, and the read failed or
+    missed its deadline. Built for one evaluation and dropped with it: no
+    order is ever judged on what was read for another.
+    """
+    recent_order_count: Union[int, UnreadableHistory, None] = None
+    turnover: Union[TurnoverHistory, UnreadableHistory, None] = None
+
+
 class RiskGate:
+    #: How long one read of the order history may take when it is made off the
+    #: event loop (``evaluate_off_loop``), counted from the moment the order
+    #: asks for it. Owner decision 16a: "history reads under a 2 s deadline (an
+    #: open refused if missed)". A constant, not a setting.
+    HISTORY_READ_DEADLINE_S = 2.0
+
     def __init__(self, limits: RiskLimits, event_store: EventStore):
         self.limits = limits
         self.event_store = event_store
         # The live service installs a ReloadingTradingFilter (re-reads the YAML
         # when it changes); both expose is_allowed().
         self.trading_filter: Optional[Union['TradingFilter', 'ReloadingTradingFilter']] = None
+        # ONE worker thread for the history reads of evaluate_off_loop, on
+        # purpose. While another process holds the trading database a read
+        # stays in the store's retry for 55-110 s; with a thread per read every
+        # opening order of that time would leave one behind. With one worker
+        # the stuck read occupies it, the next order's read waits its turn and
+        # misses its own deadline - refused - and nothing piles up. (No thread
+        # is started until the first read is handed over.)
+        self._history_worker = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix='risk-gate-history')
+        # Done when the worker is out of the last read it was given (or that
+        # read was given up on before it was handed over). Not a result: only
+        # "the worker is free for the next read".
+        self._history_worker_free: Optional[concurrent.futures.Future] = None
 
     def evaluate(
         self,
@@ -143,6 +180,7 @@ class RiskGate:
         position_value_evaluable: bool = True,
         sec_type: str = '',
         aggregate_position_value: Optional[float] = None,
+        history: Optional[OrderHistory] = None,
     ) -> RiskGateResult:
         """Evaluate risk limits for an exposure-increasing order.
 
@@ -159,6 +197,15 @@ class RiskGate:
         day's turnover only when a cap is on and applies. ``gate_decision``
         refuses on a history it was not given, and that refusal is the request
         to read it.
+
+        ``history`` is what ``evaluate_off_loop`` already read FOR THIS ORDER
+        in the gate's worker thread. With it the event store is not touched
+        here: a history it does not hold was not read and refuses as such, and
+        one that could not be read (``HISTORY_UNREADABLE``) refuses with the
+        check that needed it as ``unevaluable:order-history``. Without it
+        (every caller but that one) the reads are made here, on the calling
+        thread, and a read that FAILS raises out of this method as it always
+        did (tests/test_gate_decision_characterization.py holds that).
         """
         inputs = GateInputs(
             open_order_count=open_order_count,
@@ -177,31 +224,13 @@ class RiskGate:
         if 'order_rate' in result.checks:
             # Every account check passed and the decision stopped at the order
             # rate for want of the count.
-            inputs = replace(inputs, recent_order_count=self._recent_order_count(signal))
+            inputs = replace(inputs, recent_order_count=(
+                self._recent_order_count(signal) if history is None else history.recent_order_count))
             result = gate_decision(self.limits, inputs)
         if 'daily_turnover' in result.checks:
             # ... and at the turnover cap for want of the day's history.
-            spent, spent_by_strategy, unvaluable, legacy = self._daily_open_notional()
-            if legacy:
-                logging.warning(
-                    "daily turnover: %d of today's opening submissions predate "
-                    "order-notional recording, so today's turnover (>= $%s) is a LOWER "
-                    "BOUND. Proceeding on it; this clears at the day boundary.",
-                    legacy, f'{spent:,.0f}')
-            if unvaluable:
-                # A day holding a submission this build could not value is
-                # refused on that count alone: the decision reads neither owner
-                # field then. So the signal is not asked who it is, as it never
-                # was on this path — whatever it would answer.
-                history = TurnoverHistory(
-                    source_name='', spent=spent, spent_by_source=0.0, unvaluable=unvaluable)
-            else:
-                history = TurnoverHistory(
-                    source_name=signal.source_name,
-                    spent=spent,
-                    spent_by_source=spent_by_strategy.get(signal.source_name, 0.0),
-                    unvaluable=unvaluable)
-            inputs = replace(inputs, turnover=history)
+            inputs = replace(inputs, turnover=(
+                self._turnover_history(signal) if history is None else history.turnover))
             result = gate_decision(self.limits, inputs)
         if result.approved:
             account_cap, strategy_cap = turnover_caps(self.limits)
@@ -212,6 +241,162 @@ class RiskGate:
                 logging.debug('daily turnover cap does not apply to a CASH order')
             logging.debug(f'risk gate approved signal from {signal.source_name}')
         return result
+
+    async def evaluate_off_loop(
+        self,
+        signal: Signal,
+        open_order_count: int = 0,
+        daily_pnl: float = 0.0,
+        portfolio_value: float = 0.0,
+        position_value: float = 0.0,
+        daily_pnl_evaluable: bool = True,
+        portfolio_value_evaluable: bool = True,
+        position_value_evaluable: bool = True,
+        sec_type: str = '',
+        aggregate_position_value: Optional[float] = None,
+    ) -> RiskGateResult:
+        """``evaluate`` for a caller on an event loop: the order paths.
+
+        The same decision on the same inputs; what differs is WHERE the order
+        history is read and for how long (owner decision 16a, BUG-68). The two
+        reads are DuckDB queries, and while another process holds the trading
+        database the store retries for 55-110 s. Made on trader_service's
+        event loop, inside the account order lock, that stopped everything: no
+        exit placed, no fill processed, no pulse written.
+
+        1. Each read is made in the gate's one worker thread and awaited for
+           at most ``HISTORY_READ_DEADLINE_S``. The reads stay lazy: the
+           hour's submissions only once the account checks pass, the day's
+           turnover only when a cap is on and applies.
+        2. A read that fails, or is not back in time, does not approve: it is
+           ``HISTORY_UNREADABLE`` and the decision answers not approved, with
+           the check that needed it (``order_rate`` or ``daily_turnover``) as
+           ``unevaluable:order-history``. "No history" is never "no limit".
+        3. Every read is made for THIS order and dropped with it. Nothing an
+           earlier order read is kept, however long an outage lasts: the
+           orders submitted since are what the limits are about.
+        4. An exit never comes here (the call sites route it away first), so
+           it waits for none of this.
+
+        The verdict is ``evaluate``'s own, asked once with what was read.
+        """
+        inputs = GateInputs(
+            open_order_count=open_order_count,
+            daily_pnl=daily_pnl,
+            daily_pnl_evaluable=daily_pnl_evaluable,
+            portfolio_value=portfolio_value,
+            portfolio_value_evaluable=portfolio_value_evaluable,
+            position_value=position_value,
+            position_value_evaluable=position_value_evaluable,
+            sec_type=sec_type,
+            aggregate_position_value=aggregate_position_value,
+            recent_order_count=None,
+            turnover=None,
+        )
+        history = OrderHistory()
+        # What the decision asks for, in evaluate's own order and by its own
+        # test: a refusal recorded at a check that needs a history is the
+        # request to read it.
+        asked = gate_decision(self.limits, inputs)
+        if 'order_rate' in asked.checks:
+            history = replace(history, recent_order_count=await self._read_off_loop(
+                'the last hour\'s order submissions', self._recent_order_count, signal))
+            asked = gate_decision(
+                self.limits, replace(inputs, recent_order_count=history.recent_order_count))
+        if 'daily_turnover' in asked.checks:
+            history = replace(history, turnover=await self._read_off_loop(
+                'today\'s opening submissions', self._turnover_history, signal))
+        return self.evaluate(
+            signal=signal,
+            open_order_count=open_order_count,
+            daily_pnl=daily_pnl,
+            portfolio_value=portfolio_value,
+            position_value=position_value,
+            daily_pnl_evaluable=daily_pnl_evaluable,
+            portfolio_value_evaluable=portfolio_value_evaluable,
+            position_value_evaluable=position_value_evaluable,
+            sec_type=sec_type,
+            aggregate_position_value=aggregate_position_value,
+            history=history,
+        )
+
+    async def _read_off_loop(self, what: str, read: Callable[[Signal], Any], signal: Signal) -> Any:
+        """``read(signal)`` in the gate's worker thread: its answer, or
+        ``HISTORY_UNREADABLE`` when it failed or ``HISTORY_READ_DEADLINE_S``
+        passed first - counted from now, the time spent waiting for the worker
+        included.
+
+        The worker takes one read at a time. A read that was given up on is
+        still in it (a thread cannot be interrupted in DuckDB's retry): the
+        next read waits for the worker HERE, on the event loop, inside its own
+        deadline, and is handed over only when the worker is free. So a read
+        that is given up on before it was handed over is never made, the
+        worker's queue never holds more than the read it is in, and what a
+        read returns after its order gave up on it goes nowhere.
+        """
+        loop = asyncio.get_running_loop()
+        give_up_at = loop.time() + self.HISTORY_READ_DEADLINE_S
+        ahead, free = self._history_worker_free, concurrent.futures.Future()
+        self._history_worker_free = free
+        handed_over = False
+
+        def in_the_worker() -> Any:
+            try:
+                return read(signal)
+            finally:
+                free.set_result(None)
+
+        try:
+            if ahead is not None and not ahead.done():
+                # shield: giving up on the wait must not cancel `ahead`, which
+                # the reads behind this one are told about as well.
+                await asyncio.wait_for(
+                    asyncio.shield(asyncio.wrap_future(ahead)), give_up_at - loop.time())
+            job = loop.run_in_executor(self._history_worker, in_the_worker)
+            handed_over = True
+            # shield: a read that is given up on stays the worker's until the
+            # thread is out of it, and whatever it then raises is retrieved.
+            return await asyncio.wait_for(asyncio.shield(job), give_up_at - loop.time())
+        except Exception as ex:      # noqa: BLE001 - however the read failed, it was not read
+            late = isinstance(ex, TimeoutError) and (not handed_over or not job.done())
+            logging.warning(
+                'order history: %s could not be read%s - an opening order is refused without it '
+                '(exits are not judged on it and are unaffected); the read is made again for the '
+                'next order',
+                what,
+                f' within {self.HISTORY_READ_DEADLINE_S:g} s' if late else f' ({type(ex).__name__}: {ex})')
+            return HISTORY_UNREADABLE
+        finally:
+            if not handed_over:
+                # Never made. The worker is free for the read after this one
+                # when the read ahead is out of it - not before.
+                if ahead is None or ahead.done():
+                    free.set_result(None)
+                else:
+                    ahead.add_done_callback(lambda _done: free.set_result(None))
+
+    def _turnover_history(self, signal: Signal) -> TurnoverHistory:
+        """The day's opening notional, narrowed to the order's source: what
+        the turnover check is handed. Reads the event store."""
+        spent, spent_by_strategy, unvaluable, legacy = self._daily_open_notional()
+        if legacy:
+            logging.warning(
+                "daily turnover: %d of today's opening submissions predate "
+                "order-notional recording, so today's turnover (>= $%s) is a LOWER "
+                "BOUND. Proceeding on it; this clears at the day boundary.",
+                legacy, f'{spent:,.0f}')
+        if unvaluable:
+            # A day holding a submission this build could not value is
+            # refused on that count alone: the decision reads neither owner
+            # field then. So the signal is not asked who it is, as it never
+            # was on this path — whatever it would answer.
+            return TurnoverHistory(
+                source_name='', spent=spent, spent_by_source=0.0, unvaluable=unvaluable)
+        return TurnoverHistory(
+            source_name=signal.source_name,
+            spent=spent,
+            spent_by_source=spent_by_strategy.get(signal.source_name, 0.0),
+            unvaluable=unvaluable)
 
     def _recent_order_count(self, signal: Signal) -> int:
         """Opening submissions stamped with the signal's source in the last hour."""

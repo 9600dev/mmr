@@ -200,6 +200,11 @@ CENSUS = [
      "await_acceptance(timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))", 1, 4.0, HERE),
     ('Trader.check_order_margin',
      'asyncio.wait_for(self.client.ib.whatIfOrderAsync, timeout=self.WHATIF_TIMEOUT_S)', 1, 10.0, HERE),
+    # the gate's order history, read in the gate's worker thread (owner decision 16a, D43): each
+    # read is given RiskGate.HISTORY_READ_DEADLINE_S, and an opening makes at most two - the hour's
+    # submissions, and the day's turnover when a cap is on. One row per order path.
+    ('TradeExecutioner.place_order', 'gate.evaluate_off_loop()', 1, 2 * 2.0, HERE),
+    ('Trader._place_expressive_order', 'self.risk_gate.evaluate_off_loop()', 1, 2 * 2.0, HERE),
     # ---- the sidecar, in a worker thread
     ('Trader._run_order_intent', 'asyncio.to_thread(self.server_order_journal)', 1, SIDECAR_S, SIDECAR),
     ('Trader._run_order_intent', 'asyncio.to_thread(journal.claim)', 1, SIDECAR_S, SIDECAR),

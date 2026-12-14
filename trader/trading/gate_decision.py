@@ -33,7 +33,9 @@ WHAT THE CONTRACTS SAY
     ``gate_decision``: an approval implies every limit the order was subject
     to held, on inputs that were read and are finite (``approval_is_justified``:
     the five facts together); the verdict agrees with its own tri-state
-    record; a refusal says why.
+    record; a refusal says why; and an order history that was asked for and
+    could not be read (``HISTORY_UNREADABLE``) never approves - the check that
+    needed it answers ``unevaluable:order-history``.
 
     The checks are contracted one by one because a symbolic search has a
     budget: over the whole decision it is spent before the third check is
@@ -163,6 +165,34 @@ class TurnoverHistory:
 
 
 @dataclass(frozen=True)
+class UnreadableHistory:
+    """The event store's record of submissions was ASKED FOR and could not be
+    read: the read failed, or was not back within its deadline (another
+    process holds the trading database).
+
+    A value of its own, and not ``None``: ``None`` is "not asked yet", which
+    is how ``RiskGate`` learns that the decision wants a read; this is the
+    answer to having asked. Neither approves. The gate knows no more than the
+    caller whether the order would breach the order rate or a turnover cap, so
+    the check that needed the history is ``unevaluable:order-history`` - for
+    this order. Nothing is kept: the next order asks again.
+    """
+
+
+#: The one value of it. Told apart by type (``history_is_unreadable``), so a
+#: copy that crossed a thread is the same answer.
+HISTORY_UNREADABLE = UnreadableHistory()
+
+#: The record of a check whose history was asked for and could not be read.
+ORDER_HISTORY_UNREADABLE = 'unevaluable:order-history'
+
+
+def history_is_unreadable(history: Union[int, TurnoverHistory, UnreadableHistory, None]) -> bool:
+    """Whether ``history`` is the answer "asked for, and could not be read"."""
+    return isinstance(history, UnreadableHistory)
+
+
+@dataclass(frozen=True)
 class GateInputs:
     """Everything one gate evaluation compares, as plain values.
 
@@ -173,7 +203,8 @@ class GateInputs:
     ``RiskGate.evaluate`` reads them only when the decision asks (the store is
     never touched for an order an account input already refuses), so "not read
     yet" is a state this record has to be able to say. ``gate_decision`` never
-    approves on it.
+    approves on it. Nor on ``HISTORY_UNREADABLE``: asked for, and the store
+    could not be read (owner decision 16a).
     """
     open_order_count: int
     daily_pnl: float
@@ -185,9 +216,9 @@ class GateInputs:
     sec_type: str
     aggregate_position_value: Optional[float]
     # Opening ORDER_SUBMITTED events of this order's source in the last hour.
-    recent_order_count: Optional[int]
+    recent_order_count: Union[int, UnreadableHistory, None]
     # Read only when a turnover cap is on and the order is not forex.
-    turnover: Optional[TurnoverHistory]
+    turnover: Union[TurnoverHistory, UnreadableHistory, None]
 
 
 def is_forex(sec_type: str) -> bool:
@@ -258,9 +289,10 @@ def concentration_holds(limits: GateLimits, inputs: GateInputs) -> bool:
 def order_rate_holds(limits: GateLimits, inputs: GateInputs) -> bool:
     """Opening orders in the last hour below the limit, on a count that was
     read."""
-    if inputs.recent_order_count is None:
+    count = inputs.recent_order_count
+    if count is None or isinstance(count, UnreadableHistory):
         return False
-    return not inputs.recent_order_count >= limits.max_signals_per_hour
+    return not count >= limits.max_signals_per_hour
 
 
 def turnover_holds(limits: GateLimits, inputs: GateInputs) -> bool:
@@ -271,7 +303,7 @@ def turnover_holds(limits: GateLimits, inputs: GateInputs) -> bool:
     if (account_cap <= 0 and strategy_cap <= 0) or is_forex(inputs.sec_type):
         return True
     turnover = inputs.turnover
-    if turnover is None or turnover.unvaluable:
+    if turnover is None or isinstance(turnover, UnreadableHistory) or turnover.unvaluable:
         return False
     this_order = inputs.position_value if inputs.position_value > 0 else 0.0
     if strategy_cap > 0 and turnover.spent_by_source + this_order > strategy_cap:
@@ -279,6 +311,21 @@ def turnover_holds(limits: GateLimits, inputs: GateInputs) -> bool:
     if account_cap > 0 and turnover.spent + this_order > account_cap:
         return False
     return True
+
+
+def history_was_read(limits: GateLimits, inputs: GateInputs) -> bool:
+    """Whether every order history this order is judged on was READ: the
+    hour's submissions always, the day's turnover when a cap is on and the
+    order is not forex. Not asked yet (``None``) is not read; asked for and
+    unreadable (``HISTORY_UNREADABLE``) is not read."""
+    count = inputs.recent_order_count
+    if count is None or isinstance(count, UnreadableHistory):
+        return False
+    account_cap, strategy_cap = turnover_caps(limits)
+    if (account_cap <= 0 and strategy_cap <= 0) or is_forex(inputs.sec_type):
+        return True
+    turnover = inputs.turnover
+    return not (turnover is None or isinstance(turnover, UnreadableHistory))
 
 
 def approval_is_justified(limits: GateLimits, inputs: GateInputs) -> bool:
@@ -409,6 +456,9 @@ def concentration_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, st
 @deal.ensure(
     lambda _: bool(_.result[1]) is check_refuses(_.result[0]),
     message='a check that refuses must say why, and one that does not must give no reason')
+@deal.ensure(
+    lambda _: (_.result[0] == ORDER_HISTORY_UNREADABLE) is history_is_unreadable(_.inputs.recent_order_count),
+    message='an order history that could not be read is the unevaluable check that says so, and nothing else is')
 def order_rate_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
     """Opening orders by this owner in the last hour below the limit.
 
@@ -424,15 +474,24 @@ def order_rate_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
          so two sources don't contaminate each other's bucket.
     An empty event store is a legitimate count of 0: checked and passed,
     not "not evaluable". A count that was never READ is the opposite: the
-    check applies and has no input.
+    check applies and has no input. So is a count that was asked for and
+    could not be read - the store's file is held by another process, the read
+    failed or missed its deadline: "no history" is not "no orders".
     """
-    if inputs.recent_order_count is None:
+    count = inputs.recent_order_count
+    if count is None:
         return ('unevaluable:order-history-not-read',
                 'the last hour\'s order submissions were not read — refusing to open '
                 'new exposure without the order-rate check (fail-closed)')
-    if inputs.recent_order_count >= limits.max_signals_per_hour:
+    if isinstance(count, UnreadableHistory):
+        return (ORDER_HISTORY_UNREADABLE,
+                'the last hour\'s order submissions could not be read (the event store '
+                'failed the read, or did not answer within its deadline) — refusing to '
+                'open new exposure without the order-rate check (fail-closed; the read '
+                'is made again for the next order)')
+    if count >= limits.max_signals_per_hour:
         return ('fail',
-                f'order rate limit exceeded: {inputs.recent_order_count} >= {limits.max_signals_per_hour}/hour')
+                f'order rate limit exceeded: {count} >= {limits.max_signals_per_hour}/hour')
     return ('pass', '')
 
 
@@ -442,6 +501,9 @@ def order_rate_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
 @deal.ensure(
     lambda _: bool(_.result[1]) is check_refuses(_.result[0]),
     message='a check that refuses must say why, and one that does not must give no reason')
+@deal.ensure(
+    lambda _: _.result[0] != ORDER_HISTORY_UNREADABLE or history_is_unreadable(_.inputs.turnover),
+    message='only a turnover history that could not be read is recorded as one')
 def turnover_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
     """Cumulative OPENING notional for the trading day, per strategy and for
     the account. The record is EMPTY when no cap applies to the order.
@@ -478,6 +540,12 @@ def turnover_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
         return ('unevaluable:turnover-history-not-read',
                 'today\'s opening submissions were not read — refusing to open while a '
                 'turnover cap is active (fail-closed)')
+    if isinstance(turnover, UnreadableHistory):
+        return (ORDER_HISTORY_UNREADABLE,
+                'today\'s opening submissions could not be read (the event store failed '
+                'the read, or did not answer within its deadline) — refusing to open '
+                'while a turnover cap is active (fail-closed; the read is made again for '
+                'the next order)')
 
     # No fail-closed branch for an unvaluable order here, deliberately: the
     # concentration check, which runs first, already refuses a non-evaluable
@@ -546,6 +614,10 @@ _CHECKS = (
 @deal.ensure(
     lambda _: _.result.approved or bool(_.result.reason),
     message='a refusal must say why')
+@deal.ensure(
+    lambda _: not _.result.approved or history_was_read(_.limits, _.inputs),
+    message='the gate approved an open on an order history that was not read: '
+            'not asked for, or asked for and unreadable')
 def gate_decision(limits: GateLimits, inputs: GateInputs) -> RiskGateResult:
     """The risk gate's decision for one exposure-increasing order, as a pure
     function of the limits and the inputs: no event store, no clock, no log.
@@ -554,7 +626,8 @@ def gate_decision(limits: GateLimits, inputs: GateInputs) -> RiskGateResult:
     reached for non-exit-class orders — exit-class orders (those that reduce
     the live broker position) are exempt at the call sites. A critical input
     that could not be read (``*_evaluable`` False, a non-finite value, a
-    history that was not supplied) REFUSES the order naming the missing datum:
+    history that was not supplied, a history that was asked for and came back
+    ``HISTORY_UNREADABLE``) REFUSES the order naming the missing datum:
     opening exposure blind to daily loss or concentration is exactly the state
     the gate exists to prevent.
 

@@ -21,12 +21,14 @@ stands still for the hold and then for the store's backoff: 1.9 to 2.2 s here)
 and a fix has a wide margin to pass in; the control - the same order with
 nobody holding the file - is held to the same bound.
 
-Two statements, and they do not flip together. That the LOOP keeps beating is
+Two statements, and both hold since owner decision 16a was built (fix unit
+D43; they were strict xfails until then). That the LOOP keeps beating is
 BUG-68: a read in a worker thread is enough. That an EXIT queued behind the
 open is placed while the file is still held needs more - the open has to give
-up on its history, or let go of the order lock, before the holder does - and is
-the owner's decision 20. That test times nothing: the file is held until the
-exit has been answered (or, today, until a timer lets go of it). Its control:
+up on its history, or let go of the order lock, before the holder does: the
+gate's deadline for a history read, after which the open is refused. That
+test times nothing: the file is held until the exit has been answered (or
+until a timer lets go of it). Its control:
 with nothing ahead of it, an exit is at the broker while the file is still
 held - an exit does not wait for the database, only for its own submission
 audit to give up on it (five seconds by default).
@@ -222,10 +224,10 @@ async def test_with_nothing_ahead_of_it_an_exit_is_placed_while_another_process_
 
 # --------------------------------------------------------------------------- BUG-68
 
-_BUG_68 = ('BUG-68: the risk gate reads the order history from DuckDB on trader_service\'s event loop, '
-           'inside the account order lock. While another process holds the file the loop is stalled for the '
-           'hold plus the retry backoff. Measured: a 2.5 s read-only attach -> evaluate 2.6-2.7 s and an '
-           'event-loop gap as long; the real backup of a 544 MB file -> 1.84 s')
+# Until D43 the risk gate read the order history from DuckDB on trader_service's event loop, inside the
+# account order lock: while another process held the file the loop was stalled for the hold plus the
+# retry backoff. Measured: a 2.5 s read-only attach -> evaluate 2.6-2.7 s and an event-loop gap as
+# long; the real backup of a 544 MB file -> 1.84 s.
 
 
 def _let_go_after_the_history_read_has_begun(trader, holder, after=HOLD_S):
@@ -249,7 +251,6 @@ def _let_go_after_the_history_read_has_begun(trader, holder, after=HOLD_S):
     return began, timer
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG_68)
 @pytest.mark.asyncio
 @pytest.mark.parametrize('how', HOLDERS)
 async def test_the_loop_keeps_beating_while_another_process_holds_the_file(tmp_path, how):
@@ -278,21 +279,20 @@ async def test_the_loop_keeps_beating_while_another_process_holds_the_file(tmp_p
         close_trader(trader)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'decision needed: 20 - an exit queued behind an opening order waits for that order\'s history read. Today '
-    'the read is the loop stall of BUG-68 (measured: a 1.0 s read -> the exit queued behind the open answered '
-    'at 1.03 s). Taking the read off the loop does not by itself change this while the order lock is held '
-    'across the read: measured with the gate evaluated in a worker thread, the loop keeps beating and these '
-    'two cases still fail. They pass once the open gives up on its history, or lets go of the order lock, '
-    f'while the file is still held - here inside {HOLD_S:g} s'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('how', HOLDERS)
 async def test_an_exit_is_placed_while_another_process_still_holds_the_file(tmp_path, how):
     """The file is held until this test lets it go: as soon as the exit has
-    been answered, or - because today nothing on this loop runs until the read
-    returns - after ``HOLD_S`` at the latest, from a timer thread. So whether
-    the file was still held when the exit reached the broker does not depend
-    on how fast this machine is; only how long today's failure takes does.
+    been answered, or after ``HOLD_S`` at the latest, from a timer thread. So
+    whether the file was still held when the exit reached the broker does not
+    depend on how fast this machine is.
+
+    Owner decision 16a (fix unit D43): the open ahead of the exit gives up on
+    its order history at the gate's deadline and is refused, which lets go of
+    the order lock while the file is still held. The deadline is 2 s
+    (``RiskGate.HISTORY_READ_DEADLINE_S``) and the hold here 1.5 s, so it is
+    shortened as the audit's is - with the real one the open would simply be
+    served when the holder lets go, and the exit after it.
 
     The exit has a wait of its own on the same file - its submission audit,
     five seconds by default (the control above). It is shortened here too, so
@@ -300,6 +300,7 @@ async def test_an_exit_is_placed_while_another_process_still_holds_the_file(tmp_
     and nothing else."""
     trader = storage_trader(tmp_path, BOOK)
     trader.executioner._audit_timeout = 0.25
+    trader.risk_gate.HISTORY_READ_DEADLINE_S = 0.25
     holder = _Holder(trader.duckdb_path, how)
     at_the_latest = threading.Timer(HOLD_S, holder.let_go)
     still_held = _watch_the_exit(trader)

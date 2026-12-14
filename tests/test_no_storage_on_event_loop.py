@@ -207,17 +207,20 @@ def _get_universes(trader):
 
 
 #: operation -> the DuckDB calls it makes on the event-loop thread TODAY. Only shrinks.
+#: (Shrunk by owner decision 16a, fix unit D43: the gate's order history - ``ORDER_HISTORY`` - is
+#: read in the gate's own worker thread for every opening order, on both paths. That it IS still
+#: read, there, is ``test_an_opening_order_reads_its_order_history_off_the_event_loop`` below.)
 ON_THE_LOOP = {
     _exit_direct: set(),
     _exit_approve_path: set(),
     _protective_stop: set(),
-    _open_direct: {ORDER_HISTORY},
-    _open_approve_path: {ORDER_HISTORY},
-    _through_zero_direct: {ORDER_HISTORY},                  # the opening half is gated
-    _through_zero_approve_path: {ORDER_HISTORY},
-    _open_under_a_turnover_cap: {ORDER_HISTORY},
+    _open_direct: set(),
+    _open_approve_path: set(),
+    _through_zero_direct: set(),                            # the opening half is gated
+    _through_zero_approve_path: set(),
+    _open_under_a_turnover_cap: set(),
     _exit_with_a_proposal_id: {PROPOSAL_STORE},
-    _open_with_a_proposal_id: {PROPOSAL_STORE, ORDER_HISTORY},
+    _open_with_a_proposal_id: {PROPOSAL_STORE},
     _reconcile: {
         'ProposalStore.__init__ < Trader',
         'ProposalStore.query < Trader',
@@ -282,16 +285,32 @@ async def test_with_nobody_else_holding_the_file_nothing_sleeps_on_the_event_loo
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-68: blocking DuckDB reads on trader_service\'s event loop - the risk gate\'s order-rate and '
-    'turnover history inside the account order lock (risk_gate.py:306, 446, 453), the ProposalStore '
-    'constructor (trader_service_api.py:535), reconcile\'s reads (trading_runtime.py:4945-4971) and '
-    'get_universes (trader_service_api.py:86-88). Measured: another process holding the file 2.5 s -> '
-    'the gate\'s evaluate, and the loop, stalled 2.6-2.7 s'))
+    'BUG-68, what owner decision 16a did not include: blocking DuckDB reads that are still made on '
+    'trader_service\'s event loop - the ProposalStore constructor (trader_service_api.py:535), '
+    'reconcile\'s reads (trading_runtime.py:4945-4971) and get_universes (trader_service_api.py:86-88). '
+    'The risk gate\'s order-rate and turnover history, which were the reads inside the account order '
+    'lock, left the loop with D43 (the opening operations are no longer in this list)'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('operation', _BLOCKING_TODAY)
 async def test_no_storage_call_runs_on_the_event_loop_at_all(tmp_path, monkeypatch, operation):
     on_loop, _sleeps, _off_loop = await _observe(tmp_path, monkeypatch, operation)
     assert on_loop == set()
+
+
+_OPENINGS = [pytest.param(operation, id=operation.__name__.strip('_').replace('_', ' '))
+             for operation in (_open_direct, _open_approve_path, _through_zero_direct, _through_zero_approve_path,
+                               _open_under_a_turnover_cap, _open_with_a_proposal_id)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', _OPENINGS)
+async def test_an_opening_order_reads_its_order_history_off_the_event_loop(tmp_path, monkeypatch, operation):
+    """The other half of the allow-list shrinking: the read was not dropped.
+    Every opening order still reads the order history it is judged on - in a
+    thread that is not the event loop's (owner decision 16a, D43)."""
+    on_loop, _sleeps, off_loop = await _observe(tmp_path, monkeypatch, operation)
+    assert ORDER_HISTORY not in on_loop
+    assert ORDER_HISTORY in off_loop, f'the gate read no order history for this opening order: {off_loop}'
 
 
 # --------------------------------------------------------------------------- the SQLite sidecar
