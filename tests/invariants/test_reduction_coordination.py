@@ -33,6 +33,7 @@ from trader.objects import ContractOrderPair, ExecutorCondition
 from trader.trading.executioner import TradeExecutioner
 
 ACCOUNT = 'DU1'
+CLIENT_ID = 7          # this trader's API client id: every order of these books is one this client placed
 TERMINAL = {'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'}
 OPERATOR_ALIASES = ('', 'global', 'proposal', 'manual')
 STRATEGIES = ('orb_googl', 'orb_pltr')
@@ -47,8 +48,8 @@ def _contract():
 
 def _working(order_id, quantity, owner):
     """A working protective reduction as the broker reports it."""
-    order = Order(orderId=order_id, action='SELL', totalQuantity=float(quantity), orderType='STP',
-                  auxPrice=1.0, account=ACCOUNT, orderRef=f'{owner}|mmr:reserved-{order_id}')
+    order = Order(orderId=order_id, clientId=CLIENT_ID, action='SELL', totalQuantity=float(quantity),
+                  orderType='STP', auxPrice=1.0, account=ACCOUNT, orderRef=f'{owner}|mmr:reserved-{order_id}')
     return Trade(_contract(), order, OrderStatus(orderId=order_id, status='Submitted', remaining=float(quantity)))
 
 
@@ -63,6 +64,13 @@ def _executioner(held, working):
     trader.unobserved_reduction_quantity = AsyncMock(return_value=0.0)
     trader._signed_position = MagicMock(return_value=float(held))
     trader.working_trades = lambda contract: [t for t in working if t.orderStatus.status not in TERMINAL]
+    # What the coordinator asks a trader about who placed an order (owner
+    # decision 12). The stub states it instead of answering with a mock: it
+    # has a client id, its orders carry it, none of them has ended elsewhere,
+    # and its one-row-per-order reader is the same list.
+    trader.trading_runtime_ib_client_id = CLIENT_ID
+    trader.every_working_order = trader.working_trades
+    trader.ended_elsewhere = MagicMock(return_value=False)
     placed = []
 
     async def place(contract, order):
