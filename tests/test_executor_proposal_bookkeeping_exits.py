@@ -1,4 +1,4 @@
-"""What the executor's proposal bookkeeping changes for an exit, and what it does not (BUG-82; BUG-13 as it stands).
+"""What the executor's proposal bookkeeping changes for an exit, and what it does not (BUG-82; BUG-13).
 
 ONE THING WAS ADDED to ``AutoExecutor._submit_intent``: before a recorded proposal number
 is approved the row is read, and a number that names somebody else's proposal is dropped
@@ -8,22 +8,24 @@ the measurement behind that: the exits that pass through the check are driven tw
 it, and with it switched off, which is the executor as it was before - and the two runs
 are compared.
 
-A SECOND THING WAS BUILT AND IS NOT HERE: an opening that is refused, or fails, between
-``propose`` and ``approve`` withdrew the proposal it created (BUG-13). The second review of
-the unit found the one order that repair refuses which the server can classify as an exit:
-a later approval of the abandoned opening's OWN proposal, when the account has gone short
-by then (outside the strategy, which is long-only). That BUY reduces the short; it goes
-out today; the repair answered 'Proposal #N is REJECTED, not PENDING'. It cannot be
-separated from the repair - a proposal is withdrawn or it is not, and what the account
-will hold when somebody approves it later is not known when the opening is refused - and a
-fix may not refuse an exit-class order that is sent today without the owner's word. So
-BUG-13 is handed back, and this file states that order AS IT GOES OUT TODAY
-(``test_the_leftover_of_an_abandoned_opening_approved_while_the_account_is_short_goes_out_as_an_exit``:
-BUY 4 stamped exit-class against a short of ten; BUY 2 exit-class and BUY 2 opening against
-a short of two), with what the repair as built made of it in the docstring. The repair, and
-this file as it measured it (every exit below with the withdrawal and without: nothing but
-the abandoned proposal's own row differed), are in this unit's history, in the commits
-before the one that handed it back.
+A SECOND THING IS IN THE SAME FUNCTION: an opening that is refused, or fails, between
+``propose`` and ``approve`` withdraws the proposal it created (BUG-13,
+tests/test_executor_refused_opening_proposal.py). It was built on 2026-12-14 and taken out
+again, because its review found the one order it refuses which the server can classify as
+an exit: a later approval of the abandoned opening's OWN proposal, when the account has
+gone short by then (outside the strategy, which is long-only). That BUY would have reduced
+the short; it went out; with the withdrawal the approval is answered 'Proposal #N is
+REJECTED, not PENDING'. It cannot be separated from the repair - a proposal is withdrawn
+or it is not, and what the account will hold when somebody approves it later is not known
+when the opening is refused - so it was the owner's to say, and the owner said it on
+2026-12-15: "Withdraw it ... Cost: in the rare short-account case the operator covers with
+an order of his own instead of approving the leftover." This file states that order AS IT
+IS REFUSED NOW, with the operator's own cover going out
+(``test_the_abandoned_openings_own_approval_is_refused_also_when_the_account_is_short_by_then``:
+against a short of ten and against a short of two). Every exit of something the account
+HOLDS is as it was: the tables below, and - through the real services, with the wire
+written out from the tree before the withdrawal -
+tests/test_abandoned_opening_withdrawal_exits.py.
 
 OVER THE MODEL BROKER (a real AutoExecutor, tests/executor_model_broker.py), with the
 proposals ALSO written to a real ``ProposalStore`` in the executor's database, so that the
@@ -37,8 +39,8 @@ between two others, a holding bought on the next bar under a 300 s cooldown (an 
 opening arms none). And the exits around a pyramid ADD that is refused, or fails, while the
 strategy holds: the stack sold by signal, by the operator, by its time exit, by the
 emergency path, by its own stop, after a later add that is bought. Each goes out in full
-and nothing harmful is asked for: that is what happens today, and what any repair of
-BUG-13 has to keep. The two that pass through the identity check - a close that is RESUMED
+and nothing harmful is asked for: that is what happened before the withdrawal of BUG-13,
+and what it keeps. The two that pass through the identity check - a close that is RESUMED
 after a lost reply, alone and beside an abandoned add - are compared with the check
 switched off: every call the executor makes to the trader (name and arguments, in order),
 every order at the broker, the executor's own tables, its intent journal and the model
@@ -373,11 +375,11 @@ def run_exit(name, *, bookkeeping=True):
 
 @pytest.mark.parametrize('name', sorted(EXITS))
 def test_every_exit_of_the_table_goes_out_in_full(name):
-    """What happens today, and what any repair of BUG-13 has to keep: beside the proposal an
-    abandoned opening left behind - every entry of the table has one but the plain 'resumed
-    close' - the exit goes out in full and nothing harmful is asked for. (With the repair
-    as built - that proposal withdrawn - each of these was driven twice, with the withdrawal
-    and without it: nothing but that proposal's own row differed.)"""
+    """What happened before the withdrawal of BUG-13, and what it keeps: beside the proposal
+    an abandoned opening created - every entry of the table has one but the plain 'resumed
+    close' - the exit goes out in full and nothing harmful is asked for. (When the withdrawal
+    was first built each of these was driven twice, with it and without it: nothing but
+    that proposal's own row differed.)"""
     _scenario, sells = EXITS[name]
 
     done, heard = run_exit(name)
@@ -605,8 +607,8 @@ def _a_holding_of_four_whose_add_was_refused(ctx, monkeypatch, before_the_add=la
 def test_exits_go_out_beside_the_leftover_of_an_abandoned_opening(native_submit_owner, monkeypatch):  # noqa: F811
     """An operator's SELL 10 waits for review when the strategy's pyramid add is refused.
     The operator's close is approved and goes out; the strategy's own SELL goes out for the
-    4 it holds. (So it was with the repair of BUG-13 as built, which withdrew the add's
-    proposal: the operator's proposal is not the add's, and was not touched.)"""
+    4 it holds. (The add's own proposal is withdrawn - BUG-13; the operator's proposal is
+    not the add's, and is not touched.)"""
     ctx = native_submit_owner
     conid = ctx.contract.conId
     waiting = []
@@ -638,7 +640,7 @@ def test_exits_go_out_beside_the_leftover_of_an_abandoned_opening(native_submit_
 
 
 # ---------------------------------------------------------------------------
-# The order a repair of BUG-13 takes away that the server classifies as an exit: as it goes out TODAY.
+# The one order the withdrawal refuses that the server can call an exit (accepted by the owner, 2026-12-15).
 # ---------------------------------------------------------------------------
 
 def _submitted(ctx, trade):
@@ -648,72 +650,64 @@ def _submitted(ctx, trade):
             if event.event_type == EventType.ORDER_SUBMITTED]
 
 
-@pytest.mark.parametrize('short,reduces,opens,sent,ends', [
-    # Short ten: the leftover's BUY 4 only reduces. One order, stamped exit-class.
-    (10, 4.0, 0.0, [('BUY', 4.0, True)], -6),
-    # Short two: it crosses. The trader sends the reduction as an exit and the rest as an opening
-    # (on the approval just given); the account ends long 2.
-    (2, 2.0, 2.0, [('BUY', 2.0, True), ('BUY', 2.0, False)], 2),
-], ids=['short ten - the BUY only reduces', 'short two - the BUY crosses'])
-def test_the_leftover_of_an_abandoned_opening_approved_while_the_account_is_short_goes_out_as_an_exit(
-        native_submit_owner, monkeypatch, short, reduces, opens, sent, ends):  # noqa: F811
-    """WHAT GOES OUT TODAY. The strategy's pyramid add is refused between propose and
-    approve and leaves its proposal PENDING (BUG-13). The strategy sells its 4. Outside the
-    strategy - the executor is long-only - the account then goes short, and somebody
-    approves the leftover. The server classifies that BUY against the position the broker
-    reports: against a short of ten all of it reduces, and BUY 4 goes out stamped
-    exit-class; against a short of two, BUY 2 goes out exit-class and BUY 2 as an opening.
-    Both under the REJECTED intent's id: the strategy gets no holding from them, and in the
-    second case the account ends long 2 with no holding and no stop - BUG-13 itself.
+@pytest.mark.parametrize('short,reduces,opens', [(10, 4.0, 0.0), (2, 2.0, 2.0)],
+                         ids=['short ten - the BUY would only reduce', 'short two - the BUY would cross'])
+def test_the_abandoned_openings_own_approval_is_refused_also_when_the_account_is_short_by_then(
+        native_submit_owner, monkeypatch, short, reduces, opens):  # noqa: F811
+    """THE COST THE OWNER ACCEPTED ("in the rare short-account case the operator covers with
+    an order of his own instead of approving the leftover"). The approval the withdrawal
+    refuses is the approval of the abandoned opening's own proposal - whatever the position
+    is by then. If the account is SHORT by then (the executor is long-only: a short comes
+    from outside the strategy), that BUY is an order the server classifies as an exit: the
+    whole of it against a short of ten, its first two shares against a short of two. Before
+    the withdrawal it went out, under the REJECTED intent's id: BUY 4 stamped exit-class
+    against the ten; BUY 2 exit-class and BUY 2 opening against the two, which left the
+    account long 2 with no holding and no stop. With the withdrawal it is refused at once,
+    in so many words, and nothing is placed. What is not refused is a cover somebody asks
+    for as one: the operator's own proposal for the short is approved, goes out stamped
+    exit-class, and the account is flat.
 
-    THE REPAIR AS BUILT (the executor withdraws the proposal when it abandons the opening)
-    answers 'Proposal #N is REJECTED, not PENDING' in both cases and places nothing: the
-    cover of a short that goes out today does not go out. The operator's OWN cover - a
-    proposal of their own for the short, the last step below - goes out either way. That
-    refusal of an exit-class order is why the repair was handed back; whether it may stand
-    is the owner's to say, and this test is what the answer changes."""
+    Real ``MMR.propose`` / ``MMR.approve``, the real proposal store and the coordinated
+    Trader with ``require_proposal_approval`` on; only the broker transport is a fake."""
     ctx = native_submit_owner
     conid = ctx.contract.conId
+    # The strategy buys 4; its pyramid add is refused between propose and approve; it sells its 4.
     at, add = _a_holding_of_four_whose_add_was_refused(ctx, monkeypatch)
     abandoned = add['payload']['proposal_id']
+    assert (ctx.proposals.get(abandoned).status, ctx.proposals.get(abandoned).rejection_reason) == (
+        'REJECTED', REFUSAL)
     ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=at(TS + pd.Timedelta(minutes=2))))
     _buy, closing = ctx.server.placed
     ctx.fill(closing)
     ctx.manager.manage_positions()
     assert ctx.manager.state.open_position(ctx.owner, conid) is None and ctx.server.inventory == 100
 
-    # Outside the strategy the account goes short. The server now calls the add's BUY 4 a reduction.
+    # Outside the strategy the account goes short. The server would now call the add's BUY 4 a reduction.
     ctx.server.inventory = -short
     assert ctx.server.order_reduces_exposure(ctx.contract, 'BUY', 4.0) is True
     assert ctx.server.split_for_order(ctx.contract, 'BUY', 4.0) == SplitPlan(reduces, opens)
 
-    # Somebody approves the leftover: it goes out, the reducing part as an exit.
-    assert ctx.sdk.approve(abandoned).is_success()
-    orders = ctx.server.placed[2:]
-    assert [stamp for trade in orders for stamp in _submitted(ctx, trade)] == sent
-    assert {trade.order.orderRef for trade in orders} == {f"{ctx.owner}|mmr:{add['intent_id']}"}
-    assert ctx.proposals.get(abandoned).status == 'EXECUTED'
-    for trade in orders:
-        ctx.fill(trade)
-    ctx.manager.manage_positions()
-    assert ctx.server.inventory == ends
-    # The fills are nobody's: the add's intent stays REJECTED and the strategy holds nothing.
+    # Refused all the same: the proposal was withdrawn with the opening it was created for.
+    refused = ctx.sdk.approve(abandoned)
+    assert not refused.is_success() and refused.error == f'Proposal #{abandoned} is REJECTED, not PENDING'
+    assert len(ctx.server.placed) == 2 and ctx.server.inventory == -short
+    assert ctx.proposals.get(abandoned).order_ids == []
+
+    # Not refused: the cover the operator asks for. It is an exit, and it is sent as one.
+    cover, _leverage, _snapshot = ctx.sdk.propose(
+        symbol=ctx.contract.symbol, action='BUY', quantity=short,
+        execution=ExecutionSpec(order_type='MARKET', exit_type='NONE'),
+        sec_type=ctx.contract.secType, exchange=ctx.contract.exchange, currency=ctx.contract.currency,
+        source='manual', reasoning='cover the short', metadata={'con_id': conid})
+    assert ctx.sdk.approve(cover).is_success()
+    _buy, _sell, covering = ctx.server.placed
+    assert (covering.order.action, covering.order.orderType, float(covering.order.totalQuantity),
+            covering.order.orderRef) == ('BUY', 'MKT', float(short), f'proposal|mmr:proposal:{cover}')
+    assert _submitted(ctx, covering) == [('BUY', float(short), True)]
+    ctx.fill(covering)
+    assert ctx.server.inventory == 0
     assert ctx.manager.state.open_position(ctx.owner, conid) is None
     assert [intent['status'] for intent in ctx.manager.intents.all(kind='OPEN')] == ['FILLED', 'REJECTED']
-
-    # What is left of a short is covered by a proposal of the operator's own - today, and with the repair.
-    if ends < 0:
-        cover, _leverage, _snapshot = ctx.sdk.propose(
-            symbol=ctx.contract.symbol, action='BUY', quantity=-ends,
-            execution=ExecutionSpec(order_type='MARKET', exit_type='NONE'),
-            sec_type=ctx.contract.secType, exchange=ctx.contract.exchange, currency=ctx.contract.currency,
-            source='manual', reasoning='cover the short', metadata={'con_id': conid})
-        assert ctx.sdk.approve(cover).is_success()
-        covering = ctx.server.placed[-1]
-        assert covering.order.orderRef == f'proposal|mmr:proposal:{cover}'
-        assert _submitted(ctx, covering) == [('BUY', float(-ends), True)]
-        ctx.fill(covering)
-        assert ctx.server.inventory == 0
 
 
 # ---------------------------------------------------------------------------
