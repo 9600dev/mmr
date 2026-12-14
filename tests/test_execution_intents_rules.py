@@ -36,7 +36,7 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 
 from trader.strategy import execution_intents as execution_intents_module
-from trader.strategy.execution_intents import TERMINAL, IntentStore, merge_exit_scopes, timestamp_text
+from trader.strategy.execution_intents import TERMINAL, IntentStore, merge_exit_scopes, next_status, timestamp_text
 
 OWNER, CONID = 'orb_alpha', 1111
 ENTRY = dt.datetime(2026, 7, 6, 10, 39, tzinfo=dt.timezone.utc)
@@ -194,6 +194,77 @@ def test_the_holding_an_execution_belongs_to_cannot_be_changed_once_set(store, f
     committed = _stored(store, intent['intent_id'])
     assert (committed['payload']['ownership_epoch'], committed['payload']['ownership_started_at']) == (EPOCH_A, 10.0)
     assert committed['status'] == 'CREATED' and committed['payload']['quantity'] == 5.0
+
+
+# ---------------------------------------------------------------------------
+# update: an intent that has finished stays finished (owner decision 64,
+# BUG-117 / BUG-118). `create` keeps one outstanding intent of a kind per
+# holding; a finished intent made outstanding again, beside the one created
+# since, gave the holding two - and the executor decides what to send from
+# "the outstanding intent of this kind".
+# ---------------------------------------------------------------------------
+
+_EVERY_STATUS = ['CREATED', 'WAITING', 'SUBMITTING', 'UNKNOWN', 'WORKING', 'FILLED', 'CANCELLED', 'REJECTED', 'RESOLVED']
+_ENDED = ['FILLED', 'CANCELLED', 'REJECTED', 'RESOLVED']
+_NOT_ENDED = ['CREATED', 'WAITING', 'SUBMITTING', 'UNKNOWN', 'WORKING']
+
+
+def test_where_a_status_may_go_for_every_pair_of_the_nine_and_for_no_status_asked():
+    """The whole table, written out: 20 of the 81 pairs keep the stored status - an ended one
+    asked to become one that has not ended - and every other pair takes the one asked for."""
+    kept = set()
+    for stored in _EVERY_STATUS:
+        assert next_status(stored, None) == stored and next_status(stored, '') == stored
+        for asked in _EVERY_STATUS:
+            answer = next_status(stored, asked)
+            if stored in _ENDED and asked in _NOT_ENDED:
+                assert answer == stored, f'{stored} was made {answer} again'
+                kept.add((stored, asked))
+            else:
+                assert answer == asked, f'{stored} asked to become {asked} is {answer}'
+    assert len(kept) == 20
+    assert set(_ENDED) == TERMINAL and set(_ENDED) | set(_NOT_ENDED) == set(_EVERY_STATUS)
+
+
+@pytest.mark.parametrize('asked', _NOT_ENDED)
+@pytest.mark.parametrize('ended', _ENDED)
+def test_a_finished_intent_stays_finished_and_the_rest_of_the_write_is_kept(store, store_clock, ended, asked):
+    """The status is not taken; the other fields of the same call are written; and the caller
+    can see it - its copy carries the stored status after the call."""
+    intent = store.create(OWNER, CONID, 'CLOSE', dict(bar_ts=ENTRY_TEXT))
+    store.update(intent, status=ended, cumulative_filled=0.0)
+    stale = copy.deepcopy(intent)
+    store_clock(lambda: 7000.0)
+    store.update(stale, status=asked, cumulative_filled=40.0, order_ids=[71])
+    committed = _stored(store, intent['intent_id'])
+    assert committed['status'] == ended, f'{ended} was made {committed["status"]} again'
+    assert committed['payload']['cumulative_filled'] == 40.0 and committed['payload']['order_ids'] == [71]
+    assert committed['updated'] == 7000.0
+    assert stale['status'] == ended and _facts(stale) == _facts(committed)
+    assert [_facts(row) for row in store.cached()] == [_facts(committed)]
+    assert store.all(strategy=OWNER, conid=CONID, kind='CLOSE', active=True) == []
+    successor = store.create(OWNER, CONID, 'CLOSE', dict(bar_ts=ENTRY_TEXT))
+    assert successor['intent_id'] != intent['intent_id'], 'the finished intent still held the claim'
+
+
+@pytest.mark.parametrize('later', _ENDED)
+@pytest.mark.parametrize('ended', _ENDED)
+def test_a_finished_intent_may_still_become_another_finished_one(store, ended, later):
+    """A CANCELLED order whose late fill completes it reads FILLED."""
+    intent = store.create(OWNER, CONID, 'PROTECTIVE', dict(bar_ts=ENTRY_TEXT))
+    store.update(intent, status=ended)
+    store.update(intent, status=later, cumulative_filled=140.0)
+    committed = _stored(store, intent['intent_id'])
+    assert committed['status'] == later == intent['status']
+    assert committed['payload']['cumulative_filled'] == 140.0
+
+
+@pytest.mark.parametrize('asked', _EVERY_STATUS)
+@pytest.mark.parametrize('held', _NOT_ENDED)
+def test_an_intent_that_has_not_finished_takes_the_status_it_is_asked_to(store, held, asked):
+    intent = store.create(OWNER, CONID, 'OPEN', dict(bar_ts=ENTRY_TEXT), status=held)
+    store.update(intent, status=asked)
+    assert _stored(store, intent['intent_id'])['status'] == asked == intent['status']
 
 
 def test_an_origin_can_be_recorded_while_no_holding_is_bound_yet(store):
