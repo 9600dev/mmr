@@ -311,9 +311,11 @@ MUTANTS = [
     ('w20 a would-restart line is announced as a restart', MARKER,
      '        if match is not None and match.group(3) == action:\n',
      '        if match is not None:\n', TRADER_TESTS, 'would_restart_line_is_not_a_restart'),
+    # The pulse's argument goes on after the gateway suffix since unit D07 (BUG-69: ` setup=pending`
+    # while a connection's subscription setup has not completed), so the suffix no longer ends the line.
     ('w21 the pulse has no gateway suffix', RUNTIME,
-     "(f' farms_down=[{\",\".join(farms_down)}]' if farms_down else '') + self._gateway_pulse_text(),\n",
-     "(f' farms_down=[{\",\".join(farms_down)}]' if farms_down else ''),\n", TRADER_TESTS, 'pulse_carries_the_state'),
+     "(f' farms_down=[{\",\".join(farms_down)}]' if farms_down else '') + self._gateway_pulse_text()\n",
+     "(f' farms_down=[{\",\".join(farms_down)}]' if farms_down else '')\n", TRADER_TESTS, 'pulse_carries_the_state'),
 ]
 
 
