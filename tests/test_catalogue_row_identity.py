@@ -433,9 +433,9 @@ def test_a_ticker_that_ends_in_a_dot_is_never_the_ticker_without_the_dot(db, sto
     assert BOEING['con_id'] not in service.sent_conids(), 'an order typed as `BA.` went out for Boeing'
 
 
-@pytest.mark.xfail(strict=True, reason='NEW-WP-27-2: a text with two dots and no exchange hint raises "too many values '
-                                       'to unpack (expected 2)" out of the TICKER.EXCHANGE split; `mmr resolve '
-                                       'BT.A.LSE` shows that message')
+# NEW-WP-27-2 / BUG-131, repaired: the text is refused by name (a ValueError, as before, that holds the text and
+# says to state the exchange). It raised "too many values to unpack (expected 2)" out of the TICKER.EXCHANGE split.
+# That the repair is the refusal and not a guess is tests/test_two_dot_symbol_text.py.
 def test_a_text_with_two_dots_is_answered_or_refused_by_name_never_with_an_unpacking_error(db):
     """`BT.A` is BT Group in London, so `BT.A.LSE` is a ticker that holds a dot written in the
     `TICKER.EXCHANGE` notation. Whatever the catalogue makes of it - the BT.A row, no row, or a
@@ -2019,10 +2019,8 @@ def test_a_ticker_with_two_dots_typed_with_no_exchange_is_never_ordered_as_the_t
         f'IB was asked {service.asked_of_ib()}')
 
 
-@pytest.mark.xfail(strict=True, reason='NEW-WP-27-2: a ticker with two dots typed with no exchange - `buy BCE.PR.A`, a '
-                                       'Toronto preferred share as IB writes it - dies in the TICKER.EXCHANGE split '
-                                       'with "too many values to unpack (expected 2)": it is neither resolved - from '
-                                       'the catalogue or from IB - nor refused by name')
+# NEW-WP-27-2 / BUG-131, repaired: `buy BCE.PR.A` with no exchange is refused by name (it died in the
+# TICKER.EXCHANGE split with "too many values to unpack (expected 2)"); with the exchange stated it is placed.
 @pytest.mark.parametrize('stored_too', [False, True], ids=['BCE.PR.A not stored', 'BCE.PR.A stored'])
 def test_an_order_for_a_ticker_with_two_dots_and_no_exchange_is_placed_or_refused_by_name(db, stored_too):
     """NEW-WP-27-2 where it costs most: on the order path, for a ticker that HAS two dots. IB lists the

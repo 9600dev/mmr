@@ -115,7 +115,18 @@ class UniverseAccessor():
     ) -> List[Tuple[Universe, SecurityDefinition]]:
         # Keep numeric ticker strings distinct from integer contract IDs.
         if type(symbol) is str and '.' in symbol and not exchange:
-            symbol, exchange = symbol.split('.')
+            parts = symbol.split('.')
+            # Exactly one dot is TICKER.EXCHANGE. With more the text cannot be
+            # read that way, and which dot ends the ticker (`BT.A.LSE`: BT.A on
+            # LSE, or `BCE.PR.A`: a ticker by itself) is not this method's to
+            # guess: it raised ValueError from the tuple unpacking before, with
+            # a text about unpacking values, and raises the same type now with
+            # the text it was given and how to state it.
+            if len(parts) != 2:
+                raise ValueError(
+                    f"'{symbol}' is not TICKER.EXCHANGE: it has more than one dot. For a ticker "
+                    f"that contains a dot, state the exchange separately (--exchange)")
+            symbol, exchange = parts
         key = (type(symbol), symbol, exchange, universe, sec_type)
         # A concurrent update cannot invalidate then be overwritten by the
         # result of a query that began against the old local catalogue.
