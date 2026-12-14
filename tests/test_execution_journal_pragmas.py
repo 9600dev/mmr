@@ -887,29 +887,32 @@ def test_a_close_asked_for_while_a_thread_is_inside_a_transaction_waits_until_it
         journal._finalizer()               # not `close`: a thread that ended holding the journal would keep it out
 
 
-# A finding made while writing the tests above, with no BUG id yet. The lock
-# is re-entrant, so the one thread it does not keep out is the thread that is
-# already inside: asked for a second transaction from inside its first, that
-# thread's BEGIN is refused as the second thread's would be, the rollback that
-# follows undoes what the OUTER transaction wrote - and the outer one, whose
-# commit has nothing left to commit, returns as if it had succeeded. No caller
-# in trader/ asks for a transaction from inside one today (scanned 2026-12-12:
-# no `with ...transaction()` body calls `transaction()`, or a method of its
-# own class that opens one), so this is a trap and not a loss that is
-# happening.
+# BUG-133 (found while writing the tests above, as NEW-WP-25-1). The lock is
+# re-entrant, so the one thread it does not keep out is the thread that is
+# already inside. Asked for a second transaction from inside its first, that
+# thread's BEGIN was refused as a second thread's would be, the rollback that
+# followed undid what the OUTER transaction had written - and the outer one,
+# whose commit had nothing left to commit, returned as if it had succeeded:
+# `a transaction returned without an error and the file holds []`. No caller
+# in trader/ asks for a transaction from inside one (scanned 2026-12-12: no
+# `with ...transaction()` body calls `transaction()`, or a method of its own
+# class that opens one), so it was a trap and not a loss that was happening:
+# the first change that nests would have lost an intent claim with no error.
+#
+# The journal now refuses the request itself, before anything is begun, and
+# rolls back nothing it did not begin. The first test is the pin as it was
+# written (it accepts either right answer for the outer transaction); the
+# ones after it say which answer the journal gives, and hold the neighbours
+# of the repair: nesting made to WORK, which would permit what was refused; a
+# refusal that stays after the transaction it was about is over, which would
+# refuse every later journal step of the order path, exits included; one
+# decided on what the CONNECTION says, which would keep a journal shut that
+# heals itself today; and one shared between journals.
 
-_A_TRANSACTION_ASKED_FOR_FROM_INSIDE_ONE = (
-    'NEW-WP-25-1: a transaction asked for from inside one, on the same thread, is refused and its rollback undoes '
-    'what the outer transaction wrote; the outer one still returns as if committed '
-    '(trader/data/execution_journal.py, ExecutionJournal.transaction: the lock is re-entrant, and the except arm '
-    'rolls back a transaction this call did not begin)')
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_A_TRANSACTION_ASKED_FOR_FROM_INSIDE_ONE)
 def test_a_transaction_that_returns_is_committed_also_when_another_was_asked_for_from_inside_it(tmp_path):
     """Whatever the inner one is told. For the outer one two answers are
     right: it is told that it did not happen, or what it wrote is in the
-    file. Told nothing, with nothing written, is what the journal does."""
+    file. Told nothing, with nothing written, is what the journal did."""
     journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
     committed = _other_connection(journal)
     try:
@@ -929,6 +932,211 @@ def test_a_transaction_that_returns_is_committed_also_when_another_was_asked_for
         assert not returned or 'outer' in on_file, (
             f'a transaction returned without an error and the file holds {on_file}; the transaction asked for '
             f'from inside it was told {inner_was_told!r}')
+    finally:
+        committed.close()
+        journal.close()
+
+
+def _statements_of_this_thread(journal):
+    """Every statement the journal's connection runs from here on for the
+    calling thread (the lifecycle tracker has a worker of its own)."""
+    ran, this = [], threading.get_ident()
+    journal._connection.set_trace_callback(
+        lambda statement: ran.append(statement.split()[0]) if threading.get_ident() == this else None)
+    return ran
+
+
+def test_a_transaction_asked_for_from_inside_one_is_refused_before_anything_is_begun(journal):
+    """For every owner of a journal. The request is refused as a misuse, in
+    words that name it; its body does not run; the connection is asked for
+    nothing on its behalf - no BEGIN that SQLite refuses, no ROLLBACK - and
+    the transaction it was made from goes on: what it wrote before the
+    request and what it writes after it are both committed."""
+    ran = _statements_of_this_thread(journal)
+    with journal.transaction() as conn:
+        conn.execute(_A_CLAIM, ('before',))
+        with pytest.raises(sqlite3.ProgrammingError, match='already inside one.*do not nest') as refusal:
+            with journal.transaction():
+                pytest.fail('the body of a transaction asked for from inside one ran')
+        assert journal.path in str(refusal.value)
+        assert conn.in_transaction, 'the outer transaction was ended by the refusal of the inner one'
+        conn.execute(_A_CLAIM, ('after',))
+    journal._connection.set_trace_callback(None)
+
+    assert ran == ['BEGIN', 'INSERT', 'INSERT', 'COMMIT']
+    committed = _other_connection(journal)
+    try:
+        assert committed.execute('SELECT intent_id FROM execution_intents ORDER BY intent_id').fetchall() == [
+            ('after',), ('before',)]
+    finally:
+        committed.close()
+
+
+def test_a_refusal_the_outer_body_does_not_catch_is_told_to_its_caller_and_nothing_of_it_is_written(tmp_path):
+    """The other right answer: the outer transaction is told, by the error
+    that passes through it, and is rolled back as any transaction that
+    raises - once, by the call that began it."""
+    journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
+    committed = _other_connection(journal)
+    try:
+        ran = _statements_of_this_thread(journal)
+        with pytest.raises(sqlite3.ProgrammingError, match='do not nest'):
+            with journal.transaction() as conn:
+                conn.execute(_A_CLAIM, ('outer',))
+                with journal.transaction():
+                    pytest.fail('the body of a transaction asked for from inside one ran')
+        journal._connection.set_trace_callback(None)
+        assert ran == ['BEGIN', 'INSERT', 'ROLLBACK']
+        assert committed.execute('SELECT intent_id FROM execution_intents').fetchall() == []
+    finally:
+        committed.close()
+        journal.close()
+
+
+def _refused_and_caught(journal):
+    with journal.transaction() as conn:
+        conn.execute(_A_CLAIM, ('outer',))
+        for _ in range(2):                                     # asked twice: refused twice
+            with pytest.raises(sqlite3.ProgrammingError):
+                with journal.transaction():
+                    pytest.fail('nested')
+
+
+def _refused_and_not_caught(journal):
+    with pytest.raises(sqlite3.ProgrammingError):
+        with journal.transaction() as conn:
+            conn.execute(_A_CLAIM, ('outer',))
+            with journal.transaction():
+                pytest.fail('nested')
+
+
+def _refused_and_then_the_outer_body_raises(journal):
+    with pytest.raises(KeyError):
+        with journal.transaction() as conn:
+            conn.execute(_A_CLAIM, ('outer',))
+            with pytest.raises(sqlite3.ProgrammingError):
+                with journal.transaction():
+                    pytest.fail('nested')
+            raise KeyError('decided against it')
+
+
+def _interrupted_before_it_began(journal):
+    real = journal._connection
+    journal._connection = _ItsNextBeginIsInterrupted(real)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with journal.transaction():
+                pytest.fail('the body ran without a transaction')
+    finally:
+        journal._connection = real
+
+
+def _refused_the_write_lock(journal):
+    holder = _other_connection(journal)
+    try:
+        with journal.transaction() as conn:
+            conn.execute('PRAGMA busy_timeout=20')
+        holder.execute('BEGIN IMMEDIATE')
+        with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+            with journal.transaction():
+                pytest.fail('the body ran without the write lock')
+        holder.execute('ROLLBACK')
+    finally:
+        holder.close()
+
+
+def _its_commit_fails_and_then_its_rollback(journal):
+    real = journal._connection
+    journal._connection = _ItsNextRollbackFails(_ItsNextCommitFails(real))
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            with journal.transaction() as conn:
+                conn.execute(_A_CLAIM, ('outer',))
+    finally:
+        journal._connection = real
+
+
+# What a transaction of the journal went through -> the rows it left in the file.
+_BEFORE_THE_NEXT_TRANSACTION = {
+    'a nested request, refused and caught': (_refused_and_caught, [('outer',)]),
+    'a nested request, refused and not caught': (_refused_and_not_caught, []),
+    'a nested request, refused, and then its own body raised': (_refused_and_then_the_outer_body_raises, []),
+    'interrupted before it began': (_interrupted_before_it_began, []),
+    'refused the write lock': (_refused_the_write_lock, []),
+    'its commit failed, and then its rollback': (_its_commit_fails_and_then_its_rollback, []),
+}
+
+
+@pytest.mark.parametrize('before', sorted(_BEFORE_THE_NEXT_TRANSACTION))
+def test_the_refusal_is_over_with_the_transaction_it_was_about(tmp_path, before):
+    """Whatever a transaction went through - a request from inside it, caught
+    or not; a failure of its own before it began or while it ended - the
+    NEXT transaction asked of the journal is made: by the same thread, and by
+    another. A journal that still believed a thread to be inside would refuse
+    every later claim, reservation and checkpoint - the journal steps of
+    every order, exits included - until the service is restarted."""
+    went_through, left = _BEFORE_THE_NEXT_TRANSACTION[before]
+    journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
+    committed = _other_connection(journal)
+    try:
+        went_through(journal)
+        with journal.transaction() as conn:
+            conn.execute(_A_CLAIM, ('same-thread',))
+        with _a_worker_that_stays(journal, 'another-thread') as told:
+            assert told == {'another-thread': 'written'}, told
+        assert committed.execute('SELECT intent_id FROM execution_intents ORDER BY intent_id').fetchall() == sorted(
+            [('another-thread',), ('same-thread',), *left])
+    finally:
+        committed.close()
+        journal._finalizer()               # not `close`: a thread that ended holding the journal would keep it out
+
+
+def test_a_transaction_of_another_journal_may_be_asked_for_from_inside_one(tmp_path):
+    """What is refused is a second transaction of the SAME journal. Two
+    journals are two connections: a transaction of one, asked for from inside
+    a transaction of the other, is its own and is committed on its own."""
+    journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
+    another = ExecutionJournal(str(tmp_path / 'another.duckdb'))
+    try:
+        with journal.transaction() as conn:
+            conn.execute(_A_CLAIM, ('outer',))
+            with another.transaction() as other:
+                other.execute(_A_CLAIM, ('of-the-other',))
+            of_the_other = _other_connection(another)
+            try:
+                assert of_the_other.execute('SELECT intent_id FROM execution_intents').fetchall() == [
+                    ('of-the-other',)]
+            finally:
+                of_the_other.close()
+        committed = _other_connection(journal)
+        try:
+            assert committed.execute('SELECT intent_id FROM execution_intents').fetchall() == [('outer',)]
+        finally:
+            committed.close()
+    finally:
+        journal.close()
+        another.close()
+
+
+def test_a_transaction_left_open_on_the_connection_is_ended_by_the_call_that_finds_it(tmp_path):
+    """Not a nested request, and not refused as one: a transaction that
+    something left open on the journal's connection, with no thread inside
+    `transaction`. As before the repair, the call that finds it has its BEGIN
+    refused by SQLite and its rollback ends what was left; the call after
+    that is made. Were "inside a transaction" read off the connection, every
+    call would be refused from here on and nothing would ever end it."""
+    journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
+    committed = _other_connection(journal)
+    try:
+        journal._connection.execute('BEGIN IMMEDIATE')
+        journal._connection.execute(_A_CLAIM, ('left-open',))
+        with pytest.raises(sqlite3.OperationalError, match='within a transaction'):
+            with journal.transaction():
+                pytest.fail('the body ran inside a transaction that was not its own')
+        assert not journal._connection.in_transaction
+        with journal.transaction() as conn:
+            conn.execute(_A_CLAIM, ('after',))
+        assert committed.execute('SELECT intent_id FROM execution_intents').fetchall() == [('after',)]
     finally:
         committed.close()
         journal.close()

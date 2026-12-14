@@ -19,6 +19,10 @@ class ExecutionJournal:
         self.path = (os.path.realpath(os.path.expanduser(database_path))
                      + '.execution.sqlite3')
         self._lock = threading.RLock()
+        # True while a transaction of this journal is open. Read and written
+        # only by a thread that holds _lock - which is re-entrant, so the one
+        # thread that can find it set is the thread that is inside.
+        self._inside_transaction = False
         self._connection = sqlite3.connect(self.path, timeout=5.0, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute('PRAGMA journal_mode=WAL')
@@ -68,15 +72,36 @@ class ExecutionJournal:
 
     @contextlib.contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
+        """One transaction: committed when the block returns, rolled back
+        when it raises. Transactions do not nest. A thread that asks for one
+        from inside one is refused before anything is begun, and the
+        transaction it is inside is left as it was: it commits what it wrote,
+        or - when the refusal is not caught - raises."""
         with self._lock:
+            if self._inside_transaction:
+                # The lock let this thread in a second time. Its BEGIN would
+                # be refused by SQLite, and the rollback below would then
+                # undo what the OUTER transaction wrote - which would go on
+                # to return as if it had committed. Decided on this flag and
+                # not on conn.in_transaction: a transaction left open on the
+                # connection by anything else is still ended by the rollback
+                # that follows a refused BEGIN.
+                raise sqlite3.ProgrammingError(
+                    f'a transaction of the execution journal {self.path} was asked for by a thread that is '
+                    f'already inside one: journal transactions do not nest; nothing was begun and the open '
+                    f'transaction was not rolled back')
             conn = self._connection
+            self._inside_transaction = True
             try:
-                conn.execute('BEGIN IMMEDIATE')
-                yield conn
-                conn.commit()
-            except BaseException:
-                conn.rollback()
-                raise
+                try:
+                    conn.execute('BEGIN IMMEDIATE')
+                    yield conn
+                    conn.commit()
+                except BaseException:
+                    conn.rollback()
+                    raise
+            finally:
+                self._inside_transaction = False
 
     def close(self):
         with self._lock:
