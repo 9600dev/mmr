@@ -302,6 +302,45 @@ def test_main_leaves_this_process_as_it_found_it(entry_point):
         root.removeHandler(hears)
 
 
+def test_the_prompt_leaves_this_process_as_it_found_it(entry_point, monkeypatch):
+    """The same for the other branch of main(): `mmr` with no arguments. When
+    the prompt is left, what main() switched on is switched off - the logger
+    class, the filters on the root and on a logger that existed before, and a
+    record logged afterwards reaches the handlers again and not the command
+    line's file. And the process-wide threshold is asked for twice, in this
+    order: nothing below WARNING while the prompt is up, nothing at all for
+    what is left of the process once it is left."""
+    class Hears(logging.Handler):
+        heard: list = []
+
+        def emit(self, record):
+            self.heard.append(record.getMessage())
+
+    thresholds = []
+    monkeypatch.setattr(logging, 'disable', lambda level=logging.CRITICAL: thresholds.append(level))
+    monkeypatch.setattr(cli, 'repl', lambda mmr: logging.getLogger('trader.sdk').warning('AT-THE-PROMPT'))
+    hears, root = Hears(), logging.getLogger()
+    root.addHandler(hears)
+    before = (logging.getLoggerClass(), list(root.filters), list(logging.getLogger('trader.sdk').filters))
+    try:
+        sdk = argparse.Namespace(connect=lambda **kwargs: None, close=lambda: None)
+        assert entry_point([], sdk) == 0
+        assert hears.heard == []                                         # at the prompt: no handler
+        (line,) = run_log(entry_point)
+        assert f'[mmr (interactive) pid={os.getpid()}]' in line and 'AT-THE-PROMPT' in line
+        logging.getLogger('trader.sdk').error('AFTERWARDS')
+        logging.getLogger('made_after_the_prompt').error('AFTERWARDS-TOO')
+        assert hears.heard == ['AFTERWARDS', 'AFTERWARDS-TOO']
+        assert (logging.getLoggerClass(), list(root.filters), list(logging.getLogger('trader.sdk').filters)) == before
+        assert [line for line in run_log(entry_point) if 'AFTERWARDS' in line] == []
+        assert logging_helper._command_line_restore is None
+        assert thresholds == [logging.INFO, logging.CRITICAL]
+    finally:
+        root.removeHandler(hears)
+        if logging_helper._command_line_restore is not None:             # a failure here is not the next test's
+            logging_helper._command_line_restore()
+
+
 # --------------------------------------------------------------------------
 # the mechanism
 # --------------------------------------------------------------------------
