@@ -3671,7 +3671,7 @@ class Trader():
                 # An unavailable journal must not hide fresh broker evidence
                 # from an already-owned emergency reduction.
                 await asyncio.to_thread(tracker.flush, 1.0)
-                tracker.mark_replay_complete()
+                self._note_replay_acknowledgement(ib, tracker, tracker.mark_replay_complete())
                 if getattr(self, '_execution_replay_failed', False):
                     logging.info('broker execution replay RECOVERED; opening readiness restored '
                                  '(replay_required=%s)', tracker.health['replay_required'])
@@ -3681,10 +3681,70 @@ class Trader():
                 self._execution_history_ready = False
                 self._execution_history_ib = None
                 self._execution_replay_failed = True
+                self._execution_replay_refused = (ib, 0)    # not a replay that finished its IB requests
                 logging.warning('broker execution replay incomplete: %s: %s (new exposure stays disabled; '
                                 'retrying every %ss while replay is required)',
                                 type(ex).__name__, ex, self._EXECUTION_REPLAY_RETRY_S)
                 return False
+
+    def _note_replay_acknowledgement(self, ib, tracker, acknowledged) -> None:
+        """A replay read IB's whole answer on ``ib``; did the tracker take it?
+
+        A replay in which the tracker refused an observation is not complete
+        (OrderLifecycleTracker.mark_replay_complete), so the tracker goes on
+        owing one and every reader of ``replay_required`` goes on waiting.
+        Two things follow here. The operator is told WHAT could not be read:
+        one ERROR per connection for each thing refused, its repeats at DEBUG.
+        And the replays that ended that way - for that reason alone, one after
+        the other, on this connection - are counted, for execution_snapshot
+        (_replay_left_to_the_retry)."""
+        what, alone = '', False
+        refusal = getattr(tracker, 'replay_refusal', None)
+        if acknowledged is False and callable(refusal):
+            try:
+                what, alone = refusal()
+            except Exception:
+                what, alone = '', False
+            if not isinstance(what, str):
+                what, alone = '', False
+        previous_ib, refused = getattr(self, '_execution_replay_refused', (None, 0))
+        if what and alone is True:
+            refused = (refused if previous_ib is ib else 0) + 1
+        else:
+            refused = 0     # acknowledged, or something else is in the way as well
+        self._execution_replay_refused = (ib, refused)
+        if not what:
+            return
+        reported_ib, reported = getattr(self, '_execution_replay_refusals_reported', (None, frozenset()))
+        if reported_ib is not ib:
+            reported = frozenset()
+        if what in reported:
+            logging.debug('broker execution replay still not complete: the order tracker could not read %s', what)
+            return
+        self._execution_replay_refusals_reported = (ib, reported | {what})
+        logging.error('broker execution replay is NOT complete: the order tracker could not read %s. '
+                      'New exposure stays disabled, and no reservation is released because the broker does '
+                      'not report its order, until a replay has read every order the broker lists '
+                      '(retried every %ss)', what, self._EXECUTION_REPLAY_RETRY_S)
+
+    def _replay_left_to_the_retry(self) -> bool:
+        """Should execution_snapshot leave the replay the tracker owes to the
+        30 s retry?
+
+        Only in one lasting state: this connection has replayed, its last two
+        replays both read IB's whole answer and both ended with nothing in the
+        way but an observation the tracker refused, and this connection's
+        periodic retry is armed. The broker is then listing an order the
+        tracker cannot read, another replay a moment later reads the same
+        list, and without this every executor pass would ask IB for its
+        history twice. After ONE such replay the snapshot still replays at
+        once, so an observation refused once (a full queue) is recovered as
+        fast as it always was; and where no retry is armed for this
+        connection the snapshot stays the one that asks."""
+        ib = self.client.ib
+        refused_ib, refused = getattr(self, '_execution_replay_refused', (None, 0))
+        return (refused_ib is ib and refused >= 2 and self._history_replayed()
+                and getattr(self, '_execution_replay_retry_ib', None) is ib)
 
     # A failed startup replay used to disable every open until something else
     # (a reconnect, an execution_snapshot RPC) happened to trigger a replay.
@@ -3702,6 +3762,8 @@ class Trader():
         disposable = self.scheduler.schedule_periodic(
             self._EXECUTION_REPLAY_RETRY_S, lambda _state: self._retry_execution_replay_if_required())
         self.disposables.append(disposable)
+        # The connection this retry was armed on (_replay_left_to_the_retry).
+        self._execution_replay_retry_ib = self.client.ib
 
     def _retry_execution_replay_if_required(self) -> Optional['asyncio.Task']:
         """One scheduler tick: if the broker replay is still required and IB
@@ -3768,8 +3830,9 @@ class Trader():
         account_confirmed = False
         positions = []
         tracker = getattr(self, 'order_tracker', None)
-        if (not self._history_replayed()
-                or tracker is not None and tracker.health['replay_required']):
+        if ((not self._history_replayed()
+                or tracker is not None and tracker.health['replay_required'])
+                and not self._replay_left_to_the_retry()):
             await self._replay_broker_executions()
         try:
             fresh_trades = await single_flight(

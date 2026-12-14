@@ -1157,9 +1157,6 @@ def test_a_replay_whose_only_order_could_not_be_read_is_not_acknowledged(journal
     assert journal.tracker.health['replay_required'] is True and journal.tracker.health['healthy'] is False
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-52: _ingest_error is one slot that the worker clears after ANY later successful persist, so a replay '
-    'that contained an unreadable order is acknowledged as soon as a readable one of the same answer is journaled'))
 @pytest.mark.parametrize('listing', ['unreadable order listed first', 'unreadable order listed last'])
 def test_a_replay_with_an_order_the_tracker_could_not_read_is_never_acknowledged(journal, listing):
     """Order 17 cannot be read, order 18 is fine. Wherever 17 stands in the

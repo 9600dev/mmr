@@ -85,7 +85,14 @@ class OrderLifecycleTracker:
         self._worker: Optional[threading.Thread] = None
         self._delivery_worker: Optional[threading.Thread] = None
         self._temporary = None
+        # Two slots, because different things forget them. An observation the
+        # tracker REFUSED (_observe, the buffered arm of _start_worker) was not
+        # ingested and no later journal write makes it so: only the next
+        # begin_replay() forgets it. A journal write that failed in the worker
+        # is retried, and is forgotten when it lands.
         self._ingest_error = ''
+        self._unread = ''            # names the first observation refused since begin_replay()
+        self._persist_error = ''
         self._delivery_error = ''
         self._identity_error = ''
         self._replay_required = False
@@ -153,6 +160,7 @@ class OrderLifecycleTracker:
                         self._queue.put_nowait((raw, row, receipt))
                     except ValueError as exc:
                         self._ingest_error = str(exc)
+                        self._unread = self._unread or f'{self._name_row(raw)}: {exc}'
                         self._replay_required = True
                         logging.exception('buffered broker identity requires replay')
                     finally:
@@ -294,7 +302,8 @@ class OrderLifecycleTracker:
 
     @property
     def health(self) -> dict:
-        error = '; '.join(part for part in (self._ingest_error, self._delivery_error, self._identity_error) if part)
+        error = '; '.join(part for part in (self._ingest_error, self._persist_error, self._delivery_error,
+                                            self._identity_error) if part)
         return {'healthy': not bool(error) and not self._replay_required and not self._pending_submissions,
                 'pending': self._queue.unfinished_tasks,
                 'pending_submissions': len(self._pending_submissions),
@@ -364,15 +373,63 @@ class OrderLifecycleTracker:
         return [row for row in receipts if order_ids is None or row['orderId'] in order_ids]
 
     def mark_replay_complete(self) -> bool:
-        """Acknowledge an authoritative broker replay after its queue drained."""
-        if self._queue.unfinished_tasks or self._ingest_error or self._identity_error:
+        """Acknowledge an authoritative broker replay after its queue drained.
+
+        A replay in which the tracker refused an observation is not complete,
+        wherever the refused order stood in the broker's answer and whatever
+        was journaled after it: that order was not ingested."""
+        if (self._queue.unfinished_tasks or self._ingest_error or self._persist_error
+                or self._identity_error):
             return False
         self._replay_required = False
         return True
 
     def begin_replay(self):
-        """Suspend new-exposure authority until broker history is observed."""
+        """Suspend new-exposure authority until broker history is observed.
+
+        This, and nothing else, forgets an observation the tracker refused:
+        the replay that starts here hands it every order again."""
         self._replay_required = True
+        self._ingest_error = ''
+        self._unread = ''
+
+    def replay_refusal(self) -> tuple[str, bool]:
+        """(what the tracker refused to read since the last ``begin_replay()``,
+        whether that ALONE keeps the replay from being acknowledged).
+
+        ``('', False)`` when it read everything it was given."""
+        reason = self._ingest_error
+        if not reason:
+            return '', False
+        alone = not (self._queue.unfinished_tasks or self._persist_error or self._identity_error)
+        return self._unread or reason, alone
+
+    @staticmethod
+    def _name_row(row) -> str:
+        return (f"order {row.get('orderId', 0)} (client {row.get('clientId', 0)}, permanent id "
+                f"{row.get('permId', 0)}, {row.get('action', '')} {row.get('symbol', '')}, "
+                f"status {row.get('status', '')})")
+
+    @staticmethod
+    def _name_observation(trade, fill=None) -> str:
+        """Name an observation for the operator. It is called for one that
+        could not be read, so it asks for nothing it may not get and never
+        raises."""
+        try:
+            order = getattr(trade, 'order', None)
+            status = getattr(trade, 'orderStatus', None)
+            contract = getattr(trade, 'contract', None)
+            execution = getattr(fill, 'execution', None)
+            permanent = ' / '.join(str(identity) for identity in sorted(
+                {int(getattr(source, 'permId', 0) or 0) for source in (order, status, execution)} - {0})) or '0'
+            named = (f"order {getattr(execution, 'orderId', 0) or getattr(order, 'orderId', 0) or 0} "
+                     f"(client {getattr(execution, 'clientId', None) or getattr(order, 'clientId', 0) or 0}, "
+                     f"permanent id {permanent}, {getattr(order, 'action', '') or ''} "
+                     f"{getattr(contract, 'symbol', '') or ''}, status {getattr(status, 'status', '') or ''})")
+            exec_id = getattr(execution, 'execId', '') or ''
+            return f'{named}, execution {exec_id}' if exec_id else named
+        except Exception:
+            return 'an observation that cannot be named'
 
     def on_trade(self, trade, *, completed: bool = False) -> None:
         self._observe(trade, completed=completed)
@@ -494,10 +551,12 @@ class OrderLifecycleTracker:
                     self.flush()
         except queue.Full:
             self._ingest_error = 'broker event queue full; execution replay required'
+            self._unread = self._unread or f'{self._name_observation(trade, fill)}: {self._ingest_error}'
             self._replay_required = True
             logging.critical(self._ingest_error)
         except Exception as exc:
             self._ingest_error = str(exc)
+            self._unread = self._unread or f'{self._name_observation(trade, fill)}: {exc}'
             self._replay_required = True
             logging.exception('order lifecycle observation failed')
 
@@ -653,7 +712,9 @@ class OrderLifecycleTracker:
                         pass
                 if pending is not None:
                     self._persist_observation(pending[1])
-                    self._ingest_error = ''
+                    # This thread's own failure only: a journal write that
+                    # landed says nothing about an observation that was refused.
+                    self._persist_error = ''
                     self._queue.task_done()
                     pending = None
                     self._delivery_wake.set()
@@ -661,9 +722,9 @@ class OrderLifecycleTracker:
                     self._wake.wait()
                     self._wake.clear()
             except Exception as exc:
-                if self._ingest_error != str(exc):
+                if self._persist_error != str(exc):
                     logging.warning('broker journal delivery will retry: %s', exc)
-                self._ingest_error = str(exc)
+                self._persist_error = str(exc)
                 self._wake.wait(.1)
                 self._wake.clear()
 
