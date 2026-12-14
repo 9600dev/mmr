@@ -91,6 +91,12 @@ THE_LIST = {
         'the quarantined_at column of a bar that was refused',
     ('trader/listeners/ib_history_worker.py', 'missing_session_days', NOT_PYTHONS):
         'the venue\'s current day, when the caller hands over no instant',
+    # Unit C32 (BUG-271, the trader's half): TradeExecutioner._cancel_log_clock = staticmethod(time.monotonic).
+    # Read by _say_cancel_not_made alone, which chooses between logging.error and logging.debug for a cancel
+    # the trader has already decided not to make; no request is looked up, decided or answered by it.
+    ('trader/trading/executioner.py', 'TradeExecutioner', BOUND_AT_IMPORT):
+        'how often the ERROR line for one and the same cancel the trader does not make is said again (every '
+        '300 s while it is asked) - it rations a log line; the cancel is decided and answered without it',
 }
 
 _WALL_CLOCK_READERS = {'now', 'utcnow', 'today'}
