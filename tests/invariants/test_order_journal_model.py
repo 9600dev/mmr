@@ -1605,9 +1605,6 @@ def test_a_send_that_never_arrived_is_released_only_together_with_its_record():
     assert records[0]['reason'].strip()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-38: a claim classified as a phantom is left out of the capacity sum before its audit row is '
-    'attempted, so a failed (or impossible) audit write still releases its shares for that evaluation'))
 @pytest.mark.parametrize('failure', [
     OSError('database or disk is full'), sqlite3.OperationalError('database is locked'),
     sqlite3.IntegrityError('constraint failed'), TimeoutError('journal write timed out'), None,
