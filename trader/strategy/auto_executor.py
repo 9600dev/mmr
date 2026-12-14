@@ -3020,6 +3020,7 @@ class AutoExecutor:
         if outside is not None:
             raise OutsideRegularSession(outside)
         self._say_exit_rule_note(work)
+        self._say_unreadable_probability(work, directive)
         payload = dict(bar_ts=timestamp_text(work.bar_ts), quantity=directive.quantity,
                        amount=work.trade_amount if not directive.quantity and work.trade_amount > 0 else None,
                        probability=max(0.0, min(1.0, work.probability)), risk=work.risk,
@@ -3055,6 +3056,35 @@ class AutoExecutor:
                             logging.error if note['level'] == 'ERROR' else logging.warning,
                             'auto-executor: %s conId %s: %s (once for this value)',
                             work.strategy_name, work.conid, note['text'])
+        except Exception:
+            pass
+
+    def _say_unreadable_probability(self, work: SignalWork, directive: Directive) -> None:
+        """One ERROR when an entry is about to be SIZED from a probability that
+        is not a finite number.
+
+        The record below clamps the probability with ``max(0.0, min(1.0, p))``,
+        which gives 1.0 for a NaN and for +infinity and 0.0 for -infinity, and
+        an entry that states neither a quantity nor a fixed amount is sized by
+        the result. What size such an entry SHOULD get is the owner's
+        (decision 176); this names the number and the confidence it is sized
+        as, once per strategy, instrument and value, and changes neither. Only
+        a strategy run in-process can hand over such a number: one cannot
+        cross from a strategy's own process. Nothing raised here leaves this
+        method; a probability that is no number at all fails in the clamp as
+        it always did.
+        """
+        try:
+            probability = work.probability
+            if isinstance(probability, bool) or not isinstance(probability, (int, float)):
+                return
+            if math.isfinite(probability) or directive.quantity or work.trade_amount > 0:
+                return
+            self._warn_once(('unreadable_probability', work.strategy_name, work.conid, repr(probability)),
+                            logging.error,
+                            'auto-executor: %s conId %s: probability=%r is not a finite number: the entry states '
+                            'no quantity and no fixed amount and is sized as confidence %s (once for this value)',
+                            work.strategy_name, work.conid, probability, max(0.0, min(1.0, probability)))
         except Exception:
             pass
 
