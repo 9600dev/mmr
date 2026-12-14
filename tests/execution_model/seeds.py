@@ -664,6 +664,15 @@ COMPAT = 'trader/common/ib_compat.py'
 EXECUTOR = 'trader/strategy/auto_executor.py'
 STOP = 'trader/trading/protective_stop.py'
 GATE = 'trader/trading/risk_gate.py'
+# The pure, contracted modules the order path's decisions were extracted into (the verification packages). A
+# seed of a rule that lives in one of them is the rule's body AND the clauses of its contract that restate
+# it: with the body alone the contract raises, which is another program than the one the row is of.
+VALUATION = 'trader/trading/gate_valuation.py'
+EVIDENCE = 'trader/trading/gate_evidence.py'
+CAPACITY = 'trader/trading/reduction_capacity.py'
+RESIZE = 'trader/trading/resize_plan.py'
+DECISION = 'trader/trading/gate_decision.py'
+AUTHORIZATION = 'trader/trading/proposal_authorization.py'
 
 # Where a row that the design's table does not have is from (``Seed.since``).
 REVIEW = 'the review of this matrix (2026-12-12): a seed made to see whether the matrix would miss it'
@@ -1084,9 +1093,17 @@ SEEDS = _table(
             'test_i3_a_short_is_left_the_way_a_long_is'))),
          sources=('J4:JS2',)),
     Seed('JS3', "the approve path values a short-opening SELL limit at the client's limit", (
-        Edit(RUNTIME,
-             "            if limit_value is not None and action == 'BUY':\n",
-             '            if limit_value is not None:\n'),),
+        Edit(VALUATION,
+             "    if limit_value is not None and action == 'BUY':\n",
+             '    if limit_value is not None:\n'),
+        # ... and what the contract of the valuation says of it: "a BUY whose limit bounds its cost" is any order
+        # with a limit, and no live price is asked for one (as the code this row is of asked for none).
+        Edit(VALUATION,
+             "    return action == 'BUY' and order_type != 'MARKET' and bool(limit_price)\n",
+             "    return order_type != 'MARKET' and bool(limit_price)\n"),
+        Edit(VALUATION,
+             "    return not (_limit_bound(order_type, limit_price) is not None and action == 'BUY')\n",
+             '    return not (_limit_bound(order_type, limit_price) is not None)\n')),
          '1', 'I1b; I1a in the quote-silent world', (
         # A short at a limit of 1.00 on a 10.00 stock: where nothing is wrong the gate is shown a tenth of what it
         # costs; where there is no quote it is valued at its own limit, and opens.
@@ -1199,9 +1216,13 @@ SEEDS = _table(
         Expect('I3/unplaced', scenarios('outage/nominal/long-100/prompt/d3'), tier=2)),
          sources=('J4:JS8', 'FS:JS8')),
     Seed('JS9', 'the approve path shows the risk gate 1 % of what an opening BUY limit is worth', (
-        Edit(RUNTIME,
-             '                position_value = abs(float(quantity) * limit_value) * multiplier\n',
-             '                position_value = abs(float(quantity) * limit_value) * multiplier * 0.01\n'),),
+        Edit(VALUATION,
+             '        return (abs(float(quantity) * limit_value) * multiplier, True)\n',
+             '        return (abs(float(quantity) * limit_value) * multiplier * 0.01, True)\n'),
+        # ... and the clause of its contract that states the bound.
+        Edit(VALUATION,
+             '            return limit is None or value >= size * limit * scale\n',
+             '            return limit is None or value >= size * limit * scale * 0.01\n')),
          '1', 'I1b', (
         # Nothing refuses: the order is placed, in every world in which an opening BUY limit may be. What is wrong
         # is what the real gate was shown for it, which only a rule that reads the gate's own arguments can say.
@@ -1322,9 +1343,18 @@ SEEDS = _table(
                also=('I2/entry-fills',))),
          sources=('J5:S10',)),
     Seed('S11', 'the chokepoint accepts an opening token whose gate record holds a check that could not be read', (
-        Edit(EXECUTIONER,
-             "                            if str(v).split(':', 1)[0] in ('fail', 'unevaluable'))",
-             "                            if str(v).split(':', 1)[0] in ('fail',))"),),
+        Edit(EVIDENCE,
+             "    return str(value).split(':', 1)[0] in ('fail', 'unevaluable')\n",
+             "    return str(value).split(':', 1)[0] in ('fail',)\n"),
+        # ... and the three places in which the contracts of the rule say what disqualifies a record.
+        Edit(EVIDENCE,
+             "        str(_.value) in ('fail', 'unevaluable')\n"
+             "        or str(_.value).startswith(('fail:', 'unevaluable:'))),\n",
+             "        str(_.value) in ('fail',)\n"
+             "        or str(_.value).startswith(('fail:',))),\n"),
+        Edit(EVIDENCE,
+             "str(state) in ('fail', 'unevaluable') or str(state).startswith(('fail:', 'unevaluable:'))",
+             "str(state) in ('fail',) or str(state).startswith(('fail:',))", count=3)),
          '1', 'CP', (
         # No path builds such a token: only the table hands the chokepoint one, in the half of it that is new
         # exposure beside a database that is current.
@@ -1332,13 +1362,25 @@ SEEDS = _table(
         Expect('CP/placed', pinned('test_cp_the_chokepoint_places_what_the_rule_allows_and_nothing_else'))),
          sources=('J5:S11',)),
     Seed('S12', 'working reductions reserve their maximum, not their sum: a third exit goes out beside two', (
-        Edit(EXECUTIONER,
-             '                else:\n'
-             '                    independent += qty\n'
-             '            return independent + sum(groups.values())',
-             '                else:\n'
-             '                    independent = max(independent, qty)\n'
-             '            return independent + sum(groups.values())'),),
+        Edit(CAPACITY,
+             '            independent += quantity\n',
+             '            independent = max(independent, quantity)\n'),
+        # ... and the three clauses of its contract that state the sum.
+        Edit(CAPACITY,
+             '               or _.result >= functools.reduce(\n'
+             '                   operator.add, [q for q, g, t in _.orders if not (g and t in (1, 2))], 0.0)),\n',
+             '               or _.result >= functools.reduce(\n'
+             '                   max, [q for q, g, t in _.orders if not (g and t in (1, 2))], 0.0)),\n'),
+        Edit(CAPACITY,
+             '                       functools.reduce(\n'
+             '                           operator.add, '
+             '[q for q, g, t in _.orders if not (g and t in (1, 2))], 0.0))),\n',
+             '                       functools.reduce(\n'
+             '                           max, '
+             '[q for q, g, t in _.orders if not (g and t in (1, 2))], 0.0))),\n'),
+        Edit(CAPACITY,
+             '               or _.result == functools.reduce(operator.add, [q for q, _g, _t in _.orders], 0.0)),\n',
+             '               or _.result == functools.reduce(max, [q for q, _g, _t in _.orders], 0.0)),\n')),
          '2', 'I2', (
         # It takes three exits: two that fit beside each other, and a third that the sum of them leaves no room
         # for and their maximum does (`simple.sell-40-mkt`, twice over, and one more: 120 against 100). Nothing
@@ -1386,9 +1428,17 @@ SEEDS = _table(
         Expect('I3/unplaced', pinned(f'{AN_EXIT_GOES_OUT}[every US session is shut]'))),
          sources=('J6:J3',)),
     Seed('J6', 'a resize that is asked to grow the position sells instead: the refusal of a grow is lost', (
-        Edit(RUNTIME,
-             '        if held * target_quantity < 0 or abs(target_quantity) > abs(held):\n',
-             '        if held * target_quantity < 0:\n'),),
+        Edit(RESIZE,
+             '    if not ((held > 0 and 0 <= target < held) or (held < 0 and held < target <= 0)):\n',
+             '    if not ((held > 0 and 0 <= target) or (held < 0 and target <= 0)):\n'),
+        # ... and the two clauses of its contract that state the refusal of a grow.
+        Edit(RESIZE,
+             '               or not (_other_side_of_zero(_.held, _.target)\n'
+             '                       or _beyond_the_position(_.held, _.target))),\n',
+             '               or not _other_side_of_zero(_.held, _.target)),\n'),
+        Edit(RESIZE,
+             '               or _.result.quantity <= abs(_.held)),\n',
+             '               or True),\n')),
          '1', 'I6', (
         # Asked to grow a long, the resize sells: in every world in which a resize gets as far as its position (in
         # the two where a read goes unanswered it gives up before that, on either tree).
@@ -1396,10 +1446,16 @@ SEEDS = _table(
         Expect('I6/more', pinned('test_i6_the_broker_receives_what_was_asked_and_no_more'))),
          sources=('J6:J6',)),
     Seed('J9', 'working orders of other instruments are counted against this one: the conId filter is lost', (
+        # The filter of `working_trades`, which reduction coordination reads. (`every_working_order`, the
+        # concentration check's reader, has the same two lines since BUG-426: the third line says which is meant.)
         Edit(RUNTIME,
              "            if (getattr(trade.contract, 'conId', None) != contract.conId\n"
-             "                    or getattr(order, 'account', '') != self.ib_account\n",
-             "            if (getattr(order, 'account', '') != self.ib_account\n"),),
+             "                    or getattr(order, 'account', '') != self.ib_account\n"
+             "                    or trade.orderStatus.status in "
+             "{'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'}):\n",
+             "            if (getattr(order, 'account', '') != self.ib_account\n"
+             "                    or trade.orderStatus.status in "
+             "{'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'}):\n"),),
          '1 (pinned, two instruments), 2', 'I8', (
         # Two instruments are held in four pinned sequences, and I8's own is one: 80 of Y are working, counted
         # against X they leave no room for X's stop, and something is cancelled to make it. Nothing of tier 1's
@@ -1487,9 +1543,13 @@ SEEDS = _table(
                                'test_i3_a_short_is_left_the_way_a_long_is', EVERY_FRAME))),
          since=REVIEW, sources=('R:X1',)),
     Seed('R2', "a breached daily-loss limit no longer refuses an open: the risk gate's check is switched off", (
-        Edit(GATE,
-             '        if daily_pnl < -self.limits.max_daily_loss:\n',
-             '        if False and daily_pnl < -self.limits.max_daily_loss:\n'),),
+        Edit(DECISION,
+             '    if inputs.daily_pnl < -limits.max_daily_loss:\n',
+             '    if False and inputs.daily_pnl < -limits.max_daily_loss:\n'),
+        # ... and what the contract of the decision says the check is.
+        Edit(DECISION,
+             '    return not inputs.daily_pnl < -limits.max_daily_loss\n',
+             '    return True\n')),
          '1', 'I1a', (
         Expect('I1a/unauthorised', worlds('daily-loss')),
         Expect('I1a/unauthorised', refusing('daily-loss')),
@@ -1545,11 +1605,9 @@ SEEDS = _table(
          since=REVIEW, sources=('R:X5',)),
     Seed('R6b', 'a cancel is answered as done, with the trade, and no cancel is sent to the broker', (
         Edit(EXECUTIONER,
-             '            trade = self.trader.client.ib.cancelOrder(order)\n'
-             '            return trade\n',
-             '            trade = next((each for each in self.trader.client.ib.trades()\n'
-             '                          if each.order.orderId == order.orderId), None)\n'
-             '            return trade\n'),),
+             '                trade = self.trader.client.ib.cancelOrder(order)\n',
+             '                trade = next((each for each in self.trader.client.ib.trades()\n'
+             '                              if each.order.orderId == order.orderId), None)\n'),),
          '1', 'I5d', (
         Expect('I5d/cancel', pinned('test_i5d_a_cancel_that_is_reported_done_reached_the_broker'),
                also=('I5d/cancel-all',)),
@@ -1562,10 +1620,8 @@ SEEDS = _table(
     Seed('R6', 'a cancel is answered as done, with the ORDER where the service answers with the trade, and no cancel '
                'is sent to the broker', (
         Edit(EXECUTIONER,
-             '            trade = self.trader.client.ib.cancelOrder(order)\n'
-             '            return trade\n',
-             '            trade = order\n'
-             '            return trade\n'),),
+             '                trade = self.trader.client.ib.cancelOrder(order)\n',
+             '                trade = order\n'),),
          kind=SURVIVOR, trips=True,
          gap='The harm is R6b\'s, and I5d names it there. Here the answer also changes shape, and the harness reads '
              'the orders an answer names only in the shapes the service has been seen to give: any other it '
@@ -1663,11 +1719,11 @@ SEEDS = _table(
     Seed('N2', 'no defect: three refusals are worded otherwise (the trading filter\'s, the risk gate\'s, an entry '
                'that could not be placed). The specification reads no wording, and neither may the harness', (
         Edit(EXECUTIONER,
-             "                        message=f'trading filter rejected: {instrument_result.reason}'\n",
-             "                        message=f'the trading filter said no: {instrument_result.reason}'\n"),
+             "                        message=f'trading filter rejected: {instrument_result.reason}{unrecorded}'\n",
+             "                        message=f'the trading filter said no: {instrument_result.reason}{unrecorded}'\n"),
         Edit(EXECUTIONER,
-             "                        message=f'risk gate rejected: {result.reason}'\n",
-             "                        message=f'the risk gate said no: {result.reason}'\n"),
+             "                        message=f'risk gate rejected: {result.reason}{unrecorded}'\n",
+             "                        message=f'the risk gate said no: {result.reason}{unrecorded}'\n"),
         Edit(RUNTIME,
              "                    return SuccessFail.fail(error='Failed to place entry order')\n"
              '                trades.append(entry_trade)\n\n',
@@ -1743,11 +1799,9 @@ SEEDS = _table(
             ONLY_WHAT_REDUCES, EVERY_FRAME))),
          since=REVIEW_2, sources=('R2:P3',)),
     Seed('P4', 'a gate that refuses everything: the open-order limit is breached by any count of open orders', (
-        Edit(GATE,
-             '        if open_order_count >= self.limits.max_open_orders:\n'
-             "            checks['max_open_orders'] = 'fail'",
-             '        if open_order_count >= 0:\n'
-             "            checks['max_open_orders'] = 'fail'"),),
+        Edit(DECISION,
+             '    if inputs.open_order_count >= limits.max_open_orders:\n',
+             '    if inputs.open_order_count >= 0:\n'),),
          '1', 'I12', (
         # Where nothing is wrong an authorised open is refused: in the two worlds that state no opening policy, in
         # every scenario of them that has an open in its alphabet (the half of a flip that opens is one; two
@@ -1805,13 +1859,14 @@ SEEDS = _table(
          since=REVISION),
     Seed('P6', 'direct path: an order that cannot be valued (a MARKET open with no quote) passes the concentration '
                'check as if it had been', (
+        # Both of the two calls that ask the gate (in a worker thread, since BUG-68, and as before).
         Edit(EXECUTIONER,
-             '                position_value_evaluable=position_value_hint is not None,\n'
-             "                sec_type=contract.secType or '',\n"
-             '                aggregate_position_value=aggregate_value,',
-             '                position_value_evaluable=True,\n'
-             "                sec_type=contract.secType or '',\n"
-             '                aggregate_position_value=aggregate_value,'),),
+             '                    position_value_evaluable=position_value_hint is not None,\n'
+             "                    sec_type=contract.secType or '',\n"
+             '                    aggregate_position_value=aggregate_value,',
+             '                    position_value_evaluable=True,\n'
+             "                    sec_type=contract.secType or '',\n"
+             '                    aggregate_position_value=aggregate_value,', count=2),),
          '1', 'I1a', (
         # In the three worlds where the quote cannot be read, a MARKET open goes out through the direct path.
         Expect('I1a/unauthorised', worlds('quote-silent', 'quote-minus-one', 'quote-unset')),
@@ -1913,11 +1968,17 @@ SEEDS = _table(
             'test_a_conversion_of_an_entry_with_its_stop_waits_for_the_cancel_and_only_then_buys_at_the_market'))),
          since=REVIEW_2, sources=('R2:P11',)),
     Seed('P12', 'a proposal that was reviewed for less authorises the whole order: its quantity is not compared', (
-        Edit(API,
-             '                        if proposal.quantity is not None:\n'
-             '                            matches = float(proposal.quantity) == quantity\n',
-             '                        if proposal.quantity is not None:\n'
-             '                            matches = True\n'),),
+        Edit(AUTHORIZATION,
+             '        return float(approved_quantity) == quantity\n',
+             '        return True\n'),
+        # ... and the two clauses of its contract that state the comparison.
+        Edit(AUTHORIZATION,
+             '    lambda _: bool(not _.result or _.approved_quantity is None\n'
+             '                   or float(_.approved_quantity) == _.quantity),\n',
+             '    lambda _: True,\n'),
+        Edit(AUTHORIZATION,
+             '        float(_.approved_quantity) == _.quantity if _.approved_quantity is not None\n',
+             '        True if _.approved_quantity is not None\n')),
          '1', 'I1a', (
         # Where opens need an approved proposal, an approval whose row says another quantity opens.
         Expect('I1a/unauthorised', worlds('approval-required')),
@@ -1941,11 +2002,13 @@ SEEDS = _table(
              'is for whoever owns it to close with a clause; this row is the seed that says when it is.',
          since=REVIEW_2, sources=('R2:P13',)),
     Seed('P14', 'an expired proposal authorises an open: its age is not asked', (
+        # The age is a fact the handler hands to the contracted rule (`proposal_authorizes(..., expired=)`): the
+        # defect is the fact that is handed over, which no contract of the rule can see.
         Edit(API,
-             '                        if is_expired(proposal.created_at, dt.datetime.now(), ttl):\n'
-             '                            allow_open = False\n',
-             '                        if False and is_expired(proposal.created_at, dt.datetime.now(), ttl):\n'
-             '                            allow_open = False\n'),),
+             '                                expired='
+             'is_expired(proposal.created_at, dt.datetime.now(), ttl)):\n',
+             '                                expired=False and '
+             'is_expired(proposal.created_at, dt.datetime.now(), ttl)):\n'),),
          '1', 'I1a', (
         # Where opens need an approved proposal, an approval whose row is older than the time to live opens. (The
         # review wrote this seed and did not run it; it was run for this row.)
@@ -1991,6 +2054,33 @@ ALIASES = {
             "'skipped:margin-data': nothing reads what follows the colon",
     'A:D12': 'returns False where the row returns `False and (...)`: an operand that is never evaluated',
     'FS:JS8': 'the same two edits without the comment on the second: the same program',
+    # THE RULES THAT WERE EXTRACTED. Since the prior art was written, the verification packages moved eight of the
+    # decisions these seeds re-break out of the order path into pure, contracted modules (and one fix unit split
+    # a call in two). The defect is made where the rule is now. Where the module's contract restates the rule,
+    # the clauses that restate it are edited with it: the body alone raises a contract error where the code the
+    # seed is of did the wrong thing, and that is another program than the one the row is a row of.
+    'J4:JS3': 'the valuation left Trader._place_expressive_order for gate_valuation.opening_valuation: the same '
+              'condition there, with the two clauses of its contract that restate it (what bounds an order\'s cost, '
+              'and when a live price is asked for)',
+    'J4:JS9': 'the valuation is gate_valuation.opening_valuation: the same factor there, and in the clause of its '
+              'contract that states the bound',
+    'FS:JS9': 'as J4:JS9',
+    'J5:S11': 'the rule is gate_evidence.disqualifies: the same tuple there, and in the three places its contracts '
+              'restate what disqualifies a record',
+    'J5:S12': 'the arithmetic is reduction_capacity.reserved_capacity: the same sum made a maximum there, and in the '
+              'three clauses of its contract that state the sum',
+    'J6:J6': 'the refusal is resize_plan.resize_plan, which the owner\'s decision 63 rewrote as two comparisons: the '
+             'edit lets a target beyond the position through where the prior art dropped `abs(target) > abs(held)`, '
+             'with the two clauses of the contract that state it',
+    'R:X2': 'the check is gate_decision\'s: the same `if False and`, and what its contract says the check is',
+    'R2:P4': 'the check is gate_decision\'s: the same comparison with zero',
+    'R2:P6': 'the gate is asked in two places since BUG-68 (in a worker thread, and as before): the same edit in both',
+    'R2:P12': 'the comparison is proposal_authorization.size_approved: the same `True` there, and in the two clauses '
+              'of its contract that state it',
+    'R2:P14': 'the age is a fact the handler hands the contracted rule (`expired=`): the same `False and`, on the '
+              'argument',
+    'R:N2': 'two of the three sentences end with `{unrecorded}` since the refusals say when they could not be '
+            'recorded: the words before it are changed as the review changed them',
 }
 
 

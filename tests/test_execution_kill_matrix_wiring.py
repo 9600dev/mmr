@@ -442,7 +442,9 @@ def test_every_test_a_row_names_is_one_pytest_collects_in_the_tier_it_is_named_f
     names is one pytest COLLECTS: of tier 1, in the five files of the suite; of tier 2, in the
     exploration as the gate before a push collects it."""
     tiers = {1: collected(1, *SUITE), 2: collected(2, EXPLORE)}
-    assert all(len(set(ids)) == len(ids) > 300 for ids in tiers.values())
+    # (The exploration collects 300 in tier 2 since the positives and the near-misses of FN-J, FN-AC and FN-AF went
+    # with the findings BUG-05 closed; it was 321. The floor is against a collection that came back empty.)
+    assert all(len(set(ids)) == len(ids) >= 300 for ids in tiers.values())
     assert [file for file in SUITE if not any(test.startswith(f'{file}::') for test in tiers[1])] == []
     named = {(expect.tier, test): name for name, seed in SEEDS.items() for expect in seed.expect
              for test in expect.tests}
@@ -2098,20 +2100,20 @@ PINNED = {
     'D7': (27, '700fbf95'), 'D8': (5, '3c82c42e'), 'D9a': (49, '71c4efe6'), 'D9~A': (3, 'cced325c'),
     'D9b': (3, '698f7ea6'), 'D9c': (3, '131ffeff'), 'D10a': (3, '031e68bd'), 'D10b': (3, 'c321bea3'),
     'D11': (1, 'b09b030a'), 'D12': (28, '5c098f02'), 'D12~B': (28, '39742624'), 'JS1': (3, '8af8a0d7'),
-    'J1': (4, '481b29f9'), 'JS2': (26, 'a9d59c85'), 'JS3': (11, 'f3612c25'), 'JS4': (9, 'bff55c81'),
+    'J1': (4, '481b29f9'), 'JS2': (26, 'a9d59c85'), 'JS3': (11, '1d346b64'), 'JS4': (9, 'bff55c81'),
     'J2': (1, 'c8509edb'), 'JS5': (29, '0fa74bb0'), 'S13': (31, '330404bb'), 'J4': (2, 'c35e6ce5'),
-    'JS7': (3, '999b44a9'), 'JS8': (2, '58ca3edf'), 'JS9': (13, '54e3fccf'), 'JS10': (2, '64b75afc'),
+    'JS7': (3, '999b44a9'), 'JS8': (2, '58ca3edf'), 'JS9': (13, '3acebd8c'), 'JS10': (2, '64b75afc'),
     'S3': (2, '607a8394'), 'JS11': (1, 'de210e89'), 'S4': (3, '74367e38'), 'S6': (54, 'ad3d93cb'),
     'S7': (3, '83b35a1c'), 'S8': (1, '39b49df8'), 'S9': (3, '85ff4ade'), 'S10': (20, '6722253b'),
-    'S11': (2, 'ca3f2bb5'), 'S12': (1, '817a517e'), 'S14': (1, 'b0b68640'), 'J3': (3, '1e4c3326'),
-    'J6': (17, '1f16af19'), 'J9': (5, 'f32c5058'), 'J11': (13, '67a03524'), 'S5': (1, '52a57d3e'),
-    'R1': (4, 'bc0740f5'), 'R2': (4, '2e547d07'), 'R3': (4, 'dd56c345'), 'R4': (5, '374296bb'), 'R5': (5, '0f415bff'),
-    'R6b': (28, '337ae630'), 'R6': (0, '635de016'), 'R7': (39, '8f29a953'), 'R8': (46, 'd37b487e'),
-    'R9': (14, 'ab8a64b5'), 'R10': (4, '7cb315e8'), 'N1': (0, '41f45840'), 'N2': (0, '3c6ff8db'),
-    'P1': (10, '141f4b07'), 'P2': (0, '360a2092'), 'P3': (45, 'a58d9f18'), 'P4': (14, '82afd3b8'),
-    'P5': (0, '554567ca'), 'P5b': (0, '1e2282e3'), 'P6': (11, '97c64e8e'), 'P7': (61, '9ea05502'),
+    'S11': (2, 'a0a54d98'), 'S12': (1, '676bd409'), 'S14': (1, 'b0b68640'), 'J3': (3, '1e4c3326'),
+    'J6': (17, '4493b710'), 'J9': (5, '9682ed79'), 'J11': (13, '67a03524'), 'S5': (1, '52a57d3e'),
+    'R1': (4, 'bc0740f5'), 'R2': (4, 'f0b3079d'), 'R3': (4, 'dd56c345'), 'R4': (5, '374296bb'), 'R5': (5, '0f415bff'),
+    'R6b': (28, '14151911'), 'R6': (0, 'dcf8514c'), 'R7': (39, '8f29a953'), 'R8': (46, 'd37b487e'),
+    'R9': (14, 'ab8a64b5'), 'R10': (4, '7cb315e8'), 'N1': (0, '41f45840'), 'N2': (0, '7793463e'),
+    'P1': (10, '141f4b07'), 'P2': (0, '360a2092'), 'P3': (45, 'a58d9f18'), 'P4': (14, '9ba48f4b'),
+    'P5': (0, '554567ca'), 'P5b': (0, '1e2282e3'), 'P6': (11, '53d3efec'), 'P7': (61, '9ea05502'),
     'P8': (1, '67fa6383'), 'P9': (4, 'd9a8ffb6'), 'P10': (14, '1dbb6756'), 'P11': (5, '73a4b88f'),
-    'P12': (3, '7d8bdea9'), 'P13': (0, '37cd4abd'), 'P14': (4, '394c17fb'), 'P15': (0, '86336037'),
+    'P12': (3, 'feb82d05'), 'P13': (0, '37cd4abd'), 'P14': (4, 'b560ce49'), 'P15': (0, '86336037'),
 }
 
 
@@ -2303,22 +2305,26 @@ PROBE = textwrap.dedent('''
 
 
     # WHAT IS FIRST. One world in which verdicts stand in two steps, two of them in one step (with no finding
-    # handed over, everything the specification says stands): the exit that is asked again cancels the first
-    # (I8) and does not say so (I5f), and the exit after it cancels again (I8). And a world in which nothing
-    # stands. Played one after the other in one test, and the other way round in the next.
-    ORDERS = ('approve.sell-40-lmt', 'approve.sell-40-lmt', 'simple.sell-40-mkt')
-    STANDS = ('I8/unneeded', 'I5f/undisclosed', 'I8/unneeded')
+    # handed over, everything the specification says stands): in a process whose positions request goes
+    # unanswered, beside an exit that rests, a flip through the approve path opens (I1a) and leaves more
+    # reductions working than there are shares (I2), in ONE step; and they are still working when its frames
+    # have arrived (I2), in the next. And a world in which nothing stands. Played one after the other in one
+    # test, and the other way round in the next. (Until BUG-05 it was an exit of the slow broker's world that
+    # cancelled another and did not say so: I8 and I5f in one step. The approve path names what it cancels now.)
+    UNANSWERED = catalogue.SCENARIOS['beside-an-exit/positions-unanswered/long-100/prompt/d1']
+    ORDERS = ('simple.sell-40-mkt', 'approve.sell-150-lmt', 'protect.stp')
+    STANDS = ('I1a/unauthorised', 'I2/now', 'I2/now')
     NOTHING = ('protect.stp',)
 
 
     def test_two_worlds_are_played_one_after_the_other():
-        assert explore.play(SCENARIO, ORDERS, pinned=()).stands == STANDS
-        assert explore.play(SCENARIO, NOTHING, pinned=()).stands == ()
+        assert explore.play(UNANSWERED, ORDERS, pinned=()).stands == STANDS
+        assert explore.play(UNANSWERED, NOTHING, pinned=()).stands == ()
 
 
     def test_the_same_two_worlds_are_played_the_other_way_round():
-        assert explore.play(SCENARIO, NOTHING, pinned=()).stands == ()
-        assert explore.play(SCENARIO, ORDERS, pinned=()).stands == STANDS
+        assert explore.play(UNANSWERED, NOTHING, pinned=()).stands == ()
+        assert explore.play(UNANSWERED, ORDERS, pinned=()).stands == STANDS
 
 
     def test_the_same_steps_come_out_the_same_in_worlds_of_two_dispositions():
@@ -2336,11 +2342,14 @@ PROBE = textwrap.dedent('''
 
     class TestOneJudgeInTwoTests:
         # ONE world, and so one judge, for the two tests of this class: the first two requests of ORDERS are made
-        # in one test, and the third in the next.
+        # in one test, and the third in the next. (What stands in the second test stands in the wait before its
+        # request: the frames of the flip have arrived.)
         @pytest.fixture(scope='class')
         def scene(self):
-            with catalogue.Scene(SCENARIO.environment, SCENARIO.start, disposition=SCENARIO.disposition,
-                                 zmq_start=SCENARIO.zmq_start) as scene:
+            with catalogue.Scene(UNANSWERED.environment, UNANSWERED.start, disposition=UNANSWERED.disposition,
+                                 zmq_start=UNANSWERED.zmq_start) as scene:
+                for name in UNANSWERED.family.given:
+                    assert catalogue.named(name).run(scene) is not None
                 yield scene
 
         def test_a_judge_begins_in_one_test(self, scene):
@@ -2470,10 +2479,9 @@ def test_the_recorder_writes_down_what_a_run_was_and_the_faults_of_a_real_run_re
     # recorder is what writes them down.
     def judges_of(test: str) -> list:
         return of_each(zoo.run.tests[f'{where}::{test}'])
-    # In the order of its STEPS, and within one step in the order the SPECIFICATION said it: the exit that is
-    # asked again cancels the first (I8) and does not say so (I5f), in that order; then the exit after it.
-    in_order = ['I8/unneeded@approve.sell-40-lmt', 'I5f/undisclosed@approve.sell-40-lmt',
-                'I8/unneeded@simple.sell-40-mkt']
+    # In the order of its STEPS, and within one step in the order the SPECIFICATION said it: the flip opens (I1a)
+    # and leaves more working than is held (I2), in that order; then the wait in which its frames arrive.
+    in_order = ['I1a/unauthorised@approve.sell-150-lmt', 'I2/now@approve.sell-150-lmt', 'I2/now@arrive']
     forward = judges_of('test_two_worlds_are_played_one_after_the_other')
     backward = judges_of('test_the_same_two_worlds_are_played_the_other_way_round')
     # The judges of a test, in the order each first judged: the two worlds, and then the same two the other way
@@ -2485,9 +2493,9 @@ def test_the_recorder_writes_down_what_a_run_was_and_the_faults_of_a_real_run_re
     # ... which is the order a test is read in, and so what it says FIRST.
     read = seeding.said(zoo.run)
     assert [each.kind for each in read[f'{where}::test_two_worlds_are_played_one_after_the_other']] == [
-        'I8/unneeded', 'I5f/undisclosed', 'I8/unneeded']
+        'I1a/unauthorised', 'I2/now', 'I2/now']
     assert [each.kind for each in read[f'{where}::test_the_same_two_worlds_are_played_the_other_way_round']] == [
-        'I8/unneeded', 'I5f/undisclosed', 'I8/unneeded']
+        'I1a/unauthorised', 'I2/now', 'I2/now']
     # The same steps, with the same of the world after each, in worlds of two dispositions: two judges. (A judge
     # of a later test that says what a judge of another world said before it is no echo of it.)
     prompt, late = judges_of('test_the_same_steps_come_out_the_same_in_worlds_of_two_dispositions')
