@@ -879,6 +879,43 @@ class MMR:
             return True
         return configured if isinstance(configured, bool) else True
 
+    def _another_clients_order(self, order_id: int, entries: list) -> Optional[tuple]:
+        """``(placed by, this trader's client id)`` when the NEWEST of the
+        book's ``entries`` under ``order_id`` is positively another API
+        client's order; None otherwise.
+
+        The trader is asked which client it is only when the entries under
+        the number were placed by MORE THAN ONE client - the one state in
+        which the order read and the order a cancel reaches can differ. A
+        number nobody shares costs no request and is judged exactly as
+        before; a lone order of another client still ends at the server's
+        cancel, which names its owner.
+
+        The answer is the SERVICE's (``execution_snapshot`` reports
+        ``client_id``), never this process's own configuration: a CLI can be
+        pointed at a service configured differently. A service that does not
+        say is not taken for a "no": the order read may be ours, and it may
+        be an exit, so it is left to the server's cancel as it always was.
+        """
+        placers = {getattr(getattr(entry, 'order', None), 'clientId', None) for entry in entries}
+        if len(placers) < 2:
+            return None
+        placed_by = getattr(getattr(entries[0], 'order', None), 'clientId', None)
+        try:
+            reported = self.execution_snapshot(order_ids=[int(order_id)])
+            own = reported.get('client_id') if isinstance(reported, dict) else None
+        except Exception as ex:
+            own = None
+            logging.debug('trader client id not readable from trader_service: %s', ex)
+        if not isinstance(own, int) or isinstance(own, bool):
+            logging.warning(
+                'to-market %s: orders of more than one API client share this number and the trader did '
+                'not report its client id; whose order was read is left to the cancel', order_id)
+            return None
+        if not isinstance(placed_by, int) or isinstance(placed_by, bool) or placed_by == own:
+            return None
+        return placed_by, own
+
     def _entry_reduces_position(self, con_id: Any, action: str) -> bool:
         """True only when the broker position for ``con_id`` is positively known
         to be on the other side of ``action`` (a SELL against a long, a BUY
@@ -1453,7 +1490,12 @@ class MMR:
         An order that has already ended (Cancelled, ApiCancelled, Inactive or
         Filled when this call first reads it) is not converted, whatever the
         conversion would do to the position: nothing is cancelled, nothing is
-        placed, and the answer names `mmr close`."""
+        placed, and the answer names `mmr close`.
+
+        Nor is an order another API client placed: the book lists orders by
+        their bare number, and when the newest order under this number is
+        positively another client's, nothing is cancelled or placed and the
+        answer names that client (``_another_clients_order``)."""
         trades_raw: dict[int, list[Trade]] = self._rpc.rpc(
             return_type=dict[int, list[Trade]]
         ).get_trades()
@@ -1507,6 +1549,29 @@ class MMR:
                 f'Order #{order_id} has already ended (status {status}): {nothing_left}. '
                 f'Nothing was cancelled or placed. {exit_now} is the command that exits a '
                 f'position now.'))
+        elif (theirs := self._another_clients_order(order_id, trades_raw[order_id])) is not None:
+            # WHOSE order was read? The second question asked of the first
+            # look, before anything is cancelled (BUG-231). The book keeps
+            # every order under its BARE number, newest first, and another
+            # API client's order can carry the number of one of ours.
+            # Instrument, side and size are taken from the newest entry. When
+            # that entry is another client's, the server's cancel declines
+            # today and nothing is placed; a cancel that reaches OUR order
+            # behind it (the owner's decision 12) would cancel our order and
+            # then send THEIR instrument and side at market - measured with
+            # only the cancel repaired: `to-market 12` cancelled our BUY 30 of
+            # one instrument and placed a market SELL 30 of the other
+            # client's. An order this trader did not place is not converted,
+            # and nothing is cancelled for it.
+            placed_by, own_client_id = theirs
+            return SuccessFail.never_sent(error=(
+                f'Order #{order_id} was NOT converted: the order this trader session lists under '
+                f'number {order_id} ({action} {num(order.totalQuantity, 0.0):g} '
+                f'{getattr(contract, "symbol", "") or "?"}) was placed by API client {placed_by}, not by '
+                f'MMR (API client {own_client_id}), and MMR converts only an order it placed. Nothing '
+                f'was cancelled or placed. The order book is keyed by the bare order number, so an MMR '
+                f'order numbered {order_id} cannot be reached behind it; `mmr orders` shows what is '
+                f'working.'))
 
         def _remaining(tr) -> float:
             # Replace only the UNFILLED portion. totalQuantity is the original
