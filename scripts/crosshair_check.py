@@ -503,6 +503,12 @@ TARGETS = [
     "trader.trading.config_findings.held_findings",
     ("trader.trading.config_findings.refusal_text", 10),
     ("trader.trading.config_findings.config_findings", 10),
+    # D09 (decision 18, BUG-85 the trader's half): does the journal prove an
+    # intent's claim ended with no order sent? The contract is complete - five
+    # clauses, one answer per input: never without a durable read, never beside
+    # a reserved order on either row, never for "no claim", only for a row that
+    # ended REJECTED or RETRYABLE, and always then. Text in two tuples: capped.
+    ("trader.trading.submission_outcome.claim_never_sent", 10),
 ]
 
 
