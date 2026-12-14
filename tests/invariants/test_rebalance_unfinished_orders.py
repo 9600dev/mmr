@@ -18,8 +18,16 @@ register G38, BUG-09):
        approved after the first one filled opens a short on a long-only sleeve.
 
        ... and the refusal is about unfinished orders, not about orders: when every order has ended
-       - in ANY of the broker's words for it - and the journal holds exactly what executed, the check
-       does not refuse.
+       - in ANY of the broker's words for it - and every execution is a row of the journal, the check
+       does not refuse. (Restated 2026-12-15, decision 70 / BUG-124: until then this read "the journal
+       holds exactly what executed" and was checked name by name, as sums. Two executions of one name
+       that are both missing - a purchase and a sale - cancel in a sum, and the journal check, which
+       since that decision refuses exactly when `reconcile` would add a row, rightly refuses there.)
+
+       ... and when every order has ended and an execution is NOT a row of the journal, P12 holds
+       here as it does in its own file: the check refuses, and plan and propose exit non-zero having
+       priced nothing and created nothing. Stated here too so that the three cases of the property
+       below cover every history.
 
 "Has not ended" is stated in ib_async's own vocabulary, written out below and held to the installed
 library: an order is over when its status is one of the four done words, and can still execute in
@@ -41,7 +49,9 @@ the check refused and the command sized around it.) To size a sleeve net of what
 therefore to REVISE P15, by the four-point protocol of README.md; it is not something this file
 already allows.
 
-Not answered here, as in P12: a journal that is AHEAD of the broker (an unjournaled sale; WP16-F3).
+A journal that is AHEAD of the broker (an unjournaled sale; WP16-F3) was left open here and in P12
+until 2026-12-14. P12 answers it now (decision 70: an execution that is not a journal row refuses, a
+sale as much as a purchase), and the second case of the property below repeats that answer.
 """
 from __future__ import annotations
 
@@ -122,12 +132,14 @@ class Sleeve:
                 self._meets(second_order, fate_of_the_second)
             else:
                 self._meets(operator.approve(record), fate)
-        rows = [Fill(sleeve='s2p', ticker=order.symbol, trade_date=dt.date(2026, 9, 29),
-                     quantity=order.sign * receipt.shares, price=receipt.price, commission=None,
-                     exec_id=receipt.exec_id, order_id=str(order.order_id), proposal_id=order.proposal_id,
-                     recorded_at=NOW)
-                for order in self.broker.orders.values() for receipt in order.receipts]
-        self.gateway.record_fills([row for row, is_journaled in zip(rows, journaled) if is_journaled])
+        # The model's own account of the journal: one row per execution, and which of them it journaled.
+        self.rows = [Fill(sleeve='s2p', ticker=order.symbol, trade_date=dt.date(2026, 9, 29),
+                          quantity=order.sign * receipt.shares, price=receipt.price, commission=None,
+                          exec_id=receipt.exec_id, order_id=str(order.order_id), proposal_id=order.proposal_id,
+                          recorded_at=NOW)
+                     for order in self.broker.orders.values() for receipt in order.receipts]
+        self.in_the_journal = [row for row, is_journaled in zip(self.rows, journaled) if is_journaled]
+        self.gateway.record_fills(self.in_the_journal)
         self.gateway.calls.clear()
 
     def _meets(self, order, fate) -> None:
@@ -139,10 +151,16 @@ class Sleeve:
     def not_ended(self) -> list:
         return [order for order in self.broker.orders.values() if order.status not in ENDED]
 
+    def missing(self) -> list:
+        """The executions of the sleeve's orders that are not rows of its journal, by execution id - from
+        the rows this model journaled, not read back through the journal port the check itself reads."""
+        journaled = {row.exec_id for row in self.in_the_journal}
+        return [row for row in self.rows if row.exec_id not in journaled]
+
     def journal_is_exact(self) -> bool:
-        """The journal holds what the sleeve's orders executed, name by name: nothing missing, nothing extra."""
-        journal = self.gateway.journal.get('s2p', {})
-        return all(abs(self.broker.executed(name) - journal.get(name, 0.0)) <= 1e-9 for name in NAMES)
+        """Every execution of the sleeve's orders is a row of its journal: `reconcile` would add nothing.
+        By execution id, not by per-name sum - two missing executions of one name can cancel in a sum."""
+        return not self.missing()
 
     def state(self) -> tuple:
         gateway = self.gateway
@@ -175,6 +193,17 @@ SECOND_OF_TWO = [('AAA', 'SELL', 40.0, (1.0, 1, 'Filled'), (0.625, (0.0, 1, 'Pen
 EVERYTHING = [True] * 20
 NOTHING = [False] * 20
 
+# Every order has ended and an execution is missing from the journal. Last month's purchase is journaled
+# and the sale is not (BUG-124). And the history a sampler found on 2026-12-15 (seed 6): 3.5 AAA sold and
+# 3.5 AAA bought by two orders that were then cancelled, neither journaled, beside one journaled purchase
+# of 1 - the journal's sum for AAA equals what executed (+1) and two executions are not in it.
+SALE_NOT_JOURNALED = [('AAA', 'BUY', 40.0, (1.0, 1, 'Filled')), ('AAA', 'SELL', 25.0, (1.0, 1, 'Filled'))]
+ONLY_THE_PURCHASE = [True] + [False] * 19
+TWO_MISSING_THAT_CANCEL = [('AAA', 'BUY', 1.0, (0.0, 1, 'Cancelled')), ('AAA', 'SELL', 7.0, (0.5, 1, 'Cancelled')),
+                           ('AAA', 'BUY', 1.0, (1.0, 1, 'Filled')), ('AAA', 'BUY', 1.0, (0.0, 1, 'Cancelled')),
+                           ('AAA', 'BUY', 7.0, (0.5, 1, 'Cancelled'))]
+ONLY_THE_SECOND = [False, True] + [False] * 18
+
 
 @settings(max_examples=300, deadline=None)
 @example(orders=RESTING, journaled=NOTHING)
@@ -183,6 +212,9 @@ NOTHING = [False] * 20
 @example(orders=FILLED_BUT_NOT_SAID_SO, journaled=EVERYTHING)
 @example(orders=SECOND_OF_TWO, journaled=EVERYTHING)
 @example(orders=SECOND_OF_TWO, journaled=NOTHING)                   # an unjournaled sale beside it: still nothing
+@example(orders=SALE_NOT_JOURNALED, journaled=ONLY_THE_PURCHASE)
+@example(orders=TWO_MISSING_THAT_CANCEL, journaled=ONLY_THE_SECOND)
+@example(orders=SALE_NOT_JOURNALED, journaled=EVERYTHING)           # the control: every execution is a row
 @given(orders=histories, journaled=flags)
 def test_p15_nothing_is_planned_or_proposed_while_an_order_of_the_sleeve_has_not_ended(
         orders, journaled, targets_file):
@@ -198,6 +230,16 @@ def test_p15_nothing_is_planned_or_proposed_while_an_order_of_the_sleeve_has_not
             assert _typed(command, sleeve, targets_file) != 0, f'{command} went ahead with {waiting} not ended'
             assert sleeve.state() == before, f'{command} created or journaled something with {waiting} not ended'
         assert not {'price', 'propose', 'ensure_group', 'record_fills'} & sleeve.gateway.method_names
-    elif sleeve.journal_is_exact():
+    elif not sleeve.journal_is_exact():
+        # Every order has ended and `reconcile` would still add a row: a purchase, a sale, or several
+        # that cancel in the name's sum. P12's refusal (decision 70), whatever the sums say.
+        event('every order has ended and an execution is missing')
+        missing = [(row.exec_id, row.ticker, row.quantity) for row in sleeve.missing()]
+        assert refused, f'not refused with {missing} executed and not in the journal'
+        for command in ('plan', 'propose'):
+            assert _typed(command, sleeve, targets_file) != 0, f'{command} went ahead with {missing} not journaled'
+            assert sleeve.state() == before, f'{command} created or journaled something with {missing} not journaled'
+        assert not {'price', 'propose', 'ensure_group', 'record_fills'} & sleeve.gateway.method_names
+    else:
         event('every order has ended and the journal is exact')
-        assert not refused, 'refused although every order has ended and the journal holds what executed'
+        assert not refused, 'refused although every order has ended and every execution is a journal row'
