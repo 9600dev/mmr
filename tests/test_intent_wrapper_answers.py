@@ -15,6 +15,9 @@ that.
     "nothing was sent" when it holds no order under the id.
   * BUG-185: an UNKNOWN reply after a storage failure that follows the send
     names the order that went out.
+  * BUG-179: a request under an id that another checksum already holds is a
+    plain refusal only when that claim ended with no order; otherwise the
+    caller is told to reconcile the orders reserved under the id.
 """
 import inspect
 
@@ -380,3 +383,138 @@ async def test_a_refusal_whose_record_could_not_be_read_once_names_no_order(serv
     assert str(result.error) == 'REJECTED: intent the-intent: database is locked'
     assert result.not_submitted is True
 
+
+# ---------------------------------------------------------------------------
+# BUG-179: a request under an id that is already taken by another checksum
+# ---------------------------------------------------------------------------
+
+REUSED = 'intent ID reused with a different account or payload'      # the journal's own sentence
+
+
+def _told_to_reconcile(intent, order_ids):
+    return f'UNKNOWN: intent {intent} is already claimed; reconcile reserved broker orders {order_ids} ({REUSED})'
+
+
+def _reservations_cannot_be_written(server):
+    """The claim has succeeded; from here the journal's reservation write
+    fails, so an exit is reserved in memory (reserve_broker_order)."""
+    journal = server.server_order_journal()
+    real = journal.reserve_order
+
+    def unavailable(*args, **kwargs):
+        raise OSError('database or disk is full')
+
+    journal.reserve_order = unavailable
+
+    def heal():
+        journal.reserve_order = real
+
+    return heal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['expressive', 'simple', 'standalone'])
+async def test_another_request_under_an_id_that_holds_a_working_order_is_told_to_reconcile(servers, path):
+    """Way 1, as measured: another client's SELL 5 goes out under a proposal's
+    id; the reviewed SELL 10 under that id was answered 'intent ID reused with
+    a different account or payload' - a plain refusal, which `approve` files
+    FAILED / never sent beside the working SELL 5."""
+    server = servers(held=100)
+    assert (await _send(server, path, 'SELL', 5, 'proposal:1')).is_success()
+    order_id = server.placed[0].order.orderId
+    before = server.server_order_journal().get('proposal:1')
+
+    result = await _send(server, path, 'SELL', 10, 'proposal:1')
+
+    assert not result.is_success() and result.not_submitted is False
+    assert str(result.error) == _told_to_reconcile('proposal:1', [order_id])
+    assert result.client_intent_id == 'proposal:1'
+    assert len(server.placed) == 1 and float(server.placed[0].order.totalQuantity) == 5.0
+    assert server.server_order_journal().get('proposal:1') == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('storage', ['healed', 'still failing'])
+@pytest.mark.parametrize('path', ['expressive', 'simple', 'standalone'])
+async def test_the_same_exit_repeated_after_its_reservation_fell_back_to_memory_is_told_to_reconcile(
+        servers, path, storage):
+    """Way 3: the in-memory record is stored under a fixed label instead of
+    the request's checksum, so every honest repeat "differs" - and was answered
+    as the caller's mistake, with one order of that very id at the broker."""
+    server = servers(held=100)
+    heal = _reservations_cannot_be_written(server)
+    try:
+        assert (await _send(server, path, 'SELL', 40, 'exit-1')).is_success()
+        order_id = server.placed[0].order.orderId
+        if storage == 'healed':
+            heal()
+        again = await _send(server, path, 'SELL', 40, 'exit-1')
+    finally:
+        heal()
+
+    assert not again.is_success() and again.not_submitted is False
+    assert str(again.error) == _told_to_reconcile('exit-1', [order_id])
+    assert again.client_intent_id == 'exit-1'
+    assert len(server.placed) == 1, 'a repeat under the same id sends nothing, however the first attempt ended'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['CLAIMED', 'SUBMITTING', 'SUBMITTED', 'UNKNOWN', 'PARTIAL'])
+async def test_a_taken_id_whose_claim_has_not_ended_with_a_refusal_is_told_to_reconcile(servers, status):
+    """Also with no order on record: a claim that was never finished (the
+    trader's work on it was cancelled part-way) may have sent one."""
+    server = servers(held=100)
+    journal = server.server_order_journal()
+    journal.claim('taken', 'the-checksum-of-another-request', server.ib_account)
+    if status != 'CLAIMED':
+        journal.finish('taken', status, '')
+
+    result = await _send(server, 'expressive', 'SELL', 40, 'taken')
+
+    assert str(result.error) == _told_to_reconcile('taken', [])
+    assert result.not_submitted is False and result.client_intent_id == 'taken'
+    assert server.placed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['REJECTED', 'RETRYABLE'])
+@pytest.mark.parametrize('reserved', [False, True], ids=['no order', 'an order'])
+async def test_a_taken_id_keeps_the_plain_refusal_only_when_its_claim_ended_with_no_order(servers, status, reserved):
+    """The earlier claim ended refused, or free to be asked again, and holds
+    no order: nothing can be working under the id, and the answer stays the
+    plain refusal it was (the cases of BUG-157 / BUG-158 rest on it)."""
+    server = servers(held=100)
+    journal = server.server_order_journal()
+    journal.claim('taken', 'the-checksum-of-another-request', server.ib_account)
+    if reserved:
+        journal.reserve_order('taken', 17, 7, **SCOPE)
+    journal.finish('taken', status, 'why it ended')
+
+    result = await _send(server, 'expressive', 'SELL', 40, 'taken')
+
+    assert not result.is_success() and server.placed == []
+    assert result.not_submitted is False and result.client_intent_id == 'taken'
+    assert str(result.error) == (_told_to_reconcile('taken', [17]) if reserved else REUSED)
+
+
+@pytest.mark.asyncio
+async def test_a_taken_id_whose_record_cannot_be_read_is_not_answered_as_a_plain_refusal(servers):
+    server = servers(held=100)
+    journal = server.server_order_journal()
+    journal.claim('taken', 'the-checksum-of-another-request', server.ib_account)
+    journal.finish('taken', 'REJECTED', 'why it ended')
+    read = journal.get
+
+    def unavailable(*args, **kwargs):
+        raise OSError('database is locked')
+
+    journal.get = unavailable
+    try:
+        result = await _send(server, 'expressive', 'SELL', 40, 'taken')
+    finally:
+        journal.get = read
+
+    assert str(result.error) == (
+        'UNKNOWN: intent taken is already claimed; reconcile reserved broker orders [] '
+        f'(the order journal could not be read: database is locked) ({REUSED})')
+    assert result.not_submitted is False and server.placed == []

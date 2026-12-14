@@ -3248,8 +3248,47 @@ class Trader():
                 emergency = getattr(self, '_emergency_order_journal', None)
                 journal = (emergency if emergency is not None and emergency.get(intent_id)
                            else await asyncio.to_thread(self.server_order_journal))
-                if not await asyncio.to_thread(journal.claim, intent_id, fingerprint, self.ib_account):
-                    prior = await asyncio.to_thread(journal.get, intent_id)
+                taken = None
+                try:
+                    claimed = await asyncio.to_thread(journal.claim, intent_id, fingerprint, self.ib_account)
+                except ValueError as reused:
+                    # The id is taken, under another checksum or account
+                    # ("intent ID reused with a different account or
+                    # payload"). Answered below, from what the journal in
+                    # force holds under the id (BUG-179).
+                    claimed, taken = False, reused
+                if not claimed:
+                    try:
+                        prior = await asyncio.to_thread(journal.get, intent_id)
+                    except Exception as read_error:
+                        if taken is None:
+                            raise
+                        # What the taken id holds cannot be read: it cannot be
+                        # called a claim that ended with no order.
+                        return answered_before_any_placement(
+                            f'UNKNOWN: intent {intent_id} is already claimed; reconcile reserved broker orders '
+                            f'[] (the order journal could not be read: {read_error}) ({taken})')
+                    if taken is not None:
+                        # A taken id is a plain refusal - which `approve`
+                        # files as "never sent" - only when the claim that
+                        # holds it ended with no order. A reserved order, or
+                        # a claim that has not ended REJECTED or RETRYABLE, is
+                        # an order that may be working under this very id,
+                        # and the caller is told to reconcile, as it is for
+                        # the same request sent twice. This also covers the
+                        # record the in-memory reservation fallback makes
+                        # (reserve_broker_order claims it under a fixed label,
+                        # so every honest repeat "differs"): it is created
+                        # together with its reserved order. The journal's own
+                        # sentence follows in brackets: the id IS in use by
+                        # another request. Nothing is claimed or sent either
+                        # way.
+                        if prior is not None and (
+                                prior['orders'] or prior['status'] not in ('REJECTED', 'RETRYABLE')):
+                            return answered_before_any_placement(
+                                f'UNKNOWN: intent {intent_id} is already claimed; reconcile reserved broker '
+                                f"orders {[leg.get('orderId') for leg in prior['orders']]} ({taken})")
+                        return answered_before_any_placement(str(taken))
                     if prior and prior['status'] == 'REJECTED':
                         # The stored refusal, replayed. It repeats "nothing was
                         # sent" - which the first answer carried - when the
