@@ -78,7 +78,10 @@ unanswered-probe count carried into a fresh connection (BUG-104 - so
 TRIGGER-HAPPY is stated only for a connection that has answered at least
 once), and the book's handler being attached more than once (BUG-105 - so
 TWICE does not count the book). The first connect is made cleanly: a setup
-that fails at the FIRST connect is never retried (BUG-69, another package).
+that fails at the FIRST connect is another package's subject (owner decision
+17a: in a trader that ``Trader.connect()`` started it is said at ERROR and
+the reconnect path is forced to run it again -
+``tests/test_first_connect_setup.py``; this harness wires its trader by hand).
 And the service is shut down only while it is connected, so UNDEAD is stated
 for that case alone: a shutdown DURING an outage does not end the reconnect
 loop today (pinned by name, as it behaves, in
