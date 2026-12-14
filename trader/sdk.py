@@ -24,7 +24,7 @@ from trader.messaging.clientserver import consume, RPCClient, TopicPubSub, pack,
 from trader.messaging.data_service_api import DataServiceApi
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.base_currency import to_base
-from trader.trading.close_order import (close_order, finite_size, may_close_from_positions_report,
+from trader.trading.close_order import (close_order, close_source, finite_size, may_close_from_positions_report,
                                         unreadable_size_refusal)
 from trader.trading.strategy import StrategyConfig, StrategyState
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -3434,22 +3434,29 @@ class MMR:
         is not one (NaN is what the server reports for a position IB has not
         sized) used to read as a short - `pos_size > 0` is False - and the
         clamp let every quantity through, so `close --quantity 5` on such a
-        row sent BUY 5 and the server placed it beside the long (BUG-24). The
-        positions read is asked instead, and the one order that still goes
-        out is that BUY where the read confirms it reduces: a stated quantity
-        against a reported short, clamped to it. Anything else sends nothing
-        and says what each read answered.
+        row sent BUY 5 and the server placed it beside the long (BUG-24).
 
-        That BUY goes to the broker whole, as it did: a close whose size came
-        from the positions read does not ask the strategy service who holds
-        the instrument. It never did - against a size of NaN no quantity was
-        "the whole position" - and with the reported short standing where the
-        NaN stood, a cover of all of it would otherwise be cut down by what a
-        strategy is said to hold, and that holding handed to its executor,
-        which cancels its protective stop first. *_from_positions_report* is
+        Which size is believed (the owner's decision 11, ``close_source``):
+        the portfolio row's, when it is a finite number other than zero - the
+        positions read is then not asked, whatever it would say. Otherwise -
+        the row has no size, or reads zero: the last mark of a position
+        closed earlier stays in the server's cache and hid a position IB
+        reports (BUG-23) - the positions read's size for the same instrument,
+        when that is one, and the close is the order a row of that size would
+        have produced, a full close handed to the strategy executor that
+        holds it included; ``notes`` says which read the size came from.
+        When neither read states a size nothing is sent, and the reply says
+        what each read answered.
+
+        One order was sent from the positions read before that decision, and
+        it is sent as it was: a stated quantity against a reported short,
+        where the row has no size (not: reads zero). That BUY goes to the
+        broker whole, with no strategy service asked who holds the
+        instrument - against a size of NaN no quantity was "the whole
+        position", and a cover of all of the short would otherwise be cut
+        down by what a strategy is said to hold. *_from_positions_report* is
         how `mmr close`, which makes the two reads itself, says that the
-        *_pos_size* it hands over is such a size; it is then held to the same
-        rule (a short, a stated quantity) or nothing is sent.
+        *_pos_size* it hands over was read in that state.
 
         A close whose order is not answered (the RPC raises) is a failure
         that starts ``UNKNOWN:`` - the order may be working - as for buy and
@@ -3487,26 +3494,35 @@ class MMR:
             if con_id is None and 'conId' in match.columns and match.iloc[0].get('conId'):
                 con_id = int(match.iloc[0]['conId'])
 
-        if pos_size == 0:
-            return SuccessFail.fail(error=f"Position for {symbol} is zero")
-
-        from_report = bool(_from_positions_report)
-        if finite_size(pos_size) is None:
-            # No side and no bound can be read off this size. Ask the positions
-            # read; only today's BUY, where that read confirms it reduces a
-            # short, is still sent (see the docstring).
+        # ONE believed size (decision 11). A row that states a size - a finite
+        # number other than zero - is believed as it always was and nothing
+        # more is read. A row with no size, or one that reads zero, says
+        # nothing: the positions read is asked for the same instrument.
+        held = finite_size(pos_size)
+        size_note = ''
+        # The one order that was already sent from the positions read: a
+        # stated quantity against a reported short, beside a row with no size.
+        cover_as_it_was_sent = False
+        if held is not None and held != 0:
+            # (`mmr close` made the two reads itself and says so.)
+            cover_as_it_was_sent = bool(_from_positions_report) and may_close_from_positions_report(held, quantity)
+        else:
             reported = self._position_size_from_positions(symbol, con_id)
-            refusal = unreadable_size_refusal(symbol, pos_size, reported, quantity)
-            if refusal or reported is None:         # no report is always a refusal
-                return SuccessFail.never_sent(error=refusal)
-            pos_size = reported
-            from_report = True
-        elif from_report and not may_close_from_positions_report(pos_size, quantity):
-            # The caller made the second read itself. What it may plan from it
-            # is what this method may: nothing but that BUY.
-            return SuccessFail.never_sent(error=(
-                f'close {symbol}: a size taken from the positions report ({pos_size!r}) closes only a '
-                f'short, and only for a stated quantity. Nothing was sent.'))
+            believed, _ = close_source(held, reported)
+            if believed is None:
+                if held is None:
+                    said = unreadable_size_refusal(symbol, pos_size, reported, None)
+                else:
+                    second = ('the positions report reads zero as well' if reported is not None
+                              else 'the positions report states no finite size for it')
+                    said = (f'Position for {symbol} is zero: the portfolio summary reads zero; {second}. '
+                            f'Nothing was sent.')
+                return SuccessFail.never_sent(error=said)
+            cover_as_it_was_sent = held is None and may_close_from_positions_report(believed, quantity)
+            size_note = (f'{symbol}: the portfolio row '
+                         f'{"reads zero" if held is not None else f"states no size ({pos_size!r})"}; '
+                         f'side and size are taken from the positions read, which reports {believed:g}')
+            pos_size = believed
 
         plan = close_order(pos_size, quantity)
         if plan.refusal:
@@ -3560,11 +3576,11 @@ class MMR:
         # lot (AUDIT B5.11 / B5.12, found live 2026-11-16). Only a FULL close
         # is routed: which lot a partial close means is not ours to guess.
         #
-        # Not for a size taken from the positions read: that close is the BUY
-        # that was already sent in this state, and it was sent whole, with no
-        # executor asked (the docstring).
+        # Not for the one BUY that was already sent from the positions read
+        # beside a row with no size: it was sent whole, with no executor
+        # asked (the docstring), and is sent so.
         strategy_closes: list = []
-        if close_qty >= abs(pos_size) and not from_report:
+        if close_qty >= abs(pos_size) and not cover_as_it_was_sent:
             closed = self._close_strategy_holdings(symbol, int(getattr(contract, 'conId', 0) or 0))
             if isinstance(closed, SuccessFail):
                 return closed
@@ -3573,6 +3589,8 @@ class MMR:
             if strategy_closes and close_qty <= 0:
                 handed = SuccessFail.success(obj=None)
                 handed.strategy_closes = strategy_closes
+                if size_note:
+                    handed.notes = [size_note]
                 return handed
         try:
             result = consume(
@@ -3628,6 +3646,7 @@ class MMR:
         if result.is_success():
             only_part = getattr(result, 'close_only_reduces', None)
             result.notes = ([only_part] if isinstance(only_part, str) and only_part else []) \
+                + ([size_note] if size_note else []) \
                 + self._market_order_notes(contract)
         return result
 

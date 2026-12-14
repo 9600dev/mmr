@@ -482,7 +482,9 @@ class TestAPositionReportedBetweenTheClientsReadAndTheServers:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('remembered', 'reads'), [
         ([], ['get_portfolio_summary', 'get_positions']),   # no row: `close` goes on to ask the positions
-        ([ZERO_AIG], ['get_portfolio_summary']),            # a zero row answers 'nothing to close' by itself
+        # a zero row no longer answers 'nothing to close' by itself (decision 11, fix unit D64): the
+        # positions read is asked - before the position is reported, so it has nothing to close either
+        ([ZERO_AIG], ['get_portfolio_summary', 'get_positions']),
     ], ids=['nothing remembered', 'its last zero mark'])
     async def test_the_same_moment_without_a_remembered_size_close_sends_nothing(self, tmp_path, remembered, reads):
         seen = await _observe(tmp_path, dict(held=0, cache=remembered), ['close AIG --yes'],

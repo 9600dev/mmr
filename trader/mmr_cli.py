@@ -4660,15 +4660,20 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
 
     # Resolve the live position (portfolio first, then raw positions).
     #
-    # A row answers only when its size is a finite number. NaN is what the
-    # server reports for a position IB has listed and not yet sized; read as a
-    # size it is "not above zero", so the close was sent as a BUY, for any
-    # quantity (BUG-24). Such a row says nothing and the next read is asked;
-    # what may then be sent, and what is said when nothing is, is the SDK's own
-    # rule for the same state (trader/trading/close_order.py).
-    from trader.trading.close_order import close_order, finite_size, unreadable_size_refusal
-    pos_size = None
-    unreadable = None       # the size of the portfolio row, when it stated no number
+    # A portfolio row answers only when its size is a finite number other than
+    # zero (the owner's decision 11; ``close_source`` in
+    # trader/trading/close_order.py, which is the SDK's rule as well). NaN is
+    # what the server reports for a position IB has listed and not yet sized;
+    # read as a size it is "not above zero", so the close was sent as a BUY,
+    # for any quantity (BUG-24). Zero is the last mark of a position closed
+    # earlier, which the server's cache keeps for good: it answered "no open
+    # position" for one IB reports (BUG-23). Such a row says nothing and the
+    # positions read is asked for the same instrument; a row that does state
+    # a size ends the search, as it did.
+    from trader.trading.close_order import (close_order, close_source, finite_size,
+                                            may_close_from_positions_report, unreadable_size_refusal)
+    portfolio_row = None    # the size the portfolio row states, when the summary lists one
+    positions_row = None    # the size the positions read states, when it was asked and lists one
     positions_said = ''     # what the positions read answered, when that was no number either
     df = mmr.portfolio()
     for reader, frame in (('portfolio', df), ('positions', None)):
@@ -4695,34 +4700,43 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
             symbol = str(row0['symbol'])
             if 'conId' in frame.columns and row0.get('conId'):
                 con_id = int(row0['conId'])
+            if reader == 'portfolio':
+                portfolio_row = size
+                if finite_size(size) is None or size == 0:
+                    continue            # no size, or zero: the positions read is asked
+                break
+            positions_row = size
             if finite_size(size) is None:
-                if reader == 'portfolio':
-                    unreadable = size
-                else:
-                    positions_said = f'the positions report says {size!r}'
-                continue
-            pos_size = size
-            break
+                positions_said = f'the positions report says {size!r}'
 
     # `--quantity 0` is no quantity: it means the whole position, as it did.
     requested = args.quantity or None
-    if unreadable is not None:
-        # The portfolio row stated no size. The positions read may confirm the
-        # one order that was sent in this state and reduces - a stated quantity
-        # against a short; anything else sends nothing.
-        refusal = unreadable_size_refusal(symbol or con_id, unreadable, pos_size, requested,
-                                          reported_as=positions_said)
-        if refusal:
-            print_status(refusal, success=False)
+    # The size of the portfolio row, when it stated no number.
+    unreadable = portfolio_row if portfolio_row is not None and finite_size(portfolio_row) is None else None
+    pos_size, source = close_source(finite_size(portfolio_row), finite_size(positions_row))
+    if pos_size is None:
+        # Neither read states a size: nothing is sent, and what each answered is said.
+        if unreadable is not None:
+            print_status(unreadable_size_refusal(symbol or con_id, unreadable, finite_size(positions_row), None,
+                                                 reported_as=positions_said), success=False)
             return
-    elif pos_size is None and positions_said:
-        print_status(f'close {symbol or con_id}: the position size could not be read - the portfolio summary '
-                     f'lists no such position and {positions_said}. Nothing was sent.', success=False)
+        if portfolio_row is None and positions_said:
+            print_status(f'close {symbol or con_id}: the position size could not be read - the portfolio summary '
+                         f'lists no such position and {positions_said}. Nothing was sent.', success=False)
+            return
+        first = ('the portfolio summary lists no such position' if portfolio_row is None
+                 else 'the portfolio row reads zero')
+        second = positions_said or ('the positions report lists no such position' if positions_row is None
+                                    else 'the positions report reads zero')
+        print_status(f'{symbol or con_id}: no open position — nothing to close ({first}; {second})', success=False)
         return
-
-    if pos_size is None or pos_size == 0.0:
-        print_status(f'{symbol or con_id}: no open position — nothing to close', success=False)
-        return
+    # The summary has a row for the instrument and the size is the positions
+    # read's: said before anything is asked or sent.
+    size_note = ''
+    if source == 'positions' and portfolio_row is not None:
+        size_note = (f'{symbol}: the portfolio row '
+                     f'{"reads zero" if unreadable is None else f"states no size ({unreadable!r})"}; '
+                     f'side and size are taken from the positions read, which reports {pos_size:g}')
 
     plan = close_order(pos_size, requested)
     if plan.refusal:
@@ -4738,6 +4752,8 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
             f'{abs(pos_size)}; clamping to {abs(pos_size)} to avoid flipping the '
             f'position.[/yellow]')
 
+    if size_note and not _json_mode:
+        _print_words(size_note, 'yellow')
     # The size asked about, and reported below, is the size sent - every digit
     # of it (``_size_in_full`` cannot raise: it runs before the order goes out).
     ok = _confirm(f'Close {symbol} ({_size_in_full(close_qty)} shares) at market? [y/N] ', args.yes)
@@ -4749,11 +4765,15 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
         console.print('[dim]Cancelled[/dim]')
         return
 
-    # A size the positions read supplied because the portfolio row stated none
-    # is handed over AS one: the SDK then sends the cover whole and asks no
-    # strategy's executor, as it does when it makes the two reads itself (and
-    # as this command did while the NaN was what it handed over).
-    from_report = {'_from_positions_report': True} if unreadable is not None else {}
+    # The ONE order that was already sent from the positions read - a stated
+    # quantity against a reported short, beside a portfolio row with no size
+    # (not: zero) - is handed over AS that: the SDK then sends the cover whole
+    # and asks no strategy's executor, as it does when it makes the two reads
+    # itself (and as this command did while the NaN was what it handed over).
+    # Every other close sized from the positions read is the order a row of
+    # that size would have produced.
+    from_report = ({'_from_positions_report': True}
+                   if unreadable is not None and may_close_from_positions_report(pos_size, requested) else {})
     result = mmr.close_position(symbol, quantity=close_qty, con_id=con_id, _pos_size=pos_size, **from_report)
     info = _trade_summary(result)
     # Holdings a strategy's executor owns are closed BY that executor (its
@@ -4763,6 +4783,8 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
     # A market close sent outside the regular session is HELD by IB until the
     # next open; the operator who typed `close` should not have to find out.
     close_notes = list(getattr(result, 'notes', None) or [])
+    if size_note and _json_mode:
+        close_notes.append(size_note)       # with a screen it was said before the confirmation
     if result.is_success():
         only_strategies = bool(by_strategy) and info['order_id'] is None
         message = (f'close {symbol}: handed to the strategy executor - ' + '; '.join(strategy_lines)
@@ -4786,7 +4808,8 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
             for line in close_notes:
                 console.print(f'[yellow]  note: {escape(str(line))}[/yellow]')
     else:
-        print_status(f'Close {symbol}: failed — {result.error}', success=False)
+        print_status(f'Close {symbol}: failed — {result.error}'
+                     + (f' ({size_note})' if size_note and _json_mode else ''), success=False)
 
 
 def _size_in_full(position) -> str:
@@ -4848,14 +4871,22 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
         console.print('[dim]All positions are already flat.[/dim]')
         return
 
+    import shlex
     from trader.trading.close_order import finite_size
+
+    def by_name(symbol) -> str:
+        # `close` asks the positions read when the row states no size
+        # (decision 11); this command does not, and names the one that does.
+        return f'close it with `mmr close {shlex.quote(str(symbol))}`'
+
     console.print(f'[bold]Positions to close ({len(df)}):[/bold]')
     for _, row in df.iterrows():
         pos = row['position']
         if finite_size(pos) is None:
             # Not "SHORT nan shares": a size that is no number has no side, and
             # no order is sent for it below (BUG-24).
-            _print_words(f'  {row["symbol"]}: size unreadable ({pos}) - this command will not close it', 'yellow')
+            _print_words(f'  {row["symbol"]}: size unreadable ({pos}) - this command will not close it; '
+                         f'{by_name(row["symbol"])}', 'yellow')
             continue
         direction = 'LONG' if pos > 0 else 'SHORT'
         console.print(f'  {escape(str(row["symbol"]))}: {_size_in_full(pos)} shares ({direction})')
@@ -4896,7 +4927,7 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
             if finite_size(row['position']) is None:
                 not_confirmed.append(str(symbol))
                 _print_words(f'Close {symbol}: failed — the position size could not be read '
-                             f'({row["position"]}); no order was built for it', 'red')
+                             f'({row["position"]}); no order was built for it - {by_name(symbol)}', 'red')
                 continue
             con_id = int(row['conId']) if row.get('conId') else None
             pos_size = float(row['position'])

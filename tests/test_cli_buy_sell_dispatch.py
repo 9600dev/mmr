@@ -1281,7 +1281,9 @@ BUG_24 =('BUG-24: close decides the side with `pos_size > 0` and guards only `po
 class TestAPositionOfUnknownSizeIsNotClosed:
     """A position row can carry no size: ``PortfolioItem.position`` is unset until
     IB reports it, and the server turns that into NaN. Nothing can be said about
-    which side reduces such a position, so `close` must send nothing."""
+    which side reduces such a position, so `close` must send nothing when
+    neither read states a size (decision 11: the positions read is asked, and
+    a size it states is closed - tests/test_close_unreadable_size.py)."""
 
     def test_an_unset_broker_position_reaches_the_sdk_as_nan(self):
         """Where the NaN comes from, through the server's own portfolio read."""
@@ -1747,7 +1749,6 @@ class TestCloseOfAPositionOnlyThePositionsReadLists:
         order = _order(rpc)
         assert (order['action'], order['quantity'], order.con_id) == ('BUY', 40.0, SHOP.con_id)
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_23)
     def test_a_flat_row_the_servers_cache_still_holds_does_not_hide_the_position(self):
         """BUG-23 from the other side. AMD was held and closed; IB's last
         portfolio update for it said zero, ib_async dropped the item and the
