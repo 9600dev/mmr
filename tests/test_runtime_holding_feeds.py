@@ -1,15 +1,13 @@
-"""Every attributed holding has its own exit feed and its own history backfill (decision 58, first half; D74).
+"""Every attributed holding has its own exit feed (decision 58, first half; D74, rule 1).
 
 A holding's time exit is evaluated on the bars of its instrument: it goes out
-only while that feed ticks, and ``max_hold_bars`` counts the bars that were in
-a frame before its first live bar was reported. Until this unit the feed was
-asked for the managed CONTEXTS alone - a holding whose interval and session
-are recorded nowhere and whose strategy is not loaded has none - by the
-reconcile pass alone, and not at all in a pass whose configuration could not
-be reloaded; and no history was ever backfilled for a holding by itself. Such
-a holding rode on whichever loaded strategy happened to subscribe its
-instrument (tests/test_runtime_conid_exits.py states what that cost each
-shape of a repair of BUG-22).
+only while that feed ticks. Until this unit the feed was asked for the managed
+CONTEXTS alone - a holding whose interval and session are recorded nowhere and
+whose strategy is not loaded has none - by the reconcile pass alone, and not
+at all in a pass whose configuration could not be reloaded. Such a holding
+rode on whichever loaded strategy happened to subscribe its instrument
+(tests/test_runtime_conid_exits.py states what that cost each shape of a
+repair of BUG-22).
 
 This file holds the rules at the functions that decide them, over the harness
 of tests/test_runtime_managed_dispatch.py (the real ``_reconcile_sync``,
@@ -17,18 +15,28 @@ of tests/test_runtime_managed_dispatch.py (the real ``_reconcile_sync``,
 ``get_historical_data``; the executor is a recorder). What reaches the broker,
 on the old tree and on this one, is tests/test_runtime_holding_feeds_exits.py.
 
-What is NOT changed, and pinned here as well: where a holding's exit POLICY
-comes from. A holding with no recorded interval or session takes them from the
-strategy loaded under its name; with none loaded its time exits are deferred
-(the owner's, D.N15).
+What is NOT changed, and pinned here as well:
+
+  - where a holding's exit POLICY comes from. A holding with no recorded
+    interval or session takes them from the strategy loaded under its name;
+    with none loaded its time exits are deferred (the owner's, D.N15);
+  - the history backfill (rule 2 of D74: NOT built, handed back). It is the
+    loaded strategies' alone, as before: a holding adds no fetch and plans no
+    key. Built as the brief describes it, a holding's fetch stood in front of
+    a loaded strategy's own - whose bars are held until its key is fetched -
+    and that strategy's own SELL went out later than on the old tree (the
+    last test of this file has the measurements).
 """
+import asyncio
 import logging
 import os
+from types import SimpleNamespace
 
 import pytest
 
 from test_runtime_managed_dispatch import (  # noqa: F401  (reconciling, runtime: fixtures)
     RecordingExecutor, T, _deploy, _nasdaq, reconciling, runtime)
+from trader.objects import BarSize
 
 ENTRY = T('13:59')                                       # 2026-09-08: the holding is months old
 
@@ -206,3 +214,52 @@ def test_a_holding_with_no_recorded_policy_and_no_loaded_strategy_is_fed_and_sti
     assert rpc.published == [8]
     assert runtime._managed_contexts == {} and runtime.auto_executor.bars == []
     assert caplog.text.count('time exits are deferred') == 1
+
+
+# ---------------------------------------------------------------------------
+# Rule 2 is not built: the history backfill is the loaded strategies' alone.
+# ---------------------------------------------------------------------------
+
+def test_a_holding_adds_no_history_fetch_and_plans_no_backfill_key(runtime):
+    """The boundary of this unit, recorded and not endorsed: decision 58 also
+    gives every holding its own history backfill, and that half is handed
+    back. The backfill is ONE serial lane - the startup pass, then one
+    background task - and a loaded strategy that declares history has its
+    bars, and so its own SELL, held until its own key was fetched. Measured
+    through the real runtime and executor with the holdings' contexts as
+    targets of that lane (120 s per IB request):
+
+      - the contexts first, as the brief has it: a loaded strategy's SELL at a
+        start went out at second 370 where the old tree sent it at second 250,
+        behind the fetch of another holding's instrument that nobody declares;
+      - a holding's wider window planned after the startup pass: the bounded
+        retry of ANOTHER strategy's failed fetch waited for it, and that
+        strategy's SELL went out at second 560 where the old tree sent it at
+        second 410.
+
+    No sentence of the decision accepts a later exit. So here: a holding on a
+    listing nobody declares ('gone', 77) and a holding months older than the
+    window its loaded strategy declares ('alpha', 11) change neither what the
+    startup pass fetches nor what is pending afterwards. A unit that builds
+    the holding's own backfill revises this test and states those seconds."""
+    alpha = _deploy(runtime, 'alpha', [11])
+    _hold(runtime, 'gone', 77)
+    _hold(runtime, 'alpha', 11)
+    assert set(runtime._managed_contexts) == {('gone', 77), ('alpha', 11)}
+    fetched = []
+
+    async def fetch(security, bar_size, historical_days, strategy_name):
+        fetched.append((security.conId, bar_size, historical_days, strategy_name))
+    runtime._fetch_history_with_resume = fetch
+    runtime.trader_client = SimpleNamespace(rpc=lambda *args, **kwargs: SimpleNamespace(
+        resolve_symbol=lambda conid: [SimpleNamespace(conId=conid, symbol=f'S{conid}')]))
+
+    assert [(strategy, conid) for strategy, conid, _ in runtime._backfill_targets()] == [(alpha, 11)]
+    asyncio.run(runtime.get_historical_data())           # the startup pass
+    assert fetched == [(11, BarSize.Mins1, 1, 'alpha')], 'the strategy\'s instrument, with the strategy\'s window'
+
+    runtime._backfill_serving = runtime._backfill_startup_done = True
+    runtime._refresh_management_contexts()               # the management loop, a second later
+    _hold(runtime, 'gone', 78)                           # and a holding that appears while the service runs
+    pending, failures, done = runtime._backfill_state()
+    assert not pending and not failures and done == {(11, BarSize.Mins1)}, 'nothing takes the one backfill task'

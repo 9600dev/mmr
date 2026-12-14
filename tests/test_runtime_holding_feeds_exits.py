@@ -1,4 +1,4 @@
-"""What reaches the broker once every attributed holding has its own exit feed and backfill (D74).
+"""What reaches the broker once every attributed holding has its own exit feed (D74, rule 1).
 
 The differential of exits of the unit: the same scenarios were run on the tree
 before it (425dc378) and on the tree with it, in the states the unit changes -
@@ -18,6 +18,11 @@ marked 'the same before' passed on the old tree as they stand.
 What is deliberately NOT sent: the time exit of a holding with no recorded
 interval and session whose strategy is not loaded. It is fed; its rule is not
 evaluated on an interval nobody recorded (the owner's, D.N15).
+
+The history backfill is not part of this (rule 2 of D74, handed back): a
+holding adds no history request, so no strategy's bars - and no strategy's
+own SELL - wait for one more fetch than on the old tree
+(tests/test_runtime_holding_feeds.py, the last test).
 """
 import pandas as pd
 import pytest
