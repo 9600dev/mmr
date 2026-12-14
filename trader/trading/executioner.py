@@ -1142,11 +1142,42 @@ class TradeExecutioner():
                 if type(ex) is ConnectionError and _client_reports_not_connected(self.trader.client.ib):
                     raise ConnectionError(cancel_not_connected_reason(order_id)) from ex
                 raise
+            self.__dict__.get('_cancel_not_made_said', {}).pop(order_id, None)
             return trade
         else:
-            logging.error('either order does not exist, or originating client_id is different: {} {}'
-                          .format(order, self.trader.trading_runtime_ib_client_id))
+            self._say_cancel_not_made(order_id, order)
             return None
+
+    # One and the same cancel that is not made is an ERROR once, and again
+    # at this interval while it goes on being asked (BUG-271, the trader's
+    # half). The strategy executor asks for the cancel of a holding's stop on
+    # every management pass - once a second - for as long as its close waits
+    # on it, and each request used to be an ERROR line of its own: 3,600 an
+    # hour for one fact. The requests are untouched: every one is looked up,
+    # decided and answered as before; only the line is rationed.
+    CANCEL_NOT_MADE_SAID_EVERY_S = 300.0
+    _cancel_log_clock = staticmethod(time.monotonic)
+
+    def _say_cancel_not_made(self, order_id: int, order: Optional[Order]) -> None:
+        own = self.trader.trading_runtime_ib_client_id
+        line = 'either order does not exist, or originating client_id is different: {} {}'.format(order, own)
+        reason = cancel_not_made_reason(order_id, order, own)
+        said: dict = self.__dict__.setdefault('_cancel_not_made_said', {})
+        now = self._cancel_log_clock()
+        last = said.get(order_id)
+        same = last is not None and last[0] == reason
+        if same and 0 <= now - last[1] < self.CANCEL_NOT_MADE_SAID_EVERY_S:
+            last[2] += 1
+            logging.debug('{} (asked again; said at ERROR every {:g}s while it lasts)'.format(
+                line, self.CANCEL_NOT_MADE_SAID_EVERY_S))
+            return
+        if same:
+            line += (' - the same cancel was asked {} more time(s) since this was last said; it is said '
+                     'again every {:g}s while it lasts'.format(last[2], self.CANCEL_NOT_MADE_SAID_EVERY_S))
+        if len(said) >= 256:
+            said.clear()            # bounded: at worst a line is said once more than it had to be
+        said[order_id] = [reason, now, 0]
+        logging.error(line)
 
     def cancel_not_made(self, order_id: int) -> str:
         """Why the ``cancel_order_id(order_id)`` that has just answered None

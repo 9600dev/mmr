@@ -404,3 +404,111 @@ def test_control_the_servers_answer_for_a_finished_order_stays_a_success():
         reply = desk.cancel_order(11)
         assert reply.is_success() and reply.error is None, (status, reply.error)
         assert desk.written == [11]
+
+
+# ---------------------------------------------------------------------------
+# BUG-271 (the trader's half): the ERROR for one cancel asked again and again
+# ---------------------------------------------------------------------------
+#
+# As found (b983833c): one ERROR per request. The strategy executor asks for
+# the cancel of a holding's stop on every management pass, once a second.
+
+class _Clock:
+    def __init__(self, desk):
+        self.now = 5000.0
+        desk.trader.executioner._cancel_log_clock = lambda: self.now
+
+    def pass_(self, seconds):
+        self.now += seconds
+
+
+def _errors(caplog):
+    return [record.getMessage() for record in caplog.records
+            if record.levelno >= logging.ERROR and 'client_id is different' in record.getMessage()]
+
+
+def test_the_same_cancel_asked_once_a_second_is_one_error_and_every_request_is_answered(caplog):
+    desk = Desk()
+    desk.rest(13, client_id=OTHER)
+    clock = _Clock(desk)
+
+    with caplog.at_level(logging.DEBUG):
+        replies = []
+        for _ in range(120):                    # two minutes of a close waiting on this cancel
+            replies.append(desk.cancel_order(13))
+            clock.pass_(1.0)
+
+    assert len(_errors(caplog)) == 1, _errors(caplog)
+    # the requests themselves: each looked up, decided and answered, with the reason
+    assert all(not reply.is_success() and 'placed by API client 9' in reply.error for reply in replies)
+    assert desk.written == []
+    # and none of them is lost from the record: the other 119 are there at DEBUG
+    quiet = [record for record in caplog.records
+             if record.levelno == logging.DEBUG and 'client_id is different' in record.getMessage()]
+    assert len(quiet) == 119
+
+
+def test_it_is_said_again_at_intervals_while_it_lasts_with_how_often_it_was_asked(caplog):
+    desk = Desk()
+    clock = _Clock(desk)
+    every = desk.trader.executioner.CANCEL_NOT_MADE_SAID_EVERY_S
+    assert 60.0 <= every <= 1800.0              # minutes, not seconds and not hours
+
+    with caplog.at_level(logging.ERROR):
+        for _ in range(int(2 * every) + 1):     # a request a second for two intervals and one second
+            desk.cancel_order(999)
+            clock.pass_(1.0)
+
+    errors = _errors(caplog)
+    assert len(errors) == 3, errors
+    assert 'more time(s)' not in errors[0]
+    assert f'asked {int(every) - 1} more time(s) since this was last said' in errors[1], errors[1]
+    assert f'asked {int(every) - 1} more time(s) since this was last said' in errors[2], errors[2]
+
+
+def test_another_order_or_another_reason_is_said_at_once(caplog):
+    """The line is rationed per cancel, not for the trader: a second order
+    number, and the same number once its reason changes, are each an ERROR
+    of their own in the same second."""
+    desk = Desk()
+    _Clock(desk)
+
+    with caplog.at_level(logging.ERROR):
+        desk.cancel_order(999)                              # no such order
+        desk.cancel_order(999)
+        desk.cancel_order(998)                              # another number
+        desk.rest(999, client_id=OTHER)                     # now another client's order is under 999
+        desk.cancel_order(999)
+        desk.cancel_order(999)
+
+    errors = _errors(caplog)
+    assert len(errors) == 3, errors
+    assert 'None' in errors[0] and 'None' in errors[1] and 'clientId=9' in errors[2]
+
+
+def test_a_cancel_that_was_made_in_between_starts_the_count_again(caplog):
+    desk = Desk()
+    _Clock(desk)
+    theirs = desk.rest(13, client_id=OTHER)
+
+    with caplog.at_level(logging.ERROR):
+        desk.cancel_order(13)                               # said
+        desk.rest(13)                                       # our own order 13 is now the book's newest
+        assert desk.cancel_order(13).is_success()
+        desk.trader.book.add_update_trade(theirs)           # and theirs hides it again
+        desk.cancel_order(13)                               # said: this is a new spell
+
+    assert len(_errors(caplog)) == 2
+    assert desk.written == [13]
+
+
+def test_a_clock_that_runs_backwards_never_silences_the_line(caplog):
+    desk = Desk()
+    clock = _Clock(desk)
+
+    with caplog.at_level(logging.ERROR):
+        desk.cancel_order(999)
+        clock.pass_(-3600.0)
+        desk.cancel_order(999)
+
+    assert len(_errors(caplog)) == 2

@@ -140,8 +140,11 @@ def test_cancelling_an_order_this_client_did_not_place_sends_nothing_and_says_wh
     assert answer is None, f'{what} was reported as cancelled'
     assert session.sent == [], f'a cancel was sent for {what}'
     assert not reply.is_success(), 'the RPC reply must say the cancel was not sent'
+    # Two requests in a row for the same cancel: it is explained in the log ONCE. (Until BUG-271's
+    # repair this required a line per request - which for a strategy close waiting on its stop is an
+    # ERROR a second. The second request is still answered, with the same words: below.)
     refusals = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
-    assert len(refusals) == 2 and all('client_id is different' in line for line in refusals), (
+    assert len(refusals) == 1 and 'client_id is different' in refusals[0], (
         f'the refusal is not explained: {refusals}')
     # ... and the reply says it too (BUG-234: it was a failure with no text, "Cancel failed: None").
     whose = f'placed by API client {client_id}' if order_id else 'placed by hand in TWS'
