@@ -65,10 +65,12 @@ order left working with no holding behind it, and two consequences - the next
 entry adopts it, another strategy's entry is sold by it; one route and one
 consequence were found by the lifecycle machine). BUG-54 (a disaster stop that
 cannot be priced was silently absent) was pinned the same way until it was
-fixed; its tests are ordinary tests now. One more strict xfail has no number
-yet: the lifecycle machine found, on unmodified code, an exit that was deferred
-while its own position report trailed and is then held for as long as another
-strategy keeps its stop on the instrument.
+fixed; its tests are ordinary tests now. So was BUG-121, which the lifecycle
+machine found on unmodified code: an exit that was deferred while its own
+position report trailed was then held for as long as another strategy kept its
+stop on the instrument. Since owner decision 67 a deferral the executor
+predicted itself is examined again at every due retry, and that test is an
+ordinary test too.
 
 Each strict xfail expects an AssertionError, and only from the statements in
 its body that state the correct behaviour. Everything that leads up to them is
@@ -1578,11 +1580,6 @@ def exit_deferred_while_its_position_report_trailed(harness):
     return owners_stop
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="NEW (found by WP-12's lifecycle machine, no BUG number yet): an exit deferred "
-                          "while its own position report trailed waits for as long as ANOTHER "
-                          "strategy's stop on the instrument keeps working, although the account "
-                          "now holds the shares")
 def test_an_exit_deferred_while_its_position_report_trailed_goes_out_once_it_has_arrived(
         harness, exit_deferred_while_its_position_report_trailed):
     """The report arrives a moment later: the account holds 147 and OWNER's stop reserves 7 of
@@ -1609,9 +1606,10 @@ def test_an_exit_deferred_while_its_position_report_trailed_goes_out_once_it_has
 
 def test_a_deferred_exit_goes_out_once_the_order_it_was_deferred_behind_is_gone(
         harness, exit_deferred_while_its_position_report_trailed):
-    """The control of the case above, true today and after its fix: the deferred request is
-    not lost. What releases it today is the order id it named ceasing to work (here the broker
-    ends OWNER's stop, and OWNER's holding is given a new one)."""
+    """The control of the case above, true before its fix and after: the deferred request is
+    not lost. Before the fix what released it was the order id it named ceasing to work (here
+    the broker ends OWNER's stop, and OWNER's holding is given a new one); since the fix the
+    report's arrival is enough, with or without that order."""
     broker, owners_stop = harness.broker, exit_deferred_while_its_position_report_trailed
     broker.deliver_position_reports()
     broker.broker_cancels(owners_stop['orderId'])

@@ -119,6 +119,11 @@ OPERATOR_WORK_TIMEOUT_SECONDS = 45.0
 # found, or the trader's RETRYABLE proof) before it may submit itself.
 EMERGENCY_HANDOFF_SECONDS = 120.0
 _DEFERRED_ORDER_ID = re.compile(r'(\d+) \(owner ')
+# How the executor's own prediction of a DEFERRED verdict ends
+# (AutoExecutor._foreign_reservation_covering). A deferral stored before
+# deferrals recorded who made them is a predicted one exactly when its reason
+# ends with these words; the trader's verdicts never do.
+_PREDICTED_DEFERRAL_ENDING = '(predicted before cancelling own protection)'
 _WORKING_STATUSES = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel'})
 
 
@@ -2227,13 +2232,18 @@ class AutoExecutor:
         """
         return deferral_text(message)
 
-    def _defer_close(self, intent: dict, reason: str) -> None:
+    def _defer_close(self, intent: dict, reason: str, predicted: bool = False) -> None:
         """Keep ONE pending close request across a trader DEFERRED verdict.
 
         The proposal the trader refused is terminal (the SDK moves it to
         FAILED), so the retry proposes afresh; the durable request and its
         exit authority are unchanged. Retries run on DEFERRED_RETRY_SECONDS
-        and wait while the named foreign orders are still observed working.
+        and wait while the deferral still holds (_deferral_still_holds).
+
+        ``predicted`` records whose verdict this is: the trader's (False -
+        the two calls in _submit_intent) or the executor's own prediction of
+        it, made before cancelling its own stop (True - _advance_close). The
+        two are examined differently at a retry.
         """
         payload = intent['payload']
         retired = list(payload.get('deferred_proposal_ids', []) or [])
@@ -2242,7 +2252,8 @@ class AutoExecutor:
         count = int(payload.get('deferred_count', 0) or 0) + 1
         self.intents.update(intent, status='WAITING', proposal_id=None, resume_approval=False,
                             deferred_reason=reason, deferred_at=time.time(), deferred_count=count,
-                            deferred_proposal_ids=retired, deferred_retry_requested=False, error=reason)
+                            deferred_proposal_ids=retired, deferred_retry_requested=False,
+                            deferred_predicted=bool(predicted), error=reason)
         try:
             self.state.log_decision(intent['strategy'], intent['conid'],
                                     dt.datetime.fromisoformat(payload['bar_ts']), 'SELL',
@@ -2270,12 +2281,68 @@ class AutoExecutor:
         return time.time() - float(deferred_at) >= DEFERRED_RETRY_SECONDS[step]
 
     def _deferral_still_holds(self, intent: dict) -> bool:
-        """Are the foreign orders the verdict named still working on this conId?
+        """Is what deferred this close still in the way?
 
-        While they are, retrying would cancel our own stop only to be deferred
-        again, leaving the holding protected by the foreign order alone. If the
-        verdict named no order ids the retry proceeds on schedule.
+        A verdict the TRADER issued waits for the foreign orders it named:
+        while one of them is still observed working on this conId, retrying
+        would cancel our own stop only to be deferred again, leaving the
+        holding protected by the foreign order alone. If the verdict named no
+        order ids the retry proceeds on schedule.
+
+        A verdict the executor PREDICTED (_advance_close, before cancelling
+        its own stop) was made from the account position it read then, and
+        that read can trail a fill. Predicted inside that gap - the account
+        still shown as 7 shares, all of them reserved by another strategy's
+        stop, while it held 147 - the close went on waiting for as long as
+        the order the prediction had named kept working: still WAITING
+        thirty hours later, although the trader, asked, would have placed
+        the exit (found by the lifecycle machine, 2026-12). So a prediction
+        is made AGAIN at every due retry, from this pass's position read and
+        order snapshot. While foreign working reductions still cover the
+        whole position the close goes on waiting and nothing is re-armed
+        (the caller returns before _defer_close: the deferral's clock, count
+        and log line stay as they are). Once they do not, the close proceeds
+        on its ordinary path and the trader decides. A read that is not
+        complete says nothing either way: wait.
+
+        The prediction is about shares that can be sold, so it is made again
+        only for a close that still has some: the strategy's holding is there
+        and is the one this close is for, and the account is seen to hold the
+        instrument. A request with nothing left to sell - its holding retired
+        or replaced, its holding unreadable, the instrument absent from a
+        complete read - is examined as it always was, by the order its reason
+        names. (Against a position of zero ANY foreign working SELL "covers"
+        it: made again there, the prediction would keep a request that sends
+        nothing waiting behind orders it never named, and the strategy's next
+        entry with it.)
+
+        A deferral stored before its origin was recorded is the executor's
+        own exactly when its reason ends with the words
+        _foreign_reservation_covering closes its verdict with.
         """
+        payload = intent['payload']
+        predicted = payload.get('deferred_predicted')
+        if predicted is None:
+            predicted = str(payload.get('deferred_reason') or '').endswith(_PREDICTED_DEFERRAL_ENDING)
+        if predicted is True:
+            strategy, conid = intent['strategy'], int(intent['conid'])
+            try:
+                position = self.state.open_position(strategy, conid)
+                to_sell = self._close_entry_matches(intent, position) if position else False
+            except Exception:
+                to_sell = False  # its holding cannot be read here: examined as it always was
+            if to_sell:
+                try:
+                    broker, complete = self._position_snapshot()
+                    snapshot = self._execution_snapshot()
+                except Exception:
+                    return True  # cannot see the book; keep waiting rather than churn protection
+                if not complete or not snapshot.get('complete', False):
+                    return True
+                held = broker.get(conid, 0.0)
+                if held > 0:
+                    return self._foreign_reservation_covering(
+                        strategy, conid, held, self._records(snapshot.get('orders'))) is not None
         named = {int(match) for match in _DEFERRED_ORDER_ID.findall(str(intent['payload'].get('deferred_reason') or ''))}
         if not named:
             return False
@@ -2683,7 +2750,7 @@ class AutoExecutor:
             predicted = self._foreign_reservation_covering(
                 strategy, conid, broker_qty, self._records(self._execution_snapshot().get('orders', [])))
             if predicted is not None:
-                self._defer_close(intent, predicted)
+                self._defer_close(intent, predicted, predicted=True)
                 return
             own = self._own_live_protectives(self._get_sdk(), strategy, conid)
             for protective in self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE', active=True):

@@ -72,13 +72,16 @@ WHAT THE MACHINE DOES NOT DO, AND WHY
     machine found it selling the OTHER strategy's new entry - and one known
     defect would be reported under every invariant in turn. The day BUG-16 is
     fixed, ``TOLERATE_BUG_16 = False`` makes any such order a failure.
-  * M6 does not count one exit as lost: a close the executor DEFERRED behind
-    another strategy's working SELL and has not sent. Found by this machine at
-    1,500 runs of 40 steps (a SELL inside the gap between a fill and its
-    position report, beside the other strategy's stop: the exit then waits for
-    that stop to go, not for the report to arrive) and pinned as a strict xfail
-    in the scenarios. ``TOLERATE_DEFERRAL_BEHIND_ANOTHER_STRATEGY = False`` the
-    day it is fixed.
+  * Until BUG-121 was fixed M6 did not count one exit as lost: a close the
+    executor DEFERRED behind another strategy's working SELL and had not sent.
+    Found by this machine at 1,500 runs of 40 steps (a SELL inside the gap
+    between a fill and its position report, beside the other strategy's stop:
+    the exit then waited for that stop to go, not for the report to arrive)
+    and pinned in the scenarios. Since owner decision 67 a deferral the
+    executor predicted itself is examined again at every due retry, and
+    ``TOLERATE_DEFERRAL_BEHIND_ANOTHER_STRATEGY`` is False: M6 counts that exit
+    like any other. (``test_an_exit_deferred_inside_a_reporting_gap_is_not_lost``
+    drives the sequence through this machine's own rules.)
   * Every order is reported with its number and a known fill quantity. The
     model broker can report an order by reference alone (order id 0) and with
     a fill quantity the trader cannot state, and no rule here asks it to; nor
@@ -226,11 +229,13 @@ class HoldingLifecycle(RuleBasedStateMachine):
     #: working for a holding that was retired as closed-elsewhere is tolerated
     #: until the defect is fixed. Nothing else about M3 is.
     TOLERATE_BUG_16 = True
-    #: A second known defect (tests/test_executor_holding_scenarios.py, the exit deferred
-    #: while its position report trailed): a deferred, unsent close waits for the other
-    #: strategy's ORDER to go, whether or not it still reserves the position. Such an
-    #: exit is not counted as lost at the end. Nothing else about M6 is tolerated.
-    TOLERATE_DEFERRAL_BEHIND_ANOTHER_STRATEGY = True
+    #: BUG-121 (tests/test_executor_holding_scenarios.py, the exit deferred while its
+    #: position report trailed): a deferred, unsent close waited for the other strategy's
+    #: ORDER to go, whether or not it still reserved the position, and while that was a
+    #: known defect such an exit was not counted as lost at the end. It is fixed (owner
+    #: decision 67: a deferral the executor predicted is examined again at every due
+    #: retry), so it is no longer tolerated: M6 counts that exit like any other.
+    TOLERATE_DEFERRAL_BEHIND_ANOTHER_STRATEGY = False
 
     def __init__(self):
         super().__init__()
@@ -833,6 +838,42 @@ def test_each_scene_arrives_where_it_says_and_the_run_ends_clean(scene):
         state.teardown()                            # the end of a run: every fault cleared, then M6
     if ended is not None:
         ended(state)
+
+
+def test_an_exit_deferred_inside_a_reporting_gap_is_not_lost():
+    """BUG-121 through this machine's own rules - the run its long profile found, and the one
+    M6 used to look away from (``TOLERATE_DEFERRAL_BEHIND_ANOTHER_STRATEGY``). ORB holds 7 of
+    ALPHA under its stop. VWAP's entry of 140 fills and its position report trails. VWAP's SELL
+    arrives inside that gap: the account is seen to hold 7, every one of them reserved by ORB's
+    stop, and the exit is deferred with nothing sent. Then the run ends as every run does -
+    reports arrive, faults clear, time passes - and M6 is asked with nothing tolerated: ORB's
+    stop is still working, as it must be, and VWAP's exit has gone out all the same."""
+    key, other = (VWAP, ALPHA.conid), (ORB, ALPHA.conid)
+    state = FromTheAccountAsItIs()
+    assert state.TOLERATE_DEFERRAL_BEHIND_ANOTHER_STRATEGY is False
+    try:
+        state.an_account(manual=0, cooldown=0.0, entries=[_filled(other, 7)])
+        state.judged()
+        state.the_strategy_buys(key=key, quantity=140, fill='all', lag=True, max_hold=None, adds=0, gap=20)
+        state.judged()
+        state.the_strategy_sells(key=key, fill='all', gap=5)
+        state.judged()
+        waiting, = state.h.intents(strategy=VWAP, conid=ALPHA.conid, kind='CLOSE', active=True)
+        assert waiting['status'] == 'WAITING', waiting
+        assert waiting['payload']['deferred_reason'].endswith('(predicted before cancelling own protection)')
+        assert state.broker.stale_reports == {ALPHA.conid: 7.0}, 'premise: the report still trails'
+        assert state.broker.placed(owner=VWAP, action='SELL', kinds=('close',)) == [], 'premise: nothing was sent'
+        assert state._deferred_behind_another_strategy(key), 'premise: the state the tolerance was written for'
+        owners_stop, = state.broker.working_stops(*other)
+    except BaseException:
+        state.failed = True                         # a run that has failed is not settled as well
+        raise
+    finally:
+        state.teardown()                            # the end of a run: every fault cleared, then M6
+    sold, = state.broker.placed(owner=VWAP, action='SELL', kinds=('close',))
+    assert (sold['totalQuantity'], sold['status']) == (140, 'Filled')
+    assert state.broker.owned_by(*key) == 0 and state.broker.position(ALPHA.conid) == 7
+    assert state.broker.working_stops(*other) == [owners_stop] and state.broker.violations == []
 
 
 # ---------------------------------------------------------------------------
