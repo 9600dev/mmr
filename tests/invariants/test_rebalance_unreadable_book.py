@@ -18,15 +18,18 @@ bought was stated nowhere (gap register G39). Each property names a harm and is 
        A COMPLETE broker book that lists none of the journal's names IS planned as a flat sleeve,
        name by name with a warning (the owner's decision 44): no port of the package can make the
        journal agree with an account that was closed out by hand, so a refusal there has no release.
-  P11  a forward split is not outside shares: a sleeve that holds a name does not buy it again
-       because the broker now shows twice the journal. NOT true today (BUG-19).
+  P11  a RECORDED forward split is not outside shares: a sleeve that holds a name does not buy it
+       again because the broker now shows twice the journal, and the plan says what it counted.
+       (BUG-19, fixed - the owner's decision 44: each journaled fill is counted in today's shares,
+       multiplied by the recorded splits executed after its trade date.) A broker position of twice
+       the journal with NO split recorded is outside shares, planned as before: an account that holds
+       25 shares of its own beside the sleeve's 25 shows exactly those numbers.
 
-P11 is a strict xfail: it states the behaviour the sleeve must have and expires loudly when it does.
-A refusal of the whole plan satisfies P9, P10 and P11; P11 as a refusal needs the owner's revision of
-the P3 / P4 helpers above, which allow no refusal but GROSS_EXPOSURE_EXCEEDS_CAPITAL.
+A refusal of the whole plan satisfies P9, P10 and P11.
 """
 from __future__ import annotations
 
+import datetime as dt
 import io
 import math
 import tempfile
@@ -37,7 +40,7 @@ import pytest
 from hypothesis import event, example, given, settings, strategies as st
 
 from rebalance_fakes import (
-    TODAY, FakeGateway, evidence, executed, filled_order, journaled, make_doc, write_targets,
+    TODAY, FakeGateway, evidence, executed, filled_order, journaled, make_doc, split, write_targets,
 )
 from test_rebalance_gateway import FakeMMR, _row, order_row, receipt_row, snapshot_reply
 from trader.rebalance.__main__ import main
@@ -267,35 +270,41 @@ def test_p10_a_name_reported_without_a_size_is_not_bought_again():
 
 
 # ---------------------------------------------------------------------------
-# P11 - a forward split is not outside shares (BUG-19)
+# P11 - a recorded forward split is not outside shares (BUG-19)
 # ---------------------------------------------------------------------------
 
-def _after_a_two_for_one_split():
-    """The sleeve bought 25 AAPL at $200 for a $5,000 target (journal 25). AAPL splits 2-for-1: IB shows 50
-    at $100. The sleeve holds its $5,000; the journal still says 25 shares."""
+def _twice_the_journal(recorded: bool):
+    """The sleeve bought 25 AAPL at $200 for a $5,000 target on 2026-09-01 (one journal row of 25). IB
+    shows 50 at $100. ``recorded``: the split history holds a 2-for-1 split of AAPL executed 2026-09-15
+    - the sleeve holds its $5,000 and the journal still says 25 shares. Not recorded: nothing says the
+    other 25 are the sleeve's."""
     targets = validate_targets(make_doc(weights={'AAPL': 0.5}), path='/targets/s2p/2026-09-28.json')
-    gateway = FakeGateway(fills={'s2p': {'AAPL': 25.0}}, positions={'AAPL': 50.0}, prices={'AAPL': 100.0})
+    splits = {'AAPL': [split('AAPL', dt.date(2026, 9, 15), 2, 1)]} if recorded else {}
+    gateway = FakeGateway(rows=[journaled('x1', 'AAPL', 25.0)], splits=splits, positions={'AAPL': 50.0},
+                          prices={'AAPL': 100.0})
     try:
         return make_plan(targets, gateway, today=TODAY)
     except Refusal:
         return None
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-19: a forward split is read as outside shares - holdings are min(journal, IB) in '
-                          'shares, so the sleeve counts 25 of its 50 post-split shares and plans BUY 25: the '
-                          'account ends at 75 shares, $7,500 against a $5,000 target')
 def test_p11_a_sleeve_does_not_buy_again_a_name_it_holds_because_the_name_split():
-    plan = _after_a_two_for_one_split()
+    """It planned BUY 25: the account at 75 shares, $7,500 against a $5,000 target."""
+    plan = _twice_the_journal(recorded=True)
     assert plan is None or [(o.action, o.symbol) for o in plan.buys] == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-19: ... and silently - a warning exists only when IB shows LESS than the journal; '
-                          'IB at twice the journal for a sleeve name is not reported at all')
 def test_p11_a_broker_position_of_twice_the_journal_is_at_least_reported():
-    plan = _after_a_two_for_one_split()
+    plan = _twice_the_journal(recorded=True)
     assert plan is None or any('AAPL' in warning for warning in plan.warnings)
+
+
+def test_p11_twice_the_journal_with_no_split_recorded_is_outside_shares():
+    """Never a refusal, and never "do not buy", on the bare numbers: that would stop a sleeve beside
+    any outside holding of twice its size."""
+    plan = _twice_the_journal(recorded=False)
+    assert plan is not None and plan.holdings == {'AAPL': 25}
+    assert [(o.action, o.quantity, o.symbol) for o in plan.buys] == [('BUY', 25, 'AAPL')]
 
 
 def test_p11_control_before_the_split_the_same_sleeve_is_on_target():
