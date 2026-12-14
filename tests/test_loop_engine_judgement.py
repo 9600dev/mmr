@@ -566,6 +566,37 @@ def test_without_a_price_a_threshold_is_not_looked_at_and_the_position_is_named_
                              '(data outage?). Verify prices manually.']
 
 
+@pytest.mark.parametrize('value', [None, True, False, 'n/a', '', 'nan', float('nan'), float('inf'), float('-inf'), [],
+                                   [50.0], {}, TOO_LARGE_FOR_A_FLOAT], ids=lambda value: repr(value)[:14])
+def test_what_is_no_finite_number_is_nothing_and_not_a_zero(value):
+    """``_finite_number`` answers None - not 0, not False - for what is no finite
+    number. Nothing the check does shows the difference any more: it asks the
+    function about a price (which must be above zero) and about an entry (the
+    same), and a zero is refused by both like a None. It did show while a
+    threshold was asked the same question, which this unit no longer does (a
+    threshold is compared as it stands: ``_threshold``). So the function's own
+    word is pinned here, for whoever asks it next. (The engine of 4bbe2ef has
+    no such function: it read a price, an entry and a threshold as they stood.)"""
+    assert load_loop_engine()._finite_number(value) is None
+
+
+def test_the_other_pure_functions_say_nothing_with_none_too():
+    """The same for the three beside it, each on the plainest case of its
+    "nothing": a quote with yesterday's close and no trade or bid has no current
+    price; a record ``track_position`` stores for a documented call has no
+    problem; a threshold that is None is none - and, the other way, what is a
+    number is that number and not None (a zero for a stop, a NaN, an integer too
+    large for a float). (4bbe2ef has none of the three.)"""
+    engine = load_loop_engine()
+    assert engine._current_price({'symbol': 'BHP', 'close': 50.0, 'last': None, 'bid': None}) is None
+    assert engine._position_problem(_record()) is None
+    assert engine._threshold(None) is None and engine._threshold('tight') is None and engine._threshold([2.0]) is None
+    assert engine._threshold(0) == 0 and engine._threshold(0) is not None
+    assert engine._threshold('-1.5') == -1.5 and engine._threshold(True) == 1
+    assert engine._threshold(TOO_LARGE_FOR_A_FLOAT) == TOO_LARGE_FOR_A_FLOAT
+    assert engine._threshold(NAN) != engine._threshold(NAN) and engine._threshold('inf') == INF
+
+
 @pytest.mark.parametrize('record,expected', [
     # the SIGN of a threshold is not the check's to judge
     (_record(stop_pct=0), 'STOP-LOSS BHP: LONG 350@50.00, now 48.00 (-4.00%). Threshold: 0%. Consider closing.'),
@@ -1064,6 +1095,24 @@ def test_today_a_threshold_of_the_wrong_sign_and_a_quantity_that_is_not_held_are
     stored by ``track_position`` and the position is judged on them as given."""
     engine, _ = engine_tracking([position], {'data': [{'symbol': 'BHP', 'last': last}]})
     assert check(engine) == [alert]
+
+
+def test_with_no_configured_threshold_track_position_stores_the_engines_own_minus_1_5_and_2_0(capsys):
+    """TODAY, as it was before the repair: called without thresholds,
+    ``track_position`` takes them from the configuration - and when the
+    configuration has no such key (it can be assigned whole), from the engine's
+    own -1.5 and 2.0. The statement is 4bbe2ef's, word for word, and the unit
+    leaves it. It was held until now only by the generated property over every
+    call (tests/test_loop_engine_exits.py), which draws this case in some of its
+    examples: in a pass of wrong changes over the engine, a default of -2.5 for
+    -1.5 once went through a whole run of it. A sampler holds a rule most of the
+    time; this case holds it every time."""
+    engine = load_loop_engine(helpers=Quotes({'data': []}))
+    del engine.TradingLoop.config['monitor_stop_pct'], engine.TradingLoop.config['monitor_add_pct']
+    asyncio.run(engine.track_position('BHP', 'LONG', 50.0, 350))
+    assert engine.TradingLoop._state['tracked_positions'] == {
+        'BHP': {'side': 'LONG', 'entry': 50.0, 'qty': 350, 'stop_pct': -1.5, 'add_pct': 2.0}}
+    assert capsys.readouterr().out == '[Position Monitor] Tracking BHP LONG 350@50.0 (stop: -1.5%, add: 2.0%)\n'
 
 
 SHORT_STOPPED_AT_52 = 'STOP-LOSS BHP: SHORT 350@50.00, now 52.00 (-4.00%). Threshold: -1.5%. Consider closing.'
