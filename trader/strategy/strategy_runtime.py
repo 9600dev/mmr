@@ -748,6 +748,15 @@ class StrategyRuntime():
             trader_identity=read_trader_identity,
         )
 
+    #: How long the save of an operator's DISABLE may wait for a database file
+    #: another process holds (seconds). trader_service forwards
+    #: ``disable_strategy`` with a 20-second limit and stopping the strategy's
+    #: worker can take 3 of them, so the save gives up inside the rest and the
+    #: call answers what is true - disabled in this process, not saved yet -
+    #: instead of being answered for by the limit. What is not saved by then is
+    #: written again by every reconcile pass (``_retry_pending_disables``).
+    DISABLE_SAVE_BUDGET_S = 15.0
+
     @log_method
     def _persist_enabled(self, name: str, enabled: bool, single_attempt: bool = False) -> None:
         """Persist a strategy's enabled/disabled state so it survives a restart
@@ -763,13 +772,32 @@ class StrategyRuntime():
         disable that could not be saved (``_retry_pending_disables``): the
         database is opened ONCE and nothing is waited for. The ordinary write
         goes through ``execute_atomic``, which waits out another process's hold
-        on the file for 55-110 s before it raises. That is right for the
-        operator's instruction, and it is the usual reason the first write
-        failed; in the pass that re-subscribes feeds it would be that long a
-        wait per strategy, on every pass. So the one attempt takes the store's
-        per-file lock only if it is free (another thread of this service may
-        be inside that very wait), opens the file once, and writes in one
-        transaction as the store itself does.
+        on the file for 55-110 s before it raises. That is right for an
+        ENABLE, which nothing writes again, and it is the usual reason the
+        first write failed; in the pass that re-subscribes feeds it would be
+        that long a wait per strategy, on every pass. So the one attempt takes
+        the store's per-file lock only if it is free (another thread of this
+        service may be inside that very wait), opens the file once, and writes
+        in one transaction as the store itself does.
+
+        The ordinary write of a DISABLE waits ``DISABLE_SAVE_BUDGET_S`` for a
+        file another process holds, and no longer
+        (``execute_atomic(..., max_wait_s=...)``). The operator is waiting for
+        the answer, trader_service forwards the request with a 20-second
+        limit, and a disable that was answered by that limit read 'timed out;
+        outcome UNKNOWN' at the prompt for a strategy that had been stopped at
+        once, while the store's wait went on for another minute. Inside the
+        bound the write is the store's own, with its retries; past it the
+        failure is raised (``DatabaseBusyError``) and the reconcile pass owns
+        the write from there. An enable keeps the store's whole wait: nothing
+        writes a lost enable again, so that wait is all that can land it.
+
+        Not bounded, for a disable either: the store's per-file lock, which
+        another thread of this service holds for the length of its own store
+        call - its own 55-110 s when the file is held and it got there first.
+        The time spent behind it counts against the bound, so such a disable
+        makes one open when it gets the lock; the answer is the true one, but
+        it can be later than the limit trader_service gives it.
         """
         from trader.data.duckdb_store import DuckDBConnection
         db = DuckDBConnection.get_instance(self.duckdb_path)
@@ -784,7 +812,10 @@ class StrategyRuntime():
                 [name, bool(enabled), dt.datetime.now()])
 
         if not single_attempt:
-            db.execute_atomic(_w)
+            if enabled:
+                db.execute_atomic(_w)
+            else:
+                db.execute_atomic(_w, max_wait_s=self.DISABLE_SAVE_BUDGET_S)
             return
         import duckdb
         if not db._lock.acquire(blocking=False):
@@ -975,6 +1006,16 @@ class StrategyRuntime():
         (``_retry_pending_disables``). A later enable takes its place; a later
         disable that is saved settles it. What it does not survive is a restart
         of the service before it has been saved, and the text says so.
+
+        The save made here waits for a database file another process holds
+        for ``DISABLE_SAVE_BUDGET_S`` at most (see ``_persist_enabled``), so
+        that this answer arrives inside the 20 seconds trader_service gives the
+        call: a held database is answered with the same failure, sooner, and
+        the passes that follow make the write. The two locks in front of the
+        save are waited for as before - the deployment lock this call is
+        serialized under and the store's per-file lock - so a disable asked
+        while another thread of the service holds one of them for longer than
+        that limit is still answered by the limit.
         """
         for implementation in self.strategy_implementations:
             if name == implementation.name:
