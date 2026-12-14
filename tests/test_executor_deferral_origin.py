@@ -581,6 +581,24 @@ def test_only_orders_of_this_instrument_owned_elsewhere_and_still_working_are_in
         assert _holds(executor, close) is True
 
 
+def test_the_prediction_made_again_is_about_the_largest_single_foreign_order_not_about_their_sum(
+        tmp_path, monkeypatch, clock):
+    """As the first time: one foreign order that covers the position is a deferral the trader
+    is certain to issue; two that only TOGETHER reserve it are not - the trader takes the
+    larger of two orders in one blocking OCA group and the sum of two that are not, and the
+    executor cannot see which they are. So the order the prediction named, cut to 100, with another for
+    40 beside it, no longer holds the close back: it is put to the trader, which decides (and,
+    if it defers, names both - tests/test_executor_deferral_exits.py, "released, and the trader
+    defers", has what follows from that)."""
+    was = _deferred(tmp_path, monkeypatch, 'predicted')
+    was.foreign['totalQuantity'] = 100.0
+    another = _another_foreign_order(was.sdk, 40)
+    assert _holds(was.executor) is False
+
+    another['totalQuantity'] = 140.0                    # either of them alone is enough
+    assert _holds(was.executor) is True
+
+
 # ---------------------------------------------------------------------------
 # The prediction is about shares that can be sold.
 # ---------------------------------------------------------------------------

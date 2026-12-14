@@ -29,6 +29,15 @@ moves on every reading, so one more or one fewer clock read would show.
     position, the close waits behind that one without starting a second deferral, and leaves
     the moment it goes (the old gate let the retry through, predicted afresh and started a
     longer backoff).
+  * LATER, in one sequence, and by the trader's rule: the prediction compares the largest
+    single foreign order with the position. When that order is cut down and a second foreign
+    order makes up the rest, the prediction no longer answers and the close is put to the
+    trader - which adds the two up and defers it (the holding's own stop is cancelled for the
+    attempt and put back in the same pass). From then on it is a deferral the trader issued,
+    waiting for BOTH orders: if the order the prediction named is the first to go, the exit
+    that used to leave then - beside the other order - now waits for that one as well. A
+    close first asked for in such a book has always waited so ("trader-issued deferrals keep
+    the wait"); what is new is that a close deferred earlier now gets there.
   * UNCHANGED too: a deferred request that has NOTHING LEFT TO SELL - its holding sold
     elsewhere, or by its own stop, while it waited. The owner's answer is about exits and
     these send none, so they are examined as they always were; with the prediction made
@@ -534,6 +543,85 @@ def test_behind_a_second_order_that_covers_everything_the_exit_waits_without_a_s
     second = [row['placed_at'] for row in built['orders'] if row['kind'] == 'foreign'][-1]
     assert sent(built) - second == pytest.approx(8 + 1, abs=0.1)
     assert sent(before) - second == pytest.approx(4 + BACKOFF[1], abs=0.1)
+
+
+# -- released, and the trader defers --------------------------------------------------------------
+#
+# The prediction compares the LARGEST SINGLE foreign order with the position: a lower bound on
+# what the trader reserves whatever the OCA grouping, which the executor cannot see. Made again,
+# it can stop answering while the foreign orders TOGETHER still reserve everything - here the
+# operator cuts the order the prediction named to 100 and rests another for the other 40. The
+# close then "proceeds on its ordinary path and the trader decides": the holding's own stop is
+# cancelled, the trader adds the two orders up and defers, and the stop is put back in the same
+# pass. From there it is a deferral the TRADER issued and keeps the trader's wait - for every
+# order the trader named - which is what a close first asked for in this book has always done
+# (the two "trader-issued" exits above).
+#
+# It is also the one sequence found in which the exit leaves LATER than it did. As it was, the
+# close did not meet the trader while the order the prediction named was working, and left when
+# that order went - beside the other one, which by then reserved 40 of the 140. As built it was
+# put to the trader while the two orders reserved everything, and waits for both. The owner's
+# sentence for that wait: "trader-issued deferrals keep the wait".
+
+def _released_to_a_trader_that_defers(first_to_go):
+    def scenario(h):
+        named = _predicted_behind_an_order_for_everything(h)
+        _passes(h, 7)
+        row = h.broker.orders[named]
+        row['totalQuantity'] = row['remaining'] = 100.0     # the operator cuts the order to 100...
+        other = h.broker.foreign_sell_order(ALPHA.conid, 40, order_type='STP')     # ...and rests another for the 40
+        _passes(h, 14)
+        first, last = (named, other) if first_to_go == 'the order the prediction named' else (other, named)
+        h.broker.broker_cancels(first)
+        _passes(h, 30)
+        h.broker.broker_cancels(last)
+        _passes(h, 3)
+        _passes(h, 2, 301)
+    return scenario
+
+
+@pytest.mark.parametrize('first_to_go, left_as_it_was, left_as_built', [
+    ('the order the prediction named', 14 + 1, 14 + 30 + 1),    # later as built: it waits for the other order too
+    ('the other order', 14 + 30 + 1, 14 + 30 + 1),              # the same: both wait for the order the prediction named
+])
+def test_released_to_a_trader_that_defers_the_exit_keeps_the_traders_wait_for_every_order_it_named(
+        first_to_go, left_as_it_was, left_as_built):
+    scenario = _released_to_a_trader_that_defers(first_to_go)
+
+    built = run_exit(scenario)
+    before = run_exit(scenario, as_it_was=True)
+
+    foreign = [row for row in built['orders'] if row['kind'] == 'foreign']
+    cut = foreign[1]['placed_at']                               # when the second foreign order was placed
+    left = lambda run: next(row['placed_at'] for row in run['orders'] if row['kind'] == 'close') - cut   # noqa: E731
+
+    # As it was: the one deferral, the executor's own. The trader is asked once, when the order
+    # the prediction named has gone, and places the exit - also beside the other order.
+    assert len(_deferrals(before)) == 1 and PREDICTED in str(_deferrals(before)[0])
+    assert _sells(before, A) == [('stop', 'STP', 140, 'Cancelled'), ('close', 'MKT', 140, 'Filled')]
+    assert left(before) == pytest.approx(left_as_it_was, abs=0.1)
+
+    # As built: at the first pass after the cut the prediction no longer answers (100 < 140) and
+    # the trader is asked. It defers, naming both orders...
+    own, traders = _deferrals(built)
+    assert PREDICTED in str(own) and PREDICTED not in str(traders)
+    assert f"[{foreign[0]['orderId']} (owner order), {foreign[1]['orderId']} (owner order)]" in str(traders)
+    # ...the stop cancelled for that attempt is back within the pass that asked...
+    stops = [row for row in built['orders'] if row['kind'] == 'stop']
+    assert [(row['totalQuantity'], row['status']) for row in stops] == [(140, 'Cancelled'), (140, 'Cancelled')]
+    assert stops[1]['placed_at'] - cut == pytest.approx(1, abs=0.1)
+    # ...and the exit leaves once BOTH orders the trader named have gone.
+    assert _sells(built, A) == [('stop', 'STP', 140, 'Cancelled'), ('stop', 'STP', 140, 'Cancelled'),
+                                ('close', 'MKT', 140, 'Filled')]
+    assert left(built) == pytest.approx(left_as_built, abs=0.1)
+
+    # Either way the whole holding is sold once, nothing harmful was asked for, and nobody
+    # else's order or share is touched.
+    for run in (built, before):
+        assert run['violations'] == [] and [row for row in run['owned'] if row[2]] == []
+    others = lambda run: [(row['kind'], row['orderRef'], row['totalQuantity'], row['status'])    # noqa: E731
+                          for row in run['orders'] if row['orderRef'] != A]
+    assert others(built) == others(before)
 
 
 # -- nothing left to sell -------------------------------------------------------------------------
