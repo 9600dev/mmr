@@ -54,10 +54,16 @@ When ONE of the server's reads of the position fails and the next one answers,
 an order that crosses the position goes out whole as an exit - its opening
 half unjudged, its legs dropped, no gate: NEW-WP-06-1, stated beside the
 position that cannot be read, as a strict xfail on the cells that fail today.
+
+IBKR's "no value" number (1.797e308) is finite and positive and was accepted as
+the price or the trailing distance of an opening entry's leg (BUG-246). Where
+an opening entry's legs are judged it is refused, the field named; a closing
+entry carrying it is placed as it was: stated at the very end.
 """
 import asyncio
 import itertools
 import math
+import sys
 import tempfile
 from pathlib import Path
 
@@ -2419,3 +2425,161 @@ async def test_once_the_position_is_reported_the_same_order_is_a_close_and_goes_
         assert stack.journal('reported')['status'] == 'SUBMITTED'
     finally:
         stack.close()
+
+
+# ===========================================================================
+# BUG-246: IBKR's "no value" number is not the price or the distance of an opening entry's leg
+# ===========================================================================
+#
+# Added 2026-12-15; nothing above this line was changed. ib_async's UNSET_DOUBLE
+# (sys.float_info.max, 1.797e308) is finite and positive, so "must be finite and positive"
+# let it through as a stop, a target or a trailing distance, and the order builder then turns
+# it into "no value": SELL 100 LMT 11 from flat with that trailing AMOUNT was answered as
+# placed, with a BUY trail that stated no distance; with that STOP the entry was previewed
+# for margin, staged and rolled back. Where the legs of an OPENING entry are judged
+# (``validate`` given a side) a value of 1e300 or more - the bound the tree already reads as
+# "could not be read" - in a field the stated exit type USES is refused, the field named.
+# Never by the side-less validation (it also runs for a closing entry, whose legs are
+# dropped), never by ``exit_geometry_errors`` (it refuses only a leg on the wrong side), and
+# never for a field the exit type does not use.
+
+_NO_VALUE = sys.float_info.max
+_UNREADABLE = st.floats(min_value=1e300, max_value=_NO_VALUE, allow_nan=False, allow_infinity=False)
+_USABLE = st.floats(min_value=0.01, max_value=math.nextafter(1e300, 0.0), allow_nan=False, allow_infinity=False)
+
+# (exit type, the field under test, what it is, the rest of a spec that is sound on the side named)
+_NO_VALUE_LEGS = {
+    'sell-limit-stop': ('SELL', 'stop_loss_price', 'price',
+                        dict(order_type='LIMIT', limit_price=11.0, exit_type='STOP_LOSS')),
+    'sell-market-stop': ('SELL', 'stop_loss_price', 'price', dict(order_type='MARKET', exit_type='STOP_LOSS')),
+    'buy-bracket-target': ('BUY', 'take_profit_price', 'price',
+                           dict(order_type='LIMIT', limit_price=10.0, exit_type='BRACKET', stop_loss_price=9.0)),
+    'sell-bracket-stop': ('SELL', 'stop_loss_price', 'price',
+                          dict(order_type='LIMIT', limit_price=11.0, exit_type='BRACKET', take_profit_price=9.0)),
+    'sell-trailing-amount': ('SELL', 'trailing_stop_amount', 'distance',
+                             dict(order_type='LIMIT', limit_price=11.0, exit_type='TRAILING_STOP')),
+}
+
+
+@pytest.mark.parametrize('case', list(_NO_VALUE_LEGS))
+@_SETTINGS
+@given(value=st.one_of(st.just(_NO_VALUE), st.just(1e300), _UNREADABLE))
+def test_a_leg_value_of_1e300_or_more_is_refused_for_an_opening_entry_and_only_with_a_side(case, value):
+    side, field, kind, rest = _NO_VALUE_LEGS[case]
+    spec = ExecutionSpec(**rest, **{field: value})
+    # on the right side of the entry: the wrong-side rule has nothing to say, before as after
+    assert exit_geometry_errors(
+        side, spec.order_type, spec.limit_price, spec.exit_type, take_profit_price=spec.take_profit_price,
+        stop_loss_price=spec.stop_loss_price, trailing_stop_percent=spec.trailing_stop_percent,
+        trailing_stop_amount=spec.trailing_stop_amount) == []
+    # the side-less validation - the one a closing entry meets - does not know the rule
+    assert spec.validate() == []
+    (reason,) = spec.validate(action=side)
+    assert reason.startswith(f'{field} ') and f'is not a {kind}' in reason
+
+
+@pytest.mark.parametrize('case', list(_NO_VALUE_LEGS))
+@_SETTINGS
+@given(value=_USABLE, quote=st.one_of(st.none(), _PRICES))
+def test_below_1e300_the_legs_of_an_opening_entry_are_judged_for_their_side_and_nothing_else(case, value, quote):
+    """The rule adds nothing below its bound: with a side, a structurally valid spec is
+    refused for exactly what ``exit_geometry_errors`` refuses it for."""
+    side, field, _, rest = _NO_VALUE_LEGS[case]
+    spec = ExecutionSpec(**rest, **{field: value})
+    assert spec.validate(action=side, reference_price=quote) == exit_geometry_errors(
+        side, spec.order_type, spec.limit_price, spec.exit_type, take_profit_price=spec.take_profit_price,
+        stop_loss_price=spec.stop_loss_price, trailing_stop_percent=spec.trailing_stop_percent,
+        trailing_stop_amount=spec.trailing_stop_amount, reference_price=quote)
+
+
+@_SETTINGS
+@given(side=_SIDES, exit_type=st.sampled_from(EXIT_TYPES), stray=_UNREADABLE,
+       fields=st.sets(st.sampled_from(PRICE_FIELDS[1:])))
+def test_a_field_the_stated_exit_type_does_not_use_is_never_refused_for_its_number(side, exit_type, stray, fields):
+    """An order with no exit legs and a stray trailing amount, a stop-loss with a stray
+    target: the field is never placed, and the order is judged as if it were not there."""
+    used = {'NONE': (), 'BRACKET': ('take_profit_price', 'stop_loss_price'), 'STOP_LOSS': ('stop_loss_price',),
+            'TRAILING_STOP': ('trailing_stop_amount',)}[exit_type]
+    sound = dict(order_type='LIMIT', limit_price=10.0, exit_type=exit_type)
+    if exit_type in ('BRACKET', 'STOP_LOSS'):
+        sound['stop_loss_price'] = 9.0 if side == 'BUY' else 11.0
+    if exit_type == 'BRACKET':
+        sound['take_profit_price'] = 11.0 if side == 'BUY' else 9.0
+    if exit_type == 'TRAILING_STOP':
+        sound['trailing_stop_amount'] = 0.5
+    strays = {field: stray for field in fields if field not in used and field != 'trailing_stop_percent'}
+    assert ExecutionSpec(**sound).validate(action=side) == []
+    assert ExecutionSpec(**sound, **strays).validate(action=side) == []
+
+
+_NO_VALUE_SERVER = settings(max_examples=25, deadline=None,
+                            suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture])
+
+
+@pytest.mark.parametrize('case', list(_NO_VALUE_LEGS))
+@_NO_VALUE_SERVER
+@given(value=st.one_of(st.just(_NO_VALUE), _UNREADABLE), quantity=st.integers(min_value=1, max_value=200))
+def test_the_server_asks_the_broker_nothing_for_an_opening_entry_whose_leg_is_the_no_value_number(
+        case, value, quantity):
+    """No margin preview, no quote, nothing staged or sent - and the reply says so."""
+    side, field, _, rest = _NO_VALUE_LEGS[case]
+
+    async def place(directory):
+        stack = staged_stack(directory, gate=True)                         # flat: the entry opens
+        try:
+            result = await stack.api.place_expressive_order(
+                audit(), side, quantity, {**rest, field: value}, algo_name=OWNER, client_intent_id='no-value')
+            assert not result.is_success()
+            assert str(result.error).startswith('Invalid execution spec: ') and field in str(result.error)
+            assert stack.trader.check_order_margin.await_count == 0
+            assert stack.trader.client.get_snapshot.await_count == 0
+            assert stack.broker.sent == [] and stack.broker.cancels == []
+            row = stack.journal('no-value')
+            assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+        finally:
+            stack.close()
+
+    with tempfile.TemporaryDirectory() as directory:
+        asyncio.run(place(Path(directory)))
+
+
+@pytest.mark.parametrize('case', list(_NO_VALUE_LEGS))
+@_NO_VALUE_SERVER
+@given(value=st.one_of(st.just(_NO_VALUE), _UNREADABLE), held=st.integers(min_value=1, max_value=500),
+       part=st.integers(min_value=1, max_value=100))
+def test_the_server_never_refuses_a_closing_entry_for_the_number_its_legs_carry(case, value, held, part):
+    """The same specs on an entry that reduces the live position: placed, as ONE order of
+    the size asked - the legs are dropped, so there is no leg to state no price."""
+    side, field, _, rest = _NO_VALUE_LEGS[case]
+    quantity = max(1, held * part // 100)
+    with tempfile.TemporaryDirectory() as directory:
+        result, broker, row = asyncio.run(_place(
+            Path(directory), held if side == 'SELL' else -held, side, quantity, {**rest, field: value}))
+    assert result.is_success(), result.error
+    (only,) = broker.sent
+    assert (only.action, only.quantity, only.parent_id, only.transmit) == (side, float(quantity), 0, True)
+    assert only.order_type == ('MKT' if rest['order_type'] == 'MARKET' else 'LMT')
+    assert row['status'] == 'SUBMITTED' and broker.cancels == []
+
+
+@pytest.mark.parametrize('case', list(_NO_VALUE_LEGS))
+def test_propose_stores_no_opening_proposal_whose_leg_is_the_no_value_number_and_stores_a_closing_one(
+        tmp_path, case):
+    side, field, _, rest = _NO_VALUE_LEGS[case]
+    spec = {**rest, field: _NO_VALUE}
+    flat = staged_stack(tmp_path / 'flat')
+    try:
+        sdk = _Sdk(flat, tmp_path / 'flat', {'last': 10.0, 'bid': 9.98, 'ask': 10.02})
+        with pytest.raises(ValueError) as refused:
+            sdk.propose(side, spec)
+        assert str(refused.value).startswith('Invalid execution spec: ') and field in str(refused.value)
+        assert sdk.stored() == []
+    finally:
+        flat.close()
+    holding = staged_stack(tmp_path / 'holding', held=100 if side == 'SELL' else -100)
+    try:
+        sdk = _Sdk(holding, tmp_path / 'holding', {'last': 10.0, 'bid': 9.98, 'ask': 10.02})
+        sdk.propose(side, spec)                                            # its legs will never be placed
+        assert len(sdk.stored()) == 1
+    finally:
+        holding.close()
