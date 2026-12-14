@@ -1093,8 +1093,38 @@ class IBAIORx():
     async def get_completed_orders(self) -> List[Trade]:
         return await self.ib.reqCompletedOrdersAsync(apiOnly=True)
 
+    #: Seconds ``get_executions`` waits for IB's list of executions: the limit
+    #: the start-up replay gives the same request
+    #: (``execution_replay.replay_execution_history``). Not the 15 s of
+    #: ``get_open_orders``: the reconciliation makes the two reads one after
+    #: the other and the command line gives the whole call 30 s, so with both
+    #: unanswered 15 + 15 s would still end in a client timeout and no report.
+    EXECUTIONS_TIMEOUT_S = 5.0
+
     async def get_executions(self) -> List[Fill]:
-        return await self.ib.reqExecutionsAsync()
+        """IB's executions, or a ``TimeoutError`` that says what was not
+        answered once ``EXECUTIONS_TIMEOUT_S`` have passed.
+
+        This was a bare wait on ib_async's request. Its one caller is the
+        report-only reconciliation (``Trader.reconcile_with_broker``: ``mmr
+        reconcile`` and the one-shot eight seconds after every start); with a
+        gateway that never answered, the one-shot never ended or logged, and
+        every ``mmr reconcile`` waited until the command line gave up, each
+        leaving its handler - and the RPC request slot the handler holds -
+        behind until the socket next closed (BUG-438).
+
+        Nothing has to be withdrawn from ib_async, unlike the fixed-key
+        requests of ``single_flight``: this request goes out under a number
+        of its own, so a late answer to it can only be taken for itself.
+        """
+        timeout = self.EXECUTIONS_TIMEOUT_S
+        try:
+            return await asyncio.wait_for(self.ib.reqExecutionsAsync(), timeout)
+        except asyncio.TimeoutError:
+            # asyncio's own has no text: a log line or a report built from it
+            # would say nothing after the colon.
+            raise asyncio.TimeoutError(
+                f'IB did not answer the request for executions within {timeout:g}s') from None
 
     async def __get_single_mrkt_data(
         self,
