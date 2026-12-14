@@ -50,6 +50,7 @@ import pytest
 from ib_async import Position
 
 from command_harness import ACCOUNT, AMD, BHP_ADR, BHP_ASX, SHOP, Desk, Holding, run_cli, sdk_over
+from trader.common.reactivex import SuccessFail
 
 NAN = float('nan')
 
@@ -451,7 +452,7 @@ def test_the_command_line_says_which_read_the_size_came_from(summary, reported, 
     mmr, rpc = sdk_over(_desk(summary, reported))
     run_cli(mmr, ['close', 'AMD', '--yes'], json_mode=False)
     screen = ' '.join(capsys.readouterr().out.split())
-    assert line in screen and screen.index(line) < screen.index('submitted')
+    assert screen.count(line) == 1 and screen.index(line) < screen.index('submitted')      # once, not as a note again
     assert len(rpc.changes()) == 1
 
 
@@ -463,6 +464,128 @@ def test_the_command_line_says_nothing_of_the_kind_for_a_row_that_states_its_siz
     reply = _reply(capsys)
     assert reply['success'] is True and 'positions read' not in json.dumps(reply)
     assert _sent(rpc) == [(AMD.con_id, 'SELL', 11.0, True, None, None)] and rpc.sent('get_positions') == []
+
+
+# --------------------------------------------------------------------------- ... also when the close fails
+
+def _refused(words):
+    def place_order_simple(**_):
+        return SuccessFail.fail(error=words)
+    return place_order_simple
+
+
+def _not_answered(**_):
+    raise TimeoutError('RPC place_order_simple timed out after 30s')
+
+
+# how the close ends -> the words of that ending the reply must still carry
+ENDINGS = {
+    'the server defers it': (
+        _refused('DEFERRED: a working reduction of 11 is owned elsewhere'),
+        'DEFERRED: a working reduction of 11 is owned elsewhere'),
+    # the server's own read, under its order lock, finds nothing to reduce: the
+    # positions read this client believed was a remembered one
+    'the server finds no position': (
+        _refused('no share of this order reduces the position held now'),
+        'nothing was sent. The trader answered: no share of this order reduces the position held now'),
+    'the order is not answered': (
+        _not_answered,
+        'UNKNOWN: close SELL 11 AMD: RPC place_order_simple timed out after 30s; the order MAY have been placed'),
+}
+
+ROWS_THAT_STATE_NO_SIZE = [(0.0, 'the portfolio row reads zero'), (NAN, 'the portfolio row states no size (nan)')]
+
+
+def _desk_whose_close_ends_in(ending, summary, reported=11.0):
+    desk = _desk(summary, reported)
+    desk.place_order_simple = ENDINGS[ending][0]
+    return desk
+
+
+@pytest.mark.parametrize('ending', ENDINGS)
+@pytest.mark.parametrize(('summary', 'row_said'), ROWS_THAT_STATE_NO_SIZE, ids=str)
+def test_a_close_from_the_positions_read_that_fails_says_what_the_server_said_and_which_read_the_size_came_from(
+        ending, summary, row_said, capsys):
+    """With ``--json`` the reply is the only place the command can say that the
+    SELL 11 it asked for was sized from the positions read, and a failed close
+    is where it matters most: "the server finds no position" beside "the
+    positions read reports 11" is the remembered position of state C4. The
+    failure keeps the server's words (or the transport's) and adds the read."""
+    mmr, rpc = sdk_over(_desk_whose_close_ends_in(ending, summary))
+
+    run_cli(mmr, ['close', 'AMD', '--yes'])
+
+    reply = json.loads(capsys.readouterr().out)                 # the whole of stdout: one document
+    assert reply['success'] is False
+    assert reply['message'].startswith('Close AMD: failed — ')
+    assert ENDINGS[ending][1] in reply['message']
+    assert (f'(AMD: {row_said}; side and size are taken from the positions read, which reports 11)'
+            in reply['message'])
+    assert _sent(rpc) == [(AMD.con_id, 'SELL', 11.0, True, None, None)]     # asked once, as a close that succeeds is
+
+
+@pytest.mark.parametrize('ending', ENDINGS)
+def test_a_failed_close_of_a_row_that_states_its_size_says_nothing_about_the_positions_read(ending, capsys):
+    """The control: the failure's words are the server's alone when the size was
+    the portfolio row's."""
+    mmr, rpc = sdk_over(_desk_whose_close_ends_in(ending, 11.0, reported=-11.0))
+
+    run_cli(mmr, ['close', 'AMD', '--yes'])
+
+    reply = json.loads(capsys.readouterr().out)
+    assert reply['success'] is False and ENDINGS[ending][1] in reply['message']
+    assert 'positions read' not in reply['message'] and rpc.sent('get_positions') == []
+
+
+@pytest.mark.parametrize('ending', ENDINGS)
+@pytest.mark.parametrize(('summary', 'row_said'), ROWS_THAT_STATE_NO_SIZE, ids=str)
+def test_on_a_screen_a_failed_close_says_which_read_the_size_came_from_once_before_the_failure(
+        ending, summary, row_said, capsys):
+    """Without ``--json`` the line is printed before the confirmation, so the
+    failure that follows does not repeat it."""
+    mmr, rpc = sdk_over(_desk_whose_close_ends_in(ending, summary))
+
+    run_cli(mmr, ['close', 'AMD', '--yes'], json_mode=False)
+
+    screen = ' '.join(capsys.readouterr().out.split())
+    line = f'AMD: {row_said}; side and size are taken from the positions read, which reports 11'
+    assert screen.count(line) == 1 and screen.count('positions read') == 1
+    assert screen.index(line) < screen.index('Close AMD: failed — ')
+    assert ENDINGS[ending][1] in screen
+    assert len(rpc.changes()) == 1
+
+
+@pytest.mark.parametrize(('summary', 'reported', 'ending', 'success'), [
+    (0.0, 11.0, None, True),                                    # closed from the positions read
+    (NAN, 11.0, None, True),
+    (0.0, -40.0, None, True),
+    (0.0, 11.0, 'the server defers it', False),                 # ... and the same close, refused
+    (NAN, 11.0, 'the order is not answered', False),
+    (0.0, None, None, False),                                   # neither read states a size
+    (NAN, 0.0, None, False),
+], ids=str)
+def test_json_close_from_the_positions_read_says_it_once_inside_one_json_document(
+        summary, reported, ending, success, capsys):
+    """`mmr --json close` is read by a program. The line a screen gets before
+    the confirmation ("... side and size are taken from the positions read")
+    is not printed with ``--json`` - not on stdout, which is one JSON document
+    and nothing else, and not on stderr either (where the dispatcher sends
+    what the console prints under ``--json``): it is INSIDE the document, once
+    - ``notes`` of a close that was sent, the message of one that failed."""
+    desk = _desk(summary, reported)
+    if ending is not None:
+        desk.place_order_simple = ENDINGS[ending][0]
+    mmr, _ = sdk_over(desk)
+
+    run_cli(mmr, ['close', 'AMD', '--yes'])
+
+    printed = capsys.readouterr()
+    assert printed.out.lstrip().startswith('{'), printed.out
+    reply = json.loads(printed.out)                             # raises on anything before or after the document
+    assert reply['success'] is success
+    assert 'positions read' not in ' '.join(printed.err.split()), printed.err      # (a console wraps its lines)
+    said = json.dumps(reply).count('side and size are taken from the positions read')
+    assert said == (1 if reported in (11.0, -40.0) else 0)
 
 
 @pytest.mark.parametrize('ending', [TimeoutError('RPC get_positions timed out after 30s'),
