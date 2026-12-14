@@ -27,7 +27,7 @@ Any other marker on an order that never worked still reads as a rejection.
 
 import asyncio
 import time
-from typing import Any, Iterable, Optional, Tuple
+from typing import Any, Iterable, Tuple
 
 from trader.listeners.ib_informational import is_live_order_notice
 
@@ -37,10 +37,6 @@ UNCONFIRMED = 'UNCONFIRMED'
 
 _WORKING = {'Submitted', 'PreSubmitted', 'Filled'}
 _DEAD = {'Cancelled', 'ApiCancelled', 'Inactive'}
-
-
-def _is_informational(code: Optional[int]) -> bool:
-    return code is not None and 2100 <= int(code) < 2200
 
 
 def _hard_validation_entry(log: Iterable[Any]):
@@ -85,10 +81,19 @@ def classify(trade: Any) -> Tuple[str, str]:
 
 
 def _reason(log: Iterable[Any], status: str) -> str:
+    """What the operator is shown for a rejection: the status, and the LAST
+    broker message about the order that is not a notice about a live order
+    (``ib_informational.is_live_order_notice`` - the rule the verdict reads).
+    A notice says the order was held or adjusted, never why it ended: an
+    order held by the 399 "will not be placed at the exchange until ..."
+    notice and cancelled afterwards used to give that hold text as the cause
+    of its rejection (only the 2100-2199 range was skipped here). The status
+    alone when every message is a notice or there is none. The verdict does
+    not read this."""
     for entry in reversed(list(log or ())):
         msg = getattr(entry, 'message', '')
         code = getattr(entry, 'errorCode', None)
-        if msg and not _is_informational(code):
+        if msg and not is_live_order_notice(code, msg):
             return f'{status}: {msg}'
     return status
 
