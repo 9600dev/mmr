@@ -125,7 +125,9 @@ class TraderServiceApi(RPCHandler):
         elif _a == 'SELL':
             act = Action.SELL
         else:
-            return SuccessFail.fail(
+            # Refused before the trader is asked: no intent is claimed, no
+            # exit cancelled, no order reserved. The reply says so (BUG-182).
+            return SuccessFail.never_sent(
                 error=f'invalid action {action!r}: expected "BUY" or "SELL"')
 
         # skip_risk_gate is kept for wire compatibility but no longer trusted:
@@ -173,14 +175,14 @@ class TraderServiceApi(RPCHandler):
                     tick = await self.trader.client.get_snapshot(contract)
                     rate = self.trader.convert_notional(1.0, contract.currency)
                     if rate is None or rate <= 0 or equity_amount is None:
-                        return SuccessFail.fail(error='Cannot size base-currency amount: FX rate unavailable')
+                        return SuccessFail.never_sent(error='Cannot size base-currency amount: FX rate unavailable')
                     sized = self.trader.executioner.helper_create_order(
                         contract, act, tick, equity_amount / rate, None, limit_price,
                         market_order, stop_loss_percentage, algo_name, debug)
                     quantity = num(sized.order.totalQuantity)
                     equity_amount = None
                 except Exception as ex:
-                    return SuccessFail.fail(error=f'Cannot resolve order quantity: {ex}')
+                    return SuccessFail.never_sent(error=f'Cannot resolve order quantity: {ex}')
             try:
                 plan = self.trader.split_for_order(contract, _a, quantity)
             except Exception as ex:
@@ -201,7 +203,9 @@ class TraderServiceApi(RPCHandler):
                         _a, quantity, getattr(contract, 'symbol', '?'),
                         plan.reduce_qty, plan.open_qty)
                 else:
-                    return SuccessFail.fail(
+                    # The front-door refusal: the trader has not been asked,
+                    # so nothing was sent - and the reply states it (BUG-182).
+                    return SuccessFail.never_sent(
                         error=(
                             'Direct order rejected: require_proposal_approval is true. '
                             'New trades must go through propose → approve (see `mmr propose` '
@@ -662,7 +666,9 @@ class TraderServiceApi(RPCHandler):
                 logging.warning('proposal authorization refused opening remainder: %s', reason)
                 plan = self.trader.split_for_order(contract, action, quantity)
                 if plan.reduce_qty <= 0:
-                    return SuccessFail.fail(error=f'Opening authorization refused: {reason}')
+                    # Refused before the trader is asked: no intent claimed,
+                    # no exit cancelled, no order reserved (BUG-182).
+                    return SuccessFail.never_sent(error=f'Opening authorization refused: {reason}')
         result = await self.trader.place_expressive_order(
             contract=contract,
             action=action,
@@ -692,12 +698,12 @@ class TraderServiceApi(RPCHandler):
                                        strategy_name: str, client_intent_id: str) -> SuccessFail:
         """Reduction-only recovery path independent of proposal storage."""
         if type(con_id) is not int or con_id <= 0 or not math.isfinite(quantity) or quantity <= 0:
-            return SuccessFail.fail(error='emergency close requires exact conId and finite positive quantity')
+            return SuccessFail.never_sent(error='emergency close requires exact conId and finite positive quantity')
         positions = self.trader.get_positions()
         matching = [p for p in positions if p.contract.conId == con_id and p.account == self.trader.ib_account]
         held = sum(num(p.position) for p in matching)
         if not matching or not math.isfinite(held) or held == 0:
-            return SuccessFail.fail(error='emergency close has no confirmed broker inventory')
+            return SuccessFail.never_sent(error='emergency close has no confirmed broker inventory')
         # A position record is not order-routable as IB reports it: a blank
         # exchange is rejected (error 321, and the executor would retry the
         # same shape forever), and a US stock's listing exchange in `exchange`
