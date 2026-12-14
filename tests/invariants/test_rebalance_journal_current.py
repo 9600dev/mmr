@@ -50,10 +50,14 @@ Added after the second review, which found two more things those properties were
        journal check is about its own journal. An execution filed under another sleeve's name is
        inventory that sleeve never bought, and inventory this one will buy again.
 
-  BUG-37 (strict xfail): executions under a FAILED proposal that carries order ids. ``approve`` ends a
+  BUG-37: executions under a FAILED proposal whose reduction was submitted. ``approve`` ends a
        proposal FAILED with the reduction's order id when the reduction of a position-crossing order
-       was placed and its opening remainder refused; the journal counts EXECUTED proposals only, so
-       that sale is never journaled and the sleeve goes on counting shares it sold.
+       was placed and its opening remainder refused, and stores the server's reply beside it
+       (``metadata['submission_outcome']``, whose ``reduction`` says SUBMITTED with the order ids and
+       the quantity placed). That sale is journaled, or reconcile refuses: the sleeve does not go on
+       counting shares it sold. (A strict xfail until 2026-12-15, decision 44 d: the journal counted
+       EXECUTED proposals only. The fixture then built a FAILED row with an order id and NO such
+       block - a row no code writes, and one the owner's answer keeps outside the journal.)
 
 Added after the third review, which found a third thing those properties were not quantified over:
 
@@ -492,14 +496,20 @@ def _a_reduction_executed_under_a_failed_proposal(status: str = 'FAILED') -> Fak
     """The sleeve bought 25 AAPL (order 900, journaled). AAPL leaves the targets and SELL 25 is proposed.
     Before it is approved the account's AAPL falls to 15 (sold outside the sleeve). `mmr approve` sends
     SELL 25: the server places the 15-share reduction (order 901) and refuses the 10-share opening
-    remainder, and the SDK ends the proposal FAILED carrying order 901. The reduction fills; the account
-    is flat in AAPL."""
+    remainder, and the SDK ends the proposal FAILED carrying order 901 and, in its metadata, the server's
+    reply as `approve` stores it: a reduction SUBMITTED for 15 shares as order 901, an opening REJECTED.
+    The reduction fills; the account is flat in AAPL."""
     bought, bought_receipt = filled_order(900, 'AAPL', 'BUY', 25, 200.0, exec_id='b1')
     sold, sold_receipt = filled_order(901, 'AAPL', 'SELL', 15, 201.0, exec_id='s1')
+    sale = executed(2, 'AAPL', 'SELL', 15 if status == 'EXECUTED' else 25, status=status, order_ids=[901],
+                    source='rebalance:s2p:2026-09-28')
+    if status == 'FAILED':
+        sale = dataclasses.replace(sale, metadata={**sale.metadata, 'submission_outcome': {
+            'reduction': {'status': 'SUBMITTED', 'quantity': 15.0, 'order_ids': [901]},
+            'opening': {'status': 'REJECTED', 'quantity': 10.0,
+                        'error': 'opening exposure requires an approved proposal matching this exact order'}}})
     gateway = FakeGateway(
-        proposals=[executed(1, 'AAPL', 'BUY', 25, order_ids=[900]),
-                   executed(2, 'AAPL', 'SELL', 15 if status == 'EXECUTED' else 25, status=status, order_ids=[901],
-                            source='rebalance:s2p:2026-09-28')],
+        proposals=[executed(1, 'AAPL', 'BUY', 25, order_ids=[900]), sale],
         evidence=evidence([bought, sold], [bought_receipt, sold_receipt]),
         positions={}, prices={'AAPL': 200.0, 'MSFT': 400.0})
     gateway.record_fills([Fill(sleeve='s2p', ticker='AAPL', trade_date=dt.date(2026, 9, 1), quantity=25.0,
@@ -515,10 +525,6 @@ def test_bug_37_control_the_same_sale_under_an_executed_proposal_is_journaled():
     assert report.inserted == 1 and gateway.journal['s2p']['AAPL'] == 10.0
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-37: executions under a FAILED proposal that carries order ids are never journaled '
-                          '(only EXECUTED proposals are inventory evidence): the 15 shares the reduction sold '
-                          'stay in the journal, which still says 25')
 def test_bug_37_the_journal_does_not_keep_shares_a_failed_proposals_reduction_sold():
     """Either answer is right: journal the sale, or refuse to reconcile until it is dealt with."""
     gateway = _a_reduction_executed_under_a_failed_proposal()
@@ -529,9 +535,6 @@ def test_bug_37_the_journal_does_not_keep_shares_a_failed_proposals_reduction_so
     assert gateway.journal['s2p']['AAPL'] == 10.0
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-37: ... so when 20 AAPL are later bought OUTSIDE the sleeve, the sleeve (journal 25, '
-                          'IB 20) counts them as its own and plans SELL 20 - of which it owns 10')
 def test_bug_37_the_sleeve_never_sells_shares_it_no_longer_owns():
     gateway = _a_reduction_executed_under_a_failed_proposal()
     try:
