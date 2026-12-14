@@ -3323,9 +3323,12 @@ class Trader():
           is refused; a reducing part reads no quote at all).
         * Nothing was handed on - the opening part arose under the lock, after
           the look that was taken before it (the position moved while the
-          order queued), or the caller came past no such look: the adapter is
-          asked HERE, as every order's quote was until 2026-12, and its wait
-          (bounded inside the adapter only) is spent under the lock.
+          order queued); or it is the opening part of an order through zero
+          on the expressive path, whose reducing part was placed first and
+          was not held back for a quote; or the caller came past no such
+          look: the adapter is asked HERE, as every order's quote was until
+          2026-12, and its wait (bounded inside the adapter only) is spent
+          under the lock.
         """
         handed = _handed_on_for(contract)
         if handed is None:
@@ -3352,8 +3355,9 @@ class Trader():
 
         The read is made by the OUTERMOST call only. A call made while this
         task already holds the lock is one half of a position-crossing order:
-        it inherits what was handed on and never requests. So does any call
-        made where a quote of this instrument has already been handed on.
+        it inherits what was handed on, if anything was, and makes no read
+        HERE. So does any call made where a quote of this instrument has
+        already been handed on.
 
         A read that fails is remembered as "no quote" and is not raised: the
         order may turn out, under the lock, to need none.
@@ -3415,22 +3419,40 @@ class Trader():
         """The look an EXPRESSIVE order is given before the lock: does its
         opening part ask for a quote?
 
-        Only an order with an opening part (the split the server makes again
-        under the lock) that may be opened, and of those only the ones that
-        ask today: an order valued off the live price (a MARKET order, a SELL
-        that opens a short - ``opening_needs_live_price``) and any opening
-        while the approver tier is on. A BUY limit that opens asks for none,
-        before the lock or under it. An order that is refused under the lock
-        before any quote is read (an action that is not one, a specification
-        that is not one) asks for none either; nor does a look that cannot be
-        taken - an opening part found under the lock reads its quote there.
+        Only an order that is an opening as a WHOLE (the split the server
+        makes again under the lock) and may be opened, and of those only the
+        ones that ask today: an order valued off the live price (a MARKET
+        order, a SELL that opens a short - ``opening_needs_live_price``) and
+        any opening while the approver tier is on. A BUY limit that opens asks
+        for none, before the lock or under it. An order that is refused under
+        the lock before any quote is read (an action that is not one, a
+        specification that is not one) asks for none either; nor does a look
+        that cannot be taken - an opening part found under the lock reads its
+        quote there.
+
+        An order THROUGH ZERO asks for none before the lock either: it has a
+        reducing part, and on this path that part goes to the broker the
+        moment the order has the lock, before anything is read for the
+        opening part (``_place_flip_split``). A read made before the lock for
+        the opening part would hold the reducing part back for as long as
+        market data takes - 4.1 s on a stream with a last trade and no book,
+        15 s on a silent one, measured - and a reduction waits for no quote.
+        So nothing is handed on for such an order, and its opening part, when
+        its turn comes after the reduction has been placed, reads its quote
+        under the lock, as every opening did until 2026-12.
+
+        An order that carries no authority to open (``allow_open`` False: the
+        emergency close, an executor's close) asks for none whatever its
+        size: no part of it is opened, so no part of it is valued.
         """
         try:
             act = str(action).strip().upper()
             if act not in ('BUY', 'SELL') or not allow_open:
                 return False
-            if not force_open and self.split_for_order(contract, act, quantity).open_qty <= 0:
-                return False
+            if not force_open:
+                plan = self.split_for_order(contract, act, quantity)
+                if plan.open_qty <= 0 or plan.reduce_qty > 0:
+                    return False
             from trader.trading.proposal import ExecutionSpec
             spec = ExecutionSpec.from_dict(execution_spec)
             if opening_needs_live_price(act, spec.order_type, spec.limit_price):
@@ -3981,11 +4003,14 @@ class Trader():
         # for the whole placement.
         owner = getattr(self, '_order_lock_owner', None)
         nested = owner is not None and owner is asyncio.current_task()
-        # The quote an opening part will ask for is read BEFORE the lock is
+        # The quote an opening will ask for is read BEFORE the lock is
         # taken, and handed on (the owner's decision 16a of 2026-12-13): an
         # exit queued behind this order does not wait for it. An order no
         # part of which asks for a quote - every exit on this path - is
-        # looked at and requests nothing, as before. Not an argument of the
+        # looked at and requests nothing, as before. Nor does an order
+        # through zero: its reducing part is placed the moment it has the
+        # lock, and is not held back for its opening part's quote, which is
+        # read under the lock after it, as before. Not an argument of the
         # hashed call: no fingerprint changes.
         uses_a_quote = not nested and self._expressive_order_uses_a_quote(
             contract, action, quantity, execution_spec, force_open, allow_open)
