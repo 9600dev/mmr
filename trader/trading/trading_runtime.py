@@ -2331,15 +2331,25 @@ class Trader():
         """
         return self.split_for_order(contract, action, quantity).open_qty
 
-    async def _marketable_price(self, contract: Contract, action: str) -> Optional[float]:
+    async def _marketable_price(
+        self, contract: Contract, action: str, *, quote: Optional[list] = None,
+    ) -> Optional[float]:
         """A live price to value an order at — ask for a BUY, bid for a SELL,
-        then last, then close — or None when there is no usable quote."""
+        then last, then close — or None when there is no usable quote.
+
+        ``quote``, when a caller hands one in, receives the snapshot this
+        price was read from (nothing when there was none), so that
+        ``_marketable_price_and_reference`` reads a second answer off the ONE
+        request made here. The request, and its bound, stay in this function.
+        """
         try:
             tick = await self.client.get_snapshot(contract)
         except Exception as ex:
             logging.warning('risk gate: no snapshot price to value %s %s: %s',
                             action, getattr(contract, 'symbol', '?'), ex)
             return None
+        if quote is not None:
+            quote.append(tick)
         for candidate in (
             tick.ask if action == 'BUY' else tick.bid,
             getattr(tick, 'last', None),
@@ -2353,6 +2363,35 @@ class Trader():
             if math.isfinite(price) and price > 0:
                 return price
         return None
+
+    async def _marketable_price_and_reference(
+        self, contract: Contract, action: str,
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """``_marketable_price`` and, from the SAME snapshot, the price a
+        MARKET entry's exit legs are judged against: ``(marketable price,
+        reference)``, either of them None.
+
+        The two are different questions of one quote. The first values the
+        order for the gate (the side it trades against, then the last trade,
+        then the previous close). The second is ``proposal.
+        market_entry_reference``: the last trade, else the midpoint of a
+        two-sided quote, else nothing - the rule ``propose`` applies, so the
+        server refuses for its legs exactly what propose refuses at the same
+        quote. The previous close values an order and is never a price to
+        judge a stop against.
+
+        ONE request: a second snapshot for the reference would add seconds
+        on a cold instrument, under the account order lock. No snapshot, no
+        reference.
+        """
+        from trader.trading.proposal import market_entry_reference
+        quote: list = []
+        live = await self._marketable_price(contract, action, quote=quote)
+        if not quote:
+            return live, None
+        tick = quote[0]
+        return live, market_entry_reference(
+            getattr(tick, 'last', None), getattr(tick, 'bid', None), getattr(tick, 'ask', None))
 
     async def _tier_notional(
         self, contract: Contract, action: str, quantity: float,
@@ -4234,6 +4273,9 @@ class Trader():
         if not is_exit and not allow_open:
             return SuccessFail.fail(error='Opening exposure requires an approved proposal matching this exact order')
 
+        # Set below, for an opening MARKET entry with exit legs only.
+        opening_is_a_read = False
+
         if not is_exit:
             # Exit-leg geometry, for OPENING entries only: a stop on the wrong
             # side of a limit entry, or an inverted bracket, fires the moment
@@ -4244,6 +4286,32 @@ class Trader():
             if geometry_errors:
                 return SuccessFail.fail(
                     error=f'Invalid execution spec: {"; ".join(geometry_errors)}')
+            # A MARKET entry has no price of its own: its legs are judged
+            # against the quote, further down, where the snapshot the
+            # valuation needs is in hand (BUG-44). Whether they MAY be judged
+            # is decided here, on a read of the position made in the same
+            # synchronous stretch as the classification above and never
+            # repeated after an await: only an entry the server has READ as
+            # opening is judged. One that is "opening" because its position
+            # could not be read may be a close, and is left as it was - a
+            # read that recovers between here and the valuation must not turn
+            # into a refusal of it. Nor may this read itself: it is a second
+            # one, and where it answers that the order REDUCES the position
+            # (the classifier's read failed and this one did not) the order
+            # is not judged either. A size that is not a number (NaN, an
+            # infinity) is not a read.
+            if spec.order_type == 'MARKET' and spec.exit_type != 'NONE':
+                if force_open:
+                    opening_is_a_read = True
+                else:
+                    try:
+                        _entry_conid = int(getattr(contract, 'conId', 0) or 0)
+                    except (TypeError, ValueError):
+                        _entry_conid = 0
+                    _entry_held = self._signed_position(_entry_conid) if _entry_conid > 0 else None
+                    opening_is_a_read = (
+                        _entry_held is not None and math.isfinite(_entry_held)
+                        and not reduces_exposure(action, _entry_held, quantity))
             # The US overnight session, for OPENING entries only and for the
             # same reason this sits after classification: an exit is never
             # refused for the hour it is sent at.
@@ -4331,8 +4399,25 @@ class Trader():
             # No usable price → not evaluable → the gate refuses the open.
             # The snapshot is only requested for an order that needs it.
             live: Optional[float] = None
+            reference: Optional[float] = None
             if opening_needs_live_price(action, spec.order_type, spec.limit_price):
-                live = await self._marketable_price(contract, action)
+                live, reference = await self._marketable_price_and_reference(contract, action)
+
+            # Exit-leg geometry of a MARKET entry, against the quote: a stop
+            # or a target that the market is already through fires the moment
+            # the entry fills - BUY 10 at market with a stop at 50 on a stock
+            # quoted 10.00 was placed, child included (BUG-44). The reference
+            # is the one propose judges against (last trade, else midpoint),
+            # read off the snapshot just awaited. No reference, or a position
+            # that was not read at classification: nothing is judged. Nothing
+            # has been reserved or sent at this point.
+            if (reference is not None and spec.order_type == 'MARKET'
+                    and spec.exit_type != 'NONE' and opening_is_a_read):
+                leg_errors = spec.validate(action=action, reference_price=reference)
+                if leg_errors:
+                    return SuccessFail.fail(
+                        error=f'Invalid execution spec: {"; ".join(leg_errors)}')
+
             position_value, position_value_evaluable = opening_valuation(
                 action, spec.order_type, spec.limit_price, live, quantity, multiplier)
 

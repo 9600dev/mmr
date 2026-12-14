@@ -903,24 +903,17 @@ class MMR:
 
         ``None`` when the snapshot carries neither (closed market, no
         subscription) — callers must treat that as unknown, never as zero.
-        """
-        import math
 
-        def price(value: Any) -> Optional[float]:
-            if (isinstance(value, (int, float)) and not isinstance(value, bool)
-                    and math.isfinite(value) and value > 0):
-                return float(value)
-            return None
+        The rule is ``proposal.market_entry_reference``, the one the server
+        applies to its own snapshot when it places a MARKET entry with exit
+        legs: one function, so the two doors cannot judge one quote
+        differently.
+        """
+        from trader.trading.proposal import market_entry_reference
 
         if not snap:
             return None
-        last = price(snap.get('last'))
-        if last is not None:
-            return last
-        bid, ask = price(snap.get('bid')), price(snap.get('ask'))
-        if bid is not None and ask is not None:
-            return (bid + ask) / 2.0
-        return None
+        return market_entry_reference(snap.get('last'), snap.get('bid'), snap.get('ask'))
 
     def _fx_rates(self) -> dict:
         """Per-currency multipliers to the account's base currency (base → 1.0).

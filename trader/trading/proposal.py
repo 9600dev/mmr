@@ -200,6 +200,67 @@ def exit_geometry_errors(
     return errors
 
 
+# The vocabulary of the entry-reference contract (module-level lambdas, as above).
+_quote_last = lambda _: _price(_.last)  # noqa: E731
+_two_sided = lambda _: _price(_.bid) is not None and _price(_.ask) is not None  # noqa: E731
+# the two sides of a two-sided quote, added (asked only of a quote that has both)
+_sides_sum = lambda _: (_price(_.bid) or 0.0) + (_price(_.ask) or 0.0)  # noqa: E731
+
+
+@deal.ensure(
+    lambda _: _.result is None or (
+        isinstance(_.result, float) and math.isfinite(_.result) and _.result > 0),
+    message='a reference is a finite price above zero, or there is none')
+@deal.ensure(
+    lambda _: _quote_last(_) is None or _.result == _quote_last(_),
+    message='the last trade is a price and something else was taken for the reference')
+@deal.ensure(
+    lambda _: _quote_last(_) is not None or _two_sided(_) or _.result is None,
+    message='judged against one side of a quote: with no last trade, one side alone is not a price')
+@deal.ensure(
+    lambda _: _quote_last(_) is not None or not _two_sided(_) or _.result is None or (
+        _.result == _sides_sum(_) / 2.0),
+    message='with no last trade the reference of a two-sided quote is its midpoint')
+@deal.ensure(
+    lambda _: _quote_last(_) is not None or not _two_sided(_) or _.result is not None or (
+        not math.isfinite(_sides_sum(_))),
+    message='a two-sided quote has a midpoint and none was given')
+def market_entry_reference(
+    last: Optional[float],
+    bid: Optional[float],
+    ask: Optional[float],
+) -> Optional[float]:
+    """The price a MARKET entry's exit legs are judged against, or ``None``:
+    the last trade when it is a finite price above zero, else the midpoint of
+    a two-sided quote, else nothing. Pure; no I/O.
+
+    ONE function for both doors: ``MMR.propose`` (nothing is stored) and
+    ``Trader._place_expressive_order`` (nothing is sent) hand it the three
+    fields of their own snapshot, so that at one quote the server refuses
+    exactly what propose refuses. Until 2026-12 only propose had a reference;
+    the server judged a MARKET entry's legs against nothing (BUG-44).
+
+    What is NOT a reference, on purpose: one side of the quote alone, the
+    previous session's close, and IB's -1 / NaN for "no value" (``_price``).
+    ``None`` means no judgement - unknown is never treated as wrong.
+
+    Two things this reference does not know, stated so that they are not
+    taken for defects of a caller: it has no age (a last trade that is stale
+    can refuse a sound stop; the caller re-proposes or uses a LIMIT entry),
+    and it is not the price the order pays (a BUY's take-profit between the
+    last trade and the ask is accepted).
+    """
+    traded = _price(last)
+    if traded is not None:
+        return traded
+    bid_price, ask_price = _price(bid), _price(ask)
+    if bid_price is None or ask_price is None:
+        return None
+    midpoint = (bid_price + ask_price) / 2.0
+    # two sides near the largest float add up to infinity: that is no price
+    return midpoint if math.isfinite(midpoint) else None
+
+
 # The vocabulary of the protective-trigger contract (module-level lambdas, as above).
 _trigger_side = lambda _: (_.action or '').upper()  # noqa: E731
 _trigger_kind = lambda _: (_.order_type or '').upper()  # noqa: E731
