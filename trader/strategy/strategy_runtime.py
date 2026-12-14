@@ -2420,7 +2420,12 @@ class StrategyRuntime():
                     logging.error(
                         'failed to reload strategy config (will retry next cycle): %s', ex,
                     )
-                    # Don't advance _config_mtime — re-try on next reconcile
+                    # Don't advance _config_mtime — re-try on next reconcile.
+                    # The holdings' exit feeds do not wait for the file to be
+                    # repaired: a trader that restarted meanwhile publishes
+                    # nothing until it is asked again.
+                    self._note_trader_boot()
+                    self._restore_exit_feeds()
                     return
                 self._config_mtime = current_mtime
 
@@ -2458,20 +2463,65 @@ class StrategyRuntime():
                         self.subscribe_universe(strategy, strategy.universe)
             except (TimeoutError, ConnectionError) as ex:
                 logging.debug('reconciliation RPC failed (trader_service may be restarting): %s', ex)
-            for (name, conid), context in list(getattr(self, '_managed_contexts', {}).items()):
-                if conid not in self._published_conids:
-                    try:
-                        definitions = self.trader_client.rpc().resolve_symbol(conid)
-                        exact = [sd for sd in definitions or [] if sd.conId == conid]
-                        if not exact:
-                            raise ValueError(f'no exact contract for managed conId {conid}')
-                        contract = SecurityDefinition.to_contract(exact[0])
-                        self.trader_client.rpc().publish_contract(contract=contract, delayed=False)
-                        self._published_conids.add(conid)
-                    except Exception:
-                        logging.exception('could not restore exit feed for %s conId %s', name, conid)
+            self._restore_exit_feeds()
         finally:
             self._retry_pending_disables()
+
+    def _restore_exit_feeds(self) -> None:
+        """Ask trader_service to publish the conId of EVERY holding the executor
+        attributes to a strategy - whether or not a managed context could be
+        built for it, whether or not anything is loaded under its name - by the
+        exact catalogue row or not at all.
+
+        A holding's time exit is evaluated on the bars of its instrument, so it
+        goes out only while that feed ticks. The feed used to be asked for the
+        managed CONTEXTS alone, by the reconcile pass alone, and not at all
+        after a configuration that could not be reloaded: a holding whose
+        strategy is not loaded rode on whichever loaded strategy happened to
+        subscribe its instrument, and after a trader restart on nothing.
+
+        A conId the trader is already publishing for this process is not asked
+        again. A failure is said ONCE per (conId, cause) and tried again at the
+        next pass; it never stops the other holdings' feeds.
+
+        Nothing is taken away: a managed context that exists is asked for as
+        it always was, also in the moment before the executor's own view lists
+        its holding (the contexts are rebuilt from that view every second)."""
+        said = self.__dict__.setdefault('_exit_feed_failures', set())
+        holdings: Dict[int, str] = {}                    # conId -> the strategy it is attributed to
+        managed_positions = getattr(getattr(self, 'auto_executor', None), 'managed_positions', None)
+        if managed_positions is not None:
+            try:
+                for record in list(managed_positions()):
+                    holdings.setdefault(record['conid'], record['strategy_name'])
+            except Exception as ex:
+                cause = '{}: {}'.format(type(ex).__name__, ex)
+                if (None, cause) not in said:
+                    said.add((None, cause))
+                    logging.error('could not read the attributed holdings to restore their exit feeds: %s '
+                                  '(said once per cause; tried again at the next reconcile pass)', cause)
+        for (name, conid) in list(getattr(self, '_managed_contexts', {})):
+            holdings.setdefault(conid, name)
+        for conid, name in holdings.items():
+            if conid in self._published_conids:
+                continue
+            try:
+                definitions = self.trader_client.rpc().resolve_symbol(conid)
+                exact = [sd for sd in definitions or [] if sd.conId == conid]
+                if not exact:
+                    raise ValueError(f'no exact contract for managed conId {conid}')
+                contract = SecurityDefinition.to_contract(exact[0])
+                self.trader_client.rpc().publish_contract(contract=contract, delayed=False)
+                self._published_conids.add(conid)
+            except Exception as ex:
+                cause = '{}: {}'.format(type(ex).__name__, ex)
+                if (conid, cause) not in said:
+                    said.add((conid, cause))
+                    logging.error('could not restore exit feed for %s conId %s: %s (said once per cause; '
+                                  'tried again at every reconcile pass)', name, conid, cause)
+                continue
+            # Asked for: a later outage of this feed is a new one, said again.
+            said.difference_update({entry for entry in said if entry[0] == conid})
 
     async def _reconnect_historical_client(self):
         """Disconnect and reconnect the IB historical data client."""
@@ -3054,6 +3104,19 @@ class StrategyRuntime():
 
         logging.debug('loading {} config file'.format(self.strategy_config_file))
         await asyncio.to_thread(self.config_loader, self.strategy_config_file)
+
+        # Every holding the executor attributes to a strategy gets its own exit
+        # feed NOW - before the strategies' subscriptions and before the
+        # history backfill, which can take minutes - and not from the first
+        # reconcile pass thirty seconds after that backfill returns. The
+        # managed contexts are built first, explicitly, so that they and their
+        # exit policy exist when the backfill is planned, not a second later.
+        try:
+            self._refresh_management_contexts()
+        except Exception:
+            logging.exception('could not build the managed exit-policy contexts at startup; the '
+                              'management loop builds them on its next pass')
+        self._restore_exit_feeds()
 
         # Before any tick can be dispatched: hold every instrument whose
         # history the backfill below is about to fetch. From here on a
