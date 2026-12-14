@@ -12265,7 +12265,11 @@ def _handle_data_backup(args: argparse.Namespace):
     HOST database would become ``backups/latest`` - what an empty volume is
     seeded from - and prune the volume's own recovery points. The container
     proxy keeps a one-shot command away from here only while the container is
-    running and docker answers; the REPL never asks it."""
+    running and docker answers; the REPL never asks it.
+
+    Under the stores' override (``MMR_ALLOW_HOST_DB=1`` beside the marker) the
+    host-side database is snapshotted into the sibling ``backups_host/``, never
+    into ``backups/``; the output names the directory."""
     import os as _os
     from pathlib import Path as _Path
     from trader.container import Container
@@ -12298,13 +12302,32 @@ def _handle_data_backup(args: argparse.Namespace):
             return      # a SystemExit from a handler would end the operator's REPL session
         raise SystemExit(1)
 
+    # The check passed. With the marker still beside the path it passed only
+    # because of the stores' override: what is copied is the HOST-side database,
+    # and its snapshots get a directory of their own (own `latest`, own
+    # retention). `backups/` - where the container's snapshots go, and whose
+    # `latest` seeds an empty volume - is then not read, written or pruned.
+    # Decided by the MARKER, never by the variable: a non-Docker host that has
+    # the variable set has no other database, and its backups stay where they are.
+    host_database = (data_dir / SHADOWED_DB_MARKER).exists()
+    volume_backup_dir = backup_dir
+    if host_database:
+        backup_dir = data_dir.parent / 'backups_host'
+
     summary = run_backup(data_dir, backup_dir, keep=keep, name=name)
+    if host_database:
+        summary = {**summary, 'backup_dir': str(backup_dir), 'host_database': True}
 
     if _json_mode:
         print(_json_dumps({'data': summary, 'title': 'DB Backup'}))
         if not summary.get('complete', False):
             raise SystemExit(1)
         return
+    if host_database:
+        console.print(
+            f'[yellow]host-side database (MMR_ALLOW_HOST_DB=1 beside the shadow marker): its snapshots go to '
+            f'{backup_dir}. {volume_backup_dir}/latest - what an empty container volume is seeded from - was '
+            f'not touched.[/yellow]')
     if not summary.get('complete', False):
         print_status('DB backup INCOMPLETE — not promoted to latest:', success=False)
         for d in summary['databases']:
