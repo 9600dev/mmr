@@ -172,6 +172,14 @@ class FillsJournal(Protocol):
         """
         ...
 
+    def sleeve_fills(self, sleeve: str) -> Sequence[Fill]:
+        """The journal's ROWS for the sleeve, each with its execution id - a read.
+
+        Only the rows filed under this sleeve's name. A journal that does not
+        exist yet has no rows; reading it must not create it.
+        """
+        ...
+
     def record_fills(self, fills: Sequence[Fill]) -> int:
         """Insert fills not yet journaled (by exec_id); return how many were new."""
         ...

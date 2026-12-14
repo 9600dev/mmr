@@ -146,6 +146,10 @@ class SdkGateway:
         from trader.rebalance.fills import SleeveFillsStore
         return SleeveFillsStore(self._duckdb_path()).holdings(sleeve)
 
+    def sleeve_fills(self, sleeve: str) -> Sequence[Fill]:
+        from trader.rebalance.fills import SleeveFillsStore
+        return SleeveFillsStore(self._duckdb_path()).list_fills(sleeve)
+
     def record_fills(self, fills: Sequence[Fill]) -> int:
         from trader.rebalance.fills import SleeveFillsStore
         return SleeveFillsStore(self._duckdb_path()).record(fills)

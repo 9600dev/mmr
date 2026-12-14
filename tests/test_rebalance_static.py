@@ -89,5 +89,9 @@ def test_ports_cannot_express_a_trading_action():
     # Reads, one PENDING-proposal write, one write to the journal the package owns (D13). No trade.
     # (`price_many`, 2026-12-09: `price` for a list in one request - a read. One at a time, `status`
     # took twelve minutes on a 60-name sleeve with the venue closed.)
+    # (`sleeve_fills`, 2026-12-14, decision 70: the journal's rows - a read. `plan` and `propose` refuse
+    # exactly when `reconcile` would add a row, and which executions the journal holds is a question
+    # per-ticker sums cannot answer.)
     assert methods == {'proposals_in_group', 'stock_positions', 'account_net_liquidation', 'execution_evidence',
-                       'price', 'price_many', 'sleeve_holdings', 'record_fills', 'ensure_group', 'propose'}
+                       'price', 'price_many', 'sleeve_holdings', 'sleeve_fills', 'record_fills', 'ensure_group',
+                       'propose'}

@@ -98,6 +98,10 @@ class FakeGateway:
 
     ``fills`` seeds the sleeve_fills journal (sleeve -> ticker -> signed sum);
     ``record_fills`` appends to it exactly like the real store (exec_id idempotent).
+    ``rows`` seeds it with ROWS (:func:`journaled`): the journal check is by execution id, so a test
+    that means "this execution is in the journal" has to say which execution. A journal seeded as SUMS
+    has no execution ids: ``sleeve_fills`` answers the part of a sum that no row explains with one row
+    whose id is never a receipt's - shares the journal holds that no execution of the broker accounts for.
     ``evidence`` is what ``execution_evidence`` returns (default: nothing observed,
     everything complete); ``fail_evidence`` makes it raise like a dead RPC.
     """
@@ -110,7 +114,7 @@ class FakeGateway:
                  prices: Optional[Mapping[str, Optional[float]]] = None, fail_positions: bool = False,
                  fills: Optional[Mapping[str, Mapping[str, float]]] = None,
                  evidence: ExecutionEvidence | None = None, fail_evidence: bool = False,
-                 net_liquidation: Optional[float] = None):
+                 net_liquidation: Optional[float] = None, rows: Sequence[Fill] = ()):
         self.proposals = list(proposals)
         self.positions = dict(positions or {})
         self.prices = dict(prices or {})
@@ -118,6 +122,9 @@ class FakeGateway:
         self.fail_evidence = fail_evidence
         self.journal: dict[str, dict[str, float]] = {s: dict(t) for s, t in (fills or {}).items()}
         self.recorded: list[Fill] = []
+        self.seeded_rows: list[Fill] = []
+        for row in rows:
+            self._seed(row)
         self.evidence_ = evidence if evidence is not None else globals()['evidence']()
         self.net_liquidation = net_liquidation
         self.calls: list[tuple[str, dict]] = []
@@ -162,9 +169,27 @@ class FakeGateway:
         self.calls.append(('sleeve_holdings', {'sleeve': sleeve}))
         return {t: q for t, q in self.journal.get(sleeve, {}).items() if q != 0}
 
+    def _seed(self, row: Fill) -> None:
+        """A row that was in the journal before the test began: in the sums, and not in ``recorded``."""
+        self.seeded_rows.append(row)
+        book = self.journal.setdefault(row.sleeve, {})
+        book[row.ticker] = book.get(row.ticker, 0.0) + row.quantity
+
+    def sleeve_fills(self, sleeve: str) -> Sequence[Fill]:
+        self.calls.append(('sleeve_fills', {'sleeve': sleeve}))
+        rows = [f for f in [*self.seeded_rows, *self.recorded] if f.sleeve == sleeve]
+        explained: dict[str, float] = {}
+        for f in rows:
+            explained[f.ticker] = explained.get(f.ticker, 0.0) + f.quantity
+        for ticker, total in sorted(self.journal.get(sleeve, {}).items()):
+            rest = total - explained.get(ticker, 0.0)
+            if abs(rest) > 1e-12:                            # seeded as a sum: no execution id of the broker's
+                rows.append(journaled(f'{SEEDED_AS_A_SUM}:{sleeve}:{ticker}', ticker, rest, sleeve=sleeve))
+        return rows
+
     def record_fills(self, fills: Sequence[Fill]) -> int:
         self.calls.append(('record_fills', {'n': len(fills)}))
-        seen = {f.exec_id for f in self.recorded}
+        seen = {f.exec_id for f in [*self.seeded_rows, *self.recorded]}
         inserted = 0
         for f in fills:
             if f.exec_id in seen:
@@ -198,6 +223,17 @@ class FakeGateway:
     @property
     def method_names(self) -> set[str]:
         return {name for name, _ in self.calls}
+
+
+SEEDED_AS_A_SUM = 'seeded-as-a-sum'      # the exec_id prefix of the row a seeded SUM is answered with
+
+
+def journaled(exec_id: str, ticker: str, quantity: float, sleeve: str = 's2p', order_id: int | str = 0,
+              proposal_id: int = 0) -> Fill:
+    """One journal ROW, for ``FakeGateway(rows=[...])``: the execution ``exec_id`` is in the journal of
+    ``sleeve`` with these signed shares (+ bought, - sold)."""
+    return Fill(sleeve=sleeve, ticker=ticker, trade_date=dt.date(2026, 9, 1), quantity=float(quantity), price=100.0,
+                commission=None, exec_id=exec_id, order_id=str(order_id), proposal_id=proposal_id, recorded_at=T0)
 
 
 def held(sleeve: str = 's2p', **tickers: float) -> dict[str, dict[str, float]]:

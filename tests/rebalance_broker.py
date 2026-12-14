@@ -178,6 +178,13 @@ class StoredJournal:
         self.calls.append(('sleeve_holdings', {'sleeve': sleeve}))
         return self.store.holdings(sleeve)
 
+    def sleeve_fills(self, sleeve: str) -> Sequence:
+        self.calls.append(('sleeve_fills', {'sleeve': sleeve}))
+        return self.store.list_fills(sleeve)
+
+    def _seed(self, row) -> None:                   # FakeGateway(rows=...): a stored journal holds them as rows
+        self.store.record([row])
+
     def record_fills(self, fills: Sequence) -> int:
         self.calls.append(('record_fills', {'n': len(fills)}))
         return self.store.record(fills)

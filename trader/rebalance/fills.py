@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+import deal
+
 from trader.rebalance.ports import Execution, ExecutionEvidence, Fill, Gateway, ProposalRecord
 from trader.rebalance.targets import sleeve_group
 
@@ -198,6 +200,9 @@ class ReconcileReport:
     replay_scope: str = ''
     working: Sequence[WorkingOrder] = field(default_factory=tuple)    # still live at the broker: run again later
     broker_snapshot_complete: bool = True                              # trader_service's own verdict, copied
+    # The matched executions that were not among THIS sleeve's journal rows when the run read them
+    # (before any insert): what a run that writes adds, and what a dry run would.
+    unjournaled: Sequence[Fill] = field(default_factory=tuple)
 
     @property
     def matched_by_symbol(self) -> dict[str, float]:
@@ -387,9 +392,19 @@ def reconcile_sleeve(sleeve: str, gateway: Gateway, *, dry_run: bool = False,
         # receipts fully account for is allowed to explain an incomplete snapshot.
         raise Refusal('EXECUTIONS_INCOMPLETE', 'trader_service reports its execution snapshot incomplete for a '
                                                'reason the receipts do not explain; nothing journaled')
+    # The journal's rows, read once and before anything is written: which matched executions the
+    # sleeve's journal does not hold is a question about the journal as it was found.
+    unjournaled = unjournaled_fills(match.fills, frozenset(row.exec_id for row in gateway.sleeve_fills(sleeve)))
     inserted = 0 if dry_run else gateway.record_fills(match.fills)
     holdings = dict(gateway.sleeve_holdings(sleeve))
     warnings: list[str] = list(match.warnings)
+    if not dry_run and inserted != len(unjournaled):
+        # The execution id is the table's key whatever the sleeve: an execution already filed under
+        # another sleeve's name is skipped by the insert and is still not one of this sleeve's rows.
+        still = unjournaled_fills(unjournaled, frozenset(row.exec_id for row in gateway.sleeve_fills(sleeve)))
+        for ticker, quantity in missing_by_ticker(still):
+            warnings.append(f'{ticker} {quantity:+g}: in the journal under another sleeve name; '
+                            f'put right by hand')
     if order_to_proposal and not evidence.complete:
         warnings.append('trader_service flagged the execution snapshot incomplete; orders resolved by receipts '
                         'alone: ' + ', '.join(str(o) for o in match.receipt_only_orders))
@@ -412,28 +427,66 @@ def reconcile_sleeve(sleeve: str, gateway: Gateway, *, dry_run: bool = False,
                            holdings=holdings, ib_positions=ib_positions, warnings=tuple(warnings),
                            unfilled=tuple(match.unfilled), evidence_observed_at=evidence.observed_at,
                            replay_scope=evidence.replay_scope, working=tuple(match.working),
-                           broker_snapshot_complete=bool(evidence.complete))
+                           broker_snapshot_complete=bool(evidence.complete), unjournaled=tuple(unjournaled))
 
 
-def unjournaled_quantities(executed: Mapping[str, float], journal: Mapping[str, float]) -> dict[str, float]:
-    """Per ticker, the shares the broker executed for the sleeve that the journal does not hold.
+def _in_the_order_of(rows: Sequence[Fill], matched: Sequence[Fill]) -> bool:
+    """Every row is one of ``matched`` (the same object) and they come in ``matched``'s order."""
+    position = 0
+    for row in rows:
+        while position < len(matched) and matched[position] is not row:
+            position += 1
+        if position == len(matched):
+            return False
+        position += 1
+    return True
 
-    Only the dangerous direction: executions the journal is missing make the
-    sleeve read as holding LESS than it does, and those shares are bought
-    again. A journal that holds more than the executions explain is clamped to
-    IB by the plan and is not this check's concern.
+
+@deal.ensure(lambda matched, journaled_exec_ids, result: _in_the_order_of(result, matched),
+             message='every returned row is one of the matched rows, in the order they were matched')
+@deal.ensure(lambda matched, journaled_exec_ids, result: all(f.exec_id not in journaled_exec_ids for f in result),
+             message='no returned row is journaled')
+@deal.ensure(lambda matched, journaled_exec_ids, result:
+             len(result) == sum(1 for f in matched if f.exec_id not in journaled_exec_ids),
+             message='every matched row the journal lacks is returned')
+def unjournaled_fills(matched: Sequence[Fill], journaled_exec_ids: frozenset[str]) -> list[Fill]:
+    """The matched executions ``reconcile`` would add: those whose execution id is not a journal row.
+
+    ``journaled_exec_ids`` are the ids of THIS sleeve's rows. An execution is
+    in the journal or it is not - no sum decides it: a purchase and a sale of
+    one name that are both missing cancel in a sum and are two rows here, and
+    a journal that holds more shares than the executions explain lacks no row.
     """
-    missing: dict[str, float] = {}
-    for ticker, quantity in executed.items():
-        short = float(quantity) - float(journal.get(ticker, 0.0))
-        if short > _EPS:
-            missing[ticker] = short
-    return missing
+    return [f for f in matched if f.exec_id not in journaled_exec_ids]
+
+
+@deal.ensure(lambda unjournaled, result: {ticker for ticker, _ in result} == {f.ticker for f in unjournaled},
+             message='every ticker with a missing row is named, and no other')
+@deal.ensure(lambda unjournaled, result: (len({(ticker, quantity < 0) for ticker, quantity in result}) == len(result)
+                                          and result == sorted(result, key=lambda e: (e[0], e[1] < 0))),
+             message='one figure per ticker and side, tickers in order, bought before sold')
+@deal.ensure(lambda unjournaled, result: all(
+                 quantity == sum(f.quantity for f in unjournaled
+                                 if f.ticker == ticker and (f.quantity < 0) == (quantity < 0))
+                 for ticker, quantity in result if math.isfinite(quantity)),
+             message="a figure is the signed sum of that ticker's missing rows on that side")
+def missing_by_ticker(unjournaled: Sequence[Fill]) -> list[tuple[str, float]]:
+    """Per ticker and side, the signed shares of the rows the journal lacks.
+
+    Positive: bought and not journaled - the sleeve reads as holding less than
+    it does and would buy them again. Negative: sold and not journaled - still
+    counted as held. The two sides of one ticker are never netted: each is a
+    row ``reconcile`` would add.
+    """
+    sides: dict[tuple[str, bool], list[float]] = {}
+    for f in unjournaled:
+        sides.setdefault((f.ticker, f.quantity < 0), []).append(f.quantity)
+    return [(ticker, sum(quantities)) for (ticker, _sold), quantities in sorted(sides.items())]
 
 
 def check_journal_current(sleeve: str, gateway: Gateway, *, now: Optional[dt.datetime] = None) -> None:
-    """Refuse when the ``sleeve_fills`` journal is behind the broker, or when an
-    order of the sleeve has not finished there.
+    """Refuse when the ``sleeve_fills`` journal lacks an execution of the sleeve,
+    or when an order of the sleeve has not finished at the broker.
 
     A sleeve's holdings are ``min(journal, IB)``. An EXECUTED proposal whose
     executions were never journaled is therefore shares the sleeve does not
@@ -442,12 +495,16 @@ def check_journal_current(sleeve: str, gateway: Gateway, *, now: Optional[dt.dat
     orders from the first rebalance, no journal at all, ``status`` reporting a
     market value of $0.00, and ``plan`` held off only by stale targets.
 
-    The question is "would ``reconcile`` add shares now, or can it still?",
+    The question is "would ``reconcile`` add a row now, or can it still?",
     answered read-only with the same matching: a successful match accounts for
-    EVERY execution of the sleeve's EXECUTED proposals, so its per-ticker sums
-    are what the journal must hold (``UNRECONCILED_EXECUTIONS`` when it holds
-    less), and it lists every order of theirs the broker has not reported
-    finished (``ORDERS_WORKING``). EXECUTED means submitted: a MARKET DAY order
+    EVERY execution of the sleeve's EXECUTED proposals, so each of them must be
+    a row of THIS sleeve's journal (``UNRECONCILED_EXECUTIONS`` when one is
+    not: a purchase the journal lacks would be bought again, and a sale it
+    lacks is still counted as held - sold again when the account holds other
+    shares of the name), and it lists every order of theirs the broker has not
+    reported finished (``ORDERS_WORKING``). The check is by execution id, not
+    by sum: a journal that holds rows no matched execution explains is not
+    refused here. EXECUTED means submitted: a MARKET DAY order
     approved after the close rests at IB until the open, the journal cannot
     hold a fill that has not happened, and a batch sized meanwhile asks for the
     same shares again — the whole first batch, with no warning. The journal is
@@ -469,14 +526,20 @@ def check_journal_current(sleeve: str, gateway: Gateway, *, now: Optional[dt.dat
                       f'cannot confirm the sleeve_fills journal is current for sleeve {sleeve} '
                       f'({exc.code}: {exc.message}); nothing planned. Resolve it with '
                       f'`python -m trader.rebalance reconcile --sleeve {sleeve}` first') from exc
-    missing = unjournaled_quantities(report.matched_by_symbol, report.holdings)
-    if missing:
-        shown = ', '.join(f'{ticker} {quantity:+g}' for ticker, quantity in sorted(missing.items())[:12])
+    if report.unjournaled:
+        missing = missing_by_ticker(report.unjournaled)
+        shown = ', '.join(f'{ticker} {quantity:+g}' for ticker, quantity in missing[:12])
         more = len(missing) - 12
+        ways = []
+        if any(not quantity < 0 for _, quantity in missing):
+            ways.append('+ is bought and not journaled: would be bought again')
+        if any(quantity < 0 for _, quantity in missing):
+            ways.append('- is sold and not journaled: still counted as held')
         raise Refusal('UNRECONCILED_EXECUTIONS',
                       f'broker executions of sleeve {sleeve} are not in the sleeve_fills journal for '
-                      f'{len(missing)} ticker(s): {shown}{f", and {more} more" if more > 0 else ""}. The sleeve '
-                      f'would read as holding less than it does and those shares would be bought again. Run '
+                      f'{len({ticker for ticker, _ in missing})} ticker(s): {shown}'
+                      f'{f", and {more} more" if more > 0 else ""}. The sleeve would be read wrong '
+                      f'({"; ".join(ways)}). Run '
                       f'`python -m trader.rebalance reconcile --sleeve {sleeve}` first')
     if report.working:
         # Each order as reconcile's own warning lists it. "Not reported finished" and nothing stronger:

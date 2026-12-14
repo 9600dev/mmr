@@ -94,6 +94,9 @@ class OfflineEmptySleeve:
     def sleeve_holdings(self, sleeve: str) -> Mapping[str, float]:
         return {}
 
+    def sleeve_fills(self, sleeve: str) -> Sequence[Fill]:
+        return ()
+
     # -- nothing can be read from the broker or written anywhere ---------------------------------
     def execution_evidence(self, order_ids: Sequence[int]) -> ExecutionEvidence:
         raise Refusal('OFFLINE', 'broker executions cannot be read offline; run reconcile with trader_service')

@@ -378,35 +378,54 @@ def test_reconcile_honours_the_runtime_complete_verdict_unless_receipts_explain_
 # the next plan would have bought the whole sleeve again.
 # --------------------------------------------------------------------------
 
-from rebalance_fakes import held                                           # noqa: E402
-from trader.rebalance.fills import check_journal_current, unjournaled_quantities   # noqa: E402
+from rebalance_fakes import held, journaled                                # noqa: E402
+from trader.rebalance.fills import check_journal_current, missing_by_ticker, unjournaled_fills   # noqa: E402
 
 
-class TestUnjournaledQuantities:
-    def test_executions_the_journal_lacks_are_missing_by_their_shortfall(self):
-        assert unjournaled_quantities({'AAPL': 25.0, 'MSFT': 7.0}, {}) == {'AAPL': 25.0, 'MSFT': 7.0}
-        assert unjournaled_quantities({'AAPL': 25.0}, {'AAPL': 10.0}) == {'AAPL': 15.0}
+class TestUnjournaledFills:
+    """The rule of decision 70: an execution is in the journal or it is not, by its execution id. Until
+    then the question was put to per-ticker SUMS (`unjournaled_quantities`), which a purchase and a sale
+    of one name cancel in, and which called a missing sale harmless."""
 
-    def test_a_journal_that_matches_or_holds_more_is_not_behind(self):
-        assert unjournaled_quantities({'AAPL': 25.0}, {'AAPL': 25.0}) == {}
-        assert unjournaled_quantities({'AAPL': 25.0}, {'AAPL': 40.0, 'TSLA': 3.0}) == {}
-        assert unjournaled_quantities({}, {'AAPL': 40.0}) == {}
+    def test_executions_the_journal_lacks_are_missing_row_by_row(self):
+        aapl, msft = _fill('x1', 'AAPL', 25.0), _fill('x2', 'MSFT', 7.0)
+        assert unjournaled_fills([aapl, msft], frozenset()) == [aapl, msft]
+        assert unjournaled_fills([aapl, msft], frozenset({'x1'})) == [msft]
+        first, second = _fill('x1', 'AAPL', 10.0), _fill('x3', 'AAPL', 15.0)     # one order, two executions
+        assert unjournaled_fills([first, second], frozenset({'x1'})) == [second]
 
-    def test_an_unjournaled_sell_is_not_a_shortfall(self):
-        """A missing SELL overstates holdings; the plan clamps that to IB."""
-        assert unjournaled_quantities({'AAPL': -5.0}, {}) == {}
-        assert unjournaled_quantities({'AAPL': 20.0}, {'AAPL': 25.0}) == {}
+    def test_a_journal_that_holds_every_execution_or_more_lacks_nothing(self):
+        aapl = _fill('x1', 'AAPL', 25.0)
+        assert unjournaled_fills([aapl], frozenset({'x1'})) == []
+        assert unjournaled_fills([aapl], frozenset({'x1', 'by-hand-1', 'x9'})) == []      # rows nothing matched
+        assert unjournaled_fills([], frozenset({'x1'})) == []
 
-    def test_rounding_dust_is_not_a_shortfall_but_a_real_fraction_is(self):
-        assert unjournaled_quantities({'AAPL': 25.0 + 1e-12}, {'AAPL': 25.0}) == {}
-        assert unjournaled_quantities({'AAPL': 25.5}, {'AAPL': 25.0}) == {'AAPL': 0.5}
+    def test_an_unjournaled_sell_is_missing_like_a_purchase(self):
+        """A missing SELL overstates holdings. "The plan clamps that to IB" was the rule here until
+        decision 70 - and the account's other shares of the name satisfy the clamp (BUG-124)."""
+        sale = _fill('s1', 'AAPL', -5.0)
+        assert unjournaled_fills([sale], frozenset()) == [sale]
+        assert unjournaled_fills([_fill('b1', 'AAPL', 25.0), sale], frozenset({'b1'})) == [sale]
 
-    def test_quantities_are_read_as_numbers(self):
-        assert unjournaled_quantities({'AAPL': '25'}, {'AAPL': '10'}) == {'AAPL': 15.0}
+    def test_no_sum_decides_it_a_purchase_and_a_sale_that_cancel_are_two_missing_rows(self):
+        bought, sold = _fill('b1', 'AAPL', 7.0), _fill('s1', 'AAPL', -7.0)
+        assert unjournaled_fills([bought, sold], frozenset()) == [bought, sold]
+        # ... and no size is too small to be a row: there is no tolerance in "is this id in the journal"
+        dust = _fill('d1', 'AAPL', 1e-12)
+        assert unjournaled_fills([dust], frozenset()) == [dust]
 
-    def test_a_shortfall_of_exactly_the_tolerance_is_still_dust(self):
-        assert unjournaled_quantities({'AAPL': 1e-9}, {}) == {}
-        assert unjournaled_quantities({'AAPL': 2e-9}, {}) == {'AAPL': 2e-9}
+    def test_ids_are_compared_exactly_and_the_rows_come_back_in_the_order_they_were_matched(self):
+        rows = [_fill(exec_id) for exec_id in ('x3', 'x1', 'X1', 'x1 ', 'x2')]
+        assert [f.exec_id for f in unjournaled_fills(rows, frozenset({'x1'}))] == ['x3', 'X1', 'x1 ', 'x2']
+        assert all(a is b for a, b in zip(unjournaled_fills(rows, frozenset()), rows))   # the rows themselves
+
+    def test_the_refusals_figures_are_the_signed_sums_of_the_missing_rows_per_ticker_and_side(self):
+        rows = [_fill('b1', 'MSFT', 7.0), _fill('b2', 'AAPL', 10.0), _fill('s1', 'AAPL', -4.0),
+                _fill('b3', 'AAPL', 15.0), _fill('s2', 'AAPL', -6.0), _fill('s3', 'TSLA', -3.0)]
+        assert missing_by_ticker(rows) == [('AAPL', 25.0), ('AAPL', -10.0), ('MSFT', 7.0), ('TSLA', -3.0)]
+        cancelling = [_fill('b1', 'AAPL', 7.0), _fill('s1', 'AAPL', -7.0)]
+        assert missing_by_ticker(cancelling) == [('AAPL', 7.0), ('AAPL', -7.0)]          # never netted
+        assert missing_by_ticker([]) == []
 
 
 def _filled_sleeve(**kwargs):
@@ -445,33 +464,61 @@ class TestCheckJournalCurrent:
         assert check_journal_current('s2p', gw, now=NOW) is None
 
     def test_a_partly_journaled_ticker_refuses_by_its_shortfall_only(self):
-        gw = _filled_sleeve(fills=held(AAPL=10, MSFT=7))
+        # AAPL's 25 came as two executions, 10 and 15: the first is a journal row, and so is MSFT's one.
+        aapl = observed(901, 'AAPL', 'BUY', 'Filled', filled=25)
+        msft, msft_receipt = filled_order(902, 'MSFT', 'BUY', 7, 400.0, exec_id='x2')
+        gw = FakeGateway(
+            proposals=[executed(1, 'AAPL', 'BUY', 25), executed(2, 'MSFT', 'BUY', 7)],
+            evidence=evidence([aapl, msft], [receipt('x1', 901, 10, cum_qty=10), receipt('x3', 901, 15, cum_qty=25),
+                                             msft_receipt]),
+            positions={'AAPL': 25, 'MSFT': 7}, rows=[journaled('x1', 'AAPL', 10), journaled('x2', 'MSFT', 7)])
         with pytest.raises(Refusal) as refusal:
             check_journal_current('s2p', gw, now=NOW)
         assert refusal.value.code == 'UNRECONCILED_EXECUTIONS'
         assert 'for 1 ticker(s): AAPL +15.' in refusal.value.message and 'MSFT' not in refusal.value.message
 
     def test_a_journal_holding_more_than_the_executions_is_not_refused_here(self):
-        gw = _filled_sleeve(fills=held(AAPL=40, MSFT=7, TSLA=3))
+        # AAPL 40, MSFT 7, TSLA 3. Of the 40, 25 are execution x1 and 15 are no matched execution's; the
+        # 7 are x2; the 3 TSLA are nobody's. Every matched execution is a row: nothing reconcile would add.
+        gw = _filled_sleeve(fills=held(AAPL=15, TSLA=3), rows=[journaled('x1', 'AAPL', 25), journaled('x2', 'MSFT', 7)])
+        assert gw.sleeve_holdings('s2p') == {'AAPL': 40.0, 'MSFT': 7.0, 'TSLA': 3.0}
         assert check_journal_current('s2p', gw, now=NOW) is None
+
+    def test_the_same_sums_with_no_execution_named_are_not_a_current_journal(self):
+        """The check is by execution id. A journal that holds 40 AAPL and 7 MSFT and not the executions
+        x1 and x2 lacks two rows, however many shares it holds: reconcile would add both."""
+        gw = _filled_sleeve(fills=held(AAPL=40, MSFT=7, TSLA=3))
+        with pytest.raises(Refusal) as refusal:
+            check_journal_current('s2p', gw, now=NOW)
+        assert refusal.value.code == 'UNRECONCILED_EXECUTIONS'
+        assert 'for 2 ticker(s): AAPL +25, MSFT +7.' in refusal.value.message
 
     def test_an_executed_order_that_positively_did_not_fill_leaves_nothing_missing(self):
         gw = FakeGateway(proposals=[executed(1, 'AAPL', 'BUY', 25)],
                          evidence=evidence([observed(901, 'AAPL', 'BUY', 'Cancelled', filled=0, total=25)], []))
         assert check_journal_current('s2p', gw, now=NOW) is None
 
-    def test_an_unjournaled_round_trip_nets_to_what_is_actually_missing(self):
+    def test_an_unjournaled_round_trip_is_two_missing_executions_however_they_net(self):
+        """Until decision 70 the flat round trip passed ("nothing held, nothing missing") and the partial
+        one refused by its net, AAPL +15. Reconcile would add two rows in both: both refuse, side by side."""
         buy, buy_receipt = filled_order(901, 'AAPL', 'BUY', 25, exec_id='b1')
         sell, sell_receipt = filled_order(902, 'AAPL', 'SELL', 25, exec_id='s1')
         flat = FakeGateway(proposals=[executed(1, 'AAPL', 'BUY', 25), executed(2, 'AAPL', 'SELL', 25)],
                            evidence=evidence([buy, sell], [buy_receipt, sell_receipt]))
-        assert check_journal_current('s2p', flat, now=NOW) is None                # nothing held, nothing missing
+        with pytest.raises(Refusal) as refusal:
+            check_journal_current('s2p', flat, now=NOW)
+        assert refusal.value.code == 'UNRECONCILED_EXECUTIONS'
+        assert 'for 1 ticker(s): AAPL +25, AAPL -25.' in refusal.value.message
         part, part_receipt = filled_order(902, 'AAPL', 'SELL', 10, exec_id='s2')
         partial = FakeGateway(proposals=[executed(1, 'AAPL', 'BUY', 25), executed(2, 'AAPL', 'SELL', 10)],
                               evidence=evidence([buy, part], [buy_receipt, part_receipt]), positions={'AAPL': 15})
         with pytest.raises(Refusal) as refusal:
             check_journal_current('s2p', partial, now=NOW)
-        assert 'for 1 ticker(s): AAPL +15.' in refusal.value.message
+        assert 'for 1 ticker(s): AAPL +25, AAPL -10.' in refusal.value.message
+        reconcile_sleeve('s2p', flat, now=NOW)
+        reconcile_sleeve('s2p', partial, now=NOW)
+        assert check_journal_current('s2p', flat, now=NOW) is None                # nothing held, nothing missing
+        assert check_journal_current('s2p', partial, now=NOW) is None
 
     def test_unreadable_broker_evidence_is_not_a_current_journal(self):
         gw = FakeGateway(proposals=[executed(1, 'AAPL', 'BUY', 25)], fail_evidence=True, fills=held(AAPL=25))

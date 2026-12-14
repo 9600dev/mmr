@@ -148,6 +148,7 @@ def reconcile_to_dict(report: ReconcileReport) -> dict[str, Any]:
         'sleeve': report.sleeve, 'dry_run': report.dry_run, 'inserted': report.inserted,
         'matched': [dataclasses.asdict(f) for f in report.matched],
         'matched_by_symbol': report.matched_by_symbol,
+        'unjournaled': [dataclasses.asdict(f) for f in report.unjournaled],
         'unfilled_proposals': list(report.unfilled_proposals),
         'unfilled': [dataclasses.asdict(u) for u in report.unfilled],
         'working': [dataclasses.asdict(w) for w in report.working],
@@ -167,6 +168,9 @@ def render_reconcile(report: ReconcileReport) -> str:
         px = 'n/a' if f.price is None else f'{f.price:.4f}'
         lines.append(f'  {f.trade_date} {f.ticker:<8} {f.quantity:+9.0f} @ {px:>10}  exec {f.exec_id}  '
                      f'order {f.order_id}  proposal #{f.proposal_id}')
+    if report.unjournaled:
+        lines.append(f'  not in the journal of {report.sleeve} when it was read ({len(report.unjournaled)}): '
+                     + ', '.join(f'{f.ticker} {f.quantity:+g} (exec {f.exec_id})' for f in report.unjournaled))
     if report.unfilled:
         lines.append('  no execution yet for EXECUTED proposals: '
                      + ', '.join(f'#{u.proposal_id} (order {u.order_id}, broker status {u.broker_status})'

@@ -33,7 +33,7 @@ from ib_async import Contract, Order, OrderStatus, Trade
 
 from rebalance_broker import Broker, BrokerGateway, Operator
 from rebalance_fakes import (
-    AS_OF, FakeGateway, evidence, executed, filled_order, held, make_doc, observed, receipt, write_targets,
+    AS_OF, FakeGateway, evidence, executed, filled_order, journaled, make_doc, observed, receipt, write_targets,
 )
 from test_rebalance_gateway import receipt_row, snapshot_reply
 from trader.rebalance import ports
@@ -98,7 +98,8 @@ def _twenty_of_twenty_five() -> FakeGateway:
         evidence=evidence([observed(901, 'AAPL', 'BUY', 'Submitted', filled=20, total=25),
                            observed(902, 'MSFT', 'BUY', 'Filled', filled=7, total=7)],
                           [receipt('x1', 901, 20, 200.0), receipt('x2', 902, 7, 400.0)]),
-        positions={'AAPL': 20, 'MSFT': 7}, prices=PRICES, fills=held(AAPL=20, MSFT=7))
+        positions={'AAPL': 20, 'MSFT': 7}, prices=PRICES,
+        rows=[journaled('x1', 'AAPL', 20), journaled('x2', 'MSFT', 7)])
 
 
 @pytest.mark.parametrize('command', ['plan', 'propose'])
@@ -285,7 +286,7 @@ def test_an_order_whose_fill_equals_its_total_is_listed_and_never_said_to_be_abl
     not been reported finished - which is all the refusal says of any order."""
     order, got = observed(901, 'AAPL', 'BUY', 'Submitted', filled=25, total=25), receipt('x1', 901, 25, 200.0)
     gateway = FakeGateway(proposals=[executed(1, 'AAPL', 'BUY', 25)], evidence=evidence([order], [got]),
-                          positions={'AAPL': 25}, fills=held(AAPL=25))
+                          positions={'AAPL': 25}, rows=[journaled('x1', 'AAPL', 25)])
     message = refusal_of('s2p', gateway).message
     assert 'order 901 (proposal #1, Submitted, 25/25 filled)' in message
     assert 'has not reported 1 order(s) of sleeve s2p finished' in message
@@ -388,7 +389,7 @@ def _two_sleeves() -> FakeGateway:
         proposals=[executed(1, 'AAPL', 'BUY', 25),
                    executed(2, 'MSFT', 'BUY', 7, group='sleeve_beta', source='rebalance:beta:2026-08-31')],
         evidence=evidence([bought, observed(902, 'MSFT', 'BUY', 'Submitted', filled=0, total=7)], [bought_receipt]),
-        positions={'AAPL': 25}, prices=PRICES, fills=held(AAPL=25))
+        positions={'AAPL': 25}, prices=PRICES, rows=[journaled('x1', 'AAPL', 25)])
 
 
 def test_another_sleeves_working_order_does_not_hold_this_sleeve(tmp_path):
@@ -418,7 +419,7 @@ def test_a_proposal_at_the_broker_as_two_orders_waits_for_both():
     gateway = FakeGateway(
         proposals=[executed(1, 'AAPL', 'SELL', 25, order_ids=[901, 902])],
         evidence=evidence([reduction, observed(902, 'AAPL', 'SELL', 'PreSubmitted', filled=0, total=10)], [got]),
-        fills=held(AAPL=-15))
+        rows=[journaled('s1', 'AAPL', -15)])
     refusal = refusal_of('s2p', gateway)
     assert refusal.code == 'ORDERS_WORKING'
     assert '1 order(s) of sleeve s2p finished: order 902 (proposal #1, PreSubmitted, 0/10 filled). ' in refusal.message
@@ -436,7 +437,7 @@ def _owns_100_beside_a_buy_of_the_group(status: str) -> FakeGateway:
     return FakeGateway(
         proposals=[executed(1, 'AAPL', 'BUY', 100), executed(2, 'AAPL', 'BUY', 5, source='manual')],
         evidence=evidence([bought, observed(902, 'AAPL', 'BUY', status, filled=0, total=5)], [got]),
-        positions={'AAPL': 100}, prices=PRICES, fills=held(AAPL=100))
+        positions={'AAPL': 100}, prices=PRICES, rows=[journaled('x1', 'AAPL', 100)])
 
 
 @pytest.mark.parametrize('command', ['plan', 'propose'])
@@ -515,7 +516,8 @@ def _answer(rows: list, filled: float = 0.0):
     """The journal check's refusal code - or None - for the sleeve whose order the tracker holds as ``rows``."""
     receipts = [receipt_row('0000e.901.01', 901, filled, 200.0)] if filled else []
     gateway = FakeGateway(
-        proposals=[executed(1, 'AAPL', 'BUY', 25)], positions={'AAPL': filled}, fills=held(AAPL=filled),
+        proposals=[executed(1, 'AAPL', 'BUY', 25)], positions={'AAPL': filled},
+        rows=[journaled('0000e.901.01', 'AAPL', filled)] if filled else [],
         evidence=evidence_from_snapshot(snapshot_reply(orders=rows, executions=receipts), [901]))
     try:
         check_journal_current('s2p', gateway, now=NOW)
@@ -622,23 +624,37 @@ class History:
                      quantity=order.sign * got.shares, price=got.price, commission=None, exec_id=got.exec_id,
                      order_id=str(order.order_id), proposal_id=order.proposal_id, recorded_at=NOW)
                 for order in self.orders for got in order.receipts]
-        self.gateway.record_fills([row for row, is_journaled in zip(rows, journaled) if is_journaled])
+        # which executions the journal holds is the MODEL's own list (the flags), not read back from the
+        # journal: the oracle below is written by hand and asks nothing of the code under test
+        self.in_the_journal = [row for row, is_journaled in zip(rows, journaled) if is_journaled]
+        self.not_in_the_journal = [row for row, is_journaled in zip(rows, journaled) if not is_journaled]
+        self.gateway.record_fills(self.in_the_journal)
 
     def short(self) -> dict:
-        """Per name, what the sleeve's orders executed that its journal does not hold."""
-        journal = self.gateway.journal.get(self.sleeve, {})
-        short = {name: sum(order.sign * order.filled for order in self.orders if order.symbol == name)
-                 - journal.get(name, 0.0) for name in NAMES}
-        return {name: quantity for name, quantity in short.items() if quantity > 1e-9}
+        """Per name and side, the signed shares of the sleeve's executions that are not rows of its journal:
+        what `reconcile` would add (decision 70). Until then this was a per-name SUM set against the
+        journal's sum, in which an unjournaled purchase and an unjournaled sale of one name cancel, and
+        which an unjournaled sale alone never made short."""
+        short: dict = {}
+        for row in self.not_in_the_journal:
+            key = (row.ticker, 'sold' if row.quantity < 0 else 'bought')
+            short[key] = short.get(key, 0.0) + row.quantity
+        return short
 
     def not_ended(self) -> list:
         return sorted(order.order_id for order in self.orders if order.status not in ENDED)
 
     def is_answered_as_its_own_orders_and_journal_say(self):
-        """Today's whole answer, with its code: UNRECONCILED_EXECUTIONS when a name is short - whatever is
-        working - else ORDERS_WORKING naming exactly the orders that have not ended, else nothing.
+        """Today's whole answer, with its code: UNRECONCILED_EXECUTIONS when an execution of the sleeve is
+        not a row of its journal - whatever is working - naming each name and side with the signed shares
+        missing; else ORDERS_WORKING naming exactly the orders that have not ended; else nothing.
         Returns the code (None: not refused)."""
         short, not_ended = self.short(), self.not_ended()
+        # `reconcile --dry-run` and the check are one answer: what the dry run would add is exactly the
+        # executions the model did not journal - and the check refuses for them, and for nothing else
+        would_add = reconcile_sleeve(self.sleeve, self.gateway, dry_run=True, now=NOW).unjournaled
+        assert sorted(fill.exec_id for fill in would_add) == sorted(row.exec_id for row in self.not_in_the_journal)
+        assert all(fill.sleeve == self.sleeve for fill in would_add)
         try:
             check_journal_current(self.sleeve, self.gateway, now=NOW)
         except Refusal as refusal:
@@ -648,6 +664,12 @@ class History:
         if short:
             event('a name is short')
             assert code == 'UNRECONCILED_EXECUTIONS', (short, not_ended, message)
+            figures = re.search(r'ticker\(s\): (.*?)\. The sleeve would be read wrong', message).group(1)
+            listed = {(name, 'sold' if quantity.startswith('-') else 'bought'): float(quantity)
+                      for name, quantity in re.findall(r'([A-Z]+) ([+-][0-9.e+-]+)', figures)}
+            assert listed == short, message                                              # those, and no other
+            assert ('would be bought again' in message) == any(side == 'bought' for _, side in short)
+            assert ('still counted as held' in message) == any(side == 'sold' for _, side in short)
         elif not_ended:
             event('current, and an order has not ended')
             assert code == 'ORDERS_WORKING', (not_ended, message)
@@ -660,6 +682,7 @@ class History:
         else:
             event('current, and every order has ended')
             assert code is None, message
+        assert (code == 'UNRECONCILED_EXECUTIONS') == bool(would_add)                     # exactly when
         return code
 
     def everything_a_command_could_change(self) -> tuple:
@@ -680,9 +703,9 @@ def test_the_check_passes_exactly_when_no_name_is_short_and_every_order_has_ende
     """... and whenever it does not pass, `plan` and `propose` exit 1 with that refusal having created no
     proposal and no group, written no journal row and priced nothing.
 
-    (A journal that holds MORE than executed - an unjournaled sale - is neither short nor waiting, and
-    passes: that is today's answer, pinned here with the rest; it is finding WP16-F3 of
-    tests/test_rebalance_machine.py, not something the working-order check decided.)"""
+    (Short is by execution, not by sum - decision 70, BUG-124: an unjournaled SALE is short like an
+    unjournaled purchase, and the two of one name do not cancel. Until then a journal that held MORE
+    than executed passed here; it was finding WP16-F3 of tests/test_rebalance_machine.py.)"""
     history = History(orders, journaled)
     code = history.is_answered_as_its_own_orders_and_journal_say()
     if code is None:

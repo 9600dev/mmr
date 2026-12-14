@@ -173,7 +173,7 @@ WEIGHTS = [
     {'BBB': 0.25, 'CCC': 0.25, 'DDD': 0.125},        # 125 BBB, 20 CCC, 156 DDD
     {'DDD': 0.5, 'AAA': 0.125},                      # 625 DDD, 25 AAA
 ]
-READS = {'proposals_in_group', 'sleeve_holdings', 'stock_positions', 'execution_evidence', 'price',
+READS = {'proposals_in_group', 'sleeve_holdings', 'sleeve_fills', 'stock_positions', 'execution_evidence', 'price',
          'account_net_liquidation'}
 # Consecutive sessions. A sleeve's first decision is as of the first (rebalance_fakes.AS_OF) and its
 # commands are typed the morning after, as they always were here. Each further decision is as of the
@@ -821,23 +821,21 @@ def test_the_scenario_a_filled_sell_not_yet_journaled():
 
 
 def test_without_outside_shares_the_clamp_to_ib_makes_an_unjournaled_sell_harmless():
-    """fills.unjournaled_quantities: "A journal that holds more than the executions explain is clamped
-    to IB by the plan". True when IB shows only the sleeve's shares: nothing is proposed (today because
-    there is nothing to do; a sleeve that asked for `reconcile` first would be as harmless)."""
+    """The rule until decision 70 (fills.unjournaled_quantities): "A journal that holds more than the
+    executions explain is clamped to IB by the plan". True when IB shows only the sleeve's shares: nothing
+    is proposed. Then because there was nothing to do; now because the sale is an execution the journal
+    lacks, and `reconcile` is asked for first - as harmless."""
     sleeve = _sold_not_yet_journaled(outside=0.0)
     try:
         code, created = sleeve.propose()
         assert (code, created) == (1, []) and sleeve.refusal
+        assert 'UNRECONCILED_EXECUTIONS' in sleeve.refusal and 'AAA -50' in sleeve.refusal
+        assert 'sold and not journaled: still counted as held' in sleeve.refusal
         sleeve.check()
     finally:
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='WP16-F3 (new finding, no BUG id in the register): an EXECUTED SELL that has filled '
-                          'but is not yet journaled is proposed AGAIN when the account also holds outside '
-                          'shares of the name - check_journal_current ignores an unjournaled sell because '
-                          '"the plan clamps to IB", and IB then shows more than the sleeve owns')
 def test_a_filled_sell_is_not_proposed_again_because_outside_shares_hide_it():
     sleeve = _sold_not_yet_journaled(outside=40.0)
     try:
