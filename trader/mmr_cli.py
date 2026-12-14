@@ -4389,9 +4389,15 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
         console.print('[dim]All positions are already flat.[/dim]')
         return
 
+    from trader.trading.close_order import finite_size
     console.print(f'[bold]Positions to close ({len(df)}):[/bold]')
     for _, row in df.iterrows():
         pos = row['position']
+        if finite_size(pos) is None:
+            # Not "SHORT nan shares": a size that is no number has no side, and
+            # no order is sent for it below (BUG-24).
+            _print_words(f'  {row["symbol"]}: size unreadable ({pos}) - this command will not close it', 'yellow')
+            continue
         direction = 'LONG' if pos > 0 else 'SHORT'
         console.print(f'  {row["symbol"]}: {_size_in_full(pos)} shares ({direction})')
 
@@ -4419,20 +4425,49 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
 
     # Close each position — skip_risk_gate because this is a liquidation command.
     # Pass _pos_size to avoid re-fetching portfolio for each position.
+    #
+    # Every position gets its attempt, whatever happens to the others: the
+    # working orders - the stops - were cancelled above, so a position that is
+    # skipped now is open AND unprotected. The loop used to end at the first
+    # close that raised (BUG-76).
+    not_confirmed = []
     for _, row in df.iterrows():
         symbol = row['symbol']
-        con_id = int(row['conId']) if row.get('conId') else None
-        pos_size = float(row['position'])
-        result = mmr.close_position(
-            symbol, con_id=con_id, skip_risk_gate=True, _pos_size=pos_size
-        )
-        if result.is_success():
-            console.print(f'[green]Close {symbol}: submitted[/green]')
-        else:
-            # As text: read as markup, a refusal with a "[/...]" in it raised
-            # out of this loop - the positions after it were never attempted,
-            # with every working order already cancelled.
-            _print_words(f'Close {symbol}: failed — {result.error}', 'red')
+        try:
+            if finite_size(row['position']) is None:
+                not_confirmed.append(str(symbol))
+                _print_words(f'Close {symbol}: failed — the position size could not be read '
+                             f'({row["position"]}); no order was built for it', 'red')
+                continue
+            con_id = int(row['conId']) if row.get('conId') else None
+            pos_size = float(row['position'])
+            result = mmr.close_position(
+                symbol, con_id=con_id, skip_risk_gate=True, _pos_size=pos_size
+            )
+            if result.is_success():
+                console.print(f'[green]Close {symbol}: submitted[/green]')
+            else:
+                not_confirmed.append(str(symbol))
+                # As text: read as markup, a refusal with a "[/...]" in it raised
+                # out of this loop - the positions after it were never attempted,
+                # with every working order already cancelled.
+                _print_words(f'Close {symbol}: failed — {result.error}', 'red')
+        except Exception as ex:
+            # A close that RAISED - a reply that is no answer, an executor that
+            # could not be asked - is not a reason to leave the positions after
+            # it open. It is not sent again either: the order may be working.
+            if str(symbol) not in not_confirmed:
+                not_confirmed.append(str(symbol))
+            _set_exit_code(1)
+            try:
+                _print_words(f'Close {symbol}: UNKNOWN - {type(ex).__name__}: {ex} '
+                             f'(the order may have been placed; check `mmr orders`)', 'red')
+            except Exception:
+                pass                    # a report that cannot be printed ends nothing either
+    if not_confirmed:
+        print_status(f'close-all-positions: {len(not_confirmed)} of {len(df)} position(s) NOT confirmed closed: '
+                     f'{", ".join(not_confirmed)}. Check `mmr orders` and `mmr portfolio` before closing again.',
+                     success=False)
 
 
 def _handle_protect(mmr: MMR, args: argparse.Namespace):

@@ -1,15 +1,18 @@
-"""What `close` and `close-all-positions` put at the broker: the differential of BUG-24, kept.
+"""What `close` and `close-all-positions` put at the broker: the differential of BUG-24 and BUG-76, kept.
 
-One repair changed the operator's exit path:
+Two repairs changed the operator's exit path:
 
 * BUG-24 - a close takes its side and its clamp only from a position size
   that is a finite number. A size that is not one (NaN: a position IB has
   listed and not yet sized) used to read as a short, so `close --quantity 5`
   on it sent BUY 5, and the server placed that beside the long.
+* BUG-76 - `close-all-positions` cancels every working order and then closes
+  each position; a close that RAISED (a lost reply) ended the loop, and the
+  positions after it stayed open with their stops already cancelled.
 
 This system's first rule is that an exit is never refusable, so what reaches
-the broker was MEASURED on the tree before the repair and on the tree with
-it, and this file is that measurement with the orders written down. Every
+the broker was MEASURED on the tree before the repairs and on the tree with
+them, and this file is that measurement with the orders written down. Every
 row is one order as it crossed the IB adapter:
 
     (symbol, side, quantity, type, limit, stop / trailing amount, trailing percent,
@@ -51,6 +54,11 @@ and without a working stop beside it; a close with no quantity; a strategy's
 holding; the liquidation over a book with such a row - is the same on both
 trees. No scenario cancels an order on one tree that stays working on the
 other.
+
+``liquidation:`` scenarios are BUG-76's: a close of `close-all-positions`
+that is not answered. ``before`` there is what the old tree sent - the first
+closes of the same list, and never an order the new tree does not send: the
+repair only ADDS the closes the loop was written to send.
 
 To repeat the comparison for a later change: run this file before and after.
 """
@@ -174,8 +182,8 @@ class Floor:
         self.stack.close()
 
     def type(self, *words):
-        """`mmr <words>`. A command that ends in an exception is the old tree's way of
-        reporting a call that was not answered; what it had sent by then is at the broker."""
+        """`mmr <words>`. Whatever the command printed, or ended in, what it had sent
+        by then is at the broker."""
         try:
             run_cli(self.mmr, list(words))
         except Exception as error:
@@ -381,6 +389,39 @@ def _(floor):
 
 
 # ---------------------------------------------------------------------------
+# A close of the liquidation that is not answered: the state BUG-76 is about
+# ---------------------------------------------------------------------------
+
+@scenario('liquidation: the first close\'s reply is lost - the position after it is still closed',
+          held=100, other_held=-40, sent=[MKT('AUDIT', 'SELL', 100), MKT('OTHER', 'BUY', 40)],
+          before={'sent': [MKT('AUDIT', 'SELL', 100)]})
+def _(floor):
+    floor.service.lost[100] = Lost(TimeoutError('RPC place_order_simple timed out after 30s; outcome UNKNOWN'))
+    floor.type('close-all-positions', '--yes')
+
+
+@scenario('liquidation: the first close never reaches trader_service - the position after it is still closed',
+          held=100, other_held=-40, sent=[MKT('OTHER', 'BUY', 40)], before={'sent': []})
+def _(floor):
+    floor.service.lost[100] = Lost(ConnectionError('trader_service closed the connection'), arrived=False)
+    floor.type('close-all-positions', '--yes')
+
+
+@scenario('liquidation: the last close\'s reply is lost - each close went out once, as before',
+          held=100, other_held=-40, sent=[MKT('AUDIT', 'SELL', 100), MKT('OTHER', 'BUY', 40)])
+def _(floor):
+    floor.service.lost[200] = Lost(TimeoutError('RPC place_order_simple timed out after 30s; outcome UNKNOWN'))
+    floor.type('close-all-positions', '--yes')
+
+
+@scenario('liquidation: a single close whose reply is lost is sent once, as before', held=100,
+          sent=[MKT('AUDIT', 'SELL', 100)])
+def _(floor):
+    floor.service.lost[100] = Lost(TimeoutError('RPC place_order_simple timed out after 30s; outcome UNKNOWN'))
+    floor.type('close', 'AUDIT', '--yes')
+
+
+# ---------------------------------------------------------------------------
 # The check
 # ---------------------------------------------------------------------------
 
@@ -407,7 +448,7 @@ def test_what_reaches_the_broker(name, tmp_path, monkeypatch, capsys):
     assert list(floor.broker.cancels) == row.cancels
     assert floor.service.handed == row.handed
     assert {s.account for s in floor.broker.sent} <= {ACCOUNT}
-    assert floor.raised == []
+    assert floor.raised == []                   # no command ends in an exception
 
 
 def test_where_the_old_tree_differed_is_stated_and_is_never_a_cancel():
@@ -425,6 +466,11 @@ def test_where_the_old_tree_differed_is_stated_and_is_never_a_cancel():
             assert row.sent == [order for order in row.before['sent'] if order in row.sent], name
             dropped = [order for order in row.before['sent'] if order not in row.sent]
             assert dropped and all(order[1] == 'BUY' and order[3] == 'MKT' for order in dropped), name
+        else:
+            # the liquidation: the old tree sent the first closes of the same list and stopped
+            sent_before = row.before['sent']
+            assert sent_before == [order for order in row.sent if order in sent_before], name
+            assert len(sent_before) < len(row.sent), name
     assert sorted(name for name in differing if name.startswith('unreadable: ')) == [
         'unreadable: a long beside its stop, a quantity asked - no BUY, and the stop works on',
         'unreadable: a long, a quantity asked - the BUY that opened beside it is not sent',
@@ -434,6 +480,13 @@ def test_where_the_old_tree_differed_is_stated_and_is_never_a_cancel():
     ]
 
 
+    assert sorted(name for name in differing if name.startswith('liquidation: ')) == [
+        'liquidation: the first close never reaches trader_service - the position after it is still closed',
+        "liquidation: the first close's reply is lost - the position after it is still closed",
+    ]
+
+
 def test_every_readable_scenario_is_the_same_on_both_trees():
     assert not [name for name, row in SCENARIOS.items() if name.startswith('readable: ') and row.before]
     assert sum(1 for name in SCENARIOS if name.startswith('readable: ')) == 9
+    assert len(SCENARIOS) == 26

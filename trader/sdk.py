@@ -3035,6 +3035,10 @@ class MMR:
         out is that BUY where the read confirms it reduces: a stated quantity
         against a reported short, clamped to it. Anything else sends nothing
         and says what each read answered.
+
+        A close whose order is not answered (the RPC raises) is a failure
+        that starts ``UNKNOWN:`` - the order may be working - as for buy and
+        sell. It used to leave here as the exception.
         """
         if _pos_size is not None:
             pos_size = _pos_size
@@ -3131,19 +3135,31 @@ class MMR:
                 handed = SuccessFail.success(obj=None)
                 handed.strategy_closes = strategy_closes
                 return handed
-        result = consume(
-            self._rpc.rpc(return_type=SuccessFail[Trade]).place_order_simple(
-                contract=contract,
-                action=action,
-                equity_amount=None,
-                quantity=close_qty,
-                limit_price=None,
-                market_order=True,
-                stop_loss_percentage=0.0,
-                debug=False,
-                skip_risk_gate=skip_risk_gate,
+        try:
+            result = consume(
+                self._rpc.rpc(return_type=SuccessFail[Trade]).place_order_simple(
+                    contract=contract,
+                    action=action,
+                    equity_amount=None,
+                    quantity=close_qty,
+                    limit_price=None,
+                    market_order=True,
+                    stop_loss_percentage=0.0,
+                    debug=False,
+                    skip_risk_gate=skip_risk_gate,
+                )
             )
-        )
+        except Exception as ex:
+            # Not answered is not "failed": the request may be with the server,
+            # which places what it received whether or not this client is
+            # still listening. ONE attempt, and the caller is told what the
+            # transport said. (It left here as the exception: the first close
+            # of `close-all-positions` that was not answered ended the
+            # liquidation with every stop already cancelled - BUG-76.)
+            return SuccessFail.fail(
+                error=(f'UNKNOWN: close {action} {close_qty:g} {symbol}: {ex}; the order MAY have been '
+                       f'placed - check `mmr orders` before closing again'),
+                exception=ex)
         if strategy_closes:
             result.strategy_closes = strategy_closes
         if result.is_success():
