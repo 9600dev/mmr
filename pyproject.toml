@@ -1027,4 +1027,17 @@ pytest_add_cli_args_test_selection = [
     # one of its 620 renamed copies, the one with '' for None).
     "tests/test_executor_refused_opening_proposal.py",
     "tests/test_executor_recorded_proposal_identity.py",
+    # D55 (BUG-121, owner decision 67): who made a deferral decides how it is
+    # examined again - the oracle for AutoExecutor._defer_close's recorded
+    # origin and for the predicted branch of _deferral_still_holds (the table
+    # of origin x foreign order x reads, what counts as a read that says
+    # nothing, the stored rows of an earlier build, and the three guards that
+    # keep a request with nothing left to sell examined as it always was).
+    # NOT tests/test_executor_deferral_exits.py: it drives each exit with the
+    # gate as built and with the gate as it was and compares the two runs -
+    # some forty executor runs over the model broker and eight over the real
+    # trader, which every surviving mutant of the functions an exit passes
+    # through would pay again; what it shows about the gate's answers is
+    # asserted here, at the function.
+    "tests/test_executor_deferral_origin.py",
 ]
