@@ -111,6 +111,34 @@ def test_list_sleeve_targets_only_lists_dated_d08_files(tmp_path):              
     assert T.list_sleeve_targets('paper_s2p', str(tmp_path)) == [root / '2026-09-01.json']
 
 
+# BUG-398. The rebalancer's lookup and the nightly job read a file name with `date.fromisoformat`, which
+# since Python 3.11 also reads 20260915, 2026-W38-2 and 2026W382: such a file was their newest decision
+# and did not exist for this listing, whose caller (`track` / `rebuild`) is the check that stops a sleeve
+# when a file for another sleeve or strategy lies in its folder. It is refused here, with the file named.
+@pytest.mark.parametrize('stray', ['20260915.json', '2026-W38-2.json', '2026W382.json'])
+@pytest.mark.parametrize('beside', [['2026-09-01.json', '2026-09-01.benchmark.json'], ['2026-10-01.json'], []],
+                         ids=['the stray file is the newest', 'a newer decision exists', 'the stray file is alone'])
+def test_list_sleeve_targets_refuses_a_date_in_another_spelling_by_name(tmp_path, stray, beside):
+    root = tmp_path / 'paper_s2p'
+    root.mkdir()
+    for name in (*beside, stray, 'notes.json'):
+        (root / name).write_text('{}')
+    with pytest.raises(T.TargetsRefused) as exc:
+        T.list_sleeve_targets('paper_s2p', str(tmp_path))
+    assert str(exc.value) == (f'{root / stray}: a targets file is named YYYY-MM-DD.json and this name is a date in '
+                              f'another spelling (2026-09-15); rename or move it')
+
+
+@pytest.mark.parametrize('ignored', ['20260915.benchmark.json', '2026-W38-2.benchmark.json', 'notes.json',
+                                     'README.json', '2026-09-01.json.tmp', '20260915.txt', '0000-00-00.benchmark.json'])
+def test_list_sleeve_targets_still_ignores_a_name_that_is_not_a_date(tmp_path, ignored):
+    root = tmp_path / 'paper_s2p'
+    root.mkdir()
+    for name in ('2026-09-01.json', ignored):
+        (root / name).write_text('{}')
+    assert T.list_sleeve_targets('paper_s2p', str(tmp_path)) == [root / '2026-09-01.json']
+
+
 # ============================================================ research-DB fixture: compute_targets / freshness / loader
 
 def test_targets_diagnostics_and_provenance_fields(equity_family):                 # compute_targets_183,197,217,231,234,237; check_freshness_27,30

@@ -168,6 +168,34 @@ def test_latest_targets_path_picks_newest_as_of_and_ignores_other_files(tmp_path
         latest_targets_path('../etc', tmp_path)
 
 
+# BUG-398. Since Python 3.11 `date.fromisoformat` reads 20260915, 2026-W38-2 and 2026W382 as dates, so
+# a file with such a name was this reader's newest decision while the paper ledger's listing (only
+# YYYY-MM-DD.json) never saw it. Such a name is refused, with the file named - not ignored: ignoring it
+# would plan the folder's other files where `plan --sleeve` took (and, for another sleeve, refused) it.
+OTHER_SPELLINGS = ['20260915.json', '2026-W38-2.json', '2026W382.json']
+
+
+@pytest.mark.parametrize('stray', OTHER_SPELLINGS)
+@pytest.mark.parametrize('beside', [['2026-08-31'], ['2026-08-31', '2026-09-28'], []],
+                         ids=['the stray file is the newest', 'a newer decision exists', 'the stray file is alone'])
+def test_a_file_named_with_a_date_in_another_spelling_is_refused_by_name(tmp_path, stray, beside):
+    for day in beside:
+        write_targets(tmp_path, make_doc(as_of=day, prices_as_of=day), f'{day}.json', sleeve_dir=True)
+    path = write_targets(tmp_path, make_doc(as_of='2026-09-15', prices_as_of='2026-09-15'), stray, sleeve_dir=True)
+    with pytest.raises(TargetsError) as exc:
+        latest_targets_path('s2p', tmp_path)
+    assert str(exc.value) == (f'{path}: a targets file is named YYYY-MM-DD.json and this name is a date in '
+                              f'another spelling (2026-09-15); rename or move it')
+
+
+@pytest.mark.parametrize('ignored', ['2026-09-28.benchmark.json', '20260915.benchmark.json', 'notes.json',
+                                     'README.json', '2026-13-45.json', '2026-09-28.json.tmp', '20260915.txt'])
+def test_a_file_whose_name_is_not_a_date_stays_ignored(tmp_path, ignored):
+    newest = write_targets(tmp_path, make_doc(), '2026-09-28.json', sleeve_dir=True)
+    (tmp_path / 's2p' / ignored).write_text('{}')
+    assert latest_targets_path('s2p', tmp_path) == newest
+
+
 def test_default_targets_dir_honours_env(monkeypatch, tmp_path):
     from trader.rebalance.targets import default_targets_dir
     monkeypatch.setenv('MMR_TARGETS_DIR', str(tmp_path))

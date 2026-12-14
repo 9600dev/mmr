@@ -279,7 +279,16 @@ def default_targets_dir() -> Path:
 
 
 def latest_targets_path(sleeve: str, targets_dir: str | Path | None = None) -> Path | None:
-    """The newest ``<dir>/<sleeve>/<as_of>.json`` by ``as_of`` in the file name, or None."""
+    """The newest ``<dir>/<sleeve>/<as_of>.json`` by ``as_of`` in the file name, or None.
+
+    A decision file is named ``YYYY-MM-DD.json``. A ``.json`` whose name is not a date
+    (``notes.json``, a benchmark sidecar) is ignored. One whose name is a date in ANOTHER
+    spelling (``20260915.json``, ``2026-W38-2.json``: the ISO parser reads both) raises
+    ``TargetsError`` naming the file: the paper ledger's listing does not count such a
+    file, so it was the newest decision here while the ledger's check of every decision
+    file never saw it. Refused rather than ignored - ignoring it would plan the folder's
+    other files where the file itself was taken (and judged) before.
+    """
     if not _SLEEVE_RE.match(sleeve):
         raise TargetsError(f'sleeve {sleeve!r} must match {_SLEEVE_RE.pattern}')
     base = Path(targets_dir).expanduser() if targets_dir else default_targets_dir()
@@ -289,9 +298,13 @@ def latest_targets_path(sleeve: str, targets_dir: str | Path | None = None) -> P
     dated: list[tuple[dt.date, Path]] = []
     for candidate in folder.glob('*.json'):
         try:
-            dated.append((dt.date.fromisoformat(candidate.stem), candidate))
+            as_of = dt.date.fromisoformat(candidate.stem)
         except ValueError:
-            continue  # not an <as_of>.json file; ignore
+            continue  # not a date at all; ignore
+        if as_of.isoformat() != candidate.stem:
+            raise TargetsError(f'{candidate}: a targets file is named YYYY-MM-DD.json and this name is a date '
+                               f'in another spelling ({as_of.isoformat()}); rename or move it')
+        dated.append((as_of, candidate))
     if not dated:
         return None
     return max(dated)[1]
