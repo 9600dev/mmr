@@ -214,9 +214,42 @@ async def test_a_restored_stop_is_a_new_order_with_the_old_terms(tmp_path, statu
 @pytest.mark.asyncio
 async def test_a_restored_stop_never_takes_the_working_exits_past_the_position(tmp_path):
     """Another owner's stop (a strategy's, 40 shares) works beside the operator's (60). The
-    operator replaces theirs with a take-profit for 60, which fills 30 and is then cancelled
-    - the broker's answer reads as a rejection, so the stop is put back. 70 shares are left
-    and 40 of them are spoken for: the stop goes back for 30, not for the 60 it had."""
+    operator replaces theirs with a take-profit for 60; 30 shares are sold elsewhere while it
+    is on its way and the broker then refuses it, so the stop is put back. 70 shares are left
+    and 40 of them are spoken for: the stop goes back for 30, not for the 60 it had.
+
+    (Until 2026-12-15 the 30 shares were the take-profit's own: it filled 30 and was then
+    cancelled, and that read as a rejection. A fill is acceptance - the owner's answer of that
+    day - so such an order is not rejected and nothing is put back for it: the next test.)"""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        theirs = await _protect(stack, quantity=40, stop=7.5, owner=STRATEGY)
+        mine = await _protect(stack, quantity=60, stop=8.25)
+
+        def sold_elsewhere_then_refused(trade):
+            broker.hold(audit(), 70)
+            broker.reject()(trade)
+        broker.on_exchange(lambda sent: sent.order_type == 'LMT', sold_elsewhere_then_refused)
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 60, 'LMT', limit_price=12.5)
+
+        assert not result.is_success() and 're-placed' in result.error
+        assert broker.held(audit()) == 70
+        assert broker.status(theirs) == 'Submitted' and broker.status(mine) == 'Cancelled'
+        assert _reducing(stack) == [('STP', 'SELL', 40.0, 7.5), ('STP', 'SELL', 30.0, 8.25)]
+        assert broker.working_reduction(audit()) <= broker.held(audit())
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_that_traded_and_then_ended_is_not_rejected_and_nothing_is_put_back(tmp_path):
+    """The same book, and the take-profit for 60 fills 30 and is then cancelled. An order that
+    has traded is never called rejected (the owner's answer of 2026-12-15, "A fill is
+    acceptance"): the reply is a failure that says the order is not working and names the stop
+    it had displaced, and that stop is NOT put back - it was sized for the position before the
+    take-profit traded. (It used to read as a rejection, and the stop went back for 30.)"""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     broker = stack.broker
     try:
@@ -226,10 +259,14 @@ async def test_a_restored_stop_never_takes_the_working_exits_past_the_position(t
 
         result = await stack.api.place_standalone_order(audit(), 'SELL', 60, 'LMT', limit_price=12.5)
 
-        assert not result.is_success() and 're-placed' in result.error
+        assert not result.is_success()
+        assert 'is NOT working: 30 of it traded and it then ended (Cancelled' in result.error
+        assert 'REJECTED' not in result.error and 're-placed as' not in result.error
+        assert f'Working exit order(s) [{mine}] were CANCELLED to make room for this placement and were NOT ' \
+               're-placed' in result.error
         assert broker.held(audit()) == 70
         assert broker.status(theirs) == 'Submitted' and broker.status(mine) == 'Cancelled'
-        assert _reducing(stack) == [('STP', 'SELL', 40.0, 7.5), ('STP', 'SELL', 30.0, 8.25)]
+        assert _reducing(stack) == [('STP', 'SELL', 40.0, 7.5)]              # nothing was put back
         assert broker.working_reduction(audit()) <= broker.held(audit())
     finally:
         stack.close()

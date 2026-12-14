@@ -1,0 +1,269 @@
+"""A fill is acceptance - the owner's answer of 2026-12-15 (unit D52b, part 1).
+
+The question put to the owner: "A new order - say a `protect` stop replacing
+an older one - starts to fill before the broker has reported it as working.
+MMR reads that early fill as a rejection: it says 'IB REJECTED' about an
+order that traded, cancels the rest of it and puts the replaced stop back at
+full size - a sell stop for 100 over 70 held, or over a flat position, where
+it opens a short if triggered. Should a fill count as proof that the broker
+accepted the order?"
+
+The answer: "A fill is acceptance" - an order that has traded is never called
+rejected: nothing of it is cancelled and the replaced stop is not put back.
+
+How the early fill came to read as a rejection: ib_async logs an execution
+receipt under the status the order carries at that moment. An order that drew
+a notice (2109 on every stop MMR sends; the five of decision 48) carries the
+``ValidationError`` marker until its first status, so the receipt was logged
+as a marker entry with no code - "Fill 30@10" - and a marker entry that is no
+notice was a hard one, whatever it said.
+
+What holds now (``order_acceptance.classify``; "traded" is an execution
+receipt with shares above zero, or a fill the broker's status reports):
+
+1. A traded order that is not over is ACCEPTED - also under the marker, also
+   before its first status. (A cancel that is pending stays no verdict.)
+2. A traded order that is over is ENDED: never REJECTED, never ACCEPTED.
+3. `protect` answers ENDED with a failure that names the order and the exits
+   it had displaced; it cancels nothing and puts nothing back.
+
+The stack tests run the real RPC handlers, ``Trader``, the chokepoint,
+reduction coordination, the acceptance wait and the restore on a real
+ib_async ``IB`` with a scripted gateway, on the virtual clock of
+``tests/test_decision_48_differential.py`` (whose rows for a receipt that
+arrives first were revised with this change).
+"""
+import datetime as dt
+import math
+import sys
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from ib_async import Stock
+from ib_async.objects import Execution
+
+from ib_boundary_harness import real_ib
+from test_decision_48_differential import (A_POLL_OR_TWO, SAYS, TAKE_PROFIT, TRAILING_STOP, WAIT, _protect_again,
+                                           _sells, _WaitClock, _words)
+from trader.common.ib_compat import new_stop_order
+from trader.trading import order_acceptance as oa
+from trader.trading.order_acceptance import ACCEPTED, ENDED, REJECTED, UNCONFIRMED
+
+ACCOUNT = 'DU_REVIEW_FAKE'
+AAA = Stock('AAA', 'SMART', 'USD', conId=1)
+NOTICES = ('2109', '404', '481', '10233', '131', '10018', '399, the hold')
+
+
+def _placed(says=None):
+    """``(ib, gateway, trade)``: one protective stop for 100 placed through
+    the real ``IB.placeOrder``; the broker has said ``says`` about it (a name
+    in ``SAYS``; ``None``: not a word)."""
+    ib, gateway = real_ib()
+    trade = ib.placeOrder(AAA, new_stop_order('SELL', 100, 9.0, account=ACCOUNT, tif='GTC'))
+    if says is not None:
+        gateway.error(trade.order.orderId, *SAYS[says])
+    return ib, gateway, trade
+
+
+def _receipt(ib, gateway, trade, shares, total=None):
+    """The execution receipt for ``shares`` of ``trade``, as ib_async's own
+    decoder hands it to the wrapper - and no orderStatus."""
+    ib.wrapper.execDetails(-1, trade.contract, Execution(
+        execId=f'0000e.{trade.order.orderId}.{len(trade.fills) + 1:02d}',
+        time=dt.datetime(2026, 12, 8, 14, 31, tzinfo=dt.timezone.utc), acctNumber=trade.order.account,
+        exchange='SCRIPTED', side='SLD', shares=Decimal(str(shares)), price=Decimal('10'),
+        permId=trade.orderStatus.permId or trade.order.permId, clientId=gateway.client_id,
+        orderId=trade.order.orderId, cumQty=Decimal(str(total if total is not None else shares)),
+        avgPrice=Decimal('10'), orderRef=trade.order.orderRef))
+
+
+class TestAFillIsAcceptance:
+    @pytest.mark.parametrize('says', NOTICES)
+    @pytest.mark.parametrize('shares', [30, 100], ids=['30 of it', 'all of it'])
+    def test_a_receipt_under_the_marker_before_any_status_is_acceptance(self, says, shares):
+        # THE DEFECT. The receipt arrives before the order's first status: ib_async logs it under the marker
+        # the notice left. It read (REJECTED, 'ValidationError: Fill 30@10').
+        ib, gateway, trade = _placed(says)
+        assert oa.classify(trade) == (UNCONFIRMED, 'ValidationError')
+        _receipt(ib, gateway, trade, shares)
+        assert [(entry.status, entry.message, entry.errorCode) for entry in trade.log][-1] == (
+            'ValidationError', f'Fill {shares}@10', 0)                # how ib_async records it
+        assert trade.orderStatus.status == 'ValidationError' and trade.isActive()
+        assert oa.classify(trade) == (ACCEPTED, 'ValidationError')
+
+    def test_a_receipt_before_any_word_from_the_broker_is_acceptance(self):
+        # No notice and no status: the order is PendingSubmit when its receipt arrives. It had no verdict
+        # (the wait ran its whole length and the order was then kept); the receipt is the verdict.
+        ib, gateway, trade = _placed()
+        _receipt(ib, gateway, trade, 30)
+        assert trade.orderStatus.status == 'PendingSubmit'
+        assert oa.classify(trade) == (ACCEPTED, 'PendingSubmit')
+
+    def test_a_fill_the_status_reports_is_acceptance_without_its_receipt(self):
+        # The other order of IB's two messages, on a status that is not a working one: the fill is in the
+        # status report and the receipt has not arrived.
+        ib, gateway, trade = _placed('2109')
+        gateway.status(trade.order.orderId, 'ApiPending', filled=30)
+        assert trade.fills == [] and float(trade.orderStatus.filled) == 30.0
+        assert oa.classify(trade) == (ACCEPTED, 'ApiPending')
+
+    @pytest.mark.parametrize('dead', ['Cancelled', 'ApiCancelled', 'Inactive'])
+    @pytest.mark.parametrize('says', [None, '2109', '404'])
+    def test_a_traded_order_that_is_over_is_ended_never_rejected_and_never_accepted(self, says, dead):
+        # It protects nothing (not ACCEPTED: a naked remainder must not be reported protected) and the
+        # broker did not refuse it (not REJECTED: the stop it displaced was sized for the position before it
+        # traded). It read REJECTED.
+        ib, gateway, trade = _placed(says)
+        _receipt(ib, gateway, trade, 30)
+        gateway.status(trade.order.orderId, dead, filled=30)
+        assert trade.isDone()
+        verdict, detail = oa.classify(trade)
+        assert verdict == ENDED
+        assert detail.startswith(f'30 of it traded and it then ended ({dead}')
+
+    def test_an_order_that_is_over_with_a_fill_only_its_last_status_reports_is_ended(self):
+        ib, gateway, trade = _placed('2109')
+        gateway.status(trade.order.orderId, 'Cancelled', filled=30)          # as IB reports a cancelled order
+        assert trade.fills == []
+        assert oa.classify(trade)[0] == ENDED
+
+    def test_a_traded_order_whose_cancel_is_pending_has_no_verdict_yet(self):
+        # As before: a cancel that is requested and not confirmed is no verdict, traded or not. (Called
+        # ACCEPTED here, `protect` would answer success about an order that is on its way out.)
+        ib, gateway, trade = _placed('2109')
+        ib.cancelOrder(trade.order)
+        _receipt(ib, gateway, trade, 30)
+        assert trade.orderStatus.status == 'PendingCancel'
+        assert oa.classify(trade) == (UNCONFIRMED, 'PendingCancel')
+
+    def test_an_order_that_has_not_traded_reads_as_it_did(self):
+        # The rule is about a fill and nothing else.
+        ib, gateway, trade = _placed('2109')
+        assert oa.classify(trade) == (UNCONFIRMED, 'ValidationError')
+        ib, gateway, trade = _placed('434')                                  # a hard marker, never worked
+        assert oa.classify(trade)[0] == REJECTED
+        ib, gateway, trade = _placed('2109')
+        gateway.status(trade.order.orderId, 'Cancelled')                     # ended by the broker, nothing traded
+        assert oa.classify(trade) == (REJECTED, 'Cancelled')
+        ib, gateway, trade = _placed('2109')
+        gateway.status(trade.order.orderId, 'Inactive')
+        assert oa.classify(trade) == (REJECTED, 'Inactive')
+
+    def test_a_working_status_reads_as_it_did_whatever_has_traded(self):
+        ib, gateway, trade = _placed('2109')
+        gateway.status(trade.order.orderId, 'Submitted', filled=30)
+        _receipt(ib, gateway, trade, 30)
+        assert oa.classify(trade) == (ACCEPTED, 'Submitted')
+        gateway.status(trade.order.orderId, 'Filled', filled=100)
+        assert oa.classify(trade) == (ACCEPTED, 'Filled')
+
+
+def _trade(status='ValidationError', filled=None, shares=()):
+    """A hand-built order under the marker of a notice (2109), never working."""
+    log = [SimpleNamespace(status='PendingSubmit', message='', errorCode=0),
+           SimpleNamespace(status='ValidationError', message='Warning 2109, reqId 1: ignored', errorCode=2109)]
+    return SimpleNamespace(orderStatus=SimpleNamespace(status=status, filled=filled), log=log,
+                           fills=[SimpleNamespace(execution=SimpleNamespace(shares=each)) for each in shares])
+
+
+NO_FILL = [None, 0, 0.0, Decimal('0'), -1, Decimal('-30'), float('nan'), float('inf'), -float('inf'),
+           Decimal('NaN'), Decimal('Infinity'), sys.float_info.max, Decimal(str(sys.float_info.max)), True, '30',
+           b'30', [30], MagicMock()]
+
+
+class TestWhatCountsAsAFill:
+    @pytest.mark.parametrize('value', NO_FILL, ids=repr)
+    def test_a_number_that_cannot_be_believed_is_no_fill(self, value):
+        # None is ib_async 3's "not reported"; NaN, an infinity and IBKR's unset sentinel are what a corrupt
+        # report looks like; a bool, a string and a mock are not quantities. None of them is evidence that
+        # the order traded, so the verdict is the one the order had: no verdict under a notice ...
+        for trade in (_trade(filled=value), _trade(shares=[value])):
+            assert oa.traded_quantity(trade) == 0.0
+            assert oa.classify(trade) == (UNCONFIRMED, 'ValidationError')
+        # ... and a rejection when the broker has ended it.
+        assert oa.classify(_trade(status='Cancelled', filled=value))[0] == REJECTED
+
+    @pytest.mark.parametrize('value', [30, 30.0, Decimal('30'), 0.5, Decimal('0.0001'), 1e12])
+    def test_a_finite_quantity_above_zero_is_one(self, value):
+        assert oa.traded_quantity(_trade(filled=value)) == float(value)
+        assert oa.traded_quantity(_trade(shares=[value])) == float(value)
+        assert oa.classify(_trade(filled=value)) == (ACCEPTED, 'ValidationError')
+        assert oa.classify(_trade(shares=[value])) == (ACCEPTED, 'ValidationError')
+        assert oa.classify(_trade(status='Cancelled', shares=[value]))[0] == ENDED
+
+    def test_receipts_add_up_and_the_larger_of_the_two_reports_is_the_quantity(self):
+        assert oa.traded_quantity(_trade(shares=[10, Decimal('20')])) == 30.0
+        assert oa.traded_quantity(_trade(filled=50, shares=[10, 20])) == 50.0     # a receipt still on the way
+        assert oa.traded_quantity(_trade(filled=10, shares=[10, 20])) == 30.0     # a status not yet updated
+        assert oa.traded_quantity(_trade(shares=[float('nan'), 20])) == 20.0
+
+    def test_an_order_with_no_fills_or_status_at_all_has_not_traded(self):
+        assert oa.traded_quantity(SimpleNamespace()) == 0.0
+        assert oa.traded_quantity(SimpleNamespace(fills=None, orderStatus=None)) == 0.0
+        assert oa.traded_quantity(SimpleNamespace(fills=7)) == 0.0                # not a list of receipts
+        assert oa.traded_quantity(MagicMock()) == 0.0
+        assert not math.isnan(oa.traded_quantity(_trade(filled=float('nan'))))
+
+    def test_ever_worked_is_a_working_status_or_a_fill(self):
+        assert not oa.ever_worked(_trade())
+        assert oa.ever_worked(_trade(filled=30))
+        assert oa.ever_worked(_trade(shares=[30]))
+        worked = _trade()
+        worked.log.append(SimpleNamespace(status='PreSubmitted', message='', errorCode=0))
+        assert oa.ever_worked(worked)
+
+
+async def _again(tmp_path, says, **options):
+    with pytest.MonkeyPatch.context() as patch:
+        return await _protect_again(tmp_path, _WaitClock(patch), says, **options)
+
+
+class TestProtectOnTheRealStack:
+    """`protect` replaces a working stop for 100 with one new order for 100;
+    the broker says a notice about the new order and it then trades with its
+    receipt ahead of any status."""
+
+    @pytest.mark.parametrize('says', ['2109', '404'])
+    @pytest.mark.parametrize('shares', [30, 100], ids=['30 of it', 'all of it'])
+    @pytest.mark.asyncio
+    async def test_the_measured_case_nothing_is_cancelled_and_the_old_stop_is_not_put_back(
+            self, tmp_path, says, shares):
+        # Measured before the change, on this script: `protect` answered "IB REJECTED protective TRAIL SELL
+        # 100 AUDIT (order 101): ValidationError: Fill 30@10. Previous protective order(s) re-placed as
+        # [102].", having cancelled order 101 and sent STP SELL 100 - working over the 70 that were left
+        # (and, all 100 of a take-profit having traded, over a flat position).
+        seen = await _again(tmp_path, says, new=TRAILING_STOP if shares < 100 else TAKE_PROFIT, close_out=True,
+                            meanwhile=[(1.0, 'trades', shares, 'receipt first')])
+        assert seen.events[:2] == [f'{shares} of the new order trade', 'protect answered ok=True']
+        assert 1.0 <= seen.at('protect answered') < 1.0 + A_POLL_OR_TWO       # at the receipt
+        assert seen.protected.is_success() and _words(seen.protected) == ''
+        assert seen.protected.obj.order.orderId == 101
+        assert seen.when_answered == [(101, 'TRAIL' if shares < 100 else 'LMT', 100.0, 'ValidationError')]
+        assert not any(event.startswith('sent STP') for event in seen.events)  # nothing is put back
+        # and what is held afterwards is closed whole, as an exit
+        assert _sells(seen) == ([(70.0, 'an exit')] if shares < 100 else [])
+        assert seen.held == ([70.0] if shares < 100 else [])
+
+    @pytest.mark.parametrize('says', ['2109', '404', None], ids=['2109', '404', 'not a word'])
+    @pytest.mark.asyncio
+    async def test_traded_and_then_ended_inside_the_wait_is_a_failure_that_puts_nothing_back(self, tmp_path, says):
+        # The order's cancel is requested one second into the wait and is still pending when 30 of it trade
+        # (receipt first); the broker confirms the cancel, reporting the 30, half a second later. It read
+        # "IB REJECTED ... Cancelled: Fill 30@10 ... re-placed as [102]": STP SELL 100 over 70 held.
+        seen = await _again(tmp_path, says, close_out=True,
+                            meanwhile=[(1.0, 'cancel', 1.5), (2.0, 'trades', 30, 'receipt first')])
+        assert seen.events[:5] == ['the operator cancels the new order', 'cancel', '30 of the new order trade',
+                                   'the broker confirms the cancel', 'protect answered ok=False']
+        assert 2.5 <= seen.at('protect answered') < 2.5 + A_POLL_OR_TWO < WAIT
+        words = _words(seen.protected)
+        assert words.endswith(
+            'protective TRAIL SELL 100 AUDIT (order 101) is NOT working: 30 of it traded and it then ended '
+            '(Cancelled: Fill 30@10). Working exit order(s) [100] were CANCELLED to make room for this '
+            'placement and were NOT re-placed: check `mmr orders` and re-protect AUDIT if it is still held.')
+        assert 'REJECTED' not in words and 're-placed as' not in words
+        assert seen.when_answered == []                                       # no stop came back
+        assert not any(event.startswith('sent STP') for event in seen.events)
+        assert seen.events.count('cancel') == 1                               # the operator's, and no other
+        assert _sells(seen) == [(70.0, 'an exit')] and seen.held == [70.0]    # the close of what is held: whole

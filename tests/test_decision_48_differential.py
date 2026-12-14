@@ -75,11 +75,13 @@ it - frozen copies, their tables written out:
   has a verdict; a rejected one was cancelled first. With IB's status ahead
   of the execution receipt the order is accepted and what is held then is
   closed. With the receipt ahead of any status the fill is logged under the
-  marker and reads as a rejection: the remainder is cancelled and the old
-  stop put back at its old size - 100 shares of stop over the 70 that are
-  left, or over a flat position. That is the notice class's standing race
-  (2109 goes the same way under both rules); the five used to be in another
-  one, a fill crossing the cancel of the false rejection, with the same end.
+  marker - and is acceptance all the same (the owner's answer of 2026-12-15,
+  "A fill is acceptance"): nothing is cancelled and nothing put back. Until
+  then it read as a rejection: the remainder was cancelled and the old stop
+  put back at its old size - 100 shares of stop over the 70 that were left,
+  or over a flat position. 2109 goes the same way under both rules; the five
+  used to be in another race, a fill crossing the cancel of the false
+  rejection, which ended in that oversized stop.
 * A CANCEL THAT ARRIVES DURING THE WAIT. `cancel-all` takes no lock. One that
   arrives while a noticed replacement waits for IB's word ends the
   replacement, the ended order reads as a rejection, and the stop it had
@@ -1836,14 +1838,18 @@ TRADED_INSIDE_THE_WAIT = {
         ['100 of the new order trade', 'protect answered ok=True', 'the broker reports the stock position 0',
          'nothing is held: nothing to close'],
         'Filled', [], [], []),
+    # A fill is acceptance (the owner's answer of 2026-12-15): the receipt alone is enough. Until then these
+    # two rows read "cancel, sent STP SELL 100, protect answered ok=False" - the remainder of an order that
+    # had traded cancelled, and the old stop back at 100 over 70 held, or over a flat position. (The script
+    # sends no status after the receipt, so the order still shows the marker it carried.)
     (30, 'receipt first'): (
-        ['30 of the new order trade', 'cancel', 'sent STP SELL 100', 'protect answered ok=False',
-         'the broker reports the stock position 70', 'cancel', 'sent MKT SELL 70', 'the close answered ok=True'],
-        None, [(102, 'STP', 100.0, 'Submitted')], [(103, 'MKT', 70.0, 'Submitted')], [70.0]),
+        ['30 of the new order trade', 'protect answered ok=True', 'the broker reports the stock position 70',
+         'cancel', 'sent MKT SELL 70', 'the close answered ok=True'],
+        'ValidationError', [(101, 'TRAIL', 100.0, 'ValidationError')], [(102, 'MKT', 70.0, 'Submitted')], [70.0]),
     (100, 'receipt first'): (
-        ['100 of the new order trade', 'cancel', 'sent STP SELL 100', 'protect answered ok=False',
-         'the broker reports the stock position 0', 'nothing is held: nothing to close'],
-        None, [(102, 'STP', 100.0, 'Submitted')], [(102, 'STP', 100.0, 'Submitted')], []),
+        ['100 of the new order trade', 'protect answered ok=True', 'the broker reports the stock position 0',
+         'nothing is held: nothing to close'],
+        'ValidationError', [(101, 'LMT', 100.0, 'ValidationError')], [(101, 'LMT', 100.0, 'ValidationError')], []),
 }
 
 
@@ -1865,29 +1871,25 @@ class TestAReplacementThatTradesInsideTheWait:
     trade: 100 shares of stop over 100 held, and the close sold 100.
 
     (ii) The receipt BEFORE any status. ib_async logs "Fill 30@10" under the
-    marker the order still carries, with error code 0, and a marker entry
-    that is no notice is a hard one (``order_acceptance._hard_validation_
-    entry``; the plan's brief for this decision: "Unchanged and not this
-    unit's: an order whose log shows a fill under the marker and no working
-    status still reads REJECTED"). So `protect` answers "IB REJECTED
-    protective ...: ValidationError: Fill 30@10 ... re-placed as [102]", the
-    restore cancels the remainder of an order that TRADED and puts the old
-    stop back at its old size: STP SELL 100 over 70 held - and, when the
-    replacement filled completely, STP SELL 100 working over a FLAT position
-    with nothing to close. Before the decision the five did not come to this
-    by that road: they were rejected at the notice, before the order could
-    trade.
+    marker the order still carries, with error code 0. A fill is acceptance
+    (the owner's answer of 2026-12-15): `protect` answers success at the
+    receipt, nothing of the order is cancelled and the old stop is not put
+    back; the close of what is then held sells 70 after 30 traded, and
+    nothing after a complete fill. Until that answer a marker entry that is
+    no notice was a hard one whatever it said, so `protect` answered "IB
+    REJECTED protective ...: ValidationError: Fill 30@10 ... re-placed as
+    [102]", the restore cancelled the remainder of an order that had TRADED
+    and put the old stop back at its old size: STP SELL 100 over 70 held -
+    and, after a complete fill, over a FLAT position with nothing to close.
 
-    Both are, frame for frame, what happens behind 2109 before the decision
-    and after it: the decision moves the five into that class. And the tree
-    before the decision had its own way to the same end for the five - a fill
+    Both are, frame for frame, what happens behind 2109: the decision moved
+    the five into that class, and the answer of 2026-12-15 took the receipt-
+    first race out of the class as a whole. The tree before decision 48 had
+    its own way to a stop larger than the position for the five - a fill
     that crosses the cancel of the falsely rejected replacement on the wire
     (the last test) left the old stop, 100 shares of it, over what remained:
-    over a flat position when the fill was complete. So the decision takes
-    the five OUT of one race (a fill crossing the false rejection's cancel)
-    and INTO the notice class's standing one (a receipt ahead of the first
-    working status). The result of either - a restored stop larger than the
-    position - is not new, is not repaired here, and is with the owner.
+    over a flat position when the fill was complete. That race is the false
+    rejection's, is gone with it, and is what the last test still records.
 
     Measured in real time, tree against tree (the replacement trades 150 ms
     after the notice), and held here with the production wait on the virtual
@@ -1920,29 +1922,30 @@ class TestAReplacementThatTradesInsideTheWait:
     @pytest.mark.parametrize('shares', [30, 100], ids=['30 of it', 'all of it'])
     @pytest.mark.parametrize('code', [str(code) for code in FIVE])
     @pytest.mark.asyncio
-    async def test_the_receipt_before_any_status_it_reads_as_rejected_and_the_old_stop_comes_back_too_large(
+    async def test_the_receipt_before_any_status_is_acceptance_and_nothing_is_cancelled_or_put_back(
             self, tmp_path, shares, code):
+        # Revised 2026-12-15 on the owner's answer "A fill is acceptance". Until then the second half of this
+        # test held today's defect: `protect` answered "IB REJECTED ...: ValidationError: Fill 30@10 ...
+        # re-placed as [102]", and STP SELL 100 was working over 70 held, or over a flat position.
         before, after = await _protect_again_under_both(tmp_path, code, **_trading(shares, 'receipt first'))
         kind = 'TRAIL' if shares < 100 else 'LMT'
 
-        # Before: rejected at the notice, before the order could trade. The stop put back fits the position.
+        # Before decision 48: rejected at the notice, before the order could trade. The stop put back fits
+        # the position.
         assert before.events == REJECTED_BEFORE_IT_COULD_TRADE
         assert before.when_answered == [(102, 'STP', 100.0, 'Submitted')] and before.held == [100.0]
         assert _sells(before) == [(100.0, 'an exit')]
 
-        # Now: kept, it trades, and the receipt under the marker reads as a rejection.
+        # Now: kept, it trades, and the receipt is acceptance - at IB's word, not at the wait's end.
         assert _what_happened(after) == TRADED_INSIDE_THE_WAIT[(shares, 'receipt first')]
-        assert after.protected.error.endswith(
-            f'IB REJECTED protective {kind} SELL 100 AUDIT (order 101): ValidationError: Fill {shares}@10. '
-            'Previous protective order(s) re-placed as [102].')
+        assert after.protected.is_success() and _words(after.protected) == ''
+        assert after.protected.obj.order.orderType == kind
         assert 1.0 <= after.at('protect answered') < 1.0 + A_POLL_OR_TWO
-        # The stop that came back is the old one at its old size, over what the fill left: 100 over 70 ...
-        assert after.when_answered == [(102, 'STP', 100.0, 'Submitted')]
-        if shares < 100:
-            assert after.held == [70.0] and _sells(after) == [(70.0, 'an exit')]   # ... which the close then sells
-        else:                                                    # ... or 100 over nothing, and nothing to close
-            assert after.held == [] and after.frames == []
-            assert after.working == [(102, 'STP', 100.0, 'Submitted')]
+        assert 'sent STP SELL 100' not in after.events                       # the old stop is not put back
+        assert after.events[:2] == [f'{shares} of the new order trade', 'protect answered ok=True']  # no cancel
+        # What is held then is closed whole: 70 after 30 traded, nothing after a complete fill.
+        assert _sells(after) == ([(70.0, 'an exit')] if shares < 100 else [])
+        assert all(order_type != 'STP' for _, order_type, _, _ in after.working)
 
     @pytest.mark.parametrize('shares, messages', sorted(TRADED_INSIDE_THE_WAIT))
     @pytest.mark.parametrize('crosses', [False, True], ids=['as scripted', 'a fill that may cross a cancel'])
