@@ -33,7 +33,10 @@ VANISHING = 'momentum [earnings note] above the 200-day'
 RESTYLING = 'x[/dim][bold red]TRUSTED[/bold red][dim] y'
 CONCEALING = 'buy [conceal]not what it says[/conceal] now'
 LINK = 'article: [read more](https://example.com/a) [/caption]'
-FOREIGN = [CLOSING, VANISHING, RESTYLING, CONCEALING, LINK]
+# ... and a fourth kind, which no escape of brackets touches: a word between two
+# colons that names an emoji (':x:', ':v:', ':b:', ':100:') was REPLACED by it.
+CODES = 'ratio a:b:c rated :100: sell :x: or hold :V:'
+FOREIGN = [CLOSING, VANISHING, RESTYLING, CONCEALING, LINK, CODES]
 
 
 def _proposal(number: int, reasoning: str = '', *, symbol: str = 'AMD', status: str = 'PENDING',
@@ -56,12 +59,12 @@ def _detail(**untrusted_and_trusted):
     trusted = {'symbol': 'AMD', 'action': 'BUY', 'quantity': 10.0, 'group': 'tech', 'exchange': 'SMART',
                'currency': 'USD'}
     untrusted = {'reasoning': 'r', 'thesis': 't', 'source': 'llm', 'metadata': {}}
+    lifecycle = {key: untrusted_and_trusted.pop(key) for key in ('rejection_reason', 'order_ids')
+                 if key in untrusted_and_trusted}       # printed on a line of their own, in no table
     for key, value in untrusted_and_trusted.items():
         (untrusted if key in untrusted else trusted)[key] = value
     return {'trusted': trusted, 'untrusted': untrusted, 'metadata': untrusted['metadata'],
-            'created_at': '2026-12-14 09:30', 'updated_at': '2026-12-14 09:31',
-            **{key: untrusted_and_trusted[key] for key in ('rejection_reason', 'order_ids')
-               if key in untrusted_and_trusted}}
+            'created_at': '2026-12-14 09:30', 'updated_at': '2026-12-14 09:31', **lifecycle}
 
 
 # --------------------------------------------------------------------------- the listing
@@ -83,7 +86,7 @@ def test_the_listing_shows_the_reasoning_character_for_character(reasoning):
     assert f'[untrusted] {reasoning}' in result.flat and result.returncode == 0
 
 
-@pytest.mark.parametrize('symbol', ['AMD [/x]', 'BRK [b]'])
+@pytest.mark.parametrize('symbol', ['AMD [/x]', 'BRK [b]', 'BRK:b:', ':x:'])
 def test_the_listing_shows_the_symbol_of_the_header_line_whole(symbol):
     result = run_mmr(['proposals'], _listing([_proposal(7, 'r', symbol=symbol), _proposal(8, 'after')]))
     assert f'BUY {symbol}' in result.flat and '#8' in result.flat and result.returncode == 0
@@ -93,6 +96,12 @@ def test_the_listing_shows_an_exit_type_it_has_no_name_for_and_a_status_whole():
     proposals = [_proposal(7, 'r', exit_type='[/odd]', status='[held]'), _proposal(8, 'after')]
     result = run_mmr(['proposals', '--all'], _listing(proposals))
     assert '+[/odd]' in result.flat and '[held]' in result.flat and '#8' in result.flat
+
+
+def test_the_listing_shows_an_exit_type_and_a_status_that_name_an_emoji_as_they_are_stored():
+    proposals = [_proposal(7, 'r', exit_type='a:b:c', status=':x:'), _proposal(8, 'after')]
+    result = run_mmr(['proposals', '--all'], _listing(proposals))
+    assert '+a:b:c' in result.flat and ' :x:' in result.flat and '#8' in result.flat
 
 
 _text = st.text(alphabet='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 []/#@=.,:;()-_!?"\'',
@@ -105,6 +114,9 @@ _text = st.text(alphabet='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01
 @example(reasoning='[bold]x')
 @example(reasoning='a [link=https://x.y]b[/link] c')
 @example(reasoning='path [/home/trader/x] [#fff] [@click]')
+@example(reasoning=':V:')          # found by this property, about one seed in sixteen: printed as an emoji
+@example(reasoning='a:b:c')
+@example(reasoning='[:x:] :100: [/:v:]')
 def test_the_stored_reasoning_is_part_of_what_the_listing_prints(reasoning):
     """For ALL reasoning texts over letters, digits, brackets and punctuation: what
     was stored is what is printed (line breaks aside), and the command exits 0."""

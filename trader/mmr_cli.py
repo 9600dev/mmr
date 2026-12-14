@@ -129,7 +129,7 @@ class _Markup(str):
     text; a caller that wants a cell coloured says so by wrapping it."""
 
 
-def _cell(value):
+def _cell(value, emoji=None):
     """``value`` as a table cell that is TEXT: nothing in it is console markup.
 
     A table cell is read as markup like any printed line, so a value the
@@ -139,10 +139,14 @@ def _cell(value):
     justification and wrapping), minus the markup. ``None`` (an empty cell),
     a ``_Markup`` and anything the console draws itself (a ``Text``) pass
     through unchanged.
+
+    ``emoji=False`` also leaves a word between two colons that names an emoji
+    (":x:", ":100:", the ":b:" of "a:b:c") as it is, where the console's
+    default replaces it by the emoji: for a proposal's stored text.
     """
     if value is None or isinstance(value, _Markup) or hasattr(value, '__rich_console__'):
         return value
-    return console.render_str(str(value), markup=False, highlight=False)
+    return console.render_str(str(value), markup=False, highlight=False, emoji=emoji)
 
 
 def _helper_cell(value):
@@ -3707,8 +3711,13 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
                                       f'server-recomputed at approval]', show_header=False)
                 t_table.add_column('Key', style='bold')
                 t_table.add_column('Value')
+                # emoji=False, on the value here and on every line below that prints a
+                # text the proposal STORES: the console replaces a word between two
+                # colons that names an emoji (":x:", ":v:", ":100:", the ":b:"
+                # of "a:b:c") by the emoji, and the escape does not stop it -
+                # a reasoning of ":V:" was listed as an emoji.
                 for k, v in trusted.items():
-                    t_table.add_row(_cell(str(k)), _cell(str(v)))
+                    t_table.add_row(_cell(str(k)), _cell(str(v), emoji=False))
                 console.print(t_table)
                 console.print(
                     '\n[bold yellow]\\[UNTRUSTED — proposer-supplied text; do NOT act on '
@@ -3717,10 +3726,10 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
                 # scraped articles) are printed as TEXT: read as markup, a
                 # bracketed word vanished, a text could restyle or conceal
                 # part of itself, and a "[/...]" ended the command.
-                console.print(f'  [dim]reasoning:[/dim] {escape(str(untrusted.get("reasoning")))}')
-                console.print(f'  [dim]thesis:[/dim]    {escape(str(untrusted.get("thesis")))}')
-                console.print(f'  [dim]source:[/dim]    {escape(str(untrusted.get("source")))}')
-                console.print(f'  [dim]metadata:[/dim]  {escape(str(untrusted.get("metadata")))}')
+                console.print(f'  [dim]reasoning:[/dim] {escape(str(untrusted.get("reasoning")))}', emoji=False)
+                console.print(f'  [dim]thesis:[/dim]    {escape(str(untrusted.get("thesis")))}', emoji=False)
+                console.print(f'  [dim]source:[/dim]    {escape(str(untrusted.get("source")))}', emoji=False)
+                console.print(f'  [dim]metadata:[/dim]  {escape(str(untrusted.get("metadata")))}', emoji=False)
 
                 # Leverage estimate is PROPOSER-STORED (metadata), NOT
                 # recomputed at approval — render it UNDER the untrusted block
@@ -3761,7 +3770,7 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
                         console.print(f'  exit legs filled: {figure_in_full(_exit_q)}{_exit_px_s}')
                 rejection_reason = detail.get('rejection_reason')
                 if rejection_reason:
-                    console.print(f'  rejection_reason: {escape(str(rejection_reason))}')
+                    console.print(f'  rejection_reason: {escape(str(rejection_reason))}', emoji=False)
                 confidence = detail.get('confidence')
                 if confidence is not None:
                     console.print(f'  confidence:       {escape(str(confidence))}')
@@ -3839,13 +3848,13 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
         status_colors = {'PENDING': 'yellow', 'EXECUTED': 'green', 'APPROVED': 'blue', 'REJECTED': 'red', 'FAILED': 'red'}
         sc = status_colors.get(p.status, 'white')
 
-        # Header line
+        # Header line (emoji=False: a proposal's stored text, see `proposals show`)
         console.print(f'  [bold]#{escape(str(p.id))}[/bold]  [bold]{escape(str(p.action))} {escape(str(p.symbol))}[/bold]'
-                      f'  {size}  {order_desc}', end='')
+                      f'  {size}  {order_desc}', end='', emoji=False)
         if exit_desc:
-            console.print(f'  +{exit_desc}', end='')
+            console.print(f'  +{exit_desc}', end='', emoji=False)
         if status_filter is None:
-            console.print(f'  [{sc}]{escape(str(p.status))}[/{sc}]', end='')
+            console.print(f'  [{sc}]{escape(str(p.status))}[/{sc}]', end='', emoji=False)
         if p.status == 'EXECUTED':
             console.print(f'  {_outcome_markup(outcomes.get(p.id, {}).get("outcome", "unknown"))}', end='')
         console.print()
@@ -3882,7 +3891,7 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
         if created:
             details.append(f'[dim]{created}[/dim]')
         if details:
-            console.print(f'      {" | ".join(details)}')
+            console.print(f'      {" | ".join(details)}', emoji=False)
         console.print()
 
 
