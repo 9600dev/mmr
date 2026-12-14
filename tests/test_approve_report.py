@@ -132,10 +132,9 @@ def test_whatever_a_failure_says_it_is_printed_whole_and_never_as_an_execution(t
     assert 'approved and executed' not in result.flat and result.returncode == 1
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'WP-29 finding (no BUG id): print_status puts the message inside Rich markup - a bracketed lowercase '
-    'word in an error text is silently dropped from what is printed, and a "[/...]" in it (a path in '
-    'brackets) raises MarkupError out of main(), so the error is replaced by a traceback'))
+# BUG-130 (found here as a WP-29 finding): print_status put the message inside console markup - a
+# bracketed lower-case word in an error text was silently dropped from what was printed, and a "[/...]" in
+# it (a path in brackets) raised MarkupError out of main(), so the error was replaced by a traceback.
 @pytest.mark.parametrize('error', [
     'refused: [reduce-only] order would open exposure',
     'UNKNOWN: proposal #3: could not read [/home/trader/.local/share/mmr/data/mmr.duckdb]',
@@ -219,6 +218,89 @@ def test_today_approve_all_goes_on_to_the_next_proposal_after_an_unknown():
     result = run_mmr(['approve', '--all'], sdk)
     assert [call.args for call in sdk.made('approve')] == [(3,), (4,), (5,)]
     assert 'Approve #3 failed: UNKNOWN: proposal #3' in result.flat and result.returncode == 1
+
+
+# BUG-130, the other half. Until a report's words were printed as text, `approve --all` ENDED at a
+# report the console could not print - a "[/...]" in it raised out of the loop - and the proposals after
+# it were never approved. Printing the words is a report; going on past that proposal would place orders
+# the command has never placed, which is not this repair's to decide. So the loop still ends there, and
+# now says which proposals it left. Where it always went on - under --json, and after words the console
+# merely cut - it goes on.
+_A_CLOSING_TAG = 'UNKNOWN: proposal #3: could not read [/home/trader/.local/share/mmr/data/mmr.duckdb]'
+_A_STYLE = 'DEFERRED: SELL 300 not placed: all 300 held are reserved by working reductions [owned elsewhere]'
+
+
+def _three_pending(first):
+    answers = {3: first, 4: SuccessFail.success(obj=[11]), 5: SuccessFail.success(obj=[12])}
+    return _approving(lambda proposal_id, approver_key=None: answers[proposal_id], pending=[3, 4, 5])
+
+
+def test_approve_all_still_ends_at_a_report_the_console_could_not_print_and_says_what_it_left():
+    sdk = _three_pending(SuccessFail.fail(error=_A_CLOSING_TAG))
+    result = run_mmr(['approve', '--all'], sdk)
+    assert [call.args for call in sdk.made('approve')] == [(3,)]              # as before the words were printed
+    assert f'Approve #3 failed: {_A_CLOSING_TAG}' in result.flat              # ... which they now are, whole
+    assert 'approve --all stopped after proposal #3' in result.flat
+    assert 'Not attempted: #4, #5' in result.flat
+    assert 'Traceback' not in result.stdout + result.stderr and result.returncode == 1
+
+
+def test_approve_all_ends_there_as_well_when_it_is_an_execution_whose_report_could_not_be_printed():
+    """The order of #3 was placed and its report - the exit it replaced, in the
+    server's words - raised: #4 and #5 were not approved then and are not now."""
+    executed = SuccessFail.success(obj=[1082])
+    executed.warnings = ['cancelled working STP SELL 300 (order 57) [/stop 57]']
+    sdk = _three_pending(executed)
+    result = run_mmr(['approve', '--all'], sdk)
+    assert [call.args for call in sdk.made('approve')] == [(3,)]
+    assert ('Proposal #3 approved and executed. Order IDs: [1082]. Replaced: cancelled working STP SELL 300 '
+            '(order 57) [/stop 57]') in result.flat
+    assert 'Not attempted: #4, #5' in result.flat and result.returncode == 1
+
+
+def test_under_json_approve_all_goes_on_past_those_words_as_it_always_did():
+    """--json never printed through the console: every proposal is approved and
+    each document carries its words as they are - no escape characters in them."""
+    sdk = _three_pending(SuccessFail.fail(error=_A_CLOSING_TAG))
+    result = run_mmr(['--json', 'approve', '--all'], sdk)
+    assert [call.args for call in sdk.made('approve')] == [(3,), (4,), (5,)]
+    documents = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
+    assert documents[0] == {'success': False, 'message': f'Approve #3 failed: {_A_CLOSING_TAG}'}
+    assert [document['success'] for document in documents] == [False, True, True]
+    assert 'stopped' not in result.stdout and result.returncode == 1
+
+
+def test_approve_all_goes_on_after_words_the_console_only_used_to_cut():
+    """A bracketed lower-case phrase raised nothing: the loop went on, and goes on.
+    What changed is that the phrase is printed."""
+    sdk = _three_pending(SuccessFail.fail(error=_A_STYLE))
+    result = run_mmr(['approve', '--all'], sdk)
+    assert [call.args for call in sdk.made('approve')] == [(3,), (4,), (5,)]
+    assert f'Approve #3 failed: {_A_STYLE}' in result.flat and 'stopped' not in result.flat
+    assert 'Proposal #5 approved and executed. Order IDs: [12]' in result.flat and result.returncode == 1
+
+
+def test_approve_all_has_nothing_to_say_about_proposals_it_left_when_the_last_one_ends_it():
+    answers = {3: SuccessFail.success(obj=[11]), 4: SuccessFail.fail(error=_A_CLOSING_TAG)}
+    sdk = _approving(lambda proposal_id, approver_key=None: answers[proposal_id], pending=[3, 4])
+    result = run_mmr(['approve', '--all'], sdk)
+    assert [call.args for call in sdk.made('approve')] == [(3,), (4,)]
+    assert f'Approve #4 failed: {_A_CLOSING_TAG}' in result.flat
+    assert 'stopped' not in result.flat and 'Not attempted' not in result.flat and result.returncode == 1
+
+
+_ANY_WORDS = st.text(alphabet=st.characters(min_codepoint=32, max_codepoint=126, exclude_characters=':'),
+                     min_size=1, max_size=60).map(lambda words: ' '.join(words.split())).filter(bool)
+
+
+@settings(max_examples=150, deadline=None)
+@given(words=_ANY_WORDS)
+def test_whatever_is_in_a_failure_text_brackets_and_backslashes_included_it_is_printed_as_it_is(words):
+    """For ALL one-line texts (no ':', which the console reads as the start of a
+    pictogram's name - NEW-WP-28-1, another finding): what the SDK said is what
+    is printed, character for character, and the command fails."""
+    result = run_mmr(['approve', '3'], _approving(lambda proposal_id, approver_key=None: SuccessFail.fail(error=words)))
+    assert f'Approve #3 failed: {words}' in result.flat and result.returncode == 1
 
 
 # --------------------------------------------------------------------------- the helper

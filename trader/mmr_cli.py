@@ -419,17 +419,30 @@ def _print_words(message, style: str) -> None:
     console.print(text)
 
 
+def _markup_could_not_print(message, style: str) -> bool:
+    """Whether ``[style]message[/style]`` - how a status line was printed before
+    its words were printed as text - raised MarkupError instead of printing."""
+    from rich.errors import MarkupError
+    from rich.markup import render
+    try:
+        render(f'[{style}]{message}[/{style}]')
+    except MarkupError:
+        return True
+    return False
+
+
 def print_status(message, success=True):
-    """Print a status message (or JSON if _json_mode)."""
+    """Print a status message (or JSON if _json_mode).
+
+    ``message`` is text, not markup (see ``_print_words``): it is mostly the
+    server's, the broker's or an exception's words.
+    """
     if not success:
         _set_exit_code(1)
     if _json_mode:
         print(_json_dumps({"success": success, "message": message}))
         return
-    if success:
-        console.print(f'[green]{message}[/green]')
-    else:
-        console.print(f'[red]{message}[/red]')
+    _print_words(message, 'green' if success else 'red')
 
 
 # ------------------------------------------------------------------
@@ -3637,8 +3650,22 @@ def _handle_approve(mmr: MMR, args: argparse.Namespace):
             print_status('No pending proposals to approve')
             return
         console.print(f'Approving {len(pending)} pending proposal(s)...\n')
-        for p in pending:
-            _approve_one(mmr, p.id, approver_key=approver_key)
+        for index, p in enumerate(pending):
+            ended_here = _approve_one(mmr, p.id, approver_key=approver_key)
+            # A report whose words the console used to read as a closing tag
+            # ("[/...]": a path in brackets) raised out of this loop, so the
+            # proposals after it were never approved. The words are printed
+            # now; that the loop goes no further is kept as it was - going on
+            # places orders this command has never placed - and is said.
+            not_attempted = [later.id for later in pending[index + 1:]]
+            if ended_here and not_attempted:
+                print_status(
+                    f'approve --all stopped after proposal #{p.id}: its report holds text in square brackets '
+                    f'at which this command has always ended. Not attempted: '
+                    f'{", ".join(f"#{later}" for later in not_attempted)} - approve them one at a time '
+                    f'(`mmr approve <id>`) once #{p.id} is understood.', success=False)
+            if ended_here:
+                return
         return
 
     if args.proposal_id is None:
@@ -3648,7 +3675,11 @@ def _handle_approve(mmr: MMR, args: argparse.Namespace):
     _approve_one(mmr, args.proposal_id, approver_key=approver_key)
 
 
-def _approve_one(mmr: MMR, proposal_id: int, approver_key: Optional[str] = None):
+def _approve_one(mmr: MMR, proposal_id: int, approver_key: Optional[str] = None) -> bool:
+    """Approve one proposal and report it. True when the report is one the
+    console could not print while it read a report's words as markup - where
+    `approve --all` has always ended (see ``_handle_approve``); never under
+    --json, which never printed through the console."""
     result = mmr.approve(proposal_id, approver_key=approver_key)
     # Working exits the placement CANCELLED to stay within the position: an
     # approved close beside a protective stop replaces the stop. `close`,
@@ -3663,15 +3694,18 @@ def _approve_one(mmr: MMR, proposal_id: int, approver_key: Optional[str] = None)
             return message
         return f"{message}{'' if message.endswith('.') else '.'} Replaced: {'; '.join(replaced)}"
 
-    if result.is_success():
+    succeeded = result.is_success()
+    if succeeded:
         order_ids = result.obj if result.obj else []
-        print_status(said(f'Proposal #{proposal_id} approved and executed. Order IDs: {order_ids}'))
+        message = said(f'Proposal #{proposal_id} approved and executed. Order IDs: {order_ids}')
     else:
         error = str(result.error or result.exception or 'Unknown error')
         if 'leverage' in error.lower() or 'margin' in error.lower() or 'risk gate' in error.lower():
-            print_status(said(f'Proposal #{proposal_id} rejected by risk gate: {error}'), success=False)
+            message = said(f'Proposal #{proposal_id} rejected by risk gate: {error}')
         else:
-            print_status(said(f'Approve #{proposal_id} failed: {error}'), success=False)
+            message = said(f'Approve #{proposal_id} failed: {error}')
+    print_status(message, success=succeeded)
+    return not _json_mode and _markup_could_not_print(message, 'green' if succeeded else 'red')
 
 
 def _handle_reject(mmr: MMR, args: argparse.Namespace):

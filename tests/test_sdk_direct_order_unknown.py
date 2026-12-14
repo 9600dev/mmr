@@ -451,7 +451,6 @@ IN_BRACKETS = {
 }
 
 
-@NEW_WP_29_1
 @pytest.mark.parametrize('words', IN_BRACKETS.values(), ids=list(IN_BRACKETS))
 def test_a_refused_close_tells_its_caller_why_whatever_is_in_brackets_in_the_reason(words):
     rpc = AccountRpc(BOOK, place_order_simple=lambda **order: SuccessFail.fail(error=words))
@@ -469,7 +468,6 @@ def test_a_refused_buy_tells_its_caller_why_whatever_is_in_brackets_in_the_reaso
     assert result.returncode == 1 and words in result.flat
 
 
-@NEW_WP_29_1
 @pytest.mark.parametrize('words', IN_BRACKETS.values(), ids=list(IN_BRACKETS))
 def test_an_unanswered_close_tells_its_caller_what_the_client_said_whatever_is_in_brackets_in_it(words):
     """The words arrive in an exception here - a failure on the far side whose message
