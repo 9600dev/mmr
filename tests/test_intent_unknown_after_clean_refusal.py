@@ -285,6 +285,7 @@ def test_an_open_at_the_broker_that_the_traders_view_no_longer_lists_is_not_sent
     truth = snapshot(intent_id=intent['payload'].get('broker_intent_id') or intent['intent_id'])
     _need(len(truth['orders']) == 1, f'the trader lists {len(truth["orders"])} orders for the intent')
     assert truth['retry_safe'] is False, 'the trader calls a claim that reserved a broker order retry-safe'
+    assert truth['never_sent'] is False, 'the trader states "never sent" of a claim that reserved a broker order'
 
     manager = ctx.manager if executor == 'the executor that sent it' else _a_restarted_executor(ctx)
     try:

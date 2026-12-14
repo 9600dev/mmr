@@ -42,6 +42,7 @@ from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
 from trader.trading import resize_plan as resize_rule
 from trader.trading.risk_gate import RiskGate, RiskGateResult, RiskInputs, RiskLimits
+from trader.trading.submission_outcome import claim_never_sent
 from trader.listeners.ibreactive import IBAIORx, IBAIORxError, single_flight
 from trader.messaging.clientserver import MessageBusServer, MultithreadedTopicPubSub, RPCClient, RPCServer
 from trader.objects import Action, ContractOrderPair, ExecutorCondition
@@ -4477,6 +4478,11 @@ class Trader():
         """
         ids = list(order_ids or [])
         prior = None
+        # The claim rows this process can read for the intent, for `never_sent`
+        # (owner decision 18): the in-memory one and the durable one, and
+        # whether the durable journal answered at all.
+        memory_row = durable_row = None
+        durable_read = False
         if intent_id:
             # A split parent may have made its first leg visible while it is
             # still preparing a second. Wait for that account-order operation
@@ -4484,14 +4490,22 @@ class Trader():
             # below runs after releasing this barrier.
             async with self.serialized_orders():
                 emergency = getattr(self, '_emergency_order_journal', None)
-                prior = emergency.get(intent_id) if emergency is not None else None
-                if prior is None:
-                    try:
-                        journal = await asyncio.to_thread(self.server_order_journal)
-                        prior = await asyncio.to_thread(journal.get, intent_id)
-                        self._journal_recovered()
-                    except Exception as ex:
-                        self._journal_degraded = str(ex)
+                memory_row = emergency.get(intent_id) if emergency is not None else None
+                # The durable row is read beside an in-memory one as well: an
+                # exit whose reservation went to memory leaves a durable claim
+                # that may hold an earlier leg's order, and "never sent" is
+                # said of no claim whose durable row was not read. The row
+                # that ANSWERS for the intent (`prior`: account, order ids,
+                # retry_safe, intent_outcome) is the one it always was - the
+                # in-memory row when there is one, else the durable one.
+                try:
+                    journal = await asyncio.to_thread(self.server_order_journal)
+                    durable_row = await asyncio.to_thread(journal.get, intent_id)
+                    durable_read = True
+                    self._journal_recovered()
+                except Exception as ex:
+                    self._journal_degraded = str(ex)
+                prior = memory_row if memory_row is not None else durable_row
             if prior:
                 if prior['account'] != self.ib_account:
                     raise ValueError('execution intent belongs to a different broker account')
@@ -4631,6 +4645,40 @@ class Trader():
         released = await self._operator_released_identities(orders)
         for row in orders:
             row['operatorReleased'] = bool(self._journal_only(row) and row.get('identity') in released)
+        # "This claim ended with no reserved order", stated in a field of its
+        # own (owner decision 18; BUG-85). `retry_safe` below says it for a
+        # RETRYABLE claim only and keeps that meaning; a claim that ended
+        # REJECTED with nothing reserved - a clean refusal whose reply was
+        # lost - was proof in this journal that no caller could read. Formed
+        # here, beside `retry_safe` and from the same rows: no claim at all, a
+        # claim still CLAIMED or SUBMITTING, a reserved order on either row
+        # and a durable journal that could not be read all give False.
+        never_sent, intent_claim = False, None
+        try:
+            claim_rows = [row for row in (durable_row, memory_row) if row is not None]
+            never_sent = claim_never_sent(
+                durable_read,
+                None if durable_row is None else (str(durable_row['status']), len(durable_row['orders'])),
+                None if memory_row is None else (str(memory_row['status']), len(memory_row['orders'])))
+            if prior and durable_read:
+                # The claim as the journal proves it: the status of the row
+                # that answers, and how many distinct broker orders the rows
+                # list between them. None when there is no claim, and when
+                # the durable journal did not answer - what it holds for the
+                # intent is then not known, and half a claim is not stated.
+                # So `never_sent` is exactly "a claim is stated, it ended
+                # REJECTED or RETRYABLE, and it lists no order".
+                intent_claim = {'status': prior['status'],
+                                'reserved_orders': len({(leg.get('clientId'), leg.get('orderId'))
+                                                        for row in claim_rows for leg in row['orders']})}
+        except Exception as ex:
+            # The statement is an addition to the snapshot. A row whose orders
+            # cannot be counted leaves it unmade (False, the unproven answer);
+            # it never leaves the snapshot - which a close's resume reads -
+            # unanswered where it answered before.
+            never_sent, intent_claim = False, None
+            logging.warning('the claim of intent %s could not be read for never_sent; not stated: %s',
+                            intent_id, _named(ex))
         return {'complete': complete, 'positions_complete': positions_complete,
                 'account': self.ib_account, 'account_confirmed': account_confirmed,
                 'client_id': getattr(self, 'trading_runtime_ib_client_id', None),
@@ -4648,6 +4696,7 @@ class Trader():
                 'observed_at': dt.datetime.now(dt.timezone.utc).isoformat(),
                 'orders': orders,
                 'retry_safe': bool(prior and prior['status'] == 'RETRYABLE' and not prior['orders']),
+                'never_sent': never_sent, 'intent_claim': intent_claim,
                 'intent_outcome': prior.get('outcome') if prior else None,
                 'journal_healthy': journal_healthy, 'execution_receipts_available': receipts_available,
                 # Floats: this dict crosses RPC to the executor, and ib_async 3

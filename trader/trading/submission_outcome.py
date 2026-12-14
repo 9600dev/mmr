@@ -388,3 +388,84 @@ def never_submitted_verdict(
     if retry_safe and not order_observed:
         return RETRYABLE
     return UNPROVEN
+
+
+# -- did this claim end with no reserved order? ------------------------------
+
+# The statuses a claim row in the trader's order journal can read. CLAIMED and
+# SUBMITTING are written by the journal itself (claim, reserve); the others by
+# the placement that finishes the claim.
+CLAIM_STATUSES = ('CLAIMED', 'SUBMITTING', 'SUBMITTED', 'PARTIAL', 'UNKNOWN', 'REJECTED', 'RETRYABLE')
+# The two a placement writes when it ended and no order of it is out.
+CLAIM_ENDED_UNSENT = ('REJECTED', 'RETRYABLE')
+
+
+# The clauses nearest the function are checked first: the harm - "never sent"
+# said without the proof - sits at the bottom, the other direction above it.
+@deal.safe
+@deal.ensure(
+    lambda _: bool(_.result
+                   or _.durable_read is not True
+                   or (_.durable is None and _.memory is None)
+                   or (_.durable is not None and _.durable[1] != 0)
+                   or (_.memory is not None and _.memory[1] != 0)
+                   or (_.memory if _.memory is not None else _.durable)[0] not in ('REJECTED', 'RETRYABLE')),
+    message='a claim that ended REJECTED or RETRYABLE with no reserved order, read beside a durable journal '
+            'that answered, is always stated as never sent')
+@deal.ensure(
+    lambda _: not _.result or not (_.durable is None and _.memory is None),
+    message='no claim at all is never the statement: the request may not have arrived yet')
+@deal.ensure(
+    lambda _: not _.result or (_.memory if _.memory is not None else _.durable)[0] in ('REJECTED', 'RETRYABLE'),
+    message='"never sent" is said only of a claim whose answering row ended REJECTED or RETRYABLE')
+@deal.ensure(
+    lambda _: not _.result or not ((_.durable is not None and _.durable[1] != 0)
+                                   or (_.memory is not None and _.memory[1] != 0)),
+    message='"never sent" is never said while any row of the claim lists a reserved order')
+@deal.ensure(
+    lambda _: not _.result or _.durable_read is True,
+    message='"never sent" is never said when the durable journal could not be read')
+def claim_never_sent(
+    durable_read: bool,
+    durable: Optional[Tuple[str, int]],
+    memory: Optional[Tuple[str, int]],
+) -> bool:
+    """Does the trader's journal prove that an intent's claim ended with no order sent?
+
+    The trader's statement for the intent-scoped snapshot (``never_sent``),
+    owner decision 18: "the snapshot states the proof in its own field". Until
+    it existed the one thing a caller could read was ``retry_safe``, which is
+    True for a RETRYABLE claim only - a claim that ended REJECTED with nothing
+    reserved (a clean refusal whose reply was lost) was proof in the journal
+    and proof for nobody (BUG-85).
+
+    ``durable_read``  the durable journal answered for this intent id (a row or
+                      "no row"); False when it could not be read.
+    ``durable``       ``(status, reserved orders)`` of its row, None for no row.
+    ``memory``        the same for the row of the in-memory journal a storage
+                      outage puts an exit's claim or reservation on.
+
+    True exactly when the durable journal answered, no row lists a reserved
+    order, and the row that answers for the intent - the in-memory one when
+    there is one, else the durable one - reads REJECTED or RETRYABLE.
+
+    Everything else is False, and four of those are the point: no claim at
+    all ("the trader shows nothing for it" - the request may still be queued);
+    a claim still CLAIMED or SUBMITTING (a placement in flight, or one that
+    never finished); a reserved order on EITHER row (an exit whose reservation
+    went to memory leaves a durable claim with none, and a durable order is
+    not undone by an in-memory row without one); and a durable journal that
+    could not be read (what it holds for the intent is not known). A status
+    this module has never heard of, or a count that is not zero, proves
+    nothing.
+    """
+    if durable_read is not True:
+        return False
+    if durable is not None and durable[1] != 0:
+        return False
+    if memory is not None and memory[1] != 0:
+        return False
+    answering = memory if memory is not None else durable
+    if answering is None:
+        return False
+    return answering[0] in CLAIM_ENDED_UNSENT
