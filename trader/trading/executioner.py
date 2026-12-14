@@ -113,6 +113,77 @@ def position_for_the_log(trader: 'Trader', contract: Contract) -> str:
     return 'the position could not be read' if held is None else f'position {held}'
 
 
+class CancelRequestForAnotherClientsOrder(tuple):
+    """An entry of the displaced record that is NOT an exit this client
+    cancelled: ``(contract, order, remaining_qty)`` of a working order that
+    ANOTHER API client placed under the caller's owner name (a blank
+    ``orderRef`` counts as the operator's), for which reduction coordination
+    wrote a cancel request and then believed the order ended.
+
+    The request carries a bare order number on this client's connection, and
+    order numbers are per client: it cannot reach that client's order
+    (BUG-11). The order "ended" for the coordinator because it was only
+    staged (ib_async marks a PendingSubmit order that was never transmitted
+    ``Cancelled`` locally when asked to cancel it), or because the session
+    learned inside the wait that its owner had ended it.
+
+    Recorded as a plain entry, such an order was an exit MMR had cancelled:
+    a `protect` whose replacement IB rejected re-placed a live copy of it as
+    MMR's own, and one that was accepted reported it "cancelled" while it was
+    still at the broker (BUG-217). The type is what tells the two apart for
+    every reader of the record: ``describe_displaced`` says what was done,
+    ``Trader._account_for_displaced`` says whose order it is, and
+    ``Trader._restore_displaced`` never re-places it.
+
+    It unpacks like any other entry, so a reader that only names order ids
+    (the log line for a record nobody read) needs no change.
+    """
+    __slots__ = ()
+
+
+def other_clients_id(order, own_client_id) -> Optional[int]:
+    """The API client id ``order`` carries when it is NOT ``own_client_id``;
+    None for an order this client placed.
+
+    Also None when either id cannot be read (not an int): nothing can then
+    be told apart, and the caller keeps the rule there was before clients
+    were told apart at all. ib_async stamps every order it places with the
+    session's client id, and an order reported by an open-order read carries
+    the id of the client that placed it (0 for TWS itself).
+    """
+    theirs = getattr(order, 'clientId', None)
+    for client_id in (own_client_id, theirs):
+        if isinstance(client_id, bool) or not isinstance(client_id, int):
+            return None
+    return theirs if theirs != own_client_id else None
+
+
+def split_displaced(displaced: list, own_client_id) -> tuple:
+    """``(own, elsewhere)``: the entries of a displaced record that are exits
+    this client cancelled, and the ones that are orders ANOTHER API client
+    placed (BUG-217).
+
+    An entry is another client's when the coordinator recorded it as one
+    (``CancelRequestForAnotherClientsOrder``), or - whatever the record
+    says, as a second line of defence - when its order carries a client id
+    that can be read and is not ``own_client_id``. An id that cannot be read
+    keeps the entry where it always was. An entry that cannot be unpacked is
+    left with the own ones, for the caller to handle as it always did.
+    """
+    own, elsewhere = [], []
+    for item in displaced or []:
+        try:
+            _contract, order, _remaining = item
+        except (TypeError, ValueError):
+            own.append(item)
+            continue
+        if isinstance(item, CancelRequestForAnotherClientsOrder) or other_clients_id(order, own_client_id) is not None:
+            elsewhere.append(item)
+        else:
+            own.append(item)
+    return own, elsewhere
+
+
 def describe_displaced(displaced: list) -> list:
     """Human/LLM-readable lines for orders a reduction coordination cancelled.
 
@@ -121,6 +192,10 @@ def describe_displaced(displaced: list) -> list:
     stop, trim) CANCELS working exits that would over-reduce. That is the
     safe choice, but the caller must be told: a `protect` after a `close`
     cancels the pending close.
+
+    An entry for an order ANOTHER API client placed
+    (``CancelRequestForAnotherClientsOrder``) is not reported as cancelled:
+    it was not, and may still be at the broker. Its line says what was done.
     """
     lines = []
     for item in displaced or []:
@@ -131,6 +206,13 @@ def describe_displaced(displaced: list) -> list:
         aux = num(getattr(order, 'auxPrice', None), 0.0)
         lmt = num(getattr(order, 'lmtPrice', None), 0.0)
         px = (f' stop {aux:g}' if aux and aux < 1e300 else '') + (f' limit {lmt:g}' if lmt and lmt < 1e300 else '')
+        if isinstance(item, CancelRequestForAnotherClientsOrder):
+            lines.append(
+                f"a cancel request was sent for order number {getattr(order, 'orderId', '?')}; it cannot reach "
+                f"API client {getattr(order, 'clientId', '?')}'s order ({getattr(order, 'orderType', '?')} "
+                f"{getattr(order, 'action', '?')} {float(remaining or 0):g} {getattr(contract, 'symbol', '?')}{px}), "
+                f"which is not this client's and was not cancelled by it")
+            continue
         lines.append(f"cancelled working {getattr(order, 'orderType', '?')} {getattr(order, 'action', '?')} "
                      f"{float(remaining or 0):g} {getattr(contract, 'symbol', '?')}{px} "
                      f"(order {getattr(order, 'orderId', '?')}) — reducing orders may not exceed the position")
@@ -496,8 +578,16 @@ class TradeExecutioner():
             if trade.orderStatus.status != 'Filled':
                 # Remember what protection we displaced, so a replacement the
                 # broker then rejects can put it back (see pop_displaced).
-                self.__dict__.setdefault('_displaced', []).append(
-                    (trade.contract, trade.order, reported(trade.orderStatus.remaining)))
+                entry = (trade.contract, trade.order, reported(trade.orderStatus.remaining))
+                if other_clients_id(trade.order, getattr(self.trader, 'trading_runtime_ib_client_id', None)) is not None:
+                    # Picked by owner name, placed by another API client: the
+                    # cancel request above cannot reach it, and it is not
+                    # protection of ours. Recorded as what it is, so that it
+                    # is never put back as a copy under our name and never
+                    # reported as cancelled (BUG-217). A client id that
+                    # cannot be read keeps the rule there was.
+                    entry = CancelRequestForAnotherClientsOrder(entry)
+                self.__dict__.setdefault('_displaced', []).append(entry)
         # Own reductions have been cancelled above, so from here an unreadable
         # broker view is UNKNOWN (the book has been touched), not DEFERRED.
         unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)

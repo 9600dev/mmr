@@ -5465,9 +5465,27 @@ class Trader():
         reply that does not say it must not bring it in; and said of a direct
         order whose intent reserved no broker order - nothing was sent - it
         was simply false (BUG-30).
+
+        An entry for an order ANOTHER API client placed is neither: it was
+        not cancelled by this client (the cancel request written for its
+        order number cannot reach it) and it is never re-placed - a copy of
+        it under MMR's name would be an order nobody asked MMR for, beside
+        the original (BUG-217). It is named in a sentence of its own, which
+        says whose order it is.
         """
         if not displaced:
             return ''
+        from trader.trading.executioner import split_displaced
+        displaced, elsewhere = split_displaced(displaced, getattr(self, 'trading_runtime_ib_client_id', None))
+        not_ours = ''
+        for _contract, order, _remaining in elsewhere:
+            not_ours += (f' Working order {getattr(order, "orderId", "?")} belongs to API client '
+                         f'{getattr(order, "clientId", "?")} and was not re-placed: it is not an exit this '
+                         f'client cancelled (the cancel request sent for its order number cannot reach it).')
+        if not_ours:
+            logging.error('%s%s', symbol, not_ours)
+        if not displaced:
+            return not_ours
         if not restore:
             cancelled = [getattr(order, 'orderId', '?') for _contract, order, _remaining in displaced]
             reason = '' if outcome_known else ' because its outcome is unknown'
@@ -5475,7 +5493,7 @@ class Trader():
                     f'were NOT re-placed{reason}: check `mmr orders` and re-protect '
                     f'{symbol} if it is still held.')
             logging.error('%s%s', symbol, text)
-            return text
+            return text + not_ours
         restored, lost = await self._restore_displaced(displaced)
         text = ''
         if restored:
@@ -5483,7 +5501,7 @@ class Trader():
         if lost:
             text += (f' PREVIOUS PROTECTION {lost} WAS CANCELLED AND COULD NOT BE '
                      f'RESTORED — {symbol} IS UNPROTECTED.')
-        return text
+        return text + not_ours
 
     async def _displaced_note(self, displaced: list, symbol: str, *, restore: bool,
                               outcome_known: bool = False) -> str:
@@ -5520,10 +5538,23 @@ class Trader():
         re-placement cancelled again is not working, so it is reported LOST
         under the id it had before, never as re-placed. Report only: nothing
         further is placed or cancelled for it.
+
+        An entry whose order carries ANOTHER API client's id is never
+        re-placed, whatever handed it over (BUG-217): the copy would be a
+        live order of MMR's own beside that client's original. It is in
+        neither list - it is not protection this client lost - and
+        ``_account_for_displaced`` names it in the reply.
         """
         from trader.trading.order_acceptance import ACCEPTED, UNCONFIRMED, await_acceptance
         restored, lost = [], []
         replaces: dict = {}        # the id an exit was re-placed under -> the id it had before
+        from trader.trading.executioner import split_displaced
+        displaced, elsewhere = split_displaced(displaced, getattr(self, 'trading_runtime_ib_client_id', None))
+        for _contract, order, _remaining in elsewhere:
+            logging.error(
+                'displaced record: order %s belongs to API client %s, not to this client (%s): it is NOT '
+                're-placed', getattr(order, 'orderId', '?'), getattr(order, 'clientId', '?'),
+                getattr(self, 'trading_runtime_ib_client_id', '?'))
         for d_contract, d_order, remaining in displaced:
             old_id = getattr(d_order, 'orderId', '?')
             try:
