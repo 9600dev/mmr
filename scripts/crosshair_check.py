@@ -457,6 +457,14 @@ TARGETS = [
     # the body, so "a router read as a listing venue" is held by
     # tests/test_filter_unreadable_identity.py, whose table is written out.
     "trader.trading.trading_filter.unreadable_identity",
+    # D16 (BUG-45, owner decision 50): which rows of ONE order number are one
+    # submission's - from its own ORDER_SUBMITTED row (else from the first
+    # row) up to the next submission row that is not its own. The decision
+    # proposal_outcome.events_for_proposal makes for each order id of a
+    # proposal; the function that groups journal events around it
+    # (_selected_events) takes events of any shape and is excluded in
+    # tests/test_verification_wiring.py, with the reason.
+    "trader.trading.proposal_outcome.submission_span",
 ]
 
 
