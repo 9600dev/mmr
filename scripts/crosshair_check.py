@@ -444,6 +444,12 @@ TARGETS = [
     # budget. Those two are held by tests/test_opening_position.py, which
     # fails for each of the sixteen.
     "trader.trading.gate_valuation.opening_position",
+    # D114 (decision 77): the one rule for a stock or option that names no
+    # exchange. The contract states the harm - a US listing or a US-dollar
+    # instrument never leaves SMART, and the answer is never a third venue;
+    # that anything ELSE goes to its listing exchange (not SMART for all) is
+    # held by tests/test_route_agreement.py, cell by cell.
+    "trader.common.ib_compat.blank_exchange_route",
 ]
 
 
