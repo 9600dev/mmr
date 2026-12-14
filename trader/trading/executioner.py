@@ -103,6 +103,50 @@ def _refusal_not_recorded(trader: 'Trader', ex: Exception, contract: Contract, o
     return REFUSAL_NOT_RECORDED
 
 
+#: The kinds of error ``Trader.convert_notional`` has always read as "no
+#: rate", wherever in the conversion they were raised. With one of them an
+#: order is judged exactly as it is with a rate row that is missing.
+READ_AS_NO_RATE = (KeyError, TypeError, ValueError, AttributeError)
+
+#: What an OPENING order is answered with when the account's exchange-rate
+#: table could not be read at all. One fixed sentence with none of the words a
+#: caller files a reply by; what the reader raised goes to the log, never
+#: into the reply (its text is the feed's, and may hold any of those words).
+EXCHANGE_RATES_UNREADABLE = (
+    "the account's exchange rates could not be read, so this opening order cannot be valued in the "
+    "account's currency; the order was not sent")
+
+
+def exchange_rates_unreadable(trader: 'Trader') -> Optional[Exception]:
+    """What ``trader.fx_rates_to_base`` raised, when the account's
+    exchange-rate table cannot be read; None when it can, or when the failure
+    is one the conversion has always read as "no rate".
+
+    Asked for an OPENING order only, by both order paths, at the place where
+    each converts the order's value (BUG-402). ``Trader.convert_notional``
+    answers "no rate" for a table that cannot be read, so that an exit's
+    audit record is written rather than lost. For an opening that is not
+    enough: until the conversion did so, the reader's exception was what
+    stopped the order - for a stock, which the concentration check refuses
+    without a value anyway, and for a currency pair, which that check does
+    not judge and which "no rate" alone would therefore have PLACED. This is
+    the refusal the exception was, said as one.
+
+    ``READ_AS_NO_RATE`` stays outside it on purpose: those four kinds never
+    stopped an order, and whether a currency opening may go out with no rate
+    is the owner's question (decision 123), not this function's.
+
+    Never asked for an exit, and never raises.
+    """
+    try:
+        trader.fx_rates_to_base()
+    except READ_AS_NO_RATE:
+        return None
+    except Exception as ex:
+        return ex
+    return None
+
+
 def position_for_the_log(trader: 'Trader', contract: Contract) -> str:
     """The signed position of ``contract`` in the pinned account, as a log line
     states it. For a log line only: nothing is decided by it, and it never
@@ -1271,6 +1315,27 @@ class TradeExecutioner():
                     pass
 
             inputs = self.trader.gather_risk_inputs()
+            # An exchange-rate table that cannot be read: the conversion
+            # below, and the audit writer's, answer "no rate" for it, and
+            # until they did the reader's exception ended this opening here
+            # or at its audit row. "No rate" refuses a stock (concentration
+            # has no value to judge) but not a currency pair, which that
+            # check does not apply to - so the refusal is made here, for
+            # every instrument, in words (BUG-402). It is asked whether or
+            # not this order has a value to convert: a currency market order
+            # with no price to hand anywhere asked nobody for a conversion,
+            # and was the one opening that went out on such a table. Opens
+            # only: this is the non-exit branch. Nothing has been reserved
+            # or sent, and no audit row is written for it (which refusals
+            # leave one is the owner's - decision 104).
+            rates_error = exchange_rates_unreadable(self.trader)
+            if rates_error is not None:
+                logging.warning(
+                    'opening order not sent: %s %s %s (conId %s): the exchange rates of the account '
+                    'could not be read (%s: %s)',
+                    order.action, order.totalQuantity, getattr(contract, 'symbol', '?'),
+                    getattr(contract, 'conId', '?'), type(rates_error).__name__, rates_error)
+                return rx.throw(ValueError(EXCHANGE_RATES_UNREADABLE))
             if position_value_hint is not None:
                 position_value_hint = self.trader.convert_notional(
                     position_value_hint, getattr(contract, 'currency', ''))

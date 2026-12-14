@@ -54,6 +54,7 @@ from trader.trading.executioner import (
     OrderNotSentRefusal, TradeExecutioner, WorkingOrdersUnreadableError, _working_reduction_quantity,
     position_for_the_log,
 )
+from trader.trading.executioner import EXCHANGE_RATES_UNREADABLE, exchange_rates_unreadable
 from trader.trading.portfolio import Portfolio
 from trader.trading.strategy import Strategy, StrategyConfig, StrategyState
 from typing import Any, Callable, cast, Dict, List, NamedTuple, Optional, Tuple, Union
@@ -2349,13 +2350,34 @@ class Trader():
         return rates
 
     def convert_notional(self, value: float, currency: str, target: str = 'BASE') -> Optional[float]:
-        """Convert financial units explicitly; missing FX never means rate one."""
+        """Convert financial units explicitly; missing FX never means rate one.
+
+        A rate table that cannot be READ is "no rate" as well, whatever the
+        reader raised, and is said once at WARNING with what it raised
+        (BUG-402). Four kinds of error were read so before
+        (``executioner.READ_AS_NO_RATE``, the ones caught below) and any
+        other left this method: the audit writer calls it for every
+        order, so an EXIT went out with its ORDER_SUBMITTED row unwritten and
+        the journal marked degraded for a fault of the account feed. The row
+        is written now, as "not evaluable".
+
+        That answer must not let an OPENING order through that the exception
+        used to stop: both order paths ask ``exchange_rates_unreadable`` for
+        an opening before they convert, and refuse it by name.
+        """
         if not currency or not math.isfinite(value) or value < 0:
             return None
         if currency == target:
             return value
         try:
             rates = self.fx_rates_to_base()
+        except Exception as ex:
+            logging.warning(
+                'exchange rates could not be read (%s: %s): an amount in %s has no value in %s and is '
+                'treated as not evaluable',
+                type(ex).__name__, ex, currency, 'the base currency' if target == 'BASE' else target)
+            return None
+        try:
             source_rate = rates[currency]
             target_rate = 1.0 if target == 'BASE' else rates[target]
             converted = value * source_rate / target_rate
@@ -5463,6 +5485,23 @@ class Trader():
 
             position_value, position_value_evaluable = opening_valuation(
                 action, spec.order_type, spec.limit_price, live, quantity, multiplier)
+
+            # An exchange-rate table that cannot be read: the conversion
+            # below answers "no rate" for it, and until it did the reader's
+            # exception ended this opening on this line. "No rate" refuses a
+            # stock (concentration has no value to judge) but not a currency
+            # pair, which that check does not apply to - so the refusal is
+            # made here, for every instrument, in words (BUG-402). Opens
+            # only: this is the non-exit branch. Nothing has been reserved
+            # or sent.
+            rates_error = exchange_rates_unreadable(self)
+            if rates_error is not None:
+                logging.warning(
+                    'opening order not sent: %s %s %s (conId %s): the exchange rates of the account '
+                    'could not be read (%s: %s)',
+                    action, quantity, getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'),
+                    type(rates_error).__name__, rates_error)
+                return SuccessFail.fail(error=EXCHANGE_RATES_UNREADABLE)
 
             converted = self.convert_notional(position_value, contract.currency)
             position_value_evaluable = position_value_evaluable and converted is not None
