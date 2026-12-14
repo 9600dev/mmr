@@ -2317,7 +2317,14 @@ class MMR:
         try:
             # Capture bid/ask/last at proposal time — reuse cached snapshot from sizing
             snap = _cached_snap
-            if snap is None:
+            # An entry that reduces a held position asks for no quote: the
+            # record is all it would serve, and the request stood in front of
+            # every close (an executor's included) for as long as the venue
+            # took to answer - up to the partial wait when it is dark. Flat,
+            # same side and unreadable all answer False, so an entry the SDK
+            # cannot see as a reduction asks exactly as it did.
+            if snap is None and not self._entry_reduces_position(
+                    metadata.get('con_id') or metadata.get('conId'), action):
                 snap = self.snapshot(symbol, exchange=exchange, currency=currency)
             if snap:
                 snapshot_info = {
