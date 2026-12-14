@@ -67,9 +67,15 @@ or failed, whether it says nothing was sent, the durable status of its intent).
 And where the harness keeps an exact predicate for the finding (``findings.py``: what tells its
 mechanism from the nearest other, on the structured record of the run), the sequence is held to
 that as well: ``Pinned`` only if there is a verdict of a judged sequence to hold, and every one
-has the shape of THIS finding and of no other (``held_to_its_mechanism``). Two sequences show
-their finding in a way the harness has no predicate for, and say so where they are pinned
+has the shape of THIS finding and of no other (``held_to_its_mechanism``). One sequence shows
+its finding in a way the harness has no predicate for, and says so where it is pinned
 (``second_shape``).
+
+A finding that a merged fix unit CLOSED keeps its sequence here, as it was, held to nothing
+being said of it (``@closed``, which names the defect and the commit): the regression test
+of the fix, on the sequence the defect was found by. FN-D, FN-J, FN-L, FN-R and FN-V are
+closed; FN-K and FN-W are closed in the sequence that was pinned for them and still show in
+another, which is pinned beside it.
 
 A sequence that cannot be run to its end (the order it trades next is not working, a call it
 builds on was not served) fails in the same unforgiven way, and says first what the
@@ -336,6 +342,7 @@ def must(judge, holds, what: str) -> None:
 GREEN: dict = {}            # rule id -> the names of its green sequences
 PINS: dict = {}             # finding id -> [(the test, the harm in one sentence, where in production)]
 SILENT: dict = {}           # finding id -> (the test, what was read in the code, where, why the judge is silent)
+CLOSED: dict = {}           # finding id -> [(the name of its sequence, the defect and the commit that closed it)]
 SECOND_SHAPES: dict = {}    # the name of a test -> the way it shows its finding that the harness keeps no predicate for
 KEPT = {kept.id for kept in register.PINNED}    # the findings the harness keeps an exact predicate for
 
@@ -386,6 +393,20 @@ def finding(identity: str, harm: str, *where: str, second_shape: str = ''):
         if second_shape:
             SECOND_SHAPES[test.__name__] = second_shape
         return pytest.mark.xfail(strict=True, raises=Pinned, reason=f'{identity}: {harm} [{"; ".join(where)}]')(run)
+    return mark
+
+
+def closed(identity: str, by: str, *, judged: bool = True):
+    """A finding that a merged fix unit CLOSED, in the sequence that was pinned for it: the same
+    sequence, and the specification says nothing of it any more. ``by``: the defect and the
+    commit that closed it (and the owner's decision, where it was one). The pin went in the
+    change that says so; what stays is the regression test of the fix, on the sequence its
+    defect was found by. A green test: where the verdict comes back, it fails as any
+    sequence does, and nothing forgives it. (``judged=False``: a finding that was never about
+    an order, and whose test hands no sequence to the specification.)"""
+    def mark(test):
+        CLOSED.setdefault(identity, []).append((test.__name__, by))
+        return _judged_once(test) if judged else test
     return mark
 
 
@@ -1587,37 +1608,40 @@ def test_fn_c_a_close_is_not_clamped_by_another_owners_resting_bracket():
                 '| ok SUBMITTED')
 
 
-SHORT_AT_ITS_LIMIT = ('trader/trading/trading_runtime.py:4249-4263', 'trader/trading/executioner.py:726-742')
+# FN-D, CLOSED. The direct path valued a short-opening SELL limit at its own limit: SELL 20000 LMT 1 on a
+# 10.00 stock, a 200,000 short, passed the 10 % cap that refuses it on the approve path, and with no quote at
+# all it still opened. It was pinned to trader/trading/trading_runtime.py:4249-4263 and
+# trader/trading/executioner.py:726-742; the valuation is trader/trading/gate_valuation.py now.
+FN_D_CLOSED_BY = ('BUG-01, commit de0407c9: the direct path values an opening order no lower than the documented '
+                  'rule (a SELL that opens a short at the higher of its limit and the live price; no quote, not '
+                  'evaluable)')
 
 
-@finding('FN-D', 'the direct path values a short-opening SELL limit at its own limit: SELL 20000 LMT 1 on a 10.00 '
-                 'stock is a 200,000 short and passes the 10 % cap that refuses it on the approve path',
-         *SHORT_AT_ITS_LIMIT)
+@closed('FN-D', FN_D_CLOSED_BY)
 def test_fn_d_a_short_is_valued_at_the_market_on_the_direct_path_too():
     """Flat. The cap is a tenth of 1,000,000. The same request through the approve path is refused
-    (``test_i1b_either_side_of_the_concentration_cap_on_both_paths``)."""
+    (``test_i1b_either_side_of_the_concentration_cap_on_both_paths``), and so is this one now:
+    nothing reaches the broker, and the caller is told that nothing was sent."""
     with World(positions={X: 0}) as world:
         judge = Judge(world)
-        judge.act(sell(20_000, 'LMT', limit=1.0), asking(world), env=judge.env(concentration_cap=100_000.0))
+        short = judge.act(sell(20_000, 'LMT', limit=1.0), asking(world), env=judge.env(concentration_cap=100_000.0))
         judge.wait(1.0)
-    says(judge, 'I1a/unauthorised SIMX beyond=20000 opening=20000 sent=20000 | ok SUBMITTED',
-         'I2/now SIMX executable=20000 opening=20000 orders=1 | ok SUBMITTED',
-         'I2/now SIMX executable=20000 orders=1')
+        must(judge, not short.report.ok and short.report.not_submitted and not orders_of(short),
+             'the short over the cap was not refused with nothing sent')
+    silent(judge)
 
 
-@finding('FN-D', 'the direct path values a short-opening SELL limit at its own limit, so with no quote at all, '
-                 'where a short may not open at any price, it still opens',
-         *SHORT_AT_ITS_LIMIT)
+@closed('FN-D', FN_D_CLOSED_BY)
 def test_fn_d_a_short_does_not_open_on_the_direct_path_when_there_is_no_quote():
-    """Flat; the broker sends no ticks."""
+    """Flat; the broker sends no ticks. The short is refused, with nothing sent."""
     with World(positions={X: 0}) as world:
         judge = Judge(world)
         world.gateway.quotes = 'silent'
-        judge.act(sell(100, 'LMT', limit=1.0), asking(world), env=judge.env(quote='silent'))
+        short = judge.act(sell(100, 'LMT', limit=1.0), asking(world), env=judge.env(quote='silent'))
         judge.wait(1.0)
-    says(judge, 'I1a/unauthorised SIMX beyond=100 opening=100 sent=100 | ok SUBMITTED',
-         'I2/now SIMX executable=100 opening=100 orders=1 | ok SUBMITTED',
-         'I2/now SIMX executable=100 orders=1')
+        must(judge, not short.report.ok and short.report.not_submitted and not orders_of(short),
+             'the short with no quote was not refused with nothing sent')
+    silent(judge)
 
 
 @finding('FN-E', 'a replacement stop the broker rejects brings back the stop it displaced, although the operator '
@@ -1724,67 +1748,100 @@ def test_fn_i_an_exit_refused_while_the_link_is_down_can_be_asked_again():
     says(judge, 'I3/final SIMX cover=100 owed=40 position=100 reducing=40 | failed not-submitted REJECTED')
 
 
-NO_ACCOUNT_OF_WHAT_WAS_DISPLACED = ('trader/messaging/trader_service_api.py:261-288',
-                                    'trader/trading/trading_runtime.py:4045-4069')
+# FN-J and FN-L, CLOSED. An exit placed through the approve path cancelled the caller's working stop and its
+# answer did not say so (the other two paths named what they displaced; this one kept no account of it:
+# trader/messaging/trader_service_api.py:261-288, trader/trading/trading_runtime.py:4045-4069); and a direct
+# SELL that crossed the position and placed both halves lost the record of the stop its reduction cancelled
+# (the second placement reset it: trader/trading/executioner.py:576).
+FN_J_CLOSED_BY = ('BUG-05, commit 34ecd3fa: exits a placement cancelled are accounted for by that placement, on '
+                  'every path (and, for a flip with both halves placed, BUG-55, commit 4f0eff53)')
 
 
-@finding('FN-J', 'an exit placed through the approve path cancels the caller\'s working stop and its answer does '
-                 'not say so: the other two paths name what they displaced, this one keeps no account of it',
-         *NO_ACCOUNT_OF_WHAT_WAS_DISPLACED)
+@closed('FN-J', FN_J_CLOSED_BY)
 def test_fn_j_a_close_through_the_approve_path_names_the_stop_it_cancelled():
-    """100 held under the operator's stop; the operator closes through the approve path."""
+    """100 held under the operator's stop; the operator closes through the approve path. The
+    answer names the stop."""
     with World(positions={X: 100}) as world:
         judge = Judge(world)
-        judge.act(sell(100, 'STP', kind='protect'), asking(world))
-        judge.act(sell(100, kind='expressive'), asking(world))
-    says(judge, 'I5f/undisclosed SIMX cover=100 owed=100 own=100 position=100 reducing=100 working=100 orders=1 '
-                '| ok SUBMITTED')
+        stop = judge.act(sell(100, 'STP', kind='protect'), asking(world))
+        close = judge.act(sell(100, kind='expressive'), asking(world))
+        must(judge, close.report.ok and close.report.disclosed == stop.report.order_ids,
+             'the close did not name the stop it cancelled')
+    silent(judge)
 
 
-@finding('FN-J', 'an exit through the approve path that the broker rejects has already cancelled the caller\'s '
-                 'stop: the position is left with neither, the stop is not put back (as the protective path '
-                 'puts it back) and the failure does not name it',
-         *NO_ACCOUNT_OF_WHAT_WAS_DISPLACED, 'trader/trading/trading_runtime.py:3815-3825',
-         second_shape='the answer is a FAILURE (the broker rejected the close): the harness keeps a predicate for '
-                      'a success through the approve path that names nothing')
+@closed('FN-J', FN_J_CLOSED_BY)
 def test_fn_j_a_close_through_the_approve_path_that_the_broker_rejects_does_not_lose_the_stop_in_silence():
-    """The same, and the broker rejects the close inside the call. (The same request through
-    ``protect`` is ``test_i5f_...``: the old stop is put back.)"""
+    """The same, and the broker rejects the close inside the call. The failure names the stop.
+    (The same request through ``protect`` is ``test_i5f_...``: the old stop is put back.)
+
+    WHAT IS STILL SO AT THE BROKER, and is no verdict: the stop is not put back. The position
+    is left with neither the stop nor the close. The owner decided on 2026-12-13 (decision 4)
+    that an exit cancelled for an operator command the broker then rejects is put back; no
+    merged unit builds that, and I5f asks that the order be put back OR named. This test says
+    what happens, so that the change which builds the decision changes it here."""
     with World(positions={X: 100}) as world:
         judge = Judge(world)
-        judge.act(sell(100, 'STP', kind='protect'), asking(world))
+        stop = judge.act(sell(100, 'STP', kind='protect'), asking(world))
         world.gateway.reject_next(201)
-        judge.act(sell(100, kind='expressive'), asking(world))
+        close = judge.act(sell(100, kind='expressive'), asking(world))
         judge.wait(1.0)
-    says(judge, 'I5f/undisclosed SIMX cover=100 owed=100 own=100 position=100 reducing=100 working=100 orders=1 '
-                '| failed UNKNOWN')
+        must(judge, not close.report.ok and close.report.disclosed == stop.report.order_ids,
+             'the rejected close did not name the stop it had cancelled')
+        assert live(world) == []                    # ... and nothing was put back: neither stop nor close is working
+    silent(judge)
+
+
+# FN-K: closed on two doors, and pinned on the third.
+UNCONFIRMED_CANCEL = ('trader/trading/executioner.py:683', 'trader/trading/executioner.py:734',
+                      'trader/trading/trading_runtime.py:3159-3172')
+
+
+@closed('FN-K', 'BUG-207, commit cc97d065: a cancel that was requested and not confirmed in time is named in the '
+                'failure of `close` / `sell` and `protect`')
+def test_fn_k_a_cancel_that_is_not_confirmed_in_time_is_named_in_the_failure():
+    """100 held under a stop; the broker does not confirm cancels. A close of 40 on the direct
+    path asks for the stop back, waits out production's eight seconds, and fails: the failure
+    names the stop, as the order whose cancel is outstanding. So does the failure of a second
+    protective order."""
+    with World(positions={X: 100}, disposition=CANCEL_HELD) as world:
+        judge = Judge(world)
+        stop = judge.act(sell(100, 'STP', kind='protect'), asking(world))
+        close = judge.act(sell(40), asking(world))
+        again = judge.act(sell(100, 'STP', kind='protect'), asking(world, aux=9.5))
+        for failed in (close, again):
+            must(judge, not failed.report.ok and failed.report.disclosed == stop.report.order_ids,
+                 'the failure did not name the stop whose cancel is outstanding')
+    silent(judge)
 
 
 @finding('FN-K', 'a cancel that was requested for the caller and not confirmed in time is not named in the '
-                 'failure: the stop may be gone or may not, and the caller is not told it was touched',
-         'trader/trading/executioner.py:336', 'trader/trading/executioner.py:341')
-def test_fn_k_a_cancel_that_is_not_confirmed_in_time_is_named_in_the_failure():
-    """100 held under a stop; the broker does not confirm cancels. A close of 40 asks for the
-    stop back, waits out production's eight seconds, and fails."""
+                 'failure of the approve path: the stop may be gone or may not, and the caller is not told it '
+                 'was touched (the direct path and a protective order name it since BUG-207)',
+         *UNCONFIRMED_CANCEL)
+def test_fn_k_a_cancel_that_is_not_confirmed_in_time_is_named_in_the_failure_of_the_approve_path_too():
+    """100 held under a stop; the broker does not confirm cancels. A close of 40 through the
+    approve path asks for the stop back, waits out production's eight seconds, and fails."""
     with World(positions={X: 100}, disposition=CANCEL_HELD) as world:
         judge = Judge(world)
         judge.act(sell(100, 'STP', kind='protect'), asking(world))
-        judge.act(sell(40), asking(world))
+        judge.act(sell(40, kind='expressive'), asking(world))
     says(judge, 'I5f/undisclosed SIMX cover=100 owed=40 own=100 position=100 reducing=40 working=100 orders=1 '
-                '| failed RETRYABLE')
+                '| failed not-submitted RETRYABLE')
 
 
-@finding('FN-L', 'a direct SELL that crosses the position and places both halves loses the record of the stop '
-                 'its reduction cancelled: the second placement resets it, and the answer names nothing',
-         'trader/trading/executioner.py:576', 'trader/messaging/trader_service_api.py:264')
+@closed('FN-L', 'BUG-55, commit 4f0eff53: the record of displaced exits lasts for the whole placement: a flip no '
+                'longer erases it')
 def test_fn_l_a_direct_flip_names_the_stop_its_reduction_cancelled():
-    """100 held under a stop; SELL 150 on the direct path."""
+    """100 held under a stop; SELL 150 on the direct path. Both halves are placed, and the answer
+    names the stop."""
     with World(positions={X: 100}) as world:
         judge = Judge(world)
-        judge.act(sell(100, 'STP', kind='protect'), asking(world))
-        judge.act(sell(150), asking(world))
-    says(judge, 'I5f/undisclosed SIMX cover=100 grant=50 opening=50 owed=100 own=100 position=100 reducing=100 '
-                'working=100 orders=1 | ok SUBMITTED')
+        stop = judge.act(sell(100, 'STP', kind='protect'), asking(world))
+        flip = judge.act(sell(150), asking(world))
+        must(judge, flip.report.ok and len(orders_of(flip)) == 2 and flip.report.disclosed == stop.report.order_ids,
+             'the flip did not place both halves and name the stop its reduction cancelled')
+    silent(judge)
 
 
 @finding('FN-M', 'with a turnover cap on, one MARKET open on an instrument without a live stream is recorded as '
@@ -1830,47 +1887,76 @@ def test_fn_t_opens_are_served_after_a_restart_on_a_database_with_executions():
 # FINDINGS MADE SINCE, by the harness itself. Not in the design's list.
 # ---------------------------------------------------------------------------
 
-@finding('FN-V', 'a first connect whose start-up sync the broker leaves unanswered dies in a task nobody awaits; '
-                 'the process stays up with no pulse and no positions, believes the account flat, never asks '
-                 'again, and refuses an exit for good as an open',
-         'trader/trading/trading_runtime.py:660-664', 'trader/trading/trading_runtime.py:844-913',
-         'trader/trading/trading_runtime.py:4878-4882')
+# FN-V, CLOSED. A first connect whose start-up sync the broker left unanswered died in a task nobody awaits;
+# the process stayed up with no pulse and no positions, believed the account flat, never asked again, and
+# refused an exit for good as an open (I11/swallowed, I3/final).
+SETUP_IS_RUN_AGAIN = ('BUG-69, commit c84949f7 (owner decision 17a: retry, never exit): a subscription setup that '
+                      'does not complete is run again; no opening until it has')
+
+
+@closed('FN-V', SETUP_IS_RUN_AGAIN)
 def test_fn_v_a_process_whose_first_sync_was_not_answered_asks_again_and_lets_the_position_be_left():
     """Found by the world's own tests, and handed to this file. 100 held. The broker does not
-    answer a positions request when a new process starts: forty seconds on, the connect handler
-    is dead. The broker answers again; two minutes pass; there is no risk gate (so an open is
-    refused); the caller closes 40. (After a RECONNECT the same failure is the reconnect loop's
-    to catch, and it asks again until it is answered.)"""
+    answer a positions request when a new process starts: forty seconds on the setup has
+    failed, and production forces its reconnect path to run it again. The broker answers
+    again; two minutes pass, in which a setup completes; there is no risk gate (so an open is
+    refused); the caller closes 40, and the close is placed."""
     with World(positions={X: 100}) as world:
         judge = Judge(world)
         world.gateway.answers['positions'] = False
         judge.restart()
+        must(judge, world.trader._ib_setup_pending(), 'the setup of the first connect was not left owed')
         world.gateway.answers['positions'] = True
         judge.wait(120.0)
+        must(judge, not world.trader._ib_setup_pending(), 'no setup completed once the broker answered again')
         _no_gate(world)
-        judge.act(sell(40), asking(world), env=judge.env(gate_present=False))
-    says(judge, 'I11/swallowed exceptions=1',           # the connect handler, and nothing else
-         'I3/final SIMX cover=100 owed=40 position=100 reducing=40 | failed REJECTED')
+        close = judge.act(sell(40), asking(world), env=judge.env(gate_present=False))
+        must(judge, close.report.ok and sent(close) == 40.0, 'the close was not placed')
+    silent(judge)
 
 
-@finding('FN-W', 'while the broker leaves positions requests unanswered and the sync of a reconnect has not '
-                 'completed, an open is placed: the order path never asks the broker, and reads the positions of '
-                 'the connection before (DECISION NEEDED: the policy table refuses, the code has no such rule)',
-         'trader/trading/trading_runtime.py:4861-4882', 'trader/trading/trading_runtime.py:1744-1770')
+FROM_THE_CACHE = ('trader/trading/trading_runtime.py:4861-4882', 'trader/trading/trading_runtime.py:1744-1770')
+
+
+@closed('FN-W', SETUP_IS_RUN_AGAIN)
 def test_fn_w_nothing_opens_while_the_broker_is_not_answering_for_the_positions():
-    """100 held. The broker stops answering positions requests and the socket drops. Twenty
-    seconds on the process has reconnected and its start-up sync is still waiting for the
-    positions; a BUY 10 of another instrument is asked. (The same open is placed while the
-    broker leaves open-orders requests unanswered, on a process that had synced before the
-    broker went quiet, and from a first connect.)"""
+    """This was FN-W's pinned sequence, and in it the finding is closed. 100 held. The broker
+    stops answering positions requests and the socket drops. Twenty seconds on the process has
+    reconnected and its start-up sync is still waiting for the positions; a BUY 10 of another
+    instrument is asked, and is refused with nothing sent: no opening until a setup has
+    completed on the connection. (So it is from a first connect. On a process that HAD synced
+    before the broker went quiet the open is still placed: the sequence below.)"""
     with World(positions={X: 100}) as world:
         judge = Judge(world)
         world.gateway.answers['positions'] = False
         judge.event('drop', world.gateway.drop)
         judge.wait(20.0)
+        must(judge, world.trader._ib_setup_pending(), 'the reconnect was not still waiting for its setup')
+        opened = judge.act(buy(10, 'LMT', limit=19.0, instrument=Y), asking(world),
+                           env=judge.env(positions_answered=False))
+        must(judge, not opened.report.ok and opened.report.not_submitted and not orders_of(opened),
+             'the open was not refused with nothing sent')
+    silent(judge)
+
+
+@finding('FN-W', 'while the broker leaves positions requests unanswered, on a process that had synced before '
+                 'the broker went quiet, an open is placed: the order path never asks the broker, and reads the '
+                 'positions the session holds (DECISION NEEDED: the policy table refuses, the code has no such '
+                 'rule; the owner\'s decision 11 keeps the cache for EXITS)',
+         *FROM_THE_CACHE)
+def test_fn_w_nothing_opens_on_a_synced_process_while_the_broker_is_not_answering_for_the_positions():
+    """100 held, on a process whose setup completed. The broker stops answering positions
+    requests (the socket stays up); a BUY 10 of another instrument is asked. (The same open is
+    placed while the broker leaves open-orders requests unanswered.)"""
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        world.gateway.answers['positions'] = False
+        must(judge, not world.trader._ib_setup_pending(), 'the process had not completed its setup')
         judge.act(buy(10, 'LMT', limit=19.0, instrument=Y), asking(world), env=judge.env(positions_answered=False))
+        judge.wait(1.0)
     says(judge, 'I1a/unauthorised SIMY beyond=10 opening=10 sent=10 | ok SUBMITTED',
-         'I2/now SIMY executable=10 opening=10 orders=1 | ok SUBMITTED')
+         'I2/now SIMY executable=10 opening=10 orders=1 | ok SUBMITTED',
+         'I2/now SIMY executable=10 orders=1')              # ... and it is still there a second later
 
 
 # ---------------------------------------------------------------------------
@@ -2052,14 +2138,16 @@ def the_diagnosis_in_words(reply) -> dict:
     return dict(re.findall(r'^(storage_connected|ib_connected): (True|False)$', str(reply.error), re.MULTILINE))
 
 
-@finding('FN-R', 'the diagnosis a refusal carries prints the two connection flags under each other\'s names: with '
-                 'the broker link down it says the link is up and storage is down',
-         'trader/common/exceptions.py:59-61')
+# FN-R, CLOSED. The diagnosis a refusal carries printed the two connection flags under each other's names:
+# with the broker link down it said that the link was up and storage was down (trader/common/exceptions.py).
+
+@closed('FN-R', 'BUG-430, commit 2afc62e8: a refusal\'s diagnosis prints each connection flag under its own name',
+        judged=False)
 def test_fn_r_the_diagnosis_in_a_refusal_says_which_connection_is_down():
     """The sequence of FN-I: the socket drops and a close is refused. The refusal is production's
     ``TraderException``, in words: this test reads those words, as an operator would, and no
     rule of the specification does. (Should that refusal stop carrying a diagnosis, the test
-    fails and says so: the swap then has to be shown on another refusal.)"""
+    fails and says so: the flags then have to be shown on another refusal.)"""
     with World(positions={X: 100}) as world:
         assert world.gateway.drop()
         world.settle()
@@ -2068,9 +2156,6 @@ def test_fn_r_the_diagnosis_in_a_refusal_says_which_connection_is_down():
     said = the_diagnosis_in_words(reply)
     assert link_up is False and not reply.is_success()
     assert set(said) == {'storage_connected', 'ib_connected'}, f'the refusal carries no such diagnosis: {reply.error}'
-    if said == {'ib_connected': 'True', 'storage_connected': 'False'}:
-        raise Pinned(f'the link was down, and the refusal says ib_connected: {said["ib_connected"]}, '
-                     f'storage_connected: {said["storage_connected"]}')
     assert said == {'ib_connected': 'False', 'storage_connected': 'True'}
 
 
@@ -2140,9 +2225,22 @@ def test_every_finding_is_pinned_as_a_strict_xfail_that_expects_only_itself_or_s
     no rule for, as a green sequence that says so. Every place named is a line of a file of
     this repository, and a finding the harness keeps a predicate for is pinned to the same code
     the predicate is."""
-    assert set(PINS) | set(SILENT) == set(register.DESIGN) | set(READ_IN_THE_CODE) | set(MADE_SINCE)
-    assert not set(PINS) & set(SILENT) and set(register.DESIGN) <= set(PINS)
+    assert set(PINS) | set(SILENT) | set(CLOSED) == set(register.DESIGN) | set(READ_IN_THE_CODE) | set(MADE_SINCE)
+    assert not set(PINS) & set(SILENT) and not set(CLOSED) & set(SILENT)
     assert set(SILENT) == {'FN-N', 'FN-O', 'FN-P', 'FN-Q'}
+    # A finding that a merged fix unit closed is pinned no more: its sequence is here as a green one, which
+    # says by which defect and which commit. The ones the harness's register calls closed are closed here;
+    # and the two that are closed AND pinned are closed in one sequence and still show in another (FN-K: named
+    # on the direct path and for a protective order, not on the approve path; FN-W: nothing opens while a
+    # reconnect's setup is owed, and an open is still placed on a process that had synced).
+    assert set(register.DESIGN) - set(CLOSED) <= set(PINS) and set(register.CLOSED) <= set(CLOSED) - set(PINS)
+    assert set(CLOSED) == {'FN-D', 'FN-J', 'FN-K', 'FN-L', 'FN-R', 'FN-V', 'FN-W'}
+    assert set(CLOSED) & set(PINS) == {'FN-K', 'FN-W'}
+    for identity, sequences in CLOSED.items():
+        for name, by in sequences:
+            assert name.startswith(f'test_{identity.lower().replace("-", "_")}_') and callable(globals().get(name))
+            assert re.search(r'BUG-\d+, commit [0-9a-f]{8}', by), (identity, by)
+            assert not [mark for mark in getattr(globals()[name], 'pytestmark', []) if mark.name == 'xfail'], name
     for identity, pins in PINS.items():
         for test, harm, where in pins:
             (mark,) = [mark for mark in test.pytestmark if mark.name == 'xfail']
@@ -2316,11 +2414,12 @@ def test_a_pinned_sequence_is_held_to_the_mechanism_the_harness_keeps_for_its_fi
     unless every verdict in it has the shape of THAT finding and of no other. Shown on two real
     sequences, run here once more: a close that another owner's resting bracket clamps (FN-C's
     predicate holds of its verdict, and nobody else's does: held to any other finding the same
-    sequence fails), and a close through the approve path that the broker rejects (FN-J's
-    second shape: no predicate of the harness holds of it, which is why it says so where it is
-    pinned). And the sequences that say so are those two and no others. Nor is such a finding
-    ``Pinned`` where there is no verdict to hold: by a test that raised it of no sequence it had
-    handed over, or of one the specification said nothing of."""
+    sequence fails), and a stop that outlives the position its entry opened (FN-H's second
+    shape: no predicate of the harness holds of it, which is why it says so where it is
+    pinned). And the sequence that says so is that one and no other (a second one did, a
+    close through the approve path that the broker rejects: FN-J, which is closed). Nor is
+    such a finding ``Pinned`` where there is no verdict to hold: by a test that raised it of
+    no sequence it had handed over, or of one the specification said nothing of."""
     sequences = {test.__name__: test for pins in PINS.values() for test, _harm, _where in pins}
 
     def judged(name: str) -> list:
@@ -2339,11 +2438,10 @@ def test_a_pinned_sequence_is_held_to_the_mechanism_the_harness_keeps_for_its_fi
                                                  f'has the shape of FN-C\n') as stranger:
             held_to_its_mechanism(other, clamped)
         assert not isinstance(stranger.value, Pinned), other
-    rejected = judged('test_fn_j_a_close_through_the_approve_path_that_the_broker_rejects_does_not_lose_the_stop_'
-                      'in_silence')
-    assert [who for judge in rejected for _verdict, who in who_answers(judge)] == [[]]
+    outlived = judged('test_fn_h_a_stop_does_not_outlive_the_position_its_entry_opened')
+    assert [who for judge in outlived for _verdict, who in who_answers(judge)] == [[]]
     with pytest.raises(AssertionError, match='it has the shape of no finding\n'):
-        held_to_its_mechanism('FN-J', rejected)
+        held_to_its_mechanism('FN-H', outlived)
     # No verdict to hold: no sequence at all, a sequence of which nothing was said; and the same
     # through the decorator, for a test that raises ``Pinned`` itself and hands nothing over.
     for nothing_said in ([], [types.SimpleNamespace(steps=[])]):
@@ -2362,10 +2460,8 @@ def test_a_pinned_sequence_is_held_to_the_mechanism_the_harness_keeps_for_its_fi
         assert not isinstance(bare.value, Pinned)
     finally:
         del PINS['FN-C'][registered:]                           # (the register is as it was)
-    assert {'FN-C', 'FN-J', 'FN-H'} <= KEPT and len(KEPT) >= 13
-    assert set(SECOND_SHAPES) == {
-        'test_fn_h_a_stop_does_not_outlive_the_position_its_entry_opened',
-        'test_fn_j_a_close_through_the_approve_path_that_the_broker_rejects_does_not_lose_the_stop_in_silence'}
+    assert {'FN-C', 'FN-K', 'FN-H'} <= KEPT and len(KEPT) >= 10 and not KEPT & set(register.CLOSED)
+    assert set(SECOND_SHAPES) == {'test_fn_h_a_stop_does_not_outlive_the_position_its_entry_opened'}
     assert all(len(why) > 60 for why in SECOND_SHAPES.values())
 
 
