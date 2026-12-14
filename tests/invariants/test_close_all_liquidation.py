@@ -159,13 +159,15 @@ And words in [lower-case brackets] were dropped from the reason the caller
 read. The properties of statements 4 and 5 draw their words without "[" for
 that reason, and say so where they do.
 
-Found while writing statement 4 for a call that comes back with no answer, and
-xfail(strict) under its own marker (NEW-WP-29-3): ``MMR.close_position`` and
-the handler take whatever the client hands back for an answer. A close that
-comes back with something that is not one ends the liquidation where it is
-read (AttributeError), and the positions after it are never attempted although
-their stops were cancelled - the outcome of BUG-76, reached by a call that
-RETURNED; a cancel-all that comes back so ends it before any close is sent.
+Found while writing statement 4 for a call that comes back with no answer
+(NEW-WP-29-3): ``MMR.close_position`` and the handler take whatever the client
+hands back for an answer. A close that came back with something that is not
+one ended the liquidation where it is read (AttributeError), and the positions
+after it were never attempted although their stops were cancelled - the
+outcome of BUG-76, reached by a call that RETURNED. That half was repaired
+with BUG-76 (the loop reports such a close and goes on) and its test runs as a
+plain test. The other half stands, xfail(strict) under the marker: a
+cancel-all that comes back so ends the command before any close is sent.
 """
 from __future__ import annotations
 
@@ -201,10 +203,10 @@ CANCEL_UNANSWERED = pytest.mark.xfail(strict=True, reason=(
     'before any close is sent - the handler carries on after a REFUSED cancel but not after one that raises'))
 
 NO_ANSWER_OBJECT = pytest.mark.xfail(strict=True, reason=(
-    "NEW-WP-29-3: close-all-positions takes whatever the RPC client hands back for an answer - a close that comes "
-    "back with no answer object (None when the handler returned nothing, a mapping, a word) raises AttributeError "
-    "where MMR.close_position reads it, the liquidation ends there and the positions after it are never attempted "
-    "although their stops were cancelled; a cancel-all that comes back so ends it before any close is sent"))
+    "NEW-WP-29-3: close-all-positions takes whatever the RPC client hands back for an answer - a cancel-all that "
+    "comes back with no answer object (None when the handler returned nothing, a mapping, a word) raises "
+    "AttributeError where the handler reads it and ends the command before any close is sent. (A CLOSE that comes "
+    "back so no longer ends the liquidation: repaired with BUG-76.)"))
 
 # Words of a refusal that the console reads as a closing tag.
 _READ_AS_A_CLOSING_TAG = {
@@ -1298,7 +1300,6 @@ class TestACallThatComesBackWithNoAnswer:
         _each_close_once_and_nothing_else(rpc, _READABLE)
         assert result.returncode == 1
 
-    @NO_ANSWER_OBJECT
     @pytest.mark.parametrize('came_back', _NOT_AN_ANSWER_FOR_EXAMPLE, ids=lambda came_back: came_back.how)
     def test_a_close_that_comes_back_with_no_answer_object_stops_nothing(self, came_back):
         """Statement 3: "whatever happens to one close". The BUG-76 book; F's close
