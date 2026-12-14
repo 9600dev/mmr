@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
 
+import deal
 import yaml
 
 
@@ -21,6 +22,81 @@ class TradingFilterError(Exception):
 
 # Routing destinations: where an order is SENT, never where an instrument lists.
 _ROUTERS = frozenset({'SMART', 'IBKRATS', 'BEST'})
+
+# RiskGate.check_instrument puts 'trading filter: ' in front of it.
+_UNREADABLE = 'the contract names no {field} and a {kind} rule is configured - an opening cannot be judged'
+
+
+def _names_a_listing_venue(exchange: str, primary_exchange: str) -> bool:
+    """Does the contract say where the instrument is LISTED: its
+    primaryExchange, or its route when the route is itself a venue? The test
+    ``TradingFilter.is_allowed`` applies before it judges a venue rule."""
+    named = (str(primary_exchange or '').upper(), str(exchange or '').upper())
+    return any(venue and venue not in _ROUTERS for venue in named)
+
+
+@deal.safe
+@deal.ensure(
+    lambda _: _.result is None or bool(
+        _.denylist or _.allowlist or _.exchanges or _.deny_exchanges or _.sec_types or _.deny_sec_types),
+    message='a filter with no symbol, venue or security-type rule cannot leave a contract unreadable')
+@deal.ensure(
+    lambda _: _.result is None or not (
+        _.symbol and _.sec_type and _names_a_listing_venue(_.exchange, _.primary_exchange)),
+    message='a contract that names its symbol, its security type and a listing venue is readable')
+@deal.ensure(
+    lambda _: _.result is not None or not (
+        ((_.denylist or _.allowlist) and not _.symbol)
+        or ((_.sec_types or _.deny_sec_types) and not _.sec_type)
+        or ((_.exchanges or _.deny_exchanges)
+            and not _names_a_listing_venue(_.exchange, _.primary_exchange))),
+    message='a configured rule whose field the contract leaves blank was passed over')
+@deal.ensure(
+    lambda _: _.result is None or (
+        _.result.startswith('the contract names no ')
+        and _.result.endswith(' rule is configured - an opening cannot be judged')),
+    message='the reason names the missing field and the kind of rule that reads it')
+def unreadable_identity(
+    denylist: list[str], allowlist: list[str], exchanges: list[str], deny_exchanges: list[str],
+    sec_types: list[str], deny_sec_types: list[str],
+    symbol: str, exchange: str, sec_type: str, primary_exchange: str,
+) -> Optional[str]:
+    """Why a configured rule cannot judge this contract, or None.
+
+    ``is_allowed`` judges what a contract SAYS about itself, and a rule whose
+    field the contract leaves blank is passed over: a blank symbol is on no
+    denylist, a blank security type skips both type rules, and a contract
+    known only by a router (or by nothing) is on no venue deny list. IB
+    identifies the instrument by conId, so the instrument traded can be the
+    denied one (BUG-27: ``Contract(conId=100, exchange='SMART')`` was placed
+    under ``denylist: [AUDIT]``, ``deny_sec_types: [STK]`` and
+    ``deny_exchanges: [NASDAQ]``, where conId 100 is AUDIT, a NASDAQ stock).
+
+    The answer is a reason exactly when a KIND of rule is configured and the
+    field it reads is blank, by the test ``is_allowed`` itself applies:
+
+      * a symbol rule (``allowlist`` / ``denylist``) and no symbol;
+      * a type rule (``sec_types`` / ``deny_sec_types``) and no security type;
+      * a venue rule (``exchanges`` / ``deny_exchanges``) and no LISTING venue
+        (no primaryExchange, and a route that is blank or a router).
+
+    With no rule of a kind, a blank field of that kind is nothing: an empty
+    filter leaves every contract readable. Location rules and the price floor
+    are the scanners' and are not judged on the order path.
+
+    This is a question about an OPENING and is asked only where a caller says
+    so (``RiskGate.check_instrument(..., opening=True)``; the note there says
+    which callers do). It cannot live inside ``is_allowed``: the scanners call
+    that with only a ticker or only a location, and an exit is never refused
+    for what its contract leaves out.
+    """
+    if (denylist or allowlist) and not symbol:
+        return _UNREADABLE.format(field='symbol', kind='symbol')
+    if (sec_types or deny_sec_types) and not sec_type:
+        return _UNREADABLE.format(field='security type', kind='security type')
+    if (exchanges or deny_exchanges) and not _names_a_listing_venue(exchange, primary_exchange):
+        return _UNREADABLE.format(field='listing venue', kind='venue')
+    return None
 
 
 def _string_list(data: dict, key: str, filepath) -> list:
@@ -123,6 +199,22 @@ class TradingFilter:
             return False, f'price {price} below minimum {self.min_price}'
 
         return True, ''
+
+    def unreadable(
+        self,
+        symbol: str,
+        exchange: str = '',
+        sec_type: str = '',
+        primary_exchange: str = '',
+    ) -> Optional[str]:
+        """Why one of this filter's rules cannot judge the contract, or None
+        (``unreadable_identity``, with this filter's own lists). The gate asks
+        it before ``is_allowed`` when it is told that the order opens
+        exposure, and never for an exit."""
+        return unreadable_identity(
+            self.denylist, self.allowlist, self.exchanges, self.deny_exchanges,
+            self.sec_types, self.deny_sec_types,
+            symbol, exchange, sec_type, primary_exchange)
 
     def is_empty(self) -> bool:
         """True if no filters are configured."""

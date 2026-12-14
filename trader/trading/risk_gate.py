@@ -303,10 +303,34 @@ class RiskGate:
         exchange: str = '',
         sec_type: str = '',
         primary_exchange: str = '',
+        opening: bool = False,
     ) -> RiskGateResult:
-        """Check if an instrument is allowed by trading filters."""
+        """Check if an instrument is allowed by trading filters.
+
+        ``opening=True`` (an order that opens exposure) asks one thing first:
+        can every configured rule READ the field it judges? A contract that
+        leaves blank the symbol, the security type or the listing venue while
+        a rule of that kind is configured is refused, with the reason
+        ``trading_filter.unreadable_identity`` gives - ``is_allowed`` would
+        pass that rule over, and IB trades the instrument the conId names
+        (BUG-27). Without it (the default: every exit-path observation, the
+        scanners' callers) nothing is asked beyond ``is_allowed``, as before.
+
+        NOT IN FORCE ON THE ORDER PATHS YET: no caller passes ``opening=True``.
+        The opening checks of ``Trader._place_expressive_order`` and
+        ``TradeExecutioner.place_order`` still make the four-field call, so a
+        contract that leaves a field blank passes the rule that reads it there
+        exactly as before (the strict xfail in
+        tests/invariants/test_trading_filter_properties.py is still expected
+        to fail).
+        """
         if not self.trading_filter:
             return RiskGateResult(approved=True)
+        if opening:
+            unreadable = self.trading_filter.unreadable(
+                symbol, exchange, sec_type, primary_exchange=primary_exchange)
+            if unreadable:
+                return RiskGateResult(approved=False, reason=f'trading filter: {unreadable}')
         allowed, reason = self.trading_filter.is_allowed(
             symbol, exchange, sec_type, primary_exchange=primary_exchange)
         if not allowed:
