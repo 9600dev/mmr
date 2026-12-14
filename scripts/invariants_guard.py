@@ -117,6 +117,29 @@ WHAT COUNTS AS REMOVING A PROPERTY depends on what kind of file the spec is.
   judge. The teeth tests are the first line of defence for a rule that goes;
   this hook is the one that asks for the argument when a line does.
 
+A PROPERTY FILE THAT IS RENAMED (BUG-455). pytest collects ``test_*.py`` and
+nothing else (``python_files`` in pyproject.toml), so a property file could be
+switched off by renaming it: ``git mv tests/invariants/test_x.py
+tests/invariants/x_helper.py`` changes no line, nothing was removed and nothing
+was paired with code, both stages passed, and its properties were never run
+again. And one moved out of the directory in the same commit as a change under
+``trader/`` passed the first stage, because git listed only its new name. So:
+
+  * for the pairing rule a file is a file of the spec if it WAS one: the staged
+    names are asked for with renames taken apart (``--no-renames``), so the
+    name a file had under ``tests/invariants/`` is listed whatever it is
+    called, and wherever it is, afterwards;
+  * for the justification rule a test file of the spec that is renamed to a
+    name pytest does not collect as one (not ``test_*.py``, or outside the
+    directory) is DELETED: every property line it held is a removed line, and
+    the refusal says first where it went (``renamed_out_of_collection``);
+  * a rename from one ``test_*.py`` name to another, inside the spec, with no
+    line changed is still no revision (the patch is asked for with renames
+    found, ``--find-renames``, whatever ``diff.renames`` says: otherwise such a
+    rename is every line removed on one machine and none on the next). A
+    module that is no test file is a judge, and its rename is every line of it
+    removed (above).
+
 SCOPE, honestly stated: this is review hygiene, not a security control. It
 enforces exactly one thing — spec and implementation do not move in the SAME
 commit — so the spec change is reviewable on its own. It does not stop two
@@ -174,8 +197,15 @@ def staged_files() -> list[str]:
     # -z: a name is printed as it is, and ends at a NUL. Without it git prints a
     # name that holds a byte outside ASCII inside double quotes, with the byte
     # escaped, and such a name began with neither prefix this script knows.
+    #
+    # --no-renames: a file that is renamed is listed under the name it HAD as
+    # well (a deletion) and not only under the one it gets (an addition). With
+    # renames found, which is git's default, a property file moved out of
+    # tests/invariants/ was listed under its new name alone, was no file of the
+    # spec any more, and moved with the implementation unseen (BUG-455).
     out = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRD"],
+        ["git", "diff", "--cached", "--name-only", "-z", "--no-renames",
+         "--diff-filter=ACMRD"],
         capture_output=True, check=True,
     ).stdout
     return [name for name in _as_text(out).split("\0") if name]
@@ -193,6 +223,75 @@ def is_judge(path: str) -> bool:
     name = path.rsplit("/", 1)[-1]
     return (path.startswith(SPEC_PREFIX) and name.endswith(MODULE_SUFFIX)
             and not name.startswith(TEST_PREFIX))
+
+
+def is_test_file(path: str) -> bool:
+    """Whether ``path`` is a test file of the spec: a module under
+    ``tests/invariants/`` that pytest collects (``python_files`` in
+    pyproject.toml: ``test_*.py``; a directory under the spec is searched as
+    the spec is). Under any other name, or anywhere else, its properties are
+    not run as the spec's."""
+    name = path.rsplit("/", 1)[-1]
+    return (path.startswith(SPEC_PREFIX) and name.startswith(TEST_PREFIX)
+            and name.endswith(MODULE_SUFFIX))
+
+
+# What a removed line of a test file holds when it is a removed property: an
+# assertion, a test, a property decorator or a generator bound.
+PROPERTY_WORDS = ("assert", "def test", "@given", "@settings", "@_SETTINGS",
+                  "st.", "assume(", "xfail")
+
+NOT_COLLECTED = ("(renamed to {new}: pytest does not collect a file of that "
+                 "name as a test file of the spec, so its properties would "
+                 "never be run again. It is taken to be deleted, and every "
+                 "property line it held to be removed)")
+
+
+def staged_renames() -> list[tuple[str, str]]:
+    """Every file the commit renames, as (the name it had, the name it is
+    staged under). Renames are asked for explicitly (``--find-renames``):
+    ``diff.renames = false`` in the caller's configuration must not decide
+    whether one is seen."""
+    out = subprocess.run(
+        ["git", "diff", "--cached", "--name-status", "-z", "--find-renames",
+         "--diff-filter=R"],
+        capture_output=True, check=True,
+    ).stdout
+    # (-z: ``R<score>`` NUL the old name NUL the new name NUL, for each)
+    fields = _as_text(out).split("\0")
+    return [(fields[at + 1], fields[at + 2])
+            for at in range(0, len(fields) - 2, 3) if fields[at].startswith("R")]
+
+
+def renamed_out_of_collection(renames=staged_renames,
+                              committed=None) -> dict[str, list[str]]:
+    """Test files of the spec that the commit renames to a name pytest does
+    not collect as one (not ``test_*.py``, or outside ``tests/invariants/``),
+    per file under the name it HAD: where it went, and every property line it
+    held (the rule for test files, asked of the committed file, since a rename
+    with no line changed shows no line going).
+
+    A rename from one test file's name to another's, inside the spec, is not
+    here: what goes from the file in the same commit is read off the patch, as
+    it always was. Nor is a file that held no property line: deleting it
+    removes no property, and renaming it is deleting it. A file whose
+    committed content cannot be had is taken to have held some.
+    """
+    committed = _committed if committed is None else committed
+    removed: dict[str, list[str]] = {}
+    for old, new in renames():
+        if not is_test_file(old) or is_test_file(new):
+            continue
+        source = committed(old)
+        lines: list[str] = []
+        for line in (source or "").split("\n"):
+            for body in (part.strip() for part in line.split("\r")):
+                if (body and not body.startswith("#") and body not in lines
+                        and any(k in body for k in PROPERTY_WORDS)):
+                    lines.append(body)
+        if lines or source is None:
+            removed[old] = [NOT_COLLECTED.format(new=new)] + lines
+    return removed
 
 
 _NOT_CODE = frozenset({tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE,
@@ -494,11 +593,14 @@ def judges_compared(judges=_judges_committed, committed=_committed,
 # always`` put an escape code before every ``-``, and nothing was seen at
 # all); no external diff driver and no text-conversion filter (either can print
 # anything, or nothing); every file as text (a ``binary`` or ``-diff``
-# attribute prints "Binary files differ" and no line); and the ``a/`` and
-# ``b/`` prefixes the headers are read by.
+# attribute prints "Binary files differ" and no line); the ``a/`` and ``b/``
+# prefixes the headers are read by; and renames found (git's default, and
+# ``diff.renames = false`` turns it off: a property file renamed from one
+# ``test_*.py`` name to another with no line changed was then every line of it
+# removed on that machine, and no line anywhere else).
 AS_IT_IS_READ = ("--unified=0", "--inter-hunk-context=0", "--no-color",
                  "--no-ext-diff", "--no-textconv", "--text", "--src-prefix=a/",
-                 "--dst-prefix=b/")
+                 "--dst-prefix=b/", "--find-renames")
 
 # Two variables change what ``git diff`` prints whatever it is asked on the
 # command line: GIT_DIFF_OPTS takes precedence over --unified, and
@@ -543,10 +645,13 @@ def removed_spec_lines() -> dict[str, list[str]]:
             for body in (part.strip() for part in line[1:].split("\r")):
                 if not body or body.startswith("#"):
                     continue
-                if any(k in body for k in
-                       ("assert", "def test", "@given", "@settings",
-                        "@_SETTINGS", "st.", "assume(", "xfail")):
+                if any(k in body for k in PROPERTY_WORDS):
                     removed.setdefault(current, []).append(body)
+    # A test file that is renamed to a name pytest does not collect is deleted
+    # (BUG-455): where it went is said first, under the name it had.
+    for path, lines in renamed_out_of_collection().items():
+        seen = removed.get(path, [])
+        removed[path] = lines + [body for body in seen if body not in lines]
     # The judges, in passes of their own: the rule of the loop above is what it
     # was before there was a second one (it is now shown what a text-conversion
     # filter or a binary attribute kept from it), and these only add. A judge is

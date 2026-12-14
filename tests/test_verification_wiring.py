@@ -378,6 +378,20 @@ class TestMutationOracleIncludesTheSpec:
         missing = {f for f in _mutation_oracle() if not (REPO / f).exists()}
         assert not missing, f'oracle references nonexistent test files: {sorted(missing)}'
 
+    def test_exclusion_list_has_no_dangling_entries(self):
+        """BUG-455. A property file can be switched off by renaming it: pytest
+        collects ``test_*.py`` and nothing else. For a file the oracle lists,
+        the test above fails when it is gone. For a file on the EXCLUSION list
+        nothing did: its entry stayed, naming a file that was no longer there,
+        ``test_every_invariants_file_is_in_the_oracle_or_documented_as_excluded``
+        subtracted it from a set that no longer held it, and the suite was
+        green with the properties never run again."""
+        missing = {f for f in _ORACLE_EXCLUSIONS if not (REPO / f).is_file()}
+        assert not missing, (
+            'the oracle exclusion list names spec files that are not there '
+            '(renamed, moved or deleted - their properties are not being run): '
+            f'{sorted(missing)}')
+
 
 def _ty_scopes() -> dict[str, list[str]]:
     """SCOPES read from the real gate module, not re-parsed by hand."""

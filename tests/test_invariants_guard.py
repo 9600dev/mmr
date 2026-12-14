@@ -499,3 +499,192 @@ class TestALineEndsAtALineFeedAndNowhereElse:
         assert refused.returncode == 1, refused.stderr
         assert 'REMOVES properties' in refused.stderr
         assert run_guard(root, message=_FULL) == 0
+
+
+_SPEC_NAME = 'tests/invariants/test_thing.py'
+
+# Where a property file can be renamed to -> whether pytest still collects it
+# as a test file of the spec (``python_files = ["test_*.py"]``).
+RENAMED_TO = {
+    'tests/invariants/test_other.py': True,
+    'tests/invariants/more/test_thing.py': True,
+    'tests/invariants/thing_helper.py': False,
+    'tests/invariants/thing_test.py': False,
+    'tests/invariants/test_thing.py.off': False,
+    'tests/invariants/test_thing.txt': False,
+    'tests/test_thing.py': False,
+    'tests/elsewhere/test_thing.py': False,
+    'attic/test_thing.py': False,
+}
+
+# What ``diff.renames`` is in the caller's configuration: unset (git finds
+# renames), or one of the two answers.
+RENAMES_SETTINGS = [None, 'false', 'true']
+
+
+def _guard_module():
+    """The guard, as a module, for its pure functions (the hook itself is
+    always run as a process)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('invariants_guard_names', GUARD)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _rename(root, git, new, renames=None):
+    if renames is not None:
+        git('config', 'diff.renames', renames)
+    (root / new).parent.mkdir(parents=True, exist_ok=True)
+    git('mv', _SPEC_NAME, new)
+
+
+class TestAPropertyFileCannotBeSwitchedOffByRenamingIt:
+    """BUG-455. pytest collects ``test_*.py`` and nothing else. Measured in a
+    scratch repository before the repair: ``git mv tests/invariants/test_thing.py
+    tests/invariants/thing_helper.py`` - no line changed - passed the
+    pre-commit stage (0) and the commit-msg stage (0), and the properties in
+    that file were never run again; the same file moved out of the directory
+    and staged with a change under ``trader/`` passed the pre-commit stage (0),
+    because git listed it under its new name alone."""
+
+    @pytest.mark.parametrize('renames', RENAMES_SETTINGS)
+    @pytest.mark.parametrize('new', sorted(n for n, kept in RENAMED_TO.items()
+                                           if not kept))
+    def test_renamed_to_a_name_pytest_does_not_collect_it_is_deleted(
+            self, repo, new, renames):
+        root, git = repo
+        _rename(root, git, new, renames)
+        # (no line of it changed: git itself calls it a rename and nothing else)
+        assert git('diff', '--cached', '--find-renames', '--shortstat'
+                   ).stdout.strip() == '1 file changed, 0 insertions(+), 0 deletions(-)'
+        assert run_guard(root) == 0             # (alone it is no pairing)
+        refused = guard_run(root, message='a better name')
+        assert refused.returncode == 1, refused.stderr
+        assert 'REMOVES properties' in refused.stderr
+        assert (f'{_SPEC_NAME}: (renamed to {new}: pytest does not collect'
+                in refused.stderr), refused.stderr
+        assert run_guard(root, message=_FULL) == 0
+        assert run_guard(root, message='a better name',
+                         ALLOW_SPEC_REVISION='1') == 0
+
+    def test_every_property_line_it_held_is_named_as_removed(self, repo):
+        root, git = repo
+        _rename(root, git, 'tests/invariants/thing_helper.py')
+        told = guard_run(root, message='a better name').stderr
+        for line in ('def test_a_property():', 'assert 1 + 1 == 2',
+                     'assert 2 + 2 == 4'):
+            assert f'{_SPEC_NAME}: {line}' in told, told
+        assert '# a rationale comment' not in told
+
+    @pytest.mark.parametrize('renames', RENAMES_SETTINGS)
+    @pytest.mark.parametrize('new', sorted(n for n, kept in RENAMED_TO.items()
+                                           if kept))
+    def test_renamed_from_one_test_name_to_another_it_is_what_it_was(
+            self, repo, new, renames):
+        """The control: with no line changed, nothing is asked - at either
+        stage, and whatever ``diff.renames`` says (with it off, the patch
+        showed every line of the file removed, and the same commit was a
+        revision on that machine alone)."""
+        root, git = repo
+        _rename(root, git, new, renames)
+        assert run_guard(root) == 0
+        accepted = guard_run(root, message='a better name')
+        assert accepted.returncode == 0, accepted.stderr
+
+    @pytest.mark.parametrize('renames', RENAMES_SETTINGS)
+    def test_what_goes_from_it_in_the_same_commit_is_still_seen(self, repo,
+                                                               renames):
+        """A rename to another test name is no licence: an assertion that goes
+        with it is a removed property, as it always was."""
+        root, git = repo
+        body = ''.join(f'    assert {n} + {n} == {2 * n}\n' for n in range(1, 13))
+        _spec(root).write_text('def test_a_property():\n' + body)
+        git('add', '-A')
+        git('commit', '-qm', 'spec: twelve assertions')
+        _rename(root, git, 'tests/invariants/test_other.py', renames)
+        (root / 'tests' / 'invariants' / 'test_other.py').write_text(
+            'def test_a_property():\n' + body.replace('    assert 7 + 7 == 14\n', ''))
+        git('add', '-A')
+        refused = guard_run(root, message='a better name')
+        assert refused.returncode == 1 and 'assert 7 + 7 == 14' in refused.stderr
+        assert run_guard(root, message=_FULL) == 0
+
+    @pytest.mark.parametrize('renames', RENAMES_SETTINGS)
+    @pytest.mark.parametrize('new', sorted(RENAMED_TO))
+    def test_it_is_a_file_of_the_spec_for_the_pairing_rule_whatever_it_is_called_now(
+            self, repo, new, renames):
+        """A file that WAS under tests/invariants is a spec file: renamed
+        anywhere, to anything, it does not move with the implementation."""
+        root, git = repo
+        _rename(root, git, new, renames)
+        (root / 'trader' / 'trading' / 'thing.py').write_text('VALUE = 2\n')
+        git('add', '-A')
+        refused = guard_run(root)
+        assert refused.returncode == 1, (new, refused.stderr)
+        assert f'spec:  {_SPEC_NAME}' in refused.stderr, refused.stderr
+        assert 'impl:  trader/trading/thing.py' in refused.stderr
+        assert run_guard(root, ALLOW_INVARIANTS_IMPL='1') == 0
+
+    def test_a_file_that_was_never_of_the_spec_is_renamed_freely(self, repo):
+        """The other direction: the rule is about what WAS a property file. A
+        test file outside the spec renamed beside a change under trader/, or
+        to a name pytest does not collect, asks for nothing."""
+        root, git = repo
+        (root / 'tests' / 'test_plain.py').write_text(
+            'def test_plain():\n    assert True\n')
+        git('add', '-A')
+        git('commit', '-qm', 'a test outside the spec')
+        git('mv', 'tests/test_plain.py', 'tests/plain_helper.py')
+        (root / 'trader' / 'trading' / 'thing.py').write_text('VALUE = 2\n')
+        git('add', '-A')
+        assert run_guard(root) == 0
+        assert run_guard(root, message='tidy') == 0
+
+    def test_renaming_it_is_deleting_it_no_more_and_no_less(self, repo):
+        """"Treated as deleted": a file named like a test that holds no
+        property line can be deleted without a word, and so it can be renamed;
+        the file with properties is refused either way."""
+        root, git = repo
+        (root / 'tests' / 'invariants' / 'test_support.py').write_text(
+            'VALUE = 1\n\n\ndef helper():\n    return VALUE\n')
+        git('add', '-A')
+        git('commit', '-qm', 'spec: a module named like a test, with none in it')
+        git('mv', 'tests/invariants/test_support.py',
+            'tests/invariants/support.py')
+        assert run_guard(root, message='a better name') == 0
+        git('reset', '-q', '--hard')
+        git('rm', '-q', 'tests/invariants/test_support.py')
+        assert run_guard(root, message='not needed') == 0
+        git('reset', '-q', '--hard')
+        git('rm', '-q', _SPEC_NAME)
+        assert run_guard(root, message='not needed') == 1
+        git('reset', '-q', '--hard')
+        _rename(root, git, 'tests/invariants/thing_helper.py')
+        assert run_guard(root, message='a better name') == 1
+
+    def test_a_renamed_file_whose_committed_content_cannot_be_had_held_properties(
+            self):
+        """The safe direction, on the function alone: nothing shows that the
+        file held no property, so it is taken to have held some."""
+        guard = _guard_module()
+        new = 'tests/invariants/thing_helper.py'
+        found = guard.renamed_out_of_collection(
+            renames=lambda: [(_SPEC_NAME, new)], committed=lambda path: None)
+        assert found == {_SPEC_NAME: [guard.NOT_COLLECTED.format(new=new)]}
+        assert guard.renamed_out_of_collection(
+            renames=lambda: [(_SPEC_NAME, new)],
+            committed=lambda path: 'VALUE = 1\n') == {}
+        assert guard.renamed_out_of_collection(
+            renames=lambda: [(_SPEC_NAME, 'tests/invariants/test_other.py'),
+                             ('tests/test_plain.py', 'tests/plain.py')],
+            committed=lambda path: None) == {}
+
+    def test_what_a_test_file_of_the_spec_is(self):
+        guard = _guard_module()
+        for name, kept in RENAMED_TO.items():
+            assert guard.is_test_file(name) is kept, name
+        assert guard.is_test_file(_SPEC_NAME)
+        # ... and it is pytest's own setting that says what is collected here.
+        assert 'python_files = ["test_*.py"]' in (REPO / 'pyproject.toml').read_text()
