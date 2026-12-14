@@ -90,6 +90,10 @@ was not sent at all before" is not the whole of either:
   by the executor, on nobody's request. With the check that first, wasted attempt is not
   made, the other proposal stays as it was, and the SELL is on the wire in the same
   management pass, never a later one.
+
+LAST, THE ONE WRITE THE CHECK ADDS - the record that a number was dropped - is made to
+fail: that attempt is filed as any close that fails before approve, and the strategy's
+SELL is at the broker after the same management pass, under a second close.
 """
 import contextlib
 import functools
@@ -1472,3 +1476,94 @@ def test_where_the_trader_refused_the_other_proposals_order_the_close_goes_out_n
     assert with_the_check['attempts'] == (
         [('WORKING', f'RETRYABLE: intent {own}: {TRANSIENT}')] if sold_outside_to is None else
         [('REJECTED', 'intent ID reused with a different account or payload'), ('WORKING', '')])
+
+
+# ---------------------------------------------------------------------------
+# The one write the check adds, failing.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('bookkeeping', [True, False], ids=['with the check', 'as it was'])
+def test_a_close_still_goes_out_in_the_same_pass_when_the_drop_cannot_be_written(
+        tmp_path, monkeypatch, caplog, bookkeeping):
+    """Beside the strategy's stop. The number the refused close recorded is an operator's
+    PENDING BUY 9, and the intent journal fails once - at the write that would record the
+    number as dropped, the one write the check adds.
+
+    WITH the check that attempt is filed as any close that fails before approve is filed
+    (REJECTED, 'journal write failed'); the standing request is retried in the same pass by
+    a second close with a proposal of its own, and the strategy's SELL 4 is at the broker
+    after the FIRST management pass. The operator's proposal is untouched, nothing is asked
+    of the trader for it, and no stop is placed in between. The WARNING had by then said
+    'the number is dropped and a proposal is created for this intent': in that attempt
+    neither happened - the number is still on the REJECTED attempt's record - and the exit
+    went out all the same, under the second close.
+
+    AS IT WAS - and on 4e44d43, the unit's base, where there is no check, measured in a
+    tree of it: the same orders, rows and filings - no such write is made: the executor
+    approved the operator's BUY 9, which was placed and filed as the close's order, and the
+    strategy's 4 were never sold - held with the stop already cancelled."""
+    with contextlib.ExitStack() as stack:
+        if not bookkeeping:
+            stack.enter_context(_the_bookkeeping_switched_off())
+        ctx = _native(tmp_path, monkeypatch, 'stack', '8')
+        try:
+            conid, executor = ctx.contract.conId, ctx.executor
+            close = _a_holding_whose_close_was_refused_once(ctx, monkeypatch, ctx.clock)
+            operators = _operators_proposal(ctx, 'BUY', 9, 'not reviewed yet')
+            before = _row(ctx.proposals, operators)
+            executor.intents.update(close, proposal_id=int(operators))
+            update, writes_refused = executor.intents.update, []
+
+            def the_drop_is_not_written(intent, **changes):
+                if 'foreign_proposal_ids' in changes and not writes_refused:
+                    writes_refused.append(dict(changes))
+                    raise OSError('journal write failed')
+                return update(intent, **changes)
+
+            monkeypatch.setattr(executor.intents, 'update', the_drop_is_not_written)
+            after_each_pass = []
+            with caplog.at_level(logging.WARNING):
+                for _pass in range(5):
+                    executor.manage_positions()
+                    after_each_pass.append(_at_the_broker(ctx))
+            sent = _orders(ctx.server.placed[2:])                   # after the entry and its stop
+            after = _row(ctx.proposals, operators)
+            put_to_the_trader = [call for call in ctx.rpc_calls
+                                 if call.get('client_intent_id') == f'proposal:{operators}']
+            attempts = [(intent['status'], intent['payload'].get('error') or '',
+                         intent['payload'].get('proposal_id') == operators,
+                         intent['payload'].get('foreign_proposal_ids'))
+                        for intent in executor.intents.all(kind='CLOSE')]
+            for trade in ctx.server.placed[2:]:
+                if trade.order.action == 'SELL':
+                    ctx.fill(trade)
+            for _pass in range(2):
+                executor.manage_positions()
+            holding = executor.state.open_position(ctx.owner, conid)
+            working_stops = [trade for trade in ctx.server.placed if trade.order.orderType == 'STP'
+                             and trade.orderStatus.status in ('Submitted', 'PreSubmitted', 'PendingSubmit')]
+            warnings = _foreign_warnings(caplog)
+        finally:
+            ctx.stop()
+
+    if bookkeeping:
+        # The write failed once; the attempt was filed REJECTED with the number still on it...
+        assert writes_refused == [dict(proposal_id=None, resume_approval=False, foreign_proposal_ids=[operators])]
+        assert attempts == [('REJECTED', 'journal write failed', True, None), ('WORKING', '', False, None)]
+        # ...and a second close sold the strategy's 4 in the same pass: no stop placed in between.
+        assert after_each_pass == [(1, 1, 1)] * 5
+        (action, order_type, sold, reference), = sent
+        assert (action, order_type, sold) == ('SELL', 'MKT', 4.0) and reference.startswith('native_owner|mmr:auto-')
+        assert reference != f"{ctx.owner}|mmr:{close['intent_id']}", 'under the second close, not the refused attempt'
+        assert holding is None and ctx.server.inventory == 100
+        # The operator's proposal: untouched, and never put to the trader.
+        assert after == before and put_to_the_trader == []
+        assert warnings == [warning_line(close, operators, 'PENDING', None)]
+    else:
+        # No such write. The operator's BUY 9 went out as the close's order; the 4 were never sold.
+        assert writes_refused == [] and warnings == []
+        assert after_each_pass == [(0, 1, 1)] * 5
+        assert sent == [('BUY', 'MKT', 9.0, f'proposal|mmr:proposal:{operators}')]
+        assert after[3] == 'EXECUTED' and len(put_to_the_trader) == 1
+        assert [attempt[0] for attempt in attempts] == ['WORKING']
+        assert holding['quantity'] == 4 and working_stops == [], 'held, with its stop already cancelled'
