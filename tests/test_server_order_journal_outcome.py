@@ -66,6 +66,21 @@ def test_anything_else_json_does_not_know_is_written_as_its_text(journal):
     assert journal.get('the-intent')['outcome'] == {'when': str(when), 'what': '{1}', 'flag': 'True'}
 
 
+class _Unprintable:
+    def __str__(self):
+        raise RuntimeError('no text')
+
+
+def test_a_number_that_cannot_be_read_as_one_and_a_value_with_no_text_are_still_written(journal):
+    """The write follows the placement: it has a last resort for each step of
+    its own fallback. A signalling NaN refuses float(); it is written as its
+    text. A value whose text cannot be made is written as the name of its type."""
+    journal.finish('the-intent', 'SUBMITTED', '', {'signalling': Decimal('sNaN'), 'mute': _Unprintable()})
+    record = journal.get('the-intent')
+    assert record['status'] == 'SUBMITTED'
+    assert record['outcome'] == {'signalling': 'sNaN', 'mute': '<_Unprintable>'}
+
+
 @pytest.mark.parametrize('outcome', [
     {'status': 'SUBMITTED', 'order_ids': [41], 'target_quantity': 60.0, 'protection': 'NO_EXISTING_PROTECTION'},
     {'reduction': {'status': 'SUBMITTED', 'quantity': 100.0, 'order_ids': [41]},
