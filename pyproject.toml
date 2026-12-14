@@ -449,6 +449,10 @@ only_mutate = [
     # at a stale, delayed or halted price; nothing on an order path calls it
     # yet, so the tests named below are all that hold it.
     "trader/trading/quote_usability.py",
+    # D112 (decision 51, BUG-58): the totals of the `portfolio` header and of
+    # `strategies pnl`, per currency. Report code - but a figure that adds an
+    # AUD amount to a USD one is believed, and it carries contracts.
+    "trader/data/currency_totals.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -1105,4 +1109,8 @@ pytest_add_cli_args_test_selection = [
     # service starts, about what reaches the broker.
     "tests/invariants/test_quote_usability.py",
     "tests/test_opening_quote_rule.py",
+    # D112: currency_totals over generated books and ledgers (one currency
+    # gives the figures of the code before, a second currency changes no
+    # figure of the first, long and short apart, `unknown` its own bucket).
+    "tests/test_currency_totals_properties.py",
 ]

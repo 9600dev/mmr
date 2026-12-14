@@ -538,6 +538,15 @@ TARGETS = [
     # (_selected_events) takes events of any shape and is excluded in
     # tests/test_verification_wiring.py, with the reason.
     "trader.trading.proposal_outcome.submission_span",
+    # Totals per currency (decision 51, BUG-58): the `portfolio` header's
+    # lines, the currency an instrument's fills are in, and the ledger's
+    # buckets per (strategy, currency). Report code - no order path reads
+    # any of them. The ledger takes conId -> currency as a MAPPING: handed a
+    # callable, CrossHair answered with one that names two currencies for one
+    # conId on successive calls, which no bucket can be checked against.
+    "trader.data.currency_totals.book_totals",
+    "trader.data.currency_totals.fill_currency",
+    ("trader.data.currency_totals.ledger_by_currency", 30),
 ]
 
 
