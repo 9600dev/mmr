@@ -33,8 +33,8 @@ What of ``trader_service.main()`` the World does in its own way, and only this:
                              the process is gone, and nothing of it may run later
 
 Everything that is replaced is replaced by ``runtime.Runtime`` and listed in
-``runtime.REPLACED``. Three more things are set on the ``Trader`` itself, through
-seams production provides, between its construction and ``connect()``:
+``runtime.REPLACED``. Four more things are set on the ``Trader`` itself, through
+seams production provides, between its construction and the end of ``connect()``:
 
     _order_instant        the session clock (the seam tests/conftest.py pins)
     _startup_reconciled   True, unless ``reconcile=True``: the report-only reconciliation
@@ -44,6 +44,12 @@ seams production provides, between its construction and ``connect()``:
                           thread delivering the submission audit): at production's 5 s a
                           starved thread would refuse an open, and that would be the
                           machine's verdict, not the code's
+    executioner._cancel_log_clock
+                          the world's clock, for the 300 s in which "a cancel that is not
+                          made" is said at ERROR once (BUG-271). The class binds the REAL
+                          monotonic clock when it is made, which the replacement of the
+                          module's name ``time`` does not reach (``runtime.UNREACHED``). It
+                          decides the level of a log line and nothing else
 
 Production has two more waits of that kind, and their values are literals in its
 code: the second it gives the tracker's threads after the execution replay, and
@@ -118,7 +124,9 @@ import yaml
 # operator's directory (a World would then refuse to boot in it).
 from . import runtime as fakes                                   # isort: skip
 
+from trader import container                                    # noqa: E402
 from trader.messaging.clientserver import pack, unpack          # noqa: E402
+from trader.trading import config_findings, quote_usability     # noqa: E402
 from trader.trading.trading_filter import TradingFilter         # noqa: E402
 from trader.trading.trading_runtime import Trader               # noqa: E402
 
@@ -292,7 +300,18 @@ class World:
     # ------------------------------------------------------------------ the process
 
     def constructor_arguments(self) -> dict:
-        """Every argument of ``Trader.__init__``, as this world states it."""
+        """Every argument of ``Trader.__init__``, as this world states it.
+
+        ``gateway_lost_after_s`` is 0: the trader's half of the gateway recovery is OFF in a
+        World (production's own "nothing is assessed or written"). With it on, every process
+        would start a ``gateway-marker`` thread and write a statement file outside the world,
+        and its shutdown would wait for that thread on the wall clock. The recovery is not on
+        the order path, and the model says nothing about it.
+
+        ``opening_quote_max_age_s`` is production's default (decision 7: a rule and a setting
+        that no order path asks yet). ``trader_config`` and ``config_findings`` are what the
+        Container hands a Trader: the file it read (the world's own trader.yaml, which
+        ``TRADER_CONFIG`` names) and what production's own rule finds in that file."""
         return dict(
             ib_server_address=HOST, ib_server_port=PORT, trading_runtime_ib_client_id=CLIENT_ID,
             ib_account=ACCOUNT, duckdb_path=self.duckdb_path, universe_library='Universes',
@@ -301,7 +320,21 @@ class World:
             zmq_strategy_rpc_server_address=NO_ZMQ, zmq_strategy_rpc_server_port=0,
             zmq_messagebus_server_address=NO_ZMQ, zmq_messagebus_server_port=0,
             history_duckdb_path=self.history_path, paper_trading=True, simulation=False,
-            proposal_ttl_hours=24.0, **self.policy)
+            proposal_ttl_hours=24.0, gateway_lost_after_s=0.0,
+            opening_quote_max_age_s=quote_usability.DEFAULT_MAX_AGE_S,
+            config_findings=self.config_findings(), trader_config=str(self.config_dir / 'trader.yaml'),
+            **self.policy)
+
+    def config_findings(self) -> tuple:
+        """What production's Container finds in the world's trader.yaml that nothing understands
+        (owner decision 15, BUG-90): its own loader and its own rule, on the file as it is
+        written. A Trader that is handed a finding refuses every opening, so a world whose
+        file had one would be a world in which nothing opens: the file a World writes has none,
+        and a test holds that."""
+        with open(self.config_dir / 'trader.yaml') as stream:
+            document, duplicates = container.load_recording_duplicates(stream)
+        return config_findings.config_findings(document or {}, config_findings.KNOWN_TOP_LEVEL_KEYS,
+                                               config_findings.LIMIT_NAMES, duplicates)
 
     def boot(self) -> None:
         """Start a process: construct a ``Trader`` and call production's ``connect()``.
@@ -338,6 +371,7 @@ class World:
         try:
             trader.connect()                            # <<< the production method
             trader.executioner._audit_timeout = self.AUDIT_PATIENCE
+            trader.executioner._cancel_log_clock = self.runtime.clock.monotonic
             self.api = trader.zmq_rpc_server.instance   # the TraderServiceApi connect() built for its RPC server
             self._drive(self.loop.settle)
             try:

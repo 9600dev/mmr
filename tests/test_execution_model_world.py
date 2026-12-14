@@ -284,6 +284,17 @@ def test_the_world_states_every_argument_of_the_trader_constructor(world):
     assert (stated['ib_server_address'], stated['ib_server_port']) == (HOST, PORT)
     assert (stated['ib_account'], stated['trading_runtime_ib_client_id']) == (ACCOUNT, CLIENT_ID)
     assert stated['paper_trading'] is True and stated['simulation'] is False
+    # The trader's half of the gateway recovery is off: no statement is assessed, no writer
+    # thread exists and no file is written outside the world.
+    assert stated['gateway_lost_after_s'] == 0.0
+    assert world.trader._gateway_watch is None and world.trader._gateway_marker is None
+    assert not [thread.name for thread in threading.enumerate() if thread.name == 'gateway-marker']
+    # The file the Container would have read, and what its rule finds there: nothing, so no
+    # opening is refused for a configuration that is not understood (decision 15).
+    assert stated['trader_config'] == str(world.config_dir / 'trader.yaml') == os.environ['TRADER_CONFIG']
+    assert stated['config_findings'] == () and world.trader._config_findings == ()
+    assert world.trader.opening_config_error() is None
+    assert stated['opening_quote_max_age_s'] == 60.0 == world.trader._opening_quote_max_age_s
     for name, value in stated.items():
         if name.startswith('zmq_') and name.endswith('_address'):
             assert value == world_module.NO_ZMQ             # an address no ZMQ socket could use
@@ -488,22 +499,13 @@ def test_a_process_that_does_not_come_up_is_not_left_half_alive(world, monkeypat
             world.restart()
     assert world.trader is None and world.api is None
     assert asyncio.all_tasks(world.loop) == set() and not world.gateway.session_up
-    # It was shut down in the middle of its start-up sync: the connect handler's task failed
-    # on the closed socket and nobody retrieves that. Production would only log it, and only
-    # when the task object is finalised; here it is on the record at once, with no garbage
-    # collector asked, and this test answers for it.
-    #
-    # WHICH of two failures it is belongs to the machine. connect() runs the loop itself, and
-    # when it returns the handler is waiting for a worker thread (the tracker flush after the
-    # execution replay). If that thread's answer reached the loop before connect() returned,
-    # the handler had already asked for the positions and the request died with the socket;
-    # if not, it asked after the socket was closed. That is a race between two real threads
-    # (the one thing the virtual loop does not hide), and it is over before a boot that
-    # succeeds is looked at: the world settles first. Only a process ended right here shows it.
-    [left] = world.take_swallowed()
-    assert (left.source, left.message) == ('task', 'Task exception was never retrieved: Trader.connected_event')
-    assert left.error in ('ConnectionError: Socket disconnect', 'ConnectionError: Not connected')
-    assert 'connected_event' in left.trace and 'subscribe_positions' in left.trace
+    # It was shut down in the middle of its start-up sync: the connect handler's setup failed
+    # on the closed socket. Until BUG-69 was fixed (owner decision 17a) that ended in a task
+    # nobody awaits, and this test answered for the exception left unretrieved. Production
+    # now catches a setup that fails on a first connect, says so once, and forces its
+    # reconnect path: no exception is left behind, and the reconnect it asked for is a
+    # callback of a process the world has ended (nothing of it is left on the loop, above).
+    assert world.take_swallowed() == []
     world.boot()                                            # the world goes on with a process that does
     assert market(world, 'SELL', 10, 'm1').is_success()
 
@@ -530,48 +532,44 @@ def test_a_process_that_neither_comes_up_nor_shuts_down_is_the_last_one_a_world_
 
 
 # The start-up request a broker leaves unanswered -> the virtual seconds until the connect
-# handler is over, and what its task died of if it died. Production's own timeouts, each at
-# its own value: connect() takes ten seconds over a start-up sync that is not answered (what
-# IBAIORx gives ib_async's own), and the handler then gives the positions and the open
-# orders thirty seconds each and each request of the execution replay five.
+# handler is over, and whether production then runs the setup AGAIN. Production's own
+# timeouts, each at its own value: connect() takes ten seconds over a start-up sync that is
+# not answered (what IBAIORx gives ib_async's own), and the handler then gives the positions
+# and the open orders thirty seconds each and each request of the execution replay five.
 UNANSWERED_STARTS = [
-    ('account', 10.0, None),
-    ('positions', 40.0, 'TimeoutError: '),
-    ('open_orders', 40.0, 'TimeoutError: '),
-    ('executions', 15.0, None),
-    ('completed_orders', 15.0, None),
+    ('account', 10.0, False),
+    ('positions', 40.0, True),
+    ('open_orders', 40.0, True),
+    ('executions', 15.0, False),
+    ('completed_orders', 15.0, False),
 ]
 
 
-@pytest.mark.parametrize('withheld, took, died_of', UNANSWERED_STARTS)
-def test_a_boot_returns_when_the_connect_handler_is_over_and_not_before(world, withheld, took, died_of):
+@pytest.mark.parametrize('withheld, took, retried', UNANSWERED_STARTS)
+def test_a_boot_returns_when_the_connect_handler_is_over_and_not_before(world, withheld, took, retried):
     """``boot()``, and so ``restart()``, hands the world back when the connect handler
     production runs for a new connection is OVER, however long a slow broker makes that
     take. Not when ``connect()`` returned: the handler is then in the middle of its sync,
     and the next caller would act on a process that is still starting.
 
-    With the positions or the open orders unanswered the handler does not return, it
-    DIES: ``connected_event`` raises ``TimeoutError`` out of a task eventkit started and
-    nobody awaits. The world's part is that this is on record, at the instant it happened.
-    What production is left with (a process that stays up with no pulse, no link probe
-    and no positions, and nothing that tries again) is reported upward as a finding of
-    its own, for the pinned-sequences component; a change that makes production retry or
-    report the failed sync changes those two rows of this test."""
+    With the positions or the open orders unanswered the handler's setup does not complete.
+    Until BUG-69 was fixed it DIED there: ``connected_event`` raised ``TimeoutError`` out of
+    a task eventkit started and nobody awaits, and nothing tried again (the model's FN-V).
+    By the owner's decision 17a production now retries and never exits: the handler says
+    so once, forces its reconnect path and returns. So the boot is over at the same
+    instant as before; what is left on the loop is production's own reconnect loop, which
+    runs the setup again on its backoff; nothing is left unretrieved; and until a setup
+    completes the process refuses every opening (``_ib_setup_pending``)."""
     world.gateway.answers[withheld] = False
     before = world.loop.elapsed()
     world.restart()
     trader = world.trader
     assert trader._in_connected_event is False              # production's own flag: the handler is over
     assert world.loop.elapsed() - before == pytest.approx(took)
-    assert asyncio.all_tasks(world.loop) == set()
-    swallowed = world.take_swallowed()
-    if died_of is None:
-        assert swallowed == []
-    else:
-        [died] = swallowed
-        assert (died.source, died.message, died.error) == (
-            'task', 'Task exception was never retrieved: Trader.connected_event', died_of)
-        assert died.at == pytest.approx(before + took)
+    left = sorted(task.get_coro().__qualname__ for task in asyncio.all_tasks(world.loop))
+    assert left == (['Trader.disconnected_event'] if retried else [])
+    assert trader._ib_setup_pending() is retried
+    assert world.take_swallowed() == []
     world.check()
 
 
@@ -589,9 +587,9 @@ def test_a_connect_handler_that_is_not_over_in_time_is_a_boot_that_failed(world,
     assert world.loop.elapsed() - before == pytest.approx(10.0 + 20.0)     # connect()'s own ten seconds, and the bound
     assert world.trader is None and asyncio.all_tasks(world.loop) == set() and not world.gateway.session_up
     # The handler was waiting for the positions when the process was ended under it: its
-    # request died with the socket. That is on record like any other task that died.
-    [left] = world.take_swallowed()
-    assert (left.source, left.error) == ('task', 'ConnectionError: Socket disconnect')
+    # request died with the socket. Production catches that now (a setup that fails on a
+    # first connect: BUG-69, decision 17a), so no task died of it and nothing is on record.
+    assert world.take_swallowed() == []
     world.check()                                           # the hung wait was shown to the caller: no fault
     world.gateway.answers['positions'] = True
     world.boot()
@@ -758,16 +756,17 @@ def _sets_on_others(source: str) -> set:
     return found
 
 
-def test_the_harness_sets_nothing_on_production_but_through_the_runtime_and_three_seams():
+def test_the_harness_sets_nothing_on_production_but_through_the_runtime_and_four_seams():
     """``REPLACED`` is held to what goes through ``Runtime.patch`` / ``tap`` / ``setenv``. A
     plain assignment would walk round that. So the two modules of the world are held to
     this too: they assign to nothing that is not their own, but for the Runtime's one
     ``setattr`` (and the ``delattr`` / ``setattr`` that undo it), its one write of the
-    environment, and the three seams the World sets on the Trader it has just built."""
+    environment, and the four seams the World sets on the Trader it has just built."""
     assert _sets_on_others(HARNESS[0].read_text()) == {
         ('World.__init__', 'World.current'), ('World.close', 'World.current'),
         ('World.boot', 'trader._order_instant'), ('World.boot', 'trader._startup_reconciled'),
-        ('World.boot', 'trader.executioner._audit_timeout')}
+        ('World.boot', 'trader.executioner._audit_timeout'),
+        ('World.boot', 'trader.executioner._cancel_log_clock')}
     assert _sets_on_others(HARNESS[1].read_text()) == {
         ('Runtime.__enter__', 'Runtime.current'), ('Runtime._remove', 'Runtime.current'),
         ('Runtime.patch', 'setattr(owner, name, value)'),
@@ -1034,7 +1033,7 @@ def test_the_risk_limits_are_what_risk_limits_load_read_from_the_worlds_yaml(mon
     monkeypatch.setattr(RiskLimits, 'load', staticmethod(spy))
     with World(risk_limits={'max_open_orders': 77, 'max_daily_loss': 123.0}) as instance:
         file = instance.config_dir / 'trader.yaml'
-        assert loads == [((), {}, str(file))]                   # no path handed over: the world's TRADER_CONFIG
+        assert loads == [((None,), {}, str(file))]              # no path handed over (None): the world's TRADER_CONFIG
         assert yaml.safe_load(file.read_text()) == {'risk_limits': {
             'max_open_orders': 77, 'max_daily_loss': 123.0, 'max_signals_per_hour': 100_000}}
         limits = instance.trader.risk_gate.limits
@@ -2620,6 +2619,10 @@ def test_production_waits_keep_their_values_and_cost_nothing():
         # The one wait a world changes ends only by completing; it is set on the instance,
         # so the class constant (and the placement deadline derived from it) is production's.
         assert instance.trader.executioner._audit_timeout == World.AUDIT_PATIENCE == 120.0
+        # The one clock of the executioner that the name ``time`` does not reach is the world's too:
+        # the class has the real one (bound when it was made), the executioner of a World does not.
+        assert vars(TradeExecutioner)['_cancel_log_clock'].__func__ is time.monotonic
+        assert instance.trader.executioner._cancel_log_clock() == instance.loop.time()
         assert limit(instance, 'SELL', 100, 11.0, 'resting').is_success()
         at = instance.loop.elapsed()
         reply = market(instance, 'SELL', 100, 'close')
@@ -2719,10 +2722,17 @@ def test_every_clock_read_on_the_order_path_is_the_worlds_or_on_the_reviewed_lis
             unreviewed[name] = different
     assert unreviewed == {}, f'clock reads (found, reviewed) that differ from runtime.CLOCK_READS: {unreviewed}'
 
-    kinds = {fakes.STAMP, fakes.CALENDAR, fakes.THREAD, fakes.SEAM, fakes.ON_THE_LOOP, fakes.IDLE}
+    kinds = {fakes.STAMP, fakes.CALENDAR, fakes.THREAD, fakes.SEAM, fakes.ON_THE_LOOP, fakes.IDLE, fakes.ARGUMENT}
     entries = [entry for functions in CLOCK_READS.values() for entry in functions.values()]
     assert all(count > 0 and kind in kinds and len(why) > 15 for count, kind, why in entries)
-    assert (sum(count for count, _kind, _why in entries), len(entries), len(CLOCK_READS)) == (67, 56, 20)
+    assert (sum(count for count, _kind, _why in entries), len(entries), len(CLOCK_READS)) == (82, 65, 24)
+    # What is on the list as "no clock: a parameter" is spelt as a contract's argument (``_.now``)
+    # at least as often as it is counted. (A real ``datetime.now()`` in one of those functions
+    # would be one read MORE than is reviewed, and fail above.)
+    for name, functions in CLOCK_READS.items():
+        source = Path(importlib.import_module(name).__file__).read_text()
+        counted = sum(count for count, kind, _why in functions.values() if kind == fakes.ARGUMENT)
+        assert source.count('_.now') >= counted, name
     # Nothing that waits is on the wall clock but the lifecycle tracker's own threads.
     waits = {name for name, functions in CLOCK_READS.items()
              for _count, kind, _why in functions.values() if kind == fakes.THREAD}
@@ -2739,7 +2749,12 @@ def test_every_clock_read_on_the_order_path_is_the_worlds_or_on_the_reviewed_lis
         reads, time_names, bare = clock_reads(source)
         assert time_names == {'time'} and bare == set(), module.__name__
         assert sum(counts['time'] for counts in reads.values()) > 0, module.__name__
-        assert fakes.unreached_time_reads(source) == {}, module.__name__
+        # (But for what is reviewed: one read, in the executioner, which World.boot replaces by
+        # its own name on the executioner it is given. It is on CLOCK_READS as a seam.)
+        unreached = fakes.unreached_time_reads(source)
+        assert unreached == fakes.UNREACHED.get(module.__name__, {}), module.__name__
+        for function, count in unreached.items():
+            assert CLOCK_READS[module.__name__][function][:2] == (count, fakes.SEAM), (module.__name__, function)
         imports = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Import)
                    and any(alias.name == 'time' for alias in node.names)]
         assert [node.col_offset for node in imports] == [0], module.__name__      # one import, at the top level
@@ -3009,10 +3024,15 @@ def test_a_worlds_life_imports_the_reviewed_modules_and_none_of_them_in_mid_life
     ``execution_model.world``, as a script of the model's would begin, and that import has
     to put both in place before anything of ``trader`` is imported: otherwise ``trader``
     would be logging into that home's ``.local/share/mmr`` and the World would refuse to
-    boot there."""
+    boot there.
+
+    Nor is it given the suite's scratch configuration directory (``MMR_CONFIG_DIR``, and the
+    name of the directory the suite guards: tests/config_dir_guard.py, BUG-452). A script of
+    the model's has neither; its configuration directory is the default one under its own
+    home, which is this test's."""
     environment = dict(os.environ, PYTHONPATH=os.pathsep.join([str(REPOSITORY / 'tests'), str(REPOSITORY)]),
                        PYTHONDONTWRITEBYTECODE='1', HOME=str(tmp_path))
-    for name in ('MMR_LOG_DIR', 'MMR_PYTEST'):
+    for name in ('MMR_LOG_DIR', 'MMR_PYTEST', 'MMR_CONFIG_DIR', 'MMR_PYTEST_GUARDED_CONFIG_DIR'):
         environment.pop(name, None)
     assert _A_LIFE.lstrip().splitlines()[1] == 'import execution_model.world as world_module'
     done = subprocess.run([sys.executable, '-c', _A_LIFE], cwd=REPOSITORY, env=environment, capture_output=True,
@@ -3289,7 +3309,8 @@ def test_in_real_time_a_journal_attached_after_the_replays_second_leaves_the_tra
 def test_the_whole_boot_runs_clean_against_the_gateway_with_the_reconciliation_and_logging_on(caplog):
     """Tiers 1 and 2 skip the report-only reconciliation eight seconds after connect, and
     run with logging off. Here both are on, on the real event store, for a flat account:
-    production logs nothing at WARNING or above, the gateway is asked for nothing it does
+    production logs nothing at WARNING or above but the one line a World asks for (the
+    trader's half of the gateway recovery is off), the gateway is asked for nothing it does
     not handle, and no task of the boot is left running."""
     reconciled = []
     with caplog.at_level(logging.DEBUG):
@@ -3310,7 +3331,11 @@ def test_the_whole_boot_runs_clean_against_the_gateway_with_the_reconciliation_a
             assert instance.take_swallowed() == []
             instance.check()
     loud = [(record.name, record.getMessage()) for record in caplog.records if record.levelno >= logging.WARNING]
-    assert loud == []
+    # One line, and it is the world's own doing: a World runs with the trader's half of the
+    # gateway recovery off (World.constructor_arguments), and production says what that means.
+    assert loud == [('trading_runtime', 'gateway recovery: gateway_lost_after_s is 0 - this trader_service states '
+                     'nothing for the gateway watchdog, so a gateway logged out of IBKR with its API port up will '
+                     'NOT be restarted')]
     said = '\n'.join(record.getMessage() for record in caplog.records)
     for line in ('trading mode verified: paper, account: DU_SIM01', 'order-lifecycle tracker attached',
                  'reconcile: no divergence', 'pulse ib_connected=True ib_upstream=True'):

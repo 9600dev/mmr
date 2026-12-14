@@ -164,6 +164,7 @@ import trader.messaging.trader_service_api                      # noqa: E402,F40
 import trader.trading.execution_replay                          # noqa: E402,F401
 import trader.trading.order_lifecycle                           # noqa: E402,F401
 import trader.trading.position_sizing                           # noqa: E402,F401
+import trader.trading.proposal_authorization                    # noqa: E402,F401
 import trader.trading.proposal_outcome                          # noqa: E402,F401
 import trader.trading.reconciliation                            # noqa: E402,F401
 import trader.trading.trading_filter                            # noqa: E402,F401
@@ -174,7 +175,8 @@ from .vloop import VirtualClock, VirtualLoop, _in_creation_order               #
 __all__ = [
     'AbsentStrategyService', 'CLOCKED', 'CLOCK_READS', 'DEFERRED', 'ENVIRONMENT', 'LOOP', 'MemoryEvents', 'NoReply',
     'NullMessageBus', 'NullPublisher', 'OPERATOR_ROOTS', 'REPLACED', 'Replaced', 'Runtime', 'SENTRY', 'Sentry',
-    'SocketlessRPCServer', 'Swallowed', 'Trespass', 'Violation', 'WORLD_CLOCK', 'WORLD_MODULES', 'clock_reads',
+    'SocketlessRPCServer', 'Swallowed', 'Trespass', 'UNREACHED', 'Violation', 'WORLD_CLOCK', 'WORLD_MODULES',
+    'clock_reads',
     'dates', 'forget_process_state', 'reconstruct_rpc_error', 'unreached_time_reads', 'unreviewed_clock_reads',
     'wait_out_midnight',
 ]
@@ -1513,6 +1515,8 @@ THREAD = 'real: a thread waits'     # a wait that runs on a real thread, against
 SEAM = 'replaced through a seam'    # the world answers instead, through a seam production provides
 ON_THE_LOOP = "the world's"         # it runs the event loop, under a name the scan takes for a clock
 IDLE = 'not run in a World'         # code no World reaches; the reason says why
+ARGUMENT = 'no clock: a parameter'  # a parameter CALLED ``now``, read through a contract's argument (``_.now``): the
+                                    # scan takes any attribute of that name for a clock, and this one is handed in
 
 _HISTORY = 'bar history: nothing in a World downloads or reads bars'
 _BACKUP = 'backups and restores are operator acts outside a World'
@@ -1535,6 +1539,10 @@ CLOCK_READS = {
     'trader.trading.executioner': {
         'TradeExecutioner._log_event': (1, CALENDAR, 'the timestamp of an audit row. The risk gate measures its '
                                         'hour and its day against these, on the same real clock'),
+        'TradeExecutioner': (1, SEAM, '_cancel_log_clock, bound to the real monotonic clock when the class is made '
+                             '(BUG-271): the 300 s window in which "a cancel that is not made" is said at ERROR '
+                             'once. World.boot puts the world\'s clock there, on the executioner it has just '
+                             'been given (UNREACHED). It decides the LEVEL of a log line and nothing else'),
     },
     'trader.trading.order_lifecycle': {
         'OrderLifecycleTracker.record_submission': (2, THREAD, 'the submission-audit wait, on a worker thread: the '
@@ -1547,9 +1555,31 @@ CLOCK_READS = {
                                         'the world (Runtime.starved)'),
     },
     'trader.trading.risk_gate': {
-        'RiskGate.evaluate': (1, CALENDAR, 'the order-rate window is the last REAL hour: a World sets the rate '
-                              'limits not to bind unless a scenario says so'),
+        'RiskGate._recent_order_count': (1, CALENDAR, 'the order-rate window is the last REAL hour: a World sets '
+                                         'the rate limits not to bind unless a scenario says so. (The read left '
+                                         'RiskGate.evaluate with the extraction of gate_decision.)'),
         'RiskGate._daily_open_notional': (1, CALENDAR, 'the turnover day starts at local midnight'),
+    },
+    'trader.data.proposal_expiry': {
+        'is_expired': (3, ARGUMENT, 'the deal postcondition reads the function\'s PARAMETER ``now``; the clock is '
+                       'its caller\'s (TraderServiceApi.place_expressive_order, ProposalStore.expire_stale)'),
+    },
+    'trader.trading.quote_usability': {
+        'opening_quote_gap': (1, ARGUMENT, 'the deal postcondition reads the PARAMETER ``now``. Nothing on an order '
+                              'path calls the rule yet (decision 7 is built as a rule and a setting only)'),
+    },
+    'trader.trading.gateway_recovery': {
+        'statement_of': (2, ARGUMENT, 'the deal contracts read the PARAMETER ``now``: the module is pure'),
+        'watchdog_gate': (2, ARGUMENT, 'likewise (the specification of the gateway\'s watchdog script)'),
+        'watchdog_step': (1, ARGUMENT, 'likewise: a postcondition over the PARAMETER ``now``'),
+    },
+    'trader.trading.gateway_marker': {
+        'MarkerWriter.write': (1, IDLE, 'read_at of what the writer saw. No MarkerWriter exists in a World: the '
+                               'trader\'s half of the gateway recovery is off there (gateway_lost_after_s=0, '
+                               'World.constructor_arguments)'),
+        'MarkerWriter._run': (1, IDLE, 'likewise, on the writer\'s own thread'),
+        'MarkerWriter.drain': (3, IDLE, 'a REAL wait for the writer\'s thread, two seconds at most: it would be a '
+                               'wait on the wall clock inside a World, which is one reason a World has no writer'),
     },
     'trader.messaging.trader_service_api': {
         'TraderServiceApi.place_expressive_order': (1, CALENDAR, 'the age of a proposal against its time to live. '
@@ -1635,6 +1665,16 @@ CLOCK_READS = {
     },
 }
 
+# The reads of ``time`` in a module of ``CLOCKED`` that the replacement of the module's name does
+# NOT reach (``unreached_time_reads``), each one reviewed: module -> {function: how many}. A
+# module of CLOCKED is one whose waits the world believes are its own, so a read that is
+# bound to the real clock when the module is imported is replaced BY ITS OWN NAME, as one of
+# the world's seams (``World.boot``), or it is not allowed there at all. Anything that is not on
+# this list fails the inventory test.
+UNREACHED = {
+    'trader.trading.executioner': {'TradeExecutioner': 1},     # _cancel_log_clock: a seam World.boot sets
+}
+
 # Every ``trader`` module a World's life imports (boot, both order paths, standalone, resize,
 # cancel, a drop, the reconciliation, a restart). A test runs that life in a fresh process
 # and holds this list to it; the inventory covers every module here that is not DEFERRED.
@@ -1644,23 +1684,29 @@ WORLD_MODULES = (
     'trader.common.listener_helpers', 'trader.common.logging_helper', 'trader.common.reactivex',
     'trader.config', 'trader.container', 'trader.data', 'trader.data.bar_quality', 'trader.data.data_access',
     'trader.data.db_backup', 'trader.data.duckdb_store', 'trader.data.event_store',
-    'trader.data.execution_journal', 'trader.data.market_data', 'trader.data.market_session',
-    'trader.data.position_groups', 'trader.data.proposal_expiry', 'trader.data.proposal_store',
-    'trader.data.proposal_transitions', 'trader.data.server_order_journal', 'trader.data.store',
-    'trader.data.universe', 'trader.listeners', 'trader.listeners.ib_history_worker',
-    'trader.listeners.ib_informational', 'trader.listeners.ibreactive', 'trader.messaging',
-    'trader.messaging.clientserver', 'trader.messaging.strategy_service_api',
-    'trader.messaging.trader_service_api', 'trader.objects', 'trader.strategy',
-    'trader.strategy.auto_executor', 'trader.strategy.execution_intents', 'trader.strategy.execution_queue',
-    'trader.strategy.parameters', 'trader.strategy.strategy_runtime', 'trader.trading',
-    'trader.trading.approved_order', 'trader.trading.book', 'trader.trading.execution_replay',
-    'trader.trading.executioner', 'trader.trading.exit_class', 'trader.trading.ib_farms',
-    'trader.trading.order_acceptance', 'trader.trading.order_lifecycle', 'trader.trading.order_math',
-    'trader.trading.order_reference', 'trader.trading.order_split', 'trader.trading.order_structure',
-    'trader.trading.order_validator', 'trader.trading.portfolio', 'trader.trading.position_sizing',
-    'trader.trading.proposal', 'trader.trading.proposal_outcome', 'trader.trading.protective_stop',
-    'trader.trading.reconciliation', 'trader.trading.risk_gate', 'trader.trading.strategy',
-    'trader.trading.trading_filter', 'trader.trading.trading_runtime',
+    'trader.data.execution_journal', 'trader.data.fill_pairing', 'trader.data.lock_retry',
+    'trader.data.market_data', 'trader.data.market_session', 'trader.data.position_groups',
+    'trader.data.proposal_expiry', 'trader.data.proposal_store', 'trader.data.proposal_transitions',
+    'trader.data.server_order_journal', 'trader.data.store', 'trader.data.universe', 'trader.listeners',
+    'trader.listeners.ib_history_worker', 'trader.listeners.ib_informational', 'trader.listeners.ibreactive',
+    'trader.messaging', 'trader.messaging.clientserver', 'trader.messaging.strategy_service_api',
+    'trader.messaging.trader_service_api', 'trader.objects', 'trader.strategy', 'trader.strategy.auto_executor',
+    'trader.strategy.execution_intents', 'trader.strategy.execution_queue', 'trader.strategy.parameters',
+    'trader.strategy.signal_handoff', 'trader.strategy.strategy_runtime', 'trader.trading',
+    'trader.trading.approved_order', 'trader.trading.base_amount', 'trader.trading.book',
+    'trader.trading.config_findings', 'trader.trading.emergency_quantity', 'trader.trading.execution_replay',
+    'trader.trading.executioner', 'trader.trading.exit_class', 'trader.trading.gate_decision',
+    'trader.trading.gate_evidence', 'trader.trading.gate_valuation', 'trader.trading.gateway_marker',
+    'trader.trading.gateway_recovery', 'trader.trading.ib_farms', 'trader.trading.order_acceptance',
+    'trader.trading.order_lifecycle', 'trader.trading.order_math', 'trader.trading.order_reference',
+    'trader.trading.order_split', 'trader.trading.order_structure', 'trader.trading.order_validator',
+    'trader.trading.portfolio', 'trader.trading.position_sizing', 'trader.trading.proposal',
+    'trader.trading.proposal_authorization', 'trader.trading.proposal_outcome',
+    'trader.trading.protective_stop', 'trader.trading.quote_usability', 'trader.trading.reconciliation',
+    'trader.trading.reduction_capacity', 'trader.trading.reservation_release', 'trader.trading.resize_plan',
+    'trader.trading.risk_gate', 'trader.trading.service_identity', 'trader.trading.signal_decision',
+    'trader.trading.strategy', 'trader.trading.submission_outcome', 'trader.trading.trading_filter',
+    'trader.trading.trading_runtime',
 )
 
 # Imported with the trader and never RUN by it: the strategy service's side. Their clock
@@ -1668,7 +1714,9 @@ WORLD_MODULES = (
 # the design), not here; ``auto_executor`` is already in ``CLOCKED`` for that day.
 DEFERRED = (
     'trader.strategy.auto_executor', 'trader.strategy.execution_intents', 'trader.strategy.execution_queue',
-    'trader.strategy.parameters', 'trader.strategy.strategy_runtime',
+    'trader.strategy.parameters', 'trader.strategy.signal_handoff', 'trader.strategy.strategy_runtime',
+    # The executor's own pure rules: nothing but ``auto_executor`` imports them.
+    'trader.trading.emergency_quantity', 'trader.trading.signal_decision',
 )
 
 # A clock read on ANY object (but ``asyncio``, whose sleep is the loop's): ``datetime.now``,
