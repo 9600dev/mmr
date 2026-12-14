@@ -1374,7 +1374,8 @@ def test_each_named_kind_of_proposal_is_resumed_as_the_order_that_was_reviewed(
 # stated here, one case per key and per fate of the first attempt, so that
 # each is known to fail today and a repair of one is seen as that one passing.
 # (One has been repaired since, for the proposal these cases write, and is
-# seen passing: the quantity to submit - remediation unit U05, further down.)
+# seen passing: the quantity to submit - remediation unit U05, further down.
+# That key is merged twice, above the reviewed quantity and below it.)
 
 _AN_AMBIGUOUS_FIRST_ATTEMPT = ['the reply is lost after the trader placed', 'the request never arrives']
 
@@ -1418,6 +1419,7 @@ _KEYS_APPROVAL_READS = {
     'an intent id': (BHP, {'client_intent_id': 'orb_bhp:open:other'}),
     'an owner label': (BHP, {'strategy': 'someone_else'}),
     'a quantity to submit': (BHP, {'submission_quantity': 99.0}),
+    'a smaller quantity to submit': (BHP, {'submission_quantity': 7.0}),
     'the conId of another listing of the same type, venue and currency': (AMD, {'con_id': NVDA.con_id}),
 }
 _KEYS_APPROVAL_DOES_NOT_READ = {
@@ -1461,7 +1463,14 @@ _A_RETRY_IS_REBUILT_FROM_THE_METADATA = pytest.mark.xfail(strict=True, reason=(
 # proposal sized by an AMOUNT still sends what the key holds - its recorded
 # residual, tests/test_approve_reviewed_size.py. The cases here state a
 # quantity, so they say nothing about that.)
-_HOLDS_SINCE_UNIT_U05 = ('a quantity to submit',)
+#
+# The same key merged BELOW the reviewed quantity - 7 into BUY 40 - is two
+# more binding cases, written after that unit: the marker never stood on
+# them. The two above merge 99, and a resume that sends the SMALLER of the
+# reviewed quantity and the key ("never more than was reviewed") passes
+# those. It would retry BUY 40 as BUY 7: refused and filed FAILED / never
+# sent beside the first order, or placed as an order nobody reviewed.
+_HOLDS_SINCE_UNIT_U05 = ('a quantity to submit', 'a smaller quantity to submit')
 
 
 @pytest.mark.parametrize('lost', _AN_AMBIGUOUS_FIRST_ATTEMPT)
@@ -1486,7 +1495,7 @@ def test_no_single_key_merged_while_the_row_is_approved_changes_the_retry(store_
       submission_quantity   nothing any more: the retry is BUY 40 again. Until
                             remediation unit U05 (BUG-06) it was the same
                             refusal, FAILED / never sent beside the order /
-                            BUY 99 placed
+                            BUY 99 placed (BUY 7, where 7 was merged)
       con_id                the same refusal beside the AMD order / BUY 40 NVDA
                             is placed for a proposal reviewed as AMD
     """
