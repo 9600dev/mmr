@@ -39,6 +39,18 @@ _DEAD = {'Cancelled', 'ApiCancelled', 'Inactive'}
 # terminal sets contain. The broker's answer arrives with the reconnect
 # replay, which is what resolves the row.
 _TRANSPORT_STATUSES = {'Disconnected'}
+# Marks on a queue item (its fourth element), never in a row: the row is the
+# durable snapshot and what snapshot() returns.
+#   _RECEIPT_BELOW_COMPLETED - a receipt handed over as completed inside a
+#     replay window that shows fewer shares than the order is known to have
+#     executed. The journal advances to the receipt's cumulative quantity
+#     only, so each execution of an order that completed while nobody was
+#     listening keeps its own shares and price.
+#   _REMAINDER - the stored row with no receipt: journals what such receipts
+#     left of the row's filled quantity, by the rule for a quantity that has
+#     no receipt.
+_RECEIPT_BELOW_COMPLETED = 'receipt-below-completed'
+_REMAINDER = 'remainder'
 
 
 def _number(value, default=0.0) -> float:
@@ -104,6 +116,12 @@ class OrderLifecycleTracker:
         # an observation of this connection (marked_snapshot(): observedSinceReplay).
         self._replay_generation = 0
         self._observed_generation: dict[str, int] = {}
+        # The replay window: begin_replay() opens it, end_replay() closes it
+        # (mark_replay_complete() too). Only inside it is a receipt journaled
+        # below its row's filled quantity, and every identity that happened to
+        # is remembered here until the window closes and the rest is journaled.
+        self._replay_open = False
+        self._replay_capped: dict[str, None] = {}
         self._closed = threading.Event()
         self._wake = threading.Event()
         self._delivery_wake = threading.Event()
@@ -144,11 +162,18 @@ class OrderLifecycleTracker:
                 self._unproven_trades.clear()
                 self._permanent_identities.clear()
                 self._scoped_identities.clear()
+                short = []
                 for cumulative, notional, payload in persisted:
                     row = self._restore_checkpoint(cumulative, notional, payload)
                     self._snapshots[row['identity']] = row
                     self._acceptance_rows[row['identity']] = dict(row)
                     self._remember_identity(row)
+                    if cumulative < row['filled']:
+                        # The process stopped between a replay's receipt and
+                        # the end of its window: the ledger is short of what
+                        # this row says was executed. (A tracker that journals
+                        # every observation up to its row leaves no such row.)
+                        short.append(row['identity'])
                 self._identity_conflicts = {
                     identity for identities in self._scoped_identities.values()
                     if len(identities) > 1
@@ -158,15 +183,26 @@ class OrderLifecycleTracker:
                     # An old duplicate audit fill cannot be undone by replay.
                     self._identity_error = 'ambiguous persisted broker identities; reconciliation required'
                     self._replay_required = True
-                for _ in range(self._queue.qsize()):
+                buffered_count = self._queue.qsize()
+                # Journaled first: durable truth before what was heard since.
+                self._queue_remainders(short)
+                capped: dict[str, None] = {}
+                for _ in range(buffered_count):
                     buffered = self._queue.get_nowait()
                     raw = buffered[0]
                     receipt = buffered[2] if len(buffered) > 2 else None
+                    mark = buffered[3] if len(buffered) > 3 else None
                     try:
+                        if mark == _REMAINDER:
+                            continue  # of a row that is gone; made again below
                         row = self._store_observation(raw, receipt)
                         # Replace before task_done: flush must not observe a
                         # drained queue while startup still holds observations.
-                        self._queue.put_nowait((raw, row, receipt))
+                        if mark is None:
+                            self._queue.put_nowait((raw, row, receipt))
+                        else:
+                            capped[row['identity']] = None
+                            self._queue.put_nowait((raw, row, receipt, mark))
                     except ValueError as exc:
                         self._ingest_error = str(exc)
                         self._unread = self._unread or f'{self._name_row(raw)}: {exc}'
@@ -174,6 +210,12 @@ class OrderLifecycleTracker:
                         logging.exception('buffered broker identity requires replay')
                     finally:
                         self._queue.task_done()
+                # Receipts journaled below their row before the journal was
+                # attached: remembered under the identities they have now,
+                # and completed here when their window has already closed.
+                self._replay_capped = capped if self._replay_open else {}
+                if not self._replay_open:
+                    self._queue_remainders(capped)
             self._worker = threading.Thread(target=self._run, name='broker-events', daemon=True)
             self._delivery_worker = threading.Thread(target=self._delivery_loop,
                                                      name='broker-audit-outbox', daemon=True)
@@ -400,6 +442,8 @@ class OrderLifecycleTracker:
         A replay in which the tracker refused an observation is not complete,
         wherever the refused order stood in the broker's answer and whatever
         was journaled after it: that order was not ingested."""
+        if self._replay_open:
+            self.end_replay()
         if (self._queue.unfinished_tasks or self._ingest_error or self._persist_error
                 or self._identity_error):
             return False
@@ -416,9 +460,52 @@ class OrderLifecycleTracker:
         callback, an open-order read)."""
         with self._lock:
             self._replay_generation += 1
+            self._replay_open = True
         self._replay_required = True
         self._ingest_error = ''
         self._unread = ''
+
+    def end_replay(self) -> None:
+        """Close the replay window: the broker's answer has been handed over,
+        or the replay gave up.
+
+        Inside the window a receipt of a completed order that showed fewer
+        shares than the order executed was journaled as its own shares only.
+        What those receipts left of each such order's executed quantity is
+        journaled now, once, behind the replay's own observations. Never
+        raises: it runs in the replay's ``finally``."""
+        try:
+            with self._lock:
+                self._replay_open = False
+                capped, self._replay_capped = self._replay_capped, {}
+                self._queue_remainders(capped)
+            if not capped:
+                return
+            self._wake.set()
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                if self._event_store is not None:
+                    self.flush()       # as _observe: read-after-write off the broker loop
+        except Exception as exc:
+            self._ingest_error = str(exc)
+            self._replay_required = True
+            logging.exception('closing the replay window failed')
+
+    def _queue_remainders(self, identities) -> None:
+        """Caller holds ``_lock``. One item per identity: its stored row, with
+        no receipt. A full queue leaves the ledger short of that row until the
+        next replay or start, and says a replay is owed."""
+        try:
+            for identity in identities:
+                stored = self._snapshots.get(identity)
+                if stored is not None:
+                    row = dict(stored)
+                    self._queue.put_nowait((row, row, None, _REMAINDER))
+        except queue.Full:
+            self._ingest_error = 'broker event queue full; execution replay required'
+            self._replay_required = True
+            logging.critical(self._ingest_error)
 
     def replay_refusal(self) -> tuple[str, bool]:
         """(what the tracker refused to read since the last ``begin_replay()``,
@@ -564,7 +651,17 @@ class OrderLifecycleTracker:
                 row = self._store_observation(raw, receipt)
                 # The receipt belongs to this raw FIFO observation, including
                 # when startup rebinds its provisional logical identity.
-                self._queue.put_nowait((raw, row, receipt))
+                if (self._replay_open and completed and execution is not None
+                        and 0 < row['execution']['cumQty'] < row['filled']):
+                    # One execution of an order the replay reports as done
+                    # with more than this receipt shows. The row keeps the
+                    # completed quantity; the journal takes this receipt's
+                    # shares now and the rest from the receipts that follow
+                    # or, failing those, when the window closes.
+                    self._replay_capped[row['identity']] = None
+                    self._queue.put_nowait((raw, row, receipt, _RECEIPT_BELOW_COMPLETED))
+                else:
+                    self._queue.put_nowait((raw, row, receipt))
             if row['orderId']:
                 self._resolve_waiters(row['orderId'])
             self._wake.set()
@@ -738,7 +835,10 @@ class OrderLifecycleTracker:
                     except queue.Empty:
                         pass
                 if pending is not None:
-                    self._persist_observation(pending[1])
+                    if len(pending) > 3:
+                        self._persist_observation(pending[1], pending[3])
+                    else:
+                        self._persist_observation(pending[1])
                     # This thread's own failure only: a journal write that
                     # landed says nothing about an observation that was refused.
                     self._persist_error = ''
@@ -773,7 +873,7 @@ class OrderLifecycleTracker:
                 self._delivery_wake.wait(.1)
                 self._delivery_wake.clear()
 
-    def _persist_observation(self, row):
+    def _persist_observation(self, row, mark=None):
         assert self._journal is not None
         identity = row['identity']
         with self._journal.transaction() as conn:
@@ -786,10 +886,16 @@ class OrderLifecycleTracker:
                 row = self._merge_observation(row, self._restore_checkpoint(cumulative, notional, payload))
             else:
                 cumulative, notional, terminal = 0.0, 0.0, None
-            execution = row.get('execution')
+            # A remainder is the stored row with no receipt, whatever receipt
+            # that row last carried.
+            execution = None if mark == _REMAINDER else row.get('execution')
             if execution and execution['execId']:
                 conn.execute('INSERT OR IGNORE INTO broker_execution_receipts VALUES (?, ?)',
                              [row['account'] + ':' + execution['execId'], json.dumps(execution)])
+            if (mark == _RECEIPT_BELOW_COMPLETED and execution
+                    and max(cumulative, execution['cumQty']) < row['filled']):
+                self._persist_receipt_below_completed(conn, row, execution, cumulative, notional, terminal)
+                return
             new_cumulative = max(cumulative, row['filled'])
             delta = new_cumulative - cumulative
             new_notional = new_cumulative * row['avgFillPrice']
@@ -840,6 +946,50 @@ class OrderLifecycleTracker:
                          'ON CONFLICT(identity) DO UPDATE SET cumulative=excluded.cumulative, '
                          'notional=excluded.notional, terminal=excluded.terminal, snapshot=excluded.snapshot',
                          [identity, cumulative, notional, terminal, json.dumps(row)])
+
+    def _persist_receipt_below_completed(self, conn, row, execution, cumulative, notional, terminal):
+        """Journal one receipt of a replay up to ITS cumulative quantity.
+
+        The row says more was executed than this receipt shows (the completed
+        order's own quantity, as a rule). The journal advances to the
+        receipt's cumulative quantity only; the snapshot written is the row,
+        unchanged - status, completed quantity and all - so a reader of the
+        tracker, and a restart on this journal, see what they saw before. The
+        receipts that follow, the item ``end_replay`` queues, or the one a
+        restart queues for a journal left here, journal the rest and whatever
+        the order's end still owes (its cancellation row).
+
+        The delta is priced only when it is this receipt's own shares. The
+        row's average is that of a quantity not journaled yet and prices
+        nothing here; the notional checkpoint advances by what was priced
+        when the cost before it is known, and is unknown otherwise."""
+        identity = row['identity']
+        new_cumulative = max(cumulative, execution['cumQty'])
+        delta = new_cumulative - cumulative
+        if delta > 0:
+            # Its own shares: up to what subtracting two floats can lose.
+            covered = (abs(execution['shares'] - delta) <= 1e-12 * max(new_cumulative, 1.0)
+                       and 0 < execution['price'] < sys.float_info.max)
+            price = execution['price'] if covered else 0.0
+            cost = notional + delta * price
+            notional = cost if covered and (cumulative == 0 or notional > 0) and math.isfinite(cost) else 0.0
+            metadata = {'status': row['status'], 'cumulative_filled': new_cumulative,
+                        # after THIS checkpoint: the row's own remainder and
+                        # the executed shares the journal does not hold yet
+                        'remaining': (None if row['remaining'] is None
+                                      else row['remaining'] + (row['filled'] - new_cumulative)),
+                        'broker_identity': identity, 'broker_status': row['brokerStatus'],
+                        'fill_quantity_known': row['fillQuantityKnown'],
+                        'price_evaluable': covered, 'execId': execution['execId']}
+            if terminal == 'dead':
+                metadata['superseded'] = 'Cancelled'
+            event = self._event(row, EventType.ORDER_FILLED, delta, price, metadata)
+            self._outbox(conn, f'{identity}:fill:{new_cumulative:.12g}', event)
+            cumulative = new_cumulative
+        conn.execute('INSERT INTO broker_order_progress VALUES (?, ?, ?, ?, ?) '
+                     'ON CONFLICT(identity) DO UPDATE SET cumulative=excluded.cumulative, '
+                     'notional=excluded.notional, terminal=excluded.terminal, snapshot=excluded.snapshot',
+                     [identity, cumulative, notional, terminal, json.dumps(row)])
 
     @staticmethod
     def _event(row, kind, quantity, price, metadata):

@@ -1175,10 +1175,6 @@ def test_a_replay_with_an_order_the_tracker_could_not_read_is_never_acknowledged
     assert journal.tracker.health['replay_required'] is True and journal.tracker.health['healthy'] is False
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW-WP07-A: the completed order\'s filledQuantity is applied on the FIRST receipt of the '
-    'history answer, so an order that completed in several executions is journaled as one row at price 0 / '
-    'price_evaluable False although the answer carries every execution price'))
 def test_a_fill_in_two_executions_keeps_its_prices_when_it_is_learned_in_a_replay(journal):
     """The stop sold 50 at 9.40 and 50 at 9.30 while MMR was not listening.
     The broker's answer has the completed order (100 executed) and both
