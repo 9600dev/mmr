@@ -2965,6 +2965,19 @@ class Trader():
     # A same-session, own-client reservation this young may still have its
     # order-status callback in flight; its absence proves nothing yet.
     _PHANTOM_SETTLE_GRACE_S = 30.0
+    # The two verdicts of _classify_reservation that retire a claim on its
+    # ABSENCE from the broker's view, not on broker evidence, with the reason
+    # each writes to server_reservation_settlements. Neither releases anything
+    # on an evaluation in which that row is not written.
+    _ABSENCE_RELEASES = {
+        'phantom-own-session': (
+            'unconfirmed own-client send in the current IB session, after broker replay, '
+            'never observed by the lifecycle tracker or ib_async; it did not reach IB'),
+        'legacy-own-client-absent-after-replay': (
+            'legacy-own-client-absent-after-replay: a claim recorded before reservations carried their '
+            'instrument, under this client id, absent from the open orders and execution history this '
+            'connection replayed; it is not working'),
+    }
 
     async def _load_reservations(self, account: str, include_settled: bool = False) -> tuple[list[dict], Any, Any]:
         """Durable reservation rows (else the complete process cache) merged
@@ -3191,22 +3204,16 @@ class Trader():
         view = self._reservation_view(account, rows)
         visible = self._visible_working(contract, action)
         settled: list[tuple] = []
-        phantoms: list[tuple[tuple, dict]] = []
+        evidence_based: list[tuple] = []
+        absent: list[tuple[tuple, dict, dict]] = []
         missing: dict[tuple, float] = {}
         detail: list[dict] = []
-        for reservation in rows:
-            key = (reservation['intent_id'], reservation['client_id'], reservation['order_id'])
-            verdict = self._classify_reservation(reservation, view)
-            if verdict['settle']:
-                if verdict['settle_reason'] == 'phantom-own-session':
-                    phantoms.append((key, reservation))
-                else:
-                    settled.append(key)
-                continue
+
+        def count(reservation: dict, verdict: dict) -> None:
             if verdict['scope_error']:
                 raise RuntimeError(verdict['scope_error'])
             if verdict['conid'] != contract.conId or verdict['side'] != action:
-                continue
+                return
             reserve = self._reserved_quantity(verdict, visible)
             # A verified in-place modification preserves the original broker
             # reference and physical ID. Parent claims are not extra orders.
@@ -3215,34 +3222,68 @@ class Trader():
             if reserve > 0:
                 detail.append(dict(intent_id=reservation['intent_id'], client_id=reservation['client_id'],
                                    order_id=reservation['order_id'], quantity=reserve))
-        self._unobserved_reservation_detail = detail
-        for key, reservation in phantoms:
+
+        for reservation in rows:
+            key = (reservation['intent_id'], reservation['client_id'], reservation['order_id'])
+            verdict = self._classify_reservation(reservation, view)
+            if verdict['settle']:
+                if verdict['settle_reason'] in self._ABSENCE_RELEASES:
+                    absent.append((key, reservation, verdict))
+                else:
+                    settled.append(key)
+                    evidence_based.append(key)
+                continue
+            count(reservation, verdict)
+        unrecorded: list[tuple[dict, dict]] = []
+        for key, reservation, verdict in absent:
             # Absence-as-evidence is retired DURABLY with its reason, or not at
             # all: an in-memory-only release would come back after a restart
-            # and, worse, would have let a close through in between.
-            if journal is None:
+            # and, worse, would have let a close through in between. So the
+            # record is attempted BEFORE the claim's capacity is decided, and a
+            # claim whose record could not be written still reserves (below).
+            rule = verdict['settle_reason']
+            unwritten = 'the order journal cannot be reached'
+            if journal is not None:
+                evidence = dict(rule=rule, reserved_at=reservation.get('reserved_at'),
+                                replay_completed_epoch=view['replay_completed_epoch'],
+                                client_id=view['own_client_id'], boot_id=_BOOT_ID)
+                try:
+                    await asyncio.to_thread(
+                        journal.record_settlement, *key, account=account, actor='trader_service:automatic',
+                        reason=self._ABSENCE_RELEASES[rule], evidence=evidence)
+                    unwritten = ''
+                except Exception as ex:
+                    logging.warning('could not persist %s reservation settlement %s: %s',
+                                    'phantom' if rule == 'phantom-own-session' else 'legacy', key, ex)
+                    unwritten = str(ex) or type(ex).__name__
+            if unwritten:
+                held = dict(verdict, settle=False, settle_reason=None)
+                conid, side = held['conid'], held['side']
+                if (not isinstance(conid, int) or isinstance(conid, bool) or conid <= 0
+                        or side not in {'BUY', 'SELL'}):
+                    # A claim with no scope of its own reserves on every
+                    # instrument, exactly as it did before the replay.
+                    held['scope_error'] = (
+                        'UNKNOWN: legacy competing order has no proven instrument or direction '
+                        f'(intent {key[0]}, client {key[1]}, order {key[2]}); it is absent after the broker '
+                        f'replay, but its retirement could not be recorded ({unwritten}) and nothing is '
+                        'released without that record; deferring until the order journal can be written '
+                        '(see `mmr reservations`)')
+                unrecorded.append((reservation, held))
                 continue
-            evidence = dict(rule='phantom-own-session', reserved_at=reservation.get('reserved_at'),
-                            replay_completed_epoch=view['replay_completed_epoch'],
-                            client_id=view['own_client_id'], boot_id=_BOOT_ID)
-            try:
-                await asyncio.to_thread(
-                    journal.record_settlement, *key, account=account, actor='trader_service:automatic',
-                    reason='unconfirmed own-client send in the current IB session, after broker replay, '
-                           'never observed by the lifecycle tracker or ib_async; it did not reach IB',
-                    evidence=evidence)
-            except Exception as ex:
-                logging.warning('could not persist phantom reservation settlement %s: %s', key, ex)
-                continue
-            logging.warning('RESERVATION SETTLED automatically: intent %s client %s order %s (%s %s x %s) '
-                            'was reserved this session after replay and never observed; releasing its capacity',
-                            key[0], key[1], key[2], reservation.get('action'), reservation.get('conid'),
-                            reservation.get('quantity'))
+            if rule == 'phantom-own-session':
+                logging.warning('RESERVATION SETTLED automatically: intent %s client %s order %s (%s %s x %s) '
+                                'was reserved this session after replay and never observed; releasing its capacity',
+                                key[0], key[1], key[2], reservation.get('action'), reservation.get('conid'),
+                                reservation.get('quantity'))
+            else:
+                logging.warning('RESERVATION SETTLED automatically: legacy intent %s client %s order %s has no '
+                                'scope of its own and is absent after the broker replay; retiring it',
+                                key[0], key[1], key[2])
             settled.append(key)
         if settled:
             # Keep the source claim/audit intact. This index records only the
             # authoritative retirement of its executable capacity.
-            evidence_based = [key for key in settled if key not in {k for k, _ in phantoms}]
             if journal is not None and evidence_based:
                 try:
                     await asyncio.to_thread(journal.settle_reservations, evidence_based)
@@ -3255,6 +3296,9 @@ class Trader():
             if cached is not None and cached[0] == account:
                 cached[1][:] = [row for row in cached[1]
                                 if (row['intent_id'], row['client_id'], row['order_id']) not in keys]
+        for reservation, held in unrecorded:
+            count(reservation, held)
+        self._unobserved_reservation_detail = detail
         total = sum(missing.values())
         if not math.isfinite(total):
             raise RuntimeError('UNKNOWN: competing reduction capacity overflow')
