@@ -11,6 +11,8 @@ the record is right. These properties relate an approval to the LIMITS:
     (forex excepted); orders in the last hour below the limit; the day's
     opening notional, for the account and for the order's owner, within each
     cap that is switched on (forex excepted).
+    Since decision 27 (4) also: the ACCOUNT's opening orders in the last hour,
+    under any label, below its ceiling - or that ceiling off, the default.
   * EXACT. When every one of those holds the order is approved. The gate has
     no other reason to refuse, so a refusal always points at a limit.
   * NOT READ IS NOT ZERO. A count or a history the gate was not given is never
@@ -55,6 +57,7 @@ from trader.trading.gate_decision import (GateInputs, GateLimits, TurnoverHistor
                                           approval_is_justified, coerce_limit, concentration_check,
                                           daily_loss_check, gate_decision, open_orders_check,
                                           order_rate_check, turnover_check)
+from trader.trading.gate_decision import account_order_rate_check
 from trader.trading.risk_gate import RiskGate, RiskLimits
 from trader.trading.strategy import Signal
 
@@ -158,6 +161,8 @@ def _any_inputs(*, bad=True, money=None):
         recent_order_count=(st.one_of(st.none(), st.integers(min_value=0, max_value=40))
                             if bad else st.integers(min_value=0, max_value=40)),
         turnover=st.one_of(st.none(), _turnover) if bad else _turnover,
+        recent_account_order_count=(st.one_of(st.none(), st.integers(min_value=0, max_value=40))
+                                    if bad else st.integers(min_value=0, max_value=40)),
     )
 
 
@@ -199,6 +204,8 @@ def _on_a_limit(draw, bad, limits):
         aggregate_position_value=draw(st.sampled_from([None, None, order])),
         recent_order_count=_a_count_within(draw, limits.max_signals_per_hour),
         turnover=day,
+        # the account's count: within its ceiling (never asked while the ceiling is off)
+        recent_account_order_count=_a_count_within(draw, limits.max_opening_orders_per_hour),
     )
 
     one_fact = [
@@ -221,6 +228,11 @@ def _on_a_limit(draw, bad, limits):
         # the order rate: the last order the limit lets through, and the limit itself
         {'recent_order_count': max(limits.max_signals_per_hour - 1, 0)},
         {'recent_order_count': limits.max_signals_per_hour},
+        # the account's order ceiling: the last order it lets through, the ceiling itself,
+        # and far past it while this order's owner has submitted nothing
+        {'recent_account_order_count': max(limits.max_opening_orders_per_hour - 1, 0)},
+        {'recent_account_order_count': limits.max_opening_orders_per_hour},
+        {'recent_account_order_count': limits.max_opening_orders_per_hour + 400, 'recent_order_count': 0},
         # a currency conversion: exempt from concentration and from the turnover caps
         {'sec_type': 'CASH'},
         {'sec_type': 'cash', 'position_value': 5 * room + 1.0,
@@ -255,6 +267,7 @@ def _on_a_limit(draw, bad, limits):
             {'daily_pnl': SENTINEL}, {'daily_pnl': -SENTINEL}, {'portfolio_value': SENTINEL},
             {'recent_order_count': None},
             {'turnover': None},
+            {'recent_account_order_count': None},
             # ... and a currency conversion is exempt even from what could not be read
             {'sec_type': 'CASH', 'portfolio_value': NAN, 'position_value_evaluable': False, 'turnover': None},
         ]
@@ -310,6 +323,12 @@ def _every_limit_holds(limits, inputs) -> bool:
         inputs.recent_order_count is not None
         and inputs.recent_order_count < limits.max_signals_per_hour)
 
+    # Decision 27 (4): the account's count is below the ceiling, or the ceiling is off.
+    ceiling = limits.max_opening_orders_per_hour
+    account_orders_below_the_ceiling = ceiling <= 0 or (
+        inputs.recent_account_order_count is not None
+        and inputs.recent_account_order_count < ceiling)
+
     account_cap = limits.max_daily_open_notional
     owner_cap = limits.max_daily_open_notional_per_strategy
     if forex or (account_cap <= 0 and owner_cap <= 0):
@@ -326,6 +345,7 @@ def _every_limit_holds(limits, inputs) -> bool:
 
     return (open_orders_below_the_cap and daily_loss_within_the_limit
             and concentration_within_the_cap and order_rate_below_the_limit
+            and account_orders_below_the_ceiling
             and turnover_within_the_caps)
 
 
@@ -877,6 +897,7 @@ def test_a_non_finite_net_liquidation_refuses_a_preview_whose_margins_are_fine(n
 
 _FRACTIONS = {'max_position_size_pct', 'min_margin_cushion'}
 _COUNTS = {'max_open_orders', 'max_signals_per_hour'}
+_COUNTS.add('max_opening_orders_per_hour')      # the account's order ceiling is a count too
 _KEYS = sorted(field for field in GateLimits.__dataclass_fields__)
 
 _limit_value = st.one_of(
@@ -1198,3 +1219,134 @@ def test_a_currency_has_a_rate_exactly_when_its_row_carries_a_number_above_zero(
     assert rates.get('USD') == rate, f'row {text!r} under {tag}: rate {rates.get("USD")!r}, the row carries {carried!r}'
     if rate is None:
         assert into_base is None and out_of_base is None
+
+
+# ---------------------------------------------------------------------------
+# The account-wide ceiling on opening orders per hour (owner decision 27 (4))
+# ---------------------------------------------------------------------------
+#
+# "Add an account-wide ceiling on opening orders per hour, default off;
+# per-label counting stays." ``max_signals_per_hour`` counts the submissions
+# that carry the label of the order being judged, so a caller that labels each
+# order differently never fills a bucket (BUG-26). The ceiling is the same
+# count without the owner filter.
+#
+# Every property above this section draws limits that leave the ceiling at its
+# default (0 = off): they state that the gate WITHOUT the ceiling is unchanged.
+# The properties below switch it on.
+
+_CEILINGS = st.sampled_from([1, 1, 2, 3, 20, 30])
+
+
+@st.composite
+def _limits_with_the_ceiling_on(draw):
+    return replace(draw(_limits_of_an_example()), max_opening_orders_per_hour=draw(_CEILINGS))
+
+
+_ceiling_limits = st.shared(_limits_with_the_ceiling_on(), key='the limits of this example, the ceiling on')
+
+
+@settings(max_examples=3000, deadline=None)
+@given(limits=_ceiling_limits, inputs=_inputs(limits=_ceiling_limits))
+def test_with_the_ceiling_on_an_open_is_approved_exactly_when_every_limit_holds(limits, inputs):
+    """SOUND and EXACT with the ceiling among the limits, for ALL limits and
+    inputs: the ceiling is one more limit an approval implies, and no reason
+    to refuse beyond the facts."""
+    result = gate_decision(limits, inputs)
+    assert result.approved is _every_limit_holds(limits, inputs), (
+        f'approved={result.approved} ({result.reason!r}): {result.checks}')
+    assert approval_is_justified(limits, inputs) is _every_limit_holds(limits, inputs)
+    if result.approved:
+        assert result.checks['account_order_rate'] == 'pass'
+        assert list(result.checks).index('account_order_rate') == list(result.checks).index('order_rate') + 1
+
+
+@settings(max_examples=2000, deadline=None)
+@given(limits=_ceiling_limits, inputs=_inputs(limits=_ceiling_limits),
+       over=st.sampled_from([0, 0, 1, 7, 10 ** 6]),
+       owners_count=st.one_of(st.none(), st.integers(min_value=0, max_value=40)))
+def test_no_open_is_approved_at_or_above_the_ceiling_whatever_its_own_label_has_submitted(
+        limits, inputs, over, owners_count):
+    """For ALL inputs: with the account's count at the ceiling or past it there
+    is no approval - whatever the count under the order's OWN label is, zero
+    included (a label nobody has used before buys nothing). And when every
+    other limit holds, the refusal is the ceiling's, in its own words."""
+    ceiling = limits.max_opening_orders_per_hour
+    at = replace(inputs, recent_account_order_count=ceiling + over, recent_order_count=owners_count)
+    result = gate_decision(limits, at)
+    assert result.approved is False
+    assert result.reason
+    if _every_limit_holds(limits, replace(at, recent_account_order_count=0)):
+        assert result.checks['account_order_rate'] == 'fail'
+        assert result.reason == f'account order rate limit exceeded: {ceiling + over} >= {ceiling}/hour'
+        assert account_order_rate_check(limits, at) == ('fail', result.reason)
+
+
+@settings(max_examples=2000, deadline=None)
+@given(limits=_ceiling_limits, inputs=_inputs(limits=_ceiling_limits))
+def test_with_the_ceiling_on_an_account_count_that_was_not_read_is_never_an_approval(limits, inputs):
+    """NOT READ IS NOT ZERO, for the account's count as for the owner's."""
+    not_read = replace(inputs, recent_account_order_count=None)
+    result = gate_decision(limits, not_read)
+    assert result.approved is False
+    if _every_limit_holds(limits, replace(inputs, recent_account_order_count=0)):
+        assert result.checks['account_order_rate'] == 'unevaluable:order-history-not-read'
+
+
+@settings(max_examples=3000, deadline=None)
+@given(limits=_limits, inputs=_inputs(),
+       count=st.one_of(st.none(), st.integers(min_value=0, max_value=10 ** 6)))
+def test_with_the_ceiling_off_the_decision_is_the_decision_without_the_field(limits, inputs, count):
+    """The default. For ALL limits that leave the ceiling off and ALL inputs:
+    the verdict, the reason and the record - its entries and their order - are
+    those of the same inputs built WITHOUT the account's count, whatever that
+    count is. Nothing is recorded for a ceiling that is off."""
+    assert limits.max_opening_orders_per_hour == 0
+    as_it_was = GateInputs(
+        open_order_count=inputs.open_order_count, daily_pnl=inputs.daily_pnl,
+        daily_pnl_evaluable=inputs.daily_pnl_evaluable, portfolio_value=inputs.portfolio_value,
+        portfolio_value_evaluable=inputs.portfolio_value_evaluable, position_value=inputs.position_value,
+        position_value_evaluable=inputs.position_value_evaluable, sec_type=inputs.sec_type,
+        aggregate_position_value=inputs.aggregate_position_value,
+        recent_order_count=inputs.recent_order_count, turnover=inputs.turnover)
+    before = gate_decision(limits, as_it_was)
+    result = gate_decision(limits, replace(inputs, recent_account_order_count=count))
+    assert (result.approved, result.reason) == (before.approved, before.reason)
+    assert list(result.checks.items()) == list(before.checks.items())
+    assert 'account_order_rate' not in result.checks
+    assert account_order_rate_check(limits, replace(inputs, recent_account_order_count=count)) == ('', '')
+
+
+@settings(max_examples=400, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(limits=_ceiling_limits, inputs=_inputs(bad=False, limits=_ceiling_limits),
+       owner=st.sampled_from(OWNERS + ['nobody', 'a-label-of-its-own']),
+       draws=st.lists(_submission, max_size=12))
+def test_evaluate_counts_the_accounts_last_hour_whatever_labels_the_orders_carry(
+        monkeypatch, limits, inputs, owner, draws):
+    """For ALL histories: with the ceiling on, ``evaluate`` returns what
+    ``gate_decision`` returns when it is told the owner's count AND the
+    account's - every opening submission of the last sixty minutes, under any
+    label; exits, older orders and other event types excluded. An order under
+    a label no row carries is judged on the same account count as any other."""
+    GateClock(NOW).install(monkeypatch)
+    events, facts, totals = _history(draws)
+    mine = facts.get(owner, dict(recent=0, spent=0.0))
+    everyone = sum(of['recent'] for of in facts.values())
+    told = replace(inputs, recent_order_count=mine['recent'], recent_account_order_count=everyone,
+                   turnover=TurnoverHistory(source_name=owner, spent=totals['spent'],
+                                            spent_by_source=mine['spent'], unvaluable=totals['unvaluable']))
+    expected = gate_decision(limits, told)
+
+    result = RiskGate(limits, _Store(events)).evaluate(
+        Signal(source_name=owner, action=Action.BUY, probability=1.0, risk=0.0),
+        open_order_count=inputs.open_order_count, daily_pnl=inputs.daily_pnl,
+        portfolio_value=inputs.portfolio_value, position_value=inputs.position_value,
+        daily_pnl_evaluable=inputs.daily_pnl_evaluable,
+        portfolio_value_evaluable=inputs.portfolio_value_evaluable,
+        position_value_evaluable=inputs.position_value_evaluable, sec_type=inputs.sec_type,
+        aggregate_position_value=inputs.aggregate_position_value)
+
+    assert (result.approved, result.checks, result.reason) == (expected.approved, expected.checks, expected.reason)
+    assert result.approved is _every_limit_holds(limits, told)
+    if everyone >= limits.max_opening_orders_per_hour:
+        assert result.approved is False

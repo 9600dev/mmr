@@ -263,6 +263,7 @@ class TestAPolicyWrittenCorrectlyIsInForce:
         'min_margin_cushion': st.floats(min_value=0.0, max_value=1.0),
         'max_daily_open_notional': st.floats(min_value=0.0, max_value=1e7),
         'max_daily_open_notional_per_strategy': st.floats(min_value=0.0, max_value=1e7),
+        'max_opening_orders_per_hour': st.integers(min_value=0, max_value=500),
     }))
     @_SETTINGS
     def test_every_risk_limit_written_under_its_section_is_the_limit_loaded(self, site, limits):
@@ -521,6 +522,7 @@ any_risk_limits = st.fixed_dictionaries({
     'min_margin_cushion': st.floats(min_value=0.0, max_value=1.0),
     'max_daily_open_notional': st.floats(min_value=0.0, max_value=1e7),
     'max_daily_open_notional_per_strategy': st.floats(min_value=0.0, max_value=1e7),
+    'max_opening_orders_per_hour': st.integers(min_value=0, max_value=500),
 })
 
 
@@ -585,6 +587,7 @@ class TestWrittenCorrectlyIsInForceInEitherMode:
     @given(limits=any_risk_limits)
     @example(limits={'max_position_size_pct': 0.02, 'max_daily_loss': 250.0, 'max_open_orders': 3,
                      'max_signals_per_hour': 4, 'max_leverage': 0.5, 'min_margin_cushion': 0.25,
+                     'max_opening_orders_per_hour': 7,
                      'max_daily_open_notional': 35000.0, 'max_daily_open_notional_per_strategy': 10000.0})
     @_EACH_WAY
     def test_every_risk_limit_written_under_its_section_is_the_limit_loaded(self, site, how, limits):
@@ -642,8 +645,11 @@ class TestWrittenCorrectlyIsInForceInEitherMode:
 
 # Each of the eight is stricter than its code default - so none of them is that default, and no
 # limit a service judges with can be right by coincidence.
+# (Nine since owner decision 27 (4): the account's ceiling on opening orders per hour is off by
+# default - 0 - and is switched ON here, which is the stricter of the two.)
 STRICT_LIMITS = {'max_position_size_pct': 0.02, 'max_daily_loss': 250.0, 'max_open_orders': 3,
                  'max_signals_per_hour': 4, 'max_leverage': 0.5, 'min_margin_cushion': 0.25,
+                 'max_opening_orders_per_hour': 7,
                  'max_daily_open_notional': 35000.0, 'max_daily_open_notional_per_strategy': 10000.0}
 # A start is a real one - a tenth of a second or two - and each statement is made six times over.
 _EACH_START = settings(max_examples=8, deadline=None)
@@ -1036,6 +1042,9 @@ class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
         defaults = dataclasses.asdict(RiskLimits())
         assert set(STRICT_LIMITS) == set(defaults)
         for name, default in defaults.items():
+            if name == 'max_opening_orders_per_hour':
+                assert default == 0 and STRICT_LIMITS[name] > 0         # the account's order ceiling: 0 is OFF
+                continue
             if name.startswith('max_daily_open_notional'):
                 assert default == 0 and STRICT_LIMITS[name] > 0         # a turnover cap: 0 is OFF
             elif name == 'min_margin_cushion':
