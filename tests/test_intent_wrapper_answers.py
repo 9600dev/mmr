@@ -460,20 +460,37 @@ async def test_the_same_exit_repeated_after_its_reservation_fell_back_to_memory_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('status', ['CLAIMED', 'SUBMITTING', 'SUBMITTED', 'UNKNOWN', 'PARTIAL'])
-async def test_a_taken_id_whose_claim_has_not_ended_with_a_refusal_is_told_to_reconcile(servers, status):
-    """Also with no order on record: a claim that was never finished (the
-    trader's work on it was cancelled part-way) may have sent one."""
+@pytest.mark.parametrize('reserved', [True, False], ids=['an order', 'no order'])
+async def test_a_taken_id_whose_claim_has_not_ended_with_a_refusal_is_told_to_reconcile_the_order_it_holds(
+        servers, status, reserved):
+    """An order reserved under the id may be working: the answer names it and
+    is never the plain refusal `approve` files as "never sent".
+
+    With NO order on record there is nothing to reconcile against, and the
+    answer stays the plain refusal it was. The brief's rule 4 asked for
+    'UNKNOWN: ... reconcile reserved broker orders []' here (a claim that was
+    never finished - the trader's work on it was cancelled part-way, or it is
+    the stored record of an exit that a process now gone reserved in memory -
+    may have sent an order). That answer was built and taken out again:
+    through the real strategy executor it holds a close for good, its stop
+    already cancelled, where the plain refusal is retried on the next pass
+    (tests/test_intent_wrapper_exits.py). Which of the two an unfinished
+    claim with no order should get is the owner's question; the 'no order'
+    cells pin today's answer until it is decided."""
     server = servers(held=100)
     journal = server.server_order_journal()
     journal.claim('taken', 'the-checksum-of-another-request', server.ib_account)
+    if reserved:
+        journal.reserve_order('taken', 17, 7, **SCOPE)
     if status != 'CLAIMED':
         journal.finish('taken', status, '')
+    before = journal.get('taken')
 
     result = await _send(server, 'expressive', 'SELL', 40, 'taken')
 
-    assert str(result.error) == _told_to_reconcile('taken', [])
+    assert str(result.error) == (_told_to_reconcile('taken', [17]) if reserved else REUSED)
     assert result.not_submitted is False and result.client_intent_id == 'taken'
-    assert server.placed == []
+    assert server.placed == [] and journal.get('taken') == before
 
 
 @pytest.mark.asyncio

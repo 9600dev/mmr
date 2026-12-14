@@ -3272,22 +3272,29 @@ class Trader():
                         # refusal is retried on the executor's next pass.
                         return answered_before_any_placement(str(taken))
                     if taken is not None:
-                        # A taken id is a plain refusal - which `approve`
-                        # files as "never sent" - only when the claim that
-                        # holds it ended with no order. A reserved order, or
-                        # a claim that has not ended REJECTED or RETRYABLE, is
-                        # an order that may be working under this very id,
-                        # and the caller is told to reconcile, as it is for
-                        # the same request sent twice. This also covers the
-                        # record the in-memory reservation fallback makes
-                        # (reserve_broker_order claims it under a fixed label,
-                        # so every honest repeat "differs"): it is created
-                        # together with its reserved order. The journal's own
-                        # sentence follows in brackets: the id IS in use by
-                        # another request. Nothing is claimed or sent either
-                        # way.
-                        if prior is not None and (
-                                prior['orders'] or prior['status'] not in ('REJECTED', 'RETRYABLE')):
+                        # A taken id whose record holds a reserved order is an
+                        # order that may be working under this very id: the
+                        # caller is told to reconcile, with its number, as it
+                        # is for the same request sent twice - and not the
+                        # plain refusal, which `approve` files as "never
+                        # sent". This also covers the record the in-memory
+                        # reservation fallback makes (reserve_broker_order
+                        # claims it under a fixed label, so every honest
+                        # repeat "differs"): it is created together with its
+                        # reserved order. The journal's own sentence follows
+                        # in brackets: the id IS in use by another request.
+                        # Nothing is claimed or sent either way.
+                        #
+                        # A record that holds NO order keeps the plain refusal
+                        # whatever its status - also a claim that has not
+                        # ended (CLAIMED, UNKNOWN). Told to reconcile an empty
+                        # list, a strategy's close has nothing to reconcile
+                        # against and was never sent again, its stop already
+                        # cancelled; the plain refusal is retried on the
+                        # executor's next pass, as before. Whether an
+                        # unfinished claim with no order should hold the
+                        # caller is the owner's question.
+                        if prior is not None and prior['orders']:
                             return answered_before_any_placement(
                                 f'UNKNOWN: intent {intent_id} is already claimed; reconcile reserved broker '
                                 f"orders {[leg.get('orderId') for leg in prior['orders']]} ({taken})")

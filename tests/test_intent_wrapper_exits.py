@@ -17,8 +17,8 @@ What reaches the broker in each cell is stated in ``AT_THE_BROKER`` /
 ``STRATEGY_CLOSE``. The tables were recorded on the unit's base tree (a
 scratch worktree of e26c7fba, where the same file was run) and on its tip
 with ``MMR_C12_EXIT_TRACE`` set: all 24 cells are the same on both, and so
-is the cell of a strategy's close beside its working stop under a taken id
-whose record cannot be read (the last test of this file). What
+are the three cells of a strategy's close beside its working stop under a
+taken id that holds no order (the last test of this file). What
 differs between the trees is what the caller is TOLD, which
 ``tests/test_intent_wrapper_answers.py`` pins.
 """
@@ -322,7 +322,8 @@ def _the_closes_id_is_taken_with_no_order(ctx, state):
     return taken
 
 
-@pytest.mark.parametrize('state', ['ended refused, and its record cannot be read once'])
+@pytest.mark.parametrize('state', ['ended refused, and its record cannot be read once',
+                                   'claimed and never finished', 'ended unknown'])
 def test_a_strategys_close_under_a_taken_id_that_holds_no_order_is_retried_as_it_was(
         tmp_path, monkeypatch, protected_clock, state):
     clock = protected_clock
