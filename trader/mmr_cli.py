@@ -3911,6 +3911,22 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
 
     print_status(f'Proposal #{proposal_id} created (PENDING): {summary}')
 
+    # An option, future or pair that states no size and could not be sized on
+    # its own quote is stored with NO size, and approval will send nothing:
+    # said where the proposal is made (--json carries it in `sizing_result`).
+    # Read back only for such a proposal: a stock's, and one that states a
+    # size, print what they printed.
+    if (args.quantity is None and args.amount is None
+            and str(args.sectype or '').strip().upper() not in ('', 'STK')):
+        try:
+            from trader.sdk import UNSIZED_NON_STOCK_ADVICE
+            _stored = mmr.proposal_detail(proposal_id)
+            _said = ((_stored or {}).get('metadata') or {}).get('sizing_result')
+            if isinstance(_said, dict) and _said.get('advice'):
+                console.print(f'[yellow]  NOT SIZED: {UNSIZED_NON_STOCK_ADVICE}[/yellow]')
+        except Exception as ex:
+            logging.debug('propose: the stored proposal could not be read back: %s', ex)
+
     if snapshot_info:
         bid = snapshot_info.get('bid')
         ask = snapshot_info.get('ask')
