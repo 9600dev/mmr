@@ -99,7 +99,20 @@ def main(simulation: bool,
                 delay_base=RESTART_DELAY_BASE, delay_cap=RESTART_DELAY_CAP)
             if decision.action == WAIT:
                 if not is_stopping:
-                    logging.info('strategy_runtime task completed normally')
+                    # The runtime is gone and nothing brings it back: WAIT builds
+                    # no generation and the process stays up, so the launcher
+                    # (which restarts a process that EXITS) sees nothing. This
+                    # line is the only word there is about that state; it was
+                    # INFO 'task completed normally', which reads as healthy.
+                    # What the service does next is unchanged. After a requested
+                    # stop nothing is said at all.
+                    logging.error(
+                        'strategy_runtime ended without an error ({}) and no stop of the service was '
+                        'requested: this process now runs NO strategies - no signals, no strategy '
+                        'exits, no time exits; broker-side stops remain - and nothing rebuilds the '
+                        'runtime. Restart strategy_service.'.format(
+                            'its task was cancelled, and not by a stop of the service' if cancelled
+                            else 'its task returned'))
                 return
 
             restart_count = decision.restart_count
