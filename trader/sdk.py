@@ -1487,6 +1487,13 @@ class MMR:
     def to_market(self, order_id: int) -> SuccessFail:
         """Cancel an open limit order and re-place as market, preserving stop-loss children.
 
+        Of the order's attached legs ONLY a stop (STP / STP LMT) is kept: it
+        is placed again with the market order, at its price. A take-profit or
+        a trailing stop is cancelled with the order and is not carried over.
+        The reply is the placement's own: its ``warnings`` name the working
+        exits the replacement cancelled, and a failure that still placed its
+        closing part holds that part's order ids in ``obj``.
+
         An order that has already ended (Cancelled, ApiCancelled, Inactive or
         Filled when this call first reads it) is not converted, whatever the
         conversion would do to the position: nothing is cancelled, nothing is

@@ -718,7 +718,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # to-market
     to_market_p = sub.add_parser('to-market', help='Convert an open order to market',
-                                 description='Cancel limit order and re-place as market. Preserves stop-loss children.',
+                                 description='Cancel a resting order and re-place what is left of it as a market order. '
+                                             'Of its attached orders ONLY a stop-loss is kept (placed again with the '
+                                             'market order, at its price): a take-profit or a trailing stop is cancelled '
+                                             'with the order and is not carried over. The command says which working '
+                                             'exits the replacement cancelled and, when only its closing part was placed, '
+                                             'the order number of that part.',
                                  epilog='Examples:\n'
                                         '  to-market 36',
                                  formatter_class=fmt)
@@ -2892,11 +2897,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 print_status(f'Cancel-all failed: {result.error}', success=False)
 
         elif cmd == 'to-market':
-            result = mmr.to_market(args.order_id)
-            if result.is_success():
-                print_status(f'Order #{args.order_id} converted to market')
-            else:
-                print_status(f'to-market failed: {result.error}', success=False)
+            _print_to_market_result(args.order_id, mmr.to_market(args.order_id))
 
         elif cmd in ('close', 'c'):
             _handle_close(mmr, args)
@@ -3357,6 +3358,59 @@ def _print_trade_result(result, action: str, symbol: str):
             console.print(f'[yellow]  reduction order(s) working: {reduction_ids}[/yellow]')
             for line in replaced:
                 _print_words(f'  replaced: {line}', 'yellow')
+
+
+def _print_to_market_result(order_id: int, result) -> None:
+    """What `mmr to-market N` did, said as `buy` / `sell` say it (BUG-233).
+
+    The command printed one line - "Order #N converted to market", or
+    "to-market failed: <error>" - and nothing else of the reply. The reply
+    holds more, and the operator was not told it:
+
+    * the working exits the replacement CANCELLED to stay within the position
+      (``warnings``: a sell limit converted beside the position's stop takes
+      the stop off the book) - on a success, and on a failure that still
+      placed something;
+    * for such a failure (a position-crossing replacement whose opening part
+      was refused: ``obj`` holds the outcome) the order number(s) of the
+      closing part that IS working;
+    * any ``notes`` the SDK put on the reply.
+
+    A reply that carries none of these prints exactly what it printed before.
+    Under --json the output is ONE document: the same ``success`` and
+    ``message`` (the message carries the lines too, for a reader that shows
+    only it), and beside them ``replaced`` / ``notes`` /
+    ``reduction_order_ids`` when there is something to list.
+    """
+    success = result.is_success()
+    outcome = result.obj if (not success and isinstance(result.obj, dict)
+                             and 'reduction' in result.obj) else None
+    told = success or outcome is not None             # something was placed: its report is the operator's to read
+    replaced = [str(line) for line in (getattr(result, 'warnings', None) or [])] if told else []
+    notes = [str(line) for line in (getattr(result, 'notes', None) or [])] if told else []
+    reduction_ids = list((outcome or {}).get('reduction', {}).get('order_ids', []) or [])
+    message = f'Order #{order_id} converted to market' if success else f'to-market failed: {result.error}'
+    lines = ([f'reduction order(s) working: {reduction_ids}'] if outcome is not None else [])
+    lines += [f'replaced: {line}' for line in replaced] + [f'note: {line}' for line in notes]
+    if not lines:
+        print_status(message, success=success)
+        return
+    if _json_mode:
+        if not success:
+            _set_exit_code(1)
+        data: Dict[str, Any] = {'success': success, 'message': '; '.join([message] + lines)}
+        if outcome is not None:
+            data['reduction_order_ids'] = reduction_ids
+        if replaced or outcome is not None:
+            data['replaced'] = replaced
+        if notes:
+            data['notes'] = notes
+        print(_json_dumps(data))
+        return
+    print_status(message, success=success)
+    for line in lines:
+        # The server's words, printed as text (see ``_print_words``).
+        _print_words(f'  {line}', 'yellow')
 
 
 def _handle_propose(mmr: MMR, args: argparse.Namespace):
