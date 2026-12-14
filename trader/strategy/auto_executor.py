@@ -4921,12 +4921,21 @@ class AutoExecutor:
     CANCEL_CONFIRM_POLL_S = 0.1
 
     def _cancel_order(self, order_id):
+        # A cancel the trader REFUSES is answered False at once, as it always
+        # was; why it refused is kept (process-local, report only) for
+        # whoever is waiting on this cancel - _cancel_protective (BUG-271).
+        refused = self._volatile('_cancel_refused', dict)
         if self._order_is_terminal(order_id):
+            refused.pop(int(order_id), None)
             return True
         result = self._get_sdk().cancel(int(order_id))
         self._snapshot_cache = None
         if result is not None and not result.is_success():
+            if len(refused) >= 256:
+                refused.clear()
+            refused[int(order_id)] = str(getattr(result, 'error', None) or 'the trader gave no reason')
             return False
+        refused.pop(int(order_id), None)
         polls = max(0, int(self.CANCEL_CONFIRM_POLLS))
         for attempt in range(polls + 1):
             if self._order_is_terminal(order_id):
@@ -4935,6 +4944,35 @@ class AutoExecutor:
             if attempt < polls and self.CANCEL_CONFIRM_POLL_S > 0:
                 time.sleep(self.CANCEL_CONFIRM_POLL_S)
         return False
+
+    def _say_cancel_refused(self, strategy: str, conid: int, order_id, reason: str, context: str) -> None:
+        """The trader REFUSED to cancel a holding's stop: say so, and what waits on it (BUG-271).
+
+        A close cancels the holding's own stop before it is sent, and asks
+        again on every management pass - once a second - for as long as the
+        trader refuses. Each pass used to write "protective cancellation
+        remains pending", which named no close and read as a cancel that is
+        slow. A refusal is now one ERROR naming the stop, the trader's reason
+        and the close that has NOT been sent, said again every
+        CLOSE_WAIT_REPEAT_S while it lasts (and once more when the reason
+        changes). Report only: the cancel is still asked on every pass.
+        """
+        asked = (f"the trader REFUSED to cancel the holding's protective stop {order_id} ({context}): {reason}. "
+                 'The cancel is asked again on every management pass')
+        by_hand = (f'`mmr orders` shows whether stop {order_id} still works at the broker; if it does not, the '
+                   'holding has neither a stop nor an exit until this is resolved by hand')
+        closes = [close for close in self.intents.all(strategy=strategy, conid=conid, kind='CLOSE', active=True)
+                  if not close['payload'].get('order_ids')]
+        if closes:
+            self._close_waits(closes[-1], f'stop-cancel-refused:{order_id}:{reason}', (
+                f'{asked}; the CLOSE is waiting on that cancel and goes out as soon as it is made. {by_hand}'),
+                log=logging.error, repeat_s=self.CLOSE_WAIT_REPEAT_S)
+            return
+        first = self._say_wait(('stop-cancel', strategy, int(conid)), f'refused:{order_id}:{reason}',
+                               repeat_s=self.CLOSE_WAIT_REPEAT_S)
+        if first is not None:
+            logging.error('auto-executor: %s conId %s: %s%s; what it was for has not been done. %s',
+                          strategy, conid, asked, '' if first else ' (still)', by_hand)
 
     def _cancel_protective(self, strategy: str, conid: int, order_id, context: str):
         try:
@@ -4945,7 +4983,15 @@ class AutoExecutor:
             if not order_id:
                 return True
             if not self._cancel_order(order_id):
-                logging.warning('auto-executor: protective cancellation remains pending: %s (%s)', order_id, context)
+                pending = 'auto-executor: protective cancellation remains pending: %s (%s)'
+                reason = self._volatile('_cancel_refused', dict).get(int(order_id))
+                if reason is None:
+                    logging.warning(pending, order_id, context)     # asked, and not confirmed yet
+                else:
+                    try:
+                        self._say_cancel_refused(strategy, conid, order_id, reason, context)
+                    except Exception:
+                        logging.warning(pending, order_id, context)
                 return False
             self._snapshot_cache = None  # a terminal-only probe can reveal a newer fill too
             for intent in self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE', active=True):
