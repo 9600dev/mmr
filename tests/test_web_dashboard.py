@@ -7,13 +7,18 @@ responses are gzip-compressed (losslessly), and per-section Server-Timing is
 reported — without dropping any information from the page.
 """
 import gzip
+import html as html_lib
+import logging
+import re
 import time
+from urllib.parse import parse_qs, urlsplit
 
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
 import web.app as webapp
+from trader.common.reactivex import SuccessFail
 from trader.trading.portfolio_risk import CorrelationHistoryCache
 
 SYMBOLS = [f'SYM{i:02d}' for i in range(15)]
@@ -180,3 +185,164 @@ def test_warm_page_overhead_is_small(client):
         c.get('/', headers={'Accept-Encoding': 'gzip'})
     per_page = (time.perf_counter() - t0) / 5
     assert per_page < 0.25, per_page
+
+
+# ── the approval message names the exits the approved order replaced (BUG-342) ──
+#
+# An approved close beside a working stop cancels the stop (exits may never
+# exceed the position). The trader names what it cancelled in the reply's
+# ``warnings`` and `mmr approve` prints them as "... Replaced: <exit>; <exit>".
+# The dashboard built its message from the proposal number alone: 100 shares
+# held with a stop for 100, SELL 40 approved on the page, the stop cancelled,
+# 60 shares left with no stop, and the page said "#12 approved & submitted".
+
+STOP_GONE = ('cancelled working STP SELL 100 AMD stop 8 (order 5) — '
+             'reducing orders may not exceed the position')
+LIMIT_GONE = ('cancelled working LMT SELL 40 AMD limit 12 (order 6) — '
+              'reducing orders may not exceed the position')
+PARTIAL = ('PARTIAL: flip split: reduction 100 submitted, but the opening remainder of 50 '
+           'was refused: risk gate unavailable')
+
+
+def _approval(client, reply, pid=12):
+    """Press Approve for #pid with ``reply`` as what ``MMR.approve`` answers
+    (an exception instance is raised instead). Returns what the route asked
+    of the SDK, the redirect it answered with, and the page the browser lands on."""
+    c, fake = client
+    asked = []
+
+    def approve(*args, **kwargs):
+        asked.append((args, kwargs))
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    fake.approve = approve
+    response = c.post(f'/proposals/{pid}/approve', data={'csrf_token': webapp._CSRF_TOKEN},
+                      follow_redirects=False)
+    assert response.status_code == 303
+    location = response.headers['location']
+    landed = c.get(location)
+    assert landed.status_code == 200
+    return asked, location, landed.text
+
+
+def _flash_sent(location):
+    """The message the redirect carries, as the route wrote it."""
+    return parse_qs(urlsplit(location).query, keep_blank_values=True)['flash'][0]
+
+
+def _flash_shown(page):
+    """The message as the page shows it: the flash banner, markup and all."""
+    banner = re.search(r'<div class="flash">(.*?)</div>', page, re.DOTALL)
+    assert banner, 'the page shows no message'
+    return banner.group(1)
+
+
+def _replied(ok, *, error=None, replaced=None, obj=None):
+    reply = SuccessFail.success(obj=obj) if ok else SuccessFail.fail(error=error)
+    reply.obj = obj
+    reply.warnings = replaced
+    return reply
+
+
+def test_an_approval_that_replaced_a_stop_says_so_after_the_redirect(client):
+    asked, location, page = _approval(client, _replied(True, obj=[7], replaced=[STOP_GONE]))
+    assert _flash_sent(location) == f'#12 approved & submitted. Replaced: {STOP_GONE}'
+    assert _flash_shown(page) == html_lib.escape(f'#12 approved & submitted. Replaced: {STOP_GONE}')
+    assert asked == [((12,), {})]                 # the approval itself is asked for exactly as before
+
+
+def test_every_replaced_exit_is_named_as_mmr_approve_prints_them(client):
+    _, location, _ = _approval(client, _replied(True, obj=[7], replaced=[STOP_GONE, LIMIT_GONE]))
+    assert _flash_sent(location) == f'#12 approved & submitted. Replaced: {STOP_GONE}; {LIMIT_GONE}'
+
+
+@pytest.mark.parametrize('replaced', [None, [], ()], ids=['no list', 'an empty list', 'an empty tuple'])
+def test_an_approval_that_replaced_nothing_is_byte_for_byte_what_it_was(client, replaced):
+    """Control: with nothing replaced the redirect is today's, to the byte."""
+    asked, location, page = _approval(client, _replied(True, obj=[7], replaced=replaced))
+    assert location == '/?flash=%2312%20approved%20%26%20submitted'
+    assert _flash_shown(page) == '#12 approved &amp; submitted'
+    assert asked == [((12,), {})]
+
+
+def test_a_reply_with_no_such_field_is_byte_for_byte_what_it_was(client):
+    """Control: a reply object that has no ``warnings`` at all."""
+
+    class Bare:
+        def is_success(self):
+            return True
+
+    _, location, _ = _approval(client, Bare())
+    assert location == '/?flash=%2312%20approved%20%26%20submitted'
+
+
+def test_a_replaced_line_that_contains_markup_is_shown_as_text(client):
+    """The lines are the server's words about an order and are escaped like
+    every other text of the page: the banner sits on a page that carries the
+    Approve button."""
+    hostile = '<img src=x onerror=alert(1)> & <script>alert(2)</script>'
+    _, location, page = _approval(client, _replied(True, obj=[7], replaced=[hostile]))
+    assert _flash_sent(location) == f'#12 approved & submitted. Replaced: {hostile}'
+    assert _flash_shown(page) == ('#12 approved &amp; submitted. Replaced: '
+                                  '&lt;img src=x onerror=alert(1)&gt; &amp; &lt;script&gt;alert(2)&lt;/script&gt;')
+    assert '<img src=x' not in page and '<script>alert(2)' not in page
+
+
+def test_a_failure_that_still_placed_something_names_what_it_replaced_after_the_error(client):
+    """A position-crossing order whose opening part was refused: the closing
+    part went out and cancelled the stop. The page said the error and nothing
+    of the stop."""
+    reply = _replied(False, error=PARTIAL, replaced=[STOP_GONE],
+                     obj={'reduction': {'status': 'SUBMITTED', 'quantity': 100.0, 'order_ids': [7]},
+                          'opening': {'status': 'REJECTED', 'quantity': 50.0, 'order_ids': []}})
+    asked, location, page = _approval(client, reply)
+    assert _flash_sent(location) == f'#12 approve failed: {PARTIAL}. Replaced: {STOP_GONE}'
+    assert _flash_shown(page) == html_lib.escape(f'#12 approve failed: {PARTIAL}. Replaced: {STOP_GONE}')
+    assert asked == [((12,), {})]
+
+
+def test_an_error_that_ends_its_sentence_is_not_given_a_second_full_stop(client):
+    reply = _replied(False, error='PARTIAL: the opening remainder was refused.', replaced=[STOP_GONE])
+    _, location, _ = _approval(client, reply)
+    assert _flash_sent(location) == (f'#12 approve failed: PARTIAL: the opening remainder was refused. '
+                                     f'Replaced: {STOP_GONE}')
+
+
+@pytest.mark.parametrize('replaced', [None, []], ids=['no list', 'an empty list'])
+def test_a_failure_that_replaced_nothing_is_byte_for_byte_what_it_was(client, replaced):
+    """Control: a refusal's message is today's, to the byte."""
+    reply = _replied(False, error='risk gate: max position size exceeded', replaced=replaced)
+    _, location, page = _approval(client, reply)
+    assert location == '/?flash=%2312%20approve%20failed%3A%20risk%20gate%3A%20max%20position%20size%20exceeded'
+    assert _flash_shown(page) == '#12 approve failed: risk gate: max position size exceeded'
+
+
+def test_an_approve_that_raises_is_reported_as_it_was(client):
+    """Control: the exception branch reads no reply and is unchanged."""
+    _, location, _ = _approval(client, ConnectionError('trader_service down'))
+    assert _flash_sent(location) == '#12 approve error: ConnectionError: trader_service down'
+
+
+@pytest.mark.parametrize('ok', [True, False], ids=['a success', 'a failure'])
+def test_a_list_that_cannot_be_read_never_changes_what_the_page_says_of_the_order(client, caplog, ok):
+    """Naming the replaced exits is a report. A list that cannot be read must
+    not turn "approved & submitted" - an order that IS at the broker - into
+    "approve error": the message is the one without the list, and the failure
+    to read it is logged."""
+
+    class Unreadable:
+        def __str__(self):
+            raise RuntimeError('this line cannot be put into words')
+
+    for unreadable in (7, [STOP_GONE, Unreadable()]):
+        caplog.clear()
+        reply = _replied(ok, error=None if ok else 'PARTIAL: the opening remainder was refused',
+                         replaced=unreadable)
+        with caplog.at_level(logging.WARNING):
+            _, location, _ = _approval(client, reply)
+        assert _flash_sent(location) == ('#12 approved & submitted' if ok else
+                                         '#12 approve failed: PARTIAL: the opening remainder was refused')
+        assert any('#12' in record.getMessage() and 'replaced' in record.getMessage().lower()
+                   for record in caplog.records if record.levelno >= logging.WARNING)

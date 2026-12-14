@@ -371,6 +371,36 @@ def dashboard(request: Request, flash: str = ''):
     return response
 
 
+def _with_replaced(pid: int, message: str, result: Any) -> str:
+    """``message``, followed by the working exits the approved order replaced.
+
+    An approved close placed beside a protective stop CANCELS the stop (exits
+    may never exceed the position). The trader names what it cancelled in the
+    reply's ``warnings`` - on a success, and on a failure that still placed
+    something (a position-crossing order whose closing part went out) - and
+    `mmr approve` prints them as "... Replaced: <exit>; <exit>". This page said
+    "#N approved & submitted" and nothing else: 100 shares with a stop for 100,
+    SELL 40 approved here, the stop gone, 60 shares left with no stop.
+
+    The same words as `mmr approve`. A reply that names nothing gives
+    ``message`` back unchanged, to the byte. The lines are text: the template
+    escapes the whole message, like every other text of the page.
+
+    This is a report about an order that has already been dealt with, so it
+    can never change what the page says of that order: a list that cannot be
+    read is logged and ``message`` stands as it is.
+    """
+    try:
+        replaced = [str(line) for line in (getattr(result, 'warnings', None) or [])]
+    except Exception as exc:  # noqa: BLE001 - a report must not replace the order's own message
+        logger.warning('approve #%s: the exits it replaced could not be read from the reply (%s: %s); '
+                       'check the working orders', pid, type(exc).__name__, exc)
+        return message
+    if not replaced:
+        return message
+    return f"{message}{'' if message.endswith('.') else '.'} Replaced: {'; '.join(replaced)}"
+
+
 @app.post('/proposals/{pid}/approve')
 def approve(pid: int, request: Request, csrf_token: str = Form(''), token: str = Form('')):
     """Approve a proposal — this PLACES A LIVE ORDER via trader_service."""
@@ -385,6 +415,7 @@ def approve(pid: int, request: Request, csrf_token: str = Form(''), token: str =
             msg = f'#{pid} approve failed: {getattr(result, "error", "unknown error")}'
         else:
             msg = f'#{pid} approved & submitted'
+        msg = _with_replaced(pid, msg, result)
     except Exception as exc:  # noqa: BLE001
         logger.warning('approve #%s failed: %s', pid, exc)
         msg = f'#{pid} approve error: {type(exc).__name__}: {exc}'
