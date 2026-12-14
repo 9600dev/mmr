@@ -893,7 +893,17 @@ class Quotes:
             await asyncio.sleep(wait)
         if isinstance(answer, BaseException):
             raise answer
-        return live_now(answer)                # received when it is answered, live (tests/quote_support.py)
+        return answer
+
+
+def _stamped(get_snapshot):
+    """``get_snapshot`` as an order path reads it: what the quote source
+    answers, after its wait, says when it was received and of what type as it
+    is handed over - just now, live (tests/quote_support.py). An exception the
+    source raises passes through. The source itself answers what was scripted."""
+    async def read(*args, **kwargs):
+        return live_now(await get_snapshot(*args, **kwargs))
+    return read
 
 
 def _date_rows_as_the_ledger_does(events) -> None:
@@ -970,7 +980,7 @@ def book_trader(positions: dict, *, quotes: Optional[Quotes] = None, portfolio_v
         for contract in book:
             quotes.full(contract)
     trader.quotes = quotes
-    trader.client.get_snapshot = quotes.get_snapshot
+    trader.client.get_snapshot = _stamped(quotes.get_snapshot)
     trader.client.ib.tickers = lambda: [full_quote(contract) for contract in book]
     trader.lock = LockLedger()
     trader._order_lock = trader.lock
