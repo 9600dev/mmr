@@ -6744,7 +6744,7 @@ class Trader():
 
             # A receipt is not acceptance: wait for IB's verdict before
             # claiming the position is protected (trader.trading.order_acceptance).
-            from trader.trading.order_acceptance import ENDED, REJECTED, await_acceptance
+            from trader.trading.order_acceptance import ENDED, REJECTED, UNCONFIRMED, await_acceptance
             verdict, detail = await await_acceptance(
                 result_trade, timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))
             if verdict == ENDED:
@@ -6765,6 +6765,15 @@ class Trader():
                 logging.error(msg)
                 return SuccessFail.fail(error=msg)
             if verdict != REJECTED:
+                if verdict == UNCONFIRMED:
+                    # Kept on no verdict at all. If the broker ends it later
+                    # without its ever having worked, that is said (once).
+                    from trader.trading.executioner import split_displaced
+                    cancelled_for_it = split_displaced(
+                        displaced, getattr(self, 'trading_runtime_ib_client_id', None))[0]
+                    self._watch_kept_protective(
+                        result_trade, getattr(contract, 'symbol', '?'),
+                        [getattr(order, 'orderId', '?') for _contract, order, _remaining in cancelled_for_it])
                 ok = SuccessFail.success(obj=result_trade)
                 if displaced:
                     from trader.trading.executioner import describe_displaced
@@ -6800,6 +6809,62 @@ class Trader():
             if note:
                 return SuccessFail.fail(error=f'{type(ex).__name__}: {ex}.{note}')
             return SuccessFail.fail(exception=ex)
+
+    def _watch_kept_protective(self, trade: Any, symbol: str, displaced_ids: list) -> None:
+        """Say it when a protective order that was KEPT without a verdict is
+        ended by the broker without ever having worked.
+
+        A protective order whose acceptance wait ends with no word from the
+        broker - or with nothing but notices about a live order - is kept:
+        `protect` answers success, an exit put back is reported re-placed. If
+        the broker then ends that order (a hold that fails), nothing protects
+        the instrument: the exits it had displaced were cancelled for it and
+        the request that could have said so has answered. Until 2026-12-15
+        nothing said so at all (the owner's answer of that day: "a kept stop
+        that never worked and is then ended brings the old stop back or is
+        said at ERROR").
+
+        This is the ERROR, once per order. Nothing is placed or cancelled
+        here: putting the old stop back at this point would be a placement
+        nobody is waiting for, under the order lock, sized for a position
+        read when it was displaced, whose coordination could cancel a stop
+        placed since. That part is not built.
+
+        Silent, and the watch over, when the order works or trades (from
+        then on it is a working order like any other), and when it ends
+        after a cancel was requested for it (``order_acceptance.ENDED``: the
+        operator's `cancel`, the executor's own, coordination's - the ending
+        was asked for). The watch is on this connection's Trade object: a
+        connection that is rebuilt ends it without a word, as before.
+        """
+        from trader.trading.order_acceptance import REJECTED, UNCONFIRMED, classify, ever_worked
+        try:
+            event = trade.statusEvent
+
+            def on_status(*_args: Any) -> None:
+                try:
+                    verdict, detail = classify(trade)
+                    if verdict == UNCONFIRMED:
+                        return
+                    event.disconnect(on_status)
+                    if verdict != REJECTED or ever_worked(trade):
+                        return
+                    order = trade.order
+                    replaced = (f'; the exit order(s) {displaced_ids} cancelled to make room for it were not '
+                                f'put back' if displaced_ids else '')
+                    logging.error(
+                        '%s: protective %s %s %s (order %s) was kept at the end of its acceptance wait without '
+                        'a working status, and the broker has now ended it (%s). It never worked and protects '
+                        'nothing%s: %s HAS NO STOP from that request - check `mmr orders` and re-protect %s if '
+                        'it is still held.',
+                        symbol, order.orderType, order.action, f'{float(order.totalQuantity):g}', order.orderId,
+                        detail, replaced, symbol, symbol)
+                except Exception as ex:
+                    logging.error('watch on kept protective order of %s failed: %s', symbol, ex)
+
+            event.connect(on_status, keep_ref=True)
+        except Exception as ex:
+            logging.error('could not watch kept protective order of %s: %s', symbol, ex)
 
     async def _account_for_displaced(self, displaced: list, symbol: str, *, restore: bool,
                                      outcome_known: bool = False) -> str:
@@ -6948,6 +7013,8 @@ class Trader():
                 if verdict in (ACCEPTED, UNCONFIRMED):
                     restored.append(trade.order.orderId)
                     replaces[trade.order.orderId] = old_id
+                    if verdict == UNCONFIRMED:
+                        self._watch_kept_protective(trade, getattr(d_contract, 'symbol', '?'), [])
                 else:
                     lost.append(old_id)
             except Exception as ex:

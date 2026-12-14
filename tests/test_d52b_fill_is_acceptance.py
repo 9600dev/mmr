@@ -34,6 +34,7 @@ ib_async ``IB`` with a scripted gateway, on the virtual clock of
 arrives first were revised with this change).
 """
 import datetime as dt
+import logging
 import math
 import sys
 from decimal import Decimal
@@ -45,11 +46,12 @@ from ib_async import Stock
 from ib_async.objects import Execution
 
 from ib_boundary_harness import real_ib
-from test_decision_48_differential import (A_POLL_OR_TWO, SAYS, TAKE_PROFIT, TRAILING_STOP, WAIT, _protect_again,
-                                           _sells, _WaitClock, _words)
+from test_decision_48_differential import (A_POLL_OR_TWO, LATER, NOT_A_WORD, SAYS, TAKE_PROFIT, TAKEN, TRAILING_STOP,
+                                           WAIT, _protect_again, _reprotect, _says, _sells, _WaitClock, _words)
 from trader.common.ib_compat import new_stop_order
 from trader.trading import order_acceptance as oa
 from trader.trading.order_acceptance import ACCEPTED, ENDED, REJECTED, UNCONFIRMED
+from trader.trading.trading_runtime import Trader
 
 ACCOUNT = 'DU_REVIEW_FAKE'
 AAA = Stock('AAA', 'SMART', 'USD', conId=1)
@@ -331,3 +333,135 @@ class TestYourOwnCancelIsNotARejection:
         gateway.status(trade.order.orderId, 'PendingCancel')
         gateway.status(trade.order.orderId, 'Cancelled')
         assert oa.classify(trade)[0] == ENDED
+
+
+def _no_stop_lines(caplog):
+    return [record.getMessage() for record in caplog.records
+            if record.levelno == logging.ERROR and 'HAS NO STOP' in record.getMessage()]
+
+
+def _kept(says='2109', displaced=(100,)):
+    """A protective stop the acceptance wait left with no verdict, watched as
+    ``Trader._place_standalone_order`` watches the order it keeps."""
+    ib, gateway, trade = _placed(says)
+    assert oa.classify(trade)[0] == UNCONFIRMED
+    Trader._watch_kept_protective(SimpleNamespace(), trade, 'AAA', list(displaced))
+    return ib, gateway, trade
+
+
+class TestAKeptStopThatNeverWorkedAndIsThenEnded:
+    """The owner's answer to the second question of 2026-12-15: "... a kept
+    stop that never worked and is then ended brings the old stop back or is
+    said at ERROR". Built: the ERROR. (Bringing the old stop back when the
+    wait is over is not built - see ``Trader._watch_kept_protective``.)
+
+    6. A protective order kept with no verdict that the broker then ends
+       without its ever having worked or traded, and with no cancel asked
+       for: ONE ERROR that names the instrument, the order, the exits it had
+       displaced and that the instrument has no stop from that request.
+       Nothing is placed or cancelled.
+    7. No ERROR, and the watch is over, when the order works or trades, or
+       ends after a cancel was requested."""
+
+    @pytest.mark.parametrize('says', [None, '2109', '404', '399, the hold'])
+    @pytest.mark.parametrize('dead', ['Cancelled', 'Inactive'])
+    def test_ended_by_the_broker_it_is_said_once(self, caplog, says, dead):
+        ib, gateway, trade = _kept(says)
+        sent = len(gateway.sent)
+        with caplog.at_level(logging.ERROR):
+            gateway.status(trade.order.orderId, dead)
+            assert _no_stop_lines(caplog) == [
+                f'AAA: protective STP SELL 100 (order {trade.order.orderId}) was kept at the end of its acceptance '
+                f'wait without a working status, and the broker has now ended it ({dead}). It never worked and '
+                'protects nothing; the exit order(s) [100] cancelled to make room for it were not put back: AAA '
+                'HAS NO STOP from that request - check `mmr orders` and re-protect AAA if it is still held.']
+            gateway.status(trade.order.orderId, 'Cancelled' if dead == 'Inactive' else 'Inactive')   # said once
+            assert len(_no_stop_lines(caplog)) == 1
+        assert len(gateway.sent) == sent                                     # nothing was placed or cancelled
+
+    def test_the_brokers_reason_is_given_and_an_order_that_displaced_nothing_names_none(self, caplog):
+        ib, gateway, trade = _kept('404', displaced=())
+        with caplog.at_level(logging.ERROR):
+            gateway.error(trade.order.orderId, 201, 'Order rejected - reason: no shares to borrow')
+        (line,) = _no_stop_lines(caplog)
+        assert f'has now ended it (Cancelled: Error 201, reqId {trade.order.orderId}: Order rejected - reason: no ' \
+               'shares to borrow). It never worked and protects nothing: AAA HAS NO STOP' in line
+
+    @pytest.mark.parametrize('first', ['PreSubmitted', 'Submitted'])
+    def test_an_order_that_worked_first_is_a_working_order_like_any_other(self, caplog, first):
+        ib, gateway, trade = _kept()
+        with caplog.at_level(logging.ERROR):
+            gateway.accept(trade.order.orderId, first)
+            gateway.status(trade.order.orderId, 'Cancelled')
+        assert _no_stop_lines(caplog) == []
+
+    def test_an_order_that_traded_first_is_not_one_that_never_worked(self, caplog):
+        ib, gateway, trade = _kept()
+        with caplog.at_level(logging.ERROR):
+            _receipt(ib, gateway, trade, 30)
+            gateway.status(trade.order.orderId, 'Cancelled', filled=30)
+        assert _no_stop_lines(caplog) == []
+
+    def test_an_ending_that_was_asked_for_is_not_said(self, caplog):
+        # The operator's `cancel N` confirmed after the wait, the executor's cancel of its own stop before a
+        # close, coordination making room: each asked for the order to end.
+        ib, gateway, trade = _kept()
+        with caplog.at_level(logging.ERROR):
+            ib.cancelOrder(trade.order)
+            gateway.status(trade.order.orderId, 'Cancelled')
+        assert _no_stop_lines(caplog) == []
+
+    def test_nothing_is_said_while_the_order_has_no_verdict(self, caplog):
+        ib, gateway, trade = _kept()
+        with caplog.at_level(logging.ERROR):
+            gateway.error(trade.order.orderId, *SAYS['404'])
+            gateway.status(trade.order.orderId, 'PendingSubmit')
+            gateway.drop_socket()                                            # 'Disconnected': no verdict either
+        assert trade.orderStatus.status == 'Disconnected'
+        assert _no_stop_lines(caplog) == []
+
+    @pytest.mark.parametrize('replacement', [_says('404', 'ended', LATER), _says('2109', 'ended', LATER),
+                                             _says(None, 'ended', LATER)], ids=['404', '2109', 'not a word'])
+    @pytest.mark.asyncio
+    async def test_on_the_real_stack_a_kept_replacement_the_broker_ends_after_the_wait(
+            self, tmp_path, caplog, replacement):
+        # `protect` replaces STP SELL 100 with TRAIL SELL 100; IB says a notice (or nothing) and, two seconds
+        # after the wait has ended and `protect` has answered success, ends the trailing stop. Until now:
+        # not a frame and not a word, with 100 shares and no stop.
+        with caplog.at_level(logging.ERROR), pytest.MonkeyPatch.context() as patch:
+            seen = await _reprotect(tmp_path, _WaitClock(patch), replacement, TAKEN, until=LATER + 1.0)
+        assert seen.events == ['protect answered ok=True'] and seen.working == []      # no frame follows
+        (line,) = _no_stop_lines(caplog)
+        assert line.startswith('AUDIT: protective TRAIL SELL 100 (order 101) was kept')
+        assert 'the exit order(s) [100] cancelled to make room for it were not put back: AUDIT HAS NO STOP' in line
+
+    @pytest.mark.asyncio
+    async def test_on_the_real_stack_an_exit_put_back_and_kept_that_the_broker_ends_after_the_wait(
+            self, tmp_path, caplog):
+        # The replacement is refused (321), the old stop is put back, draws a notice and is reported
+        # re-placed when its own wait ends; the broker ends it two seconds later.
+        with caplog.at_level(logging.ERROR), pytest.MonkeyPatch.context() as patch:
+            seen = await _reprotect(tmp_path, _WaitClock(patch), _says('321'), _says('404', 'ended', LATER),
+                                    until=LATER + 1.0)
+        assert 'Previous protective order(s) re-placed as [102]' in seen.protected.error and seen.working == []
+        (line,) = _no_stop_lines(caplog)
+        assert line.startswith('AUDIT: protective STP SELL 100 (order 102) was kept')
+        assert 'protects nothing: AUDIT HAS NO STOP' in line
+
+    @pytest.mark.parametrize('replacement', [TAKEN, _says('404', 'taken', LATER), NOT_A_WORD],
+                             ids=['taken at once', 'taken after the wait', 'never a word'])
+    @pytest.mark.asyncio
+    async def test_on_the_real_stack_nothing_is_said_about_a_stop_that_is_not_ended(
+            self, tmp_path, caplog, replacement):
+        with caplog.at_level(logging.ERROR), pytest.MonkeyPatch.context() as patch:
+            seen = await _reprotect(tmp_path, _WaitClock(patch), replacement, TAKEN, until=LATER + 1.0)
+        assert seen.protected.is_success() and [kind for _, kind, _, _ in seen.working] == ['TRAIL']
+        assert _no_stop_lines(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_on_the_real_stack_a_cancel_of_the_operators_confirmed_after_the_wait_is_not_said(
+            self, tmp_path, caplog):
+        with caplog.at_level(logging.ERROR), pytest.MonkeyPatch.context() as patch:
+            seen = await _protect_again(tmp_path, _WaitClock(patch), '404', meanwhile=[(1.0, 'cancel', 3.5)])
+        assert seen.protected.is_success() and seen.shown == 'PendingCancel' and seen.working == []
+        assert _no_stop_lines(caplog) == []
