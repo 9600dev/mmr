@@ -51,14 +51,15 @@ BUG_61 = ('decision needed: new, not yet numbered (review of fix unit U07, 2026-
 # request is placed a moment later, when the placement reads the position - and an exit
 # deferred under one verdict could not be retried under the other. Those requests are pinned
 # as they go out today in tests/test_notional_underflow_paths.py. The question came out of
-# the second review of the repair and has no number in the decision list yet.
+# the second review of the repair; the owner answered it on 2026-12-13 (decision 61): leave
+# it pinned. The marker below stays, and stays strict, as the record of that answer.
 BUG_61_UNDERFLOW = (
-    'decision needed: new, not yet numbered (second review of fix unit U07, 2026-12-11) - BUG-61, '
+    'left as it is: owner decision 61, 2026-12-13 - BUG-61, '
     'first half: order_notional returns an evaluable zero by underflow. Reporting that product as '
     '"could not be valued" also stops an approved amount from covering the order, for an exit as '
     'well as for an open (as an amount already does not cover a value that overflows or exceeds '
     'it): an exit the RPC handler cannot yet read as a reduction is then refused where today it '
-    'is placed. Accept that, change the handler together with the valuation, or leave it as it is')
+    'is placed. The repair refused an exit, so the valuation is left as it is')
 
 
 # ---------------------------------------------------------------------------
