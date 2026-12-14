@@ -15690,6 +15690,14 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
         console.print(f'[green]Created universe: {args.name}[/green]')
 
     elif action == 'delete':
+        # Asked of the stored names themselves, not of list_universes(), which
+        # hides a name beginning with an underscore: every universe that could
+        # be deleted by name still can. A name no universe has is said before
+        # anything is asked (it used to be confirmed and answered 'Deleted
+        # universe: NAME', with nothing deleted).
+        if args.name not in accessor.library.list_symbols():
+            print_status(f'No universe named "{args.name}"; nothing deleted', success=False)
+            return
         confirm = input(f'Delete universe "{args.name}"? [y/N] ')
         if confirm.lower() != 'y':
             console.print('[dim]Cancelled[/dim]')
