@@ -12,7 +12,6 @@ from trader.objects import BarSize, WhatToShow
 from typing import Any, cast, List, Optional, Union
 
 import asyncio
-import backoff
 import calendar
 import datetime as dt
 import logging as _logging
@@ -261,15 +260,18 @@ class IBHistoryWorker():
                     'ib error reqId: %s errorCode %s errorString %s contract %s',
                     reqId, errorCode, errorString, contract)
 
-    @backoff.on_exception(backoff.expo, exception=ValueError, max_tries=3)
     def connect(self):
+        """The synchronous connect: ONE attempt, under the configured client id.
+
+        A failed attempt raises ib_async's own error to the caller. Nothing
+        here retries and nothing moves the worker to another client id: IB 326
+        "client id is already in use" is answered by asking again as the same
+        client, as on the main connection. (Until BUG-440 this carried a
+        handler that drew a random other id, which was never attached, and a
+        three-try retry that waited for the error only that handler raised.)
+        """
         if self.connected:
             return self
-
-        def __handle_client_id_error(msg):
-            logging.error('ib_client_id already in use, randomizing and trying again')
-            self.ib_client_id = np.random.randint(self.ib_client_id, self.ib_client_id + 20)
-            raise ValueError('ib_client_id in use')
 
         # todo set in the readme that the master client ID has to be set to 5
         if self.__handle_error not in self.ib_client.errorEvent:
@@ -286,7 +288,6 @@ class IBHistoryWorker():
         self.error_code = 0
         self.error_string = ''
         self.error_contract = None
-        self.ib_client.client.conn.disconnected -= __handle_client_id_error
         self.connected = True
         return self
 
