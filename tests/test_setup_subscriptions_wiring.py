@@ -30,6 +30,7 @@ from typing import Optional
 from unittest.mock import AsyncMock
 
 import pytest
+from ib_async import Contract, Order
 
 from broker_truth_harness import (SESSION, broker_order, broker_stack, control, shorten_startup_sync,
                                   skip_reconnect_backoff, stock, until)
@@ -660,6 +661,59 @@ async def test_a_positions_read_that_failed_is_not_a_positions_read(tmp_path, mo
         gateway.release('positions')                        # from here on the gateway answers
         await stack.connect()
         assert holdings(trader) == {(ACCOUNT, 'BBB'): -40.0}, 'a read has completed: the broker\'s answer stands'
+
+
+BROKER_SETUP_PENDING = {'broker_setup': 'unevaluable:setup-incomplete'}
+
+
+async def an_opening(trader):
+    """What the shared opening policy answers a forex BUY: an opening it passes
+    without a margin preview once nothing else refuses."""
+    euro = Contract(secType='CASH', symbol='EUR', currency='USD', exchange='IDEALPRO', conId=12087792)
+    return await trader.margin_checks(euro, Order(action='BUY', totalQuantity=20000))
+
+
+@pytest.mark.asyncio
+async def test_a_trader_wired_by_hand_owes_the_setup_of_the_connection_it_ran_connected_event_on(tmp_path):
+    """Owner decision 17a, "no opening until a setup has completed", for a
+    Trader that ``Trader.connect()`` never started - this file's: the socket is
+    opened and ``connected_event`` awaited by hand. ``connect()`` is one of the
+    two places that record that a setup is owed; ``connected_event`` itself is
+    the other, and the only one such a Trader passes through. The exemption is
+    for a Trader on which NEITHER ran, and for no other.
+
+    Before any connection it owes nothing and is not refused. A
+    ``connected_event`` whose setup fails (MMR's own positions read ends in an
+    error; the socket stays up) tells its caller, as it always did for a
+    hand-wired Trader - and from then on an opening is refused with
+    ``broker_setup`` and the status says the setup is not complete. Once a
+    ``connected_event`` has run to its end, the opening is admitted."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        script_book(gateway)
+        trader.data = object()                              # status() only asks whether storage exists
+        control(not hasattr(trader, '_setup_owed') and not hasattr(trader, '_setup_retry_owned'),
+                'a Trader that Trader.connect() did not start, before any connected_event')
+        control((await an_opening(trader)).approved is True and trader.status()['ib_setup_complete'] is True,
+                'no connection setup was ever owed: the opening is admitted')
+
+        await trader.client.connect_async()
+        first = stack.ib
+        first.reqPositionsAsync = AsyncMock(side_effect=ConnectionError('positions unavailable'))
+        ended = await how_it_ended(trader.connected_event())
+        control(isinstance(ended, ConnectionError) and stack.ib is first and first.isConnected()
+                and not getattr(trader, '_reconnecting', False),
+                'the setup failed, its caller was told, the socket is up and nothing is reconnecting')
+
+        refused = await an_opening(trader)
+        assert (refused.approved, refused.checks) == (False, BROKER_SETUP_PENDING)
+        assert trader.status()['ib_setup_complete'] is False
+
+        gateway.drop()
+        await stack.connect()                               # a connected_event that runs to its end
+        admitted = await an_opening(trader)
+        assert admitted.approved is True and 'broker_setup' not in admitted.checks
+        assert trader.status()['ib_setup_complete'] is True
 
 
 @pytest.mark.asyncio

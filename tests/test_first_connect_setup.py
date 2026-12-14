@@ -247,6 +247,25 @@ class TestAnOpeningIsRefusedAtEveryInstantBetweenAConnectionAndTheEndOfItsSetup:
         refused = _opening(stage, trader)
         assert (refused.approved, refused.reason, refused.checks) == (False, REFUSAL, REFUSED_CHECKS)
 
+    def test_from_connect_on_before_the_connected_event_has_run_at_all(self, stage):
+        """``connect()`` itself records that a setup is owed - it does not leave that to the
+        handler it attaches. Here the handler is a no-op, so nothing but ``connect()`` can have
+        said so: the socket is up, no setup was started, and the opening is refused. (In every
+        other test here the handler records it as well, in its first statement, so none of
+        them can tell whether ``connect()`` does.)"""
+        trader, ran = stage.build(), []
+
+        async def connected_event():
+            ran.append(trader.client.ib)
+
+        trader.connected_event = connected_event
+        trader.connect()
+        assert stage.settle(lambda: ran == [trader.client.ib]) and trader.client.ib.isConnected()
+        assert trader.scheduler is None and not hasattr(trader, '_setup_complete_ib')    # no setup ran
+        refused = _opening(stage, trader)
+        assert (refused.approved, refused.reason, refused.checks) == (False, REFUSAL, REFUSED_CHECKS)
+        assert trader.status()['ib_setup_complete'] is False
+
     def test_after_a_reconnect_until_the_new_connections_setup_has_completed(self, stage):
         """A clean start; the socket drops; on the new connection the open-orders request waits.
         The connection before it WAS set up: that is not this connection's setup."""
@@ -340,6 +359,31 @@ def test_a_setup_that_keeps_failing_is_run_again_for_as_long_as_it_fails_and_is_
     assert [error.startswith(SETUP_ERROR) for error in errors] == [True] + [False] * 4
     assert all(error.startswith('reconnection attempt') for error in errors[1:])
     assert trader.status()['ib_setup_complete'] is True and stage.unhandled == []
+
+
+def test_the_one_start_up_reconciliation_waits_for_a_setup_that_completed(stage):
+    """A setup that failed ends ``connected_event`` there. The start-up broker-truth
+    reconciliation after it runs ONCE per process, a few seconds (here 10 ms) after it is
+    scheduled: scheduled off the failed first setup it would read a connection that is being
+    replaced, before the positions and the orders were read - and, being one-shot, would
+    never run after the setup that does complete. It is scheduled by that one: once, on the
+    connection the trader ended set up on."""
+    stage.gateway.silent, stage.gateway.silent_times = {'openOrders'}, None
+    trader, reconciled = stage.build(), []
+
+    async def reconcile_with_broker():
+        reconciled.append(trader.client.ib)
+
+    trader.reconcile_with_broker = reconcile_with_broker
+    trader.connect()
+    _hold_pending(stage, trader, 'openOrders')              # the first setup failed; the retry is waiting
+    stage.settle(timeout=0.5)
+    assert reconciled == [] and not getattr(trader, '_startup_reconciled', False)
+    _answer_again(stage, trader)
+    assert stage.settle(lambda: reconciled != [])
+    stage.settle(timeout=0.5)
+    assert len(reconciled) == 1 and reconciled[0] is trader.client.ib
+    assert trader._startup_reconciled is True and trader.client.ib.isConnected()
 
 
 def test_after_a_failed_first_setup_the_service_retries_until_it_is_set_up_or_exits_non_zero(stage):
