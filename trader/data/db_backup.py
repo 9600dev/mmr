@@ -212,6 +212,12 @@ def backup_database(src_path: str, dst_path: str, max_attempts: int = 8) -> int:
     if src.resolve() == dst.resolve():
         raise ValueError('backup destination must differ from its source')
     dst.parent.mkdir(parents=True, exist_ok=True)
+    # DuckDB quotes the two files in its error text, by the path each resolves
+    # to. What a file is called is not part of what went wrong: the names are
+    # taken out before the text is searched for "lock" (BUG-127 - a backup of a
+    # corrupt file under `blocker/`, or one written to `before_unlock/`, was
+    # waited for eight times). A held file says so outside its path.
+    named = sorted({str(path) for path in (src, src.resolve(), dst, dst.resolve())}, key=len, reverse=True)
 
     last_err: Optional[Exception] = None
     for attempt in range(max_attempts):
@@ -227,7 +233,10 @@ def backup_database(src_path: str, dst_path: str, max_attempts: int = 8) -> int:
             return dst.stat().st_size
         except duckdb.Error as ex:
             last_err = ex
-            if 'lock' not in str(ex).lower():
+            text = str(ex)
+            for path in named:
+                text = text.replace(path, '')
+            if 'lock' not in text.lower():
                 raise   # not contention (corrupt/other) — fail fast
             time.sleep(min(2.0, 0.1 * (2 ** attempt)) + random.random() * 0.1)
         finally:

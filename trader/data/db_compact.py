@@ -64,19 +64,28 @@ def _quote_identifier(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
-def _is_lock_error(ex: BaseException) -> bool:
-    return 'lock' in str(ex).lower()
+def _is_lock_error(ex: BaseException, paths: Iterable = ()) -> bool:
+    # DuckDB quotes the file in its error text. What the file is called is not
+    # part of what went wrong, so the paths the action was about are taken out
+    # before the text is searched (BUG-127: a corrupt database under `blocker/`
+    # was waited for and then reported as "stayed locked by another process").
+    text = str(ex)
+    for path in sorted({str(path) for path in paths}, key=len, reverse=True):
+        text = text.replace(path, '')
+    return 'lock' in text.lower()
 
 
-def _retry_on_lock(action, max_attempts: int):
+def _retry_on_lock(action, max_attempts: int, paths: Iterable = ()):
     """Run ``action`` until it stops failing on the file lock (same pattern as
-    the backup and ``execute_atomic``). Anything else raises immediately."""
+    the backup and ``execute_atomic``). Anything else raises immediately.
+    ``paths`` are the files ``action`` hands to DuckDB, as DuckDB will quote
+    them (resolved): a word in one of them is not a lock."""
     last: Optional[BaseException] = None
     for attempt in range(max(1, max_attempts)):
         try:
             return action()
         except duckdb.Error as ex:
-            if not _is_lock_error(ex):
+            if not _is_lock_error(ex, paths):
                 raise
             last = ex
             time.sleep(min(2.0, 0.1 * (2 ** attempt)) + random.random() * 0.1)
@@ -153,7 +162,7 @@ def database_usage(path) -> Dict[str, Any]:
     ``CompactionError`` when the file stays locked.
     """
     source = Path(os.path.expanduser(str(path))).resolve(strict=True)
-    conn = _retry_on_lock(lambda: duckdb.connect(str(source), read_only=True), 12)
+    conn = _retry_on_lock(lambda: duckdb.connect(str(source), read_only=True), 12, (source,))
     try:
         size = conn.execute('PRAGMA database_size').fetchone()
         block_size, total, used, free = int(size[2]), int(size[3]), int(size[4]), int(size[5])
@@ -228,7 +237,7 @@ def compact_database(
         finally:
             writer.close()
 
-    _retry_on_lock(_checkpoint, max_attempts)
+    _retry_on_lock(_checkpoint, max_attempts, (source,))
     if _wal_path(source).exists():
         raise CompactionError(f'{_wal_path(source).name} is still present after a checkpoint; not compacting')
 
@@ -241,7 +250,8 @@ def compact_database(
         if memory_limit:
             conn.execute(f'SET memory_limit = {_quote_literal(memory_limit)}')
         _retry_on_lock(
-            lambda: conn.execute(f'ATTACH {_quote_literal(str(source))} AS _src (READ_ONLY)'), max_attempts)
+            lambda: conn.execute(f'ATTACH {_quote_literal(str(source))} AS _src (READ_ONLY)'), max_attempts,
+            (source,))
         attached_source = True
         locked_at = time.monotonic()
         conn.execute(f'ATTACH {_quote_literal(str(staged))} AS _new')
