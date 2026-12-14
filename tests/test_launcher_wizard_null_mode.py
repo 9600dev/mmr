@@ -15,25 +15,25 @@ WHY THIS FILE EXISTS (BUG-87, the wizard's part)
 WHAT IS STATED
 
     * ``~`` and ``null`` in every casing - typed, or taken from the file with Enter - are not
-      written: the wizard says so and asks again. The next answer that is something else is
-      written as typed; Enter then keeps the file's mode if the file has one.
+      written: the wizard says so and asks again. The next answer that is a mode is written;
+      Enter then keeps the file's mode if the file has one.
     * When the input ends while the question is still open the wizard ends with status 1 and
       the file is byte for byte what it was - no backup beside it either.
     * Whatever is answered, in whatever order: the mode line the wizard leaves behind is never
       one that YAML reads as no value.
-    * Everything else is written as typed, as before: a word that is no mode, words that only
-      look like ``null``. What a mode IS is the configuration's to say when a service reads
-      the file (tests/test_launcher_mode.py pins that a capitalised mode is written as typed
-      and that a word that is no mode is written and refused there).
+    * (Until decision 14c everything else was written as typed: a word that is no mode, words
+      that only look like ``null``. The wizard now accepts ``paper`` or ``live`` and nothing
+      else - tests/test_launcher_wizard_paper_or_live.py - so ``~`` and ``null`` are two of
+      all the refused answers, and a word that only LOOKS like no value is refused as any
+      other word is.)
 
     What an ABSENT or null mode means when a file already has it is not decided here: it is
     still live (tests/invariants/test_service_identity.py, a strict xfail awaiting the owner).
 
-    One family is NOT fixed, and is not stated here: YAML also reads as no value an answer
-    that is only a comment (`#live`), `~` or `null` followed by one, and an explicit null tag
-    (`!!null x`). The wizard writes those as typed, as it writes any text; closing that is the
-    wizard judging what YAML will make of an answer, or accepting exactly paper / live (the
-    rider of decision 15). It was handed back with the fix, not pinned.
+    One family that fix left open: YAML also reads as no value an answer that is only a
+    comment (`#live`), `~` or `null` followed by one, and an explicit null tag (`!!null x`).
+    The wizard wrote those as typed, as it wrote any text. Accepting exactly paper / live (the
+    rider of decision 15, decision 14c) closes it: none of them is a mode, so none is written.
 
 HOW
 
@@ -183,19 +183,22 @@ class TestWhateverIsAnsweredTheLineIsNeverNoValue:
     def test_for_any_answers_in_any_order(self, tmp_path_factory, refused, last, current):
         """Any number of answers that are no value, then one that may be anything - a mode, a
         word that is none, Enter - over a file that holds a mode or holds no value: when the
-        wizard completes, the line it left is the last answer (or, for Enter, the file's own
-        mode) and never a YAML null; when it does not, the file is what it was."""
+        wizard completes, the line it left is the last answer when that is a mode, lower-case
+        (or, for Enter - and for the Enter after a word that is no mode, which is refused as
+        the answers before it were - the file's own mode) and never a YAML null; when it does
+        not, the file is what it was."""
         box = Sandbox(tmp_path_factory.mktemp('wizard_null'))
         box.write_yaml(f'trading_mode: {current}')
         before = box.trader_yaml.read_bytes()
-        kept = last or current                                   # what Enter stands for
+        typed_a_mode = last.lower() in ('paper', 'live')
+        kept = last.lower() if typed_a_mode else current         # what Enter stands for
         run = wizard(box, [*refused, last], enters='\n' * 9)      # nine: the seven prompts after the mode, and two over
         if kept in NO_VALUE:                                     # Enter on a file that holds no value: never accepted
             assert run.returncode == 1 and box.trader_yaml.read_bytes() == before
             assert run.output.count(SAID) == len(refused) + 1 + 9
         else:
             assert completed(run), run.output
-            assert run.output.count(SAID) == len(refused)
+            assert run.output.count(SAID) == len(refused) + (0 if typed_a_mode or last == ENTER else 1)
             assert mode_lines(box.trader_yaml) == [f'trading_mode: {kept}']
         [line] = mode_lines(box.trader_yaml)
         if run.returncode == 0:
@@ -203,19 +206,21 @@ class TestWhateverIsAnsweredTheLineIsNeverNoValue:
         assert no_backup(box)
 
 
-class TestEverythingElseIsWrittenAsTyped:
+class TestAWordThatOnlyLooksLikeNoValue:
     @pytest.mark.parametrize('typed', ['nulls', 'nil', 'none', 'None', '~~', '~x', 'null x', '"~"', "'null'"])
-    def test_a_word_that_only_looks_like_no_value_is_written_as_typed(self, box, typed):
-        """None of these is a YAML null, so none is this rule's business: the wizard writes
-        them as it writes any word, and the configuration refuses them when a service reads
-        the file (it refuses to guess)."""
-        box.write_yaml('trading_mode: paper')
+    def test_a_word_that_only_looks_like_no_value_is_refused_as_any_word_that_is_no_mode(self, box, typed):
+        """None of these is a YAML null. Until decision 14c the wizard wrote them as it wrote
+        any word, and the configuration refused them when a service read the file. It accepts
+        paper or live and nothing else now: each is asked again, and the Enter that follows
+        keeps the file's mode - the file is byte for byte what it was."""
+        box.write_yaml('trading_mode: live')
+        before = box.trader_yaml.read_bytes()
         run = wizard(box, [typed])
-        assert completed(run) and SAID not in run.output, run.output
-        assert box.trader_yaml.read_text() == f'trading_mode: {typed}\n' + REST_OF_THE_YAML
+        assert completed(run), run.output
+        assert run.output.count(SAID) == 1 and f"'{typed}' {SAID}" in run.output
+        assert box.trader_yaml.read_bytes() == before and no_backup(box)
         assert yaml.safe_load(f'trading_mode: {typed}')['trading_mode'] is not None
-        with pytest.raises(ValueError, match="trading_mode must be 'paper' or 'live'"):
-            mode_resolved_without_a_variable(box.trader_yaml, box.home)
+        assert mode_resolved_without_a_variable(box.trader_yaml, box.home) == 'live'
 
     def test_the_sixteen_casings_are_the_whole_table_and_yaml_reads_three_of_them_as_no_value(self):
         """What the first class runs over, held to what it claims to be."""

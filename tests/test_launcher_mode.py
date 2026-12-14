@@ -612,16 +612,19 @@ class TestTheSetupWizard:
     def test_it_writes_the_mode_typed_and_keeps_the_current_one_for_an_empty_answer(self, box, typed, current, written):
         assert wizard(box, typed, current) == written
 
-    def test_a_capitalised_mode_is_written_as_typed_and_read_as_that_mode(self, box):
-        assert wizard(box, 'Live') == 'trading_mode: Live'
+    def test_a_capitalised_mode_is_written_lower_case_and_read_as_that_mode(self, box):
+        """(Decision 14c. Until then it was written as typed: `trading_mode: Live`.)"""
+        assert wizard(box, 'Live') == 'trading_mode: live'
         assert resolved_without_a_variable(box) == 'live'
 
     @pytest.mark.parametrize('typed', ['papr', 'both', 'sandbox'])
-    def test_a_word_that_is_no_mode_is_written_too_and_refused_when_a_service_reads_it(self, box, typed):
-        """The wizard validates nothing; the configuration does (it refuses to guess)."""
-        assert wizard(box, typed) == f'trading_mode: {typed}'
-        with pytest.raises(ValueError, match="trading_mode must be 'paper' or 'live'"):
-            resolved_without_a_variable(box)
+    def test_a_word_that_is_no_mode_is_asked_again_and_never_written(self, box, typed):
+        """The wizard accepts paper or live and nothing else (decision 14c; until then it
+        validated nothing, wrote the word, and the configuration refused it when a service
+        read the file). The Enter that follows the refused word keeps the mode the file has.
+        The table around this case is tests/test_launcher_wizard_paper_or_live.py."""
+        assert wizard(box, typed, current='trading_mode: live') == 'trading_mode: live'
+        assert resolved_without_a_variable(box) == 'live'
 
     @pytest.mark.parametrize('typed', ['~', 'null'])
     def test_no_answer_to_the_mode_prompt_turns_a_paper_file_into_one_that_resolves_live(self, box, typed):
@@ -703,13 +706,14 @@ class TestTheSetupWizardOnTheFileADeploymentHas:
     @pytest.mark.parametrize('current, mode', [
         ('trading_mode: live', 'live'),
         ('trading_mode: paper', 'paper'),
-        ('trading_mode: Live', 'live'),                 # as the wizard wrote it for a capital L: still offered, still kept
+        ('trading_mode: Live', 'live'),                 # a capital L (an older wizard wrote it as typed): still
+                                                        # offered, still kept - written back lower-case (decision 14c)
     ])
     def test_enter_keeps_the_mode_the_templates_mode_line_has(self, box, current, mode):
         """The current mode is read from wherever the line is. A wizard that looked for it
         on the first line would find none, offer `paper`, and an operator pressing Enter
         through the prompts of a live installation would be handed a paper file."""
-        assert wizard_on_the_shipped_template(box, '', current) == current
+        assert wizard_on_the_shipped_template(box, '', current) == f'trading_mode: {mode}'
         assert resolved_without_a_variable(box) == mode
 
     def test_enter_on_a_line_with_no_value_writes_paper(self, box):
@@ -883,16 +887,19 @@ class TestTheSetupWizardWhereverTheModeLineIs:
     @pytest.mark.parametrize('current, mode', [
         ('trading_mode: live', 'live'),
         ('trading_mode: paper', 'paper'),
-        ('trading_mode: Live', 'live'),                 # as the wizard wrote it for a capital L
+        ('trading_mode: Live', 'live'),                 # as an older wizard wrote it for a capital L
     ])
     @pytest.mark.parametrize('where', list(MODE_LINE_ELSEWHERE))
     def test_enter_keeps_the_mode_wherever_the_mode_line_is(self, box, where, current, mode):
         """An operator pressing Enter through the prompts of a live installation is handed
-        the file they had: the same mode line, on the same line, and nothing else touched."""
+        the file they had: the same mode, on the same line, and nothing else touched. (The
+        same mode LINE, byte for byte, but for a capitalised mode: decision 14c has it
+        written back lower-case.)"""
         text = MODE_LINE_ELSEWHERE[where](current)
+        kept = f'trading_mode: {mode}'
         lines, reported = wizard_on(box, text, '')
-        assert lines == [current] and reported == [current.split(': ')[1]]
-        assert box.trader_yaml.read_text() == text
+        assert lines == [kept] and reported == [mode]
+        assert box.trader_yaml.read_text() == '\n'.join(kept if line == current else line for line in text.split('\n'))
         assert resolved_without_a_variable(box) == mode
 
     @pytest.mark.parametrize('typed', ['paper', 'live'])
