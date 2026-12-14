@@ -17,7 +17,15 @@ were lifted out of ``trading_runtime.py`` unchanged. Three kinds of test here:
     and the exception type when there is one. That is what "behaviour-
     preserving" means, and it is checked rather than argued. The
     transcriptions are frozen: when a rule is deliberately changed (the fix
-    for BUG-01, the sign test in resize_plan), its transcription goes with it.
+    for BUG-01), its transcription goes with it.
+
+    ONE RULE HAS BEEN CHANGED, DELIBERATELY (the owner's decision 63,
+    2026-12-13): a resize is a trim exactly when the target lies between zero
+    and the position, decided by two comparisons instead of a product and an
+    ``abs()``. Its transcription (``_resize_inline``) is kept as the OLD rule,
+    and every test that compares with it says "equal, except in the corners,
+    which are these": a product that underflowed, a product that wrapped, the
+    ``abs()`` of a signed minimum, a product the arithmetic refused to make.
 
   * The contracts hold on whatever ``deal`` generates from the type hints -
     and, because the type hints say ``float`` and callers hand in more than
@@ -32,7 +40,9 @@ were lifted out of ``trading_runtime.py`` unchanged. Three kinds of test here:
 
     Where a contract is silent it is silent about the KIND of number only:
     the same wrong plan with Python's own numbers is refused, and that is
-    tested here too (``deal.introspection`` hands each clause a result).
+    tested here too (``deal.introspection`` hands each clause a result). The
+    two clauses of ``resize_plan`` that state its harm - a grow, a target
+    through zero, a trim from flat - are silent about no kind of number.
 
     A complex number and a numpy array are numbers to arithmetic as well, and
     a result that is one makes a clause that reads it RAISE rather than
@@ -154,7 +164,12 @@ def test_a_deferred_resize_is_retryable_and_a_malformed_one_is_not():
 
 def _resize_inline(held, target):
     """trading_runtime.py@a46ee8a, Trader._resize_position, lines 3863-3882
-    (the conId half of the first check and the broker reads left out)."""
+    (the conId half of the first check and the broker reads left out).
+
+    This is the OLD rule: "a grow" is ``held * target < 0 or abs(target) >
+    abs(held)``. ``resize_plan`` decides with two comparisons since decision
+    63; the tests below hold it to this transcription everywhere but in the
+    corners where the product or the ``abs()`` lied, and name those corners."""
     if not math.isfinite(target):
         return 'resize requires finite target and exact conId'
     if not math.isfinite(held):
@@ -176,21 +191,74 @@ _any_number = st.one_of(
 )
 
 
+def _between_zero_and_the_position(held, target):
+    """The rule as it stands since decision 63, written out here: the target
+    lies between zero and the position, zero included, the position not."""
+    return bool((held > 0 and 0 <= target < held) or (held < 0 and held < target <= 0))
+
+
+def _differs_only_where_the_product_underflowed(held, target):
+    """For Python's own numbers the old rule and the new one give the same
+    verdict, side and size - or the same exception - for every pair but one
+    kind: both non-zero, on opposite sides of zero, and so small that
+    ``held * target`` is zero. There the old rule planned a trim through zero
+    and the new one defers."""
+    then = _outcome(lambda: _resize_inline(held, target))
+    now = _outcome(lambda: _resize_now(held, target))
+    if _same(then, now):
+        return
+    assert held != 0 and target != 0 and held * target == 0, (held, target, then, now)
+    assert (held > 0) != (target > 0), (held, target, then, now)
+    assert then[0] == 'value' and isinstance(then[1], tuple), (held, target, then, now)
+    assert now == ('value', GROWTH), (held, target, then, now)
+
+
 @settings(max_examples=5000, deadline=None)
 @given(held=_any_number, target=_any_number)
 @example(held=1e-170, target=-1e-170)
 @example(held=-3.647716365040595e-304, target=1.6465652757783702e-304)
+@example(held=0.25, target=-5e-324)
+@example(held=5e-324, target=5e-324)
+@example(held=1e-170, target=5e-324)
 @example(held=100.0, target=-100.0)
 @example(held=0, target=0.0)
 def test_resize_plan_is_the_inline_code_it_replaced(held, target):
-    """Including the corner the contract exempts: two magnitudes so small
-    that ``held * target`` underflows (a target through zero then reads as a
-    trim). The extraction preserves it; the spec pins it as a defect."""
-    plan = resize_plan(held, target)
-    then = _resize_inline(held, target)
-    now = ((plan.action, plan.quantity) if plan.verdict == 'TRIM'
-           else 'UNCHANGED' if plan.verdict == 'UNCHANGED' else plan.reason)
-    assert then == now
+    """... except in the corner the old rule had: two magnitudes so small that
+    ``held * target`` underflows (a target through zero then read as a trim).
+    The extraction preserved it and the spec pinned it as a defect; the rule
+    as two comparisons (decision 63) defers it."""
+    _differs_only_where_the_product_underflowed(held, target)
+
+
+@pytest.mark.parametrize(('held', 'target', 'then'), [
+    (1e-170, -1e-170, ('SELL', 2e-170)),                                    # twice the position
+    (-3.647716365040595e-304, 1.6465652757783702e-304,                      # CrossHair's counterexample
+     ('BUY', 3.647716365040595e-304 + 1.6465652757783702e-304)),
+    (0.25, -5e-324, ('SELL', 0.25)),            # ... this one happened to flatten the position exactly
+    (-0.25, 5e-324, ('BUY', 0.25)),
+    (5e-324, -5e-324, ('SELL', 1e-323)),
+])
+def test_a_target_through_zero_that_an_underflowing_product_hid_is_deferred(held, target, then):
+    """The corner, by value: what the old rule planned, and that nothing is
+    planned now. A target on the other side of zero is not between zero and
+    the position, however small the two numbers are."""
+    assert _resize_inline(held, target) == then
+    assert resize_plan(held, target) == ResizePlan('DEFERRED', '', 0.0, GROWTH)
+
+
+@pytest.mark.parametrize(('held', 'target', 'expected'), [
+    # same side of zero: the product underflows to zero as well, and the two
+    # rules agree (a product of zero never read as "the other side")
+    (1e-170, 5e-324, ResizePlan('TRIM', 'SELL', 1e-170, '')),
+    (5e-324, 1e-170, ResizePlan('DEFERRED', '', 0.0, GROWTH)),
+    (-1e-170, -5e-324, ResizePlan('TRIM', 'BUY', 1e-170, '')),
+    (5e-324, 5e-324, ResizePlan('UNCHANGED', '', 0.0, '')),
+])
+def test_two_tiny_numbers_on_one_side_of_zero_are_judged_as_any_others(held, target, expected):
+    assert resize_plan(held, target) == expected
+    assert _resize_inline(held, target) == (
+        (expected.action, expected.quantity) if expected.verdict == 'TRIM'
+        else 'UNCHANGED' if expected.verdict == 'UNCHANGED' else expected.reason)
 
 
 # --- an integer that no double represents, beside a float -------------------
@@ -275,35 +343,31 @@ _beside_a_whole = st.integers(min_value=2 ** 53, max_value=2 ** 64).flatmap(lamb
 @example(case=(1.0, 10 ** 400))
 def test_resize_plan_is_the_inline_code_whatever_kind_of_whole_number_it_is_given(case):
     """Value or exception type, integers above 2**53 and above 1e308 included:
-    no postcondition stands between the caller and what the inline code did."""
+    no postcondition stands between the caller and what the inline code did.
+    (The one corner is the underflowing product, as above: this pool holds the
+    tiny floats too. Which huge integers are a trim is decided exactly, by
+    Python's own comparison of an int with a float, as it always was.)"""
     held, target = case
-
-    def now():
-        plan = resize_plan(held, target)
-        return ((plan.action, plan.quantity) if plan.verdict == 'TRIM'
-                else 'UNCHANGED' if plan.verdict == 'UNCHANGED' else plan.reason)
-
-    assert _same(_outcome(lambda: _resize_inline(held, target)), _outcome(now))
+    _differs_only_where_the_product_underflowed(held, target)
 
 
 # --- a number whose arithmetic is not Python's own ---------------------------
 #
-# The third corner the module states. A numpy fixed-width integer wraps: a
-# product can come back with the other sign, and the abs() of a signed type's
-# minimum is that minimum again, a negative number. A 32-bit float rounds the
-# trim to seven digits, up as well as down. What comes back is what the inline
-# arithmetic returned, and the contract says nothing about it rather than
-# raise: two of its clauses did raise, on values the inline code had returned,
-# until a review found them - one of them on the order path, for a flat
-# position and a numpy target.
+# A numpy fixed-width integer wraps: a product can come back with the other
+# sign, and the abs() of a signed type's minimum is that minimum again, a
+# negative number. The OLD rule decided with a product and an abs(), so for
+# such numbers it planned trims that were no trims (WP03-F2, BUG-113 / 116 /
+# 125): a BUY from flat and a BUY through zero from a short, for a target that
+# is a numpy signed integer at its type's minimum; a SELL through zero for a
+# numpy position whose product with the target wrapped. A comparison does not
+# wrap: the rule as two comparisons (decision 63) defers every one of them.
+# The table below says what the old rule returned (``then``, the frozen
+# transcription) and what is returned now.
 #
-# Three of the plans below are a DEFECT of that arithmetic, older than the
-# extraction, which a behaviour-preserving extraction keeps (WP03-F2): a BUY
-# from flat and a BUY through zero from a short, for a target that is a numpy
-# signed integer at its type's minimum. They are pinned as expected failures
-# of the property they violate in tests/invariants/test_resize_plan.py and
-# tests/test_resize_server.py. This table says what IS returned; when that
-# defect is fixed these rows change with it, as the frozen transcription does.
+# What REMAINS is the size. A trim is still the subtraction, made in the type
+# the two numbers have: a 16- or 32-bit float rounds it to its own digits, up
+# as well as down. Those rows are the same then and now, and the contract says
+# nothing about them rather than raise.
 
 def _same_number(a, b):
     """Equal, for numbers of any kind: NaN equals NaN, and a value equals only
@@ -329,64 +393,128 @@ def _resize_now(held, target):
             else 'UNCHANGED' if plan.verdict == 'UNCHANGED' else plan.reason)
 
 
+def _differs_only_where_the_old_arithmetic_lied(held, target, same):
+    """For numbers of any kind: the old rule and the new one did the same -
+    the same value, or an exception of the same type - or they differ on ONE
+    question, whether this is a trim, and the answer now is the comparisons':
+
+      * not between zero and the position: the old rule planned a trim (a
+        product that underflowed or wrapped, the abs() of a signed minimum) or
+        raised making the product (a Decimal beside a float, a Python integer
+        a fixed-width type cannot hold), and now it is deferred;
+      * between zero and the position: the old rule deferred (a product that
+        wrapped to a negative number) or raised making the product, and now it
+        is the trim the inline subtraction gives - or the exception that
+        subtraction raises.
+
+      * the two kinds refuse the comparison the rule asks (a short Decimal
+        position beside a numpy integer: the product was made, ``Decimal <
+        numpy integer`` raises TypeError): the exception of the comparison,
+        where the old rule answered.
+
+    The last two need a number as the POSITION that the call site never hands
+    in - a numpy integer, a Decimal (see the property for what it does)."""
+    then = _outcome(lambda: _resize_inline(held, target))
+    now = _outcome(lambda: _resize_now(held, target))
+    if same(then, now):
+        return
+    inside = _outcome(lambda: _between_zero_and_the_position(held, target))
+    if inside[0] == 'raised':
+        assert then[0] == 'value' and now == inside, (held, target, then, now, inside)
+    elif inside[1]:
+        assert then == ('value', GROWTH) or then[0] == 'raised', (held, target, then, now)
+        trim = _outcome(lambda: ('SELL' if held > 0 else 'BUY', abs(held - target)))
+        assert same(now, trim), (held, target, then, now)
+    else:
+        assert then[0] == 'raised' or isinstance(then[1], tuple), (held, target, then, now)
+        assert same(now, ('value', GROWTH)), (held, target, then, now)
+
+
+SAME = object()         # "what is returned now is what the old rule returned"
+
+
 @pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
-@pytest.mark.parametrize(('held', 'target', 'expected'), [
-    # a product that wraps: the target through zero is not seen (a numpy
+@pytest.mark.parametrize(('held', 'target', 'then', 'now'), [
+    # a product that wrapped: the target through zero was not seen (a numpy
     # integer as the POSITION - the order path never hands one in)
-    (np.int16(300), -200, ('SELL', np.int16(500))),
-    (536, np.int16(-200), ('SELL', np.int16(736))),
-    (np.int64(2 ** 62), -751, ('SELL', np.int64(2 ** 62 + 751))),
+    (np.int16(300), -200, ('SELL', np.int16(500)), GROWTH),
+    (536, np.int16(-200), ('SELL', np.int16(736)), GROWTH),
+    (np.int64(2 ** 62), -751, ('SELL', np.int64(2 ** 62 + 751)), GROWTH),
     # the abs() of a signed minimum is negative, "not larger" than anything
     # (a numpy integer as the TARGET - the caller's, over the RPC): WP03-F2
-    (0.0, np.int8(-128), ('BUY', np.float64(128.0))),                  # a BUY from FLAT
-    (-0.0, np.int16(-32768), ('BUY', np.float64(32768.0))),
-    (0.0, np.int64(-2 ** 63), ('BUY', np.float64(2.0 ** 63))),
-    (-100.0, np.int16(-32768), ('BUY', np.float64(32668.0))),          # through zero from a short
-    (-63.0, np.int8(-128), ('BUY', np.float64(65.0))),
-    (-100.0, np.int8(-128), ('BUY', np.float64(28.0))),                # asked to grow a short, it buys
-    # ... flat with no position row at all is the int 0: a "trim" of -128,
-    # which the placement chokepoint then refuses as malformed
-    (0, np.int8(-128), ('BUY', np.int8(-128))),
-    # a 32-bit float: the trim is a 32-bit number
-    (100.0, np.float32(60.1), ('SELL', np.float32(39.9))),
-    (16777219.0, np.float32(0.0), ('SELL', np.float32(16777220.0))),   # one share more than is held
-    # ... and what is NOT in the corner although the number is numpy's: any
+    (0.0, np.int8(-128), ('BUY', np.float64(128.0)), GROWTH),                  # a BUY from FLAT
+    (-0.0, np.int16(-32768), ('BUY', np.float64(32768.0)), GROWTH),
+    (0.0, np.int64(-2 ** 63), ('BUY', np.float64(2.0 ** 63)), GROWTH),
+    (-100.0, np.int16(-32768), ('BUY', np.float64(32668.0)), GROWTH),          # through zero from a short
+    (-63.0, np.int8(-128), ('BUY', np.float64(65.0)), GROWTH),
+    (-100.0, np.int8(-128), ('BUY', np.float64(28.0)), GROWTH),                # asked to grow a short, it bought
+    # ... flat with no position row at all is the int 0: the old rule's "trim"
+    # was -128, which the placement chokepoint then refused as malformed
+    (0, np.int8(-128), ('BUY', np.int8(-128)), GROWTH),
+    # ... and the other way about, for a numpy integer as the POSITION only: a
+    # product that wrapped to a NEGATIVE number hid a target that does lie
+    # between zero and the position (100 x 2 is -56 in eight bits)
+    (np.int8(100), np.int8(2), GROWTH, ('SELL', np.int8(98))),
+    # THE SIZE, which is what remains: a narrower float as the target, and the
+    # trim is a number of that width - one share more than is held
+    (100.0, np.float32(60.1), ('SELL', np.float32(39.9)), SAME),
+    (16777219.0, np.float32(0.0), ('SELL', np.float32(16777220.0)), SAME),
+    (2051.0, np.float16(0.0), ('SELL', np.float16(2052.0)), SAME),
+    # ... and what was never in a corner although the number is numpy's: any
     # other target beside a float position is computed in doubles
-    (100.0, np.int8(60), ('SELL', np.float64(40.0))),
-    (-100.0, np.int16(-60), ('BUY', np.float64(40.0))),
-    (100.0, np.uint8(60), ('SELL', np.float64(40.0))),
-    (100.0, np.int8(-128), GROWTH),
-    (100.0, np.int16(300), GROWTH),
-    (-100.0, np.int8(100), GROWTH),
-    (-100.0, np.int16(-300), GROWTH),
-    (0.0, np.int16(5), GROWTH),
-    (0.0, np.int8(-127), GROWTH),                                      # one above the minimum: a grow
-    (0, np.uint64(2 ** 63), GROWTH),
-    (100.0, np.int64(100), 'UNCHANGED'),
+    (100.0, np.int8(60), ('SELL', np.float64(40.0)), SAME),
+    (-100.0, np.int16(-60), ('BUY', np.float64(40.0)), SAME),
+    (100.0, np.uint8(60), ('SELL', np.float64(40.0)), SAME),
+    (100.0, np.int8(-128), GROWTH, SAME),
+    (100.0, np.int16(300), GROWTH, SAME),
+    (-100.0, np.int8(100), GROWTH, SAME),
+    (-100.0, np.int16(-300), GROWTH, SAME),
+    (0.0, np.int16(5), GROWTH, SAME),
+    (0.0, np.int8(-127), GROWTH, SAME),                                # one above the minimum: a grow
+    (0, np.uint64(2 ** 63), GROWTH, SAME),
+    (100.0, np.int64(100), 'UNCHANGED', SAME),
 ])
-def test_resize_plan_with_a_number_whose_arithmetic_is_not_pythons_own(held, target, expected):
-    assert _same_number(_resize_now(held, target), expected)
-    assert _same_number(_resize_inline(held, target), expected)
+def test_resize_plan_with_a_number_whose_arithmetic_is_not_pythons_own(held, target, then, now):
+    assert _same_number(_resize_inline(held, target), then)
+    assert _same_number(_resize_now(held, target), then if now is SAME else now)
 
 
-@pytest.mark.parametrize(('held', 'target', 'own'), [
-    (100.0, 60.0, True), (100, 60.0, True), (100.0, 60, True), (100, 60, True), (0, 0, True),
-    (True, 0.5, True), (0.5, False, True),                              # a bool is an int
-    (10 ** 400, 5, True), (100.0, 2 ** 53 + 1, True),                   # of any size
-    (np.float64(100.0), 60.0, True), (100.0, np.float64(60.0), True),   # a numpy float64 IS a float
-    (np.float64(100.0), np.float64(60.0), True),
-    # numpy's fixed-width integers and narrower floats, on either side
-    (np.int16(300), -200, False), (536, np.int16(-200), False), (0.0, np.int8(-128), False),
-    (np.int64(7), 5.0, False), (100.0, np.uint8(60), False), (np.int8(100), np.int8(60), False),
-    (np.float32(100.0), 60.0, False), (100.0, np.float32(60.0), False), (100.0, np.float16(2.5), False),
-    (np.float64(100.0), np.int16(60), False),
-    # decimals, rationals, and what is not a number at all
-    (Decimal('100'), 60.0, False), (100.0, Decimal('60'), False), (Fraction(100), 60, False),
-    (100, Fraction(60), False), (100.0, None, False), (None, 60.0, False), (None, None, False),
-    ('100', 60.0, False), (100.0, '60', False),
+@pytest.mark.parametrize(('held', 'target', 'then'), [
+    # a Decimal beside a float: the old rule raised making the product. A
+    # target that is not between zero and the position is deferred before any
+    # arithmetic now; one that is still raises, at the subtraction
+    (100.0, Decimal('150'), TypeError), (100.0, Decimal('-60'), TypeError), (0.0, Decimal('5'), TypeError),
 ])
-def test_the_resize_contract_judges_only_numbers_that_are_pythons_own(held, target, own):
-    assert resize_rule._pythons_own_numbers(held, target) is own
+def test_a_decimal_target_that_is_no_trim_is_deferred_where_the_product_raised(held, target, then):
+    assert _outcome(lambda: _resize_inline(held, target)) == ('raised', then)
+    assert resize_plan(held, target) == ResizePlan('DEFERRED', '', 0.0, GROWTH)
+
+
+def test_a_decimal_target_that_is_a_trim_still_raises_at_the_subtraction():
+    assert _outcome(lambda: _resize_inline(100.0, Decimal('60'))) == ('raised', TypeError)
+    assert _outcome(lambda: resize_plan(100.0, Decimal('60'))) == ('raised', TypeError)
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # the old rule's abs() of a signed minimum
+@pytest.mark.parametrize(('held', 'target'), [
+    (Decimal('-3'), np.int64(7)), (Decimal('-100'), np.int8(-60)), (Decimal('-3'), np.int16(-32768)),
+])
+def test_a_short_decimal_position_beside_a_numpy_integer_is_refused_by_the_comparison(held, target):
+    """Two kinds that can be multiplied and subtracted, and compared one way
+    round only: ``numpy integer < Decimal`` answers, ``Decimal < numpy
+    integer`` raises TypeError. The old rule answered for a short Decimal
+    position; the rule as comparisons asks ``held < target`` and raises what
+    that raises. The server never has a Decimal position (it sums floats), and
+    a Decimal TARGET beside its float position compares exactly."""
+    assert _outcome(lambda: _resize_inline(held, target))[0] == 'value'
+    assert _outcome(lambda: resize_plan(held, target)) == ('raised', TypeError)
+
+
+def test_a_long_decimal_position_beside_a_numpy_integer_is_judged_as_before():
+    assert _resize_inline(Decimal('100'), np.int8(60)) == ('SELL', Decimal('40'))
+    assert resize_plan(Decimal('100'), np.int8(60)) == ResizePlan('TRIM', 'SELL', Decimal('40'), '')
+    assert _resize_inline(Decimal('100'), np.int16(300)) == GROWTH
+    assert resize_plan(Decimal('100'), np.int16(300)) == ResizePlan('DEFERRED', '', 0.0, GROWTH)
 
 
 def _clauses_that_refuse(function, arguments, result):
@@ -440,18 +568,62 @@ def test_the_resize_contract_refuses_a_plan_that_adds_to_the_position_or_crosses
 
 
 @pytest.mark.filterwarnings('ignore::RuntimeWarning')
-@pytest.mark.parametrize(('held', 'target'), [
-    (np.int16(300), -200), (536, np.int16(-200)), (np.int64(2 ** 62), -751),
-    (0.0, np.int8(-128)), (0, np.int8(-128)), (0.0, np.int64(-2 ** 63)),
-    (-100.0, np.int16(-32768)), (-63.0, np.int8(-128)), (16777219.0, np.float32(0.0)),
+@pytest.mark.parametrize(('held', 'target', 'plan', 'refused_by'), [
+    # the plans the old rule returned for numbers that are not Python's own,
+    # handed to the contract as it is attached: each is refused, by the clause
+    # that names its harm. (Until decision 63 the two harm clauses said nothing
+    # about such a number, because the function returned these.)
+    (np.int16(300), -200, ResizePlan('TRIM', 'SELL', np.int16(500), ''), [GROWS]),
+    (536, np.int16(-200), ResizePlan('TRIM', 'SELL', np.int16(736), ''), [GROWS]),
+    (np.int64(2 ** 62), -751, ResizePlan('TRIM', 'SELL', np.int64(2 ** 62 + 751), ''), [GROWS]),
+    (0.0, np.int8(-128), ResizePlan('TRIM', 'BUY', np.float64(128.0), ''), [GROWS, FROM_FLAT]),
+    (0, np.int8(-128), ResizePlan('TRIM', 'BUY', np.int8(-128), ''), [GROWS, FROM_FLAT]),
+    (0.0, np.int64(-2 ** 63), ResizePlan('TRIM', 'BUY', np.float64(2.0 ** 63), ''), [GROWS, FROM_FLAT]),
+    (-100.0, np.int16(-32768), ResizePlan('TRIM', 'BUY', np.float64(32668.0), ''), [GROWS]),
+    (-63.0, np.int8(-128), ResizePlan('TRIM', 'BUY', np.float64(65.0), ''), [GROWS]),
+    (-100.0, np.int8(-128), ResizePlan('TRIM', 'BUY', np.float64(28.0), ''), [GROWS]),
+    # ... a narrower float, a Decimal and a rational are judged as well
+    (100.0, np.float32(-50.0), ResizePlan('TRIM', 'SELL', np.float32(150.0), ''), [GROWS]),
+    (np.float16(100.0), np.float16(150.0), ResizePlan('TRIM', 'SELL', np.float16(50.0), ''), [GROWS]),
+    (Decimal('100'), Decimal('150'), ResizePlan('TRIM', 'SELL', Decimal('50'), ''), [GROWS]),
+    (Decimal('0'), Decimal('5'), ResizePlan('TRIM', 'BUY', Decimal('5'), ''), [GROWS, FROM_FLAT]),
+    (Fraction(-100), Fraction(1, 2), ResizePlan('TRIM', 'BUY', Fraction(201, 2), ''), [GROWS]),
+    (np.int8(100), np.int8(60), ResizePlan('TRIM', 'BUY', np.int8(40), ''), [FROM_FLAT]),
+    # what is right is not refused, whatever kind of number states it
+    (100.0, np.int8(60), ResizePlan('TRIM', 'SELL', np.float64(40.0), ''), []),
+    (np.int8(100), np.int8(2), ResizePlan('TRIM', 'SELL', np.int8(98), ''), []),
+    (-100.0, np.int16(0), ResizePlan('TRIM', 'BUY', np.float64(100.0), ''), []),
+    (Decimal('100'), Decimal('60'), ResizePlan('TRIM', 'SELL', Decimal('40'), ''), []),
 ])
-def test_the_resize_contract_says_nothing_about_what_comes_back_in_the_third_corner(held, target):
-    """The same plans, as the function returns them for numbers that are not
-    Python's own: no clause objects. (Each is refused above when the numbers
-    are Python's own, so this silence is about the kind of number and nothing
-    else.)"""
+def test_the_resize_contract_judges_every_kind_of_number(held, target, plan, refused_by):
+    """Was ``..._judges_only_numbers_that_are_pythons_own``: the exemption it
+    pinned (``_pythons_own_numbers``) no longer exists. The clause about the
+    SIZE of a trim (``TOO_MUCH``) is the one that still says nothing about a
+    number that is not a Python int or float, and no row here needs it."""
+    assert _clauses_that_refuse(resize_plan, (held, target), plan) == sorted(refused_by)
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')
+@pytest.mark.parametrize(('held', 'target', 'verdict'), [
+    (np.int16(300), -200, 'DEFERRED'), (536, np.int16(-200), 'DEFERRED'),
+    (np.int64(2 ** 62), -751, 'DEFERRED'),
+    (0.0, np.int8(-128), 'DEFERRED'), (0, np.int8(-128), 'DEFERRED'), (0.0, np.int64(-2 ** 63), 'DEFERRED'),
+    (-100.0, np.int16(-32768), 'DEFERRED'), (-63.0, np.int8(-128), 'DEFERRED'),
+    # the size: still a TRIM, of one share more than is held, and still
+    # nothing the contract speaks of
+    (16777219.0, np.float32(0.0), 'TRIM'), (2051.0, np.float16(0.0), 'TRIM'),
+])
+def test_the_resize_contract_says_nothing_about_what_comes_back_in_the_third_corner(held, target, verdict):
+    """What the function returns for the numbers of the old third corner: no
+    clause objects. Eight of them are no longer a TRIM at all (the rule as
+    comparisons defers them); the two that remain are the SIZE of a trim in a
+    narrower float, which the owner's decision 63 does not cover."""
     plan = resize_plan(held, target)
-    assert plan.verdict == 'TRIM'
+    assert plan.verdict == verdict
+    if verdict == 'TRIM':
+        assert plan.quantity == held + 1, 'the row is here because it sells one share more than is held'
+    else:
+        assert plan == ResizePlan('DEFERRED', '', 0.0, GROWTH)
     assert _clauses_that_refuse(resize_plan, (held, target), plan) == []
 
 
@@ -495,10 +667,17 @@ _position_at_the_call_site = st.one_of(
 def test_resize_plan_is_the_inline_code_for_any_numpy_target_beside_a_position_the_call_site_reads(held, target):
     """What the order path can reach: the position is the server's own read,
     the target is whatever number the client sent. The same plan or the same
-    exception as the inline code - never a contract error in between."""
+    exception as the inline code - never a contract error in between - except
+    in ONE direction: a trim the old rule planned for a target that does not
+    lie between zero and the position is deferred. Nothing the old rule
+    deferred or refused is sent."""
     assert _postcondition_that_fired(lambda: resize_plan(held, target)) is None
-    assert _same_number(_outcome(lambda: _resize_inline(held, target)),
-                        _outcome(lambda: _resize_now(held, target)))
+    then = _outcome(lambda: _resize_inline(held, target))
+    now = _outcome(lambda: _resize_now(held, target))
+    if not _same_number(then, now):
+        assert then[0] == 'value' and isinstance(then[1], tuple), (held, target, then, now)
+        assert now == ('value', GROWTH), (held, target, then, now)
+        assert not _between_zero_and_the_position(held, target), (held, target, then, now)
 
 
 @pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
@@ -511,10 +690,58 @@ def test_resize_plan_is_the_inline_code_for_any_numpy_target_beside_a_position_t
 @example(held=np.int8(-128), target=np.int8(-128))
 @example(held=np.uint8(200), target=np.int8(-128))
 def test_resize_plan_is_the_inline_code_for_numpy_numbers_on_either_side(held, target):
-    """... and what it cannot reach: a numpy number as the position too."""
+    """... and what it cannot reach: a numpy number as the position too. Equal
+    except where the old product or abs() lied, and there the comparisons
+    decide - in both directions."""
     assert _postcondition_that_fired(lambda: resize_plan(held, target)) is None
-    assert _same_number(_outcome(lambda: _resize_inline(held, target)),
-                        _outcome(lambda: _resize_now(held, target)))
+    _differs_only_where_the_old_arithmetic_lied(held, target, _same_number)
+
+
+_SIGNED_AND_FLOATS = (np.int8, np.int16, np.int32, np.int64, np.float16, np.float32, np.float64)
+
+
+@st.composite
+def _signed_numpy_scalar(draw):
+    kind = draw(st.sampled_from(_SIGNED_AND_FLOATS))
+    if kind in _NUMPY_FLOATS:
+        return kind(draw(st.floats(allow_nan=False, allow_infinity=False, width=_NUMPY_FLOATS[kind])))
+    low, high = int(np.iinfo(kind).min), int(np.iinfo(kind).max)
+    return kind(draw(st.one_of(
+        st.sampled_from([low, low + 1, high, high - 1, 0, 1, -1]),
+        st.integers(min_value=max(low, -1000), max_value=min(high, 1000)),
+        st.integers(min_value=low, max_value=high))))
+
+
+def _as_python_holds_it(number):
+    return number.item() if isinstance(number, np.generic) else number
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # the SIZE of a trim can still overflow
+@settings(max_examples=5000, deadline=None)
+@given(held=st.one_of(_signed_numpy_scalar(), _position_at_the_call_site),
+       target=st.one_of(_signed_numpy_scalar(), _position_at_the_call_site))
+@example(held=0.0, target=np.int8(-128))
+@example(held=-100.0, target=np.int16(-32768))
+@example(held=-20000.0, target=np.int16(-32768))
+@example(held=0.0, target=np.int32(-2 ** 31))
+@example(held=np.int16(300), target=np.int16(-200))
+@example(held=np.int8(-128), target=np.int8(-127))
+@example(held=np.int64(-2 ** 63), target=np.int64(-2 ** 63 + 1))
+@example(held=np.float16(100.0), target=np.float32(-1e-45))
+def test_a_trim_is_planned_only_for_a_target_between_zero_and_the_position_whatever_numpy_number_states_it(
+        held, target):
+    """RULE 2 of decision 63, for numpy signed integers and floats of every
+    width on either side: a TRIM comes back only when the target lies between
+    zero and the position as Python compares the two numbers themselves (an
+    int and a float exactly) - and then on the side that reduces. The other
+    verdicts send nothing."""
+    plan = resize_plan(held, target)
+    if plan.verdict != 'TRIM':
+        assert (plan.action, plan.quantity) == ('', 0.0)
+        return
+    exact_held, exact_target = _as_python_holds_it(held), _as_python_holds_it(target)
+    assert _between_zero_and_the_position(exact_held, exact_target), (held, target, plan)
+    assert plan.action == ('SELL' if exact_held > 0 else 'BUY')
 
 
 # ===========================================================================
@@ -1067,16 +1294,24 @@ def test_local_amount_is_the_inline_code_it_replaced(amount, rate):
 # modules; they are tested directly because a clause that quietly accepts
 # everything looks exactly like one that is satisfied.)
 
-@pytest.mark.parametrize(('held', 'target', 'exact'), [
-    (100.0, -50.0, True), (100.0, 60.0, True), (-100.0, 50.0, True),
-    (0.0, 5.0, True), (0.0, -5.0, True), (100.0, 0.0, True), (100.0, -0.0, True), (0.0, 0.0, True),
-    (1e-150, -1e-150, True),                    # 1e-300: still representable
-    (1e-170, -1e-170, False),                   # the product underflows to zero
-    (-3.647716365040595e-304, 1.6465652757783702e-304, False),
-    (5e-324, 5e-324, False),
+@pytest.mark.parametrize(('held', 'target', 'plan', 'refused_by'), [
+    # the plans the old rule returned where the product underflowed, handed to
+    # the contract as it is attached: refused, like any other trim through zero
+    (1e-170, -1e-170, ResizePlan('TRIM', 'SELL', 2e-170, ''), [GROWS, TOO_MUCH]),
+    (-3.647716365040595e-304, 1.6465652757783702e-304,
+     ResizePlan('TRIM', 'BUY', 3.647716365040595e-304 + 1.6465652757783702e-304, ''), [GROWS, TOO_MUCH]),
+    (5e-324, -5e-324, ResizePlan('TRIM', 'SELL', 1e-323, ''), [GROWS, TOO_MUCH]),
+    (0.25, -5e-324, ResizePlan('TRIM', 'SELL', 0.25, ''), [GROWS]),     # no larger than the position: still
+    (-0.25, 5e-324, ResizePlan('TRIM', 'BUY', 0.25, ''), [GROWS]),      # a target on the other side of zero
+    # two tiny numbers on ONE side of zero: a trim, and not refused
+    (1e-170, 5e-324, ResizePlan('TRIM', 'SELL', 1e-170, ''), []),
+    (1e-150, 1e-151, ResizePlan('TRIM', 'SELL', 9e-151, ''), []),
 ])
-def test_the_resize_contract_exempts_only_the_underflowing_sign_test(held, target, exact):
-    assert resize_rule._sign_test_is_exact(held, target) is exact
+def test_the_resize_contract_has_no_exemption_for_a_product_that_underflows(held, target, plan, refused_by):
+    """Was ``..._exempts_only_the_underflowing_sign_test``: the exemption it
+    pinned (``_sign_test_is_exact``) no longer exists, because the decision
+    makes no product. The contract judges every pair of numbers."""
+    assert _clauses_that_refuse(resize_plan, (held, target), plan) == sorted(refused_by)
 
 
 @pytest.mark.parametrize(('held', 'target', 'other_side'), [
@@ -1415,9 +1650,19 @@ def _is_the_inline_code(now, then):
 @example(pair=(0, np.int8(-128)))
 @example(pair=(-100.0, np.int16(-32768)))
 @example(pair=(np.uint16(0), np.int16(-32768)))
+# a Fraction beside a numpy integer answers `a < b` and `b > a` differently
+# (its cross-multiplication wraps): a clause that asked the decision's
+# question the other way round fired on this plan (found while D113 was built)
+@example(pair=(np.int8(-128), Fraction(-7, 2)))
+@example(pair=(np.int8(127), Fraction(7, 2)))
+@example(pair=(Fraction(-7, 2), np.int8(-128)))
+@example(pair=(Decimal('-3'), np.int64(7)))                # can be multiplied, cannot be compared
+@example(pair=(np.int16(300), Decimal('10.5')))
 def test_no_postcondition_of_resize_plan_fires_on_what_it_returns(pair):
+    """... and what it returns is what the inline code returned, except where
+    the old product or abs() lied (decision 63): there the comparisons decide."""
     assert _postcondition_that_fired(lambda: resize_plan(*pair)) is None
-    assert _is_the_inline_code(lambda: _resize_now(*pair), lambda: _resize_inline(*pair))
+    _differs_only_where_the_old_arithmetic_lied(*pair, _same_number)
 
 
 @pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
@@ -1637,8 +1882,11 @@ def test_how_results_that_are_not_real_scalars_are_compared(a, b, same):
 @example(pair=(np.array(NAN), np.array([NAN])))
 @example(pair=(0.0, np.array(-128, dtype=np.int8)))
 def test_resize_plan_is_the_inline_code_for_a_number_that_is_not_a_real_scalar(pair):
+    """... except where the old product or abs() lied (decision 63), as for
+    every other kind: an array of one int8 at its minimum, beside a flat
+    position, was a BUY of 128 and is deferred."""
     assert _postcondition_that_fired(lambda: resize_plan(*pair)) is None
-    assert _same_result(_outcome(lambda: _resize_inline(*pair)), _outcome(lambda: _resize_now(*pair)))
+    _differs_only_where_the_old_arithmetic_lied(*pair, _same_result)
 
 
 @pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy overflows and invalid values, by design
