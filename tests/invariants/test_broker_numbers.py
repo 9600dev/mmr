@@ -306,6 +306,7 @@ class TestOnlyARealNumberLandsOnAnOrder:
 # sentinel rate does to orders is with the owner and is recorded outside this
 # spec (tests/test_account_rows_exchange_rate_today.py). The properties here
 # are about the reader, whoever calls it.
+# (Since decision 54 the rate rows are read with it too: tests/test_account_rows_exchange_rate.py.)
 #
 # THE HARM
 #     An account row with no number in it read as money: an account worth 2.1
