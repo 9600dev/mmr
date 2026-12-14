@@ -77,6 +77,21 @@ def _quantity(value) -> Optional[float]:
         return None
 
 
+def _contract_currency(contract) -> str:
+    """The currency of the instrument that filled, for the fill's audit row.
+
+    Written beside a fill that is being recorded anyway, and read by the
+    reports only (`strategies pnl` states its figures per currency). It is
+    never a reason to lose the observation: a contract whose currency cannot
+    be read, or is not text, is '' - nothing is recorded for it, and the
+    ledger asks the catalogue for the conId."""
+    try:
+        currency = getattr(contract, 'currency', '')
+        return currency.strip().upper() if isinstance(currency, str) else ''
+    except Exception:
+        return ''
+
+
 class OrderLifecycleTracker:
     def __init__(self, event_store: Optional[EventStore] = None):
         self._event_store = event_store
@@ -122,6 +137,15 @@ class OrderLifecycleTracker:
         # is remembered here until the window closes and the rest is journaled.
         self._replay_open = False
         self._replay_capped: dict[str, None] = {}
+        # conId -> the currency its contract last stated, for the audit row of
+        # a fill (ORDER_FILLED metadata `currency`; the reports state their
+        # totals per currency). Memory only and beside the rows, never in
+        # them: a tracker row is what the executor and the reduction
+        # coordinator read, and it holds what it always held. A fill journaled
+        # before this process has seen the instrument's contract (the rest of
+        # a replay, after a restart), or of a contract that states none,
+        # records no currency and the ledger asks the catalogue for its conId.
+        self._fill_currencies: dict[int, str] = {}
         self._closed = threading.Event()
         self._wake = threading.Event()
         self._delivery_wake = threading.Event()
@@ -698,7 +722,11 @@ class OrderLifecycleTracker:
                 receipt = weakref.ref(trade)
             except TypeError:
                 receipt = None  # minimal legacy adapter, numeric API only
+            currency = _contract_currency(contract)
             with self._lock:
+                if currency and row['conId']:
+                    # before the row is queued: its fill's audit event reads this
+                    self._fill_currencies[row['conId']] = currency
                 raw = row
                 row = self._store_observation(raw, receipt)
                 # The receipt belongs to this raw FIFO observation, including
@@ -973,6 +1001,8 @@ class OrderLifecycleTracker:
                             'price_evaluable': price_evaluable}
                 if execution:
                     metadata['execId'] = execution['execId']
+                if self._fill_currencies.get(row['conId']):
+                    metadata['currency'] = self._fill_currencies[row['conId']]
                 if terminal == 'dead':
                     metadata['superseded'] = 'Cancelled'
                 event = self._event(row, EventType.ORDER_FILLED, delta, price, metadata)
@@ -1033,6 +1063,8 @@ class OrderLifecycleTracker:
                         'broker_identity': identity, 'broker_status': row['brokerStatus'],
                         'fill_quantity_known': row['fillQuantityKnown'],
                         'price_evaluable': covered, 'execId': execution['execId']}
+            if self._fill_currencies.get(row['conId']):
+                metadata['currency'] = self._fill_currencies[row['conId']]
             if terminal == 'dead':
                 metadata['superseded'] = 'Cancelled'
             event = self._event(row, EventType.ORDER_FILLED, delta, price, metadata)
