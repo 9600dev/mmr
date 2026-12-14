@@ -551,6 +551,13 @@ def test_a_shutdown_while_the_new_connection_is_being_set_up_makes_no_further_at
     assert len(world.gateway.sessions) == 2 and world.reconnect_loops() == 1 and not world.set_up()
 
     _shut_down(world)
+    # The loop ends when the failed set-up sends it round, at the read before
+    # the next attempt - not in that attempt's backoff wait (4 s), which in
+    # trader_service would be spent out of the five seconds it gives its tasks.
+    world.advance(1)
+    assert world.reconnect_loops() == 0 and not world.reconnecting(), \
+        'the loop went into another backoff wait after the shutdown'
+    assert len(world.gateway.sessions) == 2
     world.advance(600)
     assert len(world.gateway.sessions) == 2, 'another attempt was made after the shutdown'
     assert world.gateway.session.closed_by == 'client' and world.gateway.live == []
@@ -563,6 +570,11 @@ def test_a_disconnected_event_that_runs_after_the_shutdown_began_starts_no_attem
     world.start()
     _shut_down(world)
     late = world.loop.create_task(world.trader.disconnected_event())
+    # It returns at that read: it does not announce an attempt and sit out the
+    # first backoff wait (2 s) to find the stop at the read after it.
+    world.advance(0.5)
+    assert late.done() and late.exception() is None, 'the late event went into a backoff wait'
+    assert world.reconnect_loops() == 0 and not world.reconnecting()
     world.advance(600)
     assert late.done() and late.exception() is None
     assert world.gateway.attempt_outcomes == ['ok'] and world.gateway.live == []
