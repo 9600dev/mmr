@@ -278,20 +278,26 @@ async def test_a_refusal_raised_after_an_order_was_reserved_never_says_nothing_w
 async def test_nothing_is_stated_when_the_journal_that_was_read_is_not_the_one_in_force(
         desk, operation, wording, form):
     """An exit whose durable reservation cannot be written is reserved in memory
-    instead, and the in-memory journal is in force from then on. The arm reads the
-    journal the intent was CLAIMED in - the durable one, which holds no order for it
-    and files it by its words, like a clean refusal. "No order here" is not "nothing
-    was sent": the flag is withheld on every path, in every wording.
+    instead, and the in-memory journal is in force from then on. Since owner decision
+    71 (BUG-145, BUG-160: "UNKNOWN reply, claim kept") the arm reads and finishes the
+    journal IN FORCE, as the result arm does: the in-memory row holds the order, so
+    the intent is UNKNOWN whatever the exception says, on every path and in every
+    wording, and the durable claim is left CLAIMED - it is what refuses the same id
+    in every later process. (Until then the arm read the journal the intent was
+    CLAIMED in - the durable one, which holds no order for it - filed it by its
+    words like a clean refusal, and a later process granted the id again.)
 
-    (Without the guard the cells that would say "nothing was sent" after an order
-    was reserved are the ones the rule flags at all: plain words on every path, and
-    the two RETRYABLE wordings on the direct path.)"""
+    "No order here" is not "nothing was sent" after such a fallback: the flag is
+    withheld. The cell in which the guard itself decides - the reservation given
+    back to the in-memory journal by a closed socket - is in
+    tests/test_direct_exit_send_failed_in_memory.py."""
     reply = await desk.end(operation, WORDS[wording], form, IN_MEMORY)
 
-    assert len(desk.in_memory()['orders']) == 1, 'the order was reserved, in memory'
-    assert desk.row() == (FILED[wording], 0), 'and the durable row reads like a refusal'
+    memory = desk.in_memory()
+    assert (memory['status'], len(memory['orders'])) == ('UNKNOWN', 1), 'the order was reserved, in memory'
+    assert desk.row() == ('CLAIMED', 0), 'and the durable claim is kept, neither finished nor given an order'
     assert not reply.is_success()
-    assert reply.error == f'{FILED[wording]}: intent the-intent: {WORDS[wording]}'
+    assert reply.error == f'UNKNOWN: intent the-intent: {WORDS[wording]}'
     assert reply.not_submitted is False
     assert reply.client_intent_id == 'the-intent'
 
