@@ -3783,6 +3783,11 @@ class MMR:
                     f"{symbol}: {outcome['status']} target {adj['target_qty']} (intent {intent})")
                 if outcome['status'] == 'SUBMITTED':
                     results['warnings'].append(f'{symbol}: execution pending; reconcile intent {intent}')
+                # Working exits the trim's placement cancelled to make room
+                # for itself, as the server names them (BUG-276).
+                cancelled = getattr(result, 'warnings', None)
+                for line in cancelled if isinstance(cancelled, (list, tuple)) else []:
+                    results['warnings'].append(f'{symbol}: {line}')
             except Exception as ex:
                 results['failures'].append(
                     f'{symbol}: UNKNOWN or unsupported resize ({ex}); reconcile intent {intent}')

@@ -5947,19 +5947,66 @@ class Trader():
         observable = await self.executioner.subscribe_place_order_direct(
             mint_approved_order(contract, order, is_exit=True,
                                 exit_reason=ExitReason.POSITION_CLASSIFIED))
+        trade, failure = None, ''
         try:
             trade = await asyncio.wait_for(observable.pipe(ops.take(1)), timeout=8.0)
         except Exception as ex:
-            return SuccessFail.fail(error=f'UNKNOWN: resize submission requires reconciliation: {ex}')
+            failure = f'UNKNOWN: resize submission requires reconciliation: {ex}'
+        # What the trim's placement cancelled, read by the placement that
+        # caused it and still under its hold of the order lock (BUG-276).
+        # "No working exit" was decided above from IB's answer to THIS
+        # client's open-orders request; reduction coordination decides from
+        # every working order the service knows of (working_trades). An exit
+        # of the caller's own that the first read did not show is cancelled
+        # by the trim, and until 2026-12 nothing here read the record: the
+        # reply said NO_EXISTING_PROTECTION and the only trace was the
+        # "never accounted for" ERROR when the next request took the lock.
+        # REPORT ONLY: the same trim is sent, nothing more is deferred and
+        # nothing is put back.
+        symbol = getattr(contract, 'symbol', '?')
+        displaced: list = []
+        try:
+            if hasattr(self.executioner, 'pop_displaced'):
+                read = self.executioner.pop_displaced()
+                displaced = read if isinstance(read, list) else []
+        except Exception as ex:
+            logging.error('resize_position: could not report the working exits this trim cancelled '
+                          '(its result stands as it is): %s', ex)
+        if trade is None:
+            if displaced:
+                # One sentence naming the cancelled order ids. It gives no
+                # reason and so brings none of the words a reply is filed by:
+                # the failure keeps the words it had - and is the reply
+                # whatever the sentence runs into.
+                try:
+                    note = await self._displaced_note(displaced, symbol, restore=False, outcome_known=True)
+                    failure = f"{failure.rstrip('.')}.{note}"
+                except Exception as ex:
+                    logging.error('resize_position: could not report the working exits this trim cancelled '
+                                  '(its result stands as it is): %s', ex)
+            return SuccessFail.fail(error=failure)
         # The target is echoed as a plain float: the reply crosses the RPC
         # boundary and is written into the intent journal, and a target that
         # arrived as a numpy integer or a 32-bit float was neither a Python
         # number nor something the journal could write (BUG-186). It is NOT
         # converted before the request's checksum (_run_order_intent).
-        return SuccessFail.success(obj={
+        submitted = SuccessFail.success(obj={
             'status': 'SUBMITTED', 'order_ids': [trade.order.orderId],
             'target_quantity': float(target_quantity),
             'protection': 'NO_EXISTING_PROTECTION'})
+        if displaced:
+            try:
+                from trader.trading.executioner import describe_displaced
+                lines = describe_displaced(displaced)
+                if lines:
+                    submitted.warnings = lines
+                    submitted.obj['protection'] = 'WORKING_EXITS_DISPLACED_BY_TRIM: ' + '; '.join(lines)
+                    for line in lines:
+                        logging.warning('resize_position: %s', line)
+            except Exception as ex:
+                logging.error('resize_position: could not report the working exits this trim cancelled '
+                              '(its result stands as it is): %s', ex)
+        return submitted
 
     async def _place_standalone_order(
         self,
