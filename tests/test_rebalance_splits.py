@@ -131,6 +131,20 @@ def test_status_shows_the_same_holdings(tmp_path):
     assert status.warnings == ('AAPL: 25 journaled shares count as 50 after the 2-for-1 split of 2026-09-15',)
 
 
+def test_status_counts_fills_through_the_date_it_is_given_not_through_the_date_of_now(tmp_path, monkeypatch):
+    """``sleeve_status(today=...)`` reaches the split adjustment. A week before the split the 25 are 25
+    (and the 50 IB shows are outside shares, with no warning); from the split on they are 50. Dropped
+    on the way to ``sleeve_state``, the date is the trade date of now - past any split of this file -
+    and the status of a past day would show today's shares."""
+    monkeypatch.setattr(plan_module, 'through_date', lambda now=None: TODAY)       # "now", for a date not given
+    gateway, _ = _bought_25_then(split('AAPL', SPLIT_DAY, 2, 1), ib=50.0, price=100.0)
+    before = sleeve_status('s2p', gateway, targets_dir=str(tmp_path), today=SPLIT_DAY - dt.timedelta(days=7))
+    assert [(line.symbol, line.shares) for line in before.holdings] == [('AAPL', 25)] and before.warnings == ()
+    after = sleeve_status('s2p', gateway, targets_dir=str(tmp_path), today=TODAY)
+    assert [(line.symbol, line.shares) for line in after.holdings] == [('AAPL', 50)]
+    assert after.warnings == ('AAPL: 25 journaled shares count as 50 after the 2-for-1 split of 2026-09-15',)
+
+
 # ---------------------------------------------------------------------------
 # Rule 1, the pure function: per row, strictly after the trade date, on or before `through`
 # ---------------------------------------------------------------------------
