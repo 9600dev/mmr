@@ -565,7 +565,10 @@ async def test_an_exit_that_is_placed_and_a_part_that_is_not_opened_say_no_such_
 
 _FRONT_DOOR = ('Direct order rejected: require_proposal_approval is true. New trades must go through '
                'propose → approve (see `mmr propose` and `mmr approve`). Orders that reduce an existing '
-               'position (closes, resize trims) are exempt automatically.')
+               'position (closes, resize trims) are exempt automatically. If this order was meant to reduce a '
+               'position: the trader read none that it reduces - the broker reports none for this account, '
+               'or IB has not reported it yet (in the moments after a fill); in that case repeat the request '
+               'as a new one.')
 _SAID_AT_THE_FRONT_DOOR = 'direct order refused before the trader was asked: '
 
 # (the position at the handler's look, action, quantity, what the line says that look made of the order)

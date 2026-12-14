@@ -35,7 +35,10 @@ from trader.trading.submission_outcome import CLOSE, OPEN, PROTECTIVE, REJECTED,
 
 DIRECT = ('Direct order rejected: require_proposal_approval is true. New trades must go through '
           'propose → approve (see `mmr propose` and `mmr approve`). Orders that reduce an existing '
-          'position (closes, resize trims) are exempt automatically.')
+          'position (closes, resize trims) are exempt automatically. If this order was meant to reduce a '
+          'position: the trader read none that it reduces - the broker reports none for this account, '
+          'or IB has not reported it yet (in the moments after a fill); in that case repeat the request '
+          'as a new one.')
 INTENT = 'front-door-1'
 
 
@@ -189,3 +192,44 @@ async def test_an_exit_is_not_refused_at_the_front_door_and_carries_no_mark(tmp_
             ('SELL', 40.0, 'MKT'), ('SELL', 60.0, 'MKT')]
     finally:
         _close(trader)
+
+
+# --------------------------------------------------------------------------- the caller who meant a reduction
+#
+# BUG-177, the part that needs no decision. The direct door's refusal is also what a close
+# gets in the moment after its position was bought, before IB has reported it: the server
+# cannot tell "nothing is held" from "not reported yet". The refusal says both, once.
+
+_FILED_BY = ('UNKNOWN:', 'DEFERRED:', 'PARTIAL:', 'unknown', 'timeout', 'timed out', 'connection', 'reject',
+             'refus', 'risk gate', 'margin', 'leverage')
+_AS_IT_WAS = ('Direct order rejected: require_proposal_approval is true. New trades must go through '
+              'propose → approve (see `mmr propose` and `mmr approve`). Orders that reduce an existing '
+              'position (closes, resize trims) are exempt automatically.')
+
+
+@pytest.mark.asyncio
+async def test_the_direct_refusal_names_both_things_the_server_cannot_tell_apart(trader):
+    result = await _direct(trader, 'SELL', 10.0)            # a "close" of shares the server does not see
+    said = str(result.error)
+    assert said.startswith(_AS_IT_WAS), 'the words callers read stand, and come first'
+    added = said[len(_AS_IT_WAS):]
+    assert 'the broker reports none for this account' in added
+    assert 'IB has not reported it yet' in added and 'repeat the request as a new one' in added
+    # One sentence, and none of the words a caller files a reply by.
+    assert added.count('. ') == 0 and added.endswith('.')
+    lowered = added.lower()
+    assert not [word for word in _FILED_BY if word.lower() in lowered]
+    # Filed as before by the executor's classifier, with the mark and without it ...
+    for kind in (OPEN, CLOSE, PROTECTIVE):
+        assert classify_submission(kind, True, False, said, False, False) == REJECTED
+        assert classify_submission(kind, True, False, said, True, False) == REJECTED
+    # ... and `mmr close` still recognises it as "no share reduces" (trader/sdk.py).
+    from trader.sdk import MMR
+    assert any(sentence in said for sentence in MMR._NO_SHARE_REDUCES)
+    # Nothing was filed for it: the same request can be asked again, and is judged again.
+    assert trader.server_order_journal().get(INTENT) is None
+    trader.get_positions = lambda: [Position(trader.ib_account, _stock(), 10.0, 10)]
+    again = await TraderServiceApi(trader).place_order_simple(
+        _stock(), 'SELL', None, 10.0, None, market_order=True, client_intent_id=INTENT)
+    assert again.is_success(), again.error
+    assert [(t.order.action, float(t.order.totalQuantity)) for t in trader.placed] == [('SELL', 10.0)]

@@ -240,6 +240,19 @@ class TraderServiceApi(RPCHandler):
                             'New trades must go through propose → approve (see `mmr propose` '
                             'and `mmr approve`). Orders that reduce an existing position '
                             '(closes, resize trims) are exempt automatically.'
+                            # One sentence for the caller who MEANT a reduction
+                            # (BUG-177, the part that needs no decision). The
+                            # server cannot tell the two states apart: nothing
+                            # is held, or a fill of a moment ago has not been
+                            # reported as a position yet (measured: 0.38 s
+                            # after a fill a complete read did not list the
+                            # holding). Nothing was filed for this request, so
+                            # it can simply be asked again. It adds none of the
+                            # words a caller files a reply by.
+                            ' If this order was meant to reduce a position: the trader read none '
+                            'that it reduces - the broker reports none for this account, or IB has '
+                            'not reported it yet (in the moments after a fill); in that case repeat '
+                            'the request as a new one.'
                         ),
                     )
 
