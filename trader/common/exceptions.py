@@ -56,8 +56,12 @@ class TraderException(Exception):
         self.call_stack = call_stack
 
     def __str__(self):
+        # The values are given in the order the text names them: storage, then
+        # IB. They were given the other way round (BUG-430), so a refusal
+        # raised while the gateway link was down read "storage_connected:
+        # False / ib_connected: True" and sent its reader to the database.
         builder = '{}\nstartup_time: {}\nlast_connect_time: {}\nstorage_connected: {}\nib_connected: {}\n'.format(
-            self.message, self.startup_time, self.last_connect_time, self.ib_connected, self.storage_connected
+            self.message, self.startup_time, self.last_connect_time, self.storage_connected, self.ib_connected
         )
         if self.call_stack:
             builder += 'call_stack:\n'

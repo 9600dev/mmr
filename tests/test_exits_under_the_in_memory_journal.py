@@ -466,7 +466,7 @@ def test_the_table_is_about_the_in_memory_journal_and_about_exits():
 # executor does not keep the dead id.
 
 REFUSED = ("place_order()\nstartup_time: 2026-12-08 15:00:00\nlast_connect_time: 0001-01-01 00:00:00\n"
-           "storage_connected: True\nib_connected: False\ninner_exception:\n    <class 'RuntimeError'>: "
+           "storage_connected: False\nib_connected: True\ninner_exception:\n    <class 'RuntimeError'>: "
            "order journal degraded: the in-memory emergency journal is in force for this intent; "
            "an opening order requires a durable reservation and was not sent")
 
