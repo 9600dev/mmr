@@ -19,6 +19,7 @@ The properties that say what the ledger must do are the spec
 """
 import datetime as dt
 import math
+import re
 import sys
 
 import deal
@@ -1231,3 +1232,248 @@ class TestThePairingAroundTheSteps:
     def test_nothing_in_nothing_out(self):
         assert pair_fills_long_only([]) == ([], [], 0)
         assert pair_fills_long_only(iter(())) == ([], [], 0)
+
+
+# ---------------------------------------------------------------------------
+# The defects the CrossHair gate was measured on, held when the contract runs
+# ---------------------------------------------------------------------------
+#
+# scripts/crosshair_check.py says what an OK from that gate means for this
+# module. It says so from measurements: one defect at a time seeded into a
+# copy of the module, the gate's command run on the function at the gate's
+# budget. These are the defects. What CrossHair says about a single one of
+# them is not a fixed fact: the budget is wall-clock, and three measurements
+# under three machine loads disagree - in both directions, and each of them
+# repeatably - on the ARITHMETIC of extended_lot and merged_exit and on the
+# AMOUNT of realized PnL in closed_against_lot. They agree, run after run, on
+# the shares, the unknown prices, the sign and the row readers.
+#
+# What does not depend on the machine is held here, for every one of them:
+# on an ordinary call the defect's answer is refused by the contract the
+# function carries. That is the half of "an OK is weak evidence for the
+# amount; the amount is carried by the contract when it runs" that a test can
+# hold.
+
+def _basis(held_qty, held_px, qty, px):
+    return held_qty / (held_qty + qty) * held_px + qty / (held_qty + qty) * px
+
+
+def _vwap_exit(trade_qty, trade_px, close_qty, px):
+    return (trade_px * trade_qty + px * close_qty) / (trade_qty + close_qty)
+
+
+def _pnl(held_qty, held_px, qty, px):
+    return (px - held_px) * min(qty, held_qty)
+
+
+def _left(held_qty, qty):
+    return held_qty - min(qty, held_qty)
+
+
+ADD = (120.0, 37.25, 45.0, 41.5)                    # 120 held at a basis of 37.25; 45 bought at 41.50
+ADD_UNPRICED = (120.0, 37.25, 45.0, None)
+SOLD = (60.0, 37.25, 25.0, 39.75)                   # 60 held at 37.25; 25 sold at 39.75
+OVERSOLD = (60.0, 37.25, 80.0, 39.75)               # 80 sold against the 60 held
+SOLD_UNPRICED = (60.0, None, 25.0, 39.75)
+PARTIAL = (30.0, 12.0, 50.0, 12.5)                  # an exit of 30 at 12.00; 50 more of its order at 12.50
+PARTIAL_UNPRICED = (30.0, 12.0, 50.0, None)
+
+_COST = 'adding to a lot must add exactly the shares bought and their cost'
+_CLOSE = 'a close must stay within the lot and realise the proceeds less the cost removed'
+_NOTIONAL = 'merging a partial fill must add exactly its shares and its notional'
+_SUMMED = 'merging a partial fill must add exactly its PnL, or leave the PnL unknown'
+_QUANTITY = 'a fill quantity is positive and finite, or the row is not a fill'
+
+# (function, what is wrong, what CrossHair has to see it through, the wrong
+# function, an ordinary call, the statement of the function that refuses it)
+SEEDED_DEFECTS = [
+    # extended_lot - its shares, its unknown prices, its cost
+    ('extended_lot', 'the shares bought are missing from the lot', 'shares',
+     lambda h, hp, q, p: (h, _basis(h, hp, q, p)), ADD, _COST),
+    ('extended_lot', 'an unknown fill price leaves the old basis standing', 'unknown price',
+     lambda h, hp, q, p: (h + q, hp), ADD_UNPRICED, _COST),
+    ('extended_lot', 'the basis is a plain mean', 'arithmetic',
+     lambda h, hp, q, p: (h + q, (hp + p) / 2), ADD, _COST),
+    ('extended_lot', 'the weights are swapped', 'arithmetic',
+     lambda h, hp, q, p: (h + q, q / (h + q) * hp + h / (h + q) * p), ADD, _COST),
+    ('extended_lot', 'the basis does not move', 'arithmetic',
+     lambda h, hp, q, p: (h + q, hp), ADD, _COST),
+    ('extended_lot', 'the basis is the price of the new fill', 'arithmetic',
+     lambda h, hp, q, p: (h + q, p), ADD, _COST),
+    ('extended_lot', 'the basis is one part in a million too high', 'arithmetic',
+     lambda h, hp, q, p: (h + q, _basis(h, hp, q, p) * (1 + 1e-6)), ADD, _COST),
+    ('extended_lot', 'the basis is the higher of the two prices', 'arithmetic',
+     lambda h, hp, q, p: (h + q, max(hp, p)), ADD, _COST),
+    # merged_exit - its shares, its unknown prices, its notional
+    ('merged_exit', 'the shares of the partial are missing', 'shares',
+     lambda tq, tp, cq, p: (tq, _vwap_exit(tq, tp, cq, p)), PARTIAL, _NOTIONAL),
+    ('merged_exit', 'an unpriced partial leaves the exit price standing', 'unknown price',
+     lambda tq, tp, cq, p: (tq + cq, tp), PARTIAL_UNPRICED, _NOTIONAL),
+    ('merged_exit', 'the exit is priced at its latest partial', 'arithmetic',
+     lambda tq, tp, cq, p: (tq + cq, p), PARTIAL, _NOTIONAL),
+    ('merged_exit', 'the exit is priced at its first partial', 'arithmetic',
+     lambda tq, tp, cq, p: (tq + cq, tp), PARTIAL, _NOTIONAL),
+    ('merged_exit', 'the exit price is a plain mean', 'arithmetic',
+     lambda tq, tp, cq, p: (tq + cq, (tp + p) / 2), PARTIAL, _NOTIONAL),
+    ('merged_exit', 'the exit price is one part in a million too high', 'arithmetic',
+     lambda tq, tp, cq, p: (tq + cq, _vwap_exit(tq, tp, cq, p) * (1 + 1e-6)), PARTIAL, _NOTIONAL),
+    ('merged_exit', 'the exit is priced at its larger partial', 'arithmetic',
+     lambda tq, tp, cq, p: (tq + cq, tp if tq >= cq else p), PARTIAL, _NOTIONAL),
+    # closed_against_lot - its shares, its unknown prices, the sign and the amount of its PnL
+    ('closed_against_lot', 'no cap: the whole fill is closed', 'shares',
+     lambda h, hp, q, p: (q, (p - hp) * q, h - q), OVERSOLD, _CLOSE),
+    ('closed_against_lot', 'half of a partial sell is closed', 'shares', _half_closed, SOLD, _CLOSE),
+    ('closed_against_lot', 'the lot is left as it was', 'shares',
+     lambda h, hp, q, p: (min(q, h), _pnl(h, hp, q, p), h), SOLD, _CLOSE),
+    ('closed_against_lot', 'the lot is left as it was by a partial close', 'shares',
+     lambda h, hp, q, p: (min(q, h), _pnl(h, hp, q, p), h if q < h else 0.0), SOLD, _CLOSE),
+    ('closed_against_lot', 'the sign of the PnL is flipped', 'sign', _sign_flipped, SOLD, _CLOSE),
+    ('closed_against_lot', 'an unknown price is given a PnL of zero', 'unknown price',
+     lambda h, hp, q, p: (min(q, h), 0.0, _left(h, q)), SOLD_UNPRICED, _CLOSE),
+    ('closed_against_lot', 'one and a half times the PnL', 'amount',
+     lambda h, hp, q, p: (min(q, h), _pnl(h, hp, q, p) * 1.5, _left(h, q)), SOLD, _CLOSE),
+    ('closed_against_lot', 'half the PnL', 'amount',
+     lambda h, hp, q, p: (min(q, h), _pnl(h, hp, q, p) * 0.5, _left(h, q)), SOLD, _CLOSE),
+    ('closed_against_lot', 'the PnL of the whole oversized fill', 'amount',
+     lambda h, hp, q, p: (min(q, h), (p - hp) * q, _left(h, q)), OVERSOLD, _CLOSE),
+    ('closed_against_lot', 'no PnL: always zero', 'amount',
+     lambda h, hp, q, p: (min(q, h), 0.0, _left(h, q)), SOLD, _CLOSE),
+    ('closed_against_lot', 'the PnL is one part in a million too high', 'amount',
+     lambda h, hp, q, p: (min(q, h), _pnl(h, hp, q, p) * (1 + 1e-6), _left(h, q)), SOLD, _CLOSE),
+    ('closed_against_lot', 'a cent a share is skimmed off the PnL', 'amount',
+     lambda h, hp, q, p: (min(q, h), (p - hp - 0.01) * min(q, h), _left(h, q)), SOLD, _CLOSE),
+    # the two row readers and summed_pnl
+    ('fill_quantity_or_none', 'zero is read as a quantity', 'reader', lambda quantity: 0.0, (0,), _QUANTITY),
+    ('fill_quantity_or_none', 'a boolean is read as a quantity', 'reader', lambda quantity: 1.0, (True,),
+     'a boolean is never a quantity'),
+    ('fill_quantity_or_none', 'infinity is read as a quantity', 'reader', lambda quantity: math.inf,
+     (math.inf,), _QUANTITY),
+    ('fill_price_or_none', 'the unset sentinel is read as a price', 'reader',
+     lambda price, price_evaluable=True: float(price), (sys.float_info.max,),
+     'a fill price is positive, finite and below the unset sentinel, or it is unknown'),
+    ('fill_price_or_none', 'a price marked unproven is read as a price', 'reader',
+     lambda price, price_evaluable=True: float(price), ((41.5,), {'price_evaluable': False}),
+     'a price marked unproven, or a boolean, is never a price'),
+    ('fill_price_or_none', 'zero is read as a price', 'reader',
+     lambda price, price_evaluable=True: float(price), (0.0,),
+     'a fill price is positive, finite and below the unset sentinel, or it is unknown'),
+    ('fill_price_or_none', 'twice the price given is read', 'reader',
+     lambda price, price_evaluable=True: float(price) * 2, (41.5,),
+     'the price reported is the price given, never another number'),
+    ('summed_pnl', 'the PnL of a merged partial is ignored', 'reader',
+     lambda trade_pnl, pnl: trade_pnl, (18.75, -6.5), _SUMMED),
+    ('summed_pnl', 'the PnL of a merged partial is subtracted', 'reader',
+     lambda trade_pnl, pnl: trade_pnl - pnl, (18.75, -6.5), _SUMMED),
+    ('summed_pnl', 'an unknown PnL is passed over', 'reader',
+     lambda trade_pnl, pnl: trade_pnl, (18.75, None), _SUMMED),
+]
+_DEFECT_IDS = [f'{name}: {defect}' for name, defect, *_rest in SEEDED_DEFECTS]
+
+
+def _an_ordinary_call(call):
+    """(positional arguments, keyword arguments)."""
+    return (call[0], call[1]) if len(call) == 2 and isinstance(call[1], dict) else (call, {})
+
+
+def test_the_defects_are_the_thirty_seven_the_registry_counts_function_by_function():
+    per_function = {}
+    for name, _defect, _seen_through, *_rest in SEEDED_DEFECTS:
+        per_function[name] = per_function.get(name, 0) + 1
+    assert per_function == {'extended_lot': 8, 'merged_exit': 7, 'closed_against_lot': 12,
+                            'fill_quantity_or_none': 3, 'fill_price_or_none': 4, 'summed_pnl': 3}
+    assert len(SEEDED_DEFECTS) == 37 == len(set(_DEFECT_IDS))
+    # Every defect of the three steps that needs both prices is judged with the fill priced above
+    # the lot and below it: all but the three about an unknown price.
+    both_ways = [defect for _name, defect, _seen, _wrong, call, _statement in SEEDED_DEFECTS
+                 if any(one is call for one, _other in _THE_OTHER_WAY)]
+    assert len(both_ways) == 24
+
+
+# The same calls with the fill on the other side of the lot's price: bought
+# below the basis, sold at a loss, a later partial below the earlier one. A
+# statement that held the amount of a gain and not of a loss would pass the
+# calls above.
+_THE_OTHER_WAY = [
+    (ADD, (120.0, 37.25, 45.0, 33.5)),
+    (SOLD, (60.0, 37.25, 25.0, 35.5)),
+    (OVERSOLD, (60.0, 37.25, 80.0, 35.5)),
+    (PARTIAL, (30.0, 12.5, 50.0, 12.0)),
+]
+
+
+@pytest.mark.parametrize('name, defect, seen_through, wrong, call, statement', SEEDED_DEFECTS, ids=_DEFECT_IDS)
+def test_every_defect_the_crosshair_gate_was_measured_on_is_refused_when_the_contract_runs(
+        name, defect, seen_through, wrong, call, statement):
+    """The contract as the function carries it. On the call the function
+    itself answers without objection from any of its statements; the
+    defect's answer to the same call is refused by the statement named -
+    and again with the fill priced on the other side of the lot."""
+    ensures = [contract for contract in _attached(name) if isinstance(contract, introspection.Ensure)]
+    refuses, = [ensure for ensure in ensures if ensure.message == statement]
+    for each in [call] + [other for one, other in _THE_OTHER_WAY if one is call]:
+        arguments, keywords = _an_ordinary_call(each)
+        right = getattr(fp, name)(*arguments, **keywords)
+        answer = wrong(*arguments, **keywords)
+        assert answer != right, f'the defect answers as the function does on {each}'
+        for ensure in ensures:
+            ensure.validate(*arguments, **keywords, result=right)
+        with pytest.raises(deal.PostContractError, match=re.escape(statement)):
+            refuses.validate(*arguments, **keywords, result=answer)
+
+
+_ARITHMETIC_AND_AMOUNT = [(name, defect, wrong) for name, defect, seen_through, wrong, _call, _statement
+                          in SEEDED_DEFECTS if seen_through in ('arithmetic', 'amount')]
+
+
+def test_seventeen_of_the_defects_are_in_the_arithmetic_and_in_the_amount():
+    """Six in the basis of a lot, five in the price of a merged exit, six in
+    the amount of realized PnL: the three places where a verdict of CrossHair
+    changed from one measurement to the next, so that an OK from the gate is
+    weak evidence for them."""
+    counted = {}
+    for name, _defect, _wrong in _ARITHMETIC_AND_AMOUNT:
+        counted[name] = counted.get(name, 0) + 1
+    assert counted == {'extended_lot': 6, 'merged_exit': 5, 'closed_against_lot': 6}
+
+
+@pytest.mark.parametrize('name, defect, wrong', _ARITHMETIC_AND_AMOUNT,
+                         ids=[f'{name}: {defect}' for name, defect, _wrong in _ARITHMETIC_AND_AMOUNT])
+def test_with_a_wrong_basis_exit_price_or_amount_the_ledger_refuses_to_answer(monkeypatch, name, defect, wrong):
+    """The second thing that holds them when CrossHair does not. The wrong
+    step is put in as a plain function, so its own contract is not there to
+    refuse it: the books of the ledger are, on every call."""
+    assert fp._books_balance(BOOK, pair_fills_long_only(BOOK)) is True
+    monkeypatch.setattr(fp, name, wrong)
+    with pytest.raises(deal.PostContractError, match='the ledger does not balance'):
+        pair_fills_long_only(BOOK)
+
+
+def test_two_counterexamples_crosshair_itself_produced_are_refused_when_the_contract_runs():
+    """Pinned. Both are answers CrossHair printed when it found a seeded
+    defect through the statement about MONEY - in runs of the same command on
+    which other runs reported the function clean.
+
+    The first is the one the text of the registry said had never been
+    produced: half the realized PnL, refused through "the PnL is the proceeds
+    less the cost removed". Its shares are right and so is its sign (a sale
+    below the basis that loses), so nothing else in the statement could have
+    refused it. The second is a basis that is the higher of the two prices."""
+    held_qty, held_px, qty, px = 999750062482381.0, 4001.5, 999750062482380.0, 0.75
+    halved = (qty, (px - held_px) * qty * 0.5, 1.0)
+    assert closed_against_lot(held_qty, held_px, qty, px) == (qty, (px - held_px) * qty, 1.0)
+    assert fp._of_book_size(held_qty, held_px, qty, px)                    # numbers a ledger may hold
+    assert halved[0] == min(qty, held_qty) and halved[2] == held_qty - halved[0] and halved[1] < 0
+    assert fp._close_stays_within_the_lot(held_qty, held_px, qty, px, (qty, (px - held_px) * qty, 1.0)) is True
+    assert fp._close_stays_within_the_lot(held_qty, held_px, qty, px, halved) is False
+    refuses, = [contract for contract in _attached('closed_against_lot')
+                if isinstance(contract, introspection.Ensure) and contract.message == _CLOSE]
+    with pytest.raises(deal.PostContractError, match=re.escape(_CLOSE)):
+        refuses.validate(held_qty, held_px, qty, px, result=halved)
+
+    held_qty, held_px, qty, px = 1.0, 3.0, 500000000000001.0, 1.0
+    assert fp._of_book_size(held_qty, held_px, qty, px)
+    assert extended_lot(held_qty, held_px, qty, px) == (500000000000002.0, pytest.approx(1.0, rel=1e-12))
+    refuses, = [contract for contract in _attached('extended_lot')
+                if isinstance(contract, introspection.Ensure) and contract.message == _COST]
+    with pytest.raises(deal.PostContractError, match=re.escape(_COST)):
+        refuses.validate(held_qty, held_px, qty, px, result=(500000000000002.0, 3.0))
