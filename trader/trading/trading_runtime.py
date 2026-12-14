@@ -3220,7 +3220,19 @@ class Trader():
                 if isinstance(value, Action):
                     return str(value)
                 return repr(value)
-            fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True, default=encode).encode()).hexdigest()
+            try:
+                fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True, default=encode).encode()).hexdigest()
+            except Exception as ex:
+                # The request cannot be given a checksum (a mapping whose keys
+                # are a number and a text cannot be put in order), so it cannot
+                # be claimed. Nothing has been claimed, reserved or sent: a
+                # worded refusal that says so, where the caller used to get the
+                # raw TypeError - which `approve` reads as an outcome it does
+                # not know (BUG-188).
+                malformed = SuccessFail.fail(error=f'malformed request: {ex}; nothing was sent')
+                malformed.client_intent_id = intent_id
+                malformed.not_submitted = True
+                return malformed
             try:
                 emergency = getattr(self, '_emergency_order_journal', None)
                 journal = (emergency if emergency is not None and emergency.get(intent_id)
