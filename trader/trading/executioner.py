@@ -1573,7 +1573,6 @@ class TradeExecutioner():
         market_order: bool,
         stop_loss_percentage: float,
         algo_name: str,
-        debug: bool = False,
     ) -> ContractOrderPair:
         if limit_price and limit_price <= 0.0:
             raise ValueError('limit_price specified but invalid: {}'.format(limit_price))
@@ -1620,12 +1619,13 @@ class TradeExecutioner():
         elif market_order:
             order_price = num(latest_tick.ask)
 
-        # if debug, move the buy/sell by 10%
-        if debug and action == Action.BUY:
-            order_price = order_price * 0.9
-            order_price = round(order_price * 0.9, ndigits=2)
-        if debug and action == Action.SELL:
-            order_price = round(order_price * 1.1, ndigits=2)
+        # A limit order is built at the limit it was given. This builder used
+        # to take a `debug` flag that moved it (a SELL to 1.1 of its limit, a
+        # BUY - shaded twice - to 0.81 of it, both rounded to cents, so a
+        # limit under about half a cent had no price left). The flag is
+        # retired (the owner's decision 57 of 2026-12-13): the direct order
+        # path still accepts it on the wire and ignores it with a warning,
+        # and nothing reaches this function that could move a price.
 
         # This single-order helper cannot express "enter now + attach a
         # protective stop" — it builds ONE order. The old code, when asked for a

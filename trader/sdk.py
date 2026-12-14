@@ -1358,6 +1358,16 @@ class MMR:
         if amount is None and quantity is None:
             raise ValueError("Specify amount (dollar value) or quantity")
 
+        # `debug` is retired (the owner's decision 57 of 2026-12-13). On the
+        # server it used to move a limit order's price away from the market;
+        # the server now ignores it. `buy` / `sell` keep the parameter in its
+        # positional slot so that a caller's positional arguments mean what
+        # they meant, and a caller that sets it is told here, in its own
+        # process (the server says the same in its log).
+        if debug:
+            logging.warning(
+                'debug is retired and ignored: the order is built at the price asked for')
+
         # Use cached contract from portfolio if available (international stocks).
         contract = self._contract_map.get(symbol) if isinstance(symbol, str) else None
         if not self._cached_contract_matches(contract, sec_type, exchange, currency):

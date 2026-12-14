@@ -6404,6 +6404,14 @@ class Trader():
         skip_risk_gate: bool = False, approver_key: str = '', allow_open: bool = True,
         client_intent_id: str = '', allow_overnight: bool = False,
     ) -> Observable[Trade]:
+        # `debug` is retired (the owner's decision 57 of 2026-12-13): nothing
+        # reads it. It stays a parameter here and of _place_order_simple, and
+        # is handed down with the caller's value, because the durable intent
+        # of a direct order is fingerprinted over _place_order_simple's bound
+        # arguments (defaults applied, _run_order_intent). Dropped from either
+        # signature, every direct intent's fingerprint changes, and a direct
+        # exit deferred before the upgrade is refused as "intent ID reused
+        # with a different account or payload" when it is retried after it.
         args = (contract, action, equity_amount, quantity, limit_price,
                 market_order, stop_loss_percentage)
         kwargs = dict(algo_name=algo_name, debug=debug, skip_risk_gate=skip_risk_gate,
@@ -6499,7 +6507,12 @@ class Trader():
         position concluded: a close must never be blocked behind a proposal,
         but the OPENING half of a position-crossing order, and an order no
         share of which reduces the position read below, are new trades and
-        have to go through propose → approve like any other."""
+        have to go through propose → approve like any other.
+
+        ``debug`` is retired and read by NOTHING in here (the owner's decision
+        57 of 2026-12-13). It stays in this signature because these bound
+        arguments are what a direct order's durable intent is fingerprinted
+        over (see ``place_order_simple``)."""
         # The snapshot is only NEEDED to size an amount.
         # A quantity-specified order (every `mmr close`, `sell --quantity`)
         # does not use it for the order at all — yet a failed snapshot used to
@@ -6554,7 +6567,6 @@ class Trader():
             market_order,
             stop_loss_percentage,
             algo_name=algo_name,
-            debug=debug
         )
 
         # Position-value hint for the concentration check, for the order that
@@ -6620,7 +6632,7 @@ class Trader():
                 'gated' if allow_open else 'REFUSED: opens need propose → approve')
             reduce_order = self.executioner.helper_create_order(
                 contract, action, latest_tick, None, plan.reduce_qty,
-                limit_price, market_order, stop_loss_percentage, algo_name, debug)
+                limit_price, market_order, stop_loss_percentage, algo_name)
             reduce_obs = await self.executioner.place_order(
                 contract_order=reduce_order,
                 condition=ExecutorCondition.SANITY_CHECK,
@@ -6646,7 +6658,7 @@ class Trader():
                 try:
                     open_order = self.executioner.helper_create_order(
                         contract, action, latest_tick, None, plan.open_qty,
-                        limit_price, market_order, stop_loss_percentage, algo_name, debug)
+                        limit_price, market_order, stop_loss_percentage, algo_name)
                     open_value = position_value_hint * plan.open_qty / final_qty if position_value_hint is not None else None
                     open_obs = await self.executioner.place_order(
                         contract_order=open_order,

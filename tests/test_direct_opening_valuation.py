@@ -175,11 +175,13 @@ TABLE = [
     # limit on the built order" (the caller hands in None: the order has none)
     ('buy-market-a-low-limit-handed-in-as-built', ('BUY', 'MARKET', None, 5.00, ASK, LAST, CLOSE), ASK),
     ('sell-market-a-high-limit-handed-in-as-built', ('SELL', 'MARKET', None, 100.0, BID, LAST, CLOSE), BID),
-    # --- debug=True builds the order at another limit than the caller named:
-    # the rule is asked about the order that was BUILT, "today" keeps the argument
-    ('debug-sell-limit-built-ten-per-cent-up', ('SELL', 'LIMIT', 10.00, 11.00, BID, LAST, CLOSE), 11.00),
-    ('debug-sell-limit-lowball', ('SELL', 'LIMIT', 1.00, 1.10, BID, LAST, CLOSE), BID),
-    ('debug-buy-limit-built-below-the-argument', ('BUY', 'LIMIT', 10.00, 8.10, ASK, LAST, CLOSE), 10.00),
+    # --- an order built at another limit than the caller named: the rule is asked
+    # about the order that was BUILT, "today" keeps the argument. Rows of the PURE
+    # rule: no order path produces the difference since `debug` was retired (the
+    # owner's decision 57) - the direct path builds a limit order at its limit.
+    ('sell-limit-built-ten-per-cent-up', ('SELL', 'LIMIT', 10.00, 11.00, BID, LAST, CLOSE), 11.00),
+    ('sell-limit-built-above-a-lowball-argument', ('SELL', 'LIMIT', 1.00, 1.10, BID, LAST, CLOSE), BID),
+    ('buy-limit-built-below-the-argument', ('BUY', 'LIMIT', 10.00, 8.10, ASK, LAST, CLOSE), 10.00),
     # --- a limit that is no price: zero, negative, NaN, infinite, absent
     ('sell-limit-zero', ('SELL', 'LIMIT', 0.0, 0.0, BID, LAST, CLOSE), BID),
     ('sell-limit-negative-argument', ('SELL', 'LIMIT', -5.0, None, BID, LAST, CLOSE), BID),
@@ -286,7 +288,8 @@ _order_type = st.sampled_from(['MARKET', 'LIMIT'])
 def _direct_orders(draw):
     """What ``Trader._place_order_simple`` can hand in: the limit the caller
     named and the limit on the order that was built from it - the same, or
-    (``debug``) shaded, or absent on a MARKET order - and a quote any of whose
+    another (only ``debug`` ever built one, and it is retired; the rule is
+    total either way), or absent on a MARKET order - and a quote any of whose
     fields may not be a price."""
     action, order_type = draw(_action), draw(_order_type)
     limit_price = draw(_field)
@@ -401,7 +404,7 @@ def _clauses_that_refuse(arguments, result):
     (('BUY', 'MARKET', 100.0, None, ASK, LAST, CLOSE, 700.0, 1.0), (700.0 * ASK, True), [BELOW_TODAY]),
     (('BUY', 'MARKET', None, None, NAN, LAST, CLOSE, 5.0, 1.0), (5.0 * LAST, True), [BELOW_TODAY]),
     (('SELL', 'MARKET', None, None, -1.0, LAST, CLOSE, 5.0, 1.0), (5.0 * LAST, True), [BELOW_TODAY]),
-    # debug: the rule is asked about the BUILT limit, today keeps the argument
+    # a built limit that is not the named one: the rule is asked about the BUILT limit, today keeps the argument
     (('SELL', 'LIMIT', 10.00, 11.00, BID, LAST, CLOSE, 100.0, 1.0), (100.0 * 10.00, True), [BELOW_THE_RULE]),
     (('BUY', 'LIMIT', 10.00, 8.10, ASK, LAST, CLOSE, 100.0, 1.0), (100.0 * 8.10, True), [BELOW_TODAY]),
     # below both

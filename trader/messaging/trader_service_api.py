@@ -138,6 +138,19 @@ class TraderServiceApi(RPCHandler):
                 'place_order_simple: skip_risk_gate=True is deprecated and IGNORED — '
                 'exit-class orders are detected server-side from the live broker position')
 
+        # `debug` is kept for wire compatibility and does nothing (the
+        # owner's decision 57 of 2026-12-13). It used to move a limit order's
+        # price away from the market in the order builder; the builder no
+        # longer takes it. The order is built, classified, gated and placed
+        # exactly as the same request without the flag. It is still handed to
+        # the Trader below, where nothing reads it: its value is part of the
+        # durable intent's fingerprint, and a request claimed before the flag
+        # was retired has to be the same intent when it is repeated.
+        if debug:
+            logging.warning(
+                'place_order_simple: debug is retired and ignored: the order is built at '
+                'the price asked for')
+
         # Proposal-approval gate: when require_proposal_approval is on in
         # trader.yaml, reject direct buy/sell that would INCREASE exposure.
         # Exit-class orders (closes — including close-all and resize deltas,
@@ -190,7 +203,7 @@ class TraderServiceApi(RPCHandler):
                         return SuccessFail.never_sent(error='Cannot size base-currency amount: FX rate unavailable')
                     sized = self.trader.executioner.helper_create_order(
                         contract, act, tick, equity_amount / rate, None, limit_price,
-                        market_order, stop_loss_percentage, algo_name, debug)
+                        market_order, stop_loss_percentage, algo_name)
                     quantity = num(sized.order.totalQuantity)
                     equity_amount = None
                 except Exception as ex:

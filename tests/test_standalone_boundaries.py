@@ -31,18 +31,13 @@ from staged_broker import ACCOUNT, audit, other, staged_stack
 from trader.objects import Action
 from trader.trading.order_math import order_notional
 
-# The second half of BUG-61 is the owner's to decide, not a repair that is still to do. It
-# was repaired on 2026-12-11 and taken out again the same day: shading once also moves the
-# point below which a debug BUY limit has no price left, and what happens there is pinned in
-# tests/test_debug_limit_shading.py ("Under a cent"). The question came out of the review
-# of that repair and has no number in the decision list yet.
-BUG_61 = ('decision needed: new, not yet numbered (review of fix unit U07, 2026-12-11) - BUG-61, '
-          'second half: debug=True shades a BUY limit twice (x0.81 where the comment says 10%). '
-          'Shading once builds a debug BUY limit of 0.0056 to 0.0061 at one cent where today it '
-          'has no price and is refused, and placing that order beside the caller\'s own working '
-          'protective orders cancels them. Accept that, leave debug as it is, or retire it')
+# The second half of BUG-61 (debug=True shaded a BUY limit twice: x0.81 where the comment
+# said 10%) is closed by retirement, not by "shade once": the owner retired the flag
+# (decision 57, 2026-12-13). The builder no longer takes it; the direct order path accepts
+# it on the wire and ignores it with a warning. tests/test_debug_limit_shading.py has the
+# rules; the last test of the BUG-61 section below is the one-line statement of them.
 
-# The first half is the owner's to decide as well. It too was repaired on 2026-12-11 (a
+# The first half was the owner's to decide as well. It was repaired on 2026-12-11 (a
 # product that underflows reported as "could not be valued") and taken out again the same
 # day. One reader of this valuation runs BEFORE an order is classified as an exit or an open:
 # the approved-amount match of the expressive RPC handler, whose verdict is forwarded as
@@ -463,18 +458,21 @@ async def test_owner_decision_12_today_the_server_accepts_a_standalone_stop_abov
 # BUG-61, as the behaviour it should be
 # ---------------------------------------------------------------------------
 
-def test_debug_shades_a_sell_limit_up_by_ten_percent(stack):
-    """The half of the debug shading that does what its comment says."""
-    order = _build(stack, action=Action.SELL, market_order=False, limit_price=100.0, debug=True).order
-    assert float(order.lmtPrice) == 110.0
-
-
-@pytest.mark.xfail(strict=True, reason=BUG_61)
-def test_debug_shades_a_buy_limit_down_by_ten_percent_once(stack):
-    """"if debug, move the buy/sell by 10%": a BUY limit of 100 becomes 90. Today the
-    shading is applied twice and the order goes out at 81."""
-    order = _build(stack, action=Action.BUY, market_order=False, limit_price=100.0, debug=True).order
-    assert float(order.lmtPrice) == 90.0
+@pytest.mark.asyncio
+@pytest.mark.parametrize('contract, action, quantity', [(audit, 'SELL', 100), (other, 'BUY', 40)],
+                         ids=['a-sell', 'a-buy'])
+async def test_debug_moves_no_price(stack, contract, action, quantity):
+    """``debug`` is retired (the owner's decision 57): a limit of 100 goes out at 100 - not
+    at 110 (a SELL, while the flag shaded it) and neither at 81 (a BUY, shaded twice) nor
+    at the 90 its comment promised. The builder itself has no such argument any more."""
+    result = await stack.api.place_order_simple(
+        contract(), action, equity_amount=None, quantity=quantity, limit_price=100.0, market_order=False,
+        debug=True)
+    assert result.is_success(), result.error
+    assert [(s.action, s.quantity, s.order_type, s.limit_price) for s in stack.broker.sent] == [
+        (action, float(quantity), 'LMT', 100.0)]
+    with pytest.raises(TypeError, match='debug'):
+        _build(stack, action=Action[action], market_order=False, limit_price=100.0, debug=True)
 
 
 @pytest.mark.xfail(strict=True, reason=BUG_61_UNDERFLOW)

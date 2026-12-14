@@ -484,28 +484,25 @@ async def test_an_order_sized_from_an_amount_is_valued_at_the_quantity_that_was_
 
 
 # ---------------------------------------------------------------------------
-# debug=True: the rule is asked about the order that was BUILT
+# debug=True is retired: the limit that is built IS the limit that was named
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_a_debug_sell_limit_is_valued_at_the_limit_it_is_built_with(desk):
-    """``debug`` builds a SELL limit ten per cent above the one named: SELL
-    LIMIT 12.00 goes out at 13.20, and a short offered at 13.20 is a 13.20-a-
-    share position. 541 x 13.20 x 1.4 = 9,997.68 fits; 542 does not (valued at
-    the 12.00 that was named, 595 fitted)."""
+async def test_with_debug_the_built_limit_is_the_named_limit_and_is_what_is_valued(desk):
+    """``debug`` used to build a SELL limit ten per cent above the one named (12.00 went
+    out at 13.20 and a short was valued at 13.20 a share: 541 fitted the 10,000 CAD cap,
+    542 did not). The flag is ignored now (the owner's decision 57): the order goes out
+    at the 12.00 it names and is valued there, as without the flag - 595 x 12.00 x 1.4 =
+    9,996 fits, 596 does not - and an exit goes out at its limit whatever its value."""
     trader = desk()
-    assert (await direct_order(trader, stock(), 'SELL', 541, 12.00, debug=True)).is_success()
-    assert placed(trader) == [('SELL', 541.0, 'LMT', 13.20)]
+    assert (await direct_order(trader, stock(), 'SELL', 595, 12.00, debug=True)).is_success()
+    assert placed(trader) == [('SELL', 595.0, 'LMT', 12.00)]
     over = desk()
-    refused = await direct_order(over, stock(), 'SELL', 542, 12.00, debug=True)
+    refused = await direct_order(over, stock(), 'SELL', 596, 12.00, debug=True)
     assert not refused.is_success() and TOO_CONCENTRATED in refused.error and over.placed == []
-
-
-@pytest.mark.asyncio
-async def test_a_debug_sell_exit_goes_out_at_the_limit_it_is_built_with(desk):
-    trader = desk(positions=[(stock(), 1000)], net_liquidation=1.0)
-    assert (await direct_order(trader, stock(), 'SELL', 1000, 12.00, debug=True)).is_success()
-    assert placed(trader) == [('SELL', 1000.0, 'LMT', 13.20)]
+    exit_ = desk(positions=[(stock(), 1000)], net_liquidation=1.0)
+    assert (await direct_order(exit_, stock(), 'SELL', 1000, 12.00, debug=True)).is_success()
+    assert placed(exit_) == [('SELL', 1000.0, 'LMT', 12.00)]
 
 
 # ---------------------------------------------------------------------------
