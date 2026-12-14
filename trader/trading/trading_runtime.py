@@ -4157,6 +4157,20 @@ class Trader():
             # reduction already placed stands. The text is fixed and carries
             # neither UNKNOWN nor DEFERRED: nothing was sent, and a retry of
             # this intent would meet the same journal.
+            #
+            # Because the text interpolates nothing, the log said which
+            # refusal this was and never WHICH request or instrument: the
+            # one line that names a request (below) is written where a
+            # reservation has just fallen back to memory, is about the
+            # reduction that went out, and is never reached by a retried id
+            # (BUG-175). Say it here, once, before the refusal is raised.
+            # The line reports; nothing reads it to decide.
+            logging.error(
+                'DURABILITY DEGRADED: opening order NOT sent for intent %s: %s %s %s (conId %s) - its request '
+                'is on the in-memory journal (claimed there while the order journal could not be written, or '
+                'the reservation of its reduction fell back to it), and an opening order requires a durable '
+                'reservation', intent_id, getattr(order, 'action', '?'), getattr(order, 'totalQuantity', '?'),
+                getattr(contract, 'symbol', None) or '?', getattr(contract, 'conId', None) or '?')
             raise RuntimeError('order journal degraded: the in-memory emergency journal is in force for this '
                                'intent; an opening order requires a durable reservation and was not sent')
         broker_reference = split_order_reference(order.orderRef)[1] or intent_id

@@ -525,6 +525,136 @@ async def test_the_refusal_reaches_the_error_log(path, caplog):
     assert [record.levelname for record in caplog.records if REFUSAL in record.getMessage()][:1] == ['ERROR']
 
 
+# The caller's text is fixed and interpolates nothing, so the log said WHICH
+# refusal and never which request or instrument (BUG-175): on the retry route
+# no ERROR record carried the request id or the symbol at all, and on the
+# route of a position-crossing order the one line that named the request
+# ('reserved emergency exit <id>/<order> in memory') was about the reduction
+# that went out. One ERROR line now says it, just before the refusal is raised.
+
+def _names_the_refused_opening(records, intent, action, quantity, symbol='AUDIT', conid=100):
+    """The ERROR records that name the refused opening order: its request,
+    side, size and instrument, in one line."""
+    return [record.getMessage() for record in records
+            if record.levelno == logging.ERROR and 'opening order NOT sent' in record.getMessage()
+            and f'intent {intent}:' in record.getMessage()
+            and f'{action} {quantity:g}' in record.getMessage().replace(f'{quantity:.1f}', f'{quantity:g}')
+            and f'{symbol} (conId {conid})' in record.getMessage()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('instrument,held,action,quantity', FLIPS)
+async def test_the_log_names_the_request_and_the_instrument_of_a_refused_position_crossing_order(
+        instrument, held, action, quantity, path, caplog):
+    with caplog.at_level(logging.ERROR), desk({instrument().conId: held}) as d:
+        with d.storage(NO_RESERVATION):
+            result = await d.ask(path, action, quantity, 'flip-1', contract=instrument())
+
+    named = _names_the_refused_opening(caplog.records, 'flip-1', action, quantity - abs(held),
+                                       conid=instrument().conId)
+    assert len(named) == 1, [record.getMessage() for record in caplog.records]
+    assert 'in-memory journal' in named[0]
+    # What the caller is told is what it was, word for word.
+    assert outcome_of(result)['opening']['error'].endswith(REFUSAL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outage', [UNREACHABLE, NO_CLAIM])
+@pytest.mark.parametrize('path', PATHS)
+async def test_the_log_names_the_request_and_the_instrument_of_a_refused_retry(path, outage, caplog):
+    with desk({100: 100}) as d:
+        stop = await _a_close_deferred_under_a_claim_in_memory(d, path, outage)
+        stop.orderStatus.status = 'Filled'              # the stop fills: the account is flat
+        d.held[100] = 0
+        caplog.clear()
+        with caplog.at_level(logging.ERROR):
+            again = await d.ask(path, 'SELL', 100, 'the-close')         # storage is healthy again
+
+        assert d.sent() == []
+        named = _names_the_refused_opening(caplog.records, 'the-close', 'SELL', 100)
+        assert len(named) == 1, [record.getMessage() for record in caplog.records]
+        assert str(again.error).endswith(REFUSAL)
+
+
+@pytest.mark.asyncio
+async def test_the_line_is_written_by_the_refusal_itself_and_only_by_it(caplog):
+    """Asked of the reservation directly: the opening under the in-memory
+    journal writes the line once and raises the fixed refusal; the same order
+    as an exit, and an opening under the durable journal, write nothing."""
+    with desk({100: 100}) as d:
+        server = d.server
+        durable, memory = server.server_order_journal(), EmergencyOrderJournal()
+        server._emergency_order_journal = memory
+        seen = {}
+        for name, journal, is_exit in [('refused', memory, False), ('an exit', memory, True),
+                                       ('durable', durable, False)]:
+            journal.claim(f'intent-{name}', 'payload', server.ib_account)
+            order = Order(action='BUY', totalQuantity=7, orderType='MKT', account=server.ib_account,
+                          orderRef='orb_wds')
+            intent_token, journal_token = _CURRENT_INTENT.set(f'intent-{name}'), _CURRENT_JOURNAL.set(journal)
+            caplog.clear()
+            try:
+                with caplog.at_level(logging.ERROR):
+                    if name == 'refused':
+                        with pytest.raises(RuntimeError) as refusal:
+                            await server.reserve_broker_order(order, is_exit=is_exit, contract=stock())
+                        assert str(refusal.value) == REFUSAL
+                    else:
+                        await server.reserve_broker_order(order, is_exit=is_exit, contract=stock())
+            finally:
+                _CURRENT_JOURNAL.reset(journal_token)
+                _CURRENT_INTENT.reset(intent_token)
+            seen[name] = [record.getMessage() for record in caplog.records
+                          if 'opening order NOT sent' in record.getMessage()]
+
+        assert seen['an exit'] == [] and seen['durable'] == []
+        assert len(seen['refused']) == 1
+        assert 'intent intent-refused: BUY 7 AUDIT (conId 100)' in seen['refused'][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('contract', [None, object()], ids=['no-contract', 'not-a-contract'])
+async def test_an_instrument_the_line_cannot_name_does_not_change_the_refusal(contract, caplog):
+    """The line reports; it decides nothing. An opening whose instrument it
+    cannot read is refused with the same text, and is still named by request."""
+    with desk({100: 100}) as d:
+        server = d.server
+        memory = server._emergency_order_journal = EmergencyOrderJournal()
+        memory.claim('the-intent', 'payload', server.ib_account)
+        order = Order(action='SELL', totalQuantity=10, orderType='MKT', account=server.ib_account, orderRef='x')
+        intent_token, journal_token = _CURRENT_INTENT.set('the-intent'), _CURRENT_JOURNAL.set(memory)
+        try:
+            with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError) as refusal:
+                await server.reserve_broker_order(order, is_exit=False, contract=contract)
+        finally:
+            _CURRENT_JOURNAL.reset(journal_token)
+            _CURRENT_INTENT.reset(intent_token)
+
+        assert type(refusal.value) is RuntimeError and str(refusal.value) == REFUSAL
+        assert _names_the_refused_opening(caplog.records, 'the-intent', 'SELL', 10, symbol='?', conid='?')
+        assert d.in_memory() == [] and (order.orderId, order.orderRef) == (0, 'x')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', [UNREACHABLE, NO_CLAIM, NO_RESERVATION, NO_EXIT_RESERVATION])
+@pytest.mark.parametrize('path', PATHS + ['standalone'])
+async def test_no_exit_under_the_in_memory_journal_writes_the_line(path, state, caplog):
+    """An exit kept in memory goes out as it did, and is not reported as an
+    opening that was not sent."""
+    with caplog.at_level(logging.ERROR), desk({100: 100}) as d:
+        await d.books_are_read()
+        with d.storage(state):
+            if path == 'standalone':
+                result = await d.standalone('SELL', 100, 'STP', 'the-exit', aux_price=8.0)
+            else:
+                result = await d.ask(path, 'SELL', 100, 'the-exit')
+
+        assert result.is_success(), result.error
+        assert d.sent() == [('SELL', 100.0)] and d.in_memory() == [(1, 'SELL', 100.0, 1)]
+    assert not [record for record in caplog.records if 'opening order NOT sent' in record.getMessage()]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
 async def test_whatever_the_storage_error_says_the_opening_half_is_filed_as_refused(path):
