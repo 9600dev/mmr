@@ -194,28 +194,31 @@ def test_5_a_strategys_close_in_the_window(world):
 # --------------------------------------------------------------------------------------------
 # 6-8: the differences, each accepted by a sentence of decision 17b.
 # --------------------------------------------------------------------------------------------
-def _a_send_that_never_left(world, contract, action, quantity, intent) -> int:
-    """An exit whose socket closes between its reservation and its send (the
-    gateway stays down for a while afterwards). Returns the order id it
-    reserved: a claim NO broker observation will ever settle."""
+def _a_send_the_broker_never_reports(world, contract, action, quantity, intent) -> int:
+    """An exit whose frame leaves and whose socket the gateway closes as it
+    arrives (the gateway stays down for a while afterwards, and reports the
+    order to no later connection). Returns the order id it reserved: a claim
+    NO broker observation will ever settle.
+
+    Integration of D01 with D04 (both decision 17b). As D01 wrote it, the
+    socket closed between the reservation and the send. Since D04 that send
+    is answered "not sent" and holds nothing (tests/
+    test_socket_closes_during_placement.py), so it no longer leaves a claim
+    to stand an exit behind. The claim is staged with the event that still
+    leaves one - the order left the process and no receipt of the broker's
+    followed (tests/test_exits_around_a_send_that_was_not_sent.py, "the order
+    leaves and the socket closes") - and the frame of that order is the one
+    entry every ``sent`` below carries more than D01's had."""
     trader = world.trader
-    real = trader.reserve_broker_order
-
-    async def reserve_then_the_socket_closes(order, is_exit=False, contract=None):
-        await real(order, is_exit=is_exit, contract=contract)
-        world.gateway.connects.extend(['refuse'] * 5)       # 2 + 4 + 8 + 16 + 32 s of outage
-        world.gateway.fail('executions', 'silent', 1)
-        world.drop()
-
-    trader.reserve_broker_order = reserve_then_the_socket_closes
-    try:
-        cut = _exit(world, contract, action, quantity, intent)
-    finally:
-        trader.reserve_broker_order = real
-    assert not cut.is_success() and 'UNKNOWN' in cut.error, 'control: the send was cut'
-    assert _sent(world) == [], 'control: nothing left the process'
+    world.gateway.connects.extend(['refuse'] * 5)       # 2 + 4 + 8 + 16 + 32 s of outage
+    world.gateway.fail('executions', 'silent', 1)
+    world.gateway.fail('placeOrder', 'hangup', 1)       # the frame arrives; the socket closes instead of an answer
+    cut = _exit(world, contract, action, quantity, intent)
+    assert cut.is_success(), 'control: the order was handed over on a live socket'
+    assert _sent(world) == [[0, action, float(quantity), 'MKT', intent]], 'control: its frame left, once'
+    assert not world.ib.isConnected(), 'control: the socket closed as it arrived'
     row = trader.server_order_journal().get(intent)
-    assert row['status'] == 'UNKNOWN' and len(row['orders']) == 1
+    assert row['status'] == 'SUBMITTED' and len(row['orders']) == 1, 'control: one order, never reported on'
     return row['orders'][0]['orderId']
 
 
@@ -234,9 +237,11 @@ def test_6_an_exit_behind_a_claim_only_absence_would_release_waits_for_this_conn
     sent. Now nothing is released for absence until this connection has
     replayed - and once it has, the claim predates that replay, so the rule
     that existed before decides as it always did after a reconnect: the exit
-    waits for the operator (tests/test_socket_closes_during_placement.py,
-    UNSURE-02), who can release it."""
-    order_id = _a_send_that_never_left(world, contract, action, quantity, 'exit-cut')
+    waits for the operator (tests/test_exits_around_a_send_that_was_not_sent.py,
+    "an order that left the process keeps its shares through the reconnect"),
+    who can release it."""
+    order_id = _a_send_the_broker_never_reports(world, contract, action, quantity, 'exit-cut')
+    the_cut_order = [0, action, float(quantity), 'MKT', 'exit-cut']     # D04: see the helper
     _window_after_an_outage(world)
 
     reserved = world.run(world.trader.unobserved_reduction_quantity(contract, action))
@@ -247,7 +252,7 @@ def test_6_an_exit_behind_a_claim_only_absence_would_release_waits_for_this_conn
         'operator settle in the window': [refused['settled'], refused.get('error', '')]})
     assert record['reserved in the window'] == quantity, 'released for absence before this connection replayed'
     assert record['answers'] == [[False, 'DEFERRED']] and in_window.not_submitted is True
-    assert record['sent'] == [] and _cancels(world) == []
+    assert record['sent'] == [the_cut_order] and _cancels(world) == []
     assert record['operator settle in the window'][0] is False
     assert 'broker view incomplete' in record['operator settle in the window'][1]
 
@@ -258,7 +263,7 @@ def test_6_an_exit_behind_a_claim_only_absence_would_release_waits_for_this_conn
     assert settled['settled'] is True
     after = _exit(world, contract, action, quantity, 'exit-after-settle')
     assert after.is_success()
-    assert _sent(world) == [[1, action, float(quantity), 'MKT', 'exit-after-settle']]
+    assert _sent(world) == [the_cut_order, [1, action, float(quantity), 'MKT', 'exit-after-settle']]
 
 
 def test_7_a_snapshot_whose_replay_gets_no_answer_in_the_window_is_incomplete(world):
