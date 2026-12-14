@@ -31,6 +31,12 @@ what the repair has to hold beside it:
   path: in container mode they are word for word what they are on the host, and
   an exit an agent asks for reaches trader_service's order entry as the same one
   order either way;
+* the words in FRONT of such a command in container mode - `docker exec -i -w
+  /home/trader/mmr ... <container>` - carry one, and it is not the host's:
+  docker's own words are not translated, on any host. (They were, and with the
+  repository for a root that lost every command through the container on a
+  host whose checkout is /home/trader or /home: the section "docker's own
+  words".);
 * the constant is computed while the module is IMPORTED, from where the file is,
   and a helper file is not always where the repository keeps it. The root is
   the fourth directory up only where ``uv``, pointed at the third, already ran
@@ -45,6 +51,7 @@ what the repair has to hold beside it:
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import functools
@@ -65,8 +72,8 @@ from ib_async import Contract
 
 from agent_surface_harness import (HELPERS_PATH, NO_SUCH_MARKER, PLAUSIBLE_ARGUMENTS, REPO,  # noqa: F401
                                    STATE_CHANGING_HELPERS, AccountRpc, FakeSubprocess, Holding, InProcessMmr,
-                                   RecordingSdk, SentOrder, load_helpers, no_role_from_the_shell, run_mmr, sdk_over,
-                                   sealed)
+                                   RecordingSdk, SentOrder, environment, load_helpers, no_role_from_the_shell,
+                                   run_mmr, sdk_over, sealed)
 from agent_surface_harness import nothing_leaves_the_process  # noqa: F401 (fixture: a test starts no process)
 from trader.container import Container
 
@@ -148,9 +155,18 @@ def test_on_the_host_uv_is_pointed_at_the_repository_and_the_command_is_started_
 
 @pytest.mark.parametrize('entry', ENTRY_POINTS)
 def test_in_container_mode_the_command_runs_in_the_containers_checkout(entry):
-    """Container mode is unchanged by the constant: docker is told the container's
-    own checkout, and the docker client itself is started where it always was -
-    a directory that exists."""
+    """Container mode, in this checkout: docker is told the container's own checkout,
+    and the docker client itself is started where it always was - a directory
+    that exists.
+
+    (Until 2026-12-14 this said "container mode is unchanged by the constant",
+    and that was false. With the repository for a root, docker's own
+    `-w /home/trader/mmr` was itself a path in the checkout on a host whose
+    checkout is /home/trader or /home, and it was rewritten: docker was told to
+    work in a directory the container does not have and started nothing. That
+    docker is told the container's checkout on EVERY host is not a property of
+    the constant but of _invoke, which does not translate docker's own words:
+    the section "docker's own words" below.)"""
     module, fake = load_helpers('container')
     ENTRY_POINTS[entry](module)
     run = fake.last
@@ -867,6 +883,630 @@ def test_a_cancel_asked_of_such_a_copy_reaches_trader_service_in_both_modes(chec
     assert on_the_host.more_than_reads == [call]
     assert in_the_container.more_than_reads == [call]
     assert container_words == host_words and len(host_words) == 1
+
+
+# --------------------------------------------------------------------------- docker's own words
+
+# In container mode a command is `docker exec -i -w /home/trader/mmr -e ...
+# <container>` and then the command itself. The words up to and including the
+# container's name are DOCKER's: the helper writes them, nobody hands them to it,
+# and `-w /home/trader/mmr` names the CONTAINER's checkout. They are not arguments
+# of the host, so path translation is not for them - only for what follows the
+# container's name.
+#
+# _invoke ran the WHOLE line through _translate_paths, docker's words too. In a
+# checkout nobody met that while the root was <repo>/skills. With the repository
+# for a root - the repair of BUG-102 - the `-w` word was itself "a path in the
+# checkout" on a host whose checkout is the directory above the container's:
+#
+#   checkout /home/trader     docker exec -i -w /home/trader/mmr/mmr ...
+#   checkout /home            docker exec -i -w /home/trader/mmr/trader/mmr ...
+#
+# and docker starts nothing in a directory the container does not have. Every
+# command that goes through _invoke ended there - `close`, `sell`, `buy`,
+# `cancel`, `cancel-all`, `protect`, `to-market`, `approve` - where before that
+# repair the same commands ran. (Third review of the unit, through the real
+# stack, 100 held and a stop working: before the repair `close` cancelled the
+# stop and sent SELL 100 at the market and `cancel-all` cancelled; with the
+# repository for a root nothing was sent, nothing was cancelled and the stop
+# stayed.)
+#
+# So docker's own words are not translated - on ANY host, which is more than
+# putting back what the repair took. The same translation had always rewritten
+# docker's `-w` wherever the old root (three directories up from the helper
+# file, matched without a path boundary) or the home directory was the beginning
+# of the text /home/trader/mmr:
+#
+#   a home directory of /home                       -w /home/trader/trader/mmr
+#   a helper file three directories below           -w /home/trader/mmr/mmr
+#     /home/trader - below /home - below `/`           /home/trader/mmr/trader/mmr
+#                                                       /home/trader/mmrhome/trader/mmr
+#
+# and there docker refused every command that goes through _invoke before the
+# repair as well, an open like an exit. Now those commands reach the container's
+# CLI - as the two helpers that start docker themselves always did from the same
+# hosts (close_all_positions, universe_delete: never translated), and as every
+# command of such a host does in host mode. (Through the same stack, with the
+# home directory above the container's: before the repair `close`, `cancel-all`
+# and an opening `buy` started nothing; now the stop is cancelled and SELL 100
+# sent, the cancel arrives, and the BUY is sent - past the server's gates, which
+# are what they are for every other host.) Each test below says what the helper
+# did before the repair of BUG-102 (4bbe2ef) in the state it is about.
+
+
+def _as_docker_reads_it(argv) -> SimpleNamespace:
+    """A `docker exec` line read the way docker reads it: its options first - `-i`
+    alone, `-w` and `-e` each with a value - then the container, then the command
+    that is run in it. (Read from the line, not with the helper's own idea of
+    where docker's words end.)"""
+    assert list(argv[:2]) == ['docker', 'exec'], argv
+    at, directory, variables = 2, None, []
+    while argv[at].startswith('-'):
+        option = argv[at]
+        assert option in ('-i', '-w', '-e'), f'an option no helper hands docker: {option!r} in {argv}'
+        if option == '-w':
+            directory = argv[at + 1]
+        elif option == '-e':
+            variables.append(argv[at + 1])
+        at += 1 if option == '-i' else 2
+    return SimpleNamespace(directory=directory, variables=variables, container=argv[at], command=list(argv[at + 1:]))
+
+
+# What docker says for a working directory the container does not have, with exit
+# status 126. (The words the third review's stand-in for docker had; docker itself
+# is never started by a test, so they are docker's as far as they were copied.)
+_NO_SUCH_DIRECTORY = ('OCI runtime exec failed: exec failed: unable to start container process: chdir to cwd '
+                      '("{}") set in config.json failed: no such file or directory: unknown\n')
+
+
+class _TheContainerHasOneCheckout:
+    """What answers for a `docker exec` a helper starts: docker, as far as the
+    directory goes - the container has ONE checkout, /home/trader/mmr, and told to
+    work anywhere else docker starts nothing - and then the real CLI and the real
+    SDK, as in every other session of this file."""
+
+    def __init__(self, sdk):
+        self._in_the_container = InProcessMmr(sdk)
+
+    def __call__(self, run):
+        asked = _as_docker_reads_it(run.argv)
+        if asked.directory != CONTAINER_ROOT:
+            return subprocess.CompletedProcess(run.argv, 126, stdout='',
+                                               stderr=_NO_SUCH_DIRECTORY.format(asked.directory))
+        return self._in_the_container(run)
+
+
+def _told_to_work_in(directory: str, mode: str):
+    """The repository's own helper file, made to tell docker to work in
+    ``directory``."""
+    module, fake = load_helpers(mode)
+    module._CONTAINER_ROOT = directory
+    return module, fake
+
+
+@pytest.mark.parametrize('directory,arrives', [
+    (CONTAINER_ROOT, True),
+    (CONTAINER_ROOT + '/mmr', False),                      # what a checkout at /home/trader made of it
+    (CONTAINER_ROOT + '/trader/mmr', False),               # a checkout at /home
+    (CONTAINER_HOME + '/trader/mmr', False),               # a home directory of /home
+    (CONTAINER_HOME, False),
+])
+def test_docker_starts_nothing_in_a_directory_the_container_does_not_have(directory, arrives):
+    """The instrument of the tests below, held to what it stands for: told to work
+    in the container's checkout the command is run - `close` is one order at the
+    order entry - and told to work anywhere else nothing is run and trader_service
+    is asked for nothing, not even for the position. (The same on 4bbe2ef: this is
+    about the stand-in for docker, and the directory is put there by hand.)"""
+    ask, order = EXITS['the whole long is closed']
+    asked, words = _session('container', ask, functools.partial(_told_to_work_in, directory),
+                            child=_TheContainerHasOneCheckout)
+    assert words == [['close', 'F', '--yes']]
+    assert asked.orders == ([order] if arrives else [])
+    assert bool(asked.calls) == arrives
+
+
+@contextlib.contextmanager
+def _the_filesystem_of_a_host_whose_checkout_is(checkout: str):
+    """The two questions the helper module asks the filesystem while it is imported,
+    answered as a host with a checkout at ``checkout`` answers them: that directory
+    holds the project file and the CLI, and a path is where it is written. (On the
+    machine a test runs on /home may be a link - it is on macOS - and /home/trader
+    would resolve to another directory.)"""
+    is_file = os.path.isfile
+    repository = {os.path.join(checkout, 'pyproject.toml'), os.path.join(checkout, 'trader', 'mmr_cli.py')}
+    with mock.patch.object(os.path, 'isfile', lambda path: os.fspath(path) in repository or is_file(path)), \
+            mock.patch.object(os.path, 'realpath', lambda path, **_: os.fspath(path)):
+        yield
+
+
+def _on_a_host(checkout: str, home: str, mode: str = 'container'):
+    """The helper file where a checkout at ``checkout`` keeps it, imported on a host
+    whose home directory is ``home`` - the root is whatever the module makes of
+    that place. Nothing is written there and nothing is started. Returns
+    ``(module, FakeSubprocess)``."""
+    with _the_filesystem_of_a_host_whose_checkout_is(checkout):
+        module, fake = _a_copy_at(os.path.join(checkout, 'skills', 'mmr-skill', 'scripts', 'mmr_helpers.py'), mode)
+    module.Path = SimpleNamespace(home=lambda: home)             # _translate_paths asks only for str(Path.home())
+    return module, fake
+
+
+# Hosts whose own directories are the container's two, or lie above or below
+# them: (checkout, home directory).
+LAID_OUT_LIKE_THE_CONTAINER = {
+    'a checkout at /home/trader, the home of its user': ('/home/trader', '/home/trader'),
+    'a checkout at /home/trader, operated by root': ('/home/trader', '/root'),
+    'a checkout at /home, operated by trader': ('/home', '/home/trader'),
+    'a checkout at /home, operated by root': ('/home', '/root'),
+    'a home directory of /home, the checkout outside it': ('/opt/mmr', '/home'),
+    'a home directory of /home, the checkout below it': ('/home/dev/mmr', '/home'),
+    'the layout of the container itself': ('/home/trader/mmr', '/home/trader'),
+    'a checkout below the checkout of the container': ('/home/trader/mmr/dev/mmr', '/home/trader'),
+    'a checkout at the top of the filesystem': ('/', '/root'),
+    'an ordinary host': ('/home/you/dev/mmr', '/home/you'),
+}
+
+# The directory docker was told to work in on each of them while the WHOLE line
+# was translated: (with the repository for a root - f43ce33, the unit as it was
+# reviewed; with <checkout>/skills for a root - 4bbe2ef, before the repair of
+# BUG-102). Anything but the container's checkout is a command docker refused.
+TOLD_TO_WORK_IN = {
+    'a checkout at /home/trader, the home of its user': (CONTAINER_ROOT + '/mmr', CONTAINER_ROOT),
+    'a checkout at /home/trader, operated by root': (CONTAINER_ROOT + '/mmr', CONTAINER_ROOT),
+    'a checkout at /home, operated by trader': (CONTAINER_ROOT + '/trader/mmr', CONTAINER_ROOT),
+    'a checkout at /home, operated by root': (CONTAINER_ROOT + '/trader/mmr', CONTAINER_ROOT),
+    'a home directory of /home, the checkout outside it': (CONTAINER_HOME + '/trader/mmr',) * 2,
+    'a home directory of /home, the checkout below it': (CONTAINER_HOME + '/trader/mmr',) * 2,
+    'the layout of the container itself': (CONTAINER_ROOT, CONTAINER_ROOT),
+    'a checkout below the checkout of the container': (CONTAINER_ROOT, CONTAINER_ROOT),
+    'a checkout at the top of the filesystem': (CONTAINER_ROOT, CONTAINER_ROOT),
+    'an ordinary host': (CONTAINER_ROOT, CONTAINER_ROOT),
+}
+
+
+@pytest.mark.parametrize('host', LAID_OUT_LIKE_THE_CONTAINER)
+def test_on_such_a_host_the_root_is_the_checkout(host):
+    """The table's own claim, so that the tests below are about the hosts it names:
+    the helper file where such a checkout keeps it has the checkout for a root.
+    (On 4bbe2ef the root was <checkout>/skills on every one of them.)"""
+    checkout, _ = LAID_OUT_LIKE_THE_CONTAINER[host]
+    module, _ = _on_a_host(checkout, 'not asked')
+    assert module._MMR_ROOT == checkout
+    assert module._STARTED_IN == os.path.join(checkout, 'skills')
+
+
+@pytest.mark.parametrize('host', LAID_OUT_LIKE_THE_CONTAINER)
+def test_what_translating_the_whole_line_told_docker_on_such_a_host(host):
+    """Why docker's words are kept out of the translation, host by host:
+    _translate_paths asked what it makes of the words _py_prefix() built - which is
+    what _invoke handed docker until 2026-12-14 - with the repository for a root,
+    and with the root there was before the repair of BUG-102. On a checkout at
+    /home/trader or at /home the repair itself moved docker out of the
+    container's checkout; with a home directory of /home docker was out of it
+    before the repair as well.
+
+    (The second column is what 4bbe2ef's helper file told docker on these hosts,
+    measured there: its rule had no path boundary, which is all the same for a
+    root of <checkout>/skills - that is the beginning of no word of docker's.)"""
+    assert TOLD_TO_WORK_IN.keys() == LAID_OUT_LIKE_THE_CONTAINER.keys()
+    checkout, home = LAID_OUT_LIKE_THE_CONTAINER[host]
+    with_the_repository_for_a_root, before_the_repair = TOLD_TO_WORK_IN[host]
+    module, _ = _on_a_host(checkout, home)
+    built = module._py_prefix()
+    assert _as_docker_reads_it(built).directory == CONTAINER_ROOT
+    assert _as_docker_reads_it(module._translate_paths(built)).directory == with_the_repository_for_a_root
+    module._MMR_ROOT = os.path.join(checkout, 'skills')
+    assert _as_docker_reads_it(module._translate_paths(built)).directory == before_the_repair
+
+
+# The ways out of the table above, and the three other commands the third review
+# named as lost: none is an order by itself, each is on the way of an exit - a
+# stop put under a position, a working limit sent to the market, a reviewed
+# proposal approved.
+EVERY_WAY_OUT = {**WAYS_OUT,
+                 'a stop is put under the long': lambda helpers: helpers.cli('protect F --stop 9'),
+                 'a working order is sent to the market': lambda helpers: helpers.cli('to-market 1088'),
+                 'a proposal is approved': lambda helpers: helpers.approve(42)}
+
+
+@functools.lru_cache(maxsize=None)
+def _the_words_after_dockers(way_out: str) -> tuple:
+    """What follows docker's own words in each line ``way_out`` starts: the command
+    itself, asked of the repository's own file on the machine a test runs on."""
+    module, fake = load_helpers('container')
+    asyncio.run(EVERY_WAY_OUT[way_out](module.MMRHelpers))
+    return tuple(tuple(run.argv[len(module._py_prefix()):]) for run in fake.runs)
+
+
+def test_the_command_after_dockers_words_is_the_one_the_host_starts():
+    """What the tests below compare with, held to the host's own command: after
+    docker's words stands `python -m trader.mmr_cli` and the words the same
+    helper hands `uv run` on the host - for every way out, a path in none of
+    them. (The same on 4bbe2ef.)"""
+    for way_out, ask in EVERY_WAY_OUT.items():
+        module, fake = load_helpers('host')
+        asyncio.run(ask(module.MMRHelpers))
+        on_the_host = tuple(tuple(run.argv[len(module._py_prefix()):]) for run in fake.runs)
+        assert _the_words_after_dockers(way_out) == on_the_host and len(on_the_host) >= 1
+        assert all(words[:3] == ('python', '-m', 'trader.mmr_cli') for words in on_the_host)
+        assert not any(word.startswith('/') for words in on_the_host for word in words)
+
+
+@pytest.mark.parametrize('way_out', EVERY_WAY_OUT)
+@pytest.mark.parametrize('host', LAID_OUT_LIKE_THE_CONTAINER)
+def test_on_such_a_host_dockers_own_words_are_the_ones_the_helper_built(host, way_out):
+    """Every way out, on every host of the table: the line that is started is
+    exactly what _py_prefix() built - `docker exec -i -w /home/trader/mmr`, the
+    variables, the container's name - and then the command an ordinary host
+    starts.
+
+    On 4bbe2ef: the same on every host but the two with a home directory of
+    /home, where docker was told `-w /home/trader/trader/mmr` (the liquidation
+    helper excepted, which starts docker itself and was never translated). With
+    the repository for a root and the whole line translated (f43ce33) the four
+    with a checkout at /home/trader or at /home failed as well:
+    `-w /home/trader/mmr/mmr` and `-w /home/trader/mmr/trader/mmr`."""
+    module, fake = _on_a_host(*LAID_OUT_LIKE_THE_CONTAINER[host])
+    asyncio.run(EVERY_WAY_OUT[way_out](module.MMRHelpers))
+    built = module._py_prefix()
+    assert built[:5] == ['docker', 'exec', '-i', '-w', CONTAINER_ROOT] and built[-1] == 'mmr-mmr-1'
+    assert [run.argv for run in fake.runs] == [built + list(words) for words in _the_words_after_dockers(way_out)]
+    assert all(_as_docker_reads_it(run.argv).directory == CONTAINER_ROOT for run in fake.runs)
+
+
+@pytest.mark.parametrize('exit_', EXITS)
+@pytest.mark.parametrize('host', LAID_OUT_LIKE_THE_CONTAINER)
+def test_an_exit_asked_on_such_a_host_reaches_the_order_entry_through_the_container(host, exit_):
+    """The exits of the table above, asked on a host laid out like the container,
+    with docker starting nothing in a directory the container does not have: the
+    one order arrives at trader_service's order entry through the container, as
+    it does from the same host in host mode, and the command is the same words.
+
+    On 4bbe2ef: the same on every host but the two with a home directory of
+    /home, where docker refused and nothing arrived through the container. With
+    the repository for a root and the whole line translated (f43ce33) nothing
+    arrived from a checkout at /home/trader or at /home either - an exit that
+    went out before the repair and not after it."""
+    ask, order = EXITS[exit_]
+    load = functools.partial(_on_a_host, *LAID_OUT_LIKE_THE_CONTAINER[host])
+    on_the_host, host_words = _session('host', ask, load)
+    in_the_container, container_words = _session('container', ask, load, child=_TheContainerHasOneCheckout)
+    assert on_the_host.orders == [order]
+    assert in_the_container.orders == [order]
+    assert container_words == host_words and len(host_words) == 1
+
+
+@pytest.mark.parametrize('cancel', CANCELS)
+@pytest.mark.parametrize('host', LAID_OUT_LIKE_THE_CONTAINER)
+def test_a_cancel_asked_on_such_a_host_reaches_trader_service_through_the_container(host, cancel):
+    """The same for the two cancels. (On 4bbe2ef and on f43ce33: as for the exits -
+    with a home directory of /home nothing was cancelled through the container
+    before the repair, and from a checkout at /home/trader or at /home nothing
+    after it.)"""
+    ask, call = CANCELS[cancel]
+    load = functools.partial(_on_a_host, *LAID_OUT_LIKE_THE_CONTAINER[host])
+    on_the_host, host_words = _session('host', ask, load)
+    in_the_container, container_words = _session('container', ask, load, child=_TheContainerHasOneCheckout)
+    assert on_the_host.more_than_reads == [call]
+    assert in_the_container.more_than_reads == [call]
+    assert container_words == host_words and len(host_words) == 1
+
+
+@pytest.mark.parametrize('host', [host for host in LAID_OUT_LIKE_THE_CONTAINER
+                                  if host != 'a checkout at the top of the filesystem'])
+def test_on_such_a_host_a_strategy_path_still_names_the_containers_file(host):
+    """What the repair of BUG-102 was for, on the same hosts: docker's words are left
+    alone and the path that follows them is translated - <checkout>/strategies/orb.py
+    is /home/trader/mmr/strategies/orb.py in the container. (On 4bbe2ef the path
+    reached the container as the $HOME rule, or nothing, left it - the defect - on
+    every one of these hosts but the one laid out as the container is, whose
+    paths are the container's.
+
+    Not stated for a checkout at the top of the filesystem. A path "goes on from
+    the root after a path separator", and no path goes on from `/` that way, so
+    nothing but `/` itself is in such a checkout - before the repair and after it.)"""
+    checkout, home = LAID_OUT_LIKE_THE_CONTAINER[host]
+    module, fake = _on_a_host(checkout, home)
+    asyncio.run(module.MMRHelpers.strategies_inspect(strategy=checkout + '/strategies/orb.py'))
+    built = module._py_prefix()
+    assert fake.last.argv[:len(built)] == built
+    assert fake.last.argv[len(built):] == ['python', '-m', 'trader.mmr_cli', '--json', 'strategies', 'inspect',
+                                           '--strategy', CONTAINER_ROOT + '/strategies/orb.py']
+
+
+# A drawn name is next to never `home` or `trader`, so the hosts on which a word
+# of docker's is, read as an argument, a path of the HOST are drawn from a list
+# of their own: any two of these for the checkout and the home directory.
+_AT_THE_CONTAINERS_DIRECTORIES = [
+    '/', '/ho', '/home', '/home/trad', '/home/trader', '/home/trader/m', '/home/trader/mmr',
+    '/home/trader/mmr/skills', '/home/trader/mmr/dev/mmr', '/home/trader/dev/mmr', '/root', '/opt/mmr']
+_any_host = st.one_of(_hosts(), st.tuples(st.sampled_from(_AT_THE_CONTAINERS_DIRECTORIES),
+                                          st.sampled_from(_AT_THE_CONTAINERS_DIRECTORIES)))
+
+
+@functools.lru_cache(maxsize=None)
+def _the_helper_whose_docker_line_is_looked_at():
+    return load_helpers('container')
+
+
+def _on_any_host(host, container: str = 'mmr-mmr-1'):
+    """The helper in container mode on a host that is a PARAMETER - the root and
+    the home directory as `_translate` sets them - talking to a container of that
+    name, with its recorder emptied. Returns ``(module, FakeSubprocess)``."""
+    root, home = host
+    module, fake = _the_helper_whose_docker_line_is_looked_at()
+    module._MMR_ROOT, module._CONTAINER = root, container
+    module.Path = SimpleNamespace(home=lambda: home)             # _translate_paths asks only for str(Path.home())
+    del fake.runs[:]
+    return module, fake
+
+
+@pytest.mark.parametrize('way_out', EVERY_WAY_OUT)
+@_SETTINGS
+@given(host=_any_host)
+def test_on_any_host_dockers_own_words_are_the_ones_the_helper_built(way_out, host):
+    """The same for a host that is a PARAMETER - any checkout and any home
+    directory, the hosts laid out like the container among them and no assumption
+    that they are not: up to and including the container's name the line is
+    exactly what _py_prefix() built, `-w /home/trader/mmr` included, and what
+    follows is the command an ordinary host starts.
+
+    On 4bbe2ef this fails wherever the root or the home directory is the
+    beginning of the text /home/trader/mmr and is not one of the container's own
+    two: a root of `/`, `/ho`, `/home`, `/home/trad`, `/home/trader` or
+    `/home/trader/m` (matched without a path boundary), and a home directory of
+    `/home` under any other root but the container's checkout (which is replaced
+    by itself first) - 77 of the 144 pairs of the list above. On f43ce33: a root
+    of `/home` or `/home/trader`, and the same home directory - 33 pairs. (The
+    liquidation helper holds on both: it starts docker itself.)"""
+    module, fake = _on_any_host(host)
+    asyncio.run(EVERY_WAY_OUT[way_out](module.MMRHelpers))
+    built = module._py_prefix()
+    assert built[:5] == ['docker', 'exec', '-i', '-w', CONTAINER_ROOT] and built[-1] == 'mmr-mmr-1'
+    assert [run.argv for run in fake.runs] == [built + list(words) for words in _the_words_after_dockers(way_out)]
+
+
+def test_for_every_pair_of_those_directories_docker_is_told_the_containers_checkout():
+    """The list above, exhaustively: each of its directories for a root with each
+    for a home directory, 144 hosts. `close` is docker's words as they were built
+    and then the command, and docker is told to work in the container's checkout,
+    on every one. Beside it, counted, what translating the whole line makes of
+    docker's words with the rule as it is: on 33 of the 144 another directory -
+    the hosts on which f43ce33 started nothing. (On 4bbe2ef, measured there with
+    its own rule: 77 of the 144.)"""
+    moved = []
+    for host in itertools.product(_AT_THE_CONTAINERS_DIRECTORIES, repeat=2):
+        module, fake = _on_any_host(host)
+        asyncio.run(module.MMRHelpers.cli('close F --yes'))
+        built = module._py_prefix()
+        assert fake.last.argv == built + ['python', '-m', 'trader.mmr_cli', 'close', 'F', '--yes'], host
+        assert _as_docker_reads_it(fake.last.argv).directory == CONTAINER_ROOT, host
+        if _as_docker_reads_it(module._translate_paths(built)).directory != CONTAINER_ROOT:
+            moved.append(host)
+    assert len(moved) == 33
+    assert {root for root, home in moved if home != '/home'} == {'/home', '/home/trader'}
+
+
+# What a container may be called, as far as docker is concerned - and among the
+# names the words that stand elsewhere in the line.
+_container_names = st.one_of(
+    st.sampled_from(['mmr-mmr-1', 'docker', 'exec', 'python', 'trader', 'mmr', 'MMR_ROLE', 'MMR_PYTEST']),
+    st.from_regex(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{1,12}', fullmatch=True))
+# Variables of the session that docker is told to forward by name.
+_forwarded = st.lists(st.sampled_from(['MMR_ROLE', 'MMR_APPROVER_KEY', 'MMR_DILL_STRICT', 'MMR_X']), unique=True,
+                      max_size=3)
+
+
+@_SETTINGS
+@given(host=_any_host, container=_container_names, forwarded=_forwarded, data=st.data())
+def test_what_follows_the_containers_name_is_translated_and_nothing_up_to_it(host, container, forwarded, data):
+    """The rule itself, for _invoke: whatever the host, whatever the container is
+    called, whatever is forwarded and whatever the command is - paths in the
+    checkout and below home, text, docker's own words again - the line that is
+    started is what _py_prefix() built, as it built it, and then the command as
+    _translate_paths makes it, from its first word on.
+
+    On 4bbe2ef and on f43ce33 the line was _translate_paths of ALL of it, which
+    is something else on the hosts named above."""
+    root, home = host
+    module, fake = _on_any_host(host, container)
+    command = data.draw(st.lists(st.one_of(
+        _free_text, _absolute, _words, _tail.map(lambda tail: root + '/' + tail),
+        _tail.map(lambda tail: home + '/' + tail), _tail.map(lambda tail: root + tail),
+        st.sampled_from([root, home, container, 'docker', 'exec', '-w', '-e'])), max_size=6))
+    with environment(**dict.fromkeys(forwarded, 'set')):
+        built = module._py_prefix()
+        module._invoke(built + command, timeout=5)
+    told = _as_docker_reads_it(built)
+    assert told.directory == CONTAINER_ROOT and told.container == container and set(forwarded) <= set(told.variables)
+    assert fake.last.argv == built + module._translate_paths(command)
+
+
+@pytest.mark.parametrize('name', ['docker', 'exec', 'python', 'MMR_PYTEST'])
+def test_a_container_may_be_called_like_another_word_of_the_line(name):
+    """MMR_CONTAINER names the container, and docker lets one be called `docker` or
+    `exec`, the word that follows the name, or what a forwarded variable is
+    called (MMR_PYTEST is set in every test run and forwarded). On a host the
+    repair lost, the name is still the LAST of docker's words and not the first
+    word that reads like it: `-w` stays the container's checkout, and a path that
+    follows the name is translated.
+
+    On 4bbe2ef: docker's words were these (the root was <checkout>/skills
+    there) and the strategy path was not translated - BUG-102. On f43ce33:
+    `-w /home/trader/mmr/mmr` for every name."""
+    with environment(MMR_CONTAINER=name):
+        module, fake = _on_a_host('/home/trader', '/home/trader')
+    asyncio.run(module.MMRHelpers.cli('close F --yes'))
+    asyncio.run(module.MMRHelpers.strategies_inspect(strategy='/home/trader/strategies/orb.py'))
+    built = module._py_prefix()
+    assert built[:5] == ['docker', 'exec', '-i', '-w', CONTAINER_ROOT] and built[-1] == name
+    close, inspected = fake.runs
+    assert close.argv == built + ['python', '-m', 'trader.mmr_cli', 'close', 'F', '--yes']
+    assert inspected.argv == built + ['python', '-m', 'trader.mmr_cli', '--json', 'strategies', 'inspect',
+                                      '--strategy', CONTAINER_ROOT + '/strategies/orb.py']
+
+
+@pytest.mark.parametrize('name', ['/Users/you/dev/mmr/compose', '/Users/you/containers/mmr'])
+def test_the_containers_name_is_dockers_word_whatever_it_says(name):
+    """"Up to and INCLUDING the container's name": the name is not looked at. One
+    that reads like a path of the host - in the checkout, below home; docker
+    would refuse it, the helper does not judge it - is handed to docker as it was
+    set, and the path that follows it is translated.
+
+    On 4bbe2ef and on f43ce33 such a name was rewritten like any argument."""
+    with environment(MMR_CONTAINER=name):
+        module, fake = _on_a_host(*MAC)
+    asyncio.run(module.MMRHelpers.strategies_inspect(strategy='/Users/you/dev/mmr/strategies/orb.py'))
+    built = module._py_prefix()
+    assert built[-1] == name
+    assert fake.last.argv == built + ['python', '-m', 'trader.mmr_cli', '--json', 'strategies', 'inspect',
+                                      '--strategy', CONTAINER_ROOT + '/strategies/orb.py']
+
+
+@pytest.mark.parametrize('host', [MAC, ('/home/trader', '/root')],
+                         ids=['on an ordinary host', 'on a checkout at /home/trader'])
+def test_translation_begins_with_the_first_word_after_the_containers_name(host):
+    """Docker's words end WITH the container's name, where it stands for the first
+    time, whatever the command is: the word that follows the name is the
+    command's first and is translated like every other - also when the command
+    says the container's name again, and when it is not `python ...`. (No helper
+    puts a path there, so it is asked of _invoke.)
+
+    On 4bbe2ef: the same lines, on both hosts. On f43ce33: the same on the
+    ordinary host; on the other, docker's `-w` was rewritten with the rest."""
+    checkout, home = host
+    module, fake = _on_a_host(checkout, home)
+    built = module._py_prefix()
+    module._invoke(built + [home + '/notes/bhp.md', '/tmp/symbols.csv', 'mmr-mmr-1',
+                            home + '/mmr-sweeps/nightly.yaml'], timeout=5)
+    assert fake.last.argv == built + [CONTAINER_HOME + '/notes/bhp.md', '/tmp/symbols.csv', 'mmr-mmr-1',
+                                      CONTAINER_HOME + '/mmr-sweeps/nightly.yaml']
+
+
+# Every place in the helper file that starts docker with a command for the
+# container: the three that go through _invoke by way of the CLI or a program
+# and the two that call subprocess.run themselves (ENTRY_POINTS), and the farm
+# probe, which calls _invoke itself.
+PLACES_THAT_START_DOCKER = {
+    **ENTRY_POINTS,
+    'the farm probe': lambda module: asyncio.run(module.MMRHelpers.ib_data_farms()),
+}
+
+
+@pytest.mark.parametrize('place', PLACES_THAT_START_DOCKER)
+@pytest.mark.parametrize('host', LAID_OUT_LIKE_THE_CONTAINER)
+def test_every_place_that_starts_docker_hands_it_the_words_the_helper_built(host, place):
+    """Not only the ways out: whatever starts docker, on every host of the table,
+    hands it the words _py_prefix() built and tells it to work in the container's
+    checkout.
+
+    On 4bbe2ef: the same but for the four places that go through _invoke on the
+    two hosts with a home directory of /home; on f43ce33 those four places failed
+    on the hosts with a checkout at /home/trader or at /home as well. The two
+    places that call subprocess.run themselves hold on both: they never
+    translated anything."""
+    module, fake = _on_a_host(*LAID_OUT_LIKE_THE_CONTAINER[host])
+    PLACES_THAT_START_DOCKER[place](module)
+    built = module._py_prefix()
+    assert len(fake.runs) == 1
+    assert fake.last.argv[:len(built)] == built
+    assert _as_docker_reads_it(fake.last.argv).directory == CONTAINER_ROOT
+
+
+def _functions_that(wanted) -> set:
+    """The names of the functions of the helper file in whose body ``wanted`` is
+    true of some node (a lambda belongs to the function it is written in)."""
+    found = set()
+
+    def visit(node, inside):
+        for child in ast.iter_child_nodes(node):
+            name = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else inside
+            if wanted(child):
+                found.add(name)
+            visit(child, name)
+
+    visit(ast.parse(HELPERS_PATH.read_text()), '(the module)')
+    return found
+
+
+def _calls(function: str):
+    """Is a node a call of ``function`` (`f(...)`, or `subprocess.run(...)` for
+    'subprocess.run')?"""
+    return lambda node: isinstance(node, ast.Call) and ast.unparse(node.func) == function
+
+
+def test_docker_is_named_and_a_line_is_translated_where_these_tests_look():
+    """What the tests above go by, held to the helper file itself, so that another
+    way of building a docker line - or another container runtime - cannot stay
+    out of them: the word `docker` is written in three functions (the probe for
+    a running container, _py_prefix, and the function that knows docker's
+    words), nothing names podman, and a line is translated in ONE place -
+    _invoke, which asks first how many of its words are docker's. Whatever else
+    starts a process hands it the line as it was built.
+
+    (On 4bbe2ef and on f43ce33: `docker` in the first two, and _invoke translated
+    the line it was handed, whole.)"""
+    def is_the_word(word):
+        return lambda node: isinstance(node, ast.Constant) and node.value == word
+
+    assert _functions_that(is_the_word('docker')) == {'_container_running', '_py_prefix', '_dockers_own_words'}
+    assert _functions_that(is_the_word('podman')) == set()
+    assert _functions_that(_calls('_translate_paths')) == {'_invoke'}
+    assert _functions_that(_calls('_dockers_own_words')) == {'_invoke'}
+
+
+def test_a_command_that_is_not_dockers_is_translated_as_it_always_was():
+    """Where commands run is asked twice for one command: when its first words are
+    chosen (_py_prefix) and when it is started (_invoke). When the answer changes
+    in between - the stack comes up while a session that fell back to the host
+    is asking - a command built for the HOST is started as if it were the
+    container's, and all of it is translated. That is older than the unit and is
+    not repaired here; this holds only that the repair of docker's words does not
+    reach it. A line that does not begin `docker exec` has no words of docker's,
+    also when the container's name stands in it as an argument: what is started
+    is _translate_paths of the whole line, on 4bbe2ef, on f43ce33 and now (the
+    directory after `--project` included, which each of the three made the
+    container's checkout)."""
+    module, fake = _on_a_host(*MAC, mode='host')
+    command = module._py_prefix() + ['python', '-m', 'trader.mmr_cli', 'cancel', 'mmr-mmr-1',
+                                     '/Users/you/notes/bhp.md']
+    assert command[:3] == ['uv', 'run', '--project'] and command[3].startswith('/Users/you/dev/mmr')
+    module._exec_mode_cache = 'container'                         # the answer changes before the command is started
+    module._invoke(list(command), timeout=5)
+    assert fake.last.argv == module._translate_paths(command) == [
+        'uv', 'run', '--project', CONTAINER_ROOT, 'python', '-m', 'trader.mmr_cli', 'cancel', 'mmr-mmr-1',
+        CONTAINER_HOME + '/notes/bhp.md']
+
+
+def test_a_docker_line_that_does_not_name_the_container_is_started_as_it_always_was():
+    """No helper builds one - _py_prefix() ends every docker line with the
+    container's name - so this is only that looking for the name cannot raise on
+    the way of a command: the line is translated whole and started, on 4bbe2ef,
+    on f43ce33 and now."""
+    module, fake = _on_a_host(*MAC)
+    line = ['docker', 'exec', '-i', 'another-container', 'python', '-m', 'trader.mmr_cli', 'close', 'F', '--yes',
+            '/Users/you/notes/bhp.md']
+    module._invoke(list(line), timeout=5)
+    assert fake.last.argv == line[:-1] + [CONTAINER_HOME + '/notes/bhp.md']
+
+
+@_SETTINGS
+@given(host=_any_host, command=st.lists(st.one_of(_free_text, _absolute, _words), max_size=6))
+def test_on_the_host_a_command_is_started_as_it_was_built_whatever_the_host(host, command):
+    """Host mode has no words of docker's and no translation: on any host, the
+    hosts laid out like the container among them, what _invoke starts is the
+    line it was handed, word for word - `uv run --project <root>` and the
+    command. (The same on 4bbe2ef and on f43ce33: nothing of the repair of
+    docker's words is on this side.)"""
+    root, home = host
+    module, fake = _on_any_host(host)
+    line = ['uv', 'run', '--project', root, 'python', '-m', 'trader.mmr_cli', *command, root + '/strategies/orb.py',
+            home + '/notes/bhp.md', CONTAINER_ROOT]
+    module._exec_mode_cache = 'host'
+    try:
+        module._invoke(list(line), timeout=5)
+    finally:
+        module._exec_mode_cache = 'container'
+    assert fake.last.argv == line
 
 
 # --------------------------------------------------------------------------- where a command is started

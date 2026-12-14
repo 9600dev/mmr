@@ -206,10 +206,34 @@ _ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
 _ENV = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"}
 
 
+def _dockers_own_words(cmd: List[str]) -> int:
+    """How many words at the start of a command are docker's own: `docker exec`,
+    its options and the container's name, as _py_prefix() builds them. 0 for a
+    command that is not `docker exec`.
+
+    They are not arguments of the host, whatever they say, and are never
+    translated: `-w /home/trader/mmr` names the CONTAINER's checkout, also on a
+    host that has a directory of that name or keeps its checkout in one above
+    it. Until 2026-12-14 the whole line went through _translate_paths. With the
+    repository for a root (BUG-102) that made `-w /home/trader/mmr/mmr` of it on
+    a host whose checkout is /home/trader, docker starts nothing in a directory
+    the container does not have, and `close` and `cancel-all` ended there with
+    every other command.
+
+    The name is looked for after `docker exec`: a container may be called
+    `docker` or `exec`. Should it be called like a word in between - a
+    forwarded variable's name - it is found there, and nothing from there to
+    the name is a path."""
+    if cmd[:2] == ["docker", "exec"] and _CONTAINER in cmd[2:]:
+        return cmd.index(_CONTAINER, 2) + 1
+    return 0
+
+
 def _invoke(cmd: List[str], timeout: int) -> subprocess.CompletedProcess:
     """Run a subprocess; caller handles TimeoutExpired."""
     if _exec_mode() == "container":
-        cmd = _translate_paths(cmd)
+        own = _dockers_own_words(cmd)
+        cmd = [*cmd[:own], *_translate_paths(cmd[own:])]
     return subprocess.run(
         cmd, capture_output=True, text=True,
         cwd=_STARTED_IN, timeout=timeout, env=_ENV,
