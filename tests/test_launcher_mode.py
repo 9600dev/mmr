@@ -1036,6 +1036,109 @@ class TestTheSetupWizardWhereverTheModeLineIs:
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
+# "Start services now? [Y/n]": the services are started on a yes, and on nothing else
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# BUG-200. The first run of the launcher ends its wizard with that question, and the answer was
+# compared with `n`, `N` and `no` only: every other word fell through to the launch. `No`, `NO`,
+# `nope`, `q` and any slip of the hand started the three services - on the live account under
+# `--live`. Measured in this sandbox before the repair: each of those four words, with no flag and
+# with --live, launched data_service, trader_service and strategy_service.
+#
+# WHAT IS STATED
+#   1. Enter, `y` and `yes` (any case) start the services, as they did.
+#   2. `n` and `no` (any case) decline: status 0, "Start services later with: ./start_mmr.sh",
+#      nothing started.
+#   3. Any other answer is not taken for a yes: the launcher says which answers it understands
+#      and asks again - as often as it takes.
+#   4. When the input ends with the question open, nothing is started and the status is 1.
+# In every case the file is what the wizard left.
+
+NOT_AN_ANSWER = 'is neither a yes nor a no'       # what the launcher says before it asks again
+DECLINED = 'Start services later with: ./start_mmr.sh'
+NO_FLAG_OR_LIVE = [pytest.param((), 'paper', id='no flag'), pytest.param(('--live',), 'live', id='--live')]
+
+
+def first_run_asked(box, flags, *answers):
+    """A FIRST run (no ~/.config/mmr, the shipped defaults beside the launcher) with Enter at
+    each of the wizard's eight prompts - its mode prompt offers the launcher's own mode, so the
+    two agree and the question is reached - and then ``answers``, one a line, at "Start services
+    now?". The input ends after the last of them."""
+    shutil.rmtree(box.config_dir)
+    box.install_config_defaults()
+    run = ended(box, *flags, stdin='\n' * 8 + ''.join(answer + '\n' for answer in answers))
+    assert 'First run detected' in run.output and 'Setup complete' in run.output, run.output
+    return run
+
+
+def assert_nothing_was_started(box, run, mode):
+    """Not a service, not a probe for the gateway, not a look for a container runtime; and
+    trader.yaml is what the wizard left: the shipped template with the wizard's mode."""
+    assert run.calls == [], run.calls
+    assert box.trader_yaml.read_text() == shipped_template(f'trading_mode: {mode}')
+    assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
+
+
+class TestStartServicesNow:
+    @pytest.mark.parametrize('flags, mode', NO_FLAG_OR_LIVE)
+    @pytest.mark.parametrize('word', ['nope', 'q', 'yikes', 'noo', 'yes.'])
+    def test_a_word_that_is_neither_a_yes_nor_a_no_starts_nothing_and_is_asked_again(self, box, flags, mode, word):
+        """... and the `n` that follows declines. (Today's launcher starts the stack at the
+        word; one that takes every word beginning with y for a yes starts it at `yikes`.)"""
+        run = first_run_asked(box, flags, word, 'n')
+        assert run.returncode == 0, run.output
+        assert run.output.count(NOT_AN_ANSWER) == 1 and DECLINED in run.output, run.output
+        assert_nothing_was_started(box, run, mode)
+
+    @pytest.mark.parametrize('flags, mode', NO_FLAG_OR_LIVE)
+    @pytest.mark.parametrize('word', ['No', 'NO', 'nO', 'N', ' no '])
+    def test_a_no_in_any_case_declines_at_once(self, box, flags, mode, word):
+        """`No` and `NO` started the stack. The `y` queued behind the answer is never read."""
+        run = first_run_asked(box, flags, word, 'y')
+        assert run.returncode == 0, run.output
+        assert NOT_AN_ANSWER not in run.output and DECLINED in run.output, run.output
+        assert_nothing_was_started(box, run, mode)
+
+    @pytest.mark.parametrize('flags, mode', NO_FLAG_OR_LIVE)
+    @pytest.mark.parametrize('yes', ['Y', 'yes', 'YES', '', ' y '])
+    def test_enter_and_a_yes_in_any_case_start_the_three_services(self, box, flags, mode, yes):
+        """(A control: these started the stack before, and still do - in the mode the wizard
+        reported.)"""
+        run = first_run_asked(box, flags, yes)
+        assert run.returncode is None, f'the launcher ended by itself:\n{run.output}'
+        assert NOT_AN_ANSWER not in run.output and DECLINED not in run.output
+        assert set(run.services()) == set(SERVICES)
+        assert {call['env'].get('TRADING_MODE') for call in run.services().values()} == {mode}
+
+    @pytest.mark.parametrize('flags, mode', NO_FLAG_OR_LIVE)
+    def test_after_a_word_it_does_not_know_a_yes_still_starts_the_services(self, box, flags, mode):
+        run = first_run_asked(box, flags, 'q', 'yes')
+        assert run.returncode is None, f'the launcher ended by itself:\n{run.output}'
+        assert run.output.count(NOT_AN_ANSWER) == 1
+        assert set(run.services()) == set(SERVICES)
+        assert {call['env'].get('TRADING_MODE') for call in run.services().values()} == {mode}
+
+    @pytest.mark.parametrize('flags, mode', NO_FLAG_OR_LIVE)
+    def test_it_asks_again_as_often_as_it_takes(self, box, flags, mode):
+        """A launcher that asks again once and then starts would start here at the second
+        `q`."""
+        run = first_run_asked(box, flags, 'q', 'q', 'nope', 'No')
+        assert run.returncode == 0, run.output
+        assert run.output.count(NOT_AN_ANSWER) == 3 and DECLINED in run.output, run.output
+        assert_nothing_was_started(box, run, mode)
+
+    @pytest.mark.parametrize('flags, mode', NO_FLAG_OR_LIVE)
+    @pytest.mark.parametrize('before_the_end', [(), ('q',), ('nope', 'q')], ids=['no answer', 'q', 'nope, q'])
+    def test_when_the_input_ends_with_the_question_open_nothing_is_started_and_the_status_is_1(
+            self, box, flags, mode, before_the_end):
+        """With no answer at all this is what happened before (the control); after a word
+        that is no answer it has to hold as well - the question is open again."""
+        run = first_run_asked(box, flags, *before_the_end)
+        assert run.returncode == 1, run.output
+        assert run.output.count(NOT_AN_ANSWER) == len(before_the_end) and DECLINED not in run.output, run.output
+        assert_nothing_was_started(box, run, mode)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
 # The sandbox itself: what keeps "reaches nothing real" true
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 

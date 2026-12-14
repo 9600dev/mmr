@@ -621,10 +621,30 @@ if [ "$FIRST_RUN" = true ] && [ ! -f "$HOME/.mmr_env" ]; then
         } >&2
         exit 1
     fi
-    read -p "Start services now? [Y/n]: " start_now
-    case "${start_now:-y}" in
-        n|N|no) echo "Exiting. Start services later with: ./start_mmr.sh"; exit 0 ;;
-    esac
+    # The services are started on a yes and on nothing else: Enter, `y` or `yes`
+    # in any casing. `n` or `no` in any casing declines. Any other answer is not
+    # taken for a yes - the launcher says which answers it understands and asks
+    # again, as often as it takes. (The answer used to be compared with `n`, `N`
+    # and `no` only, and everything else fell through to the start: `No`, `NO`,
+    # `nope`, `q` and any slip of the hand started the stack - on the live
+    # account under --live.) When the input ends with the question still open
+    # nothing is started and the status is 1.
+    start_blank=$' \t\r\n\v\f'
+    while true; do
+        IFS= read -r -p "Start services now? [Y/n]: " start_now || exit 1
+        start_now="${start_now#"${start_now%%[!$start_blank]*}"}"
+        start_now="${start_now%"${start_now##*[!$start_blank]}"}"
+        case "$start_now" in
+            ''|[Yy]|[Yy][Ee][Ss])
+                break
+                ;;
+            [Nn]|[Nn][Oo])
+                echo "Exiting. Start services later with: ./start_mmr.sh"
+                exit 0
+                ;;
+        esac
+        warn "'$start_now' is neither a yes nor a no. Nothing was started - answer y or yes (or press Enter) to start the services, n or no to leave them stopped."
+    done
 fi
 
 # ─── Docker Detection ──────────────────────────────────────────────────────
