@@ -3,117 +3,301 @@
 At start-up ``Trader.connect()`` attaches ``connected_event`` to IB's ``connectedEvent`` and IB
 fires it at the end of the handshake; eventkit turns the coroutine into a task that
 ``connect()`` never awaits. ``setup_subscriptions`` asks for the positions and the open orders
-with a 30 s bound each. If either goes unanswered, the ``TimeoutError`` ends in that task and
-nothing runs the setup again: the retry exists only inside the reconnect loop. The process keeps
-serving RPC half-wired.
+with a 30 s bound each. Until owner decision 17a was built, a ``TimeoutError`` there ended in
+that task and nothing ran the setup again: the retry existed only inside the reconnect loop,
+and the process kept serving RPC half-wired.
+
+Decision 17a (2026-12-13): "Retry, never exit: force the reconnect path with one ERROR; opens
+refused, exits served until setup completes". So now:
+
+    * a setup that does not complete at the first connect is said once, at ERROR, and the
+      reconnect path is forced: a second connection is made and the setup is run on it (and
+      again, on the loop's backoff, for as long as it fails);
+    * the service never exits for it and serves RPC throughout;
+    * while the CURRENT connection's setup has not completed - from ``connect()`` on, and
+      again after every reconnect - every opening is refused by the shared opening policy
+      (``broker_setup: unevaluable:setup-incomplete``), ``status()`` says
+      ``ib_setup_complete: False`` and a pulse that runs says `` setup=pending``.
+
+The retry is the service's: it is owed by a Trader that ``Trader.connect()`` started (every
+production trader). A Trader a harness wired by hand, whose caller awaits ``connected_event``
+itself, is told of the failure by that call, as it always was
+(tests/test_setup_subscriptions_wiring.py, tests/test_book_attached_once.py); inside the
+reconnect loop the failure is the loop's, as it always was (the contrast test below).
 
 Everything here runs through the REAL ``Trader.connect()`` on ``tests/trader_connect_harness.py``:
 the real IBAIORx and ``ib_async`` IB, with a scripted gateway that stays silent on one request.
 Two liberties, both about time and both stated where they are taken: the 30 s request bound is
 0.5 s, and the reconnect loop's backoff sleeps are 10 ms.
 
-    * today's outcome is pinned BY NAME (the tests called ``test_today_...``): they describe what
-      the defect leaves behind, they do not endorse it;
-    * what the service should do instead - retry until it is set up, or exit non-zero - is one
-      ``xfail(strict)`` test naming BUG-69. Which of the two is owner decision 21.
+What an EXIT sends in these states, on the tree before the decision and on this one, is
+tests/test_exits_while_a_connection_setup_is_pending.py.
 """
 import gc
-import traceback
+import logging
+from types import SimpleNamespace
 
 import pytest
+from ib_async import Contract, Order
 
 import trader.trader_service as trader_service
-from trader_connect_harness import DENIED_SYMBOL, MAX_OPEN_ORDERS, POSITIONS, Stage
+import trader.trading.trading_runtime as trading_runtime
+from trader.trading.trading_runtime import Trader
+from trader_connect_harness import DENIED_SYMBOL, MAX_OPEN_ORDERS, POSITIONS, WORKING_ORDERS, Stage
 
 REQUEST_BOUND_S = 0.5
+SETUP_ERROR = 'IB subscription setup did not complete on this connection'
+REFUSAL = ('IB subscriptions are not set up on this connection (setup pending or being retried); '
+           'new exposure is disabled')
+REFUSED_CHECKS = {'broker_setup': 'unevaluable:setup-incomplete'}
 
 
 @pytest.fixture
 def stage(tmp_path, monkeypatch):
     stage = Stage(tmp_path, monkeypatch)
     stage.gateway.positions = POSITIONS         # the account is NOT flat: 140 AMD long, 40 AAPL short
+    stage.gateway.orders = WORKING_ORDERS       # ... and has two orders working
     stage.shorten_request_bounds(REQUEST_BOUND_S)
+    stage.shorten_runtime_sleeps()
     yield stage
     stage.close()
 
 
 def _set_up(trader) -> bool:
-    """The first setup ran to its end on the connection the trader holds."""
+    """The setup ran to its end on the connection the trader holds."""
     return (trader.scheduler is not None
             and getattr(trader, '_positions_synced_ib', None) is trader.client.ib)
 
 
-def _connect_and_let_the_first_setup_fail(stage, unanswered: str):
-    stage.gateway.silent = {unanswered}
+def _settled_set_up(stage, trader) -> bool:
+    return stage.settle(lambda: _set_up(trader) and not getattr(trader, '_reconnecting', False), timeout=10.0)
+
+
+def _forex():
+    """An opening the shared policy passes without a margin preview (once nothing else refuses)."""
+    return Contract(secType='CASH', symbol='EUR', currency='USD', exchange='IDEALPRO', conId=12087792)
+
+
+def _opening(stage, trader):
+    return stage.run(trader.margin_checks(_forex(), Order(action='BUY', totalQuantity=20000)))
+
+
+def _connect_with_the_first_request_unanswered(stage, unanswered: str):
+    """The first ``unanswered`` request - the first setup's - gets no answer; every later one does."""
+    stage.gateway.silent, stage.gateway.silent_times = {unanswered}, 1
     trader = stage.build()
     trader.connect()
-    # Until nothing is left running: the request bound is short, the timeout below only limits a wrong outcome.
-    assert stage.settle(lambda: unanswered in stage.gateway.requests and not stage.pending_tasks(), timeout=10.0)
-    gc.collect()                                 # asyncio reports an unretrieved exception when the task dies
     return trader
+
+
+def _connect_and_let_the_first_setup_fail(stage, unanswered: str):
+    """No ``unanswered`` request is answered until the test says so (:func:`_answer_again`).
+    Returns once the first setup has failed, a SECOND connection is up and the setup that was
+    run again on it is waiting for the same request: the pending state, held."""
+    stage.gateway.silent, stage.gateway.silent_times = {unanswered}, None
+    trader = stage.build()
+    trader.connect()
+    assert stage.settle(lambda: stage.gateway.connections == 2 and stage.gateway.requests.count(unanswered) >= 2
+                        and trader.client.ib.isConnected(), timeout=10.0)
+    return trader
+
+
+def _answer_again(stage, trader) -> None:
+    stage.gateway.silent = set()
+    assert _settled_set_up(stage, trader), 'the retried setup never completed'
+
+
+def _errors(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
 
 
 UNANSWERED = pytest.mark.parametrize('unanswered', ['positions', 'openOrders'])
 
 
-class TestTodayAFailedFirstSetupIsNeverRunAgain:
+class TestAFailedFirstSetupIsRunAgain:
     @UNANSWERED
-    def test_today_the_setup_is_attempted_once_and_nothing_is_left_that_could_retry_it(self, stage, unanswered):
-        trader = _connect_and_let_the_first_setup_fail(stage, unanswered)
-        stage.settle(timeout=5 * REQUEST_BOUND_S)          # five more request bounds: still nothing
-        assert stage.gateway.requests.count(unanswered) == 1
-        assert stage.gateway.connections == 1
-        assert stage.pending_tasks() == []
-        assert not getattr(trader, '_reconnecting', False)
-        assert _set_up(trader) is False
+    def test_the_request_is_made_again_on_a_second_connection_and_the_trader_ends_set_up(self, stage, unanswered):
+        stage.gateway.silent, stage.gateway.silent_times = {unanswered}, 1
+        trader, setups = stage.build(), []
+        real_setup = trader.setup_subscriptions
+
+        async def counted_setup():
+            setups.append(trader.client.ib)
+            await real_setup()
+
+        trader.setup_subscriptions = counted_setup
+        trader.connect()
+        first_connection = trader.client.ib
+        assert _settled_set_up(stage, trader)
+        assert setups == [first_connection, trader.client.ib] and trader.client.ib is not first_connection
+        assert stage.gateway.connections == 2 and stage.gateway.requests.count(unanswered) >= 2
+        assert not first_connection.isConnected() and trader.client.ib.isConnected()
+        assert trader.status()['ib_setup_complete'] is True
+        stage.settle(timeout=3 * REQUEST_BOUND_S)          # and that is the end of it: nothing keeps reconnecting
+        assert stage.gateway.connections == 2 and len(setups) == 2
+        assert not trader._reconnecting
 
     @UNANSWERED
-    def test_today_the_only_report_is_a_task_exception_nobody_retrieved(self, stage, unanswered):
-        _connect_and_let_the_first_setup_fail(stage, unanswered)
-        (report,) = stage.unhandled
-        assert report['message'] == 'Task exception was never retrieved'
-        assert isinstance(report['exception'], TimeoutError)
-        frames = [frame.name for frame in traceback.extract_tb(report['exception'].__traceback__)]
-        assert frames[:2] == ['connected_event', 'setup_subscriptions']
+    def test_the_report_is_one_error_that_names_the_failure_and_no_task_exception_is_left(
+            self, stage, unanswered, caplog):
+        trader = _connect_with_the_first_request_unanswered(stage, unanswered)
+        assert _settled_set_up(stage, trader)
+        gc.collect()                                 # asyncio reports an unretrieved exception when the task dies
+        (error,) = _errors(caplog)
+        assert error == (f'{SETUP_ERROR} (TimeoutError): reconnecting to run it again. New exposure is refused '
+                         f'until a setup completes; exits are still served.')
+        assert stage.unhandled == []
 
     @UNANSWERED
-    def test_today_the_process_keeps_serving_rpc_and_every_status_flag_reads_healthy(self, stage, unanswered):
-        trader = _connect_and_let_the_first_setup_fail(stage, unanswered)
-        assert stage.composition[-1] == 'RPCServer.serve'           # served, and never closed since
+    def test_rpc_is_served_throughout_and_the_status_says_pending_until_the_retry_completes(self, stage, unanswered):
+        stage.gateway.silent = {unanswered}
+        trader = stage.build()
+        trader.connect()
+        assert trader.status()['ib_setup_complete'] is False        # from the connect on: the first setup is running
+        trader = _hold_pending(stage, trader, unanswered)
         status = trader.status()
         assert status['ib_connected'] is True and status['ib_upstream_connected'] is True
-        assert status['ib_answering'] is None                       # no probe ever ran, and none will
+        assert status['ib_setup_complete'] is False                 # a second connection, and still not set up
+        _answer_again(stage, trader)
+        assert trader.status()['ib_setup_complete'] is True
+        assert 'RPCServer.serve' in stage.composition and 'RPCServer.close' not in stage.composition
 
     @UNANSWERED
-    def test_today_no_pulse_no_pnl_pump_and_no_replay_retry_exist(self, stage, unanswered):
+    def test_the_pulse_the_pnl_pump_and_the_replay_retry_exist_after_the_retry(self, stage, unanswered):
         """All three are scheduled at the very end of the setup, on a scheduler that is created
-        there: without it there is no link probe, no farm alert and no stale-proposal sweep either."""
+        there: without them there is no link probe, no farm alert and no stale-proposal sweep."""
+        periods = []
+        scheduler = trading_runtime.AsyncIOThreadSafeScheduler
+        real = scheduler.schedule_periodic
+
+        def schedule_periodic(self, period, action, *args, **kwargs):
+            periods.append(period)
+            return real(self, period, action, *args, **kwargs)
+
+        stage.monkeypatch.setattr(scheduler, 'schedule_periodic', schedule_periodic)
         trader = _connect_and_let_the_first_setup_fail(stage, unanswered)
-        assert trader.scheduler is None
+        assert trader.scheduler is None and periods == []
+        _answer_again(stage, trader)
+        assert sorted(periods) == sorted([10, 30, Trader._EXECUTION_REPLAY_RETRY_S])
 
     @UNANSWERED
-    def test_today_the_tracker_is_wired_and_opens_are_not_held_back_by_a_pending_replay(self, stage, unanswered):
+    def test_a_pulse_that_runs_while_the_setup_is_pending_says_so(self, stage, unanswered, caplog):
+        trader = _connect_and_let_the_first_setup_fail(stage, unanswered)
+        trader._log_pulse()
+        _answer_again(stage, trader)
+        trader._log_pulse()
+        pending, complete = [record.getMessage() for record in caplog.records
+                             if record.getMessage().startswith('pulse ')]
+        assert pending.endswith(' setup=pending')
+        assert 'setup=' not in complete
+
+    @UNANSWERED
+    def test_the_tracker_is_wired_the_replay_is_done_and_an_opening_is_refused_while_the_setup_is_pending(
+            self, stage, unanswered):
         """The order tracker is attached and its replay finished BEFORE the request that failed,
-        so the one start-up guard that refuses opens ('replay required') is already released."""
+        so the one start-up guard that refused opens before ('replay required') is released -
+        and the opening is refused all the same, by the setup that has not completed."""
         trader = _connect_and_let_the_first_setup_fail(stage, unanswered)
         ib = trader.client.ib
         assert trader.order_tracker.on_trade in ib.orderStatusEvent
         assert trader.order_tracker.on_execution in ib.execDetailsEvent
         assert trader._execution_history_ready is True
         assert trader.order_tracker.health['replay_required'] is False
+        refused = _opening(stage, trader)
+        assert (refused.approved, refused.reason, refused.checks) == (False, REFUSAL, REFUSED_CHECKS)
+        _answer_again(stage, trader)
+        admitted = _opening(stage, trader)
+        assert admitted.approved is True and 'broker_setup' not in admitted.checks
 
-    def test_today_with_positions_unanswered_the_book_reads_as_empty(self, stage):
+    def test_with_positions_unanswered_the_book_reads_as_empty_until_the_retry_has_read_it(self, stage):
         trader = _connect_and_let_the_first_setup_fail(stage, 'positions')
-        assert not hasattr(trader, '_positions_synced_ib')
+        assert getattr(trader, '_positions_synced_ib', None) is not trader.client.ib
         assert trader.get_positions() == []              # the account holds two positions
-        assert trader.disposables == []
+        _answer_again(stage, trader)
+        assert trader._positions_synced_ib is trader.client.ib
+        assert sorted(float(position.position) for position in trader.get_positions()) == [-40.0, 140.0]
+        assert trader.book.get_open_order_count() == len(WORKING_ORDERS)
 
-    def test_today_with_open_orders_unanswered_the_positions_are_in_and_the_order_book_was_never_read(self, stage):
+    def test_with_open_orders_unanswered_the_positions_are_in_and_the_order_book_is_read_by_the_retry(self, stage):
         trader = _connect_and_let_the_first_setup_fail(stage, 'openOrders')
         assert trader._positions_synced_ib is trader.client.ib
         assert sorted(float(position.position) for position in trader.get_positions()) == [-40.0, 140.0]
-        assert trader.book.get_open_order_count() == 0
+        assert trader.book.get_open_order_count() == 0   # two orders are working at the broker
         assert len(trader.disposables) > 0               # what was subscribed before the failure stays subscribed
+        _answer_again(stage, trader)
+        assert trader.book.get_open_order_count() == len(WORKING_ORDERS)
+        assert sorted(float(position.position) for position in trader.get_positions()) == [-40.0, 140.0]
+
+
+def _hold_pending(stage, trader, unanswered: str):
+    assert stage.settle(lambda: stage.gateway.connections == 2 and stage.gateway.requests.count(unanswered) >= 2
+                        and trader.client.ib.isConnected(), timeout=10.0)
+    return trader
+
+
+class TestAnOpeningIsRefusedAtEveryInstantBetweenAConnectionAndTheEndOfItsSetup:
+    """Rule 3, at the FIRST connect and after a RECONNECT, and rule 6 beside it."""
+
+    @UNANSWERED
+    def test_while_the_first_setup_is_still_running(self, stage, unanswered):
+        stage.gateway.silent = {unanswered}
+        trader = stage.build()
+        trader.connect()
+        assert stage.gateway.connections == 1 and not getattr(trader, '_reconnecting', False)
+        refused = _opening(stage, trader)
+        assert (refused.approved, refused.reason, refused.checks) == (False, REFUSAL, REFUSED_CHECKS)
+
+    def test_after_a_reconnect_until_the_new_connections_setup_has_completed(self, stage):
+        """A clean start; the socket drops; on the new connection the open-orders request waits.
+        The connection before it WAS set up: that is not this connection's setup."""
+        trader = stage.build()
+        trader.connect()
+        assert _settled_set_up(stage, trader)
+        assert _opening(stage, trader).approved is True
+        first_connection = trader.client.ib
+        stage.gateway.silent = {'openOrders'}
+        first_connection.client.conn.connection_lost(None)                       # the peer closes the socket
+        assert stage.settle(lambda: stage.gateway.connections == 2
+                            and stage.gateway.requests.count('openOrders') >= 2, timeout=10.0)
+        assert trader.client.ib is not first_connection and trader.client.ib.isConnected()
+        refused = _opening(stage, trader)
+        assert (refused.approved, refused.reason, refused.checks) == (False, REFUSAL, REFUSED_CHECKS)
+        assert trader.status()['ib_setup_complete'] is False
+        _answer_again(stage, trader)
+        assert _opening(stage, trader).approved is True and trader.status()['ib_setup_complete'] is True
+
+    def test_a_set_up_connection_admits_it_and_the_status_and_the_pulse_say_nothing_is_pending(self, stage, caplog):
+        trader = stage.build()
+        trader.connect()
+        assert _settled_set_up(stage, trader)
+        assert _opening(stage, trader).approved is True
+        assert trader.status()['ib_setup_complete'] is True
+        trader._log_pulse()
+        (pulse,) = [record.getMessage() for record in caplog.records if record.getMessage().startswith('pulse ')]
+        assert 'setup=' not in pulse
+        assert _errors(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_a_trader_on_which_no_connection_setup_was_ever_owed_is_not_refused(self):
+        """Rule 6: the suite's bare Traders (built without ``connect()``, never through
+        ``connected_event``) owe no setup. The same object, once a setup is owed, is refused
+        until a setup has completed on the IB object it holds - and again on the next one."""
+        trader = object.__new__(Trader)
+        trader.ib_account = 'DU_FAKE'
+        trader.duckdb_path = None                        # no restore marker to consult
+        trader.order_tracker = None
+        trader.server_order_journal = lambda: SimpleNamespace(reservations=lambda account: [])
+        order = Order(action='BUY', totalQuantity=20000)
+        assert (await trader.margin_checks(_forex(), order)).approved is True
+
+        first, second = object(), object()
+        trader.client = SimpleNamespace(ib=first)
+        trader._setup_owed = True
+        assert (await trader.margin_checks(_forex(), order)).checks == REFUSED_CHECKS
+        trader._setup_complete_ib = first
+        assert (await trader.margin_checks(_forex(), order)).approved is True
+        trader.client.ib = second                        # a reconnect: a new IB object
+        assert (await trader.margin_checks(_forex(), order)).checks == REFUSED_CHECKS
 
 
 @pytest.mark.parametrize('unanswered', ['positions', 'openOrders'])
@@ -129,9 +313,8 @@ def test_after_a_failed_first_setup_an_open_is_still_judged_by_the_services_own_
 
 
 def test_contrast_the_same_failure_inside_the_reconnect_loop_is_retried(stage):
-    """The retry that exists. After a clean start the socket drops; the first positions request
-    of the new connection goes unanswered; the reconnect loop runs the setup again."""
-    stage.shorten_runtime_sleeps()
+    """The retry that always existed. After a clean start the socket drops; the first positions
+    request of the new connection goes unanswered; the reconnect loop runs the setup again."""
     trader = stage.build()
     trader.connect()
     assert stage.settle(lambda: _set_up(trader))
@@ -144,15 +327,26 @@ def test_contrast_the_same_failure_inside_the_reconnect_loop_is_retried(stage):
     assert stage.gateway.connections == 2
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-69: a subscription setup that fails at the first connect is never retried; the process '
-    'keeps serving RPC with no pulse, no position sync and no order book (retry or exit: owner decision 21)'))
+def test_a_setup_that_keeps_failing_is_run_again_for_as_long_as_it_fails_and_is_said_once(stage, caplog):
+    """The gateway stays silent for five requests. The forced reconnect's loop runs the setup
+    again on its backoff, on the SAME second connection (the loop's own, older rule), and says
+    each of its own failed attempts as it always did; the first setup's ERROR is said once."""
+    stage.gateway.silent, stage.gateway.silent_times = {'openOrders'}, 5
+    trader = stage.build()
+    trader.connect()
+    assert stage.settle(lambda: _set_up(trader) and not getattr(trader, '_reconnecting', False), timeout=20.0)
+    assert stage.gateway.requests.count('openOrders') == 6 and stage.gateway.connections == 2
+    errors = _errors(caplog)
+    assert [error.startswith(SETUP_ERROR) for error in errors] == [True] + [False] * 4
+    assert all(error.startswith('reconnection attempt') for error in errors[1:])
+    assert trader.status()['ib_setup_complete'] is True and stage.unhandled == []
+
+
 def test_after_a_failed_first_setup_the_service_retries_until_it_is_set_up_or_exits_non_zero(stage):
     """Through ``trader_service.main``, the real entry point: the first positions request goes
     unanswered, every later one is answered. Within the bound the service must either have set
     itself up, or have ended with a non-zero status for the supervisor to restart it."""
     stage.gateway.silent, stage.gateway.silent_times = {'positions'}, 1
-    stage.shorten_runtime_sleeps()
     observed = {}
 
     async def watch():
@@ -162,3 +356,21 @@ def test_after_a_failed_first_setup_the_service_retries_until_it_is_set_up_or_ex
     ended = stage.serve(trader_service, watch, simulation=False, debug=False, config=stage.write_config())
     assert observed.get('set_up') is True or ended.code != 0, (
         f'the first setup failed and the service neither retried it nor exited: {ended}')
+
+
+def test_the_service_does_not_exit_for_a_failed_first_setup(stage):
+    """Rule 2 (decision 17a: "never exit" - the breaker would take strategy_service and its
+    executor down): with EVERY positions request unanswered the service is still running when
+    the test stops it, and it stops with status 0 when told to."""
+    stage.gateway.silent = {'positions'}
+    observed = {}
+
+    async def watch():
+        await stage.wait_until(lambda: stage.gateway.requests.count('positions') >= 4, timeout=10.0)
+        observed['connections'] = stage.gateway.connections
+        observed['asked'] = stage.gateway.requests.count('positions')
+        observed['status'] = stage.trader.status()['ib_setup_complete']
+
+    ended = stage.serve(trader_service, watch, simulation=False, debug=False, config=stage.write_config())
+    assert observed == {'connections': 2, 'asked': observed['asked'], 'status': False} and observed['asked'] >= 4
+    assert ended.code == 0 and not ended.hard and stage.killed == []

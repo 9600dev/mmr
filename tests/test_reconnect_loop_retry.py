@@ -295,8 +295,10 @@ def test_today_a_start_up_request_the_gateway_never_answers_costs_the_first_setu
     request ib_async abandoned (MMR withdraws only its own), so the positions
     request setup_subscriptions makes straight after the connect loses its
     reply, times out after 30 s, and only the loop's retry gets through. On a
-    reconnect that is 40 s of delay; at the FIRST connect, where a failed
-    setup is not retried (BUG-69), it is the whole setup."""
+    reconnect that is 40 s of delay; at the FIRST connect it is the same 40 s
+    and one forced reconnect, with every opening refused meanwhile (owner
+    decision 17a - until it was built a failed first setup was not retried,
+    BUG-69, and this cost the whole setup: tests/test_first_connect_setup.py)."""
     world.start()
     world.gateway.unanswered['positions'] = 1               # the reconnect's start-up request: never answered
     dropped = _drop(world)

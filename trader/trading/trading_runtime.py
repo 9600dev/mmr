@@ -460,6 +460,16 @@ class Trader():
                 # Replaces a previous process's last word ('down': no socket
                 # yet). No loop is running here, so it is written where it stands.
                 self._publish_gateway_state()
+            # A connection is about to exist, so its subscription setup is owed:
+            # until a setup has run to its end on the CURRENT IB object every
+            # opening is refused (margin_checks). And from here on a setup that
+            # does not complete outside the reconnect loop is this service's to
+            # run again (connected_event): the first one runs as a task of IB's
+            # connectedEvent that nobody awaits. Both are recorded before the
+            # connect, inside which that task starts, and both are read with
+            # getattr everywhere: a Trader that never connected owes neither.
+            self._setup_owed = True
+            self._setup_retry_owned = True
             self.client.connect()
 
             # Track IB upstream connectivity via error codes
@@ -667,6 +677,17 @@ class Trader():
         else:
             logging.warning('reconnect requested but no event loop is running; not reconnecting')
 
+    def _ib_setup_pending(self) -> bool:
+        """A subscription setup is owed and has not run to its end on the
+        CURRENT IB object - at the first connect, and again after every
+        reconnect (each one makes a new IB object). The shared opening policy
+        refuses on it; no exit path reads it. A Trader on which neither
+        connect() nor connected_event ever ran owes no setup."""
+        if not getattr(self, '_setup_owed', False):
+            return False
+        complete = getattr(self, '_setup_complete_ib', None)
+        return complete is None or complete is not self.client.ib
+
     def __update_positions(self, positions: Union[List[Position], Position]):
         logging.debug('__update_positions')
         if type(positions) is Position:
@@ -863,6 +884,9 @@ class Trader():
         # A startup replay that timed out leaves replay_required=True, which
         # refuses every open. Keep retrying on the same scheduler.
         self._start_execution_replay_retry()
+        # Last, and nowhere earlier: the setup ran to its end on this IB
+        # object. Until then every opening is refused (_ib_setup_pending).
+        self._setup_complete_ib = self.client.ib
 
     def _watch_ib_status(self) -> None:
         """Follow what IB says about its own connectivity: the error stream
@@ -966,6 +990,7 @@ class Trader():
 
     @log_method
     async def connected_event(self):
+        self._setup_owed = True             # this connection's setup; see _ib_setup_pending
         ib = self.client.ib
         if ib.isConnected() is True and getattr(self, '_ib_upstream_ib', None) is not ib:
             # An old IB object's loss flag is not a status report for this
@@ -1016,13 +1041,34 @@ class Trader():
             with self._pnl_subscriptions_lock:
                 self.pnl_subscriptions.clear()
 
-            await self.setup_subscriptions()
+            try:
+                await self.setup_subscriptions()
 
-            # Re-establish live ticker (pubsub) subscriptions. Their IB
-            # market-data lines died with the previous session, so on a reconnect
-            # we must resubscribe or the strategy tick feed goes silently dead.
-            # No-op on the first connect (nothing published yet).
-            self._republish_ticker_subscriptions()
+                # Re-establish live ticker (pubsub) subscriptions. Their IB
+                # market-data lines died with the previous session, so on a reconnect
+                # we must resubscribe or the strategy tick feed goes silently dead.
+                # No-op on the first connect (nothing published yet).
+                self._republish_ticker_subscriptions()
+            except Exception as ex:
+                # Inside the reconnect loop the failure is the loop's: it logs
+                # it and runs the setup again on its backoff. (So is it for a
+                # Trader that connect() did not start - one a caller wired by
+                # hand awaits this itself and is told, as it always was.)
+                if getattr(self, '_reconnecting', False) or not getattr(self, '_setup_retry_owned', False):
+                    raise
+                # Anywhere else - the first connect, where this coroutine is a
+                # task of ib_async's connectedEvent that nobody awaits - nothing
+                # would run it again: the service stayed up half-wired, with no
+                # pulse, no position sync and no order book, until the next
+                # socket drop. Never an exit (that would take strategy_service
+                # and its executor down with it): the reconnect path runs the
+                # setup again, and until one completes openings are refused.
+                logging.error(
+                    'IB subscription setup did not complete on this connection (%s): reconnecting to run it '
+                    'again. New exposure is refused until a setup completes; exits are still served.',
+                    ('%s: %s' % (type(ex).__name__, ex)).rstrip(': '))
+                self._schedule_reconnect()
+                return
 
             # One-shot startup broker-truth reconciliation: after a restart,
             # cross-check proposals + positions against live IB and log any
@@ -1725,6 +1771,10 @@ class Trader():
         if restored:
             return RiskGateResult(False, reason=restored,
                                   checks={'broker_reconciliation': 'unevaluable:restored-state'})
+        if self._ib_setup_pending():
+            return RiskGateResult(False, reason='IB subscriptions are not set up on this connection (setup pending '
+                                                'or being retried); new exposure is disabled',
+                                  checks={'broker_setup': 'unevaluable:setup-incomplete'})
         tracker = getattr(self, 'order_tracker', None)
         await self._probe_journal_if_degraded()
         if getattr(self, '_journal_degraded', '') or (tracker is not None and not tracker.health['healthy']):
@@ -5368,7 +5418,10 @@ class Trader():
                 self.link_state()['answering'],
                 # Only when there is something to say, so a healthy pulse
                 # reads as it always has.
-                (f' farms_down=[{",".join(farms_down)}]' if farms_down else '') + self._gateway_pulse_text(),
+                (f' farms_down=[{",".join(farms_down)}]' if farms_down else '') + self._gateway_pulse_text()
+                # The current connection's subscription setup has not completed
+                # (or is being retried): every opening is refused meanwhile.
+                + (' setup=pending' if self._ib_setup_pending() else ''),
             )
             self._say_farm_outage()
         except Exception as ex:
@@ -5913,6 +5966,10 @@ class Trader():
             upstream_error = self._ib_upstream_error
             if not ib_connected and not upstream_error:
                 upstream_error = 'IB Gateway socket disconnected'
+        # Whether the subscription setup this connection owes has run to its
+        # end. False = pending or being retried: every opening is refused
+        # (margin_checks, `broker_setup`), exits are served.
+        setup_complete = not self._ib_setup_pending()
         now = time.monotonic()
         cached_ts = getattr(self, '_status_cache_ts', 0.0)
         if now - cached_ts < 1.0:
@@ -5920,11 +5977,13 @@ class Trader():
             if (cached is not None
                     and cached.get('ib_connected') == ib_connected
                     and cached.get('ib_upstream_connected') == upstream_connected
-                    and cached.get('ib_upstream_error') == upstream_error):
+                    and cached.get('ib_upstream_error') == upstream_error
+                    and cached.get('ib_setup_complete') == setup_complete):
                 return cached
         status = {
             'ib_connected': ib_connected,
             'ib_upstream_connected': upstream_connected,
+            'ib_setup_complete': setup_complete,
             'storage_connected': self.data is not None,
             # Identifies THIS trader_service process. Market-data
             # subscriptions live only in its memory, so when this value
