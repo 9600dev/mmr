@@ -22,6 +22,11 @@ refuse, delay, shrink or strip fails here.
     first and stands, whatever becomes of the opening half;
   * a strategy's close, as its executor sends it, carrying such a spec;
   * a close whose quantity is text - alone, and together with such a spec;
+  * a text-quantity close of a holding the server could NOT read (the read
+    raises, or the row's size is not a number): the server takes the order for
+    an opening, and for a currency pair - which has no size cap - it is placed.
+    The holding being there, it reduces it: whole, in part, a cover, beside a
+    working stop, larger than the holding, under a strategy's name;
   * a close on the direct path (``mmr close`` / ``sell --quantity``).
 
 WHAT IS REAL: ``TraderServiceApi``, ``Trader`` (both order paths, the durable
@@ -32,8 +37,9 @@ WHAT IS FAKE: the far side of the IB adapter (``tests/staged_broker.py``).
 import sys
 
 import pytest
+from ib_async import Forex, Position
 
-from staged_broker import audit, staged_stack
+from staged_broker import ACCOUNT, audit, staged_stack
 
 OWNER = 'orb_audit'
 NO_VALUE = sys.float_info.max            # ib_async's UNSET_DOUBLE: 1.7976931348623157e308
@@ -264,6 +270,105 @@ async def test_a_strategys_close_whose_quantity_is_text(tmp_path):
         assert _orders(broker)[1:] == _one(_PLAIN['market'], 'SELL', 100)
         assert broker.sent[1].owner == OWNER and broker.sent[1].intent == 'orb_audit:close:1'
         assert broker.cancels == [protective.order_id]
+    finally:
+        stack.close()
+
+
+# =========================================================================== text, and a position that could not be read
+
+_UNREAD = ['the-read-raises', 'a-size-that-is-no-number']
+
+
+def _pair(stack, held):
+    """EURUSD (conId 400), quoted 1.0998 / 1.1002, ``held`` of it in the pinned account."""
+    pair = Forex('EURUSD', conId=400)
+    stack.broker.quote(pair, bid=1.0998, ask=1.1002, last=1.1001)
+    stack.broker.hold(pair, held, 1.08)
+    return pair
+
+
+def _unread(stack, contract, state):
+    """From here on the server cannot read the position: the read raises, or the
+    instrument's row states a size that is not a number."""
+    if state == 'the-read-raises':
+        def no_answer():
+            raise ConnectionError('positions unreadable')
+        stack.trader.get_positions = no_answer
+    else:
+        stack.trader.get_positions = lambda: [Position(ACCOUNT, contract, float('nan'), 1.08)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', _UNREAD)
+@pytest.mark.parametrize('kind, spec', [('MKT', {'order_type': 'MARKET'}),
+                                        ('LMT', {'order_type': 'LIMIT', 'limit_price': 1.11})], ids=['market', 'limit'])
+@pytest.mark.parametrize('held, side, quantity, size', [
+    (50_000, 'SELL', '50000', 50000.0), (50_000, 'SELL', '20000', 20000.0), (-50_000, 'BUY', '20000', 20000.0),
+    (50_000, 'SELL', '70000', 70000.0),
+], ids=['close', 'part-close', 'part-cover', 'larger-than-the-holding'])
+async def test_a_text_close_of_a_pair_whose_position_could_not_be_read_is_placed_for_that_size(
+        tmp_path, state, kind, spec, held, side, quantity, size):
+    """The server cannot show that the order reduces anything and takes it for an opening; a
+    pair has no size cap, so ONE order of that size goes out - and, the holding being there,
+    reduces it. (The order larger than the holding is not split: nothing was read to split
+    it against. One order of 70,000, the first 50,000 of which close the holding.)"""
+    stack = staged_stack(tmp_path, gate=True)
+    broker = stack.broker
+    try:
+        pair = _pair(stack, held)
+        _unread(stack, pair, state)
+        result = await stack.api.place_expressive_order(
+            pair, side, quantity, dict(spec), algo_name=OWNER, client_intent_id='exit')
+        assert result.is_success(), result.error
+        assert _orders(broker) == [(kind, side, size, None, spec.get('limit_price'), False, True)]
+        assert [s.order_id for s in broker.working()] == [broker.sent[0].order_id] and broker.cancels == []
+        assert stack.journal('exit')['status'] == 'SUBMITTED'
+        assert stack.trader.check_order_margin.await_count == 0           # a pair is not previewed for margin
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', _UNREAD)
+async def test_a_text_close_of_an_unread_pair_beside_the_owners_working_stop(tmp_path, state):
+    """50,000 held under the owner's own stop at 1.05, placed while the position could be
+    read. The close, taken for an opening, goes out beside the stop and cancels nothing."""
+    stack = staged_stack(tmp_path, gate=True)
+    broker = stack.broker
+    try:
+        pair = _pair(stack, 50_000)
+        stop = await stack.api.place_standalone_order(pair, 'SELL', 50_000, 'STP', aux_price=1.05, order_ref=OWNER)
+        assert stop.is_success(), stop.error
+        (protective,) = broker.sent
+        _unread(stack, pair, state)
+        result = await stack.api.place_expressive_order(
+            pair, 'SELL', '20000', {'order_type': 'MARKET'}, algo_name=OWNER, client_intent_id='exit')
+        assert result.is_success(), result.error
+        assert _orders(broker) == [('STP', 'SELL', 50000.0, 1.05, None, False, True),
+                                   ('MKT', 'SELL', 20000.0, None, None, False, True)]
+        assert broker.cancels == []
+        assert [s.order_id for s in broker.working()] == [protective.order_id, broker.sent[1].order_id]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', _UNREAD)
+async def test_a_strategys_text_close_of_an_unread_pair(tmp_path, state):
+    """As its executor sends it: under the strategy's name, with the executor's intent id."""
+    stack = staged_stack(tmp_path, gate=True)
+    broker = stack.broker
+    try:
+        pair = _pair(stack, 50_000)
+        _unread(stack, pair, state)
+        result = await stack.api.place_expressive_order(
+            pair, 'SELL', '50000', {'order_type': 'MARKET'}, algo_name=OWNER, client_intent_id='orb_audit:close:1')
+        assert result.is_success(), result.error
+        assert _orders(broker) == [('MKT', 'SELL', 50000.0, None, None, False, True)]
+        (close,) = broker.sent
+        assert close.owner == OWNER and close.intent == 'orb_audit:close:1'
+        assert [s.order_id for s in broker.working()] == [close.order_id] and broker.cancels == []
+        assert stack.journal('orb_audit:close:1')['status'] == 'SUBMITTED'
     finally:
         stack.close()
 

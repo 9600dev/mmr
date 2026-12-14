@@ -10,7 +10,11 @@ preview (and, for a MARKET entry, one quote request), then that reply.
 
 Since the repair ``Trader._place_expressive_order`` refuses such an opening
 after it has classified the order and before the margin preview, in words that
-name the quantity. What is stated here (``tests/staged_broker.py``):
+name the quantity - when the server has READ the order as an opening: the
+position was read, as a number, and the order does not reduce it. An order the
+server takes for an opening only because the position could NOT be read may be
+a close, and is left exactly as it was (section 5). What is stated here
+(``tests/staged_broker.py``):
 
 1. an opening with a text quantity (a Decimal fails the same way): no margin
    preview, no quote, nothing sent, "nothing was sent" in the reply;
@@ -21,14 +25,21 @@ name the quantity. What is stated here (``tests/staged_broker.py``):
    is not decided), and so is an order that crosses the position (its two
    halves are sized by the splitter, as numbers);
 4. what the first, structural check refuses - for an opening and an exit
-   alike - is as it was: a boolean, text that is not a number.
+   alike - is as it was: a boolean, text that is not a number;
+5. PINNED AS FOUND: an order whose position could not be read (the read
+   raises, or the instrument's row states a size that is not a number) is
+   handled as on the tree before the repair, text quantity or not. For a
+   currency pair that is a PLACED order - a pair has no size cap, so nothing
+   else stops it - and with 50,000 held it really reduces the holding; for a
+   stock it is one margin preview and the gate's own refusal.
 """
 from decimal import Decimal
 
 import numpy as np
 import pytest
+from ib_async import Forex, Position
 
-from staged_broker import audit, staged_stack
+from staged_broker import ACCOUNT, audit, staged_stack
 
 OWNER = 'orb_audit'
 MARKET = {'order_type': 'MARKET'}
@@ -142,5 +153,128 @@ async def test_what_the_structural_check_refuses_is_refused_as_it_was_for_an_ope
         assert str(result.error) == 'structurally malformed order — non-positive or non-finite quantity None'
         assert stack.broker.sent == [] and stack.trader.check_order_margin.await_count == 0
         assert result.not_submitted is True
+    finally:
+        stack.close()
+
+
+# =========================================================================== 5. a position that could not be read
+
+def _unread(stack, contract, state):
+    """The two ways the server can fail to read a position: the read raises, or the
+    instrument's row states a size that is not a number."""
+    if state == 'the-read-raises':
+        def no_answer():
+            raise ConnectionError('positions unreadable')
+        stack.trader.get_positions = no_answer
+    else:
+        stack.trader.get_positions = lambda: [Position(ACCOUNT, contract, float('nan'), 1.0)]
+
+
+_UNREAD = ['the-read-raises', 'a-size-that-is-no-number']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', _UNREAD)
+@pytest.mark.parametrize('spec, kind, price', [
+    ({'order_type': 'LIMIT', 'limit_price': 1.11}, 'LMT', 1.11), (MARKET, 'MKT', None)], ids=['limit', 'market'])
+@pytest.mark.parametrize('quantity', ['20000', Decimal('20000')], ids=['text', 'a-decimal'])
+async def test_a_sell_of_a_pair_whose_position_could_not_be_read_is_placed_as_it_was(
+        tmp_path, state, spec, kind, price, quantity):
+    """TODAY'S BEHAVIOUR, NOT A RULE - and the reason the refusal of section 1 asks for a READ.
+    EURUSD with 50,000 held and the position unreadable: the server cannot show that SELL
+    '20000' reduces anything and takes it for an opening; a pair has no size cap, so the gate
+    lets it through and ONE SELL 20,000 goes out - which, the holding being there, reduces it.
+    The first cut of the repair refused this order as malformed; the tree before it placed it."""
+    stack = staged_stack(tmp_path, gate=True)
+    broker = stack.broker
+    try:
+        pair = Forex('EURUSD', conId=400)
+        broker.quote(pair, bid=1.0998, ask=1.1002, last=1.1001)
+        broker.hold(pair, 50_000, 1.08)
+        _unread(stack, pair, state)
+        result = await stack.api.place_expressive_order(
+            pair, 'SELL', quantity, dict(spec), algo_name=OWNER, client_intent_id='order')
+        assert result.is_success(), result.error
+        assert [(s.order_type, s.action, s.quantity, s.limit_price, s.parent_id != 0, s.transmit)
+                for s in broker.sent] == [(kind, 'SELL', 20000.0, price, False, True)]
+        assert [s.order_id for s in broker.working()] == [broker.sent[0].order_id] and broker.cancels == []
+        assert stack.trader.check_order_margin.await_count == 0            # a pair is not previewed for margin
+        assert stack.journal('order')['status'] == 'SUBMITTED'
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', _UNREAD)
+@pytest.mark.parametrize('spec', [MARKET, LIMIT], ids=['market', 'limit'])
+async def test_a_sell_of_a_stock_whose_position_could_not_be_read_is_refused_by_the_gate_as_it_was(
+        tmp_path, state, spec):
+    """The stock twin, unchanged from the tree before the repair: SELL '100' AUDIT with the
+    position unreadable is previewed for margin once and refused by the gate's own reason -
+    not as malformed: the server has not read it as an opening."""
+    stack = staged_stack(tmp_path, held=100, gate=True)
+    broker = stack.broker
+    try:
+        _unread(stack, audit(), state)
+        result = await _expressive(stack, 'SELL', '100', spec)
+        assert not result.is_success()
+        assert str(result.error) == 'Risk gate: aggregate position could not be valued'
+        assert stack.trader.check_order_margin.await_count == 1
+        assert broker.sent == [] and broker.cancels == [] and result.not_submitted is True
+        assert stack.journal('order')['status'] == 'REJECTED'
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('spec', [MARKET, LIMIT], ids=['market', 'limit'])
+async def test_a_read_that_recovers_after_classification_and_shows_a_close_is_not_a_read_of_an_opening(tmp_path, spec):
+    """100 held; the position read fails while the order is classified (so it is taken for an
+    opening) and answers from then on. The rule's own read then shows that SELL '100' REDUCES
+    the holding: the server has not read it as an opening, and it is not refused as malformed.
+    It goes on as it did before the rule - one margin preview, and nothing sent."""
+    stack = staged_stack(tmp_path, held=100, gate=True)
+    broker = stack.broker
+    try:
+        readable = stack.trader.get_positions
+        classify = stack.trader.order_reduces_exposure
+
+        def no_answer():
+            raise ConnectionError('positions unreadable')
+
+        def classify_then_recover(*args, **kwargs):
+            answer = classify(*args, **kwargs)
+            stack.trader.get_positions = readable
+            return answer
+
+        stack.trader.get_positions = no_answer
+        stack.trader.order_reduces_exposure = classify_then_recover
+        result = await _expressive(stack, 'SELL', '100', spec)
+        assert not result.is_success()
+        assert 'structurally malformed' not in str(result.error), result.error
+        assert stack.trader.check_order_margin.await_count == 1
+        assert broker.sent == [] and broker.cancels == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('spec', [MARKET, {'order_type': 'LIMIT', 'limit_price': 1.11}], ids=['market', 'limit'])
+async def test_a_sell_of_a_pair_read_as_flat_is_an_opening_the_server_has_read_and_is_refused(tmp_path, spec):
+    """The other side of section 5: the pair's position READ, as nothing held. SELL '20000'
+    is then an opening the server has read as one, and is refused before anything is asked
+    (before the repair: a quote request and the internal error)."""
+    stack = staged_stack(tmp_path, gate=True)
+    broker = stack.broker
+    try:
+        pair = Forex('EURUSD', conId=400)
+        broker.quote(pair, bid=1.0998, ask=1.1002, last=1.1001)
+        result = await stack.api.place_expressive_order(
+            pair, 'SELL', '20000', dict(spec), algo_name=OWNER, client_intent_id='order')
+        assert not result.is_success()
+        assert "quantity '20000' is str, not a number" in str(result.error), result.error
+        assert stack.trader.check_order_margin.await_count == 0
+        assert stack.trader.client.get_snapshot.await_count == 0
+        assert broker.sent == [] and result.not_submitted is True
     finally:
         stack.close()
