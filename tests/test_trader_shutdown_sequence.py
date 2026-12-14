@@ -20,9 +20,10 @@ one is raised again at the end; an object the start has not built yet is skipped
 there was no guard at all, and the first failure - or a missing request server - skipped the
 order tracker's flush and close and left RPC serving.
 
-One thing does not hold today and is pinned BY NAME (``test_today_...``), with the property
-stated as ``xfail(strict)`` 'decision needed: 21' (the reconnect and stop contract): a
-reconnect that was already waiting when the stop began connects again afterwards.
+A reconnect loop that is already running when the stop begins ends without connecting
+(BUG-433, same unit): shutdown() says that it has begun before it closes the socket, and the
+loop reads that before each attempt, after each wait and when a connect returns. Until then
+the loop connected again after shutdown() had returned.
 """
 import contextlib
 import datetime as dt
@@ -398,21 +399,21 @@ def _stop_while_a_reconnect_is_waiting(stage, backoff_s: float = 1.0):
     return trader
 
 
-def test_today_a_reconnect_that_was_waiting_when_the_stop_began_connects_again_afterwards(stage):
-    """Pinned by name, not endorsed: shutdown() detaches the handlers so that ITS disconnect
-    starts no reconnect, but a reconnect loop that is already running is neither cancelled nor
-    told to stop. It opens a new connection and keeps retrying the setup of a Trader whose
-    subscriptions are disposed (in the service: until graceful_shutdown cancels it, 5 s later)."""
+def test_a_reconnect_that_was_waiting_when_the_stop_began_ends_without_connecting(stage):
+    """BUG-433. It read "today a reconnect that was waiting when the stop began connects again
+    afterwards": shutdown() detached the handlers so that ITS disconnect started no reconnect,
+    but a reconnect loop that was already running was neither cancelled nor told to stop. It
+    opened a new connection and kept retrying the setup of a Trader whose subscriptions were
+    disposed. Now the stop is said before the socket is closed and the loop reads it after its
+    wait: it returns, and no connection is made."""
     trader = _stop_while_a_reconnect_is_waiting(stage)
-    assert stage.settle(lambda: 'ib.connectAsync' in stage.log, timeout=10.0)
-    assert stage.gateway.connections == 2
-    assert trader._reconnecting is True
-    assert trader.order_tracker._closed.is_set()                     # nothing would journal what it now observes
+    assert stage.settle(lambda: not trader._reconnecting, timeout=10.0), 'the loop outlived its backoff wait'
+    stage.settle(timeout=0.3)
+    assert stage.gateway.connections == 1 and 'ib.connectAsync' not in stage.log
+    assert trader.client.ib.isConnected() is False and trader.client._shutdown is True
+    assert trader.order_tracker._closed.is_set()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'decision needed: 21 (a reconnect loop already running when shutdown() begins is not stopped: '
-    'it reconnects after shutdown returned)'))
 def test_after_shutdown_returned_no_connection_to_the_gateway_is_made(stage):
     _stop_while_a_reconnect_is_waiting(stage)
     stage.settle(lambda: 'ib.connectAsync' in stage.log, timeout=5.0)     # five backoff sleeps, or until it does

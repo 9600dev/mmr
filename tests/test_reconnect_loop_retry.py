@@ -480,33 +480,93 @@ def test_a_shutdown_on_a_live_connection_leaves_nothing_that_connects_again(worl
     assert world.reconnect_loops() == 0 and not world.reconnecting()
 
 
-def test_today_a_shutdown_during_an_outage_does_not_end_the_reconnect_loop(world):
-    """Pinned by name, not endorsed. shutdown() takes the trader's two
-    handlers off the IB object and closes the socket; a loop that is already
-    running is not told and reads no flag. It goes on trying, and when the
-    gateway is back it connects - which un-shuts the wrapper - and then fails
-    connected_event on what shutdown disposed, again every two minutes, with
-    the socket open and the client id held. trader_service cancels every task
-    five seconds after shutdown() and exits, so there it lasts five seconds;
-    any other caller of shutdown() gets all of it."""
+def test_a_shutdown_during_an_outage_ends_the_reconnect_loop(world):
+    """BUG-433. It read "today a shutdown during an outage does not end the
+    reconnect loop": shutdown() took the trader's two handlers off the IB
+    object and closed the socket, and a loop that was already running was not
+    told. It went on trying, and when the gateway was back it connected -
+    which un-shut the wrapper - and then failed connected_event on what
+    shutdown had disposed, every two minutes, with the socket open and the
+    client id held (in trader_service: for the five seconds it gives its
+    tasks). Now shutdown() says that it has begun before it closes the
+    socket, and the loop reads that after its wait: no attempt is made, and
+    the loop has returned."""
     world.start()
     world.gateway.down = True
     _drop(world)
     world.advance(3)                                        # the first attempt, refused, has been made
     assert world.gateway.attempt_outcomes == ['ok', 'refuse'] and world.reconnect_loops() == 1
 
-    _shut_down(world)
-    assert world.reconnect_loops() == 1 and world.reconnecting(), 'today the loop outlives the shutdown'
-    world.advance(200)
-    assert world.gateway.attempt_outcomes == ['ok'] + ['refuse'] * 6    # five more: +6, +14, +30, +62, +126 s
-
-    world.gateway.down = False
-    world.advance(300)                                      # the +246 s attempt is accepted
-    assert world.gateway.attempt_outcomes == ['ok'] + ['refuse'] * 6 + ['ok']
-    assert world.ib.isConnected() and len(world.gateway.live) == 1, 'today it connects after the shutdown'
-    assert world.client._shutdown is False, 'today that connect un-shuts the wrapper'
-    assert not world.set_up() and world.reconnect_loops() == 1, 'and the loop goes on failing setup'
+    _shut_down(world)                                       # one second into the second wait (4 s)
+    world.gateway.down = False                              # the gateway is back: an attempt would be let in
+    world.advance(600)
+    assert world.gateway.attempt_outcomes == ['ok', 'refuse'], 'an attempt was made after the shutdown'
+    assert world.gateway.live == [] and not world.ib.isConnected()
+    assert world.reconnect_loops() == 0 and not world.reconnecting(), 'the loop outlived the shutdown'
+    assert world.client._shutdown is True, 'something un-shut the wrapper'
     assert world.errors == []
+
+
+def test_a_shutdown_while_an_attempt_is_connecting_closes_the_session_it_opens_and_makes_no_other(world):
+    """Inside the connect. ib_async ignores a disconnect while a connect is in
+    progress (IB.disconnect returns at once unless the client is connected),
+    so shutdown()'s disconnect closes nothing and the attempt goes on to open
+    a session after shutdown() has returned. The loop closes it when the
+    connect returns: no handler is attached, no setup runs, nothing is tried
+    again."""
+    world.start()
+    accept, inside, let_in = world.gateway.accept, [], world.loop.create_future()
+
+    async def accept_late(conn, host, port):
+        inside.append(world.loop.time())
+        await let_in
+        await accept(conn, host, port)
+
+    world.gateway.accept = accept_late
+    _drop(world)
+    world.advance(3)                                        # the attempt of +2 s is waiting for the gateway
+    assert len(inside) == 1 and len(world.gateway.sessions) == 1 and world.reconnect_loops() == 1
+
+    _shut_down(world)
+    assert world.gateway.live == [] and world.reconnect_loops() == 1    # the connect has not returned yet
+    let_in.set_result(None)
+    world.advance(600)
+    assert len(inside) == 1, 'another attempt was made after the shutdown'
+    assert len(world.gateway.sessions) == 2 and world.gateway.session.closed_by == 'client'
+    assert world.gateway.live == [] and not world.ib.isConnected()
+    assert world.gateway.session.asked('allOpenOrders') == [], 'a setup ran on the session opened after the stop'
+    assert world.handlers(world.ib.connectedEvent, world.trader.connected_event) == 0
+    assert world.handlers(world.ib.disconnectedEvent, world.trader.disconnected_event) == 0
+    assert world.reconnect_loops() == 0 and not world.reconnecting()
+
+
+def test_a_shutdown_while_the_new_connection_is_being_set_up_makes_no_further_attempt(world):
+    """Inside the set-up. The stop closes the socket the setup is waiting on;
+    the setup fails, which until BUG-433 sent the loop round again - to a new
+    connection after shutdown() had returned."""
+    world.start()
+    world.gateway.unanswered['allOpenOrders'] = 1           # setup waits for it, up to 30 s
+    _drop(world)
+    world.advance(5)                                        # connected again at +2 s; setup is waiting
+    assert len(world.gateway.sessions) == 2 and world.reconnect_loops() == 1 and not world.set_up()
+
+    _shut_down(world)
+    world.advance(600)
+    assert len(world.gateway.sessions) == 2, 'another attempt was made after the shutdown'
+    assert world.gateway.session.closed_by == 'client' and world.gateway.live == []
+    assert world.reconnect_loops() == 0 and not world.reconnecting()
+
+
+def test_a_disconnected_event_that_runs_after_the_shutdown_began_starts_no_attempt(world):
+    """Before each attempt, the first included: an event of the old connection
+    that was queued when the stop began finds the stop already said."""
+    world.start()
+    _shut_down(world)
+    late = world.loop.create_task(world.trader.disconnected_event())
+    world.advance(600)
+    assert late.done() and late.exception() is None
+    assert world.gateway.attempt_outcomes == ['ok'] and world.gateway.live == []
+    assert world.reconnect_loops() == 0 and not world.reconnecting()
 
 
 # ------------------------------------------------ the forced reconnects, end to end on the real stack

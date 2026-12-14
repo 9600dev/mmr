@@ -842,6 +842,16 @@ class Trader():
         # were still answered until the process exited. An object that does
         # not exist is skipped (the IB client of a Trader that never
         # connected; the request server of a start still inside its connect).
+        #
+        # Said before the socket is closed: a reconnect loop that is already
+        # running (disconnected_event) reads this before each attempt, after
+        # each wait and when a connect returns, and ends. Detaching the two
+        # handlers below only keeps THIS disconnect from starting a loop; one
+        # that an outage had started went on, connected again after shutdown
+        # had returned - a new session under the service's client id - and
+        # ran its setup on what the stop had disposed. Never cleared: a Trader
+        # that has been shut down is not connected again.
+        self._shutdown_requested = True
         failures: List[Exception] = []
 
         def failed(step: str, ex: Exception) -> None:
@@ -1398,6 +1408,10 @@ class Trader():
         try:
             attempt = 0
             while True:
+                # Before each attempt (also the first: an event that was
+                # queued when the stop began) - see shutdown().
+                if self._reconnect_ended_by_shutdown('before attempt %d' % (attempt + 1)):
+                    return
                 attempt += 1
                 delay = min(2 ** min(attempt, 7), 120)  # exponential backoff, cap at 2 minutes
 
@@ -1421,8 +1435,20 @@ class Trader():
                     )
                     attempt = 1
 
+                # After each wait: the stop may have begun during it.
+                if self._reconnect_ended_by_shutdown('after the wait before attempt %d' % attempt):
+                    return
+
                 try:
                     await self.client.connect_async()
+                    if self._reconnect_ended_by_shutdown('while attempt %d was connecting' % attempt):
+                        # shutdown()'s disconnect found a socket that was not
+                        # connected yet and closed nothing (ib_async ignores a
+                        # disconnect during a connect). The session this
+                        # attempt has just opened is closed here; no handler
+                        # is attached and no setup runs.
+                        self.client.ib.disconnect()
+                        return
                     # Re-attach event handlers to the fresh IB instance
                     if self.connected_event not in self.client.ib.connectedEvent:
                         self.client.ib.connectedEvent += self.connected_event
@@ -1436,6 +1462,16 @@ class Trader():
                                   attempt, type(ex).__name__, ex)
         finally:
             self._reconnecting = False
+
+    def _reconnect_ended_by_shutdown(self, where: str) -> bool:
+        """True, and said once, when shutdown() has begun: the reconnect loop
+        makes no further attempt. Read with getattr - fixtures build Traders
+        with object.__new__, and a Trader that was never shut down has no
+        such attribute."""
+        if not getattr(self, '_shutdown_requested', False):
+            return False
+        logging.info('IB Gateway reconnection ended (%s): trader_service is shutting down', where)
+        return True
 
     @log_method
     async def enable_strategy(self, name: str) -> SuccessFail[StrategyState]:
