@@ -16,9 +16,16 @@ statement the repair was written to, over everything the monitor can be handed:
 * a tracked record that cannot be evaluated is named in a second MONITORING
   DEGRADED alert and is never judged - whether it was written into ``_state`` by
   hand or stored by ``track_position``, which stores what it is given ("BUY" for
-  a side, an entry of 0). Only what makes the arithmetic meaningless counts: the
-  SIGN of a threshold is not judged, so a stop of 0 (a break-even alert) keeps
-  the alert that can be computed for it;
+  a side, an entry of 0). A record cannot be evaluated when its side is not LONG
+  or SHORT or its entry is not a finite number above zero;
+* its THRESHOLDS are compared as they stand, where the check always compared
+  them - the stop, and the target only when the stop did not fire. The SIGN of a
+  threshold is not judged, so a stop of 0 (a break-even alert) keeps the alert
+  that can be computed for it; and a threshold that is an infinity or a NaN is
+  compared like any other number, as it was before the repair (decision needed:
+  whether such a threshold should be named instead is the owner's). Only a
+  threshold that is no number at all - where the old check raised - gets the
+  record named;
 * the hook: whatever the check does - also if it raises, which it is written not
   to - the model is told, in one message, and the hook returns. Cancellation is
   not swallowed.
@@ -420,21 +427,21 @@ def _engine_holding(records: dict, batch):
     (_record(entry='fifty'), "entry 'fifty' is not a finite number above 0"),
     (_record(entry=True), 'entry True is not a finite number above 0'),
     (_record(entry=[50.0]), 'entry [50.0] is not a finite number above 0'),
+    # a threshold that is no number at all, where the check compares the position's move with it: the stop ...
     (_record(stop_pct=None), 'stop_pct None is not a finite number'),
     (_record(stop_pct=_ABSENT), 'stop_pct None is not a finite number'),
-    (_record(stop_pct=float('nan')), 'stop_pct nan is not a finite number'),
-    (_record(stop_pct=float('-inf')), 'stop_pct -inf is not a finite number'),
     (_record(stop_pct='tight'), "stop_pct 'tight' is not a finite number"),
-    (_record(stop_pct=True), 'stop_pct True is not a finite number'),
-    (_record(add_pct=None), 'add_pct None is not a finite number'),
-    (_record(add_pct=_ABSENT), 'add_pct None is not a finite number'),
-    (_record(add_pct=float('inf')), 'add_pct inf is not a finite number'),
-    (_record(add_pct=[2.0]), 'add_pct [2.0] is not a finite number'),
+    (_record(stop_pct=[-1.5]), 'stop_pct [-1.5] is not a finite number'),
+    # ... and the target, when the stop did not fire (a stop of -10% under a move of -4%)
+    (_record(stop_pct=-10.0, add_pct=None), 'add_pct None is not a finite number'),
+    (_record(stop_pct=-10.0, add_pct=_ABSENT), 'add_pct None is not a finite number'),
+    (_record(stop_pct=-10.0, add_pct='wide'), "add_pct 'wide' is not a finite number"),
+    (_record(stop_pct=-10.0, add_pct=[2.0]), 'add_pct [2.0] is not a finite number'),
     # more than one thing wrong: one reason is given - the side before the entry, the entry before a threshold,
     # the stop before the target
     (_record(side='BUY', entry=0, stop_pct=None), "side 'BUY' is not LONG or SHORT"),
     (_record(entry=0, stop_pct=None, add_pct=None), 'entry 0 is not a finite number above 0'),
-    (_record(stop_pct=float('inf'), add_pct=None), 'stop_pct inf is not a finite number'),
+    (_record(stop_pct=None, add_pct=None), 'stop_pct None is not a finite number'),
     (None, 'the record is not a dict'),
     ('LONG 350@50.00', 'the record is not a dict'),
     (('LONG', 50.0, 350), 'the record is not a dict'),
@@ -444,9 +451,13 @@ def _engine_holding(records: dict, batch):
 def test_a_record_that_cannot_be_evaluated_is_named_with_the_reason_and_the_others_are_still_judged(record, reason):
     """Before the repair: any side but LONG was read as a short (a 4% fall of a
     'long' record was a TARGET-HIT), an entry of 0 raised ZeroDivisionError, a
-    missing key KeyError, a record that is not a dict TypeError - out of the check
-    and out of the hook, for every position. Now the record is named, with what is
-    wrong with it, and the positions beside it are judged as ever."""
+    missing key KeyError, a record that is not a dict TypeError, and a threshold
+    that is no number TypeError where the move was compared with it - out of the
+    check and out of the hook, for every position. Now the record is named, with
+    what is wrong with it, and the positions beside it are judged as ever.
+
+    (A threshold that IS a number is not among these, whatever number it is: the
+    table below.)"""
     batch = {'data': [{'symbol': 'BHP', 'last': 48.0}, {'symbol': 'CBA', 'last': 97.0}]}
     engine = _engine_holding({'BHP': record, 'CBA': _record(entry=100.0)}, batch)
     alerts = check(engine)
@@ -454,6 +465,105 @@ def test_a_record_that_cannot_be_evaluated_is_named_with_the_reason_and_the_othe
         'STOP-LOSS CBA: LONG 350@100.00, now 97.00 (-3.00%). Threshold: -1.5%. Consider closing.',
         f'{NO_RECORD_LINE}BHP ({reason}) — stop-loss/target checks were SKIPPED for these positions this cycle. '
         'Untrack them and track them again with valid values (track_position).']
+
+
+INF, NAN = float('inf'), float('nan')
+TOO_LARGE_FOR_A_FLOAT = 10 ** 400
+
+
+def _stopped(now, pct, threshold) -> str:
+    return f'STOP-LOSS BHP: LONG 350@50.00, now {now} ({pct}%). Threshold: {threshold}%. Consider closing.'
+
+
+def _reached(now, pct, threshold) -> str:
+    return (f'TARGET-HIT BHP: LONG 350@50.00, now {now} ({pct}%). Threshold: +{threshold}%. '
+            'Consider taking profit or adding.')
+
+
+# decision needed: should a threshold that is NaN be named, and is an infinite threshold the way to say no target /
+# no stop? Until that is decided, a threshold that is a number is compared AS IT STANDS, whatever number it is.
+# Every answer below is the one the check of 4bbe2ef gave for the same record and the same last trade, measured
+# with that commit's engine file - which returned in every one of these cases.
+# (the record written into the watchlist, the last trade, the alerts)
+THRESHOLDS_COMPARED_AS_THEY_STAND = [
+    # an infinite target is never reached: a position with a stop only
+    (_record(add_pct=INF), 48.0, [STOP_AT_48]),
+    (_record(add_pct=INF), 52.0, []),
+    # an infinite stop the other way never fires: a position with a target only
+    (_record(stop_pct=-INF), 48.0, []),
+    (_record(stop_pct=-INF), 52.0, [TARGET_AT_52]),
+    # a NaN is never crossed: the record is judged on its other threshold
+    (_record(stop_pct=NAN), 48.0, []),
+    (_record(stop_pct=NAN), 52.0, [TARGET_AT_52]),
+    (_record(add_pct=NAN), 48.0, [STOP_AT_48]),
+    (_record(add_pct=NAN), 52.0, []),
+    (_record(stop_pct=NAN, add_pct=NAN), 48.0, []),
+    (_record(stop_pct=-INF, add_pct=INF), 52.0, []),
+    # the infinity of the other sign is always crossed
+    (_record(stop_pct=INF), 52.0, [_stopped('52.00', '+4.00', 'inf')]),
+    (_record(add_pct=-INF), 50.0, [_reached('50.00', '+0.00', '-inf')]),
+    (_record(add_pct=-INF), 48.0, [STOP_AT_48]),                    # the stop is compared first
+    # a bool is the integer it is (True is 1, False is 0); an integer too large for a float is compared exactly
+    (_record(stop_pct=True), 50.25, [_stopped('50.25', '+0.50', 'True')]),
+    (_record(stop_pct=True), 52.0, [TARGET_AT_52]),
+    (_record(stop_pct=False), 48.0, [_stopped('48.00', '-4.00', 'False')]),
+    (_record(add_pct=True), 50.2, []),
+    (_record(add_pct=True), 50.6, [_reached('50.60', '+1.20', 'True')]),
+    (_record(add_pct=False), 50.0, [_reached('50.00', '+0.00', 'False')]),
+    (_record(stop_pct=TOO_LARGE_FOR_A_FLOAT), 52.0, [_stopped('52.00', '+4.00', TOO_LARGE_FOR_A_FLOAT)]),
+    (_record(stop_pct=-TOO_LARGE_FOR_A_FLOAT), 48.0, []),
+    (_record(add_pct=TOO_LARGE_FOR_A_FLOAT), 52.0, []),
+    # the target is not looked at when the stop fires - not even to find that it is no number
+    (_record(add_pct=None), 48.0, [STOP_AT_48]),
+    (_record(add_pct=_ABSENT), 48.0, [STOP_AT_48]),
+    (_record(add_pct='wide'), 48.0, [STOP_AT_48]),
+    (_record(add_pct=[2.0]), 48.0, [STOP_AT_48]),
+    (_record(stop_pct=INF, add_pct=None), 48.0, [_stopped('48.00', '-4.00', 'inf')]),
+]
+
+
+def _thresholds_of(record) -> str:
+    """The two thresholds of a record, for a test's name."""
+    return ' '.join(f'{name}={record[name]!r:.12}' if name in record else f'no {name}'
+                    for name in ('stop_pct', 'add_pct'))
+
+
+@pytest.mark.parametrize('record,last,alerts', THRESHOLDS_COMPARED_AS_THEY_STAND,
+                         ids=[f'{_thresholds_of(record)} at {last}' for record, last, _ in
+                              THRESHOLDS_COMPARED_AS_THEY_STAND])
+def test_a_threshold_that_is_a_number_is_compared_as_it_stands_as_it_was_before_the_repair(record, last, alerts):
+    """decision needed: should a threshold that is NaN be named, and is an infinite
+    threshold the way to say no target / no stop?
+
+    The repair as first built named every record with such a threshold and never
+    judged it. That took away alerts the old check computed from a current price:
+    a long tracked with a stop only (``add_pct=float("inf")``) and 4% down was
+    "STOP-LOSS ... Consider closing" before and "cannot evaluate" after. Which
+    answer is right is the owner's to say, so the answer here is the one the
+    check of 4bbe2ef gave: every row was measured with that commit's engine file,
+    which RETURNED these alerts (it raised on none of the rows). The stop is
+    compared first, as it stands; the target only when the stop did not fire, as
+    it stands - so that a target which is no number at all is not even looked at
+    once the stop has fired (the last rows); and nothing is named, at this check
+    or at the next."""
+    engine = _engine_holding({'BHP': record}, {'data': [{'symbol': 'BHP', 'last': last}]})
+    assert check(engine) == alerts
+    assert check(engine) == alerts
+
+
+@pytest.mark.parametrize('record', [_record(stop_pct=None), _record(add_pct=None), _record(add_pct=_ABSENT),
+                                    _record(stop_pct='tight', add_pct=[2.0]), _record(stop_pct=NAN),
+                                    _record(add_pct=INF)], ids=_thresholds_of)
+def test_without_a_price_a_threshold_is_not_looked_at_and_the_position_is_named_as_unpriced(record):
+    """The thresholds are read where the check compares the position's move with
+    them, and without a price there is no move: a record whose threshold is no
+    number - or not a finite one - is named as a position without a current
+    price, like any other, not as a record that cannot be evaluated. That is
+    word for word what the check of 4bbe2ef answered for it (measured with that
+    commit's engine file: it looked at a record only once it had a price)."""
+    engine = _engine_holding({'BHP': record}, {'data': []})
+    assert check(engine) == [f'{NO_PRICE_LINE}BHP — stop-loss/target checks were SKIPPED for these positions this cycle '
+                             '(data outage?). Verify prices manually.']
 
 
 @pytest.mark.parametrize('record,expected', [
@@ -482,10 +592,10 @@ def test_a_record_that_cannot_be_evaluated_is_named_with_the_reason_and_the_othe
     ({**_record(), 'note': 'entered on the breakout', 'opened': '2026-12-08'}, STOP_AT_48),
 ], ids=lambda value: None if value is None or isinstance(value, str) else repr(value)[:70])
 def test_a_record_whose_arithmetic_has_a_meaning_keeps_its_alert(record, expected):
-    """Only what makes the arithmetic meaningless stops a record from being
-    evaluated. A stop of 0 (a break-even alert) fires as it always did; a
-    threshold of the wrong sign is compared as it stands; an odd quantity is
-    printed as it is."""
+    """A record whose side and entry can be evaluated is evaluated. A stop of 0 (a
+    break-even alert) fires as it always did; a threshold of the wrong sign is
+    compared as it stands; numbers that are not floats and text that spells a
+    number are read as that number; an odd quantity is printed as it is."""
     engine = _engine_holding({'BHP': record}, {'data': [{'symbol': 'BHP', 'last': 48.0}]})
     assert check(engine) == ([expected] if expected else [])
 
@@ -513,8 +623,8 @@ def test_a_position_tracked_under_a_key_that_is_not_text_is_named_not_raised():
     assert alert.startswith(NO_PRICE_LINE + '265598 — ')
 
 
-# What a record can hold for a side, an entry and a threshold, each with what the
-# monitor may make of it (None: the record cannot be evaluated).
+# What a record can hold for a side and an entry, each with what the monitor may
+# make of it (None: the record cannot be evaluated) ...
 _sides = st.sampled_from([('LONG', 'LONG'), ('SHORT', 'SHORT'), ('long', None), ('Short', None), ('BUY', None),
                           ('SELL', None), ('', None), ('LONG ', None), (None, None), (1, None), (True, None),
                           (['LONG'], None), (_ABSENT, None)])
@@ -524,30 +634,68 @@ _numbers = st.one_of(
     st.floats(min_value=-1000.0, max_value=1000.0, allow_nan=False, allow_infinity=False).map(lambda x: (repr(x), x)),
     st.sampled_from([None, float('nan'), float('inf'), float('-inf'), True, False, 'n/a', '', [], [1.5], {},
                      10 ** 400, _ABSENT]).map(lambda value: (value, None)))
+# ... and for a threshold, with what the position's move is compared with: a number
+# as it stands - an infinity, a NaN, a bool and an integer too large for a float
+# included -, the number that text spells, or NO_NUMBER.
+NO_NUMBER = object()
+_thresholds = st.one_of(
+    st.floats(min_value=-1000.0, max_value=1000.0, allow_nan=False, allow_infinity=False).map(lambda x: (x, x)),
+    st.integers(min_value=-1000, max_value=1000).map(lambda n: (n, n)),
+    st.floats(min_value=-1000.0, max_value=1000.0, allow_nan=False, allow_infinity=False).map(lambda x: (repr(x), x)),
+    st.sampled_from([float('nan'), float('inf'), float('-inf'), True, False, 10 ** 400, -(10 ** 400)]).map(
+        lambda value: (value, value)),
+    st.sampled_from(['nan', 'inf', '-inf', ' -1.5 ']).map(lambda text: (text, float(text))),
+    st.sampled_from([None, 'n/a', '', [], [1.5], {}, _ABSENT]).map(lambda value: (value, NO_NUMBER)))
 _quantities = st.sampled_from([350, 0, -5, 0.4, None, 'lots', [], _ABSENT])
 
 
 @st.composite
 def stored_records(draw):
     """A record as ``_state`` can hold it, with (side, entry, stop, target) as the
-    monitor may read them - or None when the record cannot be evaluated."""
+    monitor may read them - or None when the record cannot be evaluated whatever
+    its price is (its side, its entry). A threshold is read as what the move is
+    compared with, or as NO_NUMBER."""
     if draw(st.integers(min_value=0, max_value=9)) == 0:
         return draw(st.sampled_from([None, 'LONG 350@50.00', 7, [], ('LONG', 50.0)])), None
     (side, side_read), (entry, entry_read) = draw(_sides), draw(_numbers)
-    (stop, stop_read), (add, add_read) = draw(_numbers), draw(_numbers)
+    (stop, stop_read), (add, add_read) = draw(_thresholds), draw(_thresholds)
     record = _record(side=side, entry=entry, stop_pct=stop, add_pct=add, qty=draw(_quantities))
-    usable = side_read is not None and entry_read is not None and entry_read > 0 and None not in (stop_read, add_read)
+    usable = side_read is not None and entry_read is not None and entry_read > 0
     return record, ((side_read, entry_read, stop_read, add_read) if usable else None)
+
+
+def what_the_thresholds_say(own: float, stop, add):
+    """What a move of ``own`` percent is, against the two thresholds as the monitor
+    reads them, in the order it compares them: 'STOP-LOSS', 'TARGET-HIT', None
+    (neither) - or the name of the threshold that is no number, when the
+    comparison comes to it. The target is not looked at once the stop fires."""
+    if stop is NO_NUMBER:
+        return 'stop_pct'
+    if own <= stop:
+        return 'STOP-LOSS'
+    if add is NO_NUMBER:
+        return 'add_pct'
+    return 'TARGET-HIT' if own >= add else None
 
 
 @_SETTINGS
 @given(stored=st.lists(stored_records(), min_size=1, max_size=len(SYMBOLS)), quotes=quote_lists())
 def test_whatever_a_record_holds_the_position_is_judged_or_named_and_nothing_is_raised(stored, quotes):
-    """For EVERY record: evaluated - on its own side, against its thresholds as they
-    stand - when its side is exactly LONG or SHORT, its entry a finite number above
-    zero and both thresholds finite numbers; named in the "cannot evaluate" alert
-    otherwise; named in the "no current price" alert when it could be evaluated and
-    has no price. Never two of the three, never none, never an exception."""
+    """For EVERY record. One whose side is not exactly LONG or SHORT, or whose entry
+    is not a finite number above zero, is named in the "cannot evaluate" alert,
+    priced or not. Any other record without a price is named in the "no current
+    price" alert - its thresholds are not looked at. With a price it is judged
+    on its own side against its thresholds as they stand, the stop first: a
+    STOP-LOSS, a TARGET-HIT or nothing - or, when the threshold the comparison
+    comes to is no number at all, it is named in the "cannot evaluate" alert with
+    that threshold. Never two of the three, never an exception.
+
+    (What the check of 4bbe2ef did with the same records: the same, for a record
+    it could evaluate and a threshold that is a number - also one that is an
+    infinity, a NaN or a bool. It raised where this one names: on a record that
+    is no dict, on a side or an entry it could not compute with - or it judged
+    on them, the wrong way round - and on a threshold that is no number, or is
+    text, where the comparison came to it.)"""
     rows, prices = quotes
     records = dict(zip(SYMBOLS, stored))
     engine = _engine_holding({symbol: record for symbol, (record, _) in records.items()}, {'data': rows})
@@ -560,19 +708,23 @@ def test_whatever_a_record_holds_the_position_is_judged_or_named_and_nothing_is_
     assert len(no_price) <= 1 and len(no_record) <= 1
     assert len(alerts) == sum(map(len, judged.values())) + len(no_price) + len(no_record)
     unpriced = no_price[0][len(NO_PRICE_LINE):].split(' — ', 1)[0].split(', ') if no_price else []
+    named = no_record[0] if no_record else ''
     for symbol, (record, read) in records.items():
         if read is None:
-            assert judged[symbol] == [] and symbol not in unpriced
-            assert no_record and f'{symbol} (' in no_record[0]
+            assert judged[symbol] == [] and symbol not in unpriced and f'{symbol} (' in named
+            assert f'{symbol} (stop_pct ' not in named and f'{symbol} (add_pct ' not in named
             continue
-        assert not no_record or f'{symbol} (' not in no_record[0]
         if symbol not in prices:
-            assert judged[symbol] == [] and symbol in unpriced
+            assert judged[symbol] == [] and symbol in unpriced and f'{symbol} (' not in named
             continue
         side, entry, stop, add = read
         own = own_move_pct(side, entry, prices[symbol])
-        verdict = 'STOP-LOSS' if own <= stop else 'TARGET-HIT' if own >= add else None
+        verdict = what_the_thresholds_say(own, stop, add)
         assert symbol not in unpriced
+        if verdict in ('stop_pct', 'add_pct'):
+            assert judged[symbol] == [] and f'{symbol} ({verdict} ' in named
+            continue
+        assert f'{symbol} (' not in named
         assert [alert.split(' ')[0] for alert in judged[symbol]] == ([verdict] if verdict else [])
         if verdict:
             assert f'now {prices[symbol]:.2f} ({own:+.2f}%)' in judged[symbol][0]
@@ -808,10 +960,6 @@ TRACKED_AND_NOT_EVALUABLE = [
     (('BHP', 'LONG', -50.0, 350), 'entry -50.0 is not a finite number above 0'),
     (('BHP', 'LONG', float('nan'), 350), 'entry nan is not a finite number above 0'),
     (('BHP', 'LONG', float('inf'), 350), 'entry inf is not a finite number above 0'),
-    (('BHP', 'LONG', 50.0, 350, float('nan'), 2.0), 'stop_pct nan is not a finite number'),
-    (('BHP', 'LONG', 50.0, 350, float('-inf'), 2.0), 'stop_pct -inf is not a finite number'),
-    (('BHP', 'LONG', 50.0, 350, -1.5, float('inf')), 'add_pct inf is not a finite number'),
-    (('BHP', 'SHORT', 50.0, 350, -1.5, 'nan'), 'add_pct nan is not a finite number'),
 ]
 
 
@@ -916,6 +1064,64 @@ def test_today_a_threshold_of_the_wrong_sign_and_a_quantity_that_is_not_held_are
     stored by ``track_position`` and the position is judged on them as given."""
     engine, _ = engine_tracking([position], {'data': [{'symbol': 'BHP', 'last': last}]})
     assert check(engine) == [alert]
+
+
+SHORT_STOPPED_AT_52 = 'STOP-LOSS BHP: SHORT 350@50.00, now 52.00 (-4.00%). Threshold: -1.5%. Consider closing.'
+SHORT_AT_ITS_TARGET_AT_48 = ('TARGET-HIT BHP: SHORT 350@50.00, now 48.00 (+4.00%). Threshold: +2.0%. '
+                             'Consider taking profit or adding.')
+
+# decision needed: should a threshold that is NaN be named, and is an infinite threshold the way to say no target /
+# no stop? ``track_position`` stores float("inf"), float("-inf") and float("nan") - and the texts "inf" and "nan",
+# which float() reads - like any other number, as it always did, and the monitor compares what is stored as it
+# stands. Every answer below is the one the check of 4bbe2ef gave for the same call and the same last trade,
+# measured with that commit's engine file. (the call, the last trade, the alerts)
+TRACKED_WITH_A_THRESHOLD_THAT_IS_NOT_FINITE = [
+    # a stop only: an infinite target
+    (('BHP', 'LONG', 50.0, 350, -1.5, INF), 48.0, [STOP_AT_48]),
+    (('BHP', 'LONG', 50.0, 350, -1.5, INF), 52.0, []),
+    (('BHP', 'SHORT', 50.0, 350, -1.5, INF), 52.0, [SHORT_STOPPED_AT_52]),
+    (('BHP', 'SHORT', 50.0, 350, -1.5, 'inf'), 52.0, [SHORT_STOPPED_AT_52]),
+    (('BHP', 'SHORT', 50.0, 350, -1.5, 'inf'), 48.0, []),
+    # a target only: a stop of minus infinity
+    (('BHP', 'LONG', 50.0, 350, -INF, 2.0), 52.0, [TARGET_AT_52]),
+    (('BHP', 'LONG', 50.0, 350, -INF, 2.0), 48.0, []),
+    (('BHP', 'SHORT', 50.0, 350, '-inf', 2.0), 48.0, [SHORT_AT_ITS_TARGET_AT_48]),
+    (('BHP', 'SHORT', 50.0, 350, '-inf', 2.0), 52.0, []),
+    # a NaN is never crossed: the position is judged on its other threshold
+    (('BHP', 'LONG', 50.0, 350, NAN, 2.0), 48.0, []),
+    (('BHP', 'LONG', 50.0, 350, NAN, 2.0), 52.0, [TARGET_AT_52]),
+    (('BHP', 'LONG', 50.0, 350, -1.5, NAN), 48.0, [STOP_AT_48]),
+    (('BHP', 'LONG', 50.0, 350, -1.5, NAN), 52.0, []),
+    (('BHP', 'SHORT', 50.0, 350, -1.5, 'nan'), 52.0, [SHORT_STOPPED_AT_52]),
+    (('BHP', 'SHORT', 50.0, 350, -1.5, 'nan'), 48.0, []),
+    (('BHP', 'LONG', 50.0, 350, NAN, NAN), 48.0, []),
+    # the infinity of the other sign is crossed at every price
+    (('BHP', 'LONG', 50.0, 350, INF, 2.0), 50.0, [_stopped('50.00', '+0.00', 'inf')]),
+    (('BHP', 'LONG', 50.0, 350, -1.5, -INF), 50.0, [_reached('50.00', '+0.00', '-inf')]),
+]
+
+
+@pytest.mark.parametrize('position,last,alerts', TRACKED_WITH_A_THRESHOLD_THAT_IS_NOT_FINITE,
+                         ids=[' '.join(repr(part) for part in position[1:]) + f' at {last}' for position, last, _ in
+                              TRACKED_WITH_A_THRESHOLD_THAT_IS_NOT_FINITE])
+def test_today_a_threshold_that_is_not_finite_is_stored_and_compared_as_it_stands(position, last, alerts):
+    """decision needed: should a threshold that is NaN be named, and is an infinite
+    threshold the way to say no target / no stop?
+
+    TODAY, as it was before the repair, and not endorsed: `track_position("BHP",
+    "LONG", 50, 350, -1.5, float("inf"))` - a position tracked with a stop only -
+    is judged on its stop, and an infinite target is never reached; a stop of
+    minus infinity leaves the target only; a NaN is never crossed. The repair as
+    first built named such a position at every check and never judged it, which
+    took away the STOP-LOSS the old check gave it on a current price. The
+    answers here are the old check's (the engine file of 4bbe2ef returned each
+    of them), with the position beside it judged as ever, at this check and at
+    the next."""
+    quotes = {'data': [{'symbol': 'BHP', 'last': last}, {'symbol': 'CBA', 'last': 97.0}]}
+    engine, _ = engine_tracking([position, ('CBA', 'LONG', 100.0, 350, -1.5, 2.0)], quotes)
+    expected = alerts + ['STOP-LOSS CBA: LONG 350@100.00, now 97.00 (-3.00%). Threshold: -1.5%. Consider closing.']
+    assert check(engine) == expected
+    assert check(engine) == expected
 
 
 # One thing ``track_position`` stores still makes the ENGINE raise: a symbol that is not text. Not in the check -

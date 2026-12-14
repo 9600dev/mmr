@@ -95,14 +95,14 @@ def _current_price(quote):
 
 
 def _position_problem(pos):
-    """Why a tracked record cannot be evaluated - or None when it can.
+    """Why a tracked record cannot be evaluated whatever its price is - or
+    None when it can.
 
-    Only what makes the arithmetic meaningless is a problem: a side that is
-    not exactly LONG or SHORT (anything else used to be read as a short), an
-    entry that is not a finite number above zero (0 divides by zero), a
-    threshold that is not a finite number. The SIGN of a threshold is not
-    judged: a record that holds ``stop_pct`` 0 (a break-even alert) has an
-    alert that can be computed, and keeps it.
+    Two things make the arithmetic meaningless: a side that is not exactly
+    LONG or SHORT (anything else used to be read as a short) and an entry
+    that is not a finite number above zero (0 divides by zero). The
+    thresholds are not asked about here: they are read where the check
+    compares the position's move with them (``_threshold``).
 
     This is asked at every check because nothing is asked before it:
     ``track_position`` stores what it is given (``"BUY"`` for a side, an entry
@@ -116,10 +116,35 @@ def _position_problem(pos):
     entry = _finite_number(pos.get("entry"))
     if entry is None or entry <= 0:
         return f"entry {pos.get('entry')!r} is not a finite number above 0"
-    for name in ("stop_pct", "add_pct"):
-        if _finite_number(pos.get(name)) is None:
-            return f"{name} {pos.get(name)!r} is not a finite number"
     return None
+
+
+def _threshold(value):
+    """A stored threshold as what a position's move is compared with - or
+    None when it is nothing a move can be compared with.
+
+    A number is compared as the number it is, as it was before the monitor
+    was repaired: its sign is not judged (``stop_pct`` 0, a break-even
+    alert, keeps its alert), and neither is an infinity, a NaN or a bool -
+    the comparison is defined for each. A target of ``float("inf")``, which
+    ``track_position`` stores like any other float, is never reached (a
+    position tracked with a stop only); a stop of ``float("-inf")`` never
+    fires; a NaN is never crossed; ``True`` compares as 1; an integer too
+    large for a float is compared as it stands. Whether such a threshold
+    should be named instead is undecided
+    (tests/test_loop_engine_judgement.py, "decision needed"), so the
+    answer is the old check's.
+
+    Text that spells a number is read as that number ("nan" and "inf" as
+    what they spell); the old comparison raised on text. None, text that
+    spells no number and a container are no thresholds: None.
+    """
+    try:
+        return float(value)
+    except OverflowError:
+        return value
+    except (TypeError, ValueError):
+        return None
 
 
 class TradingLoop:
@@ -443,9 +468,12 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
         is not text has no ``upper()``, a symbol that is a list cannot be a
         key. A record the monitor cannot evaluate (a side that is not LONG
         or SHORT, such as "BUY"; an entry that is not a finite number above
-        0; a threshold that is not a finite number) is not judged: every
-        check names it in a MONITORING DEGRADED alert instead
-        (``_position_problem``).
+        0) is not judged: every check names it in a MONITORING DEGRADED
+        alert instead (``_position_problem``). A threshold is compared as
+        it is stored - whatever its sign, an infinity and a NaN included
+        (``_threshold``): ``add_pct`` of ``float("inf")`` is a target no
+        move reaches, which leaves a position with a stop only, as it
+        always did.
 
         A symbol that is not text (a conId, None) is stored as well. The
         check names such a position like any other it has no price for -
@@ -573,15 +601,30 @@ CRITICAL: Do NOT emit long analysis text. Keep output minimal. The summary in me
             else:  # SHORT
                 pnl_pct = ((entry - last_price) / entry) * 100
 
+            # The thresholds are compared as they stand, where they always
+            # were: the stop, and the target only when the stop did not fire.
+            # One that is no number at all used to raise here; the record is
+            # named instead ("... is not a finite number" is said of None, of
+            # text that spells no number, of a container - never of an
+            # infinity or a NaN, which are numbers and are compared).
+            stop = _threshold(pos.get("stop_pct"))
+            add = _threshold(pos.get("add_pct"))
+
             # Check stop-loss threshold (stop_pct is negative, e.g. -1.5)
-            if pnl_pct <= _finite_number(pos["stop_pct"]):
+            if stop is None:
+                unusable_records.append(
+                    f"{symbol} (stop_pct {pos.get('stop_pct')!r} is not a finite number)")
+            elif pnl_pct <= stop:
                 alerts.append(
                     f"STOP-LOSS {symbol}: {side} {qty}@{entry:.2f}, "
                     f"now {last_price:.2f} ({pnl_pct:+.2f}%). "
                     f"Threshold: {pos['stop_pct']}%. Consider closing."
                 )
             # Check take-profit / add threshold
-            elif pnl_pct >= _finite_number(pos["add_pct"]):
+            elif add is None:
+                unusable_records.append(
+                    f"{symbol} (add_pct {pos.get('add_pct')!r} is not a finite number)")
+            elif pnl_pct >= add:
                 alerts.append(
                     f"TARGET-HIT {symbol}: {side} {qty}@{entry:.2f}, "
                     f"now {last_price:.2f} ({pnl_pct:+.2f}%). "

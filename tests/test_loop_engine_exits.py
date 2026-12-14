@@ -82,10 +82,14 @@ parts, each measured here:
    on a bid through the stop; a short tracked as "SELL" is no longer covered on
    a stop the old check gave by accident - the record is named instead; a block
    that adds on TARGET-HIT no longer adds to a short on IB's "no quote" marker.
+   And where the monitor says what it said, such a block does what it did: a
+   long tracked with a stop only (an infinite target) beside a working stop is
+   closed on its STOP-LOSS, by the old monitor and by this one alike.
 
 In parts 4 and 5 every block that leaves something else than it did is run
 twice: with the monitor as it was at 4bbe2ef put back into the engine, and with
-the monitor as it is.
+the monitor as it is. So is the block of the stop-only position, which leaves
+the same.
 """
 from __future__ import annotations
 
@@ -1447,3 +1451,36 @@ def test_a_block_that_does_what_the_check_says_does_something_else_where_the_che
     assert what_the_block_left(tmp_path, the_scene, engine_is) == the_scene['was' if engine_is == ENGINE_IS[0] else 'now']
     assert the_scene['was']['the block ended'] is None and the_scene['now']['the block ended'] is None
     assert the_scene['was'] != the_scene['now']
+
+
+# The other half of part 5: where the check says what it said, a block that does what it says does what it did.
+# One position for which that was in doubt - a version of this unit named it instead of judging it, and the close
+# below was then not sent: a long tracked with a stop only (``add_pct=float("inf")``, a target no move reaches),
+# beside a working protective stop, its last trade 5% down.
+_THE_STOP_ONLY_POSITION_IS_CLOSED = left(
+    None, [_cancelled(STOP_UNDER_THE_LONG), CLOSE_OF_THE_LONG], cancelled=[1], entries=['place_order_simple'],
+    commands=[('close', None)],
+    printed=['STOP-LOSS AUDIT: LONG 100@10.00, now 9.50 (-5.00%). Threshold: -1.5%. Consider closing.'])
+STOP_ONLY = scene(
+    ACT_ON_A_STOP, stops=[(stock, 'SELL', 100, 9.0)], tracked=[('AUDIT', 'LONG', 10.0, 100, -1.5, float('inf'))],
+    quotes=[{'symbol': 'AUDIT', 'source': 'ib', 'last': 9.5, 'bid': 9.49, 'close': 10.0}],
+    was=_THE_STOP_ONLY_POSITION_IS_CLOSED, now=_THE_STOP_ONLY_POSITION_IS_CLOSED)
+
+
+@pytest.mark.parametrize('engine_is', ENGINE_IS)
+def test_a_position_tracked_with_a_stop_only_is_closed_on_its_stop_by_both_monitors(tmp_path, engine_is):
+    """decision needed: should a threshold that is NaN be named, and is an infinite
+    threshold the way to say no target / no stop?
+
+    `track_position("AUDIT", "LONG", 10.0, 100, -1.5, float("inf"))`: a long of 100
+    tracked with a stop and no target, a protective stop working under it at
+    9.00, the last trade at 9.50 - a current quote, 5% down. The block does what
+    the check says. With the monitor as it was at 4bbe2ef the check said
+    "STOP-LOSS AUDIT: ... now 9.50 (-5.00%)" and the block closed: the working
+    stop was cancelled for the close and SELL 100 MKT was placed (measured with
+    the engine file of 4bbe2ef through the same stack). With the monitor as it
+    is, the check says the same words and the same two orders are at the
+    broker. (As the repair was first built, the check said "cannot evaluate
+    AUDIT (add_pct inf is not a finite number)" instead, and nothing was sent.)"""
+    assert what_the_block_left(tmp_path, STOP_ONLY, engine_is) == STOP_ONLY['was' if engine_is == ENGINE_IS[0] else 'now']
+    assert STOP_ONLY['was'] == STOP_ONLY['now'] and STOP_ONLY['now']['the block ended'] is None
