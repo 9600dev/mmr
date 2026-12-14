@@ -7939,7 +7939,13 @@ def configuration_in_force(raw: Any) -> dict:
 
     ``risk_limits_changed``: the limits that were changed on the running
     service (`mmr risk --max-...`, or the call behind it) and are not the ones
-    its trader.yaml gave: ``{limit: {configured, running}}``."""
+    its trader.yaml gave: ``{limit: {configured, running}}``.
+
+    ``policy_files``: the full path of the trader configuration, the trading
+    filter and the position-sizing file the service has in force, and
+    ``one_directory`` - False when they are not in one directory (a service
+    started with ``--config``: its filter and its sizing rules still come
+    from the configuration directory)."""
     if not isinstance(raw, dict):
         return {}
     stated: dict = {}
@@ -7950,6 +7956,9 @@ def configuration_in_force(raw: Any) -> dict:
     if isinstance(changed, dict) and changed:
         stated['risk_limits_changed'] = {
             str(key): dict(entry) for key, entry in changed.items() if isinstance(entry, dict)}
+    files = raw.get('policy_files')
+    if isinstance(files, dict) and files:
+        stated['policy_files'] = dict(files)
     return stated
 
 
@@ -7974,6 +7983,17 @@ def configuration_status_lines(stated: Any) -> list:
         said = (f'{len(each)} limit(s) changed on the running service and not in trader.yaml: ' + '; '.join(each)
                 + ". They last until trader_service restarts; the file's values apply again then")
         lines.append(f'\n[bold yellow]Risk limits:[/bold yellow] {escape(said)}')
+    files = stated.get('policy_files')
+    if files:
+        said = '; '.join(f'{label} {files.get(key) or "(not stated)"}' for key, label in (
+            ('trader_config', 'trader configuration'), ('trading_filter', 'trading filter'),
+            ('position_sizing', 'position sizing')))
+        lines.append(f'\n[dim]Policy files in force: {escape(said)}[/dim]')
+        if files.get('one_directory') is False:
+            lines.append('[bold yellow]Policy files:[/bold yellow] ' + escape(
+                'they are not in one directory. The trading filter and the sizing rules are read from the '
+                'configuration directory whatever trader.yaml the service was started with: a '
+                'trading_filters.yaml or position_sizing.yaml beside that trader.yaml is NOT in force'))
     return lines
 
 

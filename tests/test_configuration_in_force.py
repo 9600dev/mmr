@@ -15,16 +15,23 @@ real Container, constructor, ``connect()``, limits loader, gate and filter); `mm
 import dataclasses
 import json
 import logging
+import os
+import sys
 
 from unittest.mock import Mock
 
 import pytest
 
+import trader.container as container_module
+import trader.data_service as data_service
+import trader.strategy_service as strategy_service
+import trader.trader_service as trader_service
 from test_gateway_recovery_cli import _checks
+from test_service_entrypoints import Generations
 from trader import mmr_cli
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.risk_gate import RiskGate, RiskLimits, gate_status
-from trader_connect_harness import MAX_DAILY_LOSS, MAX_OPEN_ORDERS, Stage
+from trader_connect_harness import MAX_DAILY_LOSS, MAX_OPEN_ORDERS, OTHER_PAPER_ACCOUNT, Stage
 
 
 @pytest.fixture
@@ -244,3 +251,155 @@ class TestALimitChangedOnTheRunningService:
         assert len(records) == 1
         said = json.dumps(records[0].metadata, default=str)
         assert str(MAX_OPEN_ORDERS) in said and '40' in said
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 3. The policy files in force (BUG-198)
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+def _policy_lines(caplog) -> list:
+    return [record for record in caplog.records if 'policy files in force' in record.getMessage()]
+
+
+def _in_one_piece(text: str) -> str:
+    """Printed text with the console's wrapping taken out: a long path is broken anywhere."""
+    return text.replace(' ', '')
+
+
+class TestThePolicyFilesInForce:
+    def test_the_three_are_stated_in_full_and_in_one_directory_for_the_standard_start(self, stage):
+        files = _started(stage).status()['policy_files']
+        assert files == {
+            'trader_config': str(stage.config_path),
+            'trading_filter': str(stage.config_dir / 'trading_filters.yaml'),
+            'position_sizing': str(stage.config_dir / 'position_sizing.yaml'),
+            'one_directory': True}
+        assert all(os.path.isabs(files[name]) for name in container_module.POLICY_FILES)
+
+    def test_the_filter_stated_is_the_file_the_attached_filter_reads(self, stage):
+        trader = _started(stage)
+        assert trader.status()['policy_files']['trading_filter'] == str(trader.risk_gate.trading_filter._path)
+
+    def test_a_service_started_on_another_trader_yaml_says_where_its_filter_and_sizing_come_from(self, stage,
+                                                                                                 caplog):
+        """`trader_service --config /elsewhere/trader.yaml`: the account and the limits are that
+        file's, the deny list and the sizing rules are the configuration directory's - and
+        nothing said so, at start or afterwards."""
+        stage.write_config(stores='default')                                    # the file at the default path
+        elsewhere = stage.tmp_path / 'paper2'
+        elsewhere.mkdir()
+        chosen = stage.write_config(path=elsewhere / 'trader.yaml', paper=OTHER_PAPER_ACCOUNT, stores='chosen')
+        (elsewhere / 'trading_filters.yaml').write_text('denylist: [AMD]\n')      # beside it: NOT in force
+        stage.gateway.managed = (OTHER_PAPER_ACCOUNT,)
+        stated = {}
+
+        async def read_the_status():
+            stated.update(stage.trader.status())
+            stated['amd'] = stage.trader.risk_gate.check_instrument('AMD', 'SMART', 'STK', primary_exchange='NASDAQ')
+
+        with caplog.at_level(logging.INFO):
+            ended = stage.serve(trader_service, read_the_status, simulation=False, debug=False, config=chosen)
+        assert ended.code == 0
+        files = stated['policy_files']
+        assert files == {
+            'trader_config': chosen,
+            'trading_filter': str(stage.config_dir / 'trading_filters.yaml'),
+            'position_sizing': str(stage.config_dir / 'position_sizing.yaml'),
+            'one_directory': False}
+        assert stated['amd'].approved is True                # the list beside the named file is not asked
+        said, warned = _policy_lines(caplog)
+        assert said.levelno == logging.INFO and said.getMessage().startswith('trader_service: policy files in force')
+        assert all(files[name] in said.getMessage() for name in container_module.POLICY_FILES)
+        assert warned.levelno == logging.WARNING
+        assert 'are not in one directory' in warned.getMessage() and 'NOT in force' in warned.getMessage()
+        assert str(elsewhere) in warned.getMessage() and str(stage.config_dir) in warned.getMessage()
+
+    def test_the_standard_start_logs_the_three_and_no_warning(self, stage, caplog):
+        with caplog.at_level(logging.INFO):
+            ended = stage.serve(trader_service, None, simulation=False, debug=False, config=stage.write_config())
+        assert ended.code == 0
+        said, = _policy_lines(caplog)
+        assert said.levelno == logging.INFO
+        for path in (stage.config_path, stage.config_dir / 'trading_filters.yaml',
+                     stage.config_dir / 'position_sizing.yaml'):
+            assert str(path) in said.getMessage()
+
+    def test_strategy_service_logs_them_at_start(self, stage, caplog):
+        """At DEBUG (its own log file holds DEBUG): tests/test_service_entrypoints.py reads this
+        service's INFO lines by the word 'restart', and a path can hold any word."""
+        Generations(stage, 'park')
+        with caplog.at_level(logging.DEBUG):
+            ended = stage.serve(strategy_service, None, simulation=False, debug=False, config=stage.write_config())
+        assert ended.code == 0 and stage.killed == []
+        said, = _policy_lines(caplog)
+        assert said.levelno == logging.DEBUG and said.name == 'strategy_service'
+        assert said.getMessage().startswith('strategy_service: policy files in force')
+        for path in (stage.config_path, stage.config_dir / 'trading_filters.yaml',
+                     stage.config_dir / 'position_sizing.yaml'):
+            assert str(path) in said.getMessage()
+
+    def test_strategy_service_warns_when_they_are_apart(self, stage, caplog):
+        Generations(stage, 'park')
+        chosen = stage.write_config(path=stage.tmp_path / 'apart.yaml')
+        with caplog.at_level(logging.INFO):
+            ended = stage.serve(strategy_service, None, simulation=False, debug=False, config=chosen)
+        assert ended.code == 0 and stage.killed == []
+        warned, = _policy_lines(caplog)
+        assert warned.levelno == logging.WARNING and 'are not in one directory' in warned.getMessage()
+
+    def test_data_service_logs_them_at_start(self, stage, monkeypatch, caplog):
+        chosen = stage.write_config(path=stage.tmp_path / 'data.yaml')
+        started = []
+        service = Mock()
+        service.start_server.side_effect = lambda: started.append(len(_policy_lines(caplog)))
+        monkeypatch.setattr(data_service, 'prune_old_logs', lambda **_: None)
+        monkeypatch.setattr(container_module.Container, 'resolve', lambda container, wanted, **_: service)
+        monkeypatch.setattr(sys, 'argv', ['data-service', '--config', chosen])
+        with caplog.at_level(logging.INFO):
+            data_service.main()
+        assert started == [2]                              # said (and warned) before the server starts
+        said, warned = _policy_lines(caplog)
+        assert said.getMessage().startswith('data_service: policy files in force') and chosen in said.getMessage()
+        assert warned.levelno == logging.WARNING
+
+    def test_a_start_line_that_cannot_be_made_never_ends_a_start(self, monkeypatch):
+        def broken(trader_config):
+            raise PermissionError('the configuration directory could not be made')
+
+        monkeypatch.setattr(container_module, 'policy_files', broken)
+        log = Mock()
+        container_module.say_policy_files('trader_service', '/somewhere/trader.yaml', log)
+        log.log.assert_not_called()
+        (message, *arguments), _ = log.warning.call_args
+        assert 'could not be listed' in message % tuple(arguments)
+
+    @pytest.mark.parametrize('files, directories', [
+        ({'trader_config': '/a/trader.yaml', 'trading_filter': '/a/trading_filters.yaml',
+          'position_sizing': '/a/position_sizing.yaml'}, ('/a',)),
+        ({'trader_config': '/b/trader.yaml', 'trading_filter': '/a/trading_filters.yaml',
+          'position_sizing': '/a/position_sizing.yaml'}, ('/b', '/a')),
+        ({'trader_config': '', 'trading_filter': '/a/trading_filters.yaml',
+          'position_sizing': '/c/position_sizing.yaml'}, ('/a', '/c')),
+        ({}, ()),
+    ])
+    def test_the_directories_are_the_distinct_ones_in_order(self, files, directories):
+        assert container_module.policy_directories(files) == directories
+
+    def test_mmr_status_prints_the_three_and_warns_only_when_they_are_apart(self, stage, monkeypatch, capsys):
+        stated = _started(stage).status()
+        out = _mmr_status(monkeypatch, capsys, stated)
+        assert 'Policy files in force:' in out and 'Policy files: they are not in one directory' not in out
+        for name in container_module.POLICY_FILES:
+            assert _in_one_piece(stated['policy_files'][name]) in _in_one_piece(out)
+        apart = dict(stated, policy_files=dict(stated['policy_files'], trader_config='/srv/paper2/trader.yaml',
+                                               one_directory=False))
+        out = _mmr_status(monkeypatch, capsys, apart)
+        assert 'Policy files: they are not in one directory' in out and 'NOT in force' in out
+        assert _in_one_piece('trader configuration /srv/paper2/trader.yaml') in _in_one_piece(out)
+
+    def test_mmr_status_json_carries_the_block(self, stage, monkeypatch, capsys):
+        stated = _started(stage).status()
+        assert _mmr_status_json(monkeypatch, capsys, stated)['policy_files'] == stated['policy_files']
+
+    def test_mmr_status_prints_no_such_line_for_a_service_that_states_none(self, monkeypatch, capsys):
+        assert 'Policy files' not in _mmr_status(monkeypatch, capsys, dict(HEALTHY))

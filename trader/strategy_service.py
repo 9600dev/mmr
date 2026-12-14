@@ -1,7 +1,7 @@
 from asyncio import AbstractEventLoop, TimerHandle
 from trader.common.logging_helper import LogLevels, prune_old_logs, set_all_log_level, setup_logging
 from trader.common.loop_health import configure_event_loop
-from trader.container import Container, default_config_path
+from trader.container import Container, default_config_path, say_policy_files
 from trader.strategy.strategy_runtime import StrategyRuntime
 from trader.trading.supervision_policy import EXIT, restart_decision, WAIT
 from typing import Optional
@@ -82,6 +82,13 @@ def main(simulation: bool,
         loop.add_signal_handler(signal.SIGTERM, stop_loop, loop)
 
         container = Container.create(config)
+        # Which policy files this process has in force, in full - and a WARNING
+        # when they are not in one directory (a service started with --config).
+        # The paths at DEBUG here (this service's own log file holds DEBUG; the
+        # other two services say them at INFO): a landed test of this
+        # service's restart lines reads every INFO line that holds the word
+        # 'restart', and a path can hold any word.
+        say_policy_files('strategy_service', getattr(container, 'config_file', ''), logging, level=LogLevels.DEBUG)
         restart_count = 0
 
         def on_runtime_done(task: asyncio.Task):

@@ -312,6 +312,36 @@ def _dead_leg_report(tracker: Any, trades: list) -> str:
         return ''
 
 
+def _policy_files_in_force(trader: Any) -> Optional[dict]:
+    """For ``Trader.status()``: the full path of every policy file this
+    service has in force, and whether they are in one directory -
+    ``{'trader_config', 'trading_filter', 'position_sizing', 'one_directory'}``
+    (trader.container.policy_files). None when they cannot be listed.
+
+    The trader configuration is the file the limits are loaded from
+    (connect(): TRADER_CONFIG when exported, else what the Container handed
+    on, else the default file); the trading filter is the file the attached
+    filter object reads, when it says. Found once per Trader: none of it
+    changes while the process runs."""
+    known = getattr(trader, '_policy_files', None)
+    if isinstance(known, dict):
+        return dict(known)
+    try:
+        from trader.container import default_config_path, policy_directories, policy_files
+        files: dict = policy_files(
+            os.getenv('TRADER_CONFIG') or getattr(trader, 'trader_config', '') or default_config_path())
+        attached = getattr(getattr(getattr(trader, 'risk_gate', None), 'trading_filter', None), '_path', None)
+        if isinstance(attached, (str, os.PathLike)):
+            files['trading_filter'] = os.path.abspath(os.fspath(attached))
+        files['one_directory'] = len(policy_directories(files)) <= 1
+    except Exception as ex:     # noqa: BLE001 - status() is polled by every client; this is information
+        logging.debug('status: the policy files in force could not be listed: %s', ex)
+        return None
+    if getattr(trader, 'risk_gate', None) is not None:      # connected: the filter object is the one in force
+        trader._policy_files = files
+    return dict(files)
+
+
 class Trader():
     def __init__(self,
                  ib_server_address: str,
@@ -7860,6 +7890,12 @@ class Trader():
         # The limits changed on the running service, for as long as they are
         # not the configuration's. Absent when there is none.
         status.update(gate_stated)
+        # The policy files in force, in full, and whether they are in one
+        # directory (the filter and the sizing rules are read from the
+        # configuration directory whatever trader.yaml the service started on).
+        _policy = _policy_files_in_force(self)
+        if _policy is not None:
+            status['policy_files'] = _policy
         # The execution journal as the order tracker sees it. While it is not
         # healthy every opening is refused (margin_checks, `execution_journal`)
         # and exits are served; `error` is why, in the tracker's own words.
