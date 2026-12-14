@@ -100,19 +100,40 @@ def test_deferred_close_stays_one_request_and_retries_once_the_foreign_order_is_
     assert not sdk.active_stops
 
 
-def test_a_visible_foreign_reservation_defers_before_cancelling_own_protection(tmp_path, monkeypatch, clock):
+PREDICTED = ('not sent: the executor predicts the trader would defer (held 140; order #555 of proposal '
+             'reserves 140) - the trader was not asked; examined again at the next retry')
+
+
+def test_a_visible_foreign_reservation_defers_before_cancelling_own_protection(tmp_path, monkeypatch, clock, caplog):
     sdk = SnapshotSDK()
     executor, _ = build_executor(tmp_path, sdk, monkeypatch)
     open_owned(executor)
     own_stop = executor.state.open_position(OWNER, CONID)['protective_order_id']
     foreign = _foreign_reduction(sdk, 140)  # the whole position: the trader would certainly defer
 
-    executor._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
+    with caplog.at_level(logging.WARNING, logger='auto_executor'):
+        executor._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
     close, = executor.intents.all(kind='CLOSE')
     assert close['status'] == 'WAITING' and 'predicted' in close['payload']['deferred_reason']
     assert f'{FOREIGN} (owner proposal)' in close['payload']['deferred_reason']
     assert sdk.approve_calls == [100], 'nothing was proposed or approved'
     assert own_stop in sdk.active_stops and sdk.cancel_calls == [], 'own protection was left in place'
+
+    # BUG-270: the executor decided this, on its own reading - the trader was
+    # never asked. The log, `mmr strategies intents` and the answer of
+    # `mmr close` say so, with the figures the prediction was made on.
+    assert close['payload']['deferred_figures'] == dict(held=140.0, order_id=FOREIGN, owner='proposal', reserves=140.0)
+    warning, = [record.getMessage() for record in caplog.records
+                if record.levelno >= logging.WARNING and close['intent_id'] in record.getMessage()]
+    assert f"That verdict is the executor's OWN: {PREDICTED}. Its own protective stop was not cancelled." in warning
+    assert _deferred_warnings(caplog) == [warning], (
+        'still the one line, counted as it was: its first words are kept (tests/test_executor_deferral_origin.py)')
+    row, = [row for row in executor.list_execution_intents(OWNER, CONID) if row['kind'] == 'CLOSE']
+    assert row['blocking'].startswith(f'blocks opens; exit {PREDICTED} (DEFERRED: SELL 140 not placed')
+    assert 'DEFERRED by the trader' not in row['blocking']
+    report = executor._operator_close_report(OWNER, CONID, 140.0)
+    assert report['status'] == 'DEFERRED'
+    assert report['detail'] == f"{close['payload']['deferred_reason']} - {PREDICTED}"
 
     clock.advance(auto_executor_module.DEFERRED_RETRY_SECONDS[0] + 1)
     executor.manage_positions()
@@ -123,6 +144,35 @@ def test_a_visible_foreign_reservation_defers_before_cancelling_own_protection(t
     assert sdk.approve_calls == [100, 101]
     assert executor.state.open_position(OWNER, CONID) is None
     assert len(executor.intents.all(kind='CLOSE')) == 1
+
+
+def test_a_verdict_the_trader_issued_keeps_the_words_it_had(tmp_path, monkeypatch, clock, caplog):
+    """The control for BUG-270: asked, the trader deferred - that IS its verdict."""
+    sdk = SnapshotSDK()
+    executor, _ = build_executor(tmp_path, sdk, monkeypatch)
+    open_owned(executor)
+    _foreign_reduction(sdk, 100)
+    _deferring_approve(sdk, monkeypatch, wrap=False)
+    with caplog.at_level(logging.WARNING, logger='auto_executor'):
+        executor._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
+    close, = executor.intents.all(kind='CLOSE')
+    assert close['payload']['deferred_predicted'] is False and close['payload']['deferred_figures'] is None
+    assert len(_deferred_warnings(caplog)) == 1 and 'predicts' not in caplog.text
+    row, = [row for row in executor.list_execution_intents(OWNER, CONID) if row['kind'] == 'CLOSE']
+    assert row['blocking'] == f'blocks opens; exit DEFERRED by the trader and retried with backoff ({VERDICT})'
+    report = executor._operator_close_report(OWNER, CONID, 140.0)
+    assert report['status'] == 'DEFERRED' and report['detail'] == VERDICT
+
+
+def test_a_prediction_stored_before_its_origin_was_recorded_is_still_said_as_one():
+    """Such a record has no ``deferred_predicted`` and no figures: it is the
+    executor's own exactly when its reason ends as a prediction's does."""
+    stored = dict(deferred_at=1.0, deferred_reason=VERDICT + ' (predicted before cancelling own protection)')
+    note = AutoExecutor._intent_blocking(dict(kind='CLOSE', status='WAITING', strategy=OWNER, conid=CONID,
+                                              payload=stored), set())
+    assert note.startswith('blocks opens; exit not sent: the executor predicts the trader would defer - the '
+                           'trader was not asked; examined again at the next retry (DEFERRED: SELL 140')
+    assert AutoExecutor._prediction_words(dict(deferred_at=1.0, deferred_reason=VERDICT)) is None
 
 
 def test_a_fresh_explicit_sell_retries_without_waiting_out_the_backoff(tmp_path, monkeypatch, clock):

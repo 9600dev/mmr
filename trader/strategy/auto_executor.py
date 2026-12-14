@@ -1543,6 +1543,10 @@ class AutoExecutor:
         else:
             status = 'PENDING'          # includes a close waiting on an entry still being resolved
         detail = str(payload.get('deferred_reason') or payload.get('error') or '')
+        if status == 'DEFERRED' and self._prediction_words(payload) is not None:
+            # The stored reason reads as a verdict; it was the executor's own
+            # prediction, and the trader was not asked (BUG-270).
+            detail = f'{detail} - {self._prediction_words(payload)}'
         if status == 'PENDING' and not detail:
             detail = ('the close is a durable request and is retried every management pass; '
                       f'`mmr strategies intents --strategy {strategy}` shows what it waits for')
@@ -1715,7 +1719,10 @@ class AutoExecutor:
             if not payload.get('order_ids'):
                 notes.append('blocks exits (no broker order evidence; exit sizing waits for it)')
         elif kind == 'CLOSE':
-            if payload.get('deferred_at'):
+            if payload.get('deferred_at') and AutoExecutor._prediction_words(payload) is not None:
+                notes.append(f"blocks opens; exit {AutoExecutor._prediction_words(payload)} "
+                             f"({payload.get('deferred_reason')})")
+            elif payload.get('deferred_at'):
                 notes.append(f"blocks opens; exit DEFERRED by the trader and retried with backoff "
                              f"({payload.get('deferred_reason')})")
             elif (status in ('SUBMITTING', 'UNKNOWN', 'WORKING') and not payload.get('order_ids')
@@ -2571,7 +2578,8 @@ class AutoExecutor:
         """
         return deferral_text(message)
 
-    def _defer_close(self, intent: dict, reason: str, predicted: bool = False) -> None:
+    def _defer_close(self, intent: dict, reason: str, predicted: bool = False,
+                     figures: Optional[dict] = None) -> None:
         """Keep ONE pending close request across a trader DEFERRED verdict.
 
         The proposal the trader refused is terminal (the SDK moves it to
@@ -2582,7 +2590,10 @@ class AutoExecutor:
         ``predicted`` records whose verdict this is: the trader's (False -
         the two calls in _submit_intent) or the executor's own prediction of
         it, made before cancelling its own stop (True - _advance_close). The
-        two are examined differently at a retry.
+        two are examined differently at a retry, and are SAID differently
+        (BUG-270): a prediction is the executor's, made from ``figures`` (the
+        position it read and the foreign order that covers it,
+        _foreign_cover), and the trader was not asked.
         """
         payload = intent['payload']
         retired = list(payload.get('deferred_proposal_ids', []) or [])
@@ -2592,7 +2603,9 @@ class AutoExecutor:
         self.intents.update(intent, status='WAITING', proposal_id=None, resume_approval=False,
                             deferred_reason=reason, deferred_at=time.time(), deferred_count=count,
                             deferred_proposal_ids=retired, deferred_retry_requested=False,
-                            deferred_predicted=bool(predicted), error=reason)
+                            deferred_predicted=bool(predicted),
+                            deferred_figures=dict(figures) if predicted and isinstance(figures, dict) else None,
+                            error=reason)
         try:
             self.state.log_decision(intent['strategy'], intent['conid'],
                                     dt.datetime.fromisoformat(payload['bar_ts']), 'SELL',
@@ -2602,13 +2615,19 @@ class AutoExecutor:
         warned = self._volatile('_deferred_warned', dict)
         if warned.get(intent['intent_id']) != reason:
             warned[intent['intent_id']] = reason
+            # A prediction keeps the line's first words - landed tests count
+            # the deferral WARNINGs by them - and is followed by whose
+            # decision it was and the figures it was made on (BUG-270).
+            said = self._prediction_words(dict(deferred_predicted=bool(predicted), deferred_figures=figures))
             logging.warning(
                 'auto-executor: exit %s for %s/%s DEFERRED by the trader (attempt %d): %s — the close request '
                 'stays pending and is retried with backoff (up to %gs); the named foreign orders must be '
                 'cancelled or retired by their owner (`mmr orders`, `mmr cancel <id>`, `mmr reservations`) '
-                'before this strategy exit can proceed. Protective repair continues meanwhile.',
+                'before this strategy exit can proceed. Protective repair continues meanwhile.%s',
                 intent['intent_id'], intent['strategy'], intent['conid'], count, reason,
-                DEFERRED_RETRY_SECONDS[-1])
+                DEFERRED_RETRY_SECONDS[-1],
+                '' if said is None else (f' That verdict is the executor\'s OWN: {said}. Its own protective '
+                                         'stop was not cancelled.'))
 
     def _deferral_due(self, intent: dict) -> bool:
         """Has the deferred close waited out its current backoff step?
@@ -2818,6 +2837,20 @@ class AutoExecutor:
         a lower bound on the server's reserved capacity under any OCA grouping,
         so this can only predict deferrals the server would issue anyway.
         """
+        cover = AutoExecutor._foreign_cover(strategy, conid, held, rows)
+        if cover is None:
+            return None
+        return (f"DEFERRED: SELL {held:g} not placed: all {held:g} held are reserved by working reductions "
+                f"owned elsewhere [{cover['order_id']} (owner {cover['owner']})]; that owner must retire "
+                f"them (or cancel them explicitly) before this close (predicted before cancelling own protection)")
+
+    @staticmethod
+    def _foreign_cover(strategy: str, conid: int, held: float, rows: list) -> Optional[dict]:
+        """The figures _foreign_reservation_covering predicts from, or None.
+
+        ``held`` as it was read, and the single largest foreign working SELL
+        that covers it: its order id, its owner and what it still reserves.
+        """
         foreign = []
         for row in rows:
             if (int(row.get('conId', 0) or 0) != int(conid) or str(row.get('action', '')).upper() != 'SELL'
@@ -2838,9 +2871,33 @@ class AutoExecutor:
         if largest <= 0 or held - largest > 0:
             return None
         owner = split_order_reference(row.get('orderRef'))[0] or 'operator'
-        return (f"DEFERRED: SELL {held:g} not placed: all {held:g} held are reserved by working reductions "
-                f"owned elsewhere [{int(row.get('orderId', 0) or 0)} (owner {owner})]; that owner must retire "
-                f"them (or cancel them explicitly) before this close (predicted before cancelling own protection)")
+        return dict(held=float(held), order_id=int(row.get('orderId', 0) or 0), owner=owner, reserves=float(largest))
+
+    @staticmethod
+    def _prediction_words(payload: dict) -> Optional[str]:
+        """What is said of a deferral the EXECUTOR predicted; None for a verdict of the trader (BUG-270).
+
+        The executor decides not to send an exit when, by its own reading,
+        another owner's working order reserves the whole position - and used
+        to report that as "DEFERRED by the trader ... retried with backoff".
+        The trader was never asked. A deferral stored before its origin was
+        recorded is the executor's own exactly when its reason ends with the
+        words _foreign_reservation_covering closes its verdict with.
+        """
+        predicted = payload.get('deferred_predicted')
+        if predicted is None:
+            predicted = str(payload.get('deferred_reason') or '').endswith(_PREDICTED_DEFERRAL_ENDING)
+        if predicted is not True:
+            return None
+        figures, made_on = payload.get('deferred_figures'), ''
+        if isinstance(figures, dict):
+            try:
+                made_on = (f" (held {float(figures['held']):g}; order #{int(figures['order_id'])} of "
+                           f"{figures['owner']} reserves {float(figures['reserves']):g})")
+            except (KeyError, TypeError, ValueError):
+                made_on = ''
+        return (f'not sent: the executor predicts the trader would defer{made_on} - the trader was not asked; '
+                'examined again at the next retry')
 
     def _holding_durably_gone(self, strategy: str, conid: int) -> bool:
         """Durable inventory says flat and no opening can still add to it.
@@ -3335,10 +3392,11 @@ class AutoExecutor:
             # if foreign working reductions already reserve the whole position
             # the trader will defer this close, and cancelling first would
             # leave the holding protected only by the foreign order.
-            predicted = self._foreign_reservation_covering(
-                strategy, conid, broker_qty, self._records(self._execution_snapshot().get('orders', [])))
+            rows = self._records(self._execution_snapshot().get('orders', []))
+            predicted = self._foreign_reservation_covering(strategy, conid, broker_qty, rows)
             if predicted is not None:
-                self._defer_close(intent, predicted, predicted=True)
+                self._defer_close(intent, predicted, predicted=True,
+                                  figures=self._foreign_cover(strategy, conid, broker_qty, rows))
                 return
             own = self._own_live_protectives(self._get_sdk(), strategy, conid)
             for protective in self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE', active=True):
