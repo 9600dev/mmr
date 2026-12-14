@@ -1307,6 +1307,47 @@ class TestTheSetupWizardKeepsAValueWhole:
         run = ended(box, '--setup', stdin='\n' * 13)
         assert_the_wizard_completed(box, run, text, 'ib_paper_port', 'ib_paper_port: 7497')
 
+    @pytest.mark.parametrize('key, typed', [
+        ('ib_server_address', '10.9.8.7'),              # written as typed
+        ('massive_api_key', 'pk_a/b&c'),                # written between quotes
+    ])
+    def test_a_value_typed_on_a_file_that_does_not_end_in_a_newline_keeps_the_files_last_line(self, box, key, typed):
+        """A trader.yaml edited by hand, whose last line - the last entry of `risk_limits:` -
+        has no newline after it. A value typed at a key further up is written on that key's
+        line; every other line is what it was, the last one is still there, and the file still
+        does not end in a newline. (A script that copies the file line by line with `read`
+        and forgets the line `read` hands back at the end of the input drops that entry -
+        the built-in limit then applies, under "Setup complete".)"""
+        last = '  max_open_orders: 7'
+        text = shipped_template().rstrip('\n') + '\nrisk_limits:\n' + last
+        assert not text.split('\n')[-1].startswith(key + ':')
+        run, was = answered_at(box, key, typed, text=text)
+        now = assert_the_wizard_completed(box, run, was, key, as_written(key, typed))
+        assert scalar_of(now, key) == typed
+        assert now.split('\n')[-1] == last and not now.endswith('\n')
+        assert yaml.safe_load(now)['risk_limits'] == {'max_open_orders': 7}
+
+    @pytest.mark.parametrize('key, typed', [
+        ('massive_api_key', 'pk_live_0123456789'),
+        ('duckdb_path', '/srv/My Disk/mmr.duckdb'),
+        ('ib_live_port', '14001'),
+    ])
+    def test_a_value_typed_at_the_key_on_a_last_line_with_no_newline_is_written_on_that_line(self, box, key, typed):
+        """The same file with the line of the key being answered moved to its end: the answer
+        is on that last line, as typed, a YAML reader finds it, nothing else moved and the
+        file still does not end in a newline. (The script that forgets the last line drops
+        the answer with it and still reports it; one that copies the last line without
+        looking at its key keeps the old value.)"""
+        lines = shipped_template().rstrip('\n').split('\n')
+        [at] = [number for number, line in enumerate(lines) if line.startswith(key + ':')]
+        lines.append(lines.pop(at))
+        text = '\n'.join(lines)
+        assert text.split('\n')[-1].startswith(key + ':') and not text.endswith('\n')
+        run, was = answered_at(box, key, typed, text=text)
+        now = assert_the_wizard_completed(box, run, was, key, as_written(key, typed))
+        assert now.split('\n')[-1] == as_written(key, typed) and not now.endswith('\n')
+        assert scalar_of(now, key) == typed
+
     def test_when_the_input_ends_at_a_question_that_was_asked_again_the_wizard_ends_with_status_1(self, box):
         """As at every prompt whose input ends: status 1, no "Setup complete" - and here
         nothing of the refused answer in the file."""
