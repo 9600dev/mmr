@@ -2115,7 +2115,11 @@ def build_parser() -> argparse.ArgumentParser:
     data_sub.add_parser('summary', help='Show summary of all local historical data')
 
     data_query_p = data_sub.add_parser('query', help='Query local OHLCV data')
-    data_query_p.add_argument('symbol', help='Symbol or conId')
+    data_query_p.add_argument(
+        'symbol',
+        help='Ticker, TICKER.EXCHANGE, or a conId. A digits-only argument is read as a conId by '
+             'this command (every other command reads it as a ticker); the answer names the '
+             'instrument the bars belong to')
     data_query_p.add_argument('--bar-size', default='1 day', help='Bar size (default: "1 day")')
     data_query_p.add_argument('--days', type=int, default=30, help='Days of history (default: 30)')
     data_query_p.add_argument('--tail', type=int, default=None, help='Show only last N rows')
@@ -11732,18 +11736,41 @@ def _handle_data_query(args: argparse.Namespace):
     # symbol string (which `data download` falls back to when it can't
     # resolve). Try conId-first so normal lookups still work for registered
     # symbols.
+    #
+    # A digits-only argument is a conId HERE (every other command reads it as
+    # a ticker): bars are stored under the conId, and this is the only way to
+    # read a series whose instrument is in no universe. Which bars are read is
+    # decided exactly as before; what the catalogue adds is the NAME of the
+    # instrument they belong to, so `data query 4391` cannot show AMD's bars
+    # to someone who typed a Tokyo ticker without saying so.
     symbol = args.symbol
     storage_key: Union[int, str]
+    listing = None
+    others: list = []
+    notes: List[str] = []
     if symbol.isnumeric():
         storage_key = int(symbol)
+        try:
+            named = accessor.resolve_symbol(storage_key)
+            listing = named[0] if named else None
+        except Exception as ex:
+            # The read never depended on the catalogue for a number, and still
+            # does not: the bars are returned, unnamed, and this says why.
+            notes.append(f'the instrument of conId {storage_key} could not be looked up '
+                         f'in the universes ({ex}); the bars are those stored under that conId.')
     else:
-        results = accessor.resolve_symbol(symbol, first_only=True)
+        results = accessor.resolve_symbol(symbol)
         if results:
-            storage_key = results[0].conId
+            # The first stored listing, as before; the others are named.
+            listing = results[0]
+            storage_key = listing.conId
+            others = [d for d in _distinct_listings(results) if d.conId != listing.conId]
         else:
             # Fall through to raw-symbol key so that data downloaded before
             # the symbol was registered is still readable.
             storage_key = symbol
+            notes.append(f'{symbol!r} is in no universe: these are the bars stored under '
+                         f'the name as typed, if any.')
 
     bar_size = BarSize.parse_str(getattr(args, 'bar_size', '1 day'))
     tickdata = storage.get_tickdata(bar_size)
@@ -11754,18 +11781,61 @@ def _handle_data_query(args: argparse.Namespace):
     )
 
     df = tickdata.read(storage_key, date_range=date_range)
-    title = f'Data: {symbol} ({bar_size})'
     out, dropped = _query_output_frame(
         df, include_placeholders=bool(getattr(args, 'include_placeholders', False)))
     if args.tail:
         out = out.tail(args.tail)
 
+    def _listing_fields(definition) -> Dict[str, Any]:
+        return {'conId': definition.conId, 'symbol': definition.symbol,
+                'exchange': (getattr(definition, 'primaryExchange', '')
+                             or getattr(definition, 'exchange', '') or None),
+                'currency': getattr(definition, 'currency', '') or None}
+
+    if listing is not None:
+        instrument = _listing_fields(listing)
+        where = f"{instrument['exchange'] or '?'}, {instrument['currency'] or '?'}"
+        if symbol.isnumeric():
+            title = f"Data: conId {storage_key} - {instrument['symbol']} ({where}) ({bar_size})"
+        else:
+            title = f"Data: {symbol} - conId {instrument['conId']} ({where}) ({bar_size})"
+    elif symbol.isnumeric():
+        instrument = {'conId': storage_key, 'symbol': None, 'exchange': None, 'currency': None}
+        title = (f'Data: conId {storage_key} - no instrument with this conId is in a universe '
+                 f'({bar_size})')
+    else:
+        instrument = {'conId': None, 'symbol': symbol, 'exchange': None, 'currency': None}
+        title = f'Data: {symbol} ({bar_size})'
+
+    other_listings = [_listing_fields(d) for d in others]
+    if other_listings:
+        named_others = ', '.join(
+            f"{o['conId']} ({o['exchange'] or '?'}/{o['currency'] or '?'})" for o in other_listings)
+        notes.append(
+            f"{symbol!r} is stored for {len(other_listings) + 1} instruments. These are the bars "
+            f"of conId {instrument['conId']} ({instrument['exchange'] or '?'}/"
+            f"{instrument['currency'] or '?'}), the first stored; also stored: {named_others}. "
+            f"Read another by its conId (`mmr data query <conId>`) or as TICKER.EXCHANGE.")
+    if symbol.isnumeric() and out.empty:
+        notes.append(
+            f'no bars are stored under conId {storage_key}: a number is read as a conId by this '
+            f'command. A ticker made of digits is looked up with '
+            f'`mmr resolve <ticker> --exchange <venue>`; query the conId that names.')
+
     if _json_mode:
         records = json.loads(out.to_json(orient='records')) if not out.empty else []
         print(_json_dumps({'data': records, 'title': title,
-                           'placeholders_dropped': dropped}))
+                           'placeholders_dropped': dropped,
+                           'instrument': instrument,
+                           'other_listings': other_listings,
+                           'notes': notes}))
         return
     print_df(out, title=title)
+    if out.empty:
+        # An empty frame is printed without its title: say what was asked for.
+        console.print(f'[dim]{title}[/dim]')
+    for note in notes:
+        console.print(f'[yellow]Note: {note}[/yellow]')
     if dropped:
         console.print(f'[dim]{dropped} placeholder row(s) with no OHLC hidden '
                       f'(--include-placeholders to show)[/dim]')
