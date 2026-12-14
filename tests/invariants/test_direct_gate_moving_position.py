@@ -72,41 +72,6 @@ WHAT IS PINNED
          are gone.                                [fails today: BUG-02, BUG-03]
       E. The gate's fail-closed branches: an order it cannot classify, an
          amount it cannot convert, an amount it cannot size.
-      F. WHAT THE REQUEST SAYS OF ITSELF. A to E send the order and nothing
-         with it, but for the label A is stated under once more. A request
-         says more than that: `mmr buy` / `sell` name their intent in EVERY
-         request, carry the operator's approver key whenever one is
-         configured, and may ask for the overnight session; `mmr
-         close-all-positions` still sends the flag that once got an order
-         past the gates. No request here carried an amount together with any
-         of it, and the gate keeping its authority to open for a crossing
-         order it had sized from an amount passed every test when it did so
-         only for a request that named its intent - every request the SDK
-         sends - or only for one that carried that flag (verification of the
-         follow-up). So, with the requirement on:
-           * the named amounts of A once more, for a request that says each
-             of these things, alone and together: one that crosses the
-             position sends exactly the shares that close and says what it
-             refused; one that only closes goes out whole - nothing a request
-             says of itself is a reason to refuse a close; and one that only
-             opens, by name as well, sends nothing.
-           * for a position that moves and a request sized either way that
-             says any of it at once, under any label: what the gate saw
-             opening shares in opens nothing against the position the server
-             acts on, and what reduces by both readings is placed.
-      G. THE QUOTE THAT MOVES, WHATEVER THE ORDER. A states it for an amount
-         in general and names two MARKET orders. The gate handing the server
-         the amount unsized when the order carries a LIMIT passed both: held
-         150, `mmr sell AUDIT --amount 1015 --limit 7.5`, the bid 8 -> 4
-         after the gate's look, sold 203 (same verification). So: the case
-         by name at a limit - through the market and resting -, in both
-         instruments, long and short; the named cases, market and limit,
-         once more for a request that says each thing of F (handed on
-         unsized only for a request that names its intent is the same
-         defect for every request the SDK sends); and for any amount,
-         order, position and request, whatever the quote does after the
-         gate has looked - cheaper or dearer -: no share opens exposure, and
-         what closes the position at BOTH quotes is placed.
 
     C and D are marked as expected failures naming their defect, with the
     counterexamples pinned by name beside them; ``strict`` makes each marker
@@ -166,6 +131,47 @@ SINCE 2026-12-11 (fix unit U01 of the remediation plan)
          crossing order; an order that is not split goes the same way).
          Latent for the same reason: nothing suspends between the two reads
          today.
+
+TWO MORE, PINNED AS A TO E ARE (they follow H in the code)
+    Both hold. They were written as sections F and G of this file where it
+    had no F and G yet, and the commits that added them call them so; here
+    those two letters were taken, so they are I and J.
+
+      I. WHAT THE REQUEST SAYS OF ITSELF. A to E send the order and nothing
+         with it, but for the label A is stated under once more. A request
+         says more than that: `mmr buy` / `sell` name their intent in EVERY
+         request, carry the operator's approver key whenever one is
+         configured, and may ask for the overnight session; `mmr
+         close-all-positions` still sends the flag that once got an order
+         past the gates. No request here carried an amount together with any
+         of it, and the gate keeping its authority to open for a crossing
+         order it had sized from an amount passed every test when it did so
+         only for a request that named its intent - every request the SDK
+         sends - or only for one that carried that flag (verification of the
+         follow-up). So, with the requirement on:
+           * the named amounts of A once more, for a request that says each
+             of these things, alone and together: one that crosses the
+             position sends exactly the shares that close and says what it
+             refused; one that only closes goes out whole - nothing a request
+             says of itself is a reason to refuse a close; and one that only
+             opens, by name as well, sends nothing.
+           * for a position that moves and a request sized either way that
+             says any of it at once, under any label: what the gate saw
+             opening shares in opens nothing against the position the server
+             acts on, and what reduces by both readings is placed.
+      J. THE QUOTE THAT MOVES, WHATEVER THE ORDER. A states it for an amount
+         in general and names two MARKET orders. The gate handing the server
+         the amount unsized when the order carries a LIMIT passed both: held
+         150, `mmr sell AUDIT --amount 1015 --limit 7.5`, the bid 8 -> 4
+         after the gate's look, sold 203 (same verification). So: the case
+         by name at a limit - through the market and resting -, in both
+         instruments, long and short; the named cases, market and limit,
+         once more for a request that says each thing of I (handed on
+         unsized only for a request that names its intent is the same
+         defect for every request the SDK sends); and for any amount,
+         order, position and request, whatever the quote does after the
+         gate has looked - cheaper or dearer -: no share opens exposure, and
+         what closes the position at BOTH quotes is placed.
 """
 import math
 from types import SimpleNamespace
@@ -982,7 +988,7 @@ def test_three_looks_no_share_opens_exposure_against_the_position_at_the_last_lo
         f'{sent - can_reduce} of them NEW exposure with no approved proposal')
 
 
-# --------------------------------------------------------------------------- F. what the request says of itself
+# --------------------------------------------------------------------------- I. what the request says of itself
 #
 # Everything the direct RPC takes besides the order: `algo_name` (the label above),
 # `client_intent_id`, `skip_risk_gate`, `approver_key`, `allow_overnight`. Not sent, because
@@ -1147,7 +1153,7 @@ def test_position_moving_whatever_the_request_says_of_itself_what_the_gate_saw_o
         f'{said} owed a reduction of {owed} and {sent} was placed - a close was blocked')
 
 
-# --------------------------------------------------------------------------- G. the quote that moves, any order
+# --------------------------------------------------------------------------- J. the quote that moves, any order
 
 def _buys(contract, action, amount, price):
     """``_wanted`` for an amount at a quote other than this world's: the whole shares or contracts
