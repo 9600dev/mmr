@@ -76,7 +76,8 @@ gateway exists.
 
 6. **Reconcile.** After the fills, `reconcile --sleeve <name>` journals every IB
    execution of the sleeve's EXECUTED proposals into `sleeve_fills` (D13), once
-   each; `--dry-run` previews it. Until it runs the sleeve reads as flat — and a
+   each; `--dry-run` previews it. The submitted reduction of a FAILED proposal
+   counts as well (see "How the sleeve is accounted"). Until it runs the sleeve reads as flat — and a
    flat sleeve is bought again. So live `plan` and `propose` first ask whether
    `reconcile` would add a row now, or can it still (`fills.check_journal_current`, read-only):
 
@@ -140,8 +141,35 @@ Orders still working at the broker are reported, and until they have finished
 live `plan` and `propose` refuse (`ORDERS_WORKING`): reconcile again once they
 finish.
 
-Holdings are the journal's per-ticker sums **clamped to IB**: `min(journal, IB
-position)`, never more. A name a COMPLETE position read does not list is flat (and warned about); a
+**A FAILED proposal's submitted reduction is journaled too** (BUG-37, decision
+44; on the trunk after the tree `docs/REMEDIATION_2026-12.md` describes). An
+approved order that crosses the account's position goes out as a reduction and
+an opening remainder; when the remainder is refused the proposal ends FAILED
+with the reduction placed. Read as "not EXECUTED", the shares it sold stayed
+in the journal (25 journaled, SELL 25 approved with 15 held: 15 sold, journal
+still 25). A FAILED proposal whose `submission_outcome` says a reduction was
+`SUBMITTED`, with order ids and a quantity, is matched like an EXECUTED one for
+those orders, against the reduction's quantity; `plan` / `propose` refuse while
+it is unjournaled, working or unsettled, as for any order. A FAILED proposal
+with order ids and no such block is ignored, and so is the block on any other
+status: a crossing order whose opening half ended UNKNOWN leaves the proposal
+APPROVED, and its reduction is not journaled by this rule.
+
+Holdings are the journal's per-ticker sums, **counted in today's shares and
+clamped to IB**: `min(journal, IB position)`, never more. The journal holds
+executions as they were executed and IB's position is in today's shares, so
+each row is multiplied by the recorded splits of its ticker (`corporate_splits`
+in the history database, kept by `scripts/fetch_splits.py`) executed strictly
+after its trade date and on or before the plan's date (BUG-19, decision 44;
+on the trunk after the tree the remediation record describes). 25 bought, a
+2-for-1 split, IB 50: the sleeve holds 50 and buys nothing, where it counted 25
+and bought 25 more. The count is exact (45 shares after a 7-for-5 split are
+63), one `WARN:` line names each ticker a split changed (`AAPL: 25 journaled
+shares count as 50 after the 2-for-1 split of 2026-09-15`), and the journal is
+not rewritten. IB at a multiple of the journal with NO split recorded is still
+outside shares. A split history that cannot be read, a recorded split that
+cannot be applied and one executed within a session of the plan's date refuse
+the plan (`SPLITS_UNREADABLE`, `SPLIT_UNAPPLIED`, `SPLIT_AT_HAND` below). A name a COMPLETE position read does not list is flat (and warned about); a
 read trader_service does not report complete, or a stock position reported
 without a finite size, is refused (`IB_UNREADABLE`);
 IB positions the journal does not know are outside the sleeve, never touched.
@@ -174,6 +202,9 @@ never guessed.
 | `WRONG_SLEEVE` | `plan` / `propose --sleeve <name>`: the newest `<as_of>.json` under `<name>`'s directory names another sleeve (nothing is read or created). `status <name>`: the latest file, or `--targets-file`, names another sleeve |
 | `UNPRICEABLE` | any target or held name has no usable price (a price is a finite number above zero and below 1e300: ib_async's unset sentinel, 1.797e308, or a midpoint computed with it, is not one) |
 | `IB_UNREADABLE` / `JOURNAL_UNREADABLE` | the IB book cannot be read, was not read completely (`positions_complete` of trader_service's execution snapshot is not true) or carries a stock position whose size is not a finite number; or the journal cannot be read. For `plan` / `propose` of a sleeve with EXECUTED proposals the journal check reads the book first, and the code shown is `JOURNAL_UNCONFIRMED` with `(IB_UNREADABLE: ...)` inside its message |
+| `SPLITS_UNREADABLE` | `plan` / `propose` / `status` of a sleeve whose journal has rows: the split history cannot be read (`history_duckdb_path` not configured, no history database, no `corporate_splits` table, a failed query). A read that failed is not "no splits" |
+| `SPLIT_UNAPPLIED` | a recorded split of a journaled ticker cannot be applied: no usable `split_to` / `split_from`, no execution date, or a ratio (or a fill's product of ratios) outside 1e-6 .. 1e6. Correct the record in `corporate_splits` and plan again |
+| `SPLIT_AT_HAND` | a recorded split of a journaled ticker was or will be executed within one session of the plan's date (a calendar that cannot answer refuses too): nothing establishes when IB's position and quote change basis. Plan again from the second session after the split's date |
 | `GROSS_EXPOSURE_EXCEEDS_CAPITAL` | post-execution gross exposure > `capital_usd` |
 | `DUPLICATE_BATCH` | PENDING/APPROVED proposals already exist for this `sleeve/as_of` |
 | `SLEEVE_BUSY` | PENDING/APPROVED proposals exist in the sleeve from an earlier batch |

@@ -796,6 +796,18 @@ arrives after the competing session is genuinely gone (~5+ min).
   entry cost. H is the quantity attributed to the holding. Check `mmr orders`;
   a percentage that can be priced makes the next management pass re-size the
   stop; `mmr close` exits the holding. Said once per state per service start.
+- `auto-executor: CLOSE <id> for <strategy> conId <n> is WAITING and has NOT
+  been sent: …` — a strategy's exit that is not going out (on the trunk after
+  the tree `docs/REMEDIATION_2026-12.md` describes; unit C40 there). One
+  WARNING per close and cause; the sentence says what the close waits for,
+  whether the holding still has a stop, and the commands (`mmr strategies
+  intents`, `mmr strategies resolve-intent <id> --reason "..." --attest`). An
+  incomplete position or order read is said only after it has lasted 60 s. At
+  ERROR the cause is `the trader REFUSED to cancel the holding's protective
+  stop <N> (<context>): <reason>`, said again every 300 s with `(still)`: look
+  at `mmr orders` for stop N - if it no longer works, the holding has neither
+  a stop nor an exit until it is resolved by hand (`mmr close`). The PENDING
+  answer of `mmr --json close` carries the same sentence in `waits_for`.
 - `auto-executor: OPEN failed` / `open_failed` — a signal that should have
   traded didn't; check the proposal trail (`mmr proposals --all`).
 - `auto-executor: <strategy> conId <n> intent <id>: <field>=<value> … the
