@@ -145,6 +145,12 @@ def _cell(value):
     return console.render_str(str(value), markup=False, highlight=False)
 
 
+def _helper_cell(value):
+    """A cell of ``print_df`` / ``print_dict`` / ``print_list``: ``str(value)``
+    drawn as text, unless the caller marked it as markup (``_Markup``)."""
+    return value if isinstance(value, _Markup) else _cell(str(value))
+
+
 def print_df(df, title=None):
     """Render a pandas DataFrame as a rich table (or JSON if _json_mode)."""
     if _json_mode:
@@ -194,7 +200,7 @@ def print_df(df, title=None):
                 else:
                     cells.append(f'{val:,.2f}')
             else:
-                cells.append(str(val))
+                cells.append(_helper_cell(val))
         table.add_row(*cells)
 
     # Use pager for tall output (more rows than terminal height)
@@ -221,7 +227,7 @@ def print_dict(d, title=None):
     table.add_column("Key", style="bold")
     table.add_column("Value")
     for k, v in d.items():
-        table.add_row(str(k), str(v))
+        table.add_row(_helper_cell(k), _helper_cell(v))
     console.print(table)
 
 
@@ -312,7 +318,7 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
         lines.append(f'    cId: {con_id}', style='dim')
 
         border_color = 'green' if unrealized >= 0 else 'red'
-        panel = Panel(lines, title=f'[bold]{symbol}[/bold]', border_style=border_color, width=40)
+        panel = Panel(lines, title=f'[bold]{escape(str(symbol))}[/bold]', border_style=border_color, width=40)
         panels.append(panel)
 
     # Summary header (shown above cards so it's always visible)
@@ -370,7 +376,7 @@ def print_list(items, title=None):
     table = Table(title=title)
     table.add_column("Value")
     for item in items:
-        table.add_row(str(item))
+        table.add_row(_helper_cell(item))
     console.print(table)
 
 
@@ -388,7 +394,7 @@ def _status_pnl_display(pnl: dict) -> dict:
             return '[dim]-[/dim]'
         color = 'green' if val >= 0 else 'red'
         sign = '+' if val >= 0 else '-'
-        suffix = f' {currency}' if currency else ''
+        suffix = f' {escape(str(currency))}' if currency else ''
         return f'[{color}]{sign}${abs(val):,.2f}[/{color}]{suffix}'
 
     by_currency = pnl.get('by_currency') or {}
@@ -396,11 +402,11 @@ def _status_pnl_display(pnl: dict) -> dict:
     for label, key in (('DailyPnL', 'daily'), ('UnrealizedPnL', 'unrealized'),
                        ('RealizedPnL', 'realized'), ('TotalPnL', 'total')):
         if pnl.get('mixed_currencies') and by_currency:
-            rows[label] = '  '.join(_amount((by_currency[ccy] or {}).get(key), ccy)
-                                    for ccy in sorted(by_currency))
+            rows[label] = _Markup('  '.join(_amount((by_currency[ccy] or {}).get(key), ccy)
+                                            for ccy in sorted(by_currency)))
         else:
             currency = pnl.get('currency')
-            rows[label] = _amount(pnl.get(key), currency if isinstance(currency, str) else '')
+            rows[label] = _Markup(_amount(pnl.get(key), currency if isinstance(currency, str) else ''))
     return rows
 
 
@@ -419,7 +425,7 @@ def print_json_result(data, title=None):
         else:
             print_list(data, title)
     else:
-        console.print(str(data))
+        console.print(str(data), markup=False)
 
 
 def _print_words(message, style: str) -> None:
@@ -2558,7 +2564,7 @@ def _print_role_refusal(refusal: str, json_mode: bool) -> None:
         }))
     else:
         console.print(
-            f'[bold red]Refused by role policy[/bold red]\n[dim]{refusal}[/dim]')
+            f'[bold red]Refused by role policy[/bold red]\n[dim]{escape(str(refusal))}[/dim]')
 
 
 # ------------------------------------------------------------------
@@ -2672,7 +2678,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             else:
                 console.print(
                     f'[bold red]IB Gateway is not connected to IBKR servers[/bold red]\n'
-                    f'[dim]{upstream_err}[/dim]\n\n'
+                    f'[dim]{escape(str(upstream_err))}[/dim]\n\n'
                     f'Check IB Gateway via VNC: [cyan]vnc://localhost:5901[/cyan]\n'
                     f'Restart IB Gateway:       [cyan]docker compose restart ib-gateway[/cyan]'
                 )
@@ -2807,7 +2813,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     parent_str = ''
                     parent_id = _safe_int(row.get('parentId'))
                     if parent_id:
-                        parent_str = f'  [dim]parent order #{parent_id}[/dim]'
+                        parent_str = f'  [dim]parent order #{escape(str(parent_id))}[/dim]'
 
                     # Fill info
                     fill_str = ''
@@ -2817,13 +2823,13 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                         fill_str = f'  [dim]filled {filled:.0f}/{qty:.0f}' + (f' @ ${avg:.2f}' if avg else '') + '[/dim]'
 
                     # Company name line
-                    name_str = f'  [dim]{name}[/dim]' if name else ''
+                    name_str = f'  [dim]{escape(str(name))}[/dim]' if name else ''
 
                     console.print(
-                        f'  [bold]#{oid}[/bold] [{action_color}]{action}[/{action_color}] '
-                        f'[bold]{sym}[/bold] x{qty:.0f} {otype} ({price_str}) '
-                        f'[{status_style}]{status}[/{status_style}] '
-                        f'[dim]{row.get("tif", "")}[/dim]'
+                        f'  [bold]#{escape(str(oid))}[/bold] [{action_color}]{escape(str(action))}[/{action_color}] '
+                        f'[bold]{escape(str(sym))}[/bold] x{qty:.0f} {escape(str(otype))} ({price_str}) '
+                        f'[{status_style}]{escape(str(status))}[/{status_style}] '
+                        f'[dim]{escape(str(row.get("tif", "")))}[/dim]'
                         f'{value_str}{market_str}{parent_str}{fill_str}{name_str}'
                     )
 
@@ -2858,12 +2864,12 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     print(_json_dumps({'success': False, 'data': [],
                                       'message': f'Could not resolve: {args.symbol}'}))
                 else:
-                    console.print(f'[yellow]Could not resolve: {args.symbol}[/yellow]')
+                    console.print(f'[yellow]Could not resolve: {escape(str(args.symbol))}[/yellow]')
                     if not args.exchange and not args.currency:
                         console.print(
                             '[dim]IB has no listing for this symbol across any exchange. '
                             'If you know the specific listing, try '
-                            f'`mmr resolve {args.symbol} --exchange X --currency Y`.[/dim]'
+                            f'`mmr resolve {escape(str(args.symbol))} --exchange X --currency Y`.[/dim]'
                         )
             elif len(defs) == 1:
                 # Unambiguous — emit as single row so downstream JSON consumers
@@ -2901,8 +2907,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     hints = sorted({(d.primaryExchange or d.exchange, d.currency) for d in defs})
                     hint_lines = ', '.join(f'--exchange {e} --currency {c}' for e, c in hints if e and c)
                     console.print(
-                        f'[dim]{args.symbol} is listed on multiple exchanges. '
-                        f'Pick one: {hint_lines}[/dim]'
+                        f'[dim]{escape(str(args.symbol))} is listed on multiple exchanges. '
+                        f'Pick one: {escape(str(hint_lines))}[/dim]'
                     )
 
         elif cmd == 'buy':
@@ -2986,7 +2992,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             if _json_mode:
                 print_dict({'account': acct_id, 'cash': cash, 'cash_error': cash_error}, title='Account')
             else:
-                console.print(f'Account: [bold]{acct_id}[/bold]')
+                console.print(f'Account: [bold]{escape(str(acct_id))}[/bold]')
                 currencies = (cash or {}).get('currencies') or {}
                 if currencies:
                     base_cur = cash.get('base_currency') or ''
@@ -2999,7 +3005,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                         fx = row.get('exchange_rate')
                         bv = row.get('base_value')
                         tbl.add_row(
-                            cur,
+                            _cell(cur),
                             f"{row['cash']:,.2f}",
                             f"{fx:.4f}" if fx is not None else '[dim]-[/dim]',
                             f"{bv:,.2f}" if bv is not None else '[dim]-[/dim]',
@@ -3013,7 +3019,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                         console.print('[dim]Account holds only its base currency; showing consolidated cash '
                                       '(IB reported no per-currency ledger rows).[/dim]')
                 elif cash_error:
-                    console.print(f'[yellow]Per-currency cash unavailable: {cash_error}[/yellow]')
+                    console.print(f'[yellow]Per-currency cash unavailable: {escape(str(cash_error))}[/yellow]')
                 else:
                     console.print('[dim]No per-currency cash rows reported for this account.[/dim]')
 
@@ -3081,21 +3087,21 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 console.print(
                     f'\n[bold red]IB has not answered a live request for '
                     f'{result.get("ib_silent_s") or 0:.0f}s[/bold red] '
-                    f'[dim]({result.get("ib_answering_error") or "no reply"})[/dim]\n'
+                    f'[dim]({escape(str(result.get("ib_answering_error") or "no reply"))})[/dim]\n'
                     f'The socket still reports connected: the link to the gateway may be dead. '
                     f'Run [cyan]mmr verify[/cyan].'
                 )
             if not _json_mode and result.get('ib_farms_down'):
                 console.print(
                     f'\n[bold yellow]IB data farms reported broken:[/bold yellow] '
-                    f'{", ".join(str(name) for name in result["ib_farms_down"])}\n'
+                    f'{escape(str(", ".join(str(name) for name in result["ib_farms_down"])))}\n'
                     f'[dim]One farm is routine. Every farm at once means the gateway has probably lost '
                     f'IBKR - IB\'s own 1100 can follow a minute later, or only when the network returns.[/dim]'
                 )
             if not _json_mode and not result.get('ib_upstream_connected', True):
                 console.print(
                     f'\n[bold red]IB Gateway is not connected to IBKR servers[/bold red]\n'
-                    f'[dim]{result.get("ib_upstream_error", "")}[/dim]\n'
+                    f'[dim]{escape(str(result.get("ib_upstream_error", "")))}[/dim]\n'
                     f'Check VNC: [cyan]vnc://localhost:5901[/cyan]  |  '
                     f'Restart: [cyan]docker compose restart ib-gateway[/cyan]'
                 )
@@ -3105,7 +3111,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             if not _json_mode and result.get('account_values_warning'):
                 console.print(
                     f'\n[bold yellow]Account values not available[/bold yellow]\n'
-                    f'[dim]{result.get("account_values_warning", "")}[/dim]'
+                    f'[dim]{escape(str(result.get("account_values_warning", "")))}[/dim]'
                 )
 
         elif cmd == 'diagnose':
@@ -3125,12 +3131,12 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 table.add_column('Time (UTC)', no_wrap=True)
                 table.add_column('Relative', no_wrap=True)
                 for r in rows:
-                    status_str = (f'[green]{r["status"]}[/green]'
+                    status_str = (f'[green]{escape(str(r["status"]))}[/green]'
                                   if r['status'] == 'OPEN'
-                                  else f'[red]{r["status"]}[/red]')
+                                  else f'[red]{escape(str(r["status"]))}[/red]')
                     table.add_row(
-                        r['exchange'], r['region'], status_str, _market_session_label(r.get('session', '')),
-                        r['next_event'], r['next_event_time'], r['relative'],
+                        _cell(r['exchange']), _cell(r['region']), status_str, _market_session_label(r.get('session', '')),
+                        _cell(r['next_event']), _cell(r['next_event_time']), _cell(r['relative']),
                     )
                 console.print(table)
                 if any(r.get('session') == 'overnight' for r in rows):
@@ -3243,7 +3249,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             _handle_data(args)
 
         else:
-            console.print(f'[yellow]Unknown command: {cmd}[/yellow]')
+            console.print(f'[yellow]Unknown command: {escape(str(cmd))}[/yellow]')
 
     except ConnectionError as e:
         print_status(f'Connection error: {e}', success=False)
@@ -3406,7 +3412,7 @@ def _print_trade_result(result, action: str, symbol: str):
         return
 
     if result.is_success():
-        console.print(f'[green]{action} {symbol}: success[/green]')
+        console.print(f'[green]{escape(str(action))} {escape(str(symbol))}: success[/green]')
         if result.obj:
             print_dict({
                 'orderId': getattr(result.obj, 'orderId', getattr(getattr(result.obj, 'order', None), 'orderId', '')),
@@ -3421,13 +3427,13 @@ def _print_trade_result(result, action: str, symbol: str):
         for line in notes:
             _print_words(f'  note: {line}', 'yellow')
     else:
-        console.print(f'[red]{action} {symbol}: failed[/red]')
+        console.print(f'[red]{escape(str(action))} {escape(str(symbol))}: failed[/red]')
         if result.error:
             _print_words(f'  {result.error}', 'red')
         if result.exception:
             _print_words(f'  {result.exception}', 'red')
         if outcome is not None:
-            console.print(f'[yellow]  reduction order(s) working: {reduction_ids}[/yellow]')
+            console.print(f'[yellow]  reduction order(s) working: {escape(str(reduction_ids))}[/yellow]')
             for line in replaced:
                 _print_words(f'  replaced: {line}', 'yellow')
 
@@ -3587,7 +3593,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
                     console.print('[yellow]--enrich-news: no articles successfully scraped — proposal saved without news[/yellow]')
         except Exception as ex:
             if not _json_mode:
-                console.print(f'[yellow]--enrich-news skipped ({type(ex).__name__}: {ex}) — is the news service running? `cd ~/dev/scraper && ./docker.sh -g`. Proposal will be saved without news enrichment.[/yellow]')
+                console.print(f'[yellow]--enrich-news skipped ({escape(str(type(ex).__name__))}: {escape(str(ex))}) — is the news service running? `cd ~/dev/scraper && ./docker.sh -g`. Proposal will be saved without news enrichment.[/yellow]')
 
     proposal_id, leverage_info, snapshot_info = mmr.propose(
         symbol=args.symbol,
@@ -3678,7 +3684,7 @@ def _outcome_markup(outcome: Optional[str]) -> str:
                'cancelled_unfilled': 'red', 'rejected': 'red', 'unknown': 'dim'}
     o = outcome or 'unknown'
     c = colours.get(o, 'white')
-    return f'[{c}]{o}[/{c}]'
+    return f'[{c}]{escape(str(o))}[/{c}]'
 
 
 def _handle_proposals(mmr: MMR, args: argparse.Namespace):
@@ -3810,7 +3816,7 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
     title = 'Proposals'
     if status_filter:
         title += f' ({status_filter})'
-    console.print(f'[bold]{title}[/bold]\n')
+    console.print(f'[bold]{escape(str(title))}[/bold]\n')
 
     outcomes = mmr._proposal_fill_outcomes(props)
     for p in props:
@@ -4016,13 +4022,13 @@ def _handle_group(mmr: MMR, args: argparse.Namespace):
             from dataclasses import asdict
             print_dict(asdict(group), title=f'Group: {args.name}')
             return
-        console.print(f'[bold]Group: {group.name}[/bold]')
+        console.print(f'[bold]Group: {escape(str(group.name))}[/bold]')
         if group.description:
-            console.print(f'  Description: {group.description}')
+            console.print(f'  Description: {escape(str(group.description))}')
         if group.max_allocation_pct > 0:
             console.print(f'  Budget: {group.max_allocation_pct:.0%}')
         if group.members:
-            console.print(f'  Members ({len(group.members)}): {", ".join(group.members)}')
+            console.print(f'  Members ({len(group.members)}): {escape(str(", ".join(group.members)))}')
         else:
             console.print('  [dim]No members[/dim]')
 
@@ -4067,8 +4073,8 @@ def _handle_group(mmr: MMR, args: argparse.Namespace):
         for g in groups:
             budget_label = f' (budget {g.max_allocation_pct:.0%})' if g.max_allocation_pct > 0 else ''
             console.print(
-                f'  [bold]{g.name}[/bold]{budget_label}  '
-                f'{len(g.members)} members: {", ".join(g.members) if g.members else "-"}'
+                f'  [bold]{escape(str(g.name))}[/bold]{budget_label}  '
+                f'{len(g.members)} members: {escape(str(", ".join(g.members) if g.members else "-"))}'
             )
 
 
@@ -4084,10 +4090,10 @@ def _handle_reconcile(mmr: MMR, args: argparse.Namespace):
         return
 
     console.print('[bold]Broker Reconciliation[/bold] (report-only)\n')
-    console.print(f'  checked {report.get("checked_proposals", 0)} proposals, '
-                  f'{report.get("checked_positions", 0)} positions · IB: '
-                  f'{report.get("ib_open_orders", 0)} open orders, '
-                  f'{report.get("ib_executions", 0)} executions\n')
+    console.print(f'  checked {escape(str(report.get("checked_proposals", 0)))} proposals, '
+                  f'{escape(str(report.get("checked_positions", 0)))} positions · IB: '
+                  f'{escape(str(report.get("ib_open_orders", 0)))} open orders, '
+                  f'{escape(str(report.get("ib_executions", 0)))} executions\n')
     findings = report.get('findings', [])
     if not findings:
         console.print('[green]  No divergence — internal state matches the broker.[/green]')
@@ -4096,8 +4102,8 @@ def _handle_reconcile(mmr: MMR, args: argparse.Namespace):
         color = 'red' if f.get('severity') == 'critical' else 'yellow'
         pid = f.get('proposal_id')
         tag = f'#{pid} ' if pid else ''
-        console.print(f'  [{color}]{f.get("severity", "").upper()}[/{color}] '
-                      f'{tag}{f.get("symbol", "")}: {f.get("detail", "")}')
+        console.print(f'  [{color}]{escape(str(f.get("severity", "").upper()))}[/{color}] '
+                      f'{escape(str(tag))}{escape(str(f.get("symbol", "")))}: {escape(str(f.get("detail", "")))}')
 
 
 def _flatten_for_table(rows: list) -> list:
@@ -4246,7 +4252,7 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
     console.print('[bold]Portfolio Risk Report[/bold]\n')
 
     # Summary
-    console.print(f'  {report.get("summary", "")}')
+    console.print(f'  {escape(str(report.get("summary", "")))}')
     console.print()
 
     # Top positions
@@ -4254,7 +4260,7 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
     if top:
         console.print('[bold]Top Positions:[/bold]')
         for p in top[:5]:
-            console.print(f'  {p["symbol"]:8s}  {p["pct"]:.1%}  ${p["value"]:,.0f}')
+            console.print(f'  {escape(str(p["symbol"])):8s}  {p["pct"]:.1%}  ${p["value"]:,.0f}')
         console.print()
 
     # Concentration
@@ -4272,7 +4278,7 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
             over = ' [red]OVER BUDGET[/red]' if g['over_budget'] else ''
             budget = f' / {g["budget_pct"]:.0%} budget' if g['budget_pct'] > 0 else ''
             console.print(
-                f'  {g["name"]:15s}  {g["pct"]:.1%}  ${g["value"]:,.0f}{budget}{over}'
+                f'  {escape(str(g["name"])):15s}  {g["pct"]:.1%}  ${g["value"]:,.0f}{budget}{over}'
             )
         console.print()
 
@@ -4282,7 +4288,7 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
         console.print('[bold]Correlated Clusters:[/bold]')
         for c in clusters:
             console.print(
-                f'  {", ".join(c["symbols"])}  '
+                f'  {escape(str(", ".join(c["symbols"])))}  '
                 f'avg corr={c["avg_corr"]:.2f}  weight={c["combined_weight_pct"]:.1%}'
             )
         console.print()
@@ -4293,7 +4299,7 @@ def _handle_portfolio_risk(mmr: MMR, args: argparse.Namespace):
         console.print('[bold]Warnings:[/bold]')
         for w in warnings:
             color = 'red' if w['level'] == 'critical' else 'yellow'
-            console.print(f'  [{color}]{w["level"].upper()}: {w["message"]}[/{color}]')
+            console.print(f'  [{color}]{escape(str(w["level"].upper()))}: {escape(str(w["message"]))}[/{color}]')
 
 
 _interactive = False   # set by repl(): row numbers / prompts are only meaningful there
@@ -4442,7 +4448,7 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
     # (close_order clamps; this says so).
     if requested is not None and abs(requested) > abs(pos_size):
         console.print(
-            f'[yellow]{symbol}: requested {abs(requested)} exceeds position '
+            f'[yellow]{escape(str(symbol))}: requested {abs(requested)} exceeds position '
             f'{abs(pos_size)}; clamping to {abs(pos_size)} to avoid flipping the '
             f'position.[/yellow]')
 
@@ -4482,15 +4488,15 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
             print(_json_dumps(data))
         else:
             if not only_strategies:
-                console.print(f'[green]Close {symbol} {close_qty:g}: submitted — order '
-                              f'{info["order_id"]}, {info["broker_status"]}[/green]')
+                console.print(f'[green]Close {escape(str(symbol))} {close_qty:g}: submitted — order '
+                              f'{escape(str(info["order_id"]))}, {escape(str(info["broker_status"]))}[/green]')
             for report, line in zip(by_strategy, strategy_lines):
                 color = 'green' if report.get('status') in ('SUBMITTED', 'CLOSED') else 'yellow'
-                console.print(f'[{color}]Close {symbol}: {line}[/{color}]')
+                console.print(f'[{color}]Close {escape(str(symbol))}: {escape(str(line))}[/{color}]')
             for line in info['replaced']:
-                console.print(f'[yellow]  ! {line}[/yellow]')
+                console.print(f'[yellow]  ! {escape(str(line))}[/yellow]')
             for line in close_notes:
-                console.print(f'[yellow]  note: {line}[/yellow]')
+                console.print(f'[yellow]  note: {escape(str(line))}[/yellow]')
     else:
         print_status(f'Close {symbol}: failed — {result.error}', success=False)
 
@@ -4545,7 +4551,7 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
             _print_words(f'  {row["symbol"]}: size unreadable ({pos}) - this command will not close it', 'yellow')
             continue
         direction = 'LONG' if pos > 0 else 'SHORT'
-        console.print(f'  {row["symbol"]}: {_size_in_full(pos)} shares ({direction})')
+        console.print(f'  {escape(str(row["symbol"]))}: {_size_in_full(pos)} shares ({direction})')
 
     if dry_run:
         console.print('[dim]--dry-run: nothing placed[/dim]')
@@ -4591,7 +4597,7 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
                 symbol, con_id=con_id, skip_risk_gate=True, _pos_size=pos_size
             )
             if result.is_success():
-                console.print(f'[green]Close {symbol}: submitted[/green]')
+                console.print(f'[green]Close {escape(str(symbol))}: submitted[/green]')
                 # A close only reduces: when the server found less held than
                 # this row said, it placed that much and did not send the
                 # rest. The SDK says so; so does this line.
@@ -4632,7 +4638,7 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
         if _json_mode:
             print(_json_dumps({'success': False, 'message': msg}))
         else:
-            console.print(f'[red]{msg}[/red]')
+            console.print(f'[red]{escape(str(msg))}[/red]')
         return
     value, order_type = active[0]
 
@@ -4662,14 +4668,14 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
         if _json_mode:
             print(_json_dumps({'success': False, 'message': msg}))
         else:
-            console.print(f'[yellow]{msg}[/yellow]')
+            console.print(f'[yellow]{escape(str(msg))}[/yellow]')
         return
     if pos_size and args.quantity and abs(args.quantity) > abs(pos_size):
         msg = f'{symbol}: requested {abs(args.quantity):g} exceeds position size {abs(pos_size):g}'
         if _json_mode:
             print(_json_dumps({'success': False, 'message': msg}))
         else:
-            console.print(f'[yellow]{msg}[/yellow]')
+            console.print(f'[yellow]{escape(str(msg))}[/yellow]')
         return
 
     # A stop (or take-profit) on the wrong side of the market is not protection:
@@ -4686,7 +4692,7 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
             if _json_mode:
                 print(_json_dumps({'success': False, 'message': msg}))
             else:
-                console.print(f'[red]{msg}[/red]')
+                console.print(f'[red]{escape(str(msg))}[/red]')
             _set_exit_code(1)
             return
 
@@ -4715,12 +4721,12 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
                           'message': (f'{args.action} {order_type} ({desc}) for {qty:g} {symbol}'
                                       if ok else getattr(result, 'error', 'failed'))}))
     elif ok:
-        console.print(f'[green]Protective {args.action} {order_type} placed: {desc} '
-                      f'for {qty:g} {symbol} ({args.tif}) — order {order_id}, {broker_status}[/green]')
+        console.print(f'[green]Protective {escape(str(args.action))} {escape(str(order_type))} placed: {escape(str(desc))} '
+                      f'for {qty:g} {escape(str(symbol))} ({escape(str(args.tif))}) — order {escape(str(order_id))}, {escape(str(broker_status))}[/green]')
         for line in replaced:
-            console.print(f'[yellow]  ! {line}[/yellow]')
+            console.print(f'[yellow]  ! {escape(str(line))}[/yellow]')
     else:
-        console.print(f'[red]Failed to place protective order: {getattr(result, "error", "unknown")}[/red]')
+        console.print(f'[red]Failed to place protective order: {escape(str(getattr(result, "error", "unknown")))}[/red]')
     if not ok:
         _set_exit_code(1)
 
@@ -4778,11 +4784,11 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
         delta_str = f'{adj["delta_qty"]:+.0f}'
         action_style = 'green' if adj['action'] == 'BUY' else 'red'
         table.add_row(
-            adj['symbol'],
+            _cell(adj['symbol']),
             str(int(adj['current_qty'])),
             str(int(adj['target_qty'])),
             delta_str,
-            f'[{action_style}]{adj["action"]}[/{action_style}]',
+            f'[{action_style}]{escape(str(adj["action"]))}[/{action_style}]',
             f'${adj["current_value"]:,.0f}',
             f'${adj["target_value"]:,.0f}',
         )
@@ -4805,8 +4811,8 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
                 else:
                     price_str = ''
                 console.print(
-                    f'  {adj["symbol"]}: {o["orderType"]} {o["action"]} {old_qty} {price_str}'
-                    f' → {o["orderType"]} {o["action"]} {new_qty} {price_str}'
+                    f'  {escape(str(adj["symbol"]))}: {escape(str(o["orderType"]))} {escape(str(o["action"]))} {old_qty} {escape(str(price_str))}'
+                    f' → {escape(str(o["orderType"]))} {escape(str(o["action"]))} {new_qty} {escape(str(price_str))}'
                 )
 
     if dry_run:
@@ -4824,11 +4830,11 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
     results = mmr.execute_resize_plan(plan)
 
     for msg in results['successes']:
-        console.print(f'[green]{msg}[/green]')
+        console.print(f'[green]{escape(str(msg))}[/green]')
     for msg in results['failures']:
-        console.print(f'[red]{msg}[/red]')
+        console.print(f'[red]{escape(str(msg))}[/red]')
     for msg in results['warnings']:
-        console.print(f'[yellow]{msg}[/yellow]')
+        console.print(f'[yellow]{escape(str(msg))}[/yellow]')
 
     total_ok = len(results['successes'])
     total_fail = len(results['failures'])
@@ -4953,7 +4959,7 @@ def _handle_logs(args: argparse.Namespace):
         entries = [e for e in entries if e['timestamp'].startswith(today_str)]
 
     if not entries:
-        console.print(f'[dim]No log entries at level {args.level} or above[/dim]')
+        console.print(f'[dim]No log entries at level {escape(str(args.level))} or above[/dim]')
         return
 
     # Sort chronologically, take last N
@@ -5151,21 +5157,21 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
     config_table = Table(title='Position Sizing Config', show_header=False)
     config_table.add_column('Key', style='bold')
     config_table.add_column('Value')
-    config_table.add_row('Risk Level', f'[bold]{cfg["risk_level"]}[/bold]')
+    config_table.add_row('Risk Level', f'[bold]{escape(str(cfg["risk_level"]))}[/bold]')
     if cfg.get('base_position_pct', 0) > 0 and cfg.get('effective_base_usd', 0) != cfg['base_position_usd']:
-        config_table.add_row('Base Position', f'{_money(cfg["effective_base_usd"])} ({cfg["base_position_pct"]:.1%} of net liq)')
+        config_table.add_row('Base Position', f'{escape(str(_money(cfg["effective_base_usd"])))} ({cfg["base_position_pct"]:.1%} of net liq)')
     else:
-        config_table.add_row('Base Position', f'{_money(cfg["base_position_usd"])} (fixed)')
+        config_table.add_row('Base Position', f'{escape(str(_money(cfg["base_position_usd"])))} (fixed)')
     _eff_loss = cfg.get('effective_daily_loss_limit_usd', cfg['daily_loss_limit_usd'])
     if _eff_loss != cfg['daily_loss_limit_usd']:
-        config_table.add_row('Daily Loss Limit', f'{_money(_eff_loss)} (risk gate; sizing config {_money(cfg["daily_loss_limit_usd"])})')
+        config_table.add_row('Daily Loss Limit', f'{escape(str(_money(_eff_loss)))} (risk gate; sizing config {escape(str(_money(cfg["daily_loss_limit_usd"])))})')
     else:
-        config_table.add_row('Daily Loss Limit', _money(cfg["daily_loss_limit_usd"]))
-    config_table.add_row('Min Position', _money(cfg["min_position_usd"]))
-    config_table.add_row('Max Position', _money(cfg["max_position_usd"]))
+        config_table.add_row('Daily Loss Limit', _cell(_money(cfg["daily_loss_limit_usd"])))
+    config_table.add_row('Min Position', _cell(_money(cfg["min_position_usd"])))
+    config_table.add_row('Max Position', _cell(_money(cfg["max_position_usd"])))
     config_table.add_row('Max Position %', f'{cfg["max_position_pct"]:.0%} of net liq')
     config_table.add_row('Max Exposure', f'{cfg["max_total_exposure_pct"]:.0%} of net liq')
-    config_table.add_row('Max Positions', str(cfg['max_positions']))
+    config_table.add_row('Max Positions', _cell(str(cfg['max_positions'])))
     config_table.add_row('Max ADV %', f'{cfg["max_adv_pct"]:.1%} of daily volume')
     config_table.add_row('Spread Penalty', f'above {cfg["spread_penalty_threshold"]:.2%} spread, up to {cfg["spread_penalty_factor"]:.0%} reduction')
     console.print(config_table)
@@ -5176,9 +5182,9 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
         port_table = Table(title='Portfolio State', show_header=False)
         port_table.add_column('Key', style='bold')
         port_table.add_column('Value')
-        port_table.add_row('Net Liquidation', _money(port["net_liquidation"]))
-        port_table.add_row('Position Value', _money(port["gross_position_value"]))
-        port_table.add_row('Available Funds', _money(port["available_funds"]))
+        port_table.add_row('Net Liquidation', _cell(_money(port["net_liquidation"])))
+        port_table.add_row('Position Value', _cell(_money(port["gross_position_value"])))
+        port_table.add_row('Available Funds', _cell(_money(port["available_funds"])))
         pnl_color = 'green' if port['daily_pnl'] >= 0 else 'red'
         pnl_sign = '+' if port['daily_pnl'] > 0 else ''
         # Not a base-currency figure: per-position PnL in each instrument's
@@ -5188,11 +5194,11 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
             pnl_unit = f' ({"+".join(port.get("daily_pnl_currencies") or [])} added, not converted)'
         else:
             pnl_unit = f' {pnl_ccy}' if pnl_ccy else ''
-        port_table.add_row('Daily P&L', f'[{pnl_color}]{pnl_sign}${port["daily_pnl"]:,.0f}[/{pnl_color}]{pnl_unit}')
+        port_table.add_row('Daily P&L', f'[{pnl_color}]{pnl_sign}${port["daily_pnl"]:,.0f}[/{pnl_color}]{escape(str(pnl_unit))}')
         port_table.add_row('Exposure', f'{port["exposure_pct"]:.0%}')
-        port_table.add_row('Positions', str(port['position_count']))
+        port_table.add_row('Positions', _cell(str(port['position_count'])))
         if port['pending_proposal_value'] > 0:
-            port_table.add_row('Pending Proposals', _money(port["pending_proposal_value"]))
+            port_table.add_row('Pending Proposals', _cell(_money(port["pending_proposal_value"])))
         console.print(port_table)
     else:
         console.print('[dim]No portfolio data (trader_service not connected)[/dim]')
@@ -5203,8 +5209,8 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
     cap_table.add_column('Key', style='bold')
     cap_table.add_column('Value')
     if port['net_liquidation'] > 0:
-        cap_table.add_row('Remaining Budget', _money(cap["remaining_usd"]))
-    cap_table.add_row('Remaining Positions', f'{cap["remaining_positions"]}')
+        cap_table.add_row('Remaining Budget', _cell(_money(cap["remaining_usd"])))
+    cap_table.add_row('Remaining Positions', f'{escape(str(cap["remaining_positions"]))}')
     console.print(cap_table)
 
     # Recommended sizes
@@ -5218,7 +5224,7 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
                         ('Low (0.2)', 'low_confidence')]:
         s = sizes[key]
         note = s['capped_by'] if s['capped_by'] else ''
-        size_table.add_row(label, _money(s["amount_usd"]), note)
+        size_table.add_row(_cell(label), _cell(_money(s["amount_usd"])), _cell(note))
     console.print(size_table)
     if not base_ccy:
         console.print('[dim]Amounts are in the account base currency, which was not read '
@@ -5228,7 +5234,7 @@ def _handle_session(mmr: MMR, args: argparse.Namespace):
     if summary['warnings']:
         console.print()
         for w in summary['warnings']:
-            console.print(f'[yellow]  Warning: {w}[/yellow]')
+            console.print(f'[yellow]  Warning: {escape(str(w))}[/yellow]')
 
 
 def _handle_strategies(mmr: MMR, args: argparse.Namespace):
@@ -5386,7 +5392,7 @@ def _handle_strategies_list(mmr: MMR):
             'DISABLED': '[dim]disabled[/dim]',
             'ERROR': '[bold red]ERROR[/bold red]',
             'NOT_INSTALLED': '[dim]not installed[/dim]',
-        }.get(state_raw, state_raw)
+        }.get(state_raw, escape(state_raw))
 
         conids = row.get('conids') or []
         if not conids:
@@ -5394,14 +5400,14 @@ def _handle_strategies_list(mmr: MMR):
         else:
             mapped = [sym_lookup.get(c, str(c)) for c in conids]
             if len(mapped) <= 6:
-                symbols_disp = f'{len(mapped)}: ' + ', '.join(mapped)
+                symbols_disp = escape(f'{len(mapped)}: ' + ', '.join(mapped))
             else:
                 preview = ', '.join(mapped[:6])
-                symbols_disp = f'{len(mapped)}: {preview}, +{len(mapped) - 6} more'
+                symbols_disp = escape(f'{len(mapped)}: {preview}, +{len(mapped) - 6} more')
 
         params = row.get('params')
         if params and isinstance(params, dict):
-            params_disp = ', '.join(f'{k}={v}' for k, v in params.items())
+            params_disp = escape(', '.join(f'{k}={v}' for k, v in params.items()))
         else:
             params_disp = '[dim]-[/dim]'
 
@@ -5417,11 +5423,11 @@ def _handle_strategies_list(mmr: MMR):
             edge_disp = '[yellow]not evaluated[/yellow]'
 
         table.add_row(
-            str(row.get('name', '?')),
+            _cell(str(row.get('name', '?'))),
             state_disp,
             auto_disp,
-            str(row.get('bar_size', '?')),
-            str(row.get('hist_days_prior', '?')),
+            _cell(str(row.get('bar_size', '?'))),
+            _cell(str(row.get('hist_days_prior', '?'))),
             edge_disp,
             symbols_disp,
             params_disp,
@@ -5636,10 +5642,10 @@ def _handle_strategies_inspect(args: argparse.Namespace):
         elif r['mode'] == 'parse_error':
             mode_cell = '[red]parse error[/red]'
         else:
-            mode_cell = r['mode']
+            mode_cell = escape(str(r['mode']))
         tuns = ', '.join(f'{k}={v}' for k, v in r['tunables'].items())
-        tbl.add_row(r['class'], r['file'], mode_cell, tuns or '—',
-                     (r['docstring'] or '')[:80])
+        tbl.add_row(_cell(r['class']), _cell(r['file']), mode_cell, _cell(tuns or '—'),
+                     _cell((r['docstring'] or '')[:80]))
     console.print(tbl)
 
 
@@ -5695,7 +5701,7 @@ def _handle_strategies_available(args: argparse.Namespace):
                 name = s.get('name', '')
                 deployed_by_file.setdefault(mod, []).append(name)
         except Exception as ex:
-            console.print(f'[yellow]could not read {config_path}: {ex}[/yellow]')
+            console.print(f'[yellow]could not read {escape(str(config_path))}: {escape(str(ex))}[/yellow]')
 
     # 3. Walk the strategies directory, AST-parse each .py, find Strategy
     # subclasses, and build a report.
@@ -6780,11 +6786,11 @@ def _gauntlet_edge_suffix(edge: Optional[Dict[str, Any]]) -> str:
         return ''
     run = f" (gauntlet #{edge['run_id']})" if edge.get('run_id') is not None else ''
     if edge.get('edge_credible') is False:
-        console.print(f'[bold yellow]WARNING: gauntlet PASS{run} has NO statistically '
+        console.print(f'[bold yellow]WARNING: gauntlet PASS{escape(str(run))} has NO statistically '
                       f'credible edge (edge_credible: false)[/bold yellow]')
         label = 'edge_credible: false'
     else:
-        console.print(f'[yellow]WARNING: gauntlet PASS{run} carries no statistical '
+        console.print(f'[yellow]WARNING: gauntlet PASS{escape(str(run))} carries no statistical '
                       f'evidence of an edge (edge_credible: null)[/yellow]')
         label = 'edge_credible: null'
     for w in edge.get('warnings') or []:
@@ -6984,12 +6990,12 @@ def _handle_strategies_gauntlet(args: argparse.Namespace):
                     detail_parts.append(f"{fname}: {fres.get('detail', '')}")
         if stage == 's4_psr' and check.get('psr') is not None:
             detail_parts.append(f"psr={check['psr']:.4f}")
-        status_cell = _status_style.get(status, status)
+        status_cell = _status_style.get(status, escape(str(status)))
         if stage in below_stages and status == 'pass':
             # record-only stage that computed a value under its bar: the row
             # must not read as a clean green pass.
             status_cell = '[yellow]pass (record-only, below bar)[/yellow]'
-        tbl.add_row(stage, status_cell, '; '.join(detail_parts) or '—')
+        tbl.add_row(_cell(stage), status_cell, _cell('; '.join(detail_parts) or '—'))
     console.print(tbl)
     if result.get('params'):
         session = (result['checks'].get('s3_battery') or {}).get('session')
@@ -7014,7 +7020,7 @@ def _handle_strategies_gauntlet(args: argparse.Namespace):
         else:
             console.print(
                 f'[bold yellow]Gauntlet PASS (safety stages only) — hash '
-                f'{result["code_hash"][:12]}… may now be deployed/enabled, but '
+                f'{escape(str(result["code_hash"][:12]))}… may now be deployed/enabled, but '
                 f'it has {"NO credible" if edge_credible is False else "no evaluated"} '
                 f'statistical edge[/bold yellow]')
     else:
@@ -7291,7 +7297,7 @@ def _handle_strategy_deploy(args: argparse.Namespace, mmr=None):
                                 new_defs.append(resolved[0])
                         except Exception as ex:
                             if not _json_mode:
-                                console.print(f'[yellow]  could not resolve conId {cid}: {ex}[/yellow]')
+                                console.print(f'[yellow]  could not resolve conId {escape(str(cid))}: {escape(str(ex))}[/yellow]')
                     if new_defs:
                         if u is None:
                             u = Universe(name=target_universe, security_definitions=list(new_defs))
@@ -7303,14 +7309,14 @@ def _handle_strategy_deploy(args: argparse.Namespace, mmr=None):
                         accessor.update(u)
                         if not _json_mode:
                             for sd in new_defs:
-                                console.print(f'[dim]  registered {sd.symbol} (conId {sd.conId}) in universe {target_universe!r}[/dim]')
+                                console.print(f'[dim]  registered {escape(str(sd.symbol))} (conId {escape(str(sd.conId))}) in universe {target_universe!r}[/dim]')
                 finally:
                     try: rpc_mmr.close()
                     except Exception: pass
         except Exception as ex:
             if not _json_mode:
                 console.print(
-                    f'[yellow]  auto-register skipped ({type(ex).__name__}: {ex}) — '
+                    f'[yellow]  auto-register skipped ({escape(str(type(ex).__name__))}: {escape(str(ex))}) — '
                     f'strategy_service may report "could not find security definition" '
                     f'until the conid is added to a universe manually.[/yellow]'
                 )
@@ -7819,8 +7825,8 @@ def _handle_verify(args: argparse.Namespace) -> bool:
         colour = {'PASS': 'green', 'FAIL': 'bold red', 'WARN': 'yellow', 'SKIP': 'dim'}
         for c in checks:
             st = str(c.get('status', ''))
-            table.add_row(str(c.get('check', '')), f'[{colour.get(st, "white")}]{st}[/]',
-                          str(c.get('detail', '')))
+            table.add_row(_cell(str(c.get('check', ''))), f'[{colour.get(st, "white")}]{escape(str(st))}[/]',
+                          _cell(str(c.get('detail', ''))))
         console.print(table)
         if ok and not warned:
             print_status('VERIFY PASS — stack is trade-ready', success=True)
@@ -7990,18 +7996,18 @@ def _handle_strategy_pnl(args: argparse.Namespace):
     console.print(f'[dim]commissions: {commissions_note}. '
                   "'trades' counts exit orders, not partial fills.[/dim]")
     if report.get('unevaluable_trades'):
-        console.print(f"[dim]{report['unevaluable_trades']} matched close(s) lack "
+        console.print(f"[dim]{escape(str(report['unevaluable_trades']))} matched close(s) lack "
                       'a usable fill price or cost basis — affected PnL and '
                       'win rates are unavailable. Quantities remain matched.[/dim]')
     if report['unmatched_sells']:
-        console.print(f"[dim]{report['unmatched_sells']} SELL fill(s) had no matching "
+        console.print(f"[dim]{escape(str(report['unmatched_sells']))} SELL fill(s) had no matching "
                       'attributed BUY (manual interleaving or pre-tagging fills) — '
                       'excluded from PnL.[/dim]')
     if report.get('excluded_fills'):
-        console.print(f"[dim]{report['excluded_fills']} fill(s) annotated excluded "
+        console.print(f"[dim]{escape(str(report['excluded_fills']))} fill(s) annotated excluded "
                       "(see 'strategies fills') — not counted above.[/dim]")
     if rpc_error is not None:
-        console.print(f'[dim]trader_service unreachable ({rpc_error}) — unrealized '
+        console.print(f'[dim]trader_service unreachable ({escape(str(rpc_error))}) — unrealized '
                       'marks unavailable; the realized ledger needs no service.[/dim]')
     elif not prices:
         console.print('[dim]no live portfolio positions to mark against — '
@@ -8521,14 +8527,14 @@ def _handle_backtests(args: argparse.Namespace):
         tbl.add_column('value')
 
         def add(label, value, style=None):
-            tbl.add_row(label, _Text(str(value), style=style or ''))
+            tbl.add_row(_cell(label), _Text(str(value), style=style or ''))
 
         def add_metric(label, value, classifier, formatter):
             try:
                 style = _STYLE_FOR_CLASS.get(classifier(float(value)), '')
             except (TypeError, ValueError):
                 style = ''
-            tbl.add_row(label, _Text(formatter(value), style=style))
+            tbl.add_row(_cell(label), _Text(formatter(value), style=style))
 
         # --- Inputs ---
         add('id',                   r.id)
@@ -8672,7 +8678,7 @@ def _handle_backtests(args: argparse.Namespace):
         tbl.add_column('kurt', justify='right', width=6)
         for row in rows:
             if 'error' in row:
-                tbl.add_row(str(row['run_id']), _Text('not found', style='red'),
+                tbl.add_row(_cell(str(row['run_id'])), _Text('not found', style='red'),
                              '', '', '', '', '', '')
                 continue
             sc = row['statistical_confidence']
@@ -8704,7 +8710,7 @@ def _handle_backtests(args: argparse.Namespace):
             skew = sc['pnl_skew']
             kurt = sc['pnl_excess_kurtosis']
             tbl.add_row(
-                str(row['run_id']), row['class_name'], p_str,
+                _cell(str(row['run_id'])), _cell(row['class_name']), _cell(p_str),
                 psr_cell, p_cell, ci_cell,
                 f'{skew:+.2f}' if skew is not None else '—',
                 f'{kurt:+.2f}' if kurt is not None else '—',
@@ -9500,13 +9506,13 @@ def _print_backtest_cards(
             # Leading ⊘ means "hidden from default list" — reads consistently
             # with the table view's marker.
             panel_title = (
-                f'[dim]#{r.id} ⊘ {r.class_name}  {r.bar_size}[/]'
+                f'[dim]#{escape(str(r.id))} ⊘ {escape(str(r.class_name))}  {escape(str(r.bar_size))}[/]'
             )
         else:
             strong_mark = '✓ ' if strong else ''
             panel_title = (
-                f'[bold]#{r.id}[/] {strong_mark}[bold]{r.class_name}[/]  '
-                f'[dim]{r.bar_size}[/]'
+                f'[bold]#{escape(str(r.id))}[/] {strong_mark}[bold]{escape(str(r.class_name))}[/]  '
+                f'[dim]{escape(str(r.bar_size))}[/]'
             )
         panels.append(Panel(body, title=panel_title, border_style=border, width=44))
 
@@ -9538,7 +9544,7 @@ def _print_backtest_metrics_help():
     table.add_column('good', style='green')
     table.add_column('where it lies', style='yellow')
     for name, what, good, watch in _BACKTEST_METRIC_HELP:
-        table.add_row(name, what, good, watch)
+        table.add_row(_cell(name), _cell(what), _cell(good), _cell(watch))
     console.print(table)
     console.print(
         "\n[dim]Heuristic: a strategy worth paper-trading usually has "
@@ -9881,15 +9887,15 @@ def _handle_sweep_run(args: argparse.Namespace):
         if _json_mode:
             print(_json_dumps({'data': plan, 'title': 'Sweep Dry-run'}))
             return
-        console.print(f'[bold]Dry-run: {manifest_path.name}[/]')
+        console.print(f'[bold]Dry-run: {escape(str(manifest_path.name))}[/]')
         console.print(f'  total jobs: {total_jobs}')
         console.print(f'  est CPU-time: {total_cpu_seconds / 60:.1f} min '
                        f'(~{est_per_job_seconds}s/job ×{total_jobs})')
         console.print(f'  est wall time: {wall_seconds / 60:.1f} min')
         for s in plan['sweeps']:
             console.print(
-                f'  • {s["name"]:<30} {s["jobs"]:>4} jobs  '
-                f'concurrency={s["concurrency"]}'
+                f'  • {escape(str(s["name"])):<30} {escape(str(s["jobs"])):>4} jobs  '
+                f'concurrency={escape(str(s["concurrency"]))}'
             )
         return
 
@@ -9973,8 +9979,8 @@ async def _run_sweeps_async(
 
         if not _json_mode:
             console.print(
-                f'[bold]Sweep #{sweep_id}: {spec["name"]}[/] '
-                f'— {len(jobs)} jobs at concurrency={concurrency}'
+                f'[bold]Sweep #{escape(str(sweep_id))}: {escape(str(spec["name"]))}[/] '
+                f'— {len(jobs)} jobs at concurrency={escape(str(concurrency))}'
             )
 
         t0 = dt.datetime.now()
@@ -10003,8 +10009,8 @@ async def _run_sweeps_async(
         )
         if not _json_mode:
             console.print(
-                f'  → sweep #{sweep_id} {status}: {ok}/{len(jobs)} ok '
-                f'in {elapsed/60:.1f}m  |  digest: {digest_path}'
+                f'  → sweep #{escape(str(sweep_id))} {status}: {ok}/{len(jobs)} ok '
+                f'in {elapsed/60:.1f}m  |  digest: {escape(str(digest_path))}'
             )
 
         if cancel_requested['flag']:
@@ -10243,7 +10249,7 @@ def _write_sweep_digest(
         return str(path)
     except Exception as ex:
         if not _json_mode:
-            console.print(f'[yellow]digest write failed: {ex}[/yellow]')
+            console.print(f'[yellow]digest write failed: {escape(str(ex))}[/yellow]')
         return ''
 
 
@@ -10298,12 +10304,12 @@ def _handle_sweep_list(args: argparse.Namespace):
         if s.n_runs_failed:
             runs += f' (-{s.n_runs_failed})'
         tbl.add_row(
-            str(s.id), s.name,
-            f'[{status_style}]{s.status}[/]' if status_style else s.status,
-            runs,
-            str(s.started_at)[:16] if s.started_at else '—',
+            _cell(str(s.id)), _cell(s.name),
+            f'[{status_style}]{escape(str(s.status))}[/]' if status_style else _cell(s.status),
+            _cell(runs),
+            _cell(str(s.started_at)[:16]) if s.started_at else '—',
             dur,
-            s.digest_path or '—',
+            _cell(s.digest_path or '—'),
         )
     console.print(tbl)
 
@@ -10428,14 +10434,14 @@ def _handle_sweep_overfit(args: argparse.Namespace):
         print_json_result(payload, title=f'overfitting: sweep #{args.sweep_id}')
         return
 
-    console.print(f'\n[bold]sweep #{args.sweep_id} — {swp.name}[/bold]  '
+    console.print(f'\n[bold]sweep #{escape(str(args.sweep_id))} — {escape(str(swp.name))}[/bold]  '
                   f'({len(runs)} runs with equity curves)')
     for g in payload['groups']:
         dropped = (f", {g['n_curves_dropped']} curve(s) dropped as unalignable"
                    if g['n_curves_dropped'] else '')
-        console.print(f"\n[bold cyan]{g['group']}[/bold cyan]  "
-                      f"{g['n_trials_searched']} configurations searched"
-                      f"{dropped}")
+        console.print(f"\n[bold cyan]{escape(str(g['group']))}[/bold cyan]  "
+                      f"{escape(str(g['n_trials_searched']))} configurations searched"
+                      f"{escape(str(dropped))}")
         if g['pbo'] is None:
             console.print('  PBO: [yellow]not computable[/yellow] — curves could '
                           'not be aligned onto a common index')
@@ -10444,19 +10450,19 @@ def _handle_sweep_overfit(args: argparse.Namespace):
                       'yellow' if g['pbo'] >= 0.2 else 'green')
             console.print(
                 f"  PBO  [{colour}]{g['pbo']:.1%}[/{colour}]   "
-                f"(over {g['n_trials_in_pbo']} aligned trials; S={g['n_splits']}, "
-                f"{g['n_combinations']:,} splits, T={g['n_observations']}, "
+                f"(over {escape(str(g['n_trials_in_pbo']))} aligned trials; S={escape(str(g['n_splits']))}, "
+                f"{g['n_combinations']:,} splits, T={escape(str(g['n_observations']))}, "
                 f"median OOS rank {g['median_oos_rank']:.2f})")
             if g['pbo_caveat']:
-                console.print(f"       [dim]caveat: {g['pbo_caveat']}[/dim]")
+                console.print(f"       [dim]caveat: {escape(str(g['pbo_caveat']))}[/dim]")
         if g['winner_dsr'] is not None:
             dcol = ('green' if g['winner_dsr'] >= 0.95 else
                     'yellow' if g['winner_dsr'] >= 0.8 else 'red')
             console.print(
-                f"  best run #{g['winner_run_id']}  Sharpe {g['winner_sharpe']:.2f}   "
+                f"  best run #{escape(str(g['winner_run_id']))}  Sharpe {g['winner_sharpe']:.2f}   "
                 f"PSR {g['winner_psr']:.3f}  ->  "
                 f"DSR [{dcol}]{g['winner_dsr']:.3f}[/{dcol}]"
-                f"  (deflated for {g['n_trials_searched']} trials)")
+                f"  (deflated for {escape(str(g['n_trials_searched']))} trials)")
     console.print(
         '\n[dim]PBO is the probability the in-sample winner underperforms the '
         'median out of sample.\n'
@@ -10556,7 +10562,7 @@ def _handle_sweep_show(args: argparse.Namespace):
     from rich.text import Text as _Text
     from rich import box as _box
 
-    header_bits = [f'[bold]Sweep #{swp.id}: {swp.name}[/]']
+    header_bits = [f'[bold]Sweep #{escape(str(swp.id))}: {escape(str(swp.name))}[/]']
     status_style = {
         'running': 'cyan', 'completed': 'green',
         'failed': 'red', 'cancelled': 'yellow',
@@ -10567,19 +10573,19 @@ def _handle_sweep_show(args: argparse.Namespace):
         # so len(records) is the truth while the sweep is still running.
         eta_str = f', ETA {eta_s // 60}m' if eta_s else ''
         header_bits.append(
-            f'[{status_style}]running  {completed_now}/{planned} '
+            f'[{status_style}]running  {completed_now}/{escape(str(planned))} '
             f'({pct_complete:.0%}{eta_str})[/]'
         )
     else:
         header_bits.append(
-            f'[{status_style}]({swp.status}, '
-            f'{swp.n_runs_successful}/{swp.n_runs_planned} ok)[/]'
+            f'[{status_style}]({escape(str(swp.status))}, '
+            f'{escape(str(swp.n_runs_successful))}/{escape(str(swp.n_runs_planned))} ok)[/]'
         )
     console.print('  '.join(header_bits))
     if elapsed_s:
         console.print(f'[dim]elapsed: {elapsed_s/60:.1f}m[/]')
     if swp.digest_path:
-        console.print(f'[dim]digest: {swp.digest_path}[/]')
+        console.print(f'[dim]digest: {escape(str(swp.digest_path))}[/]')
     console.print('')
 
     tbl = Table(title=f'Top {min(args.top, len(records))} of {len(records)} runs',
@@ -10598,16 +10604,16 @@ def _handle_sweep_show(args: argparse.Namespace):
         pf_d = '∞' if pf > 1e15 else f'{pf:.2f}'
         p_str = ', '.join(f'{k}={v}' for k, v in sorted((r.params or {}).items()))
         tbl.add_row(
-            str(rank), str(r.id),
-            _format_conids_with_symbols(r.conids),
-            p_str,
+            _cell(str(rank)), _cell(str(r.id)),
+            _cell(_format_conids_with_symbols(r.conids)),
+            _cell(p_str),
             f'{_bt_composite_score(r):+.3f}',
             _Text(f'{r.total_return:+.2%}',
                    style=_bt_style(_bt_class_return, r.total_return)),
             _Text(f'{r.sharpe_ratio:+.2f}',
                    style=_bt_style(_bt_class_sharpe, r.sharpe_ratio)),
             _Text(pf_d, style=_bt_style(_bt_class_pf, pf)),
-            str(r.total_trades),
+            _cell(str(r.total_trades)),
         )
     console.print(tbl)
 
@@ -10725,16 +10731,16 @@ def _handle_sweep_watch(args: argparse.Namespace):
                 f'{k}={v}' for k, v in sorted((r.params or {}).items())
             )
             tbl.add_row(
-                str(rank), str(r.id),
-                _format_conids_with_symbols(r.conids),
-                p_str,
+                _cell(str(rank)), _cell(str(r.id)),
+                _cell(_format_conids_with_symbols(r.conids)),
+                _cell(p_str),
                 f'{_bt_composite_score(r):+.3f}',
                 _Text(f'{r.total_return:+.2%}',
                       style=_bt_style(_bt_class_return, r.total_return)),
                 _Text(f'{r.sharpe_ratio:+.2f}',
                       style=_bt_style(_bt_class_sharpe, r.sharpe_ratio)),
                 _Text(pf_d, style=_bt_style(_bt_class_pf, pf)),
-                str(r.total_trades),
+                _cell(str(r.total_trades)),
             )
 
         # Recent activity — most recently-created 5 runs regardless of rank,
@@ -10755,10 +10761,10 @@ def _handle_sweep_watch(args: argparse.Namespace):
                 f'{k}={v}' for k, v in sorted((r.params or {}).items())
             )
             recent_tbl.add_row(
-                str(r.id),
-                str(r.created_at)[:19] if r.created_at else '—',
-                _format_conids_with_symbols(r.conids),
-                p_str,
+                _cell(str(r.id)),
+                _cell(str(r.created_at)[:19]) if r.created_at else '—',
+                _cell(_format_conids_with_symbols(r.conids)),
+                _cell(p_str),
                 f'{_bt_composite_score(r):+.3f}',
             )
 
@@ -10785,12 +10791,12 @@ def _handle_sweep_watch(args: argparse.Namespace):
         if final and final.status != 'running':
             console.print(
                 f'\n[dim]sweep reached terminal state: '
-                f'[bold]{final.status}[/bold]. Full review: '
-                f'[cyan]mmr sweep show {args.sweep_id}[/cyan][/dim]'
+                f'[bold]{escape(str(final.status))}[/bold]. Full review: '
+                f'[cyan]mmr sweep show {escape(str(args.sweep_id))}[/cyan][/dim]'
             )
     except KeyboardInterrupt:
         console.print(
-            f'\n[yellow]stopped watching sweep #{args.sweep_id} '
+            f'\n[yellow]stopped watching sweep #{escape(str(args.sweep_id))} '
             f'(still running in the background)[/yellow]'
         )
 
@@ -11016,12 +11022,12 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
     total_runs = len(folds) * (len(cells) + 1)
     if not _json_mode:
         console.print(
-            f'\n[bold]walk-forward[/bold] {args.class_name} — {len(folds)} folds x '
+            f'\n[bold]walk-forward[/bold] {escape(str(args.class_name))} — {len(folds)} folds x '
             f'({len(cells)} cells fitted + 1 tested) = up to {total_runs} backtests')
         console.print(
             f'  {"anchored" if args.anchored else "rolling"} '
-            f'train={args.train_days}d test={args.test_days}d, '
-            f'selecting on {args.metric}, '
+            f'train={escape(str(args.train_days))}d test={escape(str(args.test_days))}d, '
+            f'selecting on {escape(str(args.metric))}, '
             f'{"live" if args.live_semantics else "accumulate"} semantics\n')
 
     def _progress(res):
@@ -11036,11 +11042,11 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
         chosen = json.dumps(res.chosen) if res.chosen else '—'
         ret = m.get('total_return')
         console.print(
-            f'  fold {res.fold.index}: fit {res.fold.train_start}..'
-            f'{res.fold.train_end} -> test {res.fold.test_start}..'
-            f'{res.fold.test_end}  chose {chosen}  '
-            f'OOS return {("%+.2f%%" % (ret * 100)) if ret is not None else "—"}'
-            f'  ({m.get("trades", 0)} trades)')
+            f'  fold {escape(str(res.fold.index))}: fit {escape(str(res.fold.train_start))}..'
+            f'{escape(str(res.fold.train_end))} -> test {escape(str(res.fold.test_start))}..'
+            f'{escape(str(res.fold.test_end))}  chose {escape(str(chosen))}  '
+            f'OOS return {escape(str(("%+.2f%%" % (ret * 100)) if ret is not None else "—"))}'
+            f'  ({escape(str(m.get("trades", 0)))} trades)')
 
     results = run_walk_forward(folds, cells, run_backtest, score,
                                on_fold=_progress, pass_measure_start=True)
@@ -11090,7 +11096,7 @@ def _handle_walk_forward(args: argparse.Namespace, now=None):
     console.print(
         f'  [bold]OUT-OF-SAMPLE[/bold]  compounded return '
         f'[{colour}]{compounded:+.2%}[/{colour}] over {len(oos_returns)} folds  '
-        f'({payload["oos_folds_profitable"]}/{len(oos_returns)} profitable)')
+        f'({escape(str(payload["oos_folds_profitable"]))}/{len(oos_returns)} profitable)')
     if stability is not None:
         scol = 'green' if stability >= 0.5 else 'yellow' if stability >= 0.25 else 'red'
         console.print(
@@ -11191,7 +11197,7 @@ def _handle_backtest_sweep(args: argparse.Namespace):
         params = {k: v for k, v in zip(keys, combo)}
         if not _json_mode:
             console.print(
-                f'[dim]({i}/{len(combos)})[/dim] {params} ...',
+                f'[dim]({escape(str(i))}/{len(combos)})[/dim] {escape(str(params))} ...',
                 end='',
             )
         try:
@@ -11203,7 +11209,7 @@ def _handle_backtest_sweep(args: argparse.Namespace):
             err = f'{type(ex).__name__}: {ex}'
             results.append({'params': params, 'error': err})
             if not _json_mode:
-                console.print(f' [red]ERROR[/red]: {err}')
+                console.print(f' [red]ERROR[/red]: {escape(str(err))}')
             continue
 
         final_equity = (
@@ -11264,7 +11270,7 @@ def _handle_backtest_sweep(args: argparse.Namespace):
             'record': record,
         })
         if not _json_mode:
-            console.print(f' run_id=[bold]#{rid}[/] score={score:+.3f}')
+            console.print(f' run_id=[bold]#{escape(str(rid))}[/] score={score:+.3f}')
 
     successful = [r for r in results if 'error' not in r]
     successful.sort(key=lambda r: r['score'], reverse=True)
@@ -11331,9 +11337,9 @@ def _handle_backtest_sweep(args: argparse.Namespace):
         pdisplay = ', '.join(f'{k}={v}' for k, v in sorted(entry['params'].items()))
         pf_d = '∞' if r.profit_factor > 1e15 else f'{r.profit_factor:.2f}'
         table.add_row(
-            str(rank),
-            str(entry['run_id']),
-            pdisplay,
+            _cell(str(rank)),
+            _cell(str(entry['run_id'])),
+            _cell(pdisplay),
             f'{entry["score"]:+.3f}',
             Text(str(r.total_trades),
                  style=_bt_style(_bt_class_trades, r.total_trades)),
@@ -11352,7 +11358,7 @@ def _handle_backtest_sweep(args: argparse.Namespace):
     if errors:
         console.print(
             f'[yellow]{len(errors)}/{len(combos)} combination(s) failed — '
-            f'first error: {errors[0]["error"]}[/yellow]'
+            f'first error: {escape(str(errors[0]["error"]))}[/yellow]'
         )
 
 
@@ -11493,7 +11499,7 @@ def _handle_backtest(args: argparse.Namespace):
         and not _json_mode
     ):
         console.print(
-            f'[yellow]⚠ Sharpe {result.sharpe_ratio:.2f} over only {span_days} days '
+            f'[yellow]⚠ Sharpe {result.sharpe_ratio:.2f} over only {escape(str(span_days))} days '
             f'is almost certainly noise — extend the window before trusting this signal.[/yellow]'
         )
 
@@ -11583,7 +11589,7 @@ def _handle_backtest(args: argparse.Namespace):
             sys.stderr.write(traceback.format_exc())
             sys.stderr.flush()
             if not _json_mode:
-                console.print(f'[yellow]Could not persist backtest run: {ex}[/yellow]')
+                console.print(f'[yellow]Could not persist backtest run: {escape(str(ex))}[/yellow]')
 
     if _json_mode:
         summary_only = getattr(args, 'summary_only', False)
@@ -11696,7 +11702,7 @@ def _handle_data(args: argparse.Namespace):
     elif action == 'quarantine-bad-bars':
         _handle_quarantine_bad_bars(args)
     else:
-        console.print(f'[yellow]Unknown data action: {action}[/yellow]')
+        console.print(f'[yellow]Unknown data action: {escape(str(action))}[/yellow]')
 
 
 _SUMMARY_DISPLAY_TZ = 'America/New_York'
@@ -11944,11 +11950,11 @@ def _handle_data_query(args: argparse.Namespace):
     print_df(out, title=title)
     if out.empty:
         # An empty frame is printed without its title: say what was asked for.
-        console.print(f'[dim]{title}[/dim]')
+        console.print(f'[dim]{escape(str(title))}[/dim]')
     for note in notes:
-        console.print(f'[yellow]Note: {note}[/yellow]')
+        console.print(f'[yellow]Note: {escape(str(note))}[/yellow]')
     if dropped:
-        console.print(f'[dim]{dropped} placeholder row(s) with no OHLC hidden '
+        console.print(f'[dim]{escape(str(dropped))} placeholder row(s) with no OHLC hidden '
                       f'(--include-placeholders to show)[/dim]')
 
 
@@ -12265,13 +12271,13 @@ def _handle_data_download(args: argparse.Namespace):
                 symbol, source, accessor, rpc_mmr,
                 exchange=exchange_hint, currency=currency_hint)
             if registered and not _json_mode:
-                console.print(f'[dim]  registered {symbol} → conId {sec_def.conId} in universe "downloads"[/dim]')
+                console.print(f'[dim]  registered {escape(str(symbol))} → conId {escape(str(sec_def.conId))} in universe "downloads"[/dim]')
         if sec_def is not None and not refusal:
             refusal = _listing_source_mismatch(sec_def, source)
         if refusal:
             failed += 1
             if not _json_mode:
-                console.print(f'[yellow]  {symbol}: refused - {refusal}[/yellow]')
+                console.print(f'[yellow]  {escape(str(symbol))}: refused - {escape(str(refusal))}[/yellow]')
             continue
         if sec_def is not None:
             conid = sec_def.conId
@@ -12300,9 +12306,9 @@ def _handle_data_download(args: argparse.Namespace):
             failed += 1
             if not _json_mode:
                 console.print(
-                    f'[yellow]  {symbol}: refused - could not resolve to a '
+                    f'[yellow]  {escape(str(symbol))}: refused - could not resolve to a '
                     f'conId.[/yellow] Add it first: '
-                    f'`mmr universe add downloads {symbol}`')
+                    f'`mmr universe add downloads {escape(str(symbol))}`')
             continue
 
         # Freshness guard: use tick_data.missing() to skip date ranges already
@@ -12330,20 +12336,20 @@ def _handle_data_download(args: argparse.Namespace):
                     )
                 except Exception as ex:
                     if not _json_mode:
-                        console.print(f'[dim]  missing() failed for {symbol}: {ex} — full-range fetch[/dim]')
+                        console.print(f'[dim]  missing() failed for {escape(str(symbol))}: {escape(str(ex))} — full-range fetch[/dim]')
                     missing_ranges = None
             elif not _json_mode:
                 # Say so: without a calendar every run re-downloads the whole
                 # window, and that used to be invisible.
                 console.print(
-                    f'[yellow]  {symbol}: no exchange calendar for '
-                    f'{getattr(sec_def, "primaryExchange", "") or getattr(sec_def, "exchange", "")!r} '
+                    f'[yellow]  {escape(str(symbol))}: no exchange calendar for '
+                    f'{escape(repr(getattr(sec_def, "primaryExchange", "") or getattr(sec_def, "exchange", "")))} '
                     f'— fetching the full window[/yellow]')
 
         if missing_ranges is not None and len(missing_ranges) == 0:
             skipped_up_to_date += 1
             if not _json_mode:
-                console.print(f'[dim]{symbol}: already up to date[/dim]')
+                console.print(f'[dim]{escape(str(symbol))}: already up to date[/dim]')
             continue
 
         fetch_ranges = missing_ranges if missing_ranges else [DateRange(start=start_date, end=end_date)]
@@ -12359,7 +12365,7 @@ def _handle_data_download(args: argparse.Namespace):
             try:
                 if not _json_mode:
                     console.print(
-                        f'[dim]Downloading {symbol} ({bar_size}) '
+                        f'[dim]Downloading {escape(str(symbol))} ({escape(str(bar_size))}) '
                         f'{dr.start.strftime("%Y-%m-%d")} → {dr.end.strftime("%Y-%m-%d")}...[/dim]'
                     )
                 if source == 'ib' and sec_def is None:
@@ -12407,7 +12413,7 @@ def _handle_data_download(args: argparse.Namespace):
                 if checked.note:
                     logging.warning('data download: %s', checked.note)
                     if not _json_mode:
-                        console.print(f'[yellow]  {checked.note}[/yellow]')
+                        console.print(f'[yellow]  {escape(str(checked.note))}[/yellow]')
                 if checked.rebuilt:
                     rebuilt.append(symbol)
                 if not df.empty:
@@ -12428,7 +12434,7 @@ def _handle_data_download(args: argparse.Namespace):
                 seams.append(str(seam))
                 logging.error('data download: %s', seam)
                 if not _json_mode:
-                    console.print(f'[red]  {seam}[/red]')
+                    console.print(f'[red]  {escape(str(seam))}[/red]')
                 break
             except Exception as e:
                 # "No data for this window" is an EMPTY RESULT, not a failure,
@@ -12443,19 +12449,19 @@ def _handle_data_download(args: argparse.Namespace):
                     symbol_empty_windows += 1
                     if not _json_mode:
                         console.print(
-                            f'[dim]  No data for {symbol} '
+                            f'[dim]  No data for {escape(str(symbol))} '
                             f'{dr.start.strftime("%Y-%m-%d")}-{dr.end.strftime("%Y-%m-%d")}'
                             f' (source has nothing for this window)[/dim]')
                 else:
                     symbol_failed = True
                     if not _json_mode:
-                        console.print(f'[red]  Error downloading {symbol} {dr.start.strftime("%Y-%m-%d")}-{dr.end.strftime("%Y-%m-%d")}: {e}[/red]')
+                        console.print(f'[red]  Error downloading {escape(str(symbol))} {dr.start.strftime("%Y-%m-%d")}-{dr.end.strftime("%Y-%m-%d")}: {escape(str(e))}[/red]')
 
         if symbol_rows > 0:
             completed += 1
             total_rows_written += symbol_rows
             if not _json_mode:
-                console.print(f'[dim]  Wrote {symbol_rows:,} rows for {symbol}[/dim]')
+                console.print(f'[dim]  Wrote {symbol_rows:,} rows for {escape(str(symbol))}[/dim]')
         elif symbol_failed:
             failed += 1
         else:
@@ -12469,7 +12475,7 @@ def _handle_data_download(args: argparse.Namespace):
             # silently fell a session behind.
             no_data += 1
             if not _json_mode:
-                console.print(f'[yellow]  No data returned for {symbol}[/yellow]')
+                console.print(f'[yellow]  No data returned for {escape(str(symbol))}[/yellow]')
 
     if rpc_mmr is not None:
         try: rpc_mmr.close()
@@ -12609,19 +12615,19 @@ def _handle_data_backup(args: argparse.Namespace):
         print_status('DB backup INCOMPLETE — not promoted to latest:', success=False)
         for d in summary['databases']:
             if not d['ok']:
-                console.print(f"  [red]{d['db']}: {d.get('error')}[/red]")
+                console.print(f"  [red]{escape(str(d['db']))}: {escape(str(d.get('error')))}[/red]")
         raise SystemExit(1)
-    console.print(f'[bold]DB backup → {summary["dir"]}[/bold]\n')
+    console.print(f'[bold]DB backup → {escape(str(summary["dir"]))}[/bold]\n')
     for d in summary['databases']:
         if d['ok']:
-            console.print(f'  [green]✓[/green] {d["db"]:>22}  {d["bytes"]/1e6:.0f} MB')
+            console.print(f'  [green]✓[/green] {escape(str(d["db"])):>22}  {d["bytes"]/1e6:.0f} MB')
         else:
-            console.print(f'  [red]✗ {d["db"]:>22}  {d.get("error")}[/red]')
+            console.print(f'  [red]✗ {escape(str(d["db"])):>22}  {escape(str(d.get("error")))}[/red]')
     if stale_latest:
         print_status(f'DB backup is NOT the recovery point: {stale_latest}', success=False)
         return
     if summary['pruned']:
-        console.print(f'\n[dim]pruned {len(summary["pruned"])} old snapshot(s), keeping newest {keep}[/dim]')
+        console.print(f'\n[dim]pruned {len(summary["pruned"])} old snapshot(s), keeping newest {escape(str(keep))}[/dim]')
     console.print(f'[dim]latest → {backup_dir}/latest[/dim]')
 
 
@@ -12753,13 +12759,13 @@ def _handle_data_compact(args: argparse.Namespace):
     print_df(frame, title='DB Compaction' if apply else 'DB Usage')
     for row in report:
         if row['worth_compacting'] and not apply:
-            console.print(f"[yellow]{row['db']}: {row['reason']}[/yellow]")
+            console.print(f"[yellow]{escape(str(row['db']))}: {escape(str(row['reason']))}[/yellow]")
     if not apply and any(row['worth_compacting'] for row in report):
         console.print('[dim]`mmr data compact --apply` rebuilds these files (verified before the swap; the '
                       'old file is kept). Writers wait while a file is rebuilt, so run it while no market '
                       'is in session.[/dim]')
     for path in kept:
-        console.print(f'[dim]kept the replaced file: {path} — delete it once you are satisfied[/dim]')
+        console.print(f'[dim]kept the replaced file: {escape(str(path))} — delete it once you are satisfied[/dim]')
     for failure in failures:
         print_status(failure, success=False)
     if failures:
@@ -12861,7 +12867,7 @@ def _handle_data_dedup_daily(args: argparse.Namespace):
         return
     console.print(f'[bold]Daily dedup{" (dry-run)" if dry else ""}[/bold]\n')
     for d in details:
-        console.print(f'  {d["symbol"]:>10}  {verb} {d["removed"]:>4} duplicate bar(s)  [dim]tz={d["tz"]}[/dim]')
+        console.print(f'  {escape(str(d["symbol"])):>10}  {verb} {escape(str(d["removed"])):>4} duplicate bar(s)  [dim]tz={escape(str(d["tz"]))}[/dim]')
     console.print(f'\n[bold]{verb} {total_removed} duplicate bar(s) across {len(details)} symbol(s).[/bold]'
                   + ('' if not dry else '\n[dim]Re-run without --dry-run to apply.[/dim]'))
 
@@ -12973,7 +12979,7 @@ def _handle_data_migrate_timezone(args: argparse.Namespace):
         return
     console.print(f'[bold]Timezone migration{" (dry-run)" if dry else ""}[/bold]\n')
     for d in details:
-        console.print(f'  {d["symbol"]:>10}  {verb} {d["rekeyed"]:>4} daily bar(s)  [dim]tz={d["tz"]}[/dim]')
+        console.print(f'  {escape(str(d["symbol"])):>10}  {verb} {escape(str(d["rekeyed"])):>4} daily bar(s)  [dim]tz={escape(str(d["tz"]))}[/dim]')
     console.print(f'\n[bold]{verb} {total_rekeyed} bar(s) across {len(details)} symbol(s).[/bold]'
                   + ('' if not dry else '\n[dim]Re-run without --dry-run to apply.[/dim]'))
 
@@ -13007,7 +13013,7 @@ def _handle_data_migrate_symbols(args: argparse.Namespace):
         return
 
     if not _json_mode:
-        console.print(f'Found [bold]{len(string_symbols)}[/bold] symbol(s) with string keys: {", ".join(string_symbols)}')
+        console.print(f'Found [bold]{len(string_symbols)}[/bold] symbol(s) with string keys: {escape(str(", ".join(string_symbols)))}')
 
     # Spin up a short-lived RPC client
     from trader.sdk import MMR as _MMR
@@ -13030,7 +13036,7 @@ def _handle_data_migrate_symbols(args: argparse.Namespace):
                 resolved = mmr.resolve(symbol)  # List[SecurityDefinition]
                 if not resolved:
                     if not _json_mode:
-                        console.print(f'[yellow]  {symbol}: could not resolve via IB — skipping[/yellow]')
+                        console.print(f'[yellow]  {escape(str(symbol))}: could not resolve via IB — skipping[/yellow]')
                     skipped += 1
                     continue
                 sec_def = resolved[0]
@@ -13076,11 +13082,11 @@ def _handle_data_migrate_symbols(args: argparse.Namespace):
                 db.execute_atomic(_rekey)
 
                 if not _json_mode:
-                    console.print(f'[green]  ✓ {symbol} → conId {conid}[/green]')
+                    console.print(f'[green]  ✓ {escape(str(symbol))} → conId {escape(str(conid))}[/green]')
                 migrated += 1
             except Exception as ex:
                 if not _json_mode:
-                    console.print(f'[red]  {symbol}: migration failed: {ex}[/red]')
+                    console.print(f'[red]  {escape(str(symbol))}: migration failed: {escape(str(ex))}[/red]')
                 skipped += 1
     finally:
         try: mmr.close()
@@ -13246,8 +13252,8 @@ def _handle_data_refresh(args: argparse.Namespace):
         symbols = [sd.symbol for sd in uni.security_definitions]
         if not _json_mode:
             console.print(
-                f'[bold]→ {job_name}[/]: {len(symbols)} symbols, '
-                f'{bar_size} × {days}d, source={source}'
+                f'[bold]→ {escape(str(job_name))}[/]: {len(symbols)} symbols, '
+                f'{escape(str(bar_size))} × {days}d, source={escape(str(source))}'
             )
 
         # Reuse _handle_data_download: build a synthetic argparse.Namespace
@@ -13290,7 +13296,7 @@ def _handle_data_refresh(args: argparse.Namespace):
                 job_ok = dl_failed == 0 and not achieved_nothing
                 if achieved_nothing and not _json_mode:
                     console.print(
-                        f'[red]  {job_name}: every symbol returned empty and '
+                        f'[red]  {escape(str(job_name))}: every symbol returned empty and '
                         f'nothing was already current — the source has not '
                         f'published this window yet, or the window is wrong. '
                         f'Nothing was refreshed.[/red]')
@@ -13325,7 +13331,7 @@ def _handle_data_refresh(args: argparse.Namespace):
             mark = '[green]✓[/]' if r['success'] else '[red]✗[/]'
             detail = (f"{r.get('symbols','?')} syms via {r.get('source','?')}"
                       if r['success'] else r.get('error', '?'))
-            console.print(f'  {mark} {r["job"]}: {detail}')
+            console.print(f'  {mark} {escape(str(r["job"]))}: {escape(str(detail))}')
         console.print(f'[bold]{ok}/{len(results)} jobs ok[/]'
                       + (f', {fail} failed' if fail else ''))
 
@@ -13509,7 +13515,7 @@ def _handle_data_audit(args: argparse.Namespace):
         notes.append(message)
         _set_exit_code(1)
         if not _json_mode:
-            console.print(f'[red]{message}[/red]')
+            console.print(f'[red]{escape(str(message))}[/red]')
     # Not findings, but worth showing: no-data markers on days the venue was
     # CLOSED. They are the documented representation of "nothing traded"
     # (CLAUDE.md, "No-data markers are whole days") and one is written for
@@ -13743,23 +13749,23 @@ def _handle_data_audit(args: argparse.Namespace):
             bs, rule = k.split('|', 1)
             base = baseline.get(k, 0)
             style = 'red' if v > base else ('yellow' if v else 'green')
-            table.add_row(bs, rule, f'[{style}]{v}[/{style}]', str(base))
+            table.add_row(_cell(bs), _cell(rule), f'[{style}]{escape(str(v))}[/{style}]', _cell(str(base)))
         console.print(table)
         if not current:
             console.print('[green]no findings[/green]')
         for k, v in sorted(info.items()):
-            console.print(f'[dim]{k}: {v} (no-data markers on days the venue was closed — '
+            console.print(f'[dim]{escape(str(k))}: {escape(str(v))} (no-data markers on days the venue was closed — '
                           f'expected, not counted)[/dim]')
         if store.get('worth_compacting'):
-            console.print(f"[yellow]store: {store['db']} is {store['file_mb']:,.0f} MB and "
-                          f"{store['reason']} — `mmr data compact` (not a finding)[/yellow]")
+            console.print(f"[yellow]store: {escape(str(store['db']))} is {store['file_mb']:,.0f} MB and "
+                          f"{escape(str(store['reason']))} — `mmr data compact` (not a finding)[/yellow]")
 
     if regressions:
         for k, (now, was) in sorted(regressions.items()):
             print_status(f'data quality REGRESSED [{k}]: {now} > accepted {was}',
                          success=False)
             for item in examples.get(k, [])[:max(now - was, 3)]:
-                console.print(f"[dim]    {item['date']}  {item['series']}: {item['detail']}[/dim]")
+                console.print(f"[dim]    {escape(str(item['date']))}  {escape(str(item['series']))}: {escape(str(item['detail']))}[/dim]")
         if len(sys.argv) > 1:
             sys.exit(1)
 
@@ -13835,9 +13841,9 @@ def _handle_data_status(now=None):
         style = ('red' if r['stale_count'] > 0 or r['covered'] == 0
                  else 'yellow' if r['uncovered'] > 0
                  else 'green')
-        table.add_row(r['job'], r['universe'] or '—', r['bar_size'], cov,
-                      newest, f'[{style}]{oldest}[/{style}]',
-                      f'[{style}]{behind}[/{style}]', f'[{style}]{stale}[/{style}]')
+        table.add_row(_cell(r['job']), _cell(r['universe'] or '—'), _cell(r['bar_size']), _cell(cov),
+                      _cell(newest), f'[{style}]{escape(str(oldest))}[/{style}]',
+                      f'[{style}]{escape(str(behind))}[/{style}]', f'[{style}]{escape(str(stale))}[/{style}]')
     console.print(table)
 
 
@@ -13950,7 +13956,7 @@ def _handle_depth(mmr: MMR, args: argparse.Namespace):
         if _json_mode:
             print(_json_dumps({'success': False, 'message': str(e)}))
         else:
-            console.print(f'[red]Error: {e}[/red]')
+            console.print(f'[red]Error: {escape(str(e))}[/red]')
             if args.exchange:
                 console.print(
                     f'[yellow]Hint: verify the exchange code is correct '
@@ -13966,7 +13972,7 @@ def _handle_depth(mmr: MMR, args: argparse.Namespace):
         if _json_mode:
             print(_json_dumps({'success': False, 'message': str(e)}))
         else:
-            console.print(f'[red]Error: {e}[/red]')
+            console.print(f'[red]Error: {escape(str(e))}[/red]')
         return
 
     # Rich table to terminal
@@ -13983,7 +13989,7 @@ def _handle_depth(mmr: MMR, args: argparse.Namespace):
         chart_path = render_depth_chart(data, str(png_path))
 
         if not _json_mode:
-            console.print(f'[dim]Chart saved: {chart_path}[/dim]')
+            console.print(f'[dim]Chart saved: {escape(str(chart_path))}[/dim]')
 
         # Open in macOS Preview
         if not args.no_open:
@@ -13999,20 +14005,20 @@ def _handle_depth(mmr: MMR, args: argparse.Namespace):
 
 def _handle_listen(mmr: MMR, args: argparse.Namespace):
     """Stream ticks until Ctrl+C."""
-    console.print(f'[dim]Listening to {args.symbol} (Ctrl+C to stop)...[/dim]')
+    console.print(f'[dim]Listening to {escape(str(args.symbol))} (Ctrl+C to stop)...[/dim]')
 
     def on_tick(tick):
         if hasattr(tick, 'last') and hasattr(tick, 'bid') and hasattr(tick, 'ask'):
             symbol_name = tick.contract.symbol if hasattr(tick, 'contract') and tick.contract else args.symbol
             console.print(
-                f'  {symbol_name}  '
-                f'bid={getattr(tick, "bid", "")}'
-                f'  ask={getattr(tick, "ask", "")}'
-                f'  last={getattr(tick, "last", "")}'
-                f'  vol={getattr(tick, "volume", "")}'
+                f'  {escape(str(symbol_name))}  '
+                f'bid={escape(str(getattr(tick, "bid", "")))}'
+                f'  ask={escape(str(getattr(tick, "ask", "")))}'
+                f'  last={escape(str(getattr(tick, "last", "")))}'
+                f'  vol={escape(str(getattr(tick, "volume", "")))}'
             )
         else:
-            console.print(f'  {tick}')
+            console.print(f'  {escape(str(tick))}')
 
     sub = mmr.subscribe_ticks(args.symbol, on_tick, topic=args.topic,
                               exchange=args.exchange, currency=args.currency)
@@ -14059,11 +14065,11 @@ def _handle_history(mmr: MMR, args: argparse.Namespace):
             start_str = str(row['start'])[:19] if pd.notna(row['start']) else ''
             end_str = str(row['end'])[:19] if pd.notna(row['end']) else ''
             table.add_row(
-                str(row['symbol']),
-                row['name'] or '-',
-                row['bar_size'] or '-',
-                start_str,
-                end_str,
+                _cell(str(row['symbol'])),
+                _cell(row['name'] or '-'),
+                _cell(row['bar_size'] or '-'),
+                _cell(start_str),
+                _cell(end_str),
                 f"{int(row['rows']):,}",
             )
 
@@ -14081,7 +14087,7 @@ def _handle_history(mmr: MMR, args: argparse.Namespace):
 
     def _progress(text: str) -> None:
         if not _json_mode:
-            console.print(f'[dim]{text}[/dim]')
+            console.print(f'[dim]{escape(str(text))}[/dim]')
 
     if action == 'massive':
         _progress('Pulling Massive history via data_service...')
@@ -14112,7 +14118,7 @@ def _handle_history(mmr: MMR, args: argparse.Namespace):
             force=getattr(args, 'force', False),
         )
     else:
-        console.print(f'[yellow]Unknown history action: {action}[/yellow]')
+        console.print(f'[yellow]Unknown history action: {escape(str(action))}[/yellow]')
         return
 
     summary = _history_pull_summary(action, args, result)
@@ -14122,17 +14128,17 @@ def _handle_history(mmr: MMR, args: argparse.Namespace):
 
     if result.get('errors'):
         for err in result['errors']:
-            console.print(f'[red]  {err}[/red]')
+            console.print(f'[red]  {escape(str(err))}[/red]')
     for task in summary['tasks']:
         if task.get('start') is not None:
             state = 'ok' if task.get('ok') else 'FAILED'
-            console.print(f"[dim]  {task.get('symbol')} {task.get('start')} → {task.get('end')}: "
-                          f"{task.get('rows', 0)} rows written ({state})[/dim]")
+            console.print(f"[dim]  {escape(str(task.get('symbol')))} {escape(str(task.get('start')))} → {escape(str(task.get('end')))}: "
+                          f"{escape(str(task.get('rows', 0)))} rows written ({state})[/dim]")
 
     console.print(
-        f'[green]Done: {result["enqueued"]} enqueued, '
-        f'{result["completed"]} completed, '
-        f'{result["failed"]} failed[/green]'
+        f'[green]Done: {escape(str(result["enqueued"]))} enqueued, '
+        f'{escape(str(result["completed"]))} completed, '
+        f'{escape(str(result["failed"]))} failed[/green]'
     )
 
 
@@ -14214,7 +14220,7 @@ def _print_financial_df(df, title=None):
     for item in line_items:
         label = item.replace('_', ' ').title()
         cells = [_fmt_financial_value(df.iloc[i][item]) for i in range(len(df))]
-        table.add_row(label, *cells)
+        table.add_row(_cell(label), *cells)
 
     console.print(table)
 
@@ -14260,14 +14266,14 @@ def _handle_financials(mmr: MMR, args: argparse.Namespace):
                 return
             for filing in results:
                 section_label = section.replace('_', ' ').title()
-                console.print(f'\n[bold]{symbol} — {section_label}[/bold]')
-                console.print(f'[dim]Period: {filing.get("period_end", "?")}  '
-                              f'Filed: {filing.get("filing_date", "?")}  '
-                              f'URL: {filing.get("filing_url", "")}[/dim]')
+                console.print(f'\n[bold]{escape(str(symbol))} — {escape(str(section_label))}[/bold]')
+                console.print(f'[dim]Period: {escape(str(filing.get("period_end", "?")))}  '
+                              f'Filed: {escape(str(filing.get("filing_date", "?")))}  '
+                              f'URL: {escape(str(filing.get("filing_url", "")))}[/dim]')
                 console.print()
                 text = filing.get('text', '')
                 if text:
-                    console.print(text)
+                    console.print(text, markup=False)
                 else:
                     console.print('[dim]No text content[/dim]')
                 console.print()
@@ -14285,9 +14291,9 @@ def _handle_financials(mmr: MMR, args: argparse.Namespace):
                 df = mmr.cash_flow(symbol, limit=limit, timeframe=timeframe, source=source)
                 _print_financial_df(df, title=f'Cash Flow: {symbol} ({timeframe}){title_src}')
             else:
-                console.print(f'[yellow]Unknown financials action: {action}[/yellow]')
+                console.print(f'[yellow]Unknown financials action: {escape(str(action))}[/yellow]')
     except ValueError as e:
-        console.print(f'[red]{e}[/red]')
+        console.print(f'[red]{escape(str(e))}[/red]')
     except Exception as e:
         # TwelveDataError (unknown symbol, rate limits, bad api key) and
         # Massive's RESTException both subclass RuntimeError / Exception
@@ -14297,10 +14303,10 @@ def _handle_financials(mmr: MMR, args: argparse.Namespace):
         # api key", etc.).
         msg = str(e)
         if 'api credits' in msg.lower() or 'rate limit' in msg.lower():
-            console.print(f'[red]TwelveData rate limit hit: {msg}[/red]')
+            console.print(f'[red]TwelveData rate limit hit: {escape(str(msg))}[/red]')
             console.print('[dim]Tip: wait ~60s, reduce --limit, or upgrade plan credits/min.[/dim]')
         else:
-            console.print(f'[red]{type(e).__name__}: {msg}[/red]')
+            console.print(f'[red]{escape(str(type(e).__name__))}: {escape(str(msg))}[/red]')
 
 
 def _parse_relative_expiration(expr: str) -> int:
@@ -14435,7 +14441,7 @@ def _handle_news_fetch(args: argparse.Namespace):
         print_status(f'URL must start with http:// or https:// — got {url!r}', success=False)
         return
     if not _json_mode:
-        console.print(f'[dim]Fetching {url}...[/dim]')
+        console.print(f'[dim]Fetching {escape(str(url))}...[/dim]')
     try:
         body = _news_service_post('/v1/scrape', {
             'url': url,
@@ -14460,7 +14466,7 @@ def _handle_news_fetch(args: argparse.Namespace):
     # ``[/ˈpælənˌtɪər/]`` crashes with MarkupError. Title also goes
     # without markup so a `[BREAKING]` prefix doesn't trip it.
     console.print(f'\n[bold]{escape(title)}[/bold]')
-    console.print(f'[dim]via {src} — {len(md):,} chars of markdown[/dim]\n')
+    console.print(f'[dim]via {escape(str(src))} — {len(md):,} chars of markdown[/dim]\n')
     preview = md[:4000]
     console.print(preview, markup=False, highlight=False)
     if len(md) > 4000:
@@ -14472,7 +14478,7 @@ def _handle_news_search(args: argparse.Namespace):
     _news_service_health_or_die()
     query = ' '.join(args.query)
     if not _json_mode:
-        console.print(f'[dim]Searching ({args.engine}): {query!r}...[/dim]')
+        console.print(f'[dim]Searching ({escape(str(args.engine))}): {escape(repr(query))}...[/dim]')
     try:
         body = _news_service_post('/v1/search', {
             'query': query,
@@ -14497,7 +14503,7 @@ def _handle_news_search(args: argparse.Namespace):
         title = (r.get('title') or '')[:120]
         src = (r.get('source') or '')[:20]
         published = (r.get('published_at') or '')[:10]
-        table.add_row(src, published, f'{title}\n[dim]{r.get("url","")}[/dim]')
+        table.add_row(_cell(src), _cell(published), f'{escape(str(title))}\n[dim]{escape(str(r.get("url","")))}[/dim]')
     console.print(table)
 
 
@@ -14509,7 +14515,7 @@ def _handle_news_enrich(args: argparse.Namespace):
     q_suffix = f' {exchange}' if exchange else ''
     query = f'{ticker} stock{q_suffix} news'
     if not _json_mode:
-        console.print(f'[dim]Searching + scraping top {args.limit} articles for {ticker}...[/dim]')
+        console.print(f'[dim]Searching + scraping top {escape(str(args.limit))} articles for {escape(str(ticker))}...[/dim]')
     try:
         body = _news_service_post('/v1/search', {
             'query': query, 'engine': 'google_news', 'max_results': args.limit,
@@ -14552,8 +14558,8 @@ def _handle_news_enrich(args: argparse.Namespace):
     for e in enriched:
         mark = '[green]✓[/]' if e.get('ok') else '[red]✗[/]'
         console.print(f'\n{mark} [bold]{escape(e["title"][:120])}[/]')
-        console.print(f'[dim]{escape(str(e.get("source","")))} | {e.get("published_at","")} | via {e.get("fetcher","?")} | {e.get("markdown_chars",0):,} chars[/dim]')
-        console.print(f'[dim]{e["url"]}[/dim]')
+        console.print(f'[dim]{escape(str(e.get("source","")))} | {escape(str(e.get("published_at","")))} | via {escape(str(e.get("fetcher","?")))} | {e.get("markdown_chars",0):,} chars[/dim]')
+        console.print(f'[dim]{escape(str(e["url"]))}[/dim]')
         preview = e.get('markdown_preview', '')
         if preview:
             console.print(preview, markup=False, highlight=False)
@@ -14597,8 +14603,8 @@ def _handle_news_universe(args: argparse.Namespace):
         bodies_msg = 'with article bodies' if args.include_bodies else 'headlines only'
         window_msg = (f'last {since_hours}h' if since_hours else 'any age')
         console.print(
-            f'[dim]Scanning {len(symbols)} symbols from universe {args.universe!r} '
-            f'({bodies_msg}, {window_msg}, concurrency={args.concurrency})...[/dim]'
+            f'[dim]Scanning {len(symbols)} symbols from universe {escape(repr(args.universe))} '
+            f'({bodies_msg}, {window_msg}, concurrency={escape(str(args.concurrency))})...[/dim]'
         )
 
     def _is_fresh(published_iso: Optional[str]) -> bool:
@@ -14671,28 +14677,28 @@ def _handle_news_universe(args: argparse.Namespace):
 
     if not rows:
         console.print(
-            f'[dim]No fresh news for any symbol in {args.universe!r} '
+            f'[dim]No fresh news for any symbol in {escape(repr(args.universe))} '
             f'in the last {since_hours}h.[/dim]'
         )
         return
 
     console.print(
-        f'[bold]News-universe: {args.universe}[/] — '
+        f'[bold]News-universe: {escape(str(args.universe))}[/] — '
         f'{len(rows)} symbols with news (of {len(symbols)} scanned)\n'
     )
     for row in rows:
         sym = row['symbol']
         articles = row.get('articles', [])
         if not articles:
-            console.print(f'[dim]{sym}: no fresh news[/dim]')
+            console.print(f'[dim]{escape(str(sym))}: no fresh news[/dim]')
             continue
-        console.print(f'[bold cyan]{sym}[/]  '
+        console.print(f'[bold cyan]{escape(str(sym))}[/]  '
                       f'[dim]{len(articles)} article{"s" if len(articles)!=1 else ""}[/dim]')
         for a in articles:
             published = (a.get('published_at') or '')[:16].replace('T', ' ')
             src = a.get('source') or '?'
             console.print(f'  • [bold]{escape(a["title"][:120])}[/]')
-            console.print(f'    [dim]{published} | {escape(src)} | {a["url"]}[/dim]')
+            console.print(f'    [dim]{escape(str(published))} | {escape(src)} | {escape(str(a["url"]))}[/dim]')
             preview = a.get('markdown_preview', '')
             if preview:
                 console.print('    ' + preview, markup=False, highlight=False)
@@ -14717,24 +14723,24 @@ def _handle_news(mmr: MMR, args: argparse.Namespace):
                 return
             for a in articles:
                 tickers_str = ', '.join(a.get('tickers', []))
-                console.print(f'\n[bold]{a["title"]}[/bold]')
+                console.print(f'\n[bold]{escape(str(a["title"]))}[/bold]')
                 _meta = [str(x) for x in (a.get('published'), a.get('author'), tickers_str) if x]
-                console.print(f'[dim]{"  |  ".join(_meta)}[/dim]')
+                console.print(f'[dim]{escape(str("  |  ".join(_meta)))}[/dim]')
                 desc = a.get('description') or a.get('teaser', '')
                 if desc:
-                    console.print(desc)
+                    console.print(desc, markup=False)
                 insights = a.get('insights', [])
                 for ins in insights:
                     sentiment = ins.get('sentiment', '')
                     color = 'green' if sentiment == 'positive' else 'red' if sentiment == 'negative' else 'yellow'
                     reasoning = ins.get('reasoning', '')
                     console.print(
-                        f'  [{color}]{ins.get("ticker", "")}: {sentiment}[/{color}]'
-                        f'{"  — " + reasoning if reasoning else ""}'
+                        f'  [{color}]{escape(str(ins.get("ticker", "")))}: {escape(str(sentiment))}[/{color}]'
+                        f'{escape(str("  — " + reasoning if reasoning else ""))}'
                     )
                 url = a.get('url', '')
                 if url:
-                    console.print(f'[dim]{url}[/dim]')
+                    console.print(f'[dim]{escape(str(url))}[/dim]')
         else:
             df = mmr.news(ticker=ticker, limit=args.limit, source=args.source)
             if df.empty:
@@ -14747,7 +14753,7 @@ def _handle_news(mmr: MMR, args: argparse.Namespace):
                 df['teaser'] = df['teaser'].str[:60]
             print_df(df, title=title_label)
     except ValueError as e:
-        console.print(f'[red]{e}[/red]')
+        console.print(f'[red]{escape(str(e))}[/red]')
 
 
 def _handle_options(mmr: MMR, args: argparse.Namespace):
@@ -14766,7 +14772,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         symbol = args.symbol.upper()
         dates = mmr.options_expirations(symbol)
         if not dates:
-            console.print(f'[dim]No expiration dates found for {symbol}[/dim]')
+            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
             return
         import pandas as pd
         rows = []
@@ -14781,10 +14787,10 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         symbol = args.symbol.upper()
         expiration = _resolve_expiration(mmr, symbol, args.expiration) if args.expiration else None
         if args.expiration and expiration is None:
-            console.print(f'[dim]No expiration dates found for {symbol}[/dim]')
+            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
             return
         if expiration and expiration != args.expiration:
-            console.print(f'[dim]Using expiration: {expiration}[/dim]')
+            console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
         df = mmr.options_chain(
             symbol,
             expiration=expiration,
@@ -14793,7 +14799,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             strike_max=args.strike_max,
         )
         if df.empty:
-            console.print(f'[dim]No chain data for {symbol}[/dim]')
+            console.print(f'[dim]No chain data for {escape(str(symbol))}[/dim]')
             return
 
         # Format for display
@@ -14832,10 +14838,10 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         symbol = args.symbol.upper()
         expiration = _resolve_expiration(mmr, symbol, args.expiration)
         if not expiration:
-            console.print(f'[dim]No expiration dates found for {symbol}[/dim]')
+            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
             return
         if expiration != args.expiration:
-            console.print(f'[dim]Using expiration: {expiration}[/dim]')
+            console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
         data = mmr.options_implied(symbol, expiration, args.risk_free_rate)
         from trader.tools.chain import plot_market_implied_vs_constant_console
         plot_market_implied_vs_constant_console(
@@ -14850,10 +14856,10 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             return
         expiration = _resolve_expiration(mmr, symbol, args.expiration)
         if not expiration:
-            console.print(f'[dim]No expiration dates found for {symbol}[/dim]')
+            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
             return
         if expiration != args.expiration:
-            console.print(f'[dim]Using expiration: {expiration}[/dim]')
+            console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
         result = mmr.buy_option(
             symbol, expiration, args.strike, args.right,
             args.quantity, limit_price=args.limit, market=args.market,
@@ -14867,10 +14873,10 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
             return
         expiration = _resolve_expiration(mmr, symbol, args.expiration)
         if not expiration:
-            console.print(f'[dim]No expiration dates found for {symbol}[/dim]')
+            console.print(f'[dim]No expiration dates found for {escape(str(symbol))}[/dim]')
             return
         if expiration != args.expiration:
-            console.print(f'[dim]Using expiration: {expiration}[/dim]')
+            console.print(f'[dim]Using expiration: {escape(str(expiration))}[/dim]')
         result = mmr.sell_option(
             symbol, expiration, args.strike, args.right,
             args.quantity, limit_price=args.limit, market=args.market,
@@ -14878,7 +14884,7 @@ def _handle_options(mmr: MMR, args: argparse.Namespace):
         _print_trade_result(result, 'SELL', f'{symbol} {expiration} {args.strike}{args.right}')
 
     else:
-        console.print(f'[yellow]Unknown options action: {action}[/yellow]')
+        console.print(f'[yellow]Unknown options action: {escape(str(action))}[/yellow]')
 
 
 def _handle_forex(mmr: MMR, args: argparse.Namespace):
@@ -14918,9 +14924,9 @@ def _handle_forex(mmr: MMR, args: argparse.Namespace):
             print_dict(result, title=f'Convert: {args.amount} {args.from_currency.upper()} → {args.to_currency.upper()}{title_src}')
 
         else:
-            console.print(f'[yellow]Unknown forex action: {action}[/yellow]')
+            console.print(f'[yellow]Unknown forex action: {escape(str(action))}[/yellow]')
     except ValueError as e:
-        console.print(f'[red]{e}[/red]')
+        console.print(f'[red]{escape(str(e))}[/red]')
 
 
 SCAN_PRESETS = {
@@ -14959,7 +14965,7 @@ def _handle_movers(mmr: MMR, args: argparse.Namespace):
         console.print('[dim]No data[/dim]')
         return
 
-    console.print(f'[bold]{market.title()} Movers ({direction}) — {len(movers)} results[/bold]\n')
+    console.print(f'[bold]{escape(str(market.title()))} Movers ({direction}) — {len(movers)} results[/bold]\n')
 
     for m in movers:
         ticker = m['ticker']
@@ -14981,14 +14987,14 @@ def _handle_movers(mmr: MMR, args: argparse.Namespace):
         open_price = m.get('open', 0) or 0
         open_str = f' from ${open_price:,.2f}' if open_price else ''
         console.print(
-            f'[bold]{ticker}[/bold]  '
+            f'[bold]{escape(str(ticker))}[/bold]  '
             f'${close:,.2f}  '
             f'[{color}]{sign}{change:,.2f} ({sign}{change_pct:.2f}%){open_str}[/{color}]'
         )
 
         # Company name
         if name:
-            console.print(f'[dim]{name}[/dim]')
+            console.print(f'[dim]{escape(str(name))}[/dim]')
 
         # Stats line: volume, market cap, ratios
         stats = [f'vol {volume:,.0f}']
@@ -15003,7 +15009,7 @@ def _handle_movers(mmr: MMR, args: argparse.Namespace):
             val = ratios.get(label)
             if val is not None:
                 stats.append(f'{label.upper()} {val:g}')
-        console.print(f'[dim]{" | ".join(stats)}[/dim]')
+        console.print(f'[dim]{escape(str(" | ".join(stats)))}[/dim]')
 
         # News line
         headline = news.get('headline')
@@ -15012,8 +15018,8 @@ def _handle_movers(mmr: MMR, args: argparse.Namespace):
             sent_str = ''
             if sentiment:
                 sent_color = 'green' if 'positive' in sentiment.lower() else 'red' if 'negative' in sentiment.lower() else 'yellow'
-                sent_str = f'  [{sent_color}][{sentiment}][/{sent_color}]'
-            console.print(f'[dim italic]{headline}[/dim italic]{sent_str}')
+                sent_str = f'  [{sent_color}][{escape(str(sentiment))}][/{sent_color}]'
+            console.print(f'[dim italic]{escape(str(headline))}[/dim italic]{sent_str}')
 
         console.print()
 
@@ -15039,19 +15045,19 @@ def _handle_diagnose(mmr: MMR, args: argparse.Namespace):
 
     console.print(f'[bold]Portfolio Feed Diagnostic[/bold]')
     console.print(
-        f'  configured ib_account:     [cyan]{result.get("configured_ib_account") or "(none)"}[/cyan]'
+        f'  configured ib_account:     [cyan]{escape(str(result.get("configured_ib_account") or "(none)"))}[/cyan]'
     )
     console.print(
-        f'  managedAccounts():         {result.get("managed_accounts") or "[]"}'
+        f'  managedAccounts():         {escape(str(result.get("managed_accounts") or "[]"))}'
     )
     console.print(
-        f'  client.getAccounts():      {result.get("accounts_from_client") or "[]"}'
+        f'  client.getAccounts():      {escape(str(result.get("accounts_from_client") or "[]"))}'
     )
     console.print(
-        f'  MMR cache portfolio items: [bold]{result.get("cache_portfolio_count", 0)}[/bold]'
+        f'  MMR cache portfolio items: [bold]{escape(str(result.get("cache_portfolio_count", 0)))}[/bold]'
     )
     console.print(
-        f'  MMR cache positions:       [bold]{result.get("cache_position_count", 0)}[/bold]'
+        f'  MMR cache positions:       [bold]{escape(str(result.get("cache_position_count", 0)))}[/bold]'
     )
     console.print('')
     console.print('[bold]Per-account (raw IB):[/bold]')
@@ -15064,15 +15070,15 @@ def _handle_diagnose(mmr: MMR, args: argparse.Namespace):
         if 'positions_error' in info:
             errs.append(f"positions: {info['positions_error']}")
         console.print(
-            f'  account=[cyan]{acct}[/cyan]  '
-            f'portfolio={pc}  positions={poc}'
-            + (f'  [red]errors: {"; ".join(errs)}[/red]' if errs else '')
+            f'  account=[cyan]{escape(str(acct))}[/cyan]  '
+            f'portfolio={escape(str(pc))}  positions={escape(str(poc))}'
+            + (f'  [red]errors: {escape(str("; ".join(errs)))}[/red]' if errs else '')
         )
         for sample in info.get('portfolio_sample', []):
             console.print(
-                f'     - {sample["symbol"]:<8} {sample["secType"]:<5} '
+                f'     - {escape(str(sample["symbol"])):<8} {escape(str(sample["secType"])):<5} '
                 f'qty={sample["position"]:>8.0f}  mv=${sample["marketValue"]:>12,.2f}  '
-                f'acct=[dim]{sample["account"]}[/dim]'
+                f'acct=[dim]{escape(str(sample["account"]))}[/dim]'
             )
     console.print('')
     console.print(
@@ -15109,8 +15115,8 @@ def _handle_scan(mmr: MMR, args: argparse.Namespace):
         tbl.add_column('instruments', style='dim')
         for row in locs:
             tbl.add_row(
-                row.get('code', ''), row.get('name', ''),
-                ', '.join(row.get('instrument_types', []))[:40],
+                _cell(row.get('code', '')), _cell(row.get('name', '')),
+                _cell(', '.join(row.get('instrument_types', []))[:40]),
             )
         console.print(tbl)
         console.print(
@@ -15128,8 +15134,8 @@ def _handle_scan(mmr: MMR, args: argparse.Namespace):
         preset = args.preset or 'gainers'
         scan_code = SCAN_PRESETS.get(preset)
         if not scan_code:
-            console.print(f'[yellow]Unknown preset: {preset}. '
-                          f'Available: {", ".join(SCAN_PRESETS.keys())}[/yellow]')
+            console.print(f'[yellow]Unknown preset: {escape(str(preset))}. '
+                          f'Available: {escape(str(", ".join(SCAN_PRESETS.keys())))}[/yellow]')
             return
 
     df = mmr.scan(
@@ -15180,10 +15186,10 @@ def _handle_scan(mmr: MMR, args: argparse.Namespace):
         console.print(
             '[yellow]No results.[/yellow] '
             'IB\'s scanner is usually not configured for non-US exchanges '
-            f'([dim]{args.location}[/dim]) unless your account has explicit '
+            f'([dim]{escape(str(args.location))}[/dim]) unless your account has explicit '
             'market-data subscriptions for them.\n'
-            f'[dim]Try: [/dim][bold]ideas {args.preset or "gainers"} '
-            f'--location {args.location} --tickers SYM1 SYM2 SYM3[/bold]'
+            f'[dim]Try: [/dim][bold]ideas {escape(str(args.preset or "gainers"))} '
+            f'--location {escape(str(args.location))} --tickers SYM1 SYM2 SYM3[/bold]'
         )
         _print_scan_notes()
         return
@@ -15209,7 +15215,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             table.add_column('Filters', no_wrap=True)
             table.add_column('Indicators', no_wrap=True)
             for _, row in df.iterrows():
-                table.add_row(row['preset'], row['filters'], row['indicators'])
+                table.add_row(_cell(row['preset']), _cell(row['filters']), _cell(row['indicators']))
             console.print(table)
         return
 
@@ -15309,7 +15315,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         except Exception as ex:
             if not _json_mode:
                 console.print(
-                    f'[yellow]--news-bodies skipped ({type(ex).__name__}: {ex}) — '
+                    f'[yellow]--news-bodies skipped ({escape(str(type(ex).__name__))}: {escape(str(ex))}) — '
                     f'is the news service running? `cd ~/dev/scraper && ./docker.sh -g`. '
                     f'Scan results returned without article bodies.[/yellow]'
                 )
@@ -15332,14 +15338,14 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
         if mode == 'none':
             console.print('[dim]ETP filter off (--include-etp)[/dim]')
         elif excluded:
-            console.print(f'[yellow]ETP filter excluded {len(excluded)} ({what}; '
+            console.print(f'[yellow]ETP filter excluded {len(excluded)} ({escape(str(what))}; '
                           f'--include-etp to keep):[/yellow]')
             for e in excluded:
                 console.print(f"[yellow]  {escape(str(e.get('ticker')))}: "
                               f"{escape(str(e.get('reason')))}[/yellow]")
         else:
-            console.print(f'[dim]ETP filter: no {what} among candidates '
-                          f'({etp_summary.get("source")})[/dim]')
+            console.print(f'[dim]ETP filter: no {escape(str(what))} among candidates '
+                          f'({escape(str(etp_summary.get("source")))})[/dim]')
         if etp_summary.get('metadata_error'):
             console.print(f"[yellow]Warning: ETP metadata unavailable — "
                           f"{escape(str(etp_summary['metadata_error']))}; only the curated "
@@ -15352,14 +15358,14 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
                 '[dim]No ideas found.[/dim]\n'
                 '[dim]The IB scanner may not support this location, or your account '
                 'may lack market data subscriptions for it.[/dim]\n'
-                f'[dim]Try: ideas {args.preset} --location {args.location} '
+                f'[dim]Try: ideas {escape(str(args.preset))} --location {escape(str(args.location))} '
                 '--tickers SYM1 SYM2 SYM3[/dim]'
             )
         else:
             console.print('[dim]No ideas found[/dim]')
         return
 
-    console.print(f'[bold]{title}[/bold]  ({len(df)} results)')
+    console.print(f'[bold]{escape(title)}[/bold]  ({len(df)} results)')
     _print_etp_summary()
     console.print()
 
@@ -15377,13 +15383,13 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
 
         # Header: ticker, price, change, signal, score
         name = row.get('name', '')
-        name_str = f'  [dim]{name}[/dim]' if name and name == name else ''
+        name_str = f'  [dim]{escape(str(name))}[/dim]' if name and name == name else ''
         console.print(
-            f'[bold]{ticker}[/bold]{name_str}  '
+            f'[bold]{escape(str(ticker))}[/bold]{name_str}  '
             f'${price:,.2f}  '
             f'[{color}]{sign}{change_pct:.2f}%[/{color}]  '
-            f'[{sig_color}]{signal}[/{sig_color}]  '
-            f'[dim]score {score}[/dim]'
+            f'[{sig_color}]{escape(str(signal))}[/{sig_color}]  '
+            f'[dim]score {escape(str(score))}[/dim]'
         )
 
         # Indicators line
@@ -15405,7 +15411,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             if val is not None and val == val:
                 indicators.append(f'{ema_col.upper()} {val:.2f}')
         if indicators:
-            console.print(f'[dim]vol {volume:,.0f} | {" | ".join(indicators)}[/dim]')
+            console.print(f'[dim]vol {volume:,.0f} | {escape(str(" | ".join(indicators)))}[/dim]')
         else:
             console.print(f'[dim]vol {volume:,.0f}[/dim]')
 
@@ -15425,7 +15431,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
                 else:
                     fund_parts.append(f'{label} {val:g}')
         if fund_parts:
-            console.print(f'[dim]{" | ".join(fund_parts)}[/dim]')
+            console.print(f'[dim]{escape(str(" | ".join(fund_parts)))}[/dim]')
 
         # News line (if present)
         headline = row.get('headline')
@@ -15434,8 +15440,8 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             sent_str = ''
             if sentiment and sentiment == sentiment:
                 sent_color = 'green' if 'positive' in str(sentiment).lower() else 'red' if 'negative' in str(sentiment).lower() else 'yellow'
-                sent_str = f'  [{sent_color}][{sentiment}][/{sent_color}]'
-            console.print(f'[dim italic]{headline}[/dim italic]{sent_str}')
+                sent_str = f'  [{sent_color}][{escape(str(sentiment))}][/{sent_color}]'
+            console.print(f'[dim italic]{escape(str(headline))}[/dim italic]{sent_str}')
 
         # Article body (from --news-bodies)
         body = row.get('news_body')
@@ -15445,7 +15451,7 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
             if nt:
                 console.print(f'  [bold]{escape(nt[:100])}[/bold]')
             if nu:
-                console.print(f'  [dim]{nu}[/dim]')
+                console.print(f'  [dim]{escape(str(nu))}[/dim]')
             # Render body with markup off (article markdown contains [bracketed]
             # text that rich would mis-parse — same risk as news-fetch).
             console.print('  ' + str(body), markup=False, highlight=False)
@@ -15501,7 +15507,7 @@ def _handle_stream(args: argparse.Namespace):
         accessor = UniverseAccessor(duckdb_path, universe_library)
         universe = accessor.get(args.universe)
         if not universe.security_definitions:
-            console.print(f'[red]Universe "{args.universe}" is empty or does not exist[/red]')
+            console.print(f'[red]Universe "{escape(str(args.universe))}" is empty or does not exist[/red]')
             return
         symbols = [d.symbol for d in universe.security_definitions]
     elif args.symbols:
@@ -15511,7 +15517,7 @@ def _handle_stream(args: argparse.Namespace):
         return
 
     mode_label = 'quotes' if use_quotes else ('trades' if args.trades else 'aggs')
-    console.print(f'[dim]Streaming {", ".join(symbols)} ({mode_label}, feed={massive_feed}, Ctrl+C to stop)...[/dim]')
+    console.print(f'[dim]Streaming {escape(str(", ".join(symbols)))} ({mode_label}, feed={escape(str(massive_feed))}, Ctrl+C to stop)...[/dim]')
 
     # Price format: 5 decimal places for forex, 2 for everything else
     pfmt = '.5f' if is_forex else '.2f'
@@ -15522,15 +15528,15 @@ def _handle_stream(args: argparse.Namespace):
         label = f'{sym}/{ccy}' if is_forex and ccy else sym
         t = ticker.time.strftime('%H:%M:%S') if ticker.time else ''
         console.print(
-            f'  {t}  {label:8s}'
+            f'  {t}  {escape(str(label)):8s}'
             f'  O={ticker.open:{pfmt}}  H={ticker.high:{pfmt}}  L={ticker.low:{pfmt}}  C={ticker.close:{pfmt}}'
-            f'  V={ticker.volume}'
+            f'  V={escape(str(ticker.volume))}'
         )
 
     def on_trade(ticker):
         sym = ticker.contract.symbol if ticker.contract else '?'
         t = ticker.time.strftime('%H:%M:%S.%f')[:12] if ticker.time else ''
-        console.print(f'  {t}  {sym:6s}  last={ticker.last:{pfmt}}  size={ticker.lastSize}')
+        console.print(f'  {t}  {escape(str(sym)):6s}  last={ticker.last:{pfmt}}  size={escape(str(ticker.lastSize))}')
 
     def on_quote(ticker):
         sym = ticker.contract.symbol if ticker.contract else '?'
@@ -15538,7 +15544,7 @@ def _handle_stream(args: argparse.Namespace):
         label = f'{sym}/{ccy}' if is_forex and ccy else sym
         t = ticker.time.strftime('%H:%M:%S.%f')[:12] if ticker.time else ''
         console.print(
-            f'  {t}  {label:8s}'
+            f'  {t}  {escape(str(label)):8s}'
             f'  bid={ticker.bid:{pfmt}}  ask={ticker.ask:{pfmt}}  mid={ticker.last:{pfmt}}'
         )
 
@@ -15626,7 +15632,7 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
             return
         universe = accessor.get(args.name)
         if not universe.security_definitions:
-            console.print(f'[dim]Universe "{args.name}" is empty[/dim]')
+            console.print(f'[dim]Universe "{escape(str(args.name))}" is empty[/dim]')
             return
         rows = [{
             'conId': d.conId,
@@ -15641,7 +15647,7 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
 
     elif action == 'create':
         accessor.update(Universe(args.name, []))
-        console.print(f'[green]Created universe: {args.name}[/green]')
+        console.print(f'[green]Created universe: {escape(str(args.name))}[/green]')
 
     elif action == 'delete':
         # Asked of the stored names themselves, not of list_universes(), which
@@ -15657,7 +15663,7 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
             console.print('[dim]Cancelled[/dim]')
             return
         accessor.delete(args.name)
-        console.print(f'[green]Deleted universe: {args.name}[/green]')
+        console.print(f'[green]Deleted universe: {escape(str(args.name))}[/green]')
 
     elif action == 'add':
         # Accept --exchange/--currency/--sectype so non-US symbols resolve
@@ -15669,7 +15675,7 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
         sec_type = getattr(args, 'sectype', 'STK') or 'STK'
         if exchange and not currency:
             console.print(
-                f'[yellow]Warning: --exchange {exchange} given without --currency. '
+                f'[yellow]Warning: --exchange {escape(str(exchange))} given without --currency. '
                 f'For ASX use --currency AUD, SEHK → HKD, TSE → JPY, etc.[/yellow]'
             )
         for symbol in args.symbols:
@@ -15683,29 +15689,29 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
                     if not exchange:
                         hint = (' (try --exchange ASX --currency AUD '
                                 'if this is an Australian listing)')
-                    console.print(f'[yellow]Could not resolve: {symbol}{hint}[/yellow]')
+                    console.print(f'[yellow]Could not resolve: {escape(str(symbol))}{hint}[/yellow]')
                     continue
                 accessor.insert(args.name, defs[0])
                 console.print(
-                    f'[green]Added {defs[0].symbol} '
-                    f'(conId={defs[0].conId}, exchange={defs[0].primaryExchange or defs[0].exchange}) '
-                    f'to {args.name}[/green]'
+                    f'[green]Added {escape(str(defs[0].symbol))} '
+                    f'(conId={escape(str(defs[0].conId))}, exchange={escape(str(defs[0].primaryExchange or defs[0].exchange))}) '
+                    f'to {escape(str(args.name))}[/green]'
                 )
             except ConnectionError:
                 console.print('[red]Cannot resolve symbols: trader_service not connected[/red]')
                 return
             except Exception as e:
-                console.print(f'[red]Error resolving {symbol}: {e}[/red]')
+                console.print(f'[red]Error resolving {escape(str(symbol))}: {escape(str(e))}[/red]')
 
     elif action == 'remove':
         universe = accessor.get(args.name)
         if not universe.security_definitions:
-            console.print(f'[yellow]Universe "{args.name}" is empty[/yellow]')
+            console.print(f'[yellow]Universe "{escape(str(args.name))}" is empty[/yellow]')
             return
         conid = getattr(args, 'conid', None)
         rows, listings = _rows_to_remove(universe.security_definitions, args.symbol, conid)
         if conid is None and not listings:
-            console.print(f'[yellow]Symbol "{args.symbol}" not found in {args.name}[/yellow]')
+            console.print(f'[yellow]Symbol "{escape(str(args.symbol))}" not found in {escape(str(args.name))}[/yellow]')
             return
         if not rows:
             # Nothing is written: either the ticker names several listings
@@ -15729,21 +15735,21 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
         ]
         accessor.update(universe)
         if conid is None:
-            console.print(f'[green]Removed {args.symbol} from {args.name}[/green]')
+            console.print(f'[green]Removed {escape(str(args.symbol))} from {escape(str(args.name))}[/green]')
         else:
-            console.print(f'[green]Removed {args.symbol} (conId {conid}) from {args.name}[/green]')
+            console.print(f'[green]Removed {escape(str(args.symbol))} (conId {escape(str(conid))}) from {escape(str(args.name))}[/green]')
 
     elif action == 'import':
         csv_path = Path(args.csv_file).expanduser()
         if not csv_path.exists():
-            console.print(f'[red]File not found: {csv_path}[/red]')
+            console.print(f'[red]File not found: {escape(str(csv_path))}[/red]')
             return
         csv_content = csv_path.read_text()
         count = accessor.update_from_csv_str(args.name, csv_content)
-        console.print(f'[green]Imported {count} symbols into {args.name}[/green]')
+        console.print(f'[green]Imported {escape(str(count))} symbols into {escape(str(args.name))}[/green]')
 
     else:
-        console.print(f'[yellow]Unknown universe action: {action}[/yellow]')
+        console.print(f'[yellow]Unknown universe action: {escape(str(action))}[/yellow]')
 
 
 def _handle_watch_dashboard(args: argparse.Namespace):
@@ -15772,7 +15778,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
         accessor = UniverseAccessor(duckdb_path, universe_library)
         universe = accessor.get(args.universe)
         if not universe.security_definitions:
-            console.print(f'[red]Universe "{args.universe}" is empty or does not exist[/red]')
+            console.print(f'[red]Universe "{escape(str(args.universe))}" is empty or does not exist[/red]')
             return
         symbols = [d.symbol for d in universe.security_definitions]
     elif args.symbols:
@@ -15874,7 +15880,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
             except Exception as e:
                 console.print(
                     f'[yellow]Could not fetch prior closes for Δ% baseline '
-                    f'({type(e).__name__}: {e}). Falling back to bar-open Δ%.[/yellow]'
+                    f'({escape(str(type(e).__name__))}: {escape(str(e))}). Falling back to bar-open Δ%.[/yellow]'
                 )
         else:  # twelvedata — pull previous_close from TD /quote per symbol (cheap, ~1 credit each)
             try:
@@ -15897,7 +15903,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
             except Exception as e:
                 console.print(
                     f'[yellow]Could not fetch prior closes for Δ% baseline '
-                    f'({type(e).__name__}: {e}). Falling back to bar-open Δ%.[/yellow]'
+                    f'({escape(str(type(e).__name__))}: {escape(str(e))}). Falling back to bar-open Δ%.[/yellow]'
                 )
 
     # Per-symbol state, written by reactive callbacks (different threads),
@@ -16020,9 +16026,9 @@ def _handle_watch_dashboard(args: argparse.Namespace):
                         spread = format(float(ask) - float(bid), pfmt)
                 except (TypeError, ValueError):
                     pass
-                tbl.add_row(_fmt_time(e.get('time')), label,
+                tbl.add_row(_fmt_time(e.get('time')), _cell(label),
                             _fmt_price(bid), _fmt_price(ask),
-                            _fmt_price(mid), spread)
+                            _fmt_price(mid), _cell(spread))
             return tbl
 
         if use_trades:
@@ -16033,7 +16039,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
             tbl.add_column('Size', justify='right', style='dim')
             for sym in symbols:
                 e = snap.get(sym, {'symbol': sym})
-                tbl.add_row(_fmt_time(e.get('time')), sym,
+                tbl.add_row(_fmt_time(e.get('time')), _cell(sym),
                             _fmt_price(e.get('last')),
                             _fmt_volume(e.get('last_size')))
             return tbl
@@ -16064,7 +16070,7 @@ def _handle_watch_dashboard(args: argparse.Namespace):
                 pass
             baseline_cell = _fmt_price(base) if prev_close else _fmt_price(o)
             tbl.add_row(
-                _fmt_time(e.get('time')), sym,
+                _fmt_time(e.get('time')), _cell(sym),
                 _fmt_price(last), pct_str,
                 baseline_cell, _fmt_price(e.get('high')), _fmt_price(e.get('low')),
                 _fmt_volume(e.get('volume')),
@@ -16072,14 +16078,14 @@ def _handle_watch_dashboard(args: argparse.Namespace):
         return tbl
 
     console.print(
-        f'[dim]Watching {", ".join(symbols)} via {source_label} ({mode_label}, '
-        f'feed={feed}, Ctrl+C to stop)...[/dim]'
+        f'[dim]Watching {escape(str(", ".join(symbols)))} via {source_label} ({mode_label}, '
+        f'feed={escape(str(feed))}, Ctrl+C to stop)...[/dim]'
     )
 
     try:
         reactive.start(symbols=symbols, data_type=data_type)
     except Exception as ex:
-        console.print(f'[red]Failed to start {source_label} stream: {ex}[/red]')
+        console.print(f'[red]Failed to start {source_label} stream: {escape(str(ex))}[/red]')
         if source == 'twelvedata':
             console.print(
                 '[yellow]Hint: TwelveData WebSocket access requires a Pro plan or higher.[/yellow]'
@@ -16490,7 +16496,7 @@ def repl(mmr: MMR):
         console.print('[yellow]trader_service cannot be asked which account it is on: the prompt shows \\[offline][/yellow]')
     link_at_start = service_link.current()
     if link_at_start is not None:
-        console.print(f'[bold yellow]the service reports its link to IB is not healthy: {link_at_start[0]}[/bold yellow]'
+        console.print(f'[bold yellow]the service reports its link to IB is not healthy: {escape(str(link_at_start[0]))}[/bold yellow]'
                       ' (see `status`)')
 
     _last_interrupt = [0.0]
@@ -16540,7 +16546,20 @@ def repl(mmr: MMR):
             # argparse calls sys.exit on parse errors; catch it in REPL
             continue
 
-        if not dispatch(mmr, args):
+        try:
+            go_on = dispatch(mmr, args)
+        except Exception as error:
+            # A command that raised where the dispatcher has no guard of its
+            # own (the link check before the command; a report the console
+            # could not print) used to end the whole session. It is reported
+            # - as text, by a print that cannot fail on what the text holds -
+            # and the prompt comes back: the next command typed is a new
+            # request, not a retry of this one.
+            _print_words(f'{type(error).__name__}: {error}', 'red')
+            _print_words('The command above ended in an error and may not have completed: check its '
+                         'effect (`orders`, `portfolio`) before repeating it.', 'yellow')
+            continue
+        if not go_on:
             break
 
     console.print('[dim]Goodbye.[/dim]')
@@ -16758,7 +16777,7 @@ def main():
                 mmr.connect(probe=True)
             except Exception as e:
                 if not getattr(args, 'json', False):
-                    console.print(f'[yellow]Warning: could not connect to trader_service: {e}[/yellow]')
+                    console.print(f'[yellow]Warning: could not connect to trader_service: {escape(str(e))}[/yellow]')
                     console.print('[yellow]Some commands may fail.[/yellow]')
 
         try:
@@ -16785,7 +16804,7 @@ def main():
         try:
             mmr.connect()
         except Exception as e:
-            console.print(f'[yellow]Warning: could not connect to trader_service: {e}[/yellow]')
+            console.print(f'[yellow]Warning: could not connect to trader_service: {escape(str(e))}[/yellow]')
             console.print('[yellow]Some commands may fail.[/yellow]')
         try:
             repl(mmr)
