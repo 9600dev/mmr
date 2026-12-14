@@ -1333,7 +1333,6 @@ class TestAPositionOfUnknownSizeIsNotClosed:
         row = mmr.portfolio().iloc[0]                       # ... and the server serves it from its cache
         assert row['symbol'] == 'AMD' and math.isnan(row['position'])
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_24)
     @pytest.mark.parametrize('argv', ['close AMD --quantity 5 --yes', 'close AMD --yes',
                                       'close --conid 4391 --quantity 5 --yes'])
     def test_the_command_line_sends_nothing(self, argv):
@@ -2826,7 +2825,6 @@ class TestTheTypedOrderIsTheBrokerOrder:
         assert not result.is_success() and str(result.error).startswith('REJECTED')
         assert _at_the_broker(trader) == []
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_24)
     def test_a_close_never_adds_to_the_position(self, live):
         """Long 100 at the broker, the SDK's row says NaN: `close --quantity 5`
         arrives as BUY 5 and the server places it as an open beside the long."""

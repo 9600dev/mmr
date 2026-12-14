@@ -4226,11 +4226,25 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
         symbol = str(target).upper()
 
     # Resolve the live position (portfolio first, then raw positions).
+    #
+    # A row answers only when its size is a finite number. NaN is what the
+    # server reports for a position IB has listed and not yet sized; read as a
+    # size it is "not above zero", so the close was sent as a BUY, for any
+    # quantity (BUG-24). Such a row says nothing and the next read is asked;
+    # what may then be sent, and what is said when nothing is, is the SDK's own
+    # rule for the same state (trader/trading/close_order.py).
+    from trader.trading.close_order import close_order, finite_size, unreadable_size_refusal
     pos_size = None
+    unreadable = None       # the size of the portfolio row, when it stated no number
+    positions_said = ''     # what the positions read answered, when that was no number either
     df = mmr.portfolio()
-    for frame in (df, None):
+    for reader, frame in (('portfolio', df), ('positions', None)):
         if frame is None:
-            frame = mmr.positions()
+            try:
+                frame = mmr.positions()
+            except Exception as ex:
+                positions_said = f'the positions report could not be read ({type(ex).__name__}: {ex})'
+                continue
         if frame.empty or 'symbol' not in frame.columns:
             continue
         if con_id is not None and 'conId' in frame.columns:
@@ -4244,25 +4258,52 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
                 return
         if not match.empty:
             row0 = match.iloc[0]
-            pos_size = float(row0['position'])
+            size = float(row0['position'])
             symbol = str(row0['symbol'])
             if 'conId' in frame.columns and row0.get('conId'):
                 con_id = int(row0['conId'])
+            if finite_size(size) is None:
+                if reader == 'portfolio':
+                    unreadable = size
+                else:
+                    positions_said = f'the positions report says {size!r}'
+                continue
+            pos_size = size
             break
+
+    # `--quantity 0` is no quantity: it means the whole position, as it did.
+    requested = args.quantity or None
+    if unreadable is not None:
+        # The portfolio row stated no size. The positions read may confirm the
+        # one order that was sent in this state and reduces - a stated quantity
+        # against a short; anything else sends nothing.
+        refusal = unreadable_size_refusal(symbol or con_id, unreadable, pos_size, requested,
+                                          reported_as=positions_said)
+        if refusal:
+            print_status(refusal, success=False)
+            return
+    elif pos_size is None and positions_said:
+        print_status(f'close {symbol or con_id}: the position size could not be read - the portfolio summary '
+                     f'lists no such position and {positions_said}. Nothing was sent.', success=False)
+        return
 
     if pos_size is None or pos_size == 0.0:
         print_status(f'{symbol or con_id}: no open position — nothing to close', success=False)
         return
 
-    close_qty = abs(args.quantity) if args.quantity else abs(pos_size)
+    plan = close_order(pos_size, requested)
+    if plan.refusal:
+        print_status(f'close {symbol}: {plan.refusal}. Nothing was sent.', success=False)
+        return
+    close_qty = plan.quantity
     # Never close more than we hold — an oversized close would flip the position
-    # into an equal-and-opposite one at market rather than flattening it.
-    if close_qty > abs(pos_size):
+    # into an equal-and-opposite one at market rather than flattening it
+    # (close_order clamps; this says so).
+    if requested is not None and abs(requested) > abs(pos_size):
         console.print(
-            f'[yellow]{symbol}: requested {close_qty} exceeds position '
+            f'[yellow]{symbol}: requested {abs(requested)} exceeds position '
             f'{abs(pos_size)}; clamping to {abs(pos_size)} to avoid flipping the '
             f'position.[/yellow]')
-        close_qty = abs(pos_size)
 
     ok = _confirm(f'Close {symbol} ({close_qty:g} shares) at market? [y/N] ', args.yes)
     if ok is None:

@@ -24,6 +24,7 @@ from trader.messaging.clientserver import consume, RPCClient, TopicPubSub, pack,
 from trader.messaging.data_service_api import DataServiceApi
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.base_currency import to_base
+from trader.trading.close_order import close_order, finite_size, unreadable_size_refusal
 from trader.trading.strategy import StrategyConfig, StrategyState
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -3023,6 +3024,17 @@ class MMR:
         local universe).
         If *skip_risk_gate* is True, bypasses risk gate checks (used by close-all).
         If *_pos_size* is provided, skip the portfolio lookup (caller already has it).
+
+        The side and the clamp come from a position size that is a finite,
+        non-zero number, and from nothing else (``close_order``). A size that
+        is not one (NaN is what the server reports for a position IB has not
+        sized) used to read as a short - `pos_size > 0` is False - and the
+        clamp let every quantity through, so `close --quantity 5` on such a
+        row sent BUY 5 and the server placed it beside the long (BUG-24). The
+        positions read is asked instead, and the one order that still goes
+        out is that BUY where the read confirms it reduces: a stated quantity
+        against a reported short, clamped to it. Anything else sends nothing
+        and says what each read answered.
         """
         if _pos_size is not None:
             pos_size = _pos_size
@@ -3047,15 +3059,27 @@ class MMR:
         if pos_size == 0:
             return SuccessFail.fail(error=f"Position for {symbol} is zero")
 
-        close_qty = abs(quantity) if quantity is not None else abs(pos_size)
-        # Clamp: closing more than we hold would flip the position into an
-        # equal-and-opposite one at market instead of flattening it.
-        if close_qty > abs(pos_size):
+        if finite_size(pos_size) is None:
+            # No side and no bound can be read off this size. Ask the positions
+            # read; only today's BUY, where that read confirms it reduces a
+            # short, is still sent (see the docstring).
+            reported = self._position_size_from_positions(symbol, con_id)
+            refusal = unreadable_size_refusal(symbol, pos_size, reported, quantity)
+            if refusal or reported is None:         # no report is always a refusal
+                return SuccessFail.never_sent(error=refusal)
+            pos_size = reported
+
+        plan = close_order(pos_size, quantity)
+        if plan.refusal:
+            return SuccessFail.never_sent(error=f'close {symbol}: {plan.refusal}. Nothing was sent.')
+        close_qty, action = plan.quantity, plan.action
+        # Clamped (by close_order): closing more than we hold would flip the
+        # position into an equal-and-opposite one at market instead of
+        # flattening it.
+        if quantity is not None and abs(quantity) > abs(pos_size):
             logging.warning(
                 'close_position(%s): requested %s exceeds position %s; clamping to '
-                'position size to avoid a flip', symbol, close_qty, abs(pos_size))
-            close_qty = abs(pos_size)
-        action = 'SELL' if pos_size > 0 else 'BUY'
+                'position size to avoid a flip', symbol, abs(quantity), abs(pos_size))
 
         # The contract must be the one for THIS position. The cache used to be
         # read by symbol alone and con_id was never compared, so with two
@@ -3125,6 +3149,38 @@ class MMR:
         if result.is_success():
             result.notes = self._market_order_notes(contract)
         return result
+
+    def _position_size_from_positions(self, symbol: str, con_id: Optional[int]) -> Optional[float]:
+        """The signed size the positions read reports for one holding, or None.
+
+        For a close whose own size is unreadable. By conId when it is known,
+        else by ticker - and a ticker two listings share names neither. The
+        rows of the instrument are summed, which is how the server reads the
+        same report when it classifies the order (``Trader._signed_position``).
+        None when the read failed, lists no such row, or the size it states
+        is not a finite number: this never raises, and it leaves the numbered
+        rows `close N` reads as they were.
+        """
+        rows = getattr(self, '_position_map', {})
+        try:
+            frame = self.positions()
+            if frame.empty or 'position' not in frame.columns:
+                return None
+            if con_id is not None and 'conId' in frame.columns:
+                match = frame[frame['conId'].astype('int64') == int(con_id)]
+            else:
+                match = frame[frame['symbol'] == symbol]
+                if 'conId' in match.columns and match['conId'].nunique() > 1:
+                    return None
+            if match.empty:
+                return None
+            return finite_size(sum(float(size) for size in match['position']))
+        except Exception as ex:
+            logging.warning('close %s: the positions report could not be read (%s: %s)',
+                            symbol, type(ex).__name__, ex)
+            return None
+        finally:
+            self._position_map = rows
 
     def _close_strategy_holdings(self, symbol: str, con_id: int):
         """Hand every strategy holding of ``con_id`` to its executor.
