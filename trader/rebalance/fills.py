@@ -28,6 +28,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
@@ -151,6 +152,38 @@ class SleeveFillsStore:
                      commission=None if r[5] is None else float(r[5]),
                      exec_id=str(r[6]), order_id=str(r[7]), proposal_id=int(r[8]), recorded_at=r[9])
                 for r in self.db.execute_atomic(_read)]
+
+
+class SplitHistoryStore:
+    """Read ``corporate_splits`` in the HISTORY DuckDB (``history_duckdb_path``) - never written here.
+
+    The table is kept by ``scripts/fetch_splits.py``. A history database that
+    does not exist is an error, not an empty history, and is never created by
+    asking: the planner refuses ``SPLITS_UNREADABLE``. So is a database
+    without the table (the query raises).
+    """
+
+    def __init__(self, duckdb_path: str):
+        from trader.data.duckdb_store import DuckDBConnection
+        if not Path(duckdb_path).expanduser().is_file():
+            raise FileNotFoundError(f'history database not found: {duckdb_path}')
+        self.db = DuckDBConnection.get_instance(duckdb_path)
+
+    def splits_for(self, tickers: Sequence[str]) -> dict[str, list[dict]]:
+        """ticker (upper-cased) -> its rows as stored, in execution-date order."""
+        names = sorted({str(ticker).upper() for ticker in tickers})
+        if not names:
+            return {}
+
+        def _read(conn) -> list:
+            return conn.execute(
+                'SELECT ticker, execution_date, split_from, split_to FROM corporate_splits '
+                'WHERE list_contains(?, upper(ticker)) ORDER BY ticker, execution_date', [names]).fetchall()
+        found: dict[str, list[dict]] = {}
+        for ticker, execution_date, split_from, split_to in self.db.execute_atomic(_read):
+            found.setdefault(str(ticker).upper(), []).append({
+                'ticker': ticker, 'execution_date': execution_date, 'split_from': split_from, 'split_to': split_to})
+        return found
 
 
 @dataclass(frozen=True)

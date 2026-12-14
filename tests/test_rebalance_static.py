@@ -84,7 +84,7 @@ def test_ports_cannot_express_a_trading_action():
     methods = set()
     for proto in (ports.ProposalReader, ports.Broker, ports.Pricer, ports.Proposer, ports.Gateway):
         methods |= {m for m in vars(proto) if not m.startswith('_')}
-    for proto in (ports.FillsJournal,):
+    for proto in (ports.FillsJournal, ports.SplitHistory):
         methods |= {m for m in vars(proto) if not m.startswith('_')}
     # Reads, one PENDING-proposal write, one write to the journal the package owns (D13). No trade.
     # (`price_many`, 2026-12-09: `price` for a list in one request - a read. One at a time, `status`
@@ -92,6 +92,9 @@ def test_ports_cannot_express_a_trading_action():
     # (`sleeve_fills`, 2026-12-14, decision 70: the journal's rows - a read. `plan` and `propose` refuse
     # exactly when `reconcile` would add a row, and which executions the journal holds is a question
     # per-ticker sums cannot answer.)
+    # (`splits_for`, 2026-12-15, decision 44: the recorded split rows of the journaled tickers - a read
+    # of `corporate_splits`. A journaled fill is counted in today's shares; without it a sleeve read its
+    # own post-split shares as outside shares and bought the name again.)
     assert methods == {'proposals_in_group', 'stock_positions', 'account_net_liquidation', 'execution_evidence',
                        'price', 'price_many', 'sleeve_holdings', 'sleeve_fills', 'record_fills', 'ensure_group',
-                       'propose'}
+                       'propose', 'splits_for'}

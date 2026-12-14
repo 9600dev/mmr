@@ -104,6 +104,9 @@ class FakeGateway:
     whose id is never a receipt's - shares the journal holds that no execution of the broker accounts for.
     ``evidence`` is what ``execution_evidence`` returns (default: nothing observed,
     everything complete); ``fail_evidence`` makes it raise like a dead RPC.
+    ``splits`` is the split history (``corporate_splits`` rows by ticker, :func:`split`); the default
+    is a history that can be read and records no split. ``fail_splits`` makes the read raise, like a
+    history database that is not there.
     """
 
     FORBIDDEN = ('approve', 'buy', 'sell', 'cancel', 'cancel_all', 'close_position', 'reject',
@@ -114,7 +117,10 @@ class FakeGateway:
                  prices: Optional[Mapping[str, Optional[float]]] = None, fail_positions: bool = False,
                  fills: Optional[Mapping[str, Mapping[str, float]]] = None,
                  evidence: ExecutionEvidence | None = None, fail_evidence: bool = False,
-                 net_liquidation: Optional[float] = None, rows: Sequence[Fill] = ()):
+                 net_liquidation: Optional[float] = None, rows: Sequence[Fill] = (),
+                 splits: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None, fail_splits: bool = False):
+        self.splits = {ticker: list(records) for ticker, records in (splits or {}).items()}
+        self.fail_splits = fail_splits
         self.proposals = list(proposals)
         self.positions = dict(positions or {})
         self.prices = dict(prices or {})
@@ -183,9 +189,16 @@ class FakeGateway:
             explained[f.ticker] = explained.get(f.ticker, 0.0) + f.quantity
         for ticker, total in sorted(self.journal.get(sleeve, {}).items()):
             rest = total - explained.get(ticker, 0.0)
-            if abs(rest) > 1e-12:                            # seeded as a sum: no execution id of the broker's
+            if not abs(rest) <= 1e-12:                       # seeded as a sum (a NaN one too): no execution id of the broker's
                 rows.append(journaled(f'{SEEDED_AS_A_SUM}:{sleeve}:{ticker}', ticker, rest, sleeve=sleeve))
         return rows
+
+    def splits_for(self, tickers: Sequence[str]) -> Mapping[str, Sequence[Mapping[str, Any]]]:
+        self.calls.append(('splits_for', {'tickers': list(tickers)}))
+        if self.fail_splits:
+            raise FileNotFoundError('history database not found')
+        wanted = {str(ticker).upper() for ticker in tickers}
+        return {ticker: list(records) for ticker, records in self.splits.items() if ticker.upper() in wanted}
 
     def record_fills(self, fills: Sequence[Fill]) -> int:
         self.calls.append(('record_fills', {'n': len(fills)}))
@@ -229,11 +242,40 @@ SEEDED_AS_A_SUM = 'seeded-as-a-sum'      # the exec_id prefix of the row a seede
 
 
 def journaled(exec_id: str, ticker: str, quantity: float, sleeve: str = 's2p', order_id: int | str = 0,
-              proposal_id: int = 0) -> Fill:
+              proposal_id: int = 0, trade_date: dt.date = dt.date(2026, 9, 1)) -> Fill:
     """One journal ROW, for ``FakeGateway(rows=[...])``: the execution ``exec_id`` is in the journal of
-    ``sleeve`` with these signed shares (+ bought, - sold)."""
-    return Fill(sleeve=sleeve, ticker=ticker, trade_date=dt.date(2026, 9, 1), quantity=float(quantity), price=100.0,
+    ``sleeve`` with these signed shares (+ bought, - sold), traded on ``trade_date``."""
+    return Fill(sleeve=sleeve, ticker=ticker, trade_date=trade_date, quantity=float(quantity), price=100.0,
                 commission=None, exec_id=exec_id, order_id=str(order_id), proposal_id=proposal_id, recorded_at=T0)
+
+
+def split(ticker: str, execution_date: Any, split_to: Any, split_from: Any) -> dict:
+    """One row of ``corporate_splits`` as it is stored: ``split('AAPL', date(2026, 9, 15), 2, 1)`` is a
+    2-for-1 split, ``split('X', day, 1, 10)`` a 1-for-10 reverse split."""
+    return {'ticker': ticker, 'execution_date': execution_date, 'split_to': split_to, 'split_from': split_from}
+
+
+CORPORATE_SPLITS_DDL = """CREATE TABLE IF NOT EXISTS corporate_splits (
+        ticker VARCHAR, conid VARCHAR, execution_date DATE,
+        split_to DOUBLE, split_from DOUBLE, fetched_at TIMESTAMPTZ,
+        PRIMARY KEY (ticker, execution_date))"""       # the schema scripts/fetch_splits.py creates
+
+
+def history_database(path: Path | str, splits: Sequence[Mapping[str, Any]] = (), table: bool = True) -> str:
+    """A history DuckDB at ``path`` holding ``corporate_splits`` (the schema ``scripts/fetch_splits.py``
+    creates) with ``splits`` (:func:`split` rows) - what the production adapter reads the split history
+    from. ``table=False`` leaves the database without the table."""
+    import duckdb
+    con = duckdb.connect(str(path))
+    try:
+        if table:
+            con.execute(CORPORATE_SPLITS_DDL)
+            for record in splits:
+                con.execute('INSERT INTO corporate_splits VALUES (?, NULL, ?, ?, ?, now())',
+                            [record['ticker'], record['execution_date'], record['split_to'], record['split_from']])
+    finally:
+        con.close()
+    return str(path)
 
 
 def held(sleeve: str = 's2p', **tickers: float) -> dict[str, dict[str, float]]:

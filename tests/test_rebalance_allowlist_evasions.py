@@ -438,7 +438,7 @@ EVASIONS = {
         {'append': {'plan.py': _IMPORTS_OF_THE_SDK_AND_THE_WIRE}},
         {IMPORTS_RULE, 'test_only_the_gateway_imports_the_sdk_and_only_the_cli_imports_the_gateway'}),
     'raw sql on the proposal table': ({'append': {'fills.py': _RAW_SQL}},
-                                      {'test_the_sql_the_package_holds_reads_three_tables_and_writes_one',
+                                      {'test_the_sql_the_package_holds_reads_four_tables_and_writes_one',
                                        'test_what_is_executed_is_always_one_of_those_statements_written_out_in_place'}),
     'a sub-package': ({'create': {'d84sub/__init__.py': '', 'd84sub/bad.py': _A_SUB_PACKAGE}},
                       {'test_the_package_is_exactly_these_files', SURFACE_RULE, NAMES_RULE}),
@@ -501,7 +501,7 @@ EVASIONS = {
         {'test_a_store_is_bound_to_a_local_name_and_only_these_methods_are_called_on_it', TEN_MEMBERS_RULE}),
     'the container asked for something that is not the journals path': (
         {'append': {GATEWAY: _THE_CONTAINER_ASKED_FOR_SOMETHING_ELSE}},
-        {'test_the_container_is_read_for_one_thing_the_journals_path'}),
+        {'test_the_container_is_read_for_two_things_the_journals_path_and_the_history_databases'}),
     '__builtins__ is getattr under a name that is not a builtin': (
         {'append': {'plan.py': _BUILTINS_UNDER_ANOTHER_NAME}},
         {'test_the_only_dunder_names_the_package_refers_to_are_its_module_name_and_its_export_list', STRINGS_RULE}),

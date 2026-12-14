@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 import duckdb
 import pytest
 
-from rebalance_fakes import AS_OF, TODAY, make_doc, write_targets
+from rebalance_fakes import AS_OF, TODAY, history_database, make_doc, write_targets
 from test_rebalance_gateway import order_row, receipt_row, snapshot_reply
 from trader.data.position_groups import PositionGroupStore
 from trader.data.proposal_store import ProposalStore
@@ -50,7 +50,9 @@ def _shell_mmr(duckdb_path: str) -> ShellMMR:
     mmr._position_map = {}
     mmr._contract_map = {}
     container = MagicMock()
-    container.config.return_value = {'duckdb_path': duckdb_path}
+    # The split history the adapter reads: a history database that records no split.
+    container.config.return_value = {'duckdb_path': duckdb_path,
+                                     'history_duckdb_path': history_database(str(duckdb_path) + '.history')}
     mmr._container = container
     mmr.broker_orders = []
     mmr.broker_receipts = []

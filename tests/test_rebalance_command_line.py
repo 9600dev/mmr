@@ -346,7 +346,7 @@ def test_for_every_pair_of_names_the_run_is_refused_exactly_when_the_file_names_
             plan = json.loads(out)
             assert (code, err, built) == (0, '', [1]), (named, says)
             assert (plan['sleeve'], plan['group'], plan['targets_file']) == (named, f'sleeve_{named}', str(path))
-            assert ('sleeve_holdings', {'sleeve': named}) in gateway.calls
+            assert ('sleeve_fills', {'sleeve': named}) in gateway.calls
             assert [p.group for p in gateway.proposals] == ([f'sleeve_{named}'] * 2 if command == 'propose' else [])
         else:
             assert (code, out, err) == (1, '', _refusal(path, says, named)), (named, says)
@@ -379,7 +379,7 @@ def test_for_any_two_sleeve_names_and_either_command_the_refusal_is_decided_by_w
                 assert built == [] and gateway.calls == [] and gateway.proposals == []
             else:
                 assert (code, err.getvalue(), built) == (0, '', [1])
-                assert ('sleeve_holdings', {'sleeve': named}) in gateway.calls
+                assert ('sleeve_fills', {'sleeve': named}) in gateway.calls
                 assert {p.group for p in gateway.proposals} == ({f'sleeve_{named}'} if command == 'propose' else set())
 
 
@@ -417,7 +417,7 @@ def test_a_file_given_by_path_is_planned_and_proposed_for_the_sleeve_the_file_na
     assert plan['holdings_before'] == {'AAPL': 40, 'TSLA': 3}                    # `other`'s journal, not s2p's
     assert [(o['action'], o['symbol'], o['quantity']) for o in plan['orders']] == [
         ('SELL', 'AAPL', 15), ('SELL', 'TSLA', 3), ('BUY', 'MSFT', 7)]
-    assert ('sleeve_holdings', {'sleeve': 's2p'}) not in gateway.calls
+    assert ('sleeve_fills', {'sleeve': 's2p'}) not in gateway.calls
 
     code, out = run(['propose', str(path), *extra, *TODAY], gateway)
     assert code == 0 and capsys.readouterr().err == ''

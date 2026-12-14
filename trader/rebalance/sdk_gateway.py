@@ -46,11 +46,18 @@ class SdkGateway:
             self._mmr.close()
             self._connected = False
 
-    def _duckdb_path(self) -> str:
-        path = str(self._mmr._container.config().get('duckdb_path', '') or '')
+    def _configured_path(self, key: str) -> str:
+        path = str(self._mmr._container.config().get(key, '') or '')
         if not path:
-            raise ValueError('duckdb_path not configured')
+            raise ValueError(f'{key} not configured')
         return path
+
+    def _duckdb_path(self) -> str:
+        return self._configured_path('duckdb_path')
+
+    def _history_duckdb_path(self) -> str:
+        """Where ``corporate_splits`` lives (the history database, kept by ``scripts/fetch_splits.py``)."""
+        return self._configured_path('history_duckdb_path')
 
     # -- ProposalReader ----------------------------------------------------
     def proposals_in_group(self, group: str) -> Sequence[ProposalRecord]:
@@ -153,6 +160,16 @@ class SdkGateway:
     def record_fills(self, fills: Sequence[Fill]) -> int:
         from trader.rebalance.fills import SleeveFillsStore
         return SleeveFillsStore(self._duckdb_path()).record(fills)
+
+    # -- SplitHistory -------------------------------------------------------
+    def splits_for(self, tickers: Sequence[str]) -> Mapping[str, Sequence[Mapping[str, Any]]]:
+        """The recorded split rows of ``tickers`` from ``corporate_splits`` in the history database.
+
+        Raises when there is no history database, no such table, or the query
+        fails: the planner refuses ``SPLITS_UNREADABLE``, never "no splits".
+        """
+        from trader.rebalance.fills import SplitHistoryStore
+        return SplitHistoryStore(self._history_duckdb_path()).splits_for(tickers)
 
     # -- Pricer ------------------------------------------------------------
     def price(self, ticker: str) -> Optional[float]:

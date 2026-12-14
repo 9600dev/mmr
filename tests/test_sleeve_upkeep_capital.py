@@ -308,5 +308,5 @@ def test_control_the_same_run_over_a_file_for_this_sleeve_plans_this_sleeve(tmp_
     plan = json.loads(out)
     assert code == 0 and (plan['sleeve'], plan['group']) == ('s2p', 'sleeve_s2p')
     assert plan['holdings_before'] == {'AAPL': 25, 'MSFT': 7} and plan['orders'] == []
-    assert ('sleeve_holdings', {'sleeve': 's2p'}) in gateway.calls
-    assert ('sleeve_holdings', {'sleeve': 'other'}) not in gateway.calls
+    assert ('sleeve_fills', {'sleeve': 's2p'}) in gateway.calls
+    assert ('sleeve_fills', {'sleeve': 'other'}) not in gateway.calls

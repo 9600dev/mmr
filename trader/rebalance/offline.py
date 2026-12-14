@@ -97,6 +97,9 @@ class OfflineEmptySleeve:
     def sleeve_fills(self, sleeve: str) -> Sequence[Fill]:
         return ()
 
+    def splits_for(self, tickers: Sequence[str]) -> Mapping[str, Sequence[Mapping[str, Any]]]:
+        return {}       # an empty sleeve has no fill a split could change; the planner does not ask
+
     # -- nothing can be read from the broker or written anywhere ---------------------------------
     def execution_evidence(self, order_ids: Sequence[int]) -> ExecutionEvidence:
         raise Refusal('OFFLINE', 'broker executions cannot be read offline; run reconcile with trader_service')

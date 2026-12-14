@@ -39,7 +39,7 @@ def test_propose_makes_exact_calls_and_never_touches_approve_or_orders():
         assert rb['strategy']['source_sha256'] == SHA and rb['capital_usd'] == 10_000.0
     assert gw.groups == {'sleeve_s2p': 'rebalancer sleeve s2p (D15 holdings ledger)'}
     # The only gateway methods ever invoked are reads plus propose/ensure_group.
-    assert gw.method_names <= {'proposals_in_group', 'stock_positions', 'sleeve_holdings', 'price',
+    assert gw.method_names <= {'proposals_in_group', 'stock_positions', 'sleeve_fills', 'splits_for', 'price',
                                'ensure_group', 'propose'}
     assert not (gw.method_names & set(FakeGateway.FORBIDDEN))
 

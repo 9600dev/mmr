@@ -173,8 +173,8 @@ WEIGHTS = [
     {'BBB': 0.25, 'CCC': 0.25, 'DDD': 0.125},        # 125 BBB, 20 CCC, 156 DDD
     {'DDD': 0.5, 'AAA': 0.125},                      # 625 DDD, 25 AAA
 ]
-READS = {'proposals_in_group', 'sleeve_holdings', 'sleeve_fills', 'stock_positions', 'execution_evidence', 'price',
-         'account_net_liquidation'}
+READS = {'proposals_in_group', 'sleeve_holdings', 'sleeve_fills', 'splits_for', 'stock_positions',
+         'execution_evidence', 'price', 'account_net_liquidation'}
 # Consecutive sessions. A sleeve's first decision is as of the first (rebalance_fakes.AS_OF) and its
 # commands are typed the morning after, as they always were here. Each further decision is as of the
 # next session and its commands are typed that same evening: a decision is made after the close, and

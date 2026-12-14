@@ -269,7 +269,7 @@ def test_the_one_spelling_the_allowlist_leaves_out_of_its_lists_is_the_one_pinne
     xfails until R-01 took the decorator off, as plain tests since). Nothing else is left out."""
     import test_rebalance_allowlist as allowlist
     assert allowlist.SPELLED_AND_NOT_ALLOWED == {('sdk_gateway.py', 'deal', 'has')}
-    assert allowlist.MODULE_MEMBERS['deal'] == {'ensure'}
+    assert allowlist.MODULE_MEMBERS['deal'] == {'ensure', 'pre', 'safe'}     # the project's rule: never has / pure
     assert not {'has', 'pure'} & allowlist.ATTRIBUTES['sdk_gateway.py']
     # ... and it is left out ONCE, where it was pinned: on the function this file's markers were about
     assert allowlist.PINNED_ON == {('sdk_gateway.py', 'deal', 'has'): price_from_snapshot.__name__}

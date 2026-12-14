@@ -346,7 +346,7 @@ def test_refusal_codes_are_exact_across_plan_and_propose():             # size_o
     assert exc.value.code == 'BAD_BAND'
 
     class NoJournal(FakeGateway):
-        def sleeve_holdings(self, sleeve):
+        def sleeve_fills(self, sleeve):                      # the read the planner makes of the journal (D125)
             raise OSError('database locked')
     with pytest.raises(Refusal) as exc:
         make_plan(_t(), NoJournal(prices=PRICES), today=TODAY)

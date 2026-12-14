@@ -52,9 +52,11 @@ class SleeveStatus:
 
 
 def sleeve_status(sleeve: str, gateway: Gateway, *, targets_dir: str | None = None,
-                  targets_file: str | None = None) -> SleeveStatus:
+                  targets_file: str | None = None, today: dt.date | None = None) -> SleeveStatus:
+    """``today`` is the date journaled fills are counted in shares of (the recorded splits executed
+    through it); None is the trade date of now (:func:`trader.rebalance.plan.through_date`)."""
     group = sleeve_group(sleeve)
-    state = sleeve_state(sleeve, gateway)
+    state = sleeve_state(sleeve, gateway, today)
     holdings, warnings, in_flight = state.holdings, list(state.warnings), list(state.open_proposals)
 
     targets: Optional[Targets] = None

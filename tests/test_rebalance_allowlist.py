@@ -96,7 +96,7 @@ GATEWAY = 'sdk_gateway.py'
 
 # The package, whole. A new module (or a sub-package) is listed here - and in the tables below - or fails.
 FILES = {'__init__.py', '__main__.py', 'fills.py', 'offline.py', 'plan.py', 'ports.py', 'propose.py',
-         'render.py', 'sdk_gateway.py', 'status.py', 'targets.py'}
+         'render.py', 'sdk_gateway.py', 'splits.py', 'status.py', 'targets.py'}
 
 
 def _modules() -> list[str]:
@@ -184,6 +184,7 @@ IMPORTS = {
                     'trader.rebalance.sdk_gateway', 'trader.rebalance.status', 'trader.rebalance.targets',
                     'trader.trading.risk_gate:RiskLimits'},
     'fills.py': {'dataclasses:dataclass', 'dataclasses:field', 'datetime', 'deal', 'math', 'zoneinfo:ZoneInfo',
+                 'pathlib:Path',                            # is the history database there? (never created by asking)
                  'trader.data.duckdb_store:DuckDBConnection',
                  'trader.rebalance.plan', 'trader.rebalance.ports', 'trader.rebalance.targets'},
     'offline.py': {'datetime', 'duckdb', 'math', 'pathlib:Path',
@@ -191,7 +192,8 @@ IMPORTS = {
                    'trader.research.lowfreq.config:research_db_paths'},
     'plan.py': {'dataclasses:dataclass', 'dataclasses:field', 'datetime', 'exchange_calendars', 'math',
                 'trader.common.logging_helper:setup_logging',
-                'trader.rebalance.ports', 'trader.rebalance.targets',
+                'trader.rebalance.fills', 'trader.rebalance.ports', 'trader.rebalance.splits',
+                'trader.rebalance.targets',
                 'trader.trading.order_math:reducible_quantity', 'trader.trading.order_math:whole_shares_for_notional'},
     'ports.py': {'dataclasses:dataclass', 'dataclasses:field', 'datetime'},
     'propose.py': {'dataclasses:dataclass',
@@ -204,6 +206,10 @@ IMPORTS = {
                        'trader.common.logging_helper:setup_logging',
                        'trader.rebalance.fills', 'trader.rebalance.ports',
                        'trader.sdk:MMR'},
+    # splits.py (decision 44): pure - a journaled fill in today's shares. The date rule is the one the
+    # fundamentals use for a filing's share count (share_basis: standard library only, no I/O).
+    'splits.py': {'datetime', 'deal', 'math', 'trader.data.share_basis:split_factor_after',
+                  'trader.rebalance.ports'},
     'status.py': {'dataclasses:dataclass', 'dataclasses:field', 'datetime',
                   'trader.rebalance.plan', 'trader.rebalance.ports', 'trader.rebalance.targets'},
     'targets.py': {'dataclasses:dataclass', 'dataclasses:field', 'datetime', 'decimal:Decimal',
@@ -302,6 +308,7 @@ def test_only_the_gateway_imports_the_sdk_and_only_the_cli_imports_the_gateway()
                        'trader.trading.proposal',          # ExecutionSpec, a value object
                        'trader.trading.risk_gate',         # RiskLimits.load, a config read
                        'trader.data.duckdb_store',         # the journal's connection
+                       'trader.data.share_basis',          # split_factor_after: pure, the fundamentals' date rule
                        'trader.common.logging_helper',
                        'trader.research.lowfreq.config'}   # the offline dry run's bars database path
 
@@ -329,7 +336,8 @@ MODULE_MEMBERS = {
     'argparse': {'ArgumentParser', 'ArgumentTypeError', 'Namespace'},
     'dataclasses': {'asdict'},
     'datetime': {'date', 'datetime', 'timedelta', 'timezone'},
-    'deal': {'ensure'},      # not 'has': deal.has() replaces socket.socket and sys.stdout for the whole process (R-01)
+    # not 'has' (nor 'pure'): deal.has() replaces socket.socket and sys.stdout for the whole process (R-01)
+    'deal': {'ensure', 'pre', 'safe'},
     'duckdb': {'connect'},
     'exchange_calendars': {'get_calendar'},
     'json': {'JSONDecodeError', 'dumps', 'loads'},
@@ -500,6 +508,7 @@ SURFACE_NAMES = {
     'ports.py': {'status'},
     'propose.py': {'orders', 'propose', 'status'},  # the Proposer PORT's propose
     'render.py': {'get', 'orders', 'status'},
+    'splits.py': {'get'},                           # a stored split row's field, a dict's
     'status.py': {'get'},
     'targets.py': {'get'},
 }
@@ -546,8 +555,8 @@ ATTRIBUTES = {
                     'stdout', 'targets', 'targets_dir', 'targets_file'},
     'fills.py': {'_exists', 'account_confirmed', 'action', 'broker_status', 'code', 'commission', 'complete',
                  'cum_qty', 'datetime', 'db', 'duckdb_path', 'ensure', 'exec_id', 'execute', 'execute_atomic',
-                 'execution_evidence', 'executions', 'fetchall', 'fetchone', 'fill_quantity_known', 'filled',
-                 'fills', 'get_instance', 'history_complete', 'id', 'identity_ambiguous',
+                 'execution_evidence', 'executions', 'expanduser', 'fetchall', 'fetchone', 'fill_quantity_known',
+                 'filled', 'fills', 'get_instance', 'history_complete', 'id', 'identity_ambiguous', 'is_file',
                  'isfinite', 'matched', 'message', 'metadata', 'observed_at', 'order_id',
                  'order_ids', 'orders', 'orders_complete', 'price', 'proposal_id', 'proposals_in_group',
                  'proposals_without_order_ids', 'quantity', 'receipt_only_orders', 'receipts_available',
@@ -557,12 +566,14 @@ ATTRIBUTES = {
                  'working'},
     'offline.py': {'_closes', '_load_closes', 'bars_db', 'close', 'closed', 'connect', 'execute', 'expanduser',
                    'fetchall', 'is_file', 'isfinite', 'prices_as_of'},
-    'plan.py': {'action', 'as_of', 'capital_usd', 'code', 'delta', 'floor', 'get_calendar', 'held_before',
-                'holdings', 'ib_positions', 'id', 'isfinite', 'limit_flag', 'max_position_size_pct',
+    # plan.py reads the journal's ROWS (`sleeve_fills`) and the split history (`splits_for`) since
+    # decision 44 - it no longer asks for the sums (`sleeve_holdings`). `datetime` / `timezone`: now, in UTC.
+    'plan.py': {'action', 'as_of', 'capital_usd', 'code', 'datetime', 'delta', 'floor', 'get_calendar',
+                'held_before', 'holdings', 'ib_positions', 'id', 'isfinite', 'limit_flag', 'max_position_size_pct',
                 'max_position_usd', 'message', 'net_liquidation', 'notional', 'open_proposals', 'orders',
                 'price', 'price_many', 'proposals_in_group', 'quantity', 'refusal_reason', 'sessions_in_range',
-                'shares_after', 'sleeve', 'sleeve_holdings', 'status', 'stock_positions', 'symbol', 'timedelta',
-                'unevaluable_reason', 'warning', 'warnings', 'weights'},
+                'shares_after', 'sleeve', 'sleeve_fills', 'splits_for', 'status', 'stock_positions', 'symbol',
+                'ticker', 'timedelta', 'timezone', 'unevaluable_reason', 'warning', 'warnings', 'weights'},
     'ports.py': {'datetime', 'status'},
     'propose.py': {'action', 'as_of', 'capital_usd', 'class_name', 'ensure_group', 'error', 'family', 'group',
                    'held_before', 'id', 'limit_flag', 'module', 'orders', 'orders_total', 'params', 'path',
@@ -581,13 +592,17 @@ ATTRIBUTES = {
                   'unjournaled', 'value', 'warnings', 'weight_sum', 'weights', 'working'},
     # `secType`, `localSymbol` and `symbol` are read off the ib_async contract of a position row of the
     # execution snapshot (what the row is, and its ticker as MMR.positions() spelt it).
-    'sdk_gateway.py': {'_connected', '_container', '_duckdb_path', '_get_portfolio_state', '_group_store',
+    'sdk_gateway.py': {'_configured_path', '_connected', '_container', '_duckdb_path', '_get_portfolio_state',
+                       '_group_store', '_history_duckdb_path', 'splits_for',
                        '_mmr', '_proposal_store', '_read_snapshot', 'action', 'close', 'config', 'connect',
                        'create_group', 'created_at', 'cum_qty', 'datetime', 'ensure', 'exec_id',
                        'execution_snapshot', 'float_info', 'get_group', 'group', 'holdings', 'id', 'isfinite',
                        'list_fills', 'localSymbol', 'metadata', 'net_liquidation', 'net_liquidation_evaluable', 'order_id',
                        'order_ids', 'propose', 'quantity', 'query', 'record', 'result', 'secType', 'snap',
                        'snapshot', 'snapshots_by_symbol', 'source', 'status', 'symbol', 'timezone', 'warning'},
+    # splits.py: the fields of a journal row, and what a `deal` contract reads off its arguments
+    'splits.py': {'datetime', 'ensure', 'fsum', 'isfinite', 'pre', 'quantity', 'result', 'rows', 'safe', 'splits',
+                  'through', 'ticker', 'trade_date'},
     'status.py': {'capital_usd', 'drift_shares', 'holdings', 'open_proposals', 'price', 'shares', 'sleeve',
                   'target_shares', 'value', 'warnings', 'weights'},
     'targets.py': {'JSONDecodeError', 'as_of', 'compile', 'datetime', 'environ', 'expanduser', 'fsum', 'glob',
@@ -818,7 +833,10 @@ def test_each_write_the_package_can_make_is_made_from_one_place():
     assert ast.unparse(_parents('fills.py')[write]) == '0 if dry_run else gateway.record_fills(match.fills)'
 
 
-def test_the_container_is_read_for_one_thing_the_journals_path():
+def test_the_container_is_read_for_two_things_the_journals_path_and_the_history_databases():
+    """One read of the container, in one helper, asked for exactly two keys written out where they are
+    asked: where the journal lives (`duckdb_path`) and where the split history lives
+    (`history_duckdb_path`, decision 44). `risk_limits`, or a key held in a variable, is neither."""
     parents = _parents(GATEWAY)
     reads = [node for node in ast.walk(_tree(GATEWAY))
              if isinstance(node, ast.Attribute) and node.attr == '_container']
@@ -830,7 +848,13 @@ def test_the_container_is_read_for_one_thing_the_journals_path():
     assert isinstance(config, ast.Attribute) and config.attr == 'config'
     assert isinstance(call, ast.Call) and not call.args and not call.keywords
     assert isinstance(get, ast.Attribute) and get.attr == 'get'
-    assert isinstance(lookup, ast.Call) and ast.unparse(lookup.args[0]) == "'duckdb_path'"
+    assert isinstance(lookup, ast.Call) and ast.unparse(lookup.args[0]) == 'key'
+    helper = _enclosing_function(GATEWAY, reads[0])
+    assert helper.name == '_configured_path' and [argument.arg for argument in helper.args.args] == ['self', 'key']
+    asked = [node for node in ast.walk(_tree(GATEWAY)) if isinstance(node, ast.Attribute)
+             and node.attr == '_configured_path']
+    assert sorted(ast.unparse(parents[node]) for node in asked) == [
+        "self._configured_path('duckdb_path')", "self._configured_path('history_duckdb_path')"]
 
 
 def test_the_stores_and_the_database_are_reached_from_two_modules_only():
@@ -1040,7 +1064,8 @@ def test_the_dunders_a_module_touches_are_the_listed_ones(name):
 # 6. SQL: the journal the package owns, and two read-only looks
 # ---------------------------------------------------------------------------
 
-TABLES = {'sleeve_fills', 'duckdb_tables', 'pit_daily_bars'}
+TABLES = {'sleeve_fills', 'duckdb_tables', 'pit_daily_bars',
+          'corporate_splits'}        # the split history, in the history database: read, never written (decision 44)
 _STATEMENT = re.compile(r'(?is)^\s*(select|insert|update|delete|create|drop|alter|attach|detach|copy|truncate|merge|'
                         r'replace|pragma|call|export|import|install|load|set|vacuum|checkpoint|with|begin|commit|'
                         r'grant|use)\b')
@@ -1098,7 +1123,7 @@ def _is_sql(text: str) -> bool:
     return bool(_STATEMENT.match(text) and _SQL_WORD.search(text))
 
 
-def test_the_sql_the_package_holds_reads_three_tables_and_writes_one():
+def test_the_sql_the_package_holds_reads_four_tables_and_writes_one():
     statements: dict[str, list[str]] = {}
     for name in _modules():
         for node, text in _strings(name):
@@ -1134,8 +1159,9 @@ def test_what_is_executed_is_always_one_of_those_statements_written_out_in_place
                 assert text is not None and _is_sql(text), (
                     f'{_where(name, node)}: execute() of something that is not a literal statement')
                 executed[name] = executed.get(name, 0) + 1
-    # fills.py: table-exists probe, schema, dedupe probe, insert, holdings, list. offline.py: the closes.
-    assert executed == {'fills.py': 6, 'offline.py': 1}
+    # fills.py: table-exists probe, schema, dedupe probe, insert, holdings, list, the splits of the
+    # journaled tickers. offline.py: the closes.
+    assert executed == {'fills.py': 7, 'offline.py': 1}
 
 
 # A statement can be run without `execute` and without a literal: `conn.sql('UP' + 'DATE proposals ...')`,
@@ -1193,10 +1219,10 @@ def test_a_connection_is_only_asked_to_execute_and_what_it_answers_only_to_fetch
     # fills.py never opens a connection: it is handed one by execute_atomic, in these callbacks only
     callbacks = sorted(ast.unparse(node.args[0]) for node in ast.walk(_tree('fills.py')) if isinstance(node, ast.Call)
                        and isinstance(node.func, ast.Attribute) and node.func.attr == 'execute_atomic')
-    assert callbacks == ['_insert', '_read', '_read', 'self._exists']
+    assert callbacks == ['_insert', '_read', '_read', '_read', 'self._exists']      # the third read: the splits
     handed = [node for node in ast.walk(_tree('fills.py'))
               if isinstance(node, ast.FunctionDef) and node.name in ('_exists', '_insert', '_read')]
-    assert len(handed) == 4 and all([argument.arg for argument in node.args.args] == ['conn'] for node in handed)
+    assert len(handed) == 5 and all([argument.arg for argument in node.args.args] == ['conn'] for node in handed)
     # offline.py: the one connection is the one opened read-only, bound to `con`
     opened = [ast.unparse(node.targets[0]) for node in ast.walk(_tree('offline.py')) if isinstance(node, ast.Assign)
               and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == 'duckdb.connect']
@@ -1211,7 +1237,8 @@ def test_the_offline_bars_database_is_opened_read_only_and_the_journal_through_t
     assert [ast.unparse(keyword) for keyword in opens[0][1].keywords] == ['read_only=True']
     wrapped = [ast.unparse(node) for node in ast.walk(_tree('fills.py'))
                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'get_instance']
-    assert wrapped == ['DuckDBConnection.get_instance(duckdb_path)']
+    # the journal's store and the split history's: each handed its own database's path
+    assert wrapped == ['DuckDBConnection.get_instance(duckdb_path)'] * 2
 
 
 # ---------------------------------------------------------------------------
@@ -1223,7 +1250,8 @@ def test_the_offline_bars_database_is_opened_read_only_and_the_journal_through_t
 # uses that are ALSO members of pathlib.Path (the comment says what each is here).
 PATH_MEMBERS = {
     '__main__.py': {'root'},                             # logging.root
-    'fills.py': {'replace'},                             # datetime.replace(tzinfo=...)
+    'fills.py': {'replace',                              # datetime.replace(tzinfo=...)
+                 'expanduser', 'is_file'},               # is the history database there? (SplitHistoryStore)
     'offline.py': {'expanduser', 'is_file'},
     'propose.py': {'group'},                             # the proposal's position group
     'render.py': {'group'},

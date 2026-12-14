@@ -45,7 +45,7 @@ import duckdb
 import pytest
 
 from approve_pipeline_fakes import Instrument, RecordingRpc, make_sdk
-from rebalance_fakes import AS_OF, make_doc
+from rebalance_fakes import AS_OF, history_database, make_doc
 from staged_broker import audit, staged_stack
 from test_rebalance_integration import GatewayWithFakedIB
 from trader.data.position_groups import PositionGroupStore
@@ -73,7 +73,9 @@ class World:
         self.rpc = RecordingRpc(catalogue=(AUDIT, OTHER))
         # `mmr approve` -> the RPC -> the real handler, Trader and chokepoint
         self.rpc.place = lambda **request: asyncio.run(self.stack.api.place_expressive_order(**request))
-        self.sdk = make_sdk(self.duckdb_path, self.rpc)
+        # The split history the adapter reads (corporate_splits): a history database that records no split.
+        self.sdk = make_sdk(self.duckdb_path, self.rpc,
+                            history_duckdb_path=history_database(tmp_path / 'history.duckdb'))
         self.gateway = GatewayWithFakedIB(self.sdk, positions={'AUDIT': 100.0, 'OTHER': 40.0}, prices=PRICES)
         self.targets = tmp_path / 'targets'
         bought = [Fill(sleeve='x', ticker=ticker, trade_date=dt.date(2026, 9, 1), quantity=quantity, price=10.0,

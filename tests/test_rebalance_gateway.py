@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 from ib_async import Contract
 
+from rebalance_fakes import history_database
 from trader.rebalance.fills import SleeveFillsStore, reconcile_sleeve
 from trader.rebalance.plan import Refusal
 from trader.rebalance.ports import Fill
@@ -45,12 +46,20 @@ class _Groups:
 class FakeMMR:
     """Shape of trader.sdk.MMR as the gateway sees it; trading methods explode."""
 
-    def __init__(self, rows, positions_df, snapshots, duckdb_path='', net_liq=(True, 40_000.0), exec_snapshot=None):
+    def __init__(self, rows, positions_df, snapshots, duckdb_path='', net_liq=(True, 40_000.0), exec_snapshot=None,
+                 history_duckdb_path=None):
         self.store = _Store(rows)
         self.groups = _Groups()
         self._positions_df = positions_df
         self._snapshots = snapshots
-        self._container = SimpleNamespace(config=lambda: {'duckdb_path': duckdb_path})
+        if history_duckdb_path is None and duckdb_path:
+            # The split history the adapter reads (corporate_splits, in the history database): by
+            # default one that can be read and records no split, beside the journal's database.
+            history_duckdb_path = str(duckdb_path) + '.history'
+            if not Path(history_duckdb_path).exists():
+                history_database(history_duckdb_path)
+        self._container = SimpleNamespace(config=lambda: {'duckdb_path': duckdb_path,
+                                                          'history_duckdb_path': history_duckdb_path or ''})
         self._net_liq = net_liq
         self._exec_snapshot = exec_snapshot if exec_snapshot is not None else snapshot_reply()
         self.calls = []

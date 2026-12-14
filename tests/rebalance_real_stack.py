@@ -41,7 +41,7 @@ from ib_async._pb import CancelOrderRequest_pb2, PlaceOrderRequest_pb2
 from command_harness import ORDER_CHANGING, Desk, Holding, Listing, run_cli, sdk_over
 from ib3_harness import PLACE_ORDER
 from ib_boundary_harness import CANCEL_ORDER, close_trader, frame_message_id, trader_on_real_ib
-from rebalance_fakes import make_doc, write_targets
+from rebalance_fakes import history_database, make_doc, write_targets
 from review.test_review_order_contract import _stock
 from trader.data.proposal_store import ProposalStore
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -132,7 +132,10 @@ class Stack:
         self.server = _Server(holdings=[Holding(AUDIT, held, PRICE)] if held else [],
                               listings=(AUDIT,)).bind(TraderServiceApi(trader), self.loop)
         self.sdk, self.rpc = sdk_over(self.server)
-        self.sdk._container.config.return_value = {'duckdb_path': self.duckdb_path}
+        # The split history the adapter reads: a history database that records no split.
+        self.sdk._container.config.return_value = {
+            'duckdb_path': self.duckdb_path,
+            'history_duckdb_path': history_database(tmp_path / 'history.duckdb')}
         self.targets = write_targets(tmp_path / 'targets', make_doc(weights={'AUDIT': target * PRICE / 10_000.0}))
         return self
 

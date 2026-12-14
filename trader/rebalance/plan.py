@@ -5,8 +5,10 @@ plain data and return plain data; :func:`make_plan` is the only function here
 that talks to the ports, and it does so read-only.
 
 D15/D13 rules implemented here:
-  * holdings = per-ticker sums of the ``sleeve_fills`` journal (D13), clamped to
-    IB — a sleeve never owns shares IB does not show;
+  * holdings = per-ticker sums of the ``sleeve_fills`` journal (D13), each fill
+    counted in today's shares (multiplied by the recorded splits executed after
+    its trade date - :mod:`trader.rebalance.splits`), clamped to IB — a sleeve
+    never owns shares IB does not show;
   * whole shares, ``floor(weight * capital / price)`` — exactly, never adjusted;
   * SELLs before BUYs; changes inside the no-trade band are skipped — exactly,
     never un-skipped;
@@ -24,7 +26,9 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from trader.rebalance.ports import Gateway, Pricer, ProposalRecord
+from trader.rebalance.fills import trade_date_of
+from trader.rebalance.ports import Fill, Gateway, Pricer, ProposalRecord
+from trader.rebalance.splits import split_adjusted_holdings, split_dates, unusable_split
 from trader.rebalance.targets import Targets
 from trader.trading.order_math import reducible_quantity, whole_shares_for_notional
 
@@ -32,6 +36,10 @@ MAX_TARGET_AGE_SESSIONS = 5          # D15: targets older than 5 trading days ar
 DEFAULT_BAND_PCT = 0.25              # no-trade band as % of sleeve capital, per name
 OPEN_STATUSES = frozenset({'PENDING', 'APPROVED'})   # in flight: not yet inventory, not yet dead
 _CENTS = 0.005                       # float slack when comparing dollar sums
+# A split is AT HAND when it is executed within one session of the plan's date, before or after. The
+# calendar is only asked about a split this many calendar days from it (the longest closure on record
+# between two sessions is four days; a week covers a split dated on a holiday).
+_AT_HAND_CALENDAR_DAYS = 10
 
 
 class Refusal(Exception):
@@ -150,7 +158,8 @@ class SleeveState:
     warnings: Sequence[str]
     open_proposals: Sequence[ProposalRecord]
     ib_positions: Mapping[str, float]
-    journal: Mapping[str, float]
+    journal: Mapping[str, float]                 # per ticker, in TODAY's shares: what was clamped to IB
+    journal_raw: Mapping[str, float] = field(default_factory=dict)   # the rows' own sums, as executed
 
 
 # ---------------------------------------------------------------------------
@@ -399,26 +408,103 @@ def price_each(pricer: Pricer, tickers: Iterable[str]) -> dict[str, Optional[flo
     return out
 
 
-def sleeve_state(sleeve: str, gateway: Gateway) -> SleeveState:
-    """Holdings (journal clamped to IB), reconciliation warnings, in-flight proposals, IB book."""
+def through_date(now: dt.datetime | None = None) -> dt.date:
+    """The date a plan counts journaled fills THROUGH: the US trade date of ``now`` (default: now).
+
+    The rule the journal's own rows are dated by (:func:`trader.rebalance.fills.trade_date_of`: New
+    York, rolled at 20:00 and off a weekend) - not ``dt.date.today()``, which is the date of whatever
+    zone the process runs in: a container on UTC is a day ahead of New York every evening, and one in
+    Sydney for most of the session.
+    """
+    return trade_date_of(now if now is not None else dt.datetime.now(dt.timezone.utc))
+
+
+def journal_in_todays_shares(rows: Sequence[Fill], gateway: Gateway,
+                             through: dt.date) -> tuple[dict[str, float], dict[str, float], list[str]]:
+    """(per-ticker journal quantity in today's shares, the rows' own sums, one warning per name a split changed).
+
+    Each fill is multiplied by the recorded splits of its ticker executed after its trade date and on
+    or before ``through`` (decision 44). The split history is asked for only when the journal has rows.
+    Refused, with nothing sized: ``SPLITS_UNREADABLE`` (the history cannot be read - that is not "no
+    splits"), ``SPLIT_UNAPPLIED`` (a recorded split of a journaled name that cannot be applied) and
+    ``SPLIT_AT_HAND`` (one executed within one session of ``through``, before or after: nothing
+    establishes at which instant IB's position and the quote change basis, and whichever it is, one
+    side of it is wrong - a forward split not yet scaled is bought again, a reverse split scaled before
+    IB shows it plans a BUY for shares the sleeve holds).
+    """
+    for row in rows:
+        if not math.isfinite(row.quantity):
+            raise Refusal('JOURNAL_UNREADABLE',
+                          f'the sleeve_fills journal cannot be reconciled: {str(row.ticker).upper()}: journal '
+                          f'quantity {row.quantity!r} is not a finite number — the sleeve inventory cannot be '
+                          f'established')
+    raw: dict[str, float] = {}
+    for row in rows:
+        raw[str(row.ticker)] = raw.get(str(row.ticker), 0.0) + row.quantity
+    if not rows:
+        return {}, raw, []
+    try:
+        splits = dict(gateway.splits_for(sorted(raw)))
+    except Exception as exc:
+        raise Refusal('SPLITS_UNREADABLE',
+                      f'cannot read the split history (corporate_splits) for the {len(raw)} journaled name(s): '
+                      f'{exc}. A journaled fill is counted in today\'s shares, and a history that cannot be '
+                      f'read is not "no splits"; nothing sized') from exc
+    unusable = unusable_split(rows, splits, through)
+    if unusable:
+        raise Refusal('SPLIT_UNAPPLIED', f'{unusable}; nothing sized. Correct the record in corporate_splits '
+                                         f'(scripts/fetch_splits.py keeps it) and plan again')
+    for ticker, day in split_dates(rows, splits):
+        if _at_hand(day, through):
+            raise Refusal('SPLIT_AT_HAND',
+                          f'{ticker}: a split is recorded for {day}, within one session of {through}. Nothing '
+                          f'establishes whether IB\'s position and the quote are on the old basis or the new one '
+                          f'yet, and on either reading one side would be wrong; nothing sized. Plan again from '
+                          f'the second session after {day}')
+    journal, warnings = split_adjusted_holdings(rows, splits, through)
+    return journal, raw, warnings
+
+
+def _at_hand(day: dt.date, through: dt.date) -> bool:
+    """Whether ``day`` is the session before ``through``, ``through`` itself, or the session after -
+    or cannot be told apart from one (the calendar could not be asked): refusing is the safe reading."""
+    if abs((day - through).days) > _AT_HAND_CALENDAR_DAYS:
+        return False
+    try:
+        apart = sessions_after(day, through) if day <= through else sessions_after(through, day)
+    except Exception as exc:  # noqa: BLE001 - a calendar that cannot answer does not make the split far away
+        _log().warning('rebalance: sessions between %s and %s could not be counted: %s', day, through, exc)
+        return True
+    return apart <= 1
+
+
+def sleeve_state(sleeve: str, gateway: Gateway, today: dt.date | None = None) -> SleeveState:
+    """Holdings (journal in today's shares, clamped to IB), reconciliation warnings, in-flight proposals, IB book.
+
+    ``today`` is the date fills are counted through (splits executed on or before it); None is
+    :func:`through_date` - the trade date of now.
+    """
     from trader.rebalance.targets import sleeve_group
     records = list(gateway.proposals_in_group(sleeve_group(sleeve)))
     try:
-        journal = dict(gateway.sleeve_holdings(sleeve))
+        rows = list(gateway.sleeve_fills(sleeve))
     except Exception as exc:
         raise Refusal('JOURNAL_UNREADABLE', f'cannot read the sleeve_fills journal: {exc}') from exc
     try:
         ib_positions = dict(gateway.stock_positions())
     except Exception as exc:
         raise Refusal('IB_UNREADABLE', f'cannot read IB positions to reconcile the sleeve: {exc}') from exc
+    journal, raw, split_warnings = journal_in_todays_shares(rows, gateway,
+                                                            today if today is not None else through_date())
     try:
         holdings, warnings = reconcile_holdings(journal, ib_positions)
     except BrokerSizeUnreadable as exc:
         raise Refusal('IB_UNREADABLE', f'cannot reconcile the sleeve with IB positions: {exc}') from exc
     except ValueError as exc:
         raise Refusal('JOURNAL_UNREADABLE', f'the sleeve_fills journal cannot be reconciled: {exc}') from exc
-    return SleeveState(holdings=holdings, warnings=tuple(warnings), open_proposals=tuple(open_proposals(records)),
-                       ib_positions=ib_positions, journal=journal)
+    return SleeveState(holdings=holdings, warnings=tuple(split_warnings) + tuple(warnings),
+                       open_proposals=tuple(open_proposals(records)), ib_positions=ib_positions,
+                       journal=journal, journal_raw=raw)
 
 
 def make_plan(targets: Targets, gateway: Gateway, *, today: dt.date | None = None,
@@ -426,7 +512,7 @@ def make_plan(targets: Targets, gateway: Gateway, *, today: dt.date | None = Non
               sells_only: bool = False) -> Plan:
     """The dry run: freshness, holdings, prices, sizing. Read-only against the ports."""
     check_freshness(targets, today or dt.date.today())
-    state = sleeve_state(targets.sleeve, gateway)
+    state = sleeve_state(targets.sleeve, gateway, today)
     # A TARGET name whose size in the book is not a finite number: `max(nan - held, 0.0)` is NaN, every
     # comparison with it is False, and the position-limit flag of its BUY was silently dropped. Refused
     # like a held name's (sleeve_state). A size that cannot be read for a name the sleeve neither holds

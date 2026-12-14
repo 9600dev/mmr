@@ -93,7 +93,7 @@ def test_rebalance_with_overlap_sells_before_buys_and_leaves_outside_positions_a
     assert plan.holdings == {'AAPL': 30, 'MSFT': 5}
     assert plan.cash_after == pytest.approx(10_000 - 25 * 200 - 7 * 400)
     assert plan.sells[0].held_before == 30 and plan.sells[0].target_shares == 25
-    assert ('sleeve_holdings', {'sleeve': 's2p'}) in gw.calls          # holdings come from the journal (D13)
+    assert ('sleeve_fills', {'sleeve': 's2p'}) in gw.calls             # holdings come from the journal (D13): its rows
 
 
 def test_holdings_come_from_the_journal_not_from_executed_proposals():
@@ -275,7 +275,7 @@ def test_unreadable_ib_book_refuses_instead_of_assuming_flat():
 
 def test_unreadable_journal_refuses():
     class NoJournal(FakeGateway):
-        def sleeve_holdings(self, sleeve):
+        def sleeve_fills(self, sleeve):                      # the read the planner makes of the journal (D125)
             raise OSError('database locked')
     with pytest.raises(Refusal, match='JOURNAL_UNREADABLE'):
         make_plan(_targets(), NoJournal(prices=PRICES), today=TODAY)

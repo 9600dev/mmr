@@ -185,6 +185,19 @@ class FillsJournal(Protocol):
         ...
 
 
+class SplitHistory(Protocol):
+    def splits_for(self, tickers: Sequence[str]) -> Mapping[str, Sequence[Mapping[str, Any]]]:
+        """Every recorded split row of each ticker, as stored - a read.
+
+        Rows of ``corporate_splits`` (``ticker``, ``execution_date``,
+        ``split_from``, ``split_to``) keyed by ticker; a ticker with no
+        recorded split maps to nothing or is left out. Must raise when the
+        history cannot be read - no history database, no table, a query that
+        fails: a missing table is not "no splits".
+        """
+        ...
+
+
 class Proposer(Protocol):
     def ensure_group(self, group: str, description: str) -> None:
         """Create the sleeve's position group if it does not exist (idempotent)."""
@@ -196,5 +209,5 @@ class Proposer(Protocol):
         ...
 
 
-class Gateway(ProposalReader, Broker, Pricer, FillsJournal, Proposer, Protocol):
+class Gateway(ProposalReader, Broker, Pricer, FillsJournal, SplitHistory, Proposer, Protocol):
     """Everything at once — what the CLI is handed."""

@@ -46,8 +46,12 @@ def _reconcile(journal, ib):
 # could read as well - NaN, +inf, -inf - and the sleeve then bought the name again. Those three rows now
 # raise; zero, a negative size and a name the book does not list stay "IB shows none" (the owner's
 # answer keeps the single-name rule for a book that was read completely). The two "IB shows more: the
-# sleeve's 25" rows of the next table change if IB at a multiple of the journal is ever made a refusal
-# (BUG-19; the owner's decision, because the spec's P4 pins "outside shares" today).
+# sleeve's 25" rows of the next table STAND after the fix of BUG-19 (decision 44, 10 c): IB at a multiple
+# of the journal with no split RECORDED is outside shares, as before, and never a refusal on the bare
+# numbers. What changed is upstream of this function: the quantity it is handed is the journal in
+# today's shares - each fill multiplied by the recorded splits executed after its trade date
+# (trader.rebalance.splits, tests/test_rebalance_splits.py) - so after a recorded 2-for-1 split it is
+# handed 50, not 25.
 
 @pytest.mark.parametrize('ib', [0.0, -0.0, -3.0, ABSENT])
 def test_a_broker_size_that_is_not_a_positive_finite_number_is_ib_shows_none(ib):

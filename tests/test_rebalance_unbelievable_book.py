@@ -30,7 +30,7 @@ import pytest
 from hypothesis import example, given, settings, strategies as st
 from ib_async import Contract, Stock
 
-from rebalance_fakes import TODAY, FakeGateway, make_doc, write_targets
+from rebalance_fakes import TODAY, FakeGateway, journaled, make_doc, write_targets
 from test_rebalance_gateway import ACCOUNT, FakeMMR, _row, order_row, receipt_row, snapshot_reply
 from trader.rebalance.__main__ import main
 from trader.rebalance.fills import reconcile_sleeve
@@ -393,6 +393,12 @@ class _JournalOf(SdkGateway):
 
     def sleeve_holdings(self, sleeve):
         return dict(self._journal)
+
+    def sleeve_fills(self, sleeve):                          # the planner reads the journal's ROWS (D125)
+        return [journaled(f'handed-in:{name}', name, shares, sleeve=sleeve) for name, shares in self._journal.items()]
+
+    def splits_for(self, tickers):                           # ... and the split history: none recorded
+        return {}
 
 
 def _readable(size) -> bool:
