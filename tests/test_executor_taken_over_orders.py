@@ -7,20 +7,22 @@ nothing of what an acknowledged submission writes: no per-bar row, no cooldown
 clock, no ``auto-executor: OPENING / CLOSING ... order(s)`` line. After a
 close taken over this way a BUY signal seconds later opened the position
 again (BUY 4, SELL 4, BUY 4 - ``tests/test_approve_exit_orders.py::
-test_a_buy_signal_after_a_close_adopted_by_its_receipt_is_held``, which the
-repair turned green).
+test_a_buy_signal_after_a_close_adopted_by_its_receipt_is_held``, whose
+cooldown cases the repair turned green).
 
 This file holds what that repair may and may not write:
 
   * the line, once, for a taken-over CLOSE and for a taken-over OPENING;
-  * the 'close' row with the intent's id, once, and no second one when the
-    order is read again;
-  * NO 'open' row for a taken-over OPENING - the per-bar rule stops every
-    later signal of that bar, a SELL included, so that row would turn a
-    same-bar SELL into a skip where today it closes;
-  * a second SELL signal on the bar of a taken-over CLOSE sends no second
-    order;
-  * a bar record that cannot be written does not disturb the close;
+  * the cooldown clock for a taken-over CLOSE;
+  * NO row of the per-bar log, for either. The per-bar rule stops every later
+    signal of that bar, a SELL included: the 'open' row would turn a same-bar
+    SELL after a taken-over opening into a skip where today it closes, and
+    the 'close' row would hold back the replacement SELL of a second same-bar
+    SELL signal when the broker ended the taken-over close Cancelled with the
+    holding still open (``tests/test_c39_exits_reach_the_broker.py`` holds
+    that exit against the tree before the repair);
+  * a second SELL signal on the bar of a taken-over CLOSE that is still
+    working sends no second order;
   * an acknowledged submission writes its line and its row once, as before.
 
 Everything runs for real except the broker (the fixture of
@@ -66,11 +68,12 @@ def _an_opening_taken_over(ctx, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize('how', list(_ADOPTED))
-def test_a_close_taken_over_from_the_broker_says_closing_once_and_records_its_bar_once(
+def test_a_close_taken_over_from_the_broker_says_closing_once_starts_the_cooldown_and_marks_no_bar(
         native_submit_owner, monkeypatch, caplog, how):  # noqa: F811
     ctx = native_submit_owner
     wire = record_the_wire(ctx.server)
     _open_and_fill(ctx)
+    ctx.manager._last_exec.clear()          # the opening started the clock too: only the close's write counts
     _ADOPTED[how](ctx, monkeypatch)
     bar = TS + pd.Timedelta(minutes=1)
 
@@ -84,9 +87,11 @@ def test_a_close_taken_over_from_the_broker_says_closing_once_and_records_its_ba
     assert len(lines) == 1, lines
     assert TAKEN_OVER in lines[0] and 'proposal #2, order(s) 2 ' in lines[0], lines[0]
     assert f'{ctx.owner} conId {ctx.contract.conId}' in lines[0]
-    row, = _rows(ctx, 'close')
-    assert row[0] == 'SELL' and TAKEN_OVER in row[2] and row[3] == closing['intent_id']
-    assert ctx.manager.state.executed_for_bar(ctx.owner, ctx.contract.conId, bar)
+    assert closing['status'] == 'FILLED' and not closing['payload'].get('receipt_observed_at')
+    assert _rows(ctx, 'close') == [], (
+        "a taken-over close writes no 'close' row: it would hold a second same-bar SELL after the broker "
+        'cancelled that close')
+    assert not ctx.manager.state.executed_for_bar(ctx.owner, ctx.contract.conId, bar)
     assert (ctx.owner, ctx.contract.conId) in ctx.manager._last_exec
 
 
@@ -131,6 +136,10 @@ def test_a_sell_signal_on_the_bar_of_an_opening_taken_over_from_the_broker_still
 @pytest.mark.parametrize('how', list(_ADOPTED))
 def test_a_second_sell_signal_on_the_bar_of_a_close_taken_over_sends_no_second_order(
         native_submit_owner, monkeypatch, how):  # noqa: F811
+    """While the taken-over order is working. It is the close's own intent
+    that holds the second signal, not a bar record: the take-over writes
+    none (when the broker has ended that order with the holding still open,
+    the second signal sells - tests/test_c39_exits_reach_the_broker.py)."""
     ctx = native_submit_owner
     wire = record_the_wire(ctx.server)
     _open_and_fill(ctx)
@@ -144,40 +153,6 @@ def test_a_second_sell_signal_on_the_bar_of_a_close_taken_over_sends_no_second_o
 
     assert wire == [placed(1, 'BUY', 'MKT', 4, owner=EXECUTOR), placed(2, 'SELL', 'MKT', 4, owner=EXECUTOR)]
     assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId) is None and ctx.server.inventory == 100
-
-
-def test_a_bar_record_that_cannot_be_written_does_not_disturb_the_close_taken_over(
-        native_submit_owner, monkeypatch, caplog):  # noqa: F811
-    """The take-over runs inside the reconciliation of an exit. A local store
-    that cannot take the row is said at ERROR; the close is filed, filled and
-    the holding retired as before, with one SELL at the broker - and the
-    cooldown clock, which is not in that store, is running."""
-    ctx = native_submit_owner
-    wire = record_the_wire(ctx.server)
-    _open_and_fill(ctx)
-    _the_reply_is_lost(ctx, monkeypatch)
-    write = ctx.manager.state.log_decision
-
-    def the_close_row_cannot_be_written(strategy, conid, bar_ts, action, decision, reason, **kwargs):
-        if decision == 'close':
-            raise OSError('disk full')
-        return write(strategy, conid, bar_ts, action, decision, reason, **kwargs)
-
-    monkeypatch.setattr(ctx.manager.state, 'log_decision', the_close_row_cannot_be_written)
-
-    with caplog.at_level(logging.INFO):
-        ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
-        _manage_and_fill_the_close(ctx)
-
-    assert wire == [placed(1, 'BUY', 'MKT', 4, owner=EXECUTOR), placed(2, 'SELL', 'MKT', 4, owner=EXECUTOR)]
-    assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId) is None and ctx.server.inventory == 100
-    closing, = ctx.manager.intents.all(strategy=ctx.owner, conid=ctx.contract.conId, kind='CLOSE')
-    assert closing['status'] == 'FILLED'
-    said = [record for record in caplog.records
-            if record.levelno == logging.ERROR and 'bar record of the close taken over' in record.getMessage()]
-    assert len(said) == 1 and closing['intent_id'] in said[0].getMessage()
-    assert (ctx.owner, ctx.contract.conId) in ctx.manager._last_exec
-    assert len(_lines(caplog, 'CLOSING')) == 1
 
 
 def test_an_acknowledged_open_and_close_write_their_line_and_their_row_once_as_before(

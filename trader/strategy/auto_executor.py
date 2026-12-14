@@ -3792,14 +3792,27 @@ class AutoExecutor:
         seconds after a close taken over this way opened the position again
         (measured: BUY 4, SELL 4, BUY 4).
 
-        For a CLOSE: the cooldown clock and the 'close' row of the per-bar
-        log. For an OPENING or a CLOSE: the OPENING / CLOSING line. NOT
-        written, on purpose: the 'open' row of a taken-over OPENING. The
-        per-bar rule stops every later signal of that bar, a SELL included,
-        and a taken-over opening is already held by the cooldown and counted
-        against the opening caps through its own intent.
+        For a CLOSE: the cooldown clock. For an OPENING or a CLOSE: the
+        OPENING / CLOSING line. NOT written, on purpose: a row of the per-bar
+        log, for either. The per-bar rule stops every later signal of that
+        bar, a SELL included.
+          - The 'open' row would turn a same-bar SELL after a taken-over
+            opening into a skip (the opening is already held by the cooldown
+            and counted against the opening caps through its own intent).
+          - The 'close' row would do the same to a second SELL on the bar of
+            a taken-over close that the broker then ended Cancelled (unfilled
+            or partly filled) with the holding still open. Without the row
+            that signal places the replacement SELL at once; with it the SELL
+            waited for the next management pass, and for the end of the
+            close's retry backoff (up to 60 s) when one was running -
+            measured, tests/test_c39_exits_reach_the_broker.py. The cooldown
+            is read for a BUY only, so it holds the re-opening and no exit.
+            What it does not hold - a BUY on the bar of the close once the
+            cooldown is over, or with a cooldown of 0 - is the owner's to
+            decide (tests/test_approve_exit_orders.py, the 'bar record'
+            cases of the adopted close).
 
-        Nothing here sends, cancels or delays an order, and nothing here may
+        Nothing here sends, cancels or delays an order, and nothing here can
         raise into the reconciliation it is called from: that runs on the
         path of an exit.
         """
@@ -3813,17 +3826,6 @@ class AutoExecutor:
                      'CLOSING' if closing else 'OPENING', intent['strategy'], intent['conid'],
                      payload.get('reason') or 'signal', f'#{proposal}' if proposal is not None else 'not on file',
                      ', '.join(str(int(oid)) for oid in order_ids))
-        if not closing:
-            return
-        try:
-            self.state.log_decision(intent['strategy'], intent['conid'],
-                                    dt.datetime.fromisoformat(payload['bar_ts']), 'SELL', 'close',
-                                    f"proposal #{proposal}; order(s) taken over from the broker's record",
-                                    intent_id=intent['intent_id'])
-        except Exception:
-            logging.exception('auto-executor: the bar record of the close taken over for %s conId %s (intent %s) '
-                              'could not be written; the cooldown holds a re-opening, the bar record does not',
-                              intent['strategy'], intent['conid'], intent['intent_id'])
 
     @staticmethod
     def _log_terminal(intent, status, filled, quote_notional) -> None:

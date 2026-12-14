@@ -3,8 +3,8 @@
 Unit C39 changes what the strategy executor WRITES around a submission:
 
   * BUG-325 - a close taken over from the broker's record starts the cooldown
-    and marks its bar (so a BUY after it is newly held); a taken-over order
-    gets its OPENING / CLOSING line;
+    (so a BUY inside it is newly held); a taken-over order gets its OPENING /
+    CLOSING line. It does NOT mark its bar: the last section says why;
   * BUG-328 - an opening stopped between its proposal and its approval is
     logged and recorded as a decision.
 
@@ -30,7 +30,7 @@ import asyncio
 import pandas as pd
 import pytest
 
-from test_approve_exit_orders import _manage_and_fill_the_close, _open_and_fill, _the_reply_is_lost
+from test_approve_exit_orders import _ADOPTED, _manage_and_fill_the_close, _open_and_fill, _the_reply_is_lost
 from test_auto_executor import (  # noqa: F401  (fixtures)
     TS, _freeze_clock, native_protection_owner, native_submit_owner)
 from trader.objects import Action
@@ -82,7 +82,7 @@ def _answers(replies):
 
 def _a_close_was_taken_over(ctx, monkeypatch) -> None:
     """BUG-325: the strategy's close was taken over from the broker's record
-    (cooldown clock and bar record written); the strategy is flat."""
+    (cooldown clock written); the strategy is flat."""
     _open_and_fill(ctx)
     _the_reply_is_lost(ctx, monkeypatch)
     ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
@@ -188,3 +188,102 @@ def test_a_strategys_close_reaches_the_broker_as_on_the_tree_before_the_unit(
     assert _sells(ctx) == [('PLACE', 'STP', 4.0, ctx.owner), ('CANCEL', 'STP', 4.0, ctx.owner),
                            ('PLACE', 'MKT', 4.0, ctx.owner)]
     assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId) is None
+
+
+# -- a close taken over, ended by the broker, and a second SELL on its bar ---
+#
+# Found by the review of this unit and measured on both trees. The first build
+# of BUG-325 also wrote the 'close' row of the per-bar log at the take-over.
+# That row makes ``executed_for_bar()`` true, and the per-bar rule skips EVERY
+# later signal of the bar, a SELL included. The state: the close's reply is
+# lost (or its result cannot be recorded), the order is taken over, the broker
+# then ends it Cancelled - unfilled, or after a partial fill - with the holding
+# still open (and, where the executor protects, its stop already cancelled),
+# and a second SELL signal arrives on the same bar. The unit's base sends the
+# replacement SELL AT THAT SIGNAL. With the row the signal was skipped
+# ('already executed for bar') and the SELL waited for the next management
+# pass - and, while the close's retry backoff was running (up to 60 s), for
+# the end of the backoff: three passes sent nothing, the holding stayed open.
+#
+# The take-over therefore writes the cooldown clock and the CLOSING line and
+# no bar row; the cooldown is read for a BUY only. What reaches the broker
+# below was recorded on the unit's base by running this file there.
+
+BAR = TS + pd.Timedelta(minutes=1)
+
+ENDED = {'unfilled': 0, 'after a partial fill': 1}
+
+BACKOFF = pytest.mark.parametrize('backoff', [False, True], ids=['no backoff', 'the backoff of the close is running'])
+
+
+def _market_sells(ctx) -> list:
+    return [trade for trade in ctx.server.placed
+            if trade.order.action == 'SELL' and trade.order.orderType == 'MKT']
+
+
+def _the_backoff_of_the_close_is_running(ctx) -> None:
+    """As after clean refusals of earlier closes, at its longest (60 s)."""
+    for _refusal in range(len(ctx.manager.RETRY_BACKOFF_S)):
+        ctx.manager._retry_failed('close', ctx.owner, ctx.contract.conId)
+    assert ctx.manager._retry_blocked('close', ctx.owner, ctx.contract.conId)
+
+
+def _a_close_is_taken_over_and_the_broker_ends_it(ctx, monkeypatch, how, *, filled, backoff) -> None:
+    if backoff:
+        _the_backoff_of_the_close_is_running(ctx)
+    _ADOPTED[how](ctx, monkeypatch)
+    ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=BAR))
+    close, = _market_sells(ctx)
+    closing, = ctx.manager.intents.all(strategy=ctx.owner, conid=ctx.contract.conId, kind='CLOSE')
+    assert (closing['payload'].get('order_ids') == [close.order.orderId]
+            and not closing['payload'].get('receipt_observed_at')), (
+        'the close was not taken over from the broker: the scenario is not the one this section is about')
+    ctx.fill(close, filled, status='Cancelled')
+    assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId) is not None
+
+
+@BACKOFF
+@pytest.mark.parametrize('ended', list(ENDED))
+@pytest.mark.parametrize('how', list(_ADOPTED))
+def test_a_second_sell_on_the_bar_of_a_taken_over_close_the_broker_cancelled_sells_at_the_signal(
+        native_submit_owner, monkeypatch, how, ended, backoff):  # noqa: F811
+    ctx = native_submit_owner
+    _open_and_fill(ctx)
+    _record(ctx)
+    _a_close_is_taken_over_and_the_broker_ends_it(ctx, monkeypatch, how, filled=ENDED[ended], backoff=backoff)
+    left = 4.0 - ENDED[ended]
+    assert _sells(ctx) == [('PLACE', 'MKT', 4.0, ctx.owner)]
+
+    ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=BAR))
+
+    assert _sells(ctx) == [('PLACE', 'MKT', 4.0, ctx.owner), ('PLACE', 'MKT', left, ctx.owner)], (
+        'the replacement SELL did not go out at the signal, as it does on the tree before the unit')
+    _manage_and_fill_the_close(ctx)
+    assert _sells(ctx) == [('PLACE', 'MKT', 4.0, ctx.owner), ('PLACE', 'MKT', left, ctx.owner)]
+    assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId) is None and ctx.server.inventory == 100
+
+
+@BACKOFF
+@pytest.mark.parametrize('how', list(_ADOPTED))
+def test_the_same_with_the_holdings_stop_already_cancelled_for_the_close(
+        native_protection_owner, monkeypatch, how, backoff):  # noqa: F811
+    """With the executor's protective stop on: the close cancelled it before
+    it sold, so between the broker's cancel of the taken-over close and the
+    replacement the holding has neither stop nor exit. The replacement goes
+    out at the signal, as on the tree before the unit, and nothing else is
+    placed or cancelled in between."""
+    ctx = native_protection_owner
+    _record(ctx)
+    _open_and_fill(ctx)
+    ctx.manager.manage_positions()
+    _a_close_is_taken_over_and_the_broker_ends_it(ctx, monkeypatch, how, filled=0, backoff=backoff)
+    before = [('PLACE', 'STP', 4.0, ctx.owner), ('CANCEL', 'STP', 4.0, ctx.owner), ('PLACE', 'MKT', 4.0, ctx.owner)]
+    assert _sells(ctx) == before
+
+    ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=BAR))
+
+    assert _sells(ctx) == before + [('PLACE', 'MKT', 4.0, ctx.owner)], (
+        'the replacement SELL did not go out at the signal, as it does on the tree before the unit')
+    _manage_and_fill_the_close(ctx)
+    assert _sells(ctx) == before + [('PLACE', 'MKT', 4.0, ctx.owner)]
+    assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId) is None and ctx.server.inventory == 100

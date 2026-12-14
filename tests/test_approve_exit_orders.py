@@ -3741,13 +3741,35 @@ def test_a_buy_signal_on_the_bar_of_the_executors_close_is_held_by_the_bar_recor
 # BUG-325 was repaired that take-over wrote NEITHER rail, and the BUY signal
 # after it was not held: BUY 4, SELL 4, BUY 4, inside the production cooldown
 # and on the bar of the close alike. The take-over now writes the cooldown
-# clock and the close's bar record (AutoExecutor._note_taken_over), and the
-# second test holds.
+# clock (AutoExecutor._note_taken_over), and the cooldown cases of the second
+# test hold: in the running executor the cooldown is 300 s.
+#
+# The bar record is NOT written, and its two cases stay expected failures for
+# the owner. The per-bar rule skips every later signal of the bar, a SELL
+# included: the row that would hold the BUY below would also hold a second
+# SELL signal on that bar after the broker ended the taken-over close
+# Cancelled with the holding still open - an exit the tree sends at the
+# signal (tests/test_c39_exits_reach_the_broker.py, measured against it).
 #
 # It is pinned here because it is what the decision about BUG-36 A turns on.
 # approve can only answer UNKNOWN for a lost final transition - which is what
 # the execution contract says of a result that could not be recorded - once a
-# close answered that way is held by both rails.
+# close answered that way is held: by the cooldown it now is; by the bar
+# record it is not.
+
+_THE_BAR_RECORD_OF_AN_ADOPTED_CLOSE_IS_A_DECISION = pytest.mark.xfail(strict=True, reason=(
+    'decision needed: new (C39 review; decide with decision 115 / BUG-36 A) - a close the executor takes over '
+    "from the broker's record (its reply was lost, or its result could not be recorded) starts the cooldown "
+    "clock and writes no 'close' row in the per-bar log. With the cooldown at 0, or once it is over, a BUY "
+    'signal on the bar of that close opens again: BUY 4, SELL 4, BUY 4. The row would hold that BUY only by '
+    'also holding an exit: executed_for_bar() skips every later signal of the bar, so after the broker ended '
+    'the taken-over close Cancelled (unfilled or partly filled) a second SELL signal on that bar, which today '
+    'places the replacement SELL at the signal, would wait for the next management pass - and for the end of '
+    "the close's retry backoff (up to 60 s) when one is running "
+    '(tests/test_c39_exits_reach_the_broker.py::test_a_second_sell_on_the_bar_of_a_taken_over_close_the_'
+    'broker_cancelled_sells_at_the_signal). An acknowledged close has that hold today, bounded to one pass '
+    'because its receipt clears the backoff. The owner chooses: the same hold for a taken-over close (with '
+    'the backoff cleared at the take-over), or the bar left unheld as it is here'))
 
 
 def _the_reply_is_lost(ctx, monkeypatch) -> None:
@@ -3810,7 +3832,8 @@ def test_a_close_adopted_by_its_receipt_is_sold_once_and_ends_flat(
         rows=[[1, 'BUY', 'EXECUTED', [1]], [2, 'SELL', 'APPROVED', []]], inventory=100.0, holding=None)
 
 
-@pytest.mark.parametrize('rail', ['the cooldown', 'the bar record'])
+@pytest.mark.parametrize('rail', [
+    'the cooldown', pytest.param('the bar record', marks=_THE_BAR_RECORD_OF_AN_ADOPTED_CLOSE_IS_A_DECISION)])
 @pytest.mark.parametrize('how', list(_ADOPTED))
 def test_a_buy_signal_after_a_close_adopted_by_its_receipt_is_held(
         native_submit_owner, monkeypatch, record_property, how, rail):  # noqa: F811
