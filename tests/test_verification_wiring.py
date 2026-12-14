@@ -259,6 +259,18 @@ _ORACLE_EXCLUSIONS = {
     # two files of that function in the oracle leave alive. Move it in when
     # trading_runtime.py enters only_mutate.
     'tests/invariants/test_concentration_counts_every_order.py',
+    # D73 (decision 8, 2026-12-13): what a fill records when its exit rule
+    # cannot be kept. Its subject - AutoExecState.apply_fill / _bigint_or_none
+    # and kept_close_by_time - IS in only_mutate (auto_executor.py); it is kept
+    # out of the oracle for its cost, not its reach: 600-odd examples on a
+    # DuckDB file and 100-odd DuckDB-backed executors, about 90 s, which every
+    # mutant of auto_executor.py that it covers would pay. Its wrong
+    # implementations were applied by hand (the rule bound inside the
+    # transaction, both fields dropped when one cannot be kept, the entry
+    # refused for its rule: each fails it). Neither it nor
+    # tests/test_exit_rule_kept_or_none.py (D71) is in the selection: move both
+    # in when the oracle for auto_executor.py is next measured.
+    'tests/invariants/test_exit_rule_record.py',
 }
 
 
