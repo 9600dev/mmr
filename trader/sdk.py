@@ -2732,17 +2732,26 @@ class MMR:
         caller exactly as it was before this line existed. So the read is
         guarded. Raised from here, a store that cannot be read at this moment
         would reach approve's own handler and turn its reply into an UNKNOWN
-        failure - a different answer, on account of a log line."""
+        failure - a different answer, on account of a log line.
+
+        So is the list of order ids (BUG-344). It was built as an argument of
+        the log call: a reduction whose ``order_ids`` was ``None`` raised
+        there and the trader's PARTIAL answer became that same UNKNOWN. What
+        is not a list or a tuple is printed as it is."""
         try:
             row = store.get(proposal_id)
             status = row.status if row is not None else 'missing'
         except Exception as ex:
             status = f'unreadable ({type(ex).__name__}: {ex})'
+        try:
+            ids = list(order_ids) if isinstance(order_ids, (list, tuple)) else repr(order_ids)
+        except Exception as ex:
+            ids = f'unreadable ({type(ex).__name__})'
         logger.error(
             'proposal #%s: order(s) %s were submitted, but the proposal is %s, not APPROVED, and could not be '
             'marked %s - another writer changed the row while the order was in flight. The proposal ledger '
             'does not show these orders: reconcile them against the broker (`mmr orders`, `mmr reconcile`)',
-            proposal_id, list(order_ids), status, wanted)
+            proposal_id, ids, status, wanted)
 
     def approve(self, proposal_id: int, approver_key: Optional[str] = None,
                 resume: bool = False) -> SuccessFail:
@@ -2924,9 +2933,22 @@ class MMR:
             # fails. Neither IDs nor submitted quantities establish a fill.
             receipt_obj = result.obj
             outcome = getattr(result, 'execution_outcome', None)
+            # Naming them is a REPORT: it may not decide what approve answers
+            # (BUG-344). The field is taken only when it is a list or a tuple
+            # of lines. Copied with list() where the success reply is built -
+            # after the row had been marked EXECUTED, inside this block - a
+            # field holding the number 5 raised, and a placed and recorded
+            # order was answered "UNKNOWN: could not record the submission
+            # result". Anything else names nothing, and is said once.
             named = getattr(result, 'warnings', None)
             if isinstance(named, (list, tuple)):
                 replaced = list(named)
+            elif named:
+                logger.warning(
+                    'proposal #%s: the reply to its placement names the working exits it replaced as %r, which '
+                    'is not a list - read as naming none. What approve answers does not depend on it; look at '
+                    '`mmr orders` for a protective order that is no longer working',
+                    proposal_id, named)
             if result.is_success():
                 if result.obj:
                     for t in result.obj:
@@ -2963,7 +2985,7 @@ class MMR:
                 # replaces the stop). The server names them in `warnings`;
                 # this new success object used to drop them, so the caller
                 # never learned the stop was gone.
-                reply.warnings = list(getattr(result, 'warnings', None) or [])
+                reply.warnings = list(replaced)
                 return reply
             else:
                 if 'UNKNOWN:' in str(result.error):

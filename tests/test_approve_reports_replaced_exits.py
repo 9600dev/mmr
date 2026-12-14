@@ -431,3 +431,70 @@ def test_mmr_approve_says_once_what_an_unrecorded_placement_replaced(
     else:
         assert ' '.join(out.split()) == ' '.join(expected.split())
     assert out.count('order 12') == len(replaced) and out.count('Replaced') == len(replaced) and exit_code == 1
+
+
+# --------------------------------------------------------------------------
+# A list field that is not a list (BUG-344)
+# --------------------------------------------------------------------------
+#
+# Naming the replaced exits is a REPORT. The line that copied the trader's
+# list onto the success reply ran after the proposal had been marked EXECUTED,
+# inside the block whose failures are answered "UNKNOWN: could not record the
+# submission result": a field holding the number 5 turned a placed and
+# recorded order into UNKNOWN beside a row that read EXECUTED. Today's trader
+# always sends a list; what is held here is that the report cannot decide the
+# answer if it ever does not.
+
+def _sdk_warnings(caplog) -> list:
+    return [record.getMessage() for record in caplog.records
+            if record.name == 'trader.sdk' and record.levelno == logging.WARNING]
+
+
+def _placed_naming(field):
+    def place(**kwargs):
+        reply = SuccessFail.success(obj=[SimpleNamespace(orderId=41)])
+        reply.warnings = field
+        return reply
+    return place
+
+
+@pytest.mark.parametrize('field', [5, True, 0.5, STOP, {'order': 12}, {STOP}],
+                         ids=['a number', 'True', 'a fraction', 'one line that is not in a list', 'a dict', 'a set'])
+def test_a_list_field_that_is_not_a_list_does_not_change_the_answer(tmp_duckdb_path, caplog, field):
+    """The order was placed and is recorded: the reply is the success it is
+    with nothing replaced - the order ids, an empty list - the row reads
+    EXECUTED with those ids, and ONE warning says what the field held."""
+    rpc = RecordingRpc()
+    rpc.place = _placed_naming(field)
+    sdk = make_sdk(tmp_duckdb_path, rpc)
+    proposal_id, _, _ = sdk.propose('NVDA', 'SELL', quantity=7.0, **NVDA.hints)
+
+    with caplog.at_level(logging.WARNING):
+        reply = sdk.approve(proposal_id)
+
+    assert reply.is_success(), reply.error
+    assert reply.obj == [41] and reply.warnings == [] and reply.error is None
+    row = sdk._proposal_store().get(proposal_id)
+    assert (row.status, row.order_ids) == ('EXECUTED', [41])
+    (line,) = _sdk_warnings(caplog)
+    assert f'proposal #{proposal_id}' in line and repr(field) in line and 'not a list' in line
+
+
+@pytest.mark.parametrize('field, named', [(None, []), (0, []), ('', []), ((), []), ([], []),
+                                          ((STOP, TARGET), [STOP, TARGET]), ([STOP], [STOP])],
+                         ids=['None', 'zero', 'an empty string', 'an empty tuple', 'an empty list',
+                              'a tuple of lines', 'a list of lines'])
+def test_a_list_a_tuple_or_nothing_is_taken_as_it_was_and_nothing_is_logged(tmp_duckdb_path, caplog, field, named):
+    """The control: what the trader sends today, and a field that names
+    nothing, are read as before - no warning."""
+    rpc = RecordingRpc()
+    rpc.place = _placed_naming(field)
+    sdk = make_sdk(tmp_duckdb_path, rpc)
+    proposal_id, _, _ = sdk.propose('NVDA', 'SELL', quantity=7.0, **NVDA.hints)
+
+    with caplog.at_level(logging.WARNING):
+        reply = sdk.approve(proposal_id)
+
+    assert reply.is_success() and reply.obj == [41]
+    assert reply.warnings == named and isinstance(reply.warnings, list)
+    assert _sdk_warnings(caplog) == []

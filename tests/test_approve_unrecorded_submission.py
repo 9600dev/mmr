@@ -340,6 +340,46 @@ def test_a_partial_placement_whose_row_could_not_be_recorded_is_logged(tmp_duckd
         assert row.order_ids == [91] and row.metadata['submission_outcome'] == _PARTIAL
 
 
+@pytest.mark.parametrize('ids', [None, 91, 'ninety-one', [91]],
+                         ids=['None', 'a number', 'a word', 'a list (the control)'])
+def test_a_reduction_whose_id_list_is_not_a_list_does_not_change_the_partial_answer(tmp_duckdb_path, caplog, ids):
+    """The ERROR line for a lost final transition is a REPORT (BUG-344). It
+    built its list of order ids as an argument of the log call, outside its
+    own guard: a reduction whose ``order_ids`` was ``None`` raised there, into
+    approve's handler, and the trader's PARTIAL answer became "UNKNOWN: could
+    not record the submission result". Whatever the field holds, the reply is
+    the trader's - its text, its receipt, what it replaced - and ONE line is
+    logged. (Today's trader always sends a list: the last case.)"""
+    rpc = RecordingRpc()
+    sdk = make_sdk(tmp_duckdb_path, rpc)
+    proposal_id, _, _ = sdk.propose('NVDA', 'SELL', quantity=7.0, **NVDA.hints)
+    store = sdk._proposal_store()
+    receipt = {'reduction': {'status': 'SUBMITTED', 'quantity': 2.0, 'order_ids': ids},
+               'opening': {'status': 'REJECTED', 'quantity': 5.0, 'error': 'Opening authorization refused'}}
+
+    def partial(**kwargs):
+        refused = SuccessFail.fail(error='PARTIAL: flip split: reduction 2 submitted, opening remainder refused')
+        refused.obj = dict(receipt)
+        refused.warnings = list(_REPLACED)
+        return refused
+
+    rpc.place = partial
+    _lose_the_final_transition(store, proposal_id, 'failed', final_status='FAILED')
+
+    with caplog.at_level(logging.ERROR):
+        reply = sdk.approve(proposal_id)
+
+    assert not reply.is_success() and reply.not_submitted is False
+    assert str(reply.error) == 'PARTIAL: flip split: reduction 2 submitted, opening remainder refused'
+    assert reply.obj == receipt and reply.warnings == _REPLACED
+    (line,) = _errors(caplog)
+    assert f'proposal #{proposal_id}' in line and 'is FAILED, not APPROVED' in line
+    assert 'could not be marked FAILED with the reduction recorded' in line
+    assert f'order(s) {ids if isinstance(ids, list) else repr(ids)} were submitted' in line
+    row = store.get(proposal_id)
+    assert (row.status, row.order_ids, row.rejection_reason) == ('FAILED', [], 'another writer')
+
+
 def test_a_recorded_approval_is_a_plain_success_and_logs_nothing(tmp_duckdb_path, caplog):
     """The control for all of the above: the swap finds the row APPROVED."""
     rpc = RecordingRpc()
