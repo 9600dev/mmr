@@ -11,7 +11,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from quote_support import live_now
 from trader.common.reactivex import SuccessFail, SuccessFailEnum
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.proposal_store import InvalidProposalTransition, ProposalStore
@@ -119,7 +118,7 @@ class _StubRPCClient:
                     tkr.last = 100.0
                     tkr.ask = 100.5
                     tkr.bid = 99.5
-                    return live_now(tkr)
+                    return tkr
                 if method == 'get_account_values':
                     return {}
                 return None
