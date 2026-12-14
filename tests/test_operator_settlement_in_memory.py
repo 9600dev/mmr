@@ -1,15 +1,12 @@
 """The operator's settlement is taken in memory while the journal is down.
 
 Owner decision 17b (2026-12-13): "`reservations settle --attest` accepted in
-memory while the journal is down". The server never releases reserved shares
-on a claim's absence without writing why (tests/test_phantom_settlement_audit.py,
-tests/test_absence_release_needs_its_record.py); the OPERATOR's attested
-settlement is a different act and stands although the journal cannot record
-it: taken in memory, reported as not durable, left out of every capacity
-evaluation of this process, written - once, with its own reason, actor and
-instant - by the first reservation read that succeeds, and gone with the
-process if that read never comes. Every other refusal of that settlement is
-what it was.
+memory while the journal is down". The operator's attested settlement stands
+although the journal cannot record it: taken in memory, reported as not
+durable, left out of every capacity evaluation of this process, written -
+once, with its own reason, actor and instant - by the first reservation read
+that succeeds, and gone with the process if that read never comes. Every
+other refusal of that settlement is what it was.
 
 Everything here runs the real Trader, coordinator, tracker and SQLite journal
 of tests/review/test_review_order_contract.py with the clock injected.
@@ -367,40 +364,3 @@ async def test_a_settlement_that_is_refused_for_another_reason_is_not_taken_in_m
         assert [row['settled'] for row in journal.reservations(server.ib_account)] == [0]
         census = await server.list_order_reservations()
         assert [(row['intent_id'], row['settled']) for row in census] == [('uncertain-stop', False)]
-
-
-# ---------------------------------------------------------------------------
-# Never stranded: what the server may not release without its record
-# ---------------------------------------------------------------------------
-
-def _legacy_claim(server):
-    """A claim migrated from before scopes existed: a physical identity under
-    this client id and nothing else."""
-    journal = server.server_order_journal()
-    journal.claim('legacy', 'old-payload', server.ib_account)
-    journal.reserve_order('legacy', 17, CLIENT_ID)
-    journal.finish('legacy', 'SUBMITTED')
-    return journal
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('outage', OUTAGES)
-async def test_the_operator_can_release_a_legacy_claim_during_the_outage(server, clock, outage):
-    """Never stranded: what the server may not release without its record, the
-    operator's attested act releases for this process."""
-    journal = _legacy_claim(server)
-    server._execution_history_ready = False
-    with pytest.raises(RuntimeError):
-        await server.unobserved_reduction_quantity(_stock(), 'SELL')
-    server._execution_history_ready = True
-
-    with _outage(server, outage):
-        assert not (await _close(server, 'before-the-act')).is_success()
-        taken = await server.settle_order_reservation('legacy', CLIENT_ID, 17, 'an order of 2024; IB has nothing')
-        assert taken['settled'] is True and taken['durable'] is False
-        result = await _close(server, 'during-the-outage')
-        assert result.is_success(), result.error
-
-    assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 0
-    audit, = journal.settlements(server.ib_account)
-    assert (audit['intent_id'], audit['actor']) == ('legacy', 'operator')

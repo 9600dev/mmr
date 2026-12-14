@@ -1,9 +1,7 @@
 """Exits behind a release that has no record: what reaches the broker.
 
-Owner decision 17b (2026-12-13): "an automatic release needs its audit row;
-`reservations settle --attest` accepted in memory while the journal is down"
-(the question behind it: "An automatic release needs its audit row: when the
-row cannot be written the shares stay reserved"). This file is the
+Owner decision 17b (2026-12-13), its second sentence: "`reservations settle
+--attest` accepted in memory while the journal is down". This file is the
 differential of exits for that change: the same table of scenarios was run on
 the tree before it and on the tree with it, and every cell is written down
 here as the tree WITH the change answers it. Set ``MMR_D03_EXITS_OUT`` to a
@@ -13,50 +11,60 @@ trees were compared).
 The book: long 100 of one stock. One claim nothing at the broker will ever
 settle:
 
-* ``phantom`` - a protective SELL 40 this session reserved after its replay,
-  whose send reported nothing and which nothing has seen for thirty seconds:
-  the server's own rule says it never happened;
-* ``young`` - the same claim one second old: only the operator can release it;
+* ``young`` - a protective SELL 40 this session reserved after its replay,
+  whose send reported nothing, one second old: the server's own rule does not
+  apply yet, and only the operator can release it;
+* ``phantom`` - the same claim thirty seconds later, the journal well: the
+  server retires it with its record;
 * ``legacy`` - a claim from before reservations carried their instrument,
-  under this client id, absent after the replay.
+  under this client id, absent after the replay, the journal well: likewise.
 
-and the journal ``healthy``, unable to take the record (``write-fails``) or
-unreachable (``unreachable``, the process's own census answers).
+and, for the young claim, the journal ``healthy``, unable to take a record
+(``write-fails``) or unreachable (``unreachable``, the process's own census
+answers).
 
-Six exits: the plain close of the whole position, a partial close that fits
-beside the claim, a close beside the operator's own working stop, the
-reduction half of an order that crosses the position, a strategy's close, and
-a protective stop over the whole position.
+Eight exits: the plain close of the whole position, a partial close that fits
+beside the claim, a close of the whole position beside the operator's own
+working stop, the reduction half of an order that crosses the position, a
+strategy's close, a protective stop over the whole position, and two exits
+that fit beside their owner's working stop of 60 but not beside that stop AND
+the claim - one more exit of 40 from the operator, one more stop of 40 from a
+strategy.
 
-EQUAL ON BOTH TREES
-  * every exit with the journal healthy (the claim is retired with its record
-    and the exit is sent whole);
-  * every exit that fits beside a claim that says what it reserves (the
-    partial close beside the phantom or the young claim);
-  * every exit behind the young claim until the operator acts.
+EQUAL ON BOTH TREES: every cell in which the operator does not act.
+  * the claim retired with its record (phantom, legacy): every exit is sent
+    whole and nothing is cancelled;
+  * behind the young claim, whatever the journal does: the 40 stay reserved,
+    and the reduction coordinator does what it does beside every unconfirmed
+    send - an exit of exactly those shares is DEFERRED and names the claim; a
+    larger one is sent for what is left (100 held, 40 reserved: 60); and an
+    exit that no longer fits beside its owner's working stop has that stop
+    cancelled to make room.
 
-DIFFERENT, each with the sentence that accepts it
-  1. phantom or legacy claim, record cannot be written, exit of shares the
-     claim reserves. Before: the claim was left out of the capacity sum (the
-     phantom) or released in memory (the legacy claim) with no record, and the
-     exit was sent whole. Now the shares stay reserved, and the reduction
-     coordinator treats them as it treats every unconfirmed send: an exit of
-     exactly those shares is DEFERRED and names the claim; an exit larger than
-     what is left unreserved is sent for what is left (100 held, 40 reserved:
-     60); a legacy claim, which names no instrument, defers every reduction
-     of the account (UNKNOWN, nothing sent, nothing cancelled - the partial
-     close and the stop included) as it does before the replay. Accepted by:
-     "an automatic release needs its audit row" / "when the row cannot be
-     written the shares stay reserved".
-  2. young claim, the operator settles during the outage. Before: refused
-     ("a settlement must be durable" / "settlement not persisted") and the
-     exit stayed behind the claim. Now: taken in memory, and the exit is sent
-     whole. Accepted by: "`reservations settle --attest` accepted in memory
-     while the journal is down".
+DIFFERENT, with the sentence that accepts it: the young claim, and the
+operator settles it during the outage.
+  Before: the settlement was refused ("a settlement must be durable" /
+  "settlement not persisted") and every exit stayed behind the claim, as
+  above. Now: the settlement is taken in memory, the exit is sent whole, and
+  the owner's working stop that was cancelled to make room stays working.
+  Accepted by: "`reservations settle --attest` accepted in memory while the
+  journal is down".
 
-In no cell, on either tree, is a working order cancelled that the other tree
-leaves working: the only cancel is the operator's own stop making room for the
-operator's own close (scenario ``beside-own-stop``), on both.
+Cancels. With the change, no working order is cancelled that the tree before
+it leaves working. The two trees differ in the other direction only: in the
+last two exits, after the operator's settlement, the tree before the change
+cancels the owner's stop of 60 (the settlement was refused, so the claim
+still reserves) and the tree with it cancels nothing.
+
+NOT IN THIS TABLE, because the change does not touch it: a claim only its
+absence would release (phantom, legacy) while the journal cannot record the
+retirement. Both trees release it with no record (BUG-38, pinned strict xfail
+in tests/test_phantom_settlement_audit.py and
+tests/invariants/test_order_journal_model.py). The first sentence of decision
+17b ("an automatic release needs its audit row") was built and withdrawn:
+with such a claim counted, the coordinator cut a close of 100 down to 60 and
+cancelled the caller's own working stop of 60 to place 40 more, where the
+tree before cancels nothing - neither is the wait the owner's answer accepts.
 """
 import contextlib
 import json
@@ -134,13 +142,14 @@ def _journal(server, state):
         yield
 
 
-async def _claim(server, clock, kind, beside_own_stop=False):
+async def _claim(server, clock, kind, stop_of=None):
     """Leave the one claim on the books, with the process's census filled by
     an evaluation made while the claim was still plainly reserving. With
-    ``beside_own_stop`` the operator also has a protective SELL 60 working."""
+    ``stop_of`` that owner ('operator', or a strategy's name) also has a
+    protective SELL 60 working."""
     if kind == 'legacy':
-        if beside_own_stop:
-            await _own_stop(server)
+        if stop_of:
+            await _own_stop(server, stop_of)
         journal = server.server_order_journal()
         journal.claim('legacy', 'old-payload', server.ib_account)
         journal.reserve_order('legacy', 17, CLIENT_ID)
@@ -155,32 +164,38 @@ async def _claim(server, clock, kind, beside_own_stop=False):
     sent = await uncertain_stop(server)
     clock.now += 1
     assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 40
-    if beside_own_stop:
-        await _own_stop(server)             # 60 beside the 40 the young claim reserves
+    if stop_of:
+        await _own_stop(server, stop_of)    # 60 beside the 40 the young claim reserves
     if kind == 'phantom':
         clock.now += GRACE
     return sent.orderId
 
 
-async def _own_stop(server):
+async def _own_stop(server, owner):
+    named = {} if owner == 'operator' else {'order_ref': owner}
     stop = await server.place_standalone_order(_stock(), 'SELL', 60, 'STP', aux_price=8,
-                                               client_intent_id='own-stop')
+                                               client_intent_id='own-stop', **named)
     assert stop.is_success(), stop.error
 
 
+# name: (the owner that already has a stop of 60 working, the exit)
 EXITS = {
-    'plain-close': lambda server: server.place_expressive_order(
-        _stock(), 'SELL', 100, LIMIT, client_intent_id='the-exit'),
-    'partial-close': lambda server: server.place_expressive_order(
-        _stock(), 'SELL', 60, LIMIT, client_intent_id='the-exit'),
-    'beside-own-stop': lambda server: server.place_expressive_order(
-        _stock(), 'SELL', 100, LIMIT, client_intent_id='the-exit'),
-    'crossing': lambda server: server.place_expressive_order(
-        _stock(), 'SELL', 150, LIMIT, client_intent_id='the-exit'),
-    'strategy-close': lambda server: server.place_expressive_order(
-        _stock(), 'SELL', 100, {'order_type': 'MARKET'}, algo_name='orb', client_intent_id='orb:close:1'),
-    'protective-stop': lambda server: server.place_standalone_order(
-        _stock(), 'SELL', 100, 'STP', aux_price=8, order_ref='orb', client_intent_id='orb:stop:1'),
+    'plain-close': (None, lambda server: server.place_expressive_order(
+        _stock(), 'SELL', 100, LIMIT, client_intent_id='the-exit')),
+    'partial-close': (None, lambda server: server.place_expressive_order(
+        _stock(), 'SELL', 60, LIMIT, client_intent_id='the-exit')),
+    'beside-own-stop': ('operator', lambda server: server.place_expressive_order(
+        _stock(), 'SELL', 100, LIMIT, client_intent_id='the-exit')),
+    'crossing': (None, lambda server: server.place_expressive_order(
+        _stock(), 'SELL', 150, LIMIT, client_intent_id='the-exit')),
+    'strategy-close': (None, lambda server: server.place_expressive_order(
+        _stock(), 'SELL', 100, {'order_type': 'MARKET'}, algo_name='orb', client_intent_id='orb:close:1')),
+    'protective-stop': (None, lambda server: server.place_standalone_order(
+        _stock(), 'SELL', 100, 'STP', aux_price=8, order_ref='orb', client_intent_id='orb:stop:1')),
+    'more-beside-own-stop': ('operator', lambda server: server.place_expressive_order(
+        _stock(), 'SELL', 40, LIMIT, client_intent_id='the-exit')),
+    'strategy-stop-beside-its-stop': ('orb', lambda server: server.place_standalone_order(
+        _stock(), 'SELL', 40, 'STP', aux_price=8, order_ref='orb', client_intent_id='orb:stop:2')),
 }
 
 
@@ -217,8 +232,12 @@ WHOLE = {
     'crossing': dict(answer=[False, 'PARTIAL'], sent=[['SELL', 100.0, 'LMT']], cancelled=[]),
     'strategy-close': dict(answer=[True, ''], sent=[['SELL', 100.0, 'MKT']], cancelled=[]),
     'protective-stop': dict(answer=[True, ''], sent=[['SELL', 100.0, 'STP']], cancelled=[]),
+    # 60 working + 40 more = the 100 held: the owner's stop stays.
+    'more-beside-own-stop': dict(answer=[True, ''], sent=[['SELL', 40.0, 'LMT']], cancelled=[]),
+    'strategy-stop-beside-its-stop': dict(answer=[True, ''], sent=[['SELL', 40.0, 'STP']], cancelled=[]),
 }
-# 40 of the 100 stay reserved: an exit gets the 60 that are left, as beside any unconfirmed send.
+# 40 of the 100 stay reserved: an exit gets the 60 that are left, as beside any unconfirmed send,
+# and one that no longer fits beside its owner's working stop displaces that stop.
 BESIDE_40_RESERVED = {
     'plain-close': dict(answer=[True, ''], sent=[['SELL', 60.0, 'LMT']], cancelled=[]),
     'partial-close': WHOLE['partial-close'],
@@ -226,17 +245,13 @@ BESIDE_40_RESERVED = {
     'crossing': dict(answer=[False, 'PARTIAL'], sent=[['SELL', 60.0, 'LMT']], cancelled=[]),
     'strategy-close': dict(answer=[True, ''], sent=[['SELL', 60.0, 'MKT']], cancelled=[]),
     'protective-stop': dict(answer=[True, ''], sent=[['SELL', 60.0, 'STP']], cancelled=[]),
+    'more-beside-own-stop': dict(answer=[True, ''], sent=[['SELL', 40.0, 'LMT']], cancelled=['own-stop']),
+    'strategy-stop-beside-its-stop': dict(answer=[True, ''], sent=[['SELL', 40.0, 'STP']], cancelled=['own-stop']),
 }
-# A claim that names no instrument defers every reduction, as before the replay.
-BEHIND_AN_UNSCOPED_CLAIM = {exit_: dict(answer=[False, 'UNKNOWN'], sent=[], cancelled=[]) for exit_ in EXITS}
 
 EXPECTED = {
     ('phantom', 'healthy'): WHOLE,
     ('legacy', 'healthy'): WHOLE,
-    ('phantom', 'write-fails'): BESIDE_40_RESERVED,
-    ('phantom', 'unreachable'): BESIDE_40_RESERVED,
-    ('legacy', 'write-fails'): BEHIND_AN_UNSCOPED_CLAIM,
-    ('legacy', 'unreachable'): BEHIND_AN_UNSCOPED_CLAIM,
     ('young', 'healthy'): BESIDE_40_RESERVED,
     ('young', 'write-fails'): BESIDE_40_RESERVED,
     ('young', 'unreachable'): BESIDE_40_RESERVED,
@@ -246,13 +261,15 @@ EXPECTED = {
 @pytest.mark.asyncio
 @pytest.mark.parametrize('exit_', sorted(EXITS))
 @pytest.mark.parametrize('claim, state', sorted(EXPECTED))
-async def test_what_an_exit_sends_behind_a_claim_only_its_absence_would_release(book, clock, claim, state, exit_):
+async def test_what_an_exit_sends_while_the_operator_has_not_acted(book, clock, claim, state, exit_):
+    """Equal on the tree before the change and on the tree with it."""
+    stop_of, place = EXITS[exit_]
     server = book()
-    await _claim(server, clock, claim, beside_own_stop=exit_ == 'beside-own-stop')
+    await _claim(server, clock, claim, stop_of=stop_of)
     before = len(server.placed)
 
     with _journal(server, state):
-        result = await EXITS[exit_](server)
+        result = await place(server)
 
     record = _record(f'{claim} / {state} / {exit_}', dict(
         answer=_answer(result), sent=_sent(server, before), cancelled=_cancelled(server)))
@@ -260,40 +277,47 @@ async def test_what_an_exit_sends_behind_a_claim_only_its_absence_would_release(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('state', ['write-fails', 'unreachable'])
-@pytest.mark.parametrize('claim', ['phantom', 'legacy'])
-async def test_an_exit_of_exactly_the_reserved_shares_waits_and_names_the_claim(book, clock, claim, state):
-    """40 held, 40 reserved by a claim whose retirement cannot be recorded:
-    nothing is left to sell. Before the change this close was sent."""
-    server = book(held=40)
-    order_id = await _claim(server, clock, claim)
-
-    with _journal(server, state):
-        result = await server.place_expressive_order(_stock(), 'SELL', 40, LIMIT, client_intent_id='the-exit')
-
-    record = _record(f'{claim} / {state} / the same shares', dict(
-        answer=_answer(result), sent=_sent(server), cancelled=_cancelled(server)))
-    waits = 'DEFERRED' if claim == 'phantom' else 'UNKNOWN'
-    assert record == dict(answer=[False, waits], sent=[], cancelled=[])
-    assert (f'uncertain-stop/{CLIENT_ID}/{order_id} (40)' if claim == 'phantom' else 'intent legacy') in result.error
-    assert 'mmr reservations' in result.error
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize('exit_', sorted(EXITS))
 @pytest.mark.parametrize('state', ['write-fails', 'unreachable'])
 async def test_after_the_operators_settlement_during_the_outage_the_exit_is_sent_whole(book, clock, state, exit_):
     """The release: before the change the settlement was refused for want of
-    a durable write and the exit stayed behind the claim."""
+    a durable write and the exit stayed behind the claim (BESIDE_40_RESERVED:
+    cut to the 60 that were left, or the owner's own stop cancelled to make
+    room). With it the exit is whole and the stop that fits stays working."""
+    stop_of, place = EXITS[exit_]
     server = book()
-    order_id = await _claim(server, clock, 'young', beside_own_stop=exit_ == 'beside-own-stop')
+    order_id = await _claim(server, clock, 'young', stop_of=stop_of)
     before = len(server.placed)
 
     with _journal(server, state):
         settled = await server.settle_order_reservation('uncertain-stop', CLIENT_ID, order_id, 'IB has no such order')
-        result = await EXITS[exit_](server)
+        result = await place(server)
 
     record = _record(f'young / {state} / operator settles / {exit_}', dict(
         settled=[settled['settled'], settled.get('durable')],
         answer=_answer(result), sent=_sent(server, before), cancelled=_cancelled(server)))
     assert record == dict(settled=[True, False], **WHOLE[exit_])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['write-fails', 'unreachable'])
+async def test_a_close_of_exactly_the_reserved_shares_waits_until_the_operator_settles(book, clock, state):
+    """40 held, 40 reserved by the young claim: nothing is left to sell, and
+    the close waits and names the claim - on both trees. The operator's
+    settlement during the outage releases it; before the change that
+    settlement was refused and the second close waited as the first did."""
+    server = book(held=40)
+    order_id = await _claim(server, clock, 'young')
+
+    with _journal(server, state):
+        waits = await server.place_expressive_order(_stock(), 'SELL', 40, LIMIT, client_intent_id='the-exit')
+        nothing_yet = _sent(server)
+        settled = await server.settle_order_reservation('uncertain-stop', CLIENT_ID, order_id, 'IB has no such order')
+        result = await server.place_expressive_order(_stock(), 'SELL', 40, LIMIT, client_intent_id='the-exit-again')
+
+    record = _record(f'young / {state} / the same shares', dict(
+        first=_answer(waits), sent_first=nothing_yet, settled=[settled['settled'], settled.get('durable')],
+        answer=_answer(result), sent=_sent(server), cancelled=_cancelled(server)))
+    assert f'uncertain-stop/{CLIENT_ID}/{order_id} (40)' in waits.error and 'mmr reservations' in waits.error
+    assert record == dict(first=[False, 'DEFERRED'], sent_first=[], settled=[True, False],
+                          answer=[True, ''], sent=[['SELL', 40.0, 'LMT']], cancelled=[])
