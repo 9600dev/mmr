@@ -136,16 +136,16 @@ MADE_UP = {'FN-X', 'FN-Z', 'FN-ZZ', 'FN-NOBODY'}
 # One id, two findings: the two statements, each in the file that makes it. Held here so that
 # the day the findings are given one register, this fails and the document is brought along.
 TWO_UNDER_ONE_ID = {
-    'FN-V': (('tests/invariants/test_execution_path.py',
-              "@finding('FN-V', 'a first connect whose start-up sync the broker leaves unanswered dies"),
+    'FN-V': (('tests/invariants/test_execution_path.py',                # (closed by BUG-69: its sequence is kept)
+              "@closed('FN-V', SETUP_IS_RUN_AGAIN)"),
              ('tests/test_execution_model_table.py',
               "'FN-V: while the broker does not answer a positions or an open-orders request, new exposure is placed")),
     'FN-W': (('tests/invariants/test_execution_path.py',
               "@finding('FN-W', 'while the broker leaves positions requests unanswered"),
              ('tests/invariants/test_execution_chokepoint_table.py',
               "'FN-W: a US stock whose contract names one US venue as its route and ANOTHER as its listing")),
-    'FN-AK': (('tests/test_execution_model_soak.py',
-               "'FN-AK', 'A process that starts while the broker leaves the positions or the open-orders request"),
+    'FN-AK': (('tests/test_execution_model_soak.py',                    # (closed by BUG-69, as FN-V is)
+               "'FN-AK': ('BUG-69, commit c84949f7 (owner decision 17a)',"),
               ('tests/test_execution_reach.py',
                "'FN-AK (a provisional id: reported with the reach ledger")),
 }
@@ -165,6 +165,13 @@ def harness_files() -> list:
 
 def ids_in_the_tree() -> set:
     return {found for path in harness_files() for found in re.findall(r'FN-[A-Z]+\b', path.read_text())}
+
+
+def closed_rows() -> dict:
+    """The rows of the table of findings that a merged fix unit closed: id -> (the finding as it
+    was, what closed it, what holds it now)."""
+    table = section(10).split('### Closed by a merged fix unit')[1].split('**Closed in part')[0]
+    return {row[0]: tuple(row[1:]) for row in rows(table) if row[0].startswith('FN-')}
 
 
 def listed() -> list:
@@ -188,7 +195,11 @@ def test_the_list_of_pinned_findings_is_every_finding_the_harness_has_and_no_oth
     # most findings made since the design are pinned where they were found, with no predicate.)
     kept = ({finding.id for finding in findings.PINNED} | {finding.id for finding in explored.FOUND}
             | set(findings.DESIGN) | set(findings.NOT_PINNED_HERE) | set(findings.BEYOND_THE_CATALOGUE))
-    assert kept <= in_the_document and len(kept) == 21
+    assert kept <= in_the_document and len(kept) == 19
+    # ... and so is every finding a register keeps as CLOSED: it is a row of the last table, with what closed it.
+    closed = set(findings.CLOSED) | {identity.split()[0] for identity in explored.CLOSED}
+    assert closed == {'FN-D', 'FN-J', 'FN-L', 'FN-AC', 'FN-AF'} and closed <= set(closed_rows())
+    assert not closed & {finding.id for finding in tuple(findings.PINNED) + tuple(explored.FOUND)}
 
 
 def test_an_id_that_names_two_findings_is_two_rows_and_the_document_says_so():
@@ -204,18 +215,53 @@ def test_an_id_that_names_two_findings_is_two_rows_and_the_document_says_so():
     twice = sorted(name for name, count in Counter(listed()).items() if count > 1)
     assert twice == ['FN-AK', 'FN-W'], twice
     says(10, 'The ids are not unique', 'FN-V, FN-W and FN-AK each name two different findings in different files',
-         'records this same finding under the id FN-V', 'The same mechanism is pinned as FN-AK by the soak',
+         'records this same finding under the id FN-V', 'The mechanism of FN-V, as the soak met it.',
+         'the unanswered start-up sync as FN-V and FN-AK, both closed by the same unit',
          'FN-X, FN-Z and FN-ZZ are names the harness\'s own tests make up, with FN-NOBODY',
          'a change that says "fixes FN-W" does not say which')
 
 
-def test_the_designs_findings_are_the_rows_of_their_table_and_none_is_called_fixed():
+def test_the_designs_findings_are_the_rows_of_their_table_and_only_what_a_unit_closed_is_called_closed():
     design = section(10).split('### The design\'s findings')[1].split('### ')[0]
-    assert [row[0] for row in rows(design) if row[0].startswith('FN-')] == list(findings.DESIGN)
+    assert [row[0] for row in rows(design) if row[0].startswith('FN-')] == [
+        name for name in findings.DESIGN if name not in findings.CLOSED]
     read = section(10).split('### Read in the code by the design')[1].split('### ')[0]
-    assert [row[0] for row in rows(read) if row[0].startswith('FN-')] == [f'FN-{letter}' for letter in 'NOPQRS']
-    # What the list says of all of them, before the first row: a pin is a debt.
-    says(10, 'None has been fixed, none has been signed off, and none has been tried against the paper gateway.')
+    assert [row[0] for row in rows(read) if row[0].startswith('FN-')] == [f'FN-{letter}' for letter in 'NOPQS']
+    # What the list says of all that are pinned, before the first row: a pin is a debt.
+    says(10, 'None of the findings that are pinned has been signed off, and none has been tried against the paper '
+             'gateway.')
+    assert 'None has been fixed' not in flat(TEXT)
+    # THE CLOSED ONES are a table of their own, and a row of it names the unit and the commit that closed the
+    # finding and a test that is there. A finding is in ONE of the two: closed, or a row of the lists above it.
+    closed = closed_rows()
+    assert list(closed) == ['FN-D', 'FN-J', 'FN-L', 'FN-R', 'FN-V', 'FN-AC', 'FN-AF', 'FN-AI', 'FN-AJ', 'FN-AK',
+                            "FN-AK (the reach ledger's, provisional)"]
+    above = section(10).split('### Closed by a merged fix unit')[0]
+    pinned_rows = [row[0] for row in rows(above) if row[0].startswith('FN-')]
+    assert not set(closed) & set(pinned_rows), 'a finding is a row of the closed list and of another'
+    says(10, '**Eleven findings have been closed by fix units that were merged, and three more in part.**',
+         '**Closed in part, and still pinned for the rest.**')
+    for name, (_was, by, held) in closed.items():
+        assert re.search(r'BUG-\d+, commits? `[0-9a-f]{8}`', by), (name, by)
+        tests_named = re.findall(r'`(tests/[\w/]+\.py)` \(((?:`\w+(?:\.\.\.)?`(?:, )?)+)', held)
+        assert tests_named, (name, held)
+        for file, names in tests_named:
+            source = (REPOSITORY / file).read_text()
+            for test in re.findall(r'`(\w+)(\.\.\.)?`', names):
+                assert f'def {test[0]}' in source, (name, file, test[0])
+    # What a register says closed a finding is what its row says.
+    for name, (by, _what, _held) in {**findings.CLOSED, **{identity.split()[0]: told for identity, told
+                                                           in explored.CLOSED.items()}}.items():
+        for commit in re.findall(r'commit ([0-9a-f]{8})', by):
+            assert f'`{commit}`' in closed[name][1], (name, commit)
+    # The commits are commits of this repository: all of them, wherever its history is there to be asked. (A copy
+    # of the tree has no history, or one of its own that knows none of them: nothing can be asked there.)
+    commits = sorted(set(re.findall(r'`([0-9a-f]{8})`', ' '.join(' '.join(row) for row in closed.values()))))
+    assert len(commits) >= 9, commits
+    known = [commit for commit in commits if subprocess.run(
+        ['git', '-C', str(REPOSITORY), 'cat-file', '-t', commit], capture_output=True, text=True,
+        timeout=60).stdout.strip() == 'commit']
+    assert known in ([], commits), f'the history knows some of these commits and not {sorted(set(commits) - set(known))}'
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():
@@ -227,7 +273,7 @@ def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes
     kept: dict = {}
     for finding in tuple(findings.PINNED) + tuple(explored.FOUND):
         kept.setdefault(finding.id, set()).update((shape.rule, shape.clause) for shape in finding.shapes)
-    assert len(kept) == 20
+    assert len(kept) == 15
     for name, shapes in sorted(kept.items()):
         (row,) = [row for row in rows(section(10)) if row[0] == name]
         named = re.findall(r'\b(I\d+[a-f]?|CP)\b(?: ([a-z-]+))?', row[2])
@@ -296,8 +342,8 @@ def test_what_is_not_a_verdict_is_named_as_the_harness_names_it():
 RECORD = json.loads((REPOSITORY / 'tests' / 'execution_model' / 'expected_counts.json').read_text())['scenarios']
 
 
-@pytest.mark.parametrize('tier, said', [(1, '538 sequences in 26 scenarios'), (2, '15,942 sequences in 121 scenarios'),
-                                        (3, '27,899 sequences in 152 scenarios')])
+@pytest.mark.parametrize('tier, said', [(1, '538 sequences in 26 scenarios'), (2, '15,941 sequences in 121 scenarios'),
+                                        (3, '27,898 sequences in 152 scenarios')])
 def test_the_size_of_a_tier_is_what_the_catalogue_and_the_record_come_to(tier, said):
     scenarios = catalogue.scenarios(tier)
     sequences = sum(RECORD[scenario.name]['sequences'] for scenario in scenarios)
@@ -435,9 +481,11 @@ def test_what_the_pins_cost_is_what_the_record_adds_up_to():
     for scenario in catalogue.scenarios(2):
         answered.update(RECORD[scenario.name]['attributed'])
     by_size = sorted(answered.items(), key=lambda item: (-item[1], item[0]))
-    says(10, f'In the 15,942 sequences of tier 2 the pinned findings answer for {sum(answered.values()):,} verdicts',
+    says(10, f'In the 15,941 sequences of tier 2 the pinned findings answer for {sum(answered.values()):,} verdicts',
          ', '.join(f'{finding} {count:,}' for finding, count in by_size) + '.')
-    assert sum(answered.values()) == 4718 and set(answered) <= set(listed())
+    assert sum(answered.values()) == 2305 and set(answered) <= set(listed())
+    # (4,718 before the fix units were merged: what a closed finding answered for is in nobody's record now.)
+    assert not set(answered) & set(closed_rows())
 
 
 def product_records() -> dict:
@@ -461,10 +509,11 @@ def clause(name: str) -> str:
 
 
 def test_what_a_predicate_answers_for_in_the_product_and_what_its_record_pins_are_what_the_records_come_to():
-    """THE REVIEW'S FINDING: the document called the 4,718 verdicts that predicates answer for
-    in the exploration "the debt a green run carries". It carries more, and under another
-    heading of a tally. The single-step product's three records hold what predicates answer
-    for there (632), and what NO predicate answers for: in the worlds where a read goes
+    """THE REVIEW'S FINDING: the document called the verdicts that predicates answer for in the
+    exploration (4,718 then; 2,305 since the fix units were merged) "the debt a green run
+    carries". It carries more, and under another heading of a tally. The single-step
+    product's three records hold what predicates answer for there (310; 632 until BUG-01
+    closed FN-D), and what NO predicate answers for: in the worlds where a read goes
     unanswered two findings are pinned by the record itself, their verdicts stand, and the
     tests that play those worlds pass. So the figures are computed here from the records, as
     the exploration's are from its own, and the document is held to them."""
@@ -482,7 +531,7 @@ def test_what_a_predicate_answers_for_in_the_product_and_what_its_record_pins_ar
     says(10, f'In the {sum(cells.values()):,} cells of the three records of the single-step product they answer '
              f'for {sum(answered.values()):,} more: ' + ', '.join(f'{finding} {count:,}' for finding, count in by_size)
              + '.')
-    assert by_size == [('FN-D', 322), ('FN-F', 171), ('FN-H', 139)]
+    assert by_size == [('FN-F', 171), ('FN-H', 139)]                    # (and FN-D 322, until BUG-01)
     every = sum(stand.values(), Counter())
     totals = {name: sum(counted.values()) for name, counted in stand.items()}
     assert totals == {'PINNED': 256, 'FULL': 1948, 'TOGETHER': 128} and sum(every.values()) == 2332
@@ -579,7 +628,7 @@ def test_what_a_green_run_carries_is_said_where_a_tally_is_read_and_not_only_wha
     answered, stood, product, table = (number(each) for each in found.groups())
     says(2, f'there are {answered:,} verdicts under `answered` and {stood:,} more standing in tests that passed')
     exploration = sum(sum(RECORD[scenario.name]['attributed'].values()) for scenario in catalogue.scenarios(2))
-    assert answered >= exploration + 632 and product + table <= stood
+    assert answered >= exploration + 310 and product + table <= stood
     assert product >= 1948 + 256 + 128 and table >= 4 * 339
 
 
@@ -617,9 +666,9 @@ def test_what_a_run_cost_is_a_measurement_and_not_a_placeholder():
     says(4, 'the kill matrix is 81 rows (71 kills, 6 declared gaps and 4 controls) and 91 runs')
 
 
-@pytest.mark.parametrize('tier, tests', [(1, 532), (2, 690)])
+@pytest.mark.parametrize('tier, tests', [(1, 511), (2, 669)])
 def test_the_number_of_tests_of_a_tier_is_what_the_tier_collects(tier, tests, tmp_path):
-    """"A run is 690 tests" is the document's, and no gate holds it: a tally says how many
+    """"A run is 669 tests" is the document's, and no gate holds it: a tally says how many
     tests were collected, and two tallies are compared by a digest that nobody keeps. So the
     five files of a tier are collected here for real, in the tier, as the command collects
     them whole (and nothing is run): the number is the document's."""
@@ -634,7 +683,7 @@ def test_the_number_of_tests_of_a_tier_is_what_the_tier_collects(tier, tests, tm
     assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
     (collected,) = re.findall(r'^(\d+) tests collected in ', done.stdout, re.MULTILINE)
     assert int(collected) == tests
-    says(4, 'A run is 690 tests (the same five files are 532 tests in tier 1, as the default suite runs them)')
+    says(4, 'A run is 669 tests (the same five files are 511 tests in tier 1, as the default suite runs them)')
 
 
 # ---------------------------------------------------------------------------
@@ -743,9 +792,11 @@ def test_the_document_says_what_a_run_touches_of_the_operators_files_and_that_no
     caller's, which makes and reads ``~/.config/mmr``. And nothing runs the gate on a
     schedule: the document does not call any run "the nightly"."""
     says(4, '**The operator\'s files.**',
-         'Importing `trader` makes `~/.config/mmr`, copies the bundled defaults into it where they are missing, and '
-         'reads `logging.yaml` there.',
-         'are given a HOME of their own, `home/` in the run\'s results directory',
+         'Importing `trader` makes its configuration directory, copies the bundled defaults into it where they are '
+         'missing, and reads `logging.yaml` there.', 'For a deployed process that directory is `~/.config/mmr`.',
+         'Since BUG-452 a **test run** names a scratch directory instead',
+         'production honours the variable only under `MMR_PYTEST=1`',
+         'are given a HOME of their own as well, `home/` in the run\'s results directory',
          'a run of a tier reads and writes nothing under your `~/.config/mmr` or `~/.local/share/mmr`',
          'import `trader` under your HOME, as any test run does',
          '**Nothing runs any of them on a schedule.**')
@@ -764,9 +815,17 @@ def test_the_document_says_what_a_run_touches_of_the_operators_files_and_that_no
     assert len(sentences) == 2 and all("the owner's decision" in sentence for sentence in sentences), sentences
     assert 'Nightly, not gating' not in TEXT
     # What production's import does is what production's code says it does.
+    # (BUG-452: the directory is `~/.config/mmr`, or what MMR_CONFIG_DIR names in a process the suite's own switch
+    # is set in, and in no other. The suite names a scratch one before the first `trader` import.)
     container = (REPOSITORY / 'trader' / 'container.py').read_text()
-    assert "MMR_CONFIG_DIR = Path('~/.config/mmr').expanduser()" in container
+    assert "DEFAULT_CONFIG_DIR = '~/.config/mmr'" in container
+    assert "CONFIG_DIR_VARIABLE = 'MMR_CONFIG_DIR'" in container and "TEST_RUN_SWITCH = 'MMR_PYTEST'" in container
+    assert "if environ.get(TEST_RUN_SWITCH) == '1':\n        return asked, ''" in container
+    assert 'MMR_CONFIG_DIR = Path(_CONFIG_DIR_TEXT).expanduser()' in container
     assert 'MMR_CONFIG_DIR.mkdir(parents=True, exist_ok=True)' in container and 'shutil.copy2(src, dest)' in container
+    conftest = (REPOSITORY / 'tests' / 'conftest.py').read_text()
+    assert 'config_dir_guard.install()' in conftest
+    assert conftest.index('config_dir_guard.install()') < conftest.index('import pandas as pd')
     assert "default_path = str(ensure_config_dir() / 'logging.yaml')" in (
         REPOSITORY / 'trader' / 'common' / 'logging_helper.py').read_text()
 
@@ -839,8 +898,11 @@ def test_the_document_says_what_the_guard_sees_of_a_line_that_is_kept_and_what_n
     says(9, 'Both rules read what git prints as git printed it.',
          'a name that git prints in quotes (one that holds a quote, or a byte outside ASCII) used to slip the first '
          'rule', 'And a line ends at a line feed and nowhere else')
+    says(9, 'They are asked for with renames taken apart (`--no-renames`, BUG-455)',
+         'a property file that is renamed to a name pytest does not collect is taken to be deleted')
     source = (REPOSITORY / 'scripts' / 'invariants_guard.py').read_text()
-    assert '["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRD"]' in source
+    assert ('["git", "diff", "--cached", "--name-only", "-z", "--no-renames",\n'
+            '         "--diff-filter=ACMRD"],') in source
     assert 'splitlines()' not in source.split('"""', 2)[2].replace('``splitlines()``', '')
     # The override the document names is the one the guard reads.
     says(9, '`ALLOW_SPEC_REVISION=1` overrides it')
@@ -870,7 +932,7 @@ def test_the_document_says_how_the_command_ends_and_what_a_tally_carries_beside_
     says(5, 'It ends with 1 for a red tally and for nothing else.',
          'in every process the harness\'s catalogue made of that tier the tier that was asked for',
          '**`over` is not empty in a green run of a whole tier.**', 'A whole run of tier 2 in four processes says '
-                                                                     '`FN-J 20`',
+                                                                     '`FN-K 16`',
          '**It does not change when one more verdict stands in a test that passes**',
          'It is no part of the verdict on a run.',
          'of a test that was not run to its end, why it was not')
@@ -899,11 +961,12 @@ def test_the_document_says_how_the_command_ends_and_what_a_tally_carries_beside_
             'in the whole of a tier, some judge judged something.')):
         assert bullets[at].startswith(opens), (at, bullets[at][:80])
     assert len(bullets) == 9
-    # The two tests whose verdicts are beyond a ceiling on purpose say 4 and 1 of them (held where the recorder
-    # is: tests/test_execution_model_tally.py), in each of four processes.
+    # The two tests whose verdicts are beyond a ceiling on purpose say 3 and 1 of them (held where the recorder
+    # is: tests/test_execution_model_tally.py), in each of four processes. (FN-K's since BUG-05 closed FN-J, whose
+    # they were: 4 and 1.)
     measured = flat(TEXT.split('<!-- TALLY: measured -->')[1].split('<!-- /TALLY -->')[0])
-    assert 'And `over` is FN-J 20: the two tests of the exploration that see a verdict beyond a ceiling stand (4 ' \
-           'and 1 of them), in each of the four processes.' in measured and 20 == 4 * (4 + 1)
+    assert 'And `over` is FN-K 16: the two tests of the exploration that see a verdict beyond a ceiling stand (3 ' \
+           'and 1 of them), in each of the four processes.' in measured and 16 == 4 * (3 + 1)
     exploration = (REPOSITORY / seeds.EXPLORE).read_text()
     for test in ('def test_a_finding_answers_for_no_more_than_is_on_record_for_it_in_that_sequence(',
                  'def test_a_verdict_that_is_new_stands_in_the_sequence_it_is_new_in_and_in_no_other('):
@@ -993,8 +1056,10 @@ LIMITS = {
         'test holds that list to what is really installed.'),
     '**A pinned finding is a suppressed verdict.**': (
         'The harness is green *with* the findings of section 10 pinned.',
-        'Each is a place where the unmodified code leaves the specification; none has been fixed or signed off, '
-        'and none has been tried against the paper gateway.'),
+        'Each is a place where the code leaves the specification; none of those has been signed off, and none has '
+        'been tried against the paper gateway.',
+        'The ones a merged fix unit closed are no longer pinned: section 10 lists them last, each with the unit '
+        'that closed it.'),
     '**Six rows of the kill matrix are declared gaps.**': (
         'One defect nothing sees (D2), and five the harness goes red on without naming the rule (R6, P2, P5, P5b, '
         'P13).',),
