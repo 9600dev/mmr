@@ -3017,6 +3017,23 @@ class Trader():
             displaced = executioner.pop_displaced()
             if not isinstance(displaced, list) or not displaced:
                 return
+            # An order whose cancel was requested and NOT confirmed
+            # (CancelNotConfirmed, BUG-207) is named by `close` / `sell` and
+            # by `protect`, and not yet on this path: the record is read -
+            # it is this placement's, and must not be left for the next one
+            # - and that entry is dropped here, so this path's replies stay
+            # exactly as they were. decision needed: BUG-207 on the approve
+            # path - tests/test_socket_closes_during_placement.py pins this
+            # path's failure as the bare 'UNKNOWN: competing reduction
+            # cancellation not confirmed', and the AutoExecutor files this
+            # path's replies by their words.
+            from trader.trading.executioner import CancelNotConfirmed, describe_displaced
+            for line in describe_displaced([item for item in displaced if isinstance(item, CancelNotConfirmed)]):
+                # The trader's log does say it, on this path too.
+                logging.error('place_expressive_order: %s: %s', symbol, line)
+            displaced = [item for item in displaced if not isinstance(item, CancelNotConfirmed)]
+            if not displaced:
+                return
             placed = result.is_success() or (isinstance(result.obj, dict) and 'reduction' in result.obj)
             if placed:
                 from trader.trading.executioner import describe_displaced
@@ -5472,12 +5489,21 @@ class Trader():
         it under MMR's name would be an order nobody asked MMR for, beside
         the original (BUG-217). It is named in a sentence of its own, which
         says whose order it is.
+
+        Nor is an entry for an order whose cancel was REQUESTED and not
+        confirmed before the wait ran out (``CancelNotConfirmed``): that
+        order may still be working, so it is never re-placed and never
+        called cancelled. The failure names it - a stop can be gone a moment
+        later with nothing having said that a stop was touched (BUG-207).
         """
         if not displaced:
             return ''
-        from trader.trading.executioner import split_displaced
-        displaced, elsewhere = split_displaced(displaced, getattr(self, 'trading_runtime_ib_client_id', None))
-        not_ours = ''
+        from trader.trading.executioner import outstanding_cancel_sentence, split_displaced
+        own_id = getattr(self, 'trading_runtime_ib_client_id', None)
+        displaced, elsewhere, outstanding = split_displaced(displaced, own_id)
+        # What is said about the entries that are not cancelled exits: the
+        # cancels still outstanding first, then other clients' orders.
+        not_ours = outstanding_cancel_sentence(outstanding, symbol, own_id)
         for _contract, order, _remaining in elsewhere:
             not_ours += (f' Working order {getattr(order, "orderId", "?")} belongs to API client '
                          f'{getattr(order, "clientId", "?")} and was not re-placed: it is not an exit this '
@@ -5548,8 +5574,13 @@ class Trader():
         from trader.trading.order_acceptance import ACCEPTED, UNCONFIRMED, await_acceptance
         restored, lost = [], []
         replaces: dict = {}        # the id an exit was re-placed under -> the id it had before
-        from trader.trading.executioner import split_displaced
-        displaced, elsewhere = split_displaced(displaced, getattr(self, 'trading_runtime_ib_client_id', None))
+        from trader.trading.executioner import CancelNotConfirmed, describe_displaced, split_displaced
+        displaced, elsewhere, outstanding = split_displaced(
+            displaced, getattr(self, 'trading_runtime_ib_client_id', None))
+        for line in describe_displaced(outstanding):
+            # May still be working: a copy would be a second exit for the
+            # same shares (BUG-207).
+            logging.error('displaced record: %s: it is NOT re-placed', line)
         for _contract, order, _remaining in elsewhere:
             logging.error(
                 'displaced record: order %s belongs to API client %s, not to this client (%s): it is NOT '
@@ -5586,7 +5617,15 @@ class Trader():
         try:
             cancelled_again = (self.executioner.pop_displaced()
                                if hasattr(self.executioner, 'pop_displaced') else [])
-            for _contract, order, _remaining in cancelled_again if isinstance(cancelled_again, list) else []:
+            for again in cancelled_again if isinstance(cancelled_again, list) else []:
+                _contract, order, _remaining = again
+                if isinstance(again, CancelNotConfirmed):
+                    # A re-placement asked for this cancel and did not see it
+                    # end. The order is not known to be cancelled, so what is
+                    # reported about it stays as it was; the line is the
+                    # trace (BUG-207).
+                    logging.error('restoring displaced protective orders: %s', describe_displaced([again])[0])
+                    continue
                 new_id = getattr(order, 'orderId', None)
                 if new_id in replaces and new_id in restored:
                     restored.remove(new_id)

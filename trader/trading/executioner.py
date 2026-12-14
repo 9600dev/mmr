@@ -141,6 +141,27 @@ class CancelRequestForAnotherClientsOrder(tuple):
     __slots__ = ()
 
 
+class CancelNotConfirmed(tuple):
+    """An entry of the displaced record that is NOT an exit known to be
+    cancelled: ``(contract, order, quantity)`` of a working order for which
+    reduction coordination REQUESTED a cancel and did not see it end before
+    its wait ran out.
+
+    The placement that asked for the cancel fails ('UNKNOWN: competing
+    reduction cancellation not confirmed') and sends nothing, but the cancel
+    stays requested: when IB completes it later the position has neither the
+    old exit nor the new one. The failure used to name no order - the order
+    joined the record only once its cancel was confirmed - so nothing said
+    that a stop had been touched (BUG-207).
+
+    Kept in the record of the placement that asked, with the record's
+    lifetime, so that the failure can name it. It is never put back (it may
+    still be working: a second copy would be a second exit for the same
+    shares) and never reported as cancelled.
+    """
+    __slots__ = ()
+
+
 def other_clients_id(order, own_client_id) -> Optional[int]:
     """The API client id ``order`` carries when it is NOT ``own_client_id``;
     None for an order this client placed.
@@ -159,29 +180,84 @@ def other_clients_id(order, own_client_id) -> Optional[int]:
 
 
 def split_displaced(displaced: list, own_client_id) -> tuple:
-    """``(own, elsewhere)``: the entries of a displaced record that are exits
-    this client cancelled, and the ones that are orders ANOTHER API client
-    placed (BUG-217).
+    """``(cancelled, elsewhere, outstanding)``: the entries of a displaced
+    record that are exits this client cancelled, the ones that are orders
+    ANOTHER API client placed (BUG-217), and the ones whose cancel was
+    requested and not confirmed (``CancelNotConfirmed``, BUG-207). Only the
+    first kind may ever be put back or called cancelled.
 
     An entry is another client's when the coordinator recorded it as one
     (``CancelRequestForAnotherClientsOrder``), or - whatever the record
     says, as a second line of defence - when its order carries a client id
     that can be read and is not ``own_client_id``. An id that cannot be read
     keeps the entry where it always was. An entry that cannot be unpacked is
-    left with the own ones, for the caller to handle as it always did.
+    left with the cancelled ones, for the caller to handle as it always did.
     """
-    own, elsewhere = [], []
+    cancelled, elsewhere, outstanding = [], [], []
     for item in displaced or []:
+        if isinstance(item, CancelNotConfirmed):
+            outstanding.append(item)
+            continue
         try:
             _contract, order, _remaining = item
         except (TypeError, ValueError):
-            own.append(item)
+            cancelled.append(item)
             continue
         if isinstance(item, CancelRequestForAnotherClientsOrder) or other_clients_id(order, own_client_id) is not None:
             elsewhere.append(item)
         else:
-            own.append(item)
-    return own, elsewhere
+            cancelled.append(item)
+    return cancelled, elsewhere, outstanding
+
+
+def _order_words(contract, order, quantity) -> str:
+    """'STP SELL 100 AAPL stop 138.25' - the words a line about an order
+    whose cancel is outstanding names it by."""
+    aux = num(getattr(order, 'auxPrice', None), 0.0)
+    lmt = num(getattr(order, 'lmtPrice', None), 0.0)
+    px = (f' stop {aux:g}' if aux and aux < 1e300 else '') + (f' limit {lmt:g}' if lmt and lmt < 1e300 else '')
+    return (f"{getattr(order, 'orderType', '?')} {getattr(order, 'action', '?')} "
+            f"{float(quantity or 0):g} {getattr(contract, 'symbol', '?')}{px}")
+
+
+def outstanding_cancel_sentence(outstanding: list, symbol: str, own_client_id=None) -> str:
+    """The sentence a FAILED placement adds about every order whose cancel
+    it requested and did not see end (BUG-207); '' when there is none.
+
+    It says that a cancel WAS sent - the reply's "nothing was sent" is about
+    orders - that the order may still be working or may be gone, that the
+    order it was to make room for was not placed, and what to do. For an
+    order ANOTHER API client placed it says what is true of that one: the
+    request names a number on this client's connection and cannot reach it.
+
+    It brings none of the words a reply is filed by (UNKNOWN, DEFERRED,
+    PARTIAL, 'unknown', 'timeout', 'timed out', 'connection', 'reject',
+    'refus', 'risk gate', 'margin', 'leverage'): the failure it is appended
+    to keeps the words it is filed by, and gains none.
+    """
+    text = ''
+    ours = False
+    for item in outstanding or []:
+        try:
+            contract, order, quantity = item
+        except (TypeError, ValueError):
+            continue
+        theirs = other_clients_id(order, own_client_id)
+        if theirs is not None:
+            text += (f" A cancel request was sent for order number {getattr(order, 'orderId', '?')}; it cannot "
+                     f"reach API client {theirs}'s order ({_order_words(contract, order, quantity)}).")
+            continue
+        ours = True
+        text += (f" A cancel WAS requested for working {_order_words(contract, order, quantity)} "
+                 f"(order {getattr(order, 'orderId', '?')}) and its end has not been seen: that order may "
+                 f"still be working or may already be gone.")
+    if not text:
+        return ''
+    text += ' The order it was to make room for was not placed.'
+    if ours:
+        text += (f' Check `mmr orders`, then repeat the command, or `mmr protect` {symbol} if it is left '
+                 f'without its exit.')
+    return text
 
 
 def describe_displaced(displaced: list) -> list:
@@ -196,6 +272,8 @@ def describe_displaced(displaced: list) -> list:
     An entry for an order ANOTHER API client placed
     (``CancelRequestForAnotherClientsOrder``) is not reported as cancelled:
     it was not, and may still be at the broker. Its line says what was done.
+    Nor is one whose cancel was requested and not confirmed
+    (``CancelNotConfirmed``): its line says that.
     """
     lines = []
     for item in displaced or []:
@@ -206,6 +284,12 @@ def describe_displaced(displaced: list) -> list:
         aux = num(getattr(order, 'auxPrice', None), 0.0)
         lmt = num(getattr(order, 'lmtPrice', None), 0.0)
         px = (f' stop {aux:g}' if aux and aux < 1e300 else '') + (f' limit {lmt:g}' if lmt and lmt < 1e300 else '')
+        if isinstance(item, CancelNotConfirmed):
+            lines.append(
+                f"a cancel was requested for working {_order_words(contract, order, remaining)} "
+                f"(order {getattr(order, 'orderId', '?')}) and its end has not been seen — "
+                f"that order may still be working or may already be gone")
+            continue
         if isinstance(item, CancelRequestForAnotherClientsOrder):
             lines.append(
                 f"a cancel request was sent for order number {getattr(order, 'orderId', '?')}; it cannot reach "
@@ -573,6 +657,11 @@ class TradeExecutioner():
             deadline = time.monotonic() + getattr(self, '_cancel_wait_timeout', self.CANCEL_WAIT_TIMEOUT_S)
             while trade.orderStatus.status not in {'Cancelled', 'ApiCancelled', 'Filled', 'Inactive'}:
                 if time.monotonic() >= deadline:
+                    # The cancel stays requested. Leave the order on record
+                    # for the placement that asked, so that its failure can
+                    # name it (BUG-207). The words of the refusal are the
+                    # ones it is filed by and do not change.
+                    self._record_unconfirmed_cancel(trade)
                     raise RuntimeError('UNKNOWN: competing reduction cancellation not confirmed')
                 await asyncio.sleep(0.05)
             if trade.orderStatus.status != 'Filled':
@@ -608,6 +697,26 @@ class TradeExecutioner():
         # Through the Order's own coercion: a float assigned to the attribute
         # directly would be sent as str(float).
         set_order_number(order, 'totalQuantity', min(requested, available))
+
+    def _record_unconfirmed_cancel(self, trade: Trade) -> None:
+        """Put the order whose cancel was requested and not confirmed on the
+        displaced record, as a ``CancelNotConfirmed`` entry. Never raises:
+        the record is extra information for a failure, and the refusal that
+        follows this call must be raised whatever happens here."""
+        try:
+            try:
+                quantity = reported(trade.orderStatus.remaining)
+            except (TypeError, ValueError):
+                quantity = 0.0
+            if not (math.isfinite(quantity) and quantity > 0):
+                # No status yet (None reads 0), or one that cannot be
+                # believed: name the order by the size it was placed with.
+                quantity = num(trade.order.totalQuantity, 0.0)
+            self.__dict__.setdefault('_displaced', []).append(
+                CancelNotConfirmed((trade.contract, trade.order, quantity)))
+        except Exception as ex:
+            logging.error('could not record the order whose cancel was not confirmed (order %s): %s',
+                          getattr(getattr(trade, 'order', None), 'orderId', '?'), ex)
 
     def pop_displaced(self) -> list:
         """Orders cancelled by reduction coordination for the current
