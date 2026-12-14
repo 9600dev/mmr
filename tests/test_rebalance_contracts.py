@@ -15,25 +15,27 @@ last trade", which needs two. So the clauses are exercised directly below - each
 wrong implementation would give - and the function is called under contract on every snapshot the
 property tests generate, the unset sentinel included (``tests/test_rebalance_price_source.py``).
 
-One decorator on the function is not a postcondition and is a DEFECT, pinned here (NEW-WP-16-1): the
-package put ``@deal.has()`` on it. deal enforces "no side effects" by REPLACING ``sys.stdout``,
-``sys.stderr`` and ``socket.socket`` for the whole process while the decorated call runs, so for that
-stretch every other thread of the process lives where a socket cannot be opened and a log line written
-through a handler that looks the stream up when it writes raises into the code that logged (measured on
-this repository's kernel, 2026-12-10). That is why the rule for contracts here is ``deal.pre`` /
-``deal.ensure`` / ``deal.safe`` and never ``deal.has()`` or ``deal.pure`` (CLAUDE.md, "The contract rule
-for code that runs inside a service"), and why the branch ``verify/checkpoint-1`` has removed every
-such marker from ``trader/``. This file used to pin the marker as wanted - "marked free of side
-effects", exactly one ``Has`` contract, ``SilentContractError`` for a field whose conversion prints - so
-that taking it off failed two tests here, two rules of the allowlist and one case of its evasion
-bench. It now states what is right, as strict xfails that expire when the marker goes and for no other
-change, and the tests that held it in place hold only what is true either way.
+One decorator on the function was not a postcondition and was a DEFECT, pinned here (NEW-WP-16-1)
+until the contract fix R-01 took it off (commit 589c5949): the package had put ``@deal.has()`` on it.
+deal enforces "no side effects" by REPLACING ``sys.stdout``, ``sys.stderr`` and ``socket.socket`` for
+the whole process while the decorated call runs, so for that stretch every other thread of the process
+lives where a socket cannot be opened and a log line written through a handler that looks the stream up
+when it writes raises into the code that logged (measured on this repository's kernel, 2026-12-10).
+That is why the rule for contracts here is ``deal.pre`` / ``deal.ensure`` / ``deal.safe`` and never
+``deal.has()`` or ``deal.pure`` (CLAUDE.md, "The contract rule for code that runs inside a service"),
+and why R-01 removed every such marker from ``trader/``. This file used to pin the marker as wanted -
+"marked free of side effects", exactly one ``Has`` contract, ``SilentContractError`` for a field whose
+conversion prints - so that taking it off failed two tests here, two rules of the allowlist and one
+case of its evasion bench. It then stated what is right as strict xfails, which expired when the marker
+went and for no other change - they are plain tests now - and the tests that held it in place hold
+only what is true either way.
 
-The same kind of marker reaches the planner from outside the package (NEW-WP-16-2, pinned in
+The same kind of marker reached the planner from outside the package (NEW-WP-16-2, in
 ``tests/test_rebalance_holdings_clamp.py``): ``plan.reconcile_holdings`` calls the kernel's
-``order_math.reducible_quantity`` - ``@deal.has()`` and ``@deal.pure`` on this branch - once for every
-name the journal holds. What bounds the harm of both today is stated at the end of this file: the
-process the rebalancer runs in has ONE Python thread, the production SDK client included.
+``order_math.reducible_quantity`` - ``@deal.has()`` and ``@deal.pure`` until R-01 (commit 4b463ed0) -
+once for every name the journal holds. What bounded the harm of both is stated at the end of this
+file, and still holds: the process the rebalancer runs in has ONE Python thread, the production SDK
+client included.
 """
 from __future__ import annotations
 
@@ -107,23 +109,24 @@ def test_the_function_carries_five_postconditions_and_refuses_no_input():
     contracts = list(introspection.get_contracts(price_from_snapshot))
     assert set(_clauses()) == {POSITIVE, NO_SNAPSHOT, LAST_WINS, NEVER_REFUSED, FINITE}
     beside_them = [type(contract).__name__ for contract in contracts if not isinstance(contract, introspection.Ensure)]
-    # No precondition and no `raises`: no input is refused. The one thing there can be beside the five
-    # postconditions is the purity marker - there is one today, and that is the defect pinned below.
+    # No precondition and no `raises`: no input is refused. The one thing there could be beside the five
+    # postconditions was the purity marker - there was one until R-01 (589c5949): the defect that was
+    # pinned below.
     assert len(contracts) - len(beside_them) == 5 and beside_them in ([], ['Has'])
 
 
 # ---------------------------------------------------------------------------
-# NEW-WP-16-1: the purity marker patches the process
+# NEW-WP-16-1: the purity marker patched the process
 # ---------------------------------------------------------------------------
 
-# When the decorator is taken off, the four markers that carry this reason expire together: remove them,
-# and SPELLED_AND_NOT_ALLOWED in tests/test_rebalance_allowlist.py with them. Nothing else changes.
-# (Nothing else goes RED, that is: PINNED_ON, which says where that one spelling may stand, is emptied
-# with SPELLED_AND_NOT_ALLOWED, and the test below that names both follows them.)
-PATCHES_THE_PROCESS = (
-    'NEW-WP-16-1: @deal.has() on price_from_snapshot (trader/rebalance/sdk_gateway.py:247) makes deal replace '
-    'sys.stdout, sys.stderr and socket.socket for the whole process while each snapshot is priced, against the '
-    'project rule that a contract is deal.pre / ensure / safe and never has() or pure')
+# The decorator was taken off by the contract fix R-01 (589c5949), and the four strict xfails that
+# carried this finding as their reason expired together: they are plain tests below. The finding was:
+# @deal.has() on price_from_snapshot made deal replace sys.stdout, sys.stderr and socket.socket for the
+# whole process while each snapshot was priced, against the project rule that a contract is deal.pre /
+# ensure / safe and never has() or pure. SPELLED_AND_NOT_ALLOWED and PINNED_ON in
+# tests/test_rebalance_allowlist.py were NOT emptied with the markers: that file's lists still leave
+# the one spelling out of what they compare, so the decorator put back is red HERE - in the two tests
+# above and the four that were markers - and not there.
 ALL_THREE = {'last': 101.0, 'bid': 99.0, 'ask': 100.0, 'close': 90.0}
 
 
@@ -168,12 +171,12 @@ def test_the_watcher_sees_a_replacement_when_there_is_one_and_none_when_there_is
     assert replaced_during(patched, keywords={'x': 1}) == ['socket.socket', 'sys.stderr', 'sys.stdout']
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=PATCHES_THE_PROCESS)
+# NEW-WP-16-1: a strict xfail until the contract fix R-01 (589c5949) took @deal.has() off price_from_snapshot.
 def test_pricing_a_snapshot_leaves_the_process_streams_and_the_socket_class_alone():
     assert replaced_during(price_from_snapshot, (ALL_THREE,)) == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=PATCHES_THE_PROCESS)
+# NEW-WP-16-1: a strict xfail until the contract fix R-01 (589c5949) took @deal.has() off price_from_snapshot.
 def test_the_function_carries_no_contract_that_patches_the_process():
     kinds = [type(contract).__name__ for contract in introspection.get_contracts(price_from_snapshot)]
     assert 'Has' not in kinds
@@ -246,32 +249,35 @@ def _spelled_in_the_package() -> list[tuple[str, str]]:
             for where in _names_a_patching_decorator(ast.parse(path.read_bytes()))]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=PATCHES_THE_PROCESS)
+# NEW-WP-16-1: a strict xfail until the contract fix R-01 (589c5949) took @deal.has() off price_from_snapshot.
 def test_nothing_in_the_package_names_a_decorator_that_patches_the_process():
     assert _spelled_in_the_package() == []
 
 
 def test_the_pinned_marker_is_the_only_one_the_package_names():
-    """True with the defect and without it, so it is not part of the pin: while the one marker stands,
-    a second - `deal.pure`, `deal.has` on another function or in another module - is refused here, where
-    the strict xfail above would only go on failing."""
+    """True with the defect and without it, so it was not part of the pin: while the one marker stood,
+    a second - `deal.pure`, `deal.has` on another function or in another module - was refused here,
+    where the strict xfail above would only have gone on failing. With the marker gone the test above
+    refuses the first one too."""
     assert _spelled_in_the_package() in ([], [('sdk_gateway.py', 'deal.has')])
 
 
 def test_the_one_spelling_the_allowlist_leaves_out_of_its_lists_is_the_one_pinned_here():
     """``tests/test_rebalance_allowlist.py`` lists what the package MAY spell, and `deal.has` is not
     allowed: its two closed lists leave exactly this spelling out of what they compare, so that they
-    neither bless it nor go red for it - this file is where it is red. Nothing else is left out."""
+    neither bless it nor go red for it - this file is where it is red when it is spelled (as strict
+    xfails until R-01 took the decorator off, as plain tests since). Nothing else is left out."""
     import test_rebalance_allowlist as allowlist
     assert allowlist.SPELLED_AND_NOT_ALLOWED == {('sdk_gateway.py', 'deal', 'has')}
     assert allowlist.MODULE_MEMBERS['deal'] == {'ensure'}
     assert not {'has', 'pure'} & allowlist.ATTRIBUTES['sdk_gateway.py']
-    # ... and it is left out ONCE, where it is pinned: on the function this file's markers are about
+    # ... and it is left out ONCE, where it was pinned: on the function this file's markers were about
     assert allowlist.PINNED_ON == {('sdk_gateway.py', 'deal', 'has'): price_from_snapshot.__name__}
 
 
 # ---------------------------------------------------------------------------
-# One marker, on one function - asked of the functions themselves, and of the process while they run
+# At most one marker, on one function (none, since R-01) - asked of the functions themselves, and of
+# the process while they run
 # ---------------------------------------------------------------------------
 #
 # The scans above read SPELLINGS, and a spelling can be missed: the verifier of the follow-up put a
@@ -323,7 +329,7 @@ def test_the_census_reaches_the_functions_of_every_module_of_the_package():
 
 def test_no_function_of_the_package_carries_a_contract_that_patches_the_process_but_the_pinned_one():
     """Whatever name `deal` was imported under and however the decorator was spelled, a function that
-    carries the marker says so when asked. True with the pinned defect and without it."""
+    carries the marker says so when asked. True with the defect that was pinned and without it."""
     patching = sorted(name for name, function in _functions_of_the_package().items()
                       if any(isinstance(contract, introspection.Has)
                              for contract in introspection.get_contracts(function)))
@@ -347,7 +353,7 @@ def test_the_census_sees_a_marker_under_every_spelling_and_none_where_there_is_n
 
 
 def test_reading_the_brokers_evidence_the_book_and_the_journal_leaves_the_process_alone(tmp_duckdb_path):
-    """Everything the adapter does EXCEPT pricing - where the pinned marker is - with the process watched
+    """Everything the adapter does EXCEPT pricing - where the pinned marker was - with the process watched
     throughout: mapping an execution snapshot (every number of every order row and receipt goes through
     `_num`, every receipt price through `_price`, every time through `_time`), the proposals, the book,
     NetLiquidation, the journal - and then the whole `reconcile` command, which reads all of it and
@@ -396,13 +402,13 @@ def test_a_field_that_converts_quietly_is_priced():
     assert price_from_snapshot({'last': _Converts(noisily=False), 'close': 90.0}) == 101.0
 
 
-@pytest.mark.xfail(strict=True, raises=deal.SilentContractError, reason=PATCHES_THE_PROCESS)
+# NEW-WP-16-1: a strict xfail (raises=deal.SilentContractError) until the contract fix R-01 (589c5949).
 def test_a_field_whose_conversion_writes_to_a_stream_is_priced_like_any_other(capsys):
-    """The one input for which the marker changes the function's ANSWER: with standard output swapped
-    for the duration of the call, the write raises ``deal.SilentContractError`` where the undecorated
-    function priced the snapshot. ``MMR.snapshot`` and ``snapshots_by_symbol`` hand the adapter floats
-    and None, so nothing the rebalancer receives is such a value - the answer is on record here as
-    what the marker costs, not as what is wanted."""
+    """The one input for which the marker changed the function's ANSWER: with standard output swapped
+    for the duration of the call, the write raised ``deal.SilentContractError`` where the undecorated
+    function prices the snapshot. ``MMR.snapshot`` and ``snapshots_by_symbol`` hand the adapter floats
+    and None, so nothing the rebalancer receives is such a value - the answer was on record here as
+    what the marker cost, not as what was wanted."""
     assert price_from_snapshot({'last': _Converts(noisily=True), 'close': 90.0}) == 101.0
     assert 'converting\n' in capsys.readouterr().out
 
@@ -460,17 +466,18 @@ def test_the_contract_holds_at_run_time_for_every_snapshot_including_the_unset_s
 
 
 # ---------------------------------------------------------------------------
-# What bounds the harm of NEW-WP-16-1 and NEW-WP-16-2 today: one Python thread
+# What bounded the harm of NEW-WP-16-1 and NEW-WP-16-2 while they stood: one Python thread
 # ---------------------------------------------------------------------------
 
 def test_the_process_the_rebalancer_runs_in_has_one_python_thread_the_production_sdk_client_included(
         tmp_path, monkeypatch):
-    """The swap is process-wide, so what it can break is ANOTHER thread - and `python -m trader.rebalance`
-    has none: the package starts no thread, and neither does the production gateway, built here exactly
-    as the command line builds it (``SdkGateway.connect``: a real ``MMR`` and its real RPC client, which
-    is synchronous). The client is pointed at a port of this machine that nothing listens on - ZeroMQ
-    connects lazily, and nothing is sent. The day this fails, the two markers swap the streams under a
-    thread that can be logging or opening a socket, and they are no longer a latent defect."""
+    """The swap was process-wide, so what it could break was ANOTHER thread - and `python -m
+    trader.rebalance` has none: the package starts no thread, and neither does the production gateway,
+    built here exactly as the command line builds it (``SdkGateway.connect``: a real ``MMR`` and its
+    real RPC client, which is synchronous). The client is pointed at a port of this machine that nothing
+    listens on - ZeroMQ connects lazily, and nothing is sent. The day this fails, a marker of that kind
+    put back would swap the streams under a thread that can be logging or opening a socket, and would no
+    longer be a latent defect."""
     import trader
     from trader.rebalance.sdk_gateway import SdkGateway
     with socket.socket() as unused:
