@@ -518,6 +518,14 @@ TARGETS = [
     ("trader.rebalance.splits.unusable_split", 10),
     ("trader.rebalance.splits.split_adjusted_holdings", 10),
     ("trader.rebalance.splits.split_dates", 10),
+    # Fix unit D58 (owner decision 7, BUG-64): what makes a quote usable for an
+    # opening. opening_quote_gap - None exactly when the quote was received
+    # within the bound, after any recorded loss, is reported LIVE and reports
+    # no halt - takes floats, a small integer and optionals: its postconditions
+    # are the six clauses, one each. max_age_seconds is the setting's validator
+    # (a number of seconds from 1 to 86400, or ValueError).
+    "trader.trading.quote_usability.opening_quote_gap",
+    "trader.trading.quote_usability.max_age_seconds",
 ]
 
 
