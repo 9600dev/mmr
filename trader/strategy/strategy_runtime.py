@@ -2532,6 +2532,7 @@ class StrategyRuntime():
                     if strategy.conids:
                         for conId in strategy.conids:
                             security_definitions = self.trader_client.rpc().resolve_symbol(conId)
+                            self._say_declared_conid(strategy, conId, security_definitions, reconciling=True)
                             if security_definitions:
                                 self.subscribe(strategy, SecurityDefinition.to_contract(security_definitions[0]))
 
@@ -2542,6 +2543,41 @@ class StrategyRuntime():
             self._restore_exit_feeds()
         finally:
             self._retry_pending_disables()
+
+    def _say_declared_conid(self, strategy, declared, definitions, reconciling: bool = False) -> None:
+        """Say, in THIS service's log, what the resolver answered for a conId a
+        strategy declares, when the answer is not the instrument that was
+        declared. REPORT ONLY: it decides nothing, changes no subscription and
+        no backfill, and never raises - it is called inside the pass that
+        maintains every feed, the exit feeds of the holdings included.
+
+        In a reconcile pass (``reconciling``) a declared conId that NOTHING
+        answers is said at ERROR once per (strategy, declared value), and at
+        WARNING once when a row answers again (a row lost after that is a new
+        finding). The pass used to skip it without a word: the strategy keeps
+        running on its other instruments and never receives a bar for that one,
+        and the only trace was a WARNING in trader_service's log, in another
+        file and without the strategy's name. The service's start and the
+        history backfill have always said theirs."""
+        try:
+            name = getattr(strategy, 'name', None) or 'unknown'
+            key = (name, repr(declared))
+            unanswered = self.__dict__.setdefault('_declared_conids_unanswered', set())
+            if not definitions:
+                if reconciling and key not in unanswered:
+                    unanswered.add(key)
+                    logging.error(
+                        'strategy %s declares conId %r and the local catalogue has no row for it: it receives '
+                        'no bars for it, and keeps running on its other instruments (said once; a row that '
+                        'answers later is said too)', name, declared)
+                return
+            if key in unanswered:
+                unanswered.discard(key)
+                logging.warning(
+                    'strategy %s declares conId %r and the local catalogue answers for it again: it is '
+                    'subscribed from this pass on', name, declared)
+        except Exception:
+            logging.exception('could not say what a declared conId was answered with (nothing else is affected)')
 
     def _restore_exit_feeds(self) -> None:
         """Ask trader_service to publish the conId of EVERY holding the executor
