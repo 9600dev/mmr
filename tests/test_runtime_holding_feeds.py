@@ -22,15 +22,25 @@ comes from. A holding with no recorded interval or session takes them from the
 strategy loaded under its name; with none loaded its time exits are deferred
 (the owner's, D.N15).
 """
+import asyncio
 import logging
 import os
+from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from test_runtime_managed_dispatch import (  # noqa: F401  (reconciling, runtime: fixtures)
     RecordingExecutor, T, _deploy, _nasdaq, reconciling, runtime)
+from trader.objects import BarSize
 
+MIN1 = BarSize.Mins1
 ENTRY = T('13:59')                                       # 2026-09-08: the holding is months old
+
+
+def _age_days():
+    """The window a holding's context is given: the days since its entry plus two."""
+    return int(max(1, (pd.Timestamp.now(tz='UTC') - ENTRY).days + 2))
 
 
 def _hold(runtime, name, conid, policy=True):
@@ -206,3 +216,158 @@ def test_a_holding_with_no_recorded_policy_and_no_loaded_strategy_is_fed_and_sti
     assert rpc.published == [8]
     assert runtime._managed_contexts == {} and runtime.auto_executor.bars == []
     assert caplog.text.count('time exits are deferred') == 1
+
+
+# ---------------------------------------------------------------------------
+# Rule 2. The backfill: every managed context is a target, first, for its own
+# window - and never widens a fetch a strategy's dispatch is held for.
+# ---------------------------------------------------------------------------
+
+def _named(targets):
+    return [(strategy.name, conid, strategy.historical_days_prior) for strategy, conid, _ in targets]
+
+
+class _History:
+    """``_fetch_history_with_resume`` as a recorder: (conId, bar size, days) of every fetch."""
+
+    def __init__(self, runtime):
+        self.fetched = []
+        self.failing = set()
+        runtime._fetch_history_with_resume = self.fetch
+        runtime.trader_client = SimpleNamespace(rpc=lambda *args, **kwargs: SimpleNamespace(
+            resolve_symbol=lambda conid: [SimpleNamespace(conId=conid, symbol=f'S{conid}')]))
+
+    async def fetch(self, security, bar_size, historical_days, strategy_name):
+        self.fetched.append((security.conId, bar_size, historical_days))
+        if security.conId in self.failing:
+            raise RuntimeError('the store did not take the bars')
+
+
+class TestTheHistoryBackfillOfAManagedContext:
+    def test_the_contexts_are_targets_and_they_come_first(self, runtime):
+        """A listing that only a context names must not be the last history
+        fetched: the bars of a downtime count only if they are in a frame
+        before the first live bar is reported."""
+        _deploy(runtime, 'alpha', [11, 12])
+        _hold(runtime, 'gone', 77)
+        assert _named(runtime._backfill_targets()) == [('gone', 77, _age_days()), ('alpha', 11, 0), ('alpha', 12, 0)]
+
+    def test_planning_for_the_strategies_passed_in_is_unchanged(self, runtime):
+        """``_mark_backfill_pending`` and the late-strategy planning ask for the
+        targets of the strategies they name, and get those."""
+        alpha = _deploy(runtime, 'alpha', [11, 12])
+        _hold(runtime, 'gone', 77)
+        assert _named(runtime._backfill_targets([alpha])) == [('alpha', 11, 0), ('alpha', 12, 0)]
+        assert _named(runtime._backfill_targets([])) == []
+
+    def test_a_context_does_not_widen_the_fetch_its_strategys_dispatch_is_held_for(self, runtime):
+        """The holding is months older than the window its strategy declares.
+        The strategy's own SELL is held until the key's fetch has finished: it
+        waits for the strategy's window, as before, and not for the holding's."""
+        alpha = _deploy(runtime, 'alpha', [11])
+        _hold(runtime, 'alpha', 11)
+        history = _History(runtime)
+
+        targets = runtime._backfill_targets()
+        assert [strategy for strategy, _, _ in targets] == [alpha], 'the strategy is the key\'s only target'
+        asyncio.run(runtime.get_historical_data())
+
+        assert history.fetched == [(11, MIN1, 1)], 'the strategy\'s own window'
+        assert not runtime._backfill_due(11, MIN1, days=1), 'and its hold is released'
+
+    def test_the_holdings_own_window_is_fetched_once_after_that_hold_was_released(self, runtime):
+        alpha = _deploy(runtime, 'alpha', [11])
+        _hold(runtime, 'alpha', 11)
+        history = _History(runtime)
+        asyncio.run(runtime.get_historical_data())       # the startup pass
+        runtime._backfill_serving = runtime._backfill_startup_done = True
+
+        runtime._refresh_management_contexts()           # the management loop, a second later
+        pending, failures, done = runtime._backfill_state()
+        assert pending == {(11, MIN1)} and (11, MIN1) not in done
+        assert not runtime._backfill_due(11, MIN1, days=1), 'the strategy is not held for the holding\'s window'
+        assert _named(runtime._backfill_targets()) == [('alpha', 11, _age_days()), ('alpha', 11, 0)]
+        asyncio.run(runtime.get_historical_data())       # the reconcile loop's pass
+
+        assert history.fetched == [(11, MIN1, 1), (11, MIN1, _age_days())]
+        assert not pending and (11, MIN1) in done and not failures
+        runtime._refresh_management_contexts()
+        runtime._refresh_management_contexts()
+        assert not pending and (11, MIN1) in done, 'once per holding, not once a pass'
+        assert alpha in runtime.strategies[11]
+
+    def test_a_listing_only_a_context_names_is_fetched_with_the_contexts_window(self, runtime):
+        _deploy(runtime, 'alpha', [11])
+        _hold(runtime, 'gone', 77)
+        history = _History(runtime)
+
+        asyncio.run(runtime.get_historical_data())
+
+        assert history.fetched == [(77, MIN1, _age_days()), (11, MIN1, 1)]
+        pending, failures, done = runtime._backfill_state()
+        assert done == {(77, MIN1), (11, MIN1)} and not pending and not failures
+
+    def test_a_contexts_fetch_that_fails_is_the_bounded_retrys(self, runtime):
+        _hold(runtime, 'gone', 77)
+        history = _History(runtime)
+        history.failing.add(77)
+
+        asyncio.run(runtime.get_historical_data())
+        for _ in range(5):                               # the reconcile loop's retry passes
+            asyncio.run(runtime.get_historical_data(retry_failed=True))
+
+        assert history.fetched == [(77, MIN1, _age_days())] * 3, 'three attempts in all, then it gives up'
+        assert runtime._backfill_status()['failed'][0]['gave_up'] is True
+
+    def test_a_context_is_no_target_where_a_strategy_is_subscribed_under_another_key(self, runtime):
+        """BUG-22 as it stands: a strategy subscribed to the listing that
+        answers a conId written in quotes is fetched under the quoted key and
+        asks its dispatch hold about the listing's own. A key of the context's
+        would hold that strategy's bars for a fetch it does not wait for
+        today; the listing's history is the strategy's fetch, as before."""
+        alpha = _deploy(runtime, 'alpha', ['4391'])
+        runtime.strategies = {77: [alpha]}               # the listing whose ticker is 4391
+        _hold(runtime, 'alpha', 77)
+        assert _named(runtime._backfill_targets()) == [('alpha', '4391', 0)]
+
+        runtime._backfill_serving = True
+        runtime.auto_executor.release('alpha', 77)
+        runtime._refresh_management_contexts()
+        _hold(runtime, 'alpha', 77)                      # and one that appears while the service runs
+        assert runtime._backfill_state()[0] == set()
+        assert not runtime._backfill_due(77, MIN1, days=5)
+
+
+class TestAContextThatAppearsWhileTheServiceRuns:
+    """Planned like a strategy deployed later: pending, and fetched by the
+    reconcile loop's pass - where nobody else is fetched for its key."""
+
+    def test_its_key_is_planned(self, runtime):
+        runtime._backfill_serving = True
+        _hold(runtime, 'gone', 77)
+        assert runtime._backfill_state()[0] == {(77, MIN1)}
+        history = _History(runtime)
+        asyncio.run(runtime.get_historical_data())
+        assert history.fetched == [(77, MIN1, _age_days())]
+
+    def test_not_before_a_backfill_service_is_running(self, runtime):
+        _hold(runtime, 'gone', 77)
+        assert runtime._backfill_state()[0] == set()
+
+    @pytest.mark.parametrize('ledger', ['done', 'failed'])
+    def test_not_a_key_that_was_fetched_or_that_the_bounded_retry_owns(self, runtime, ledger):
+        runtime._backfill_serving = True
+        pending, failures, done = runtime._backfill_state()
+        if ledger == 'done':
+            done.add((77, MIN1))
+            runtime._backfill_days = {(77, MIN1): 400}
+        else:
+            failures[(77, MIN1)] = {'attempts': 1}
+        _hold(runtime, 'gone', 77)
+        assert pending == set() and ((77, MIN1) in done) == (ledger == 'done')
+
+    def test_a_context_that_was_there_is_not_planned_again(self, runtime):
+        _hold(runtime, 'gone', 77)                       # before the service plans anything
+        runtime._backfill_serving = True
+        runtime._refresh_management_contexts()
+        assert runtime._backfill_state()[0] == set()
