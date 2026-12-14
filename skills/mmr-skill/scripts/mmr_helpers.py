@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 
 def _three_directories_up(helper_file: str) -> Path:
@@ -240,14 +240,163 @@ def _invoke(cmd: List[str], timeout: int) -> subprocess.CompletedProcess:
     )
 
 
+# ---------------------------------------------------------------------------
+# What a command is, for the one moment a helper has to know it: when the
+# budget the helper gave the command runs out. (BUG-75)
+#
+# A helper's budget decides when the helper stops waiting and what it reports,
+# nothing else: a request that is with trader_service by then is carried out
+# whether or not its client is still alive. Until 2026-12-15 every expiry was
+# answered "trader_service may be unresponsive (check IB Gateway
+# connectivity)" - a cause the helper cannot know, silent about the order that
+# may be live - and an agent told that tries again: a second order.
+#
+# So a command that CHANGES something and outlives its budget is answered
+# UNKNOWN, worded for what the command does, and a read is answered as it
+# always was. Which is which is this table: every command and sub-action of
+# the CLI's parser by name, aliases included
+# (tests/test_helper_command_classes.py holds it to build_parser() in both
+# directions). A command the table has never heard of is state-changing.
+# ---------------------------------------------------------------------------
+_READ = "read"          # changes nothing: repeating it is harmless
+_ORDER = "order"        # places orders at the broker
+_CONTROL = "control"    # cancels orders, controls a strategy, rejects a proposal
+_OTHER = "other"        # changes something else - or is not in the table
+
+_COMMAND_CLASS: Dict[str, str] = {
+    **dict.fromkeys((
+        "portfolio", "p", "positions", "pos", "orders", "trades", "snapshot", "snap", "snapshot-batch", "depth",
+        "resolve", "listen", "watch", "w", "account", "status", "verify", "preflight", "market-hours", "mh", "logs",
+        "news", "news-fetch", "news-search", "news-enrich", "news-universe", "movers", "scan", "ideas", "scan-ideas",
+        "portfolio-risk", "prisk", "reconcile", "portfolio-snapshot", "psnap", "portfolio-diff", "pdiff", "stream",
+        "help", "h", "?", "exit", "quit", "q"), _READ),
+    **dict.fromkeys((
+        "buy", "sell", "approve", "close", "c", "close-all-positions", "resize-positions", "resize", "to-market",
+        "protect"), _ORDER),
+    **dict.fromkeys(("cancel", "cancel-all", "reject"), _CONTROL),
+    **dict.fromkeys(("propose", "restore-ack", "backtest", "bt", "walk-forward", "bt-sweep"), _OTHER),
+}
+
+# Commands whose sub-action decides. None is the command with no sub-action
+# (a listing or the usage text, for every one of them). Where a flag decides
+# whether a sub-action writes (`data audit --update-baseline`, `data compact
+# --apply`), it is state-changing. `risk` has no sub-action: alone it shows
+# the limits, and every argument it takes sets one.
+_SUB_ACTION_CLASS: Dict[str, Dict[Optional[str], str]] = {
+    "strategies": {
+        None: _READ, "intents": _READ, "available": _READ, "avail": _READ, "list-files": _READ, "inspect": _READ,
+        "signals": _READ, "pnl": _READ, "fills": _READ,
+        "enable": _CONTROL, "disable": _CONTROL, "reload": _CONTROL, "deploy": _CONTROL, "undeploy": _CONTROL,
+        "adopt": _OTHER, "resolve-intent": _OTHER, "gauntlet": _OTHER, "create": _OTHER, "exclude-fill": _OTHER,
+        "include-fill": _OTHER, "backtest": _OTHER},
+    "diagnose": {None: _READ, "portfolio": _READ},
+    "filter": {None: _READ, "show": _READ, "deny": _OTHER, "allow": _OTHER, "remove": _OTHER, "reset": _OTHER,
+               "set": _OTHER},
+    "session": {None: _READ, "limits": _READ, "reset": _OTHER, "set": _OTHER},
+    "history": {None: _READ, "list": _READ, "ls": _READ, "massive": _OTHER, "twelvedata": _OTHER, "td": _OTHER,
+                "ib": _OTHER},
+    "financials": {None: _READ, "balance": _READ, "income": _READ, "cashflow": _READ, "ratios": _READ,
+                   "filing": _READ},
+    "options": {None: _READ, "expirations": _READ, "exp": _READ, "chain": _READ, "snapshot": _READ, "snap": _READ,
+                "implied": _READ, "buy": _ORDER, "sell": _ORDER},
+    "forex": {None: _READ, "snapshot": _READ, "snap": _READ, "snapshot-all": _READ, "movers": _READ,
+              "quote": _READ, "convert": _READ},
+    "proposals": {None: _READ, "show": _READ, "expire": _OTHER},
+    "group": {None: _READ, "list": _READ, "show": _READ, "create": _OTHER, "delete": _OTHER, "add": _OTHER,
+              "remove": _OTHER, "set": _OTHER},
+    "reservations": {None: _READ, "list": _READ, "settle": _OTHER},
+    "universe": {None: _READ, "list": _READ, "show": _READ, "create": _OTHER, "delete": _OTHER, "add": _OTHER,
+                 "remove": _OTHER, "import": _OTHER},
+    "sweep": {None: _READ, "list": _READ, "show": _READ, "overfit": _READ, "watch": _READ, "run": _OTHER},
+    "backtests": {None: _READ, "list": _READ, "show": _READ, "confidence": _READ, "compare": _READ, "help": _READ,
+                  "metrics": _READ, "archive": _OTHER, "unarchive": _OTHER, "delete": _OTHER},
+    "data": {None: _READ, "summary": _READ, "query": _READ, "status": _READ, "download": _OTHER,
+             "migrate-symbols": _OTHER, "quarantine-bad-bars": _OTHER, "audit": _OTHER, "migrate-timezone": _OTHER,
+             "dedup-daily": _OTHER, "backup": _OTHER, "compact": _OTHER, "refresh": _OTHER},
+    "risk": {None: _READ},
+}
+_COMMAND_ALIASES = {"strat": "strategies", "fin": "financials", "opt": "options", "fx": "forex", "u": "universe",
+                    "bts": "backtests"}
+# The options the parser takes BEFORE the command, and the ones two commands
+# take before their sub-action, with the number of values each consumes: the
+# value of a flag is never a sub-action (`backtests --sort-by score` is the
+# listing, sorted - not a sub-action called `score`).
+_GLOBAL_OPTIONS = frozenset({"--json", "--debug", "-d"})
+_OPTIONS_BEFORE_SUB_ACTION: Dict[str, Dict[str, int]] = {
+    "proposals": {"--status": 1, "--all": 0, "--limit": 1},
+    "backtests": {"--strategy": 1, "--symbol": 1, "--sweep": 1, "--limit": 1, "--sort-by": 1, "--asc": 0,
+                  "--card": 0, "--all": 0, "--archived": 0},
+}
+
+def _command_words(args: Sequence[str]) -> Tuple[Optional[str], Optional[str]]:
+    """(command, sub-action) of an `mmr` argv, aliases resolved; a part that
+    cannot be told from the tables above is None."""
+    words = [str(word) for word in args]
+    while words and words[0] in _GLOBAL_OPTIONS:
+        words.pop(0)
+    if not words:
+        return None, None
+    command = _COMMAND_ALIASES.get(words[0], words[0])
+    actions = _SUB_ACTION_CLASS.get(command)
+    if actions is None:
+        return command, None
+    rest = words[1:]
+    options = _OPTIONS_BEFORE_SUB_ACTION.get(command, {})
+    while rest:
+        name, joined, _ = rest[0].partition("=")
+        if name not in options:
+            break
+        rest = rest[1 + (0 if joined else options[name]):]
+    return command, (rest[0] if rest else None)
+
+
+def _command_class(args: Sequence[str]) -> str:
+    """_READ / _ORDER / _CONTROL / _OTHER. Anything the tables do not name -
+    a new command, a mistyped one, an option they have not heard of where a
+    sub-action is expected - is _OTHER: state-changing."""
+    command, action = _command_words(args)
+    if command in _SUB_ACTION_CLASS:
+        return _SUB_ACTION_CLASS[command].get(action, _OTHER)
+    return _COMMAND_CLASS.get(command, _OTHER) if command is not None else _OTHER
+
+
+_EXPIRED_READ = "ERROR: Command timed out after {timeout}s — trader_service may be unresponsive " \
+                "(check IB Gateway connectivity)"
+_CONTROL_LOOK_AT = {"cancel": "`orders`", "cancel-all": "`orders`", "reject": "`proposals`",
+                    "strategies": "`strategies`"}
+
+
+def _unknown_verdict(args: Sequence[str], timeout) -> Optional[str]:
+    """What a helper answers when a command that changes something is still
+    running at the end of its budget; None for a read (its answer stays the
+    one it always was). One line. It names no cause - the helper knows none -
+    and never says that nothing happened."""
+    kind = _command_class(args)
+    if kind == _READ:
+        return None
+    command, action = _command_words(args)
+    name = " ".join(word for word in (command, action) if word) or "mmr"
+    opening = (f"UNKNOWN: `{name}` timed out after {timeout}s in the helper, which has stopped waiting for it "
+               f"and cannot say what it did.")
+    if kind == _ORDER:
+        return (f"{opening} The command MAY HAVE BEEN EXECUTED and may still be running: an order may be working "
+                f"or filled at the broker. Do NOT retry blindly — reconcile first (`orders`, `trades`, "
+                f"`portfolio`; `proposals` for an approval) and act only on what they show.")
+    if kind == _CONTROL:
+        return (f"{opening} It MAY HAVE TAKEN EFFECT and may still be running. Do NOT retry blindly — reconcile "
+                f"first: check {_CONTROL_LOOK_AT.get(str(command), '`status`')} to see whether it did. Once you "
+                f"know, repeating it is safe.")
+    return (f"{opening} It did not finish in that time: it may still be running, or it may have completed. Do NOT "
+            f"retry blindly — reconcile first: check what the command changes before repeating it.")
+
+
 def _run_cli_sync(*args: str, timeout: int = 30) -> str:
     """Run an mmr CLI command and return combined stdout+stderr."""
     cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli"] + list(args)
     try:
         result = _invoke(cmd, timeout)
     except subprocess.TimeoutExpired:
-        return (f"ERROR: Command timed out after {timeout}s — trader_service "
-                f"may be unresponsive (check IB Gateway connectivity)")
+        return _unknown_verdict(args, timeout) or _EXPIRED_READ.format(timeout=timeout)
     return _ANSI_RE.sub('', (result.stdout + result.stderr).strip())
 
 
@@ -258,7 +407,11 @@ def _run_cli_json_sync(*args: str, timeout: int = 30) -> dict:
     try:
         result = _invoke(cmd, timeout)
     except subprocess.TimeoutExpired:
-        return {"data": None, "error": f"timed out after {timeout}s", "timed_out": True}
+        expired = {"data": None, "error": f"timed out after {timeout}s", "timed_out": True}
+        verdict = _unknown_verdict(args, timeout)
+        if verdict is not None:                  # a command that changes something: see _unknown_verdict
+            expired.update(outcome="UNKNOWN", message=verdict)
+        return expired
     stdout = _ANSI_RE.sub('', result.stdout.strip())
     try:
         return json.loads(stdout)

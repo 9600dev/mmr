@@ -8,26 +8,24 @@ command MAY have completed - a request already with trader_service is executed
 whether or not its client is still alive - so the only true answer is "unknown:
 look before you act again".
 
-Today the text helpers answer a budget expiry with
+Until 2026-12-15 the text helpers answered a budget expiry with
 
     ERROR: Command timed out after 30s - trader_service may be unresponsive
     (check IB Gateway connectivity)
 
 which names a cause the helper cannot know and is silent about the order that may
 be live; skills/mmr-skill/SKILL.md then sends the agent to `status()` and a retry,
-and a retried `buy` is a second order. Only `approve` says UNKNOWN (BUG-75).
+and a retried `buy` is a second order. Only `approve` said UNKNOWN (BUG-75). The
+three helpers that answer with a document (propose, strategy_deploy,
+strategy_undeploy) said `{"data": null, "error": "timed out after 30s",
+"timed_out": true}`: no cause guessed, and no verdict and no next step either.
 
-The three helpers that answer with a document (propose, strategy_deploy,
-strategy_undeploy) say `{"data": null, "error": "timed out after 30s",
-"timed_out": true}`: no cause is guessed, and no verdict and no next step are
-given either. That is not the text BUG-75 registers, so it is xfail(strict)
-under a marker of its own. (Repeating these three does less harm than repeating
-an order: a second PENDING proposal, or a refusal by the CLI.)
-
-What a repair looks like is not this file's to decide: UNKNOWN in prose (as
-`approve` does today) or a typed verdict in place of prose (what the plan
-announces for the helpers). The judge below accepts either, so the strict xfails
-expire under both.
+A budget expiry is now answered UNKNOWN by every state-changing helper, in prose
+or - by those three - in an `outcome` field beside a `message`, worded for what
+the command does. The other ending without a verdict, a command that dies without
+a word, is answered as it always was: that half of BUG-75 is not repaired and is
+xfail(strict) here (two markers: the text helpers hand back an empty string, the
+document helpers "Failed to parse JSON").
 
 Two things are stated for every helper and every ending besides the verdict:
 
@@ -35,11 +33,11 @@ Two things are stated for every helper and every ending besides the verdict:
   that starts it again because the first attempt did not answer has placed the
   order, approved the proposal or deployed the strategy a second time, and no
   intent id travels through a helper to tie the two together;
-* what the agent is handed today, WORD FOR WORD. "Never says that nothing
-  happened" can only know the sentences somebody thought of (a list of phrases);
-  the answer an agent reads at this moment is short enough to pin whole, so that
-  any rewording of it is looked at. It is today's text, not an endorsed one - the
-  strict xfails say what it has to become.
+* what the agent is handed, WORD FOR WORD. "Never says that nothing happened"
+  can only know the sentences somebody thought of (a list of phrases); the answer
+  an agent reads is short enough to pin whole, so that any rewording of it is
+  looked at. For the endings that are still xfail it is today's text, not an
+  endorsed one - the strict xfails say what it has to become.
 
 The helpers are real; their subprocess layer is a recorder that ends the command
 the way each case describes.
@@ -62,13 +60,14 @@ from agent_surface_harness import (PARSER, STATE_CHANGING_COMMANDS, STATE_CHANGI
 from trader.common.reactivex import SuccessFail
 
 BUG_75 = pytest.mark.xfail(strict=True, reason=(
-    'BUG-75: a state-changing helper whose command ends without a verdict reports "trader_service may be '
-    'unresponsive (check IB Gateway connectivity)" (or nothing at all) instead of UNKNOWN and the reconcile step'))
+    'BUG-75, the part that is not repaired (U25 built the budget expiry and nothing else; handed back): a '
+    'state-changing helper whose command DIES without a word hands back an empty string instead of UNKNOWN and the '
+    'reconcile step'))
 
 BUG_75_DOCUMENTS = pytest.mark.xfail(strict=True, reason=(
-    'BUG-75, for the helpers that answer with a document (WP-29 finding): propose, strategy_deploy and '
-    'strategy_undeploy answer a budget expiry with a bare `timed_out: true` and a silent death with "Failed to '
-    'parse JSON" - no UNKNOWN verdict and no step that settles it'))
+    'BUG-75, the part that is not repaired, for the helpers that answer with a document (WP-29 finding; handed '
+    'back): propose, strategy_deploy and strategy_undeploy answer a silent death with "Failed to parse JSON" - no '
+    'UNKNOWN verdict and no step that settles it'))
 
 DECISION_22 = pytest.mark.xfail(strict=True, reason=(
     'decision needed: 22 - a caller-supplied intent id on buy / sell so that a retry is idempotent: neither the '
@@ -315,56 +314,105 @@ def test_a_budget_expiry_is_reported_as_one(name):
         assert answer.startswith('UNKNOWN') or (answer.startswith('ERROR') and 'timed out' in answer.lower())
 
 
-# TODAY's answers, whole. The sentence of the text helpers is BUG-75's subject: it
-# names a cause the helper cannot know and not the order that may be live.
-TODAY_EXPIRY = ('ERROR: Command timed out after {budget}s — trader_service may be unresponsive '
-                '(check IB Gateway connectivity)')
-TODAY_APPROVE_BANNER = ('UNKNOWN: approve #42 did not return in time. The order MAY BE LIVE on the broker — do NOT '
-                        're-approve. Reconcile with `orders` / `portfolio` and `proposals show 42` before taking any '
-                        'further action.\n\n')
+# The answers, whole. Until 2026-12-15 a budget expiry was answered "ERROR: Command
+# timed out after 30s — trader_service may be unresponsive (check IB Gateway
+# connectivity)" by every text helper (BUG-75): a cause the helper cannot know, and
+# not a word about the order that may be live. What it is answered now is worded
+# for what the command does - and is written out here, not read from the helper
+# module, so that any rewording is looked at.
+_OPENING = ('UNKNOWN: `{command}` timed out after {budget}s in the helper, which has stopped waiting for it and '
+            'cannot say what it did.')
+_AN_ORDER = (' The command MAY HAVE BEEN EXECUTED and may still be running: an order may be working or filled at '
+             'the broker. Do NOT retry blindly — reconcile first (`orders`, `trades`, `portfolio`; `proposals` for an '
+             'approval) and act only on what they show.')
+_A_CONTROL = (' It MAY HAVE TAKEN EFFECT and may still be running. Do NOT retry blindly — reconcile first: check '
+              '{look_at} to see whether it did. Once you know, repeating it is safe.')
+_ANOTHER_CHANGE = (' It did not finish in that time: it may still be running, or it may have completed. Do NOT retry '
+                   'blindly — reconcile first: check what the command changes before repeating it.')
+# helper -> (the command its verdict names, what follows the opening sentence)
+EXPIRY = {
+    'buy': ('buy', _AN_ORDER), 'sell': ('sell', _AN_ORDER),
+    'buy_option': ('options buy', _AN_ORDER), 'sell_option': ('options sell', _AN_ORDER),
+    'cancel': ('cancel', _A_CONTROL.format(look_at='`orders`')),
+    'cancel_all': ('cancel-all', _A_CONTROL.format(look_at='`orders`')),
+    'enable_strategy': ('strategies enable', _A_CONTROL.format(look_at='`strategies`')),
+    'disable_strategy': ('strategies disable', _A_CONTROL.format(look_at='`strategies`')),
+    'reload_strategies': ('strategies reload', _A_CONTROL.format(look_at='`strategies`')),
+    'approve': ('approve', _AN_ORDER),
+    'reject': ('reject', _A_CONTROL.format(look_at='`proposals`')),
+    'resize_positions': ('resize-positions', _AN_ORDER),
+    ESCAPE_HATCH: ('sell', _AN_ORDER),
+    'propose': ('propose', _ANOTHER_CHANGE),
+    'strategy_deploy': ('strategies deploy', _A_CONTROL.format(look_at='`strategies`')),
+    'strategy_undeploy': ('strategies undeploy', _A_CONTROL.format(look_at='`strategies`')),
+}
+APPROVE_BANNER = ('UNKNOWN: approve #42 did not return in time. The order MAY BE LIVE on the broker — do NOT '
+                  're-approve. Reconcile with `orders` / `portfolio` and `proposals show 42` before taking any '
+                  'further action.\n\n')
 _TRACEBACK = 'Traceback (most recent call last):\n  ...'
 
 
-def _today(name: str, ending: str, budget) -> object:
-    """What the helper hands back today: a document from the three JSON helpers,
-    prose from every other - for an expiry the one sentence above, with the budget
-    the helper gave its command (and, for `approve`, its banner in front)."""
+def test_every_row_has_its_expiry_written_out():
+    assert set(EXPIRY) == set(STATE_CHANGING)
+
+
+def _verdict(name: str, budget) -> str:
+    command, what_follows = EXPIRY[name]
+    return _OPENING.format(command=command, budget=budget) + what_follows
+
+
+def _whole(name: str, ending: str, budget) -> object:
+    """What the helper hands back: a document from the three JSON helpers, prose
+    from every other. For an expiry the verdict above, with the budget the helper
+    gave its command - behind `approve`'s banner, and in the `message` of a
+    document, beside the three fields a timeout always had. The other two endings
+    are answered as they always were (not endorsed: the strict xfails below)."""
     if name in STRUCTURED:
-        return {'the budget expires': {'data': None, 'error': f'timed out after {budget}s', 'timed_out': True},
+        return {'the budget expires': {'data': None, 'error': f'timed out after {budget}s', 'timed_out': True,
+                                       'outcome': 'UNKNOWN', 'message': _verdict(name, budget)},
                 'the child dies silently': {'data': '', 'title': None, 'error': 'Failed to parse JSON'},
                 'the output is not the expected one': {'data': _TRACEBACK, 'title': None,
                                                        'error': 'Failed to parse JSON'}}[ending]
     if ending == 'the budget expires':
-        sentence = TODAY_EXPIRY.format(budget=budget)
-        return TODAY_APPROVE_BANNER + sentence if name == 'approve' else sentence
+        return APPROVE_BANNER + _verdict(name, budget) if name == 'approve' else _verdict(name, budget)
     return '' if ending == 'the child dies silently' else _TRACEBACK
 
 
 @pytest.mark.parametrize('ending', ENDINGS)
 @pytest.mark.parametrize('name', STATE_CHANGING)
-def test_today_the_answer_without_a_verdict_is_this_word_for_word(name, ending):
-    """TODAY, every row and every ending: the WHOLE of what the agent is handed (and
-    one command started, nothing besides). Pinned, not endorsed - BUG-75 is that
-    these words are the wrong ones - so that ANY rewording of them fails here and
-    is read by somebody: a list of forbidden phrases cannot do that."""
+def test_the_answer_without_a_verdict_is_this_word_for_word(name, ending):
+    """Every row and every ending: the WHOLE of what the agent is handed (and one
+    command started, nothing besides). For a budget expiry these are the words
+    BUG-75's repair chose; for the other two endings they are what the helpers
+    have always answered. Pinned whole so that ANY rewording fails here and is
+    read by somebody: a list of forbidden phrases cannot do that."""
     answer, runs = _asked(name, ending)
     (run,) = runs
-    expected = _today(name, ending, run.timeout)
+    expected = _whole(name, ending, run.timeout)
     if name in STRUCTURED:
         assert _document(answer) == expected             # a dict from propose, its JSON text from the other two
     else:
         assert answer == expected
 
 
-def test_todays_sentence_carries_the_budget_each_helper_gave():
-    """The number in the sentence is the helper's own budget for that command: 30 s
-    for an order, 90 s for an approval, 120 s for a resize."""
+def test_the_verdict_carries_the_budget_each_helper_gave():
+    """The number in the sentence is the helper's own budget for that command."""
     budgets = {name: _asked(name, 'the budget expires')[1][0].timeout for name in ('buy', 'approve', 'resize_positions')}
     assert budgets == {'buy': 30, 'approve': 90, 'resize_positions': 120}
-    assert _told('buy', 'the budget expires') == (
-        'ERROR: Command timed out after 30s — trader_service may be unresponsive (check IB Gateway connectivity)')
-    assert _told('resize_positions', 'the budget expires').startswith('ERROR: Command timed out after 120s — ')
-    assert 'ERROR: Command timed out after 90s — ' in _told('approve', 'the budget expires')
+    assert _told('buy', 'the budget expires').startswith('UNKNOWN: `buy` timed out after 30s in the helper, ')
+    assert _told('resize_positions', 'the budget expires').startswith(
+        'UNKNOWN: `resize-positions` timed out after 120s in the helper, ')
+    assert '\n\nUNKNOWN: `approve` timed out after 90s in the helper, ' in _told('approve', 'the budget expires')
+
+
+@pytest.mark.parametrize('name', STATE_CHANGING)
+def test_an_expiry_names_no_cause_and_says_not_to_retry_blindly(name):
+    """What the old sentence got wrong, stated for every row: no diagnosis of
+    trader_service or the gateway anywhere in the answer, and the words an agent
+    acts on - UNKNOWN, do not retry blindly, reconcile - are all in it."""
+    answer = _as_text(_told(name, 'the budget expires'))
+    assert 'unresponsive' not in answer and 'connectivity' not in answer
+    assert 'UNKNOWN' in answer and 'Do NOT retry blindly' in answer and 'reconcile first' in answer
 
 
 _VERDICT_FIELDS = ('verdict', 'status', 'outcome', 'state', 'result')
@@ -420,12 +468,12 @@ def test_what_counts_as_an_unknown_verdict(answer, expected):
 
 def _without_a_verdict():
     """Every state-changing helper, both ways its command can end with nothing said.
-    `approve` on a budget expiry is the one case that is right today. The helpers
-    that answer with a document carry a marker of their own: their timeout answer
-    names no connectivity problem (BUG-75 as registered) - it names nothing at all."""
+    A budget expiry is answered UNKNOWN by every one of them (BUG-75, repaired). A
+    command that dies without a word is not: that half is still open, and the
+    helpers that answer with a document carry a marker of their own for it."""
     for name in STATE_CHANGING:
         for ending in ('the budget expires', 'the child dies silently'):
-            marks = ([] if (name, ending) == ('approve', 'the budget expires')
+            marks = ([] if ending == 'the budget expires'
                      else [BUG_75_DOCUMENTS] if name in STRUCTURED else [BUG_75])
             yield pytest.param(name, ending, marks=marks, id=f'{name}: {ending}')
 
@@ -510,13 +558,14 @@ def test_one_call_is_one_order_also_when_its_answer_is_lost(name):
 
 def test_today_an_order_repeated_after_a_timeout_is_placed_twice():
     """TODAY, the whole sequence: the first `buy` reaches the order entry and the
-    helper reports a timeout; the agent, told nothing about a possible order, calls
-    again; the second `buy` is a new intent. Two orders for one decision."""
+    helper reports UNKNOWN - reconcile, do not retry blindly; an agent that calls
+    again all the same has sent a second `buy`, and it is a new intent. Two orders
+    for one decision: nothing but the words stands between (decision 22)."""
     sdk, rpc = _order_entry()
     module, _ = load_helpers(respond=_ClientKilledAfterSending(sdk))
     first = asyncio.run(module.MMRHelpers.buy('BHP', market=True, quantity=300, exchange='ASX', currency='AUD'))
     second = asyncio.run(module.MMRHelpers.buy('BHP', market=True, quantity=300, exchange='ASX', currency='AUD'))
-    assert first.startswith('ERROR: Command timed out') and 'BUY BHP: success' in second
+    assert first.startswith('UNKNOWN: `buy` timed out') and 'BUY BHP: success' in second
     sent = rpc.made('place_order_simple')
     assert len(sent) == 2
     intents = [call.kwargs['client_intent_id'] for call in sent]
