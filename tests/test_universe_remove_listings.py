@@ -72,6 +72,13 @@ class Told:
 class NoService:
     """The SDK as this command may use it: not at all."""
 
+    # Not the command's doing and not a request: since fix unit D27 (BUG-90, decision 15) the
+    # DISPATCHER looks, before any command, at the configuration the SDK object was built on
+    # (`mmr._container.findings`) to print its one warning about a trader.yaml that is not
+    # understood. This stand-in was built on none. Every other name is still refused, and
+    # `asked` still records it.
+    _container = None
+
     def __init__(self):
         self.asked = []
 
