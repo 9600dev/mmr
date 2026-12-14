@@ -8410,7 +8410,7 @@ def _handle_backtests(args: argparse.Namespace):
         table.add_column('t_in_mkt', justify='right', no_wrap=True, width=5)
         table.add_column('note',    overflow='ellipsis', width=22)
 
-        def _cell(value, classifier, formatter):
+        def _metric_cell(value, classifier, formatter):
             return Text(formatter(value), style=_bt_style(classifier, value))
 
         for r in records:
@@ -8432,14 +8432,14 @@ def _handle_backtests(args: argparse.Namespace):
             table.add_row(
                 id_text,
                 Text(class_display, style=class_style),
-                _cell(r.total_trades, _bt_class_trades, lambda v: f'{v}'),
-                _cell(r.total_return, _bt_class_return, lambda v: f'{v:+.2%}'),
-                _cell(r.sharpe_ratio, _bt_class_sharpe, lambda v: f'{v:+.2f}'),
-                _cell(r.sortino_ratio, _bt_class_sortino, lambda v: f'{v:+.2f}'),
-                _cell(r.calmar_ratio, _bt_class_calmar, lambda v: f'{v:.2f}'),
-                _cell(r.max_drawdown, _bt_class_max_dd, lambda v: f'{v:.2%}'),
+                _metric_cell(r.total_trades, _bt_class_trades, lambda v: f'{v}'),
+                _metric_cell(r.total_return, _bt_class_return, lambda v: f'{v:+.2%}'),
+                _metric_cell(r.sharpe_ratio, _bt_class_sharpe, lambda v: f'{v:+.2f}'),
+                _metric_cell(r.sortino_ratio, _bt_class_sortino, lambda v: f'{v:+.2f}'),
+                _metric_cell(r.calmar_ratio, _bt_class_calmar, lambda v: f'{v:.2f}'),
+                _metric_cell(r.max_drawdown, _bt_class_max_dd, lambda v: f'{v:.2%}'),
                 Text(pf_display, style=_bt_style(_bt_class_pf, pf)),
-                _cell(r.expectancy_bps, _bt_class_exp_bps, lambda v: f'{v:+.1f}'),
+                _metric_cell(r.expectancy_bps, _bt_class_exp_bps, lambda v: f'{v:+.1f}'),
                 Text(f'{r.time_in_market_pct:.0%}',
                      style=_bt_style(_bt_class_tim, r.time_in_market_pct)),
                 Text((r.note or '')[:20]),
