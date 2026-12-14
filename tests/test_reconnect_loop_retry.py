@@ -578,11 +578,6 @@ def _outage_with_two_pulses(world) -> None:
     assert len(world.gateway.sessions) == 2 and world.set_up()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-104: the unanswered-probe count survives a reconnect. The pulse keeps probing while the socket is '
-    'down (each probe fails at once with "Not connected" and is counted), nothing resets the count when '
-    'the new connection is made, so a fresh connection is closed again after fewer than four unanswered '
-    'requests of its own.'))
 def test_a_fresh_connection_is_closed_for_silence_only_after_four_unanswered_requests_of_its_own(world):
     world.start()
     _outage_with_two_pulses(world)
@@ -595,10 +590,6 @@ def test_a_fresh_connection_is_closed_for_silence_only_after_four_unanswered_req
     assert world.probes(fresh) == 3 and fresh.open
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-104: the pulse probes a socket it knows is down, so the second pulse of every ordinary outage '
-    'logs the dead-link ERROR ("IB has not answered a live request ... the link to the gateway may be '
-    'dead") - a false alarm in errors.log, from the same count.'))
 def test_an_ordinary_outage_does_not_raise_the_dead_link_alarm(world, caplog):
     world.start()
     with caplog.at_level(logging.ERROR):

@@ -135,6 +135,8 @@ class _LinkState(NamedTuple):
     since: float                    # monotonic time of the first unanswered request in a row
     failures: int                   # unanswered requests in a row
     error: str
+    ib: Any = None                  # the IB connection those requests were made on (every
+                                    # reconnect makes a new object); None: not kept by a probe
 
 
 def _named(ex: BaseException) -> str:
@@ -6160,41 +6162,72 @@ class Trader():
 
     def link_state(self) -> dict:
         """``{'answering': True | False | None, 'silent_s': float, 'error': str}``.
-        None = no live request has completed yet (just started)."""
+        None = no live request has completed yet on the CURRENT connection:
+        the service has just started, the socket is down, or a new connection
+        has not been asked yet. The answer belongs to the connection that gave
+        it - an old connection's last "True" beside ``ib_connected=False``
+        said for a whole outage that IB was answering."""
         state: Optional[_LinkState] = getattr(self, '_link_state', None)
         if state is None:
+            return {'answering': None, 'silent_s': 0.0, 'error': ''}
+        ib = self.client.ib
+        if ib.isConnected() is not True or (state.ib is not None and state.ib is not ib):
             return {'answering': None, 'silent_s': 0.0, 'error': ''}
         silent = max(0.0, time.monotonic() - state.since) if state.answering is False else 0.0
         return {'answering': state.answering, 'silent_s': silent, 'error': state.error}
 
     def _probe_link(self) -> None:
-        """Start one live round trip unless the last one is still out."""
+        """Start one live round trip unless the last one is still out - on a
+        connected socket only. A request made while the socket is down fails
+        at once ("Not connected") and says nothing about a link: counted, it
+        raised the dead-link ERROR at the second pulse of every ordinary
+        outage and handed the next connection a count it had not earned."""
         task = getattr(self, '_link_probe_task', None)
         if task is not None and not task.done():
             return
+        try:
+            ib = self.client.ib
+            if ib.isConnected() is not True:
+                return
+        except Exception:
+            return              # the pulse calls this outside its own try and must never raise
 
         async def probe():
             result = await self.ping_ib()
-            self._record_link_probe(bool(result.get('ok')), str(result.get('error') or ''))
+            self._record_link_probe(bool(result.get('ok')), str(result.get('error') or ''), ib=ib)
 
         try:
             self._link_probe_task = asyncio.get_event_loop().create_task(probe())
         except RuntimeError:
             pass                # no running loop (shutdown, a unit test of the pulse)
 
-    def _record_link_probe(self, ok: bool, error: str = '', now: Optional[float] = None) -> None:
+    def _record_link_probe(self, ok: bool, error: str = '', now: Optional[float] = None,
+                           ib: Any = None) -> None:
         """Keep the answer, and say so ONCE when IB stops answering and once
-        when it answers again."""
+        when it answers again.
+
+        ``ib`` is the connection the request was made on (None: the current
+        one). The count belongs to that connection: a result from an IB object
+        that has since been replaced, or one that arrives when the socket
+        reports disconnected, is neither counted nor logged, and the first
+        result on a new connection starts from nothing. Carried over, seven
+        failures counted during an outage let ONE unanswered request close the
+        fresh socket, where the rule is four in a row."""
+        current = self.client.ib
+        ib = current if ib is None else ib
+        if ib is not current or ib.isConnected() is not True:
+            return
         now = time.monotonic() if now is None else now
-        previous: _LinkState = getattr(self, '_link_state', None) or _LinkState(None, now, 0, '')
+        kept: Optional[_LinkState] = getattr(self, '_link_state', None)
+        previous: _LinkState = kept if kept is not None and kept.ib is ib else _LinkState(None, now, 0, '', ib)
         if ok:
             if previous.failures >= self.LINK_SILENT_PROBES_BEFORE_ERROR:
                 logging.warning('IB is answering again after %.0fs of silence', now - previous.since)
-            self._link_state = _LinkState(True, now, 0, '')
+            self._link_state = _LinkState(True, now, 0, '', ib)
             return
         failures = previous.failures + 1
         since = previous.since if previous.failures else now
-        self._link_state = _LinkState(False, since, failures, error)
+        self._link_state = _LinkState(False, since, failures, error, ib)
         reconnect_after = getattr(self, '_link_reconnect_after', self.LINK_SILENT_PROBES_BEFORE_RECONNECT)
         if failures == self.LINK_SILENT_PROBES_BEFORE_ERROR:
             logging.error(
