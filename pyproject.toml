@@ -422,6 +422,12 @@ only_mutate = [
     # row of `close-all-positions` take their side and their clamp from it; a
     # wrong side here is a close that adds to the position.
     "trader/trading/close_order.py",
+    # D05 (decision 1, BUG-62): may the operator retire a reservation the
+    # broker has not confirmed ended? A wrong "accepted" releases the shares
+    # of an order that is still working (two exits for one position); a wrong
+    # "refused" is BUG-62 again - every exit of the instrument deferred behind
+    # a journal row with no release.
+    "trader/trading/reservation_release.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -1048,4 +1054,11 @@ pytest_add_cli_args_test_selection = [
     # close_order as properties (the differential against the inline
     # arithmetic it replaced among them) and the positions-read guard.
     "tests/invariants/test_close_order.py",
+    # D05: reservation_release.operator_settlement_refusal over its whole
+    # domain (the differential with the rule as it stood, the one accepting
+    # family, the refusals' words) and the refusing table through the real
+    # Trader. NOT the differential of exits
+    # (tests/test_exits_behind_a_journal_only_row.py): its subject is what
+    # reaches the broker, through trading_runtime.py, outside only_mutate.
+    "tests/test_journal_only_rows.py",
 ]

@@ -471,6 +471,14 @@ TARGETS = [
     # under, from the executor's own mode and what the trader states. Takes a
     # mapping of text and booleans; capped like the other text-taking targets.
     ("trader.trading.signal_decision.opening_rules", 10),
+    # D05 (decision 1, BUG-62): may the operator retire a reservation the
+    # broker has not confirmed ended? Booleans and two small counts: the search
+    # covers the domain. Its postconditions are the release's safety - accepted
+    # implies a complete view; no live observation unless the broker's own
+    # final word already settles; beside a journal-only row, this trader's
+    # client id AND a successful open-order read; no session Trade or working
+    # order - and "with no journal-only row, the rule as it stood".
+    "trader.trading.reservation_release.operator_settlement_refusal",
 ]
 
 
