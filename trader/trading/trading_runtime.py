@@ -4192,6 +4192,16 @@ class Trader():
         the journal was down gets written once the journal answers. Until
         then such a claim is listed (with ``include_settled``) as settled,
         with a note saying the record is in memory.
+
+        The rows are listed oldest first: by the time the order number was
+        reserved (``reserved_at``), then request id, client id and order
+        number; a row that carries no such time (it is older than the column)
+        comes before every row that does, by the same ids. They are put in
+        order HERE, after everything has been computed on the rows as loaded:
+        the journal's query states no order (its rows come back by request
+        id, a random string) and is left alone, because the capacity read
+        every reduction is judged on goes through it, and the rows held in
+        memory during a journal outage are merged in after it anyway.
         """
         account = account or self.ib_account
         rows, _journal, _emergency = await self._load_reservations(account, include_settled)
@@ -4244,7 +4254,18 @@ class Trader():
                 settled=bool(reservation.get('settled')),
                 observation=self._observation_summary(verdict['observation']),
                 blocking=blocking, reserved_quantity=reserved, note=note))
-        return result
+
+        def by_number(value: Any) -> tuple:
+            return (0, value, '') if isinstance(value, int) else (1, 0, str(value))
+
+        def oldest_first(index: int) -> tuple:
+            row = rows[index]
+            at = row.get('reserved_at')
+            dated = isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at)
+            return (dated, at if dated else 0.0, str(row['intent_id']),
+                    by_number(row['client_id']), by_number(row['order_id']))
+
+        return [result[index] for index in sorted(range(len(rows)), key=oldest_first)]
 
     async def settle_order_reservation(self, intent_id: str, client_id: int, order_id: int,
                                        reason: str) -> dict:
