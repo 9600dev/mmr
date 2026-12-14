@@ -145,6 +145,28 @@ async def test_a_trim_whose_receipt_did_not_arrive_stays_unknown_with_its_order(
 
 
 @pytest.mark.asyncio
+async def test_a_placement_that_answered_with_no_receipt_is_a_failure_in_the_standing_words(tmp_path):
+    """The chokepoint answers with a trade or raises. Should it ever answer
+    with nothing, the resize does not call that SUBMITTED and does not say
+    'not sent' either: it is not known what became of the trim."""
+    import reactivex as rx
+
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        async def no_receipt(approved):
+            return rx.of(None)
+
+        stack.trader.executioner.subscribe_place_order_direct = no_receipt
+        trim = await stack.api.resize_position(audit(), 50, client_intent_id='trim')
+
+        assert not trim.is_success()
+        assert trim.error == 'UNKNOWN: resize submission requires reconciliation: no receipt was returned'
+        assert stack.journal('trim')['status'] == 'RETRYABLE' and stack.broker.sent == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('case', list(NOT_SENT))
 async def test_a_trim_that_sent_nothing_says_so_and_not_that_it_needs_reconciling(tmp_path, case):
     """The words the brief asks for: '<SYMBOL>: trim not sent: ...' on the

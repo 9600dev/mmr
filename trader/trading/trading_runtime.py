@@ -5947,7 +5947,9 @@ class Trader():
         observable = await self.executioner.subscribe_place_order_direct(
             mint_approved_order(contract, order, is_exit=True,
                                 exit_reason=ExitReason.POSITION_CLASSIFIED))
-        trade, failure = None, ''
+        # (The words for a placement that returned without a receipt, which
+        # the chokepoint never does: it answers with a trade or raises.)
+        trade, failure = None, 'UNKNOWN: resize submission requires reconciliation: no receipt was returned'
         try:
             trade = await asyncio.wait_for(observable.pipe(ops.take(1)), timeout=8.0)
         except Exception as ex:
