@@ -297,6 +297,28 @@ async def _turns(count: int) -> None:
         await asyncio.sleep(0)
 
 
+def _restart_timers(stage) -> list:
+    """Every timer handle the service's loop hands out for a restart, as it is handed out.
+    Call before the service starts: the loop is the one ``main`` asks asyncio for."""
+    handles, new_event_loop = [], asyncio.new_event_loop          # the stage's
+
+    def recording_loop():
+        loop = new_event_loop()
+        call_later = loop.call_later
+
+        def recording(delay, callback, *args, **kwargs):
+            handle = call_later(delay, callback, *args, **kwargs)
+            if getattr(callback, '__name__', '') == '_start_runtime':
+                handles.append(handle)
+            return handle
+
+        loop.call_later = recording                                # type: ignore[method-assign]
+        return loop
+
+    stage.monkeypatch.setattr(asyncio, 'new_event_loop', recording_loop)
+    return handles
+
+
 class TestStrategyServiceRunsOneGeneration:
     def test_a_generation_is_resolved_connected_off_the_loop_and_then_run(self, stage):
         generations = Generations(stage, 'park')
@@ -452,20 +474,28 @@ class TestStrategyServiceDoesNotRestartWhatDidNotCrash:
 class TestAStopThatComesBetweenAnAnswerAndItsRestart:
     """Between a crash and the restart the service waits: five seconds per crash. The restart is
     a TIMER of the loop, not a task. A stop cancels the tasks that are pending and keeps the loop
-    running until they have finished (up to thirty seconds); it does not cancel the timer, and
-    ``_start_runtime`` does not look at whether the service is stopping.
+    running until they have finished (up to thirty seconds). Until BUG-142 was fixed it did not
+    cancel the timer, and ``_start_runtime`` did not look at whether the service was stopping:
+    a restart that came due during the stop built a generation that the stop never reached - its
+    run() was not cancelled, so nothing of its own shutdown happened before the process was gone.
+    Now the stop withdraws the restart it finds waiting, ``_start_runtime`` builds nothing once
+    a stop was requested, and the log says that the restart it had announced was dropped.
 
     Here the stop is sent a chosen number of TURNS of the loop after a crash was answered with a
     restart, each time ahead of whatever else that turn holds (the timer fires at once, as
-    everywhere in this file). One turn after the answer the restart has not come due: it does
+    everywhere in this file). One turn after the answer the restart has not come due: it would
     while the service is stopping. In production that needs the loop to be kept running for what
-    is left of the restart's wait - a task that takes that long over its cancellation; no such
-    task of strategy_service is known. Found 2026-12-11 while making the delegation test below
-    wait for an event: the same gap decided, by the timing of a 5 ms poll, whether its
-    replacement generation was built.
+    is left of the restart's wait - a task that takes that long over its cancellation (the last
+    test of the class has one); no such task of strategy_service is known. Found 2026-12-11 while
+    making the delegation test below wait for an event: the same gap decided, by the timing of a
+    5 ms poll, whether its replacement generation was built.
     """
 
-    def _stop_so_many_turns_after_a_crash_was_answered_with_a_restart(self, stage, turns: int):
+    DROPPED = 'strategy_runtime restart dropped: the service is stopping'
+
+    def _stop_so_many_turns_after_a_crash_was_answered_with_a_restart(self, stage, turns: int, and_then=None):
+        """``and_then(restart)``, when given, is called in the turn of the stop, directly after
+        it, with the callback the service armed its restart with."""
         generations = Generations(stage, 'crash', 'park')
         fire_at_once, seen = stage.on_timer, {}
 
@@ -477,7 +507,13 @@ class TestAStopThatComesBetweenAnAnswerAndItsRestart:
             if getattr(callback, '__name__', '') == '_start_runtime' and not seen:
                 # The service is asking its loop for the restart: this is the turn of the answer.
                 seen['built in the turn of the answer'] = len(generations.built)
-                in_turns(turns, lambda: stage.deliver(signal.SIGTERM))
+
+                def stop():
+                    stage.deliver(signal.SIGTERM)
+                    if and_then is not None:
+                        and_then(callback)
+
+                in_turns(turns, stop)
             return fire_at_once(delay, callback)
 
         stage.on_timer = timer
@@ -504,23 +540,81 @@ class TestAStopThatComesBetweenAnAnswerAndItsRestart:
             stage, A_RESTART_IS_BUILT_WITHIN_TURNS - 1)
         assert len(generations.built) == 1 and generations.of(2) == []
 
-    def test_today_a_restart_that_comes_due_during_the_stop_builds_a_generation_nothing_stops(self, stage):
-        """Pinned by name, not endorsed. One turn after the answer the restart has not come due
-        and the generation that crashed is the only one there has been. The stop cancels what is
-        pending; then the timer fires, a second generation is built in a service that is
-        stopping, and the stop never reaches it: its run() is not cancelled, so nothing of its
-        own shutdown happens before the process is gone."""
-        generations = self._stop_so_many_turns_after_a_crash_was_answered_with_a_restart(stage, 1)
-        assert len(generations.built) == 2
-        assert generations.of(2)[0] == 'built' and 'cancelled' not in generations.of(2)
+    def test_a_restart_that_is_waiting_when_the_stop_arrives_is_withdrawn_and_the_log_says_so(self, stage, caplog):
+        """BUG-142 (this test was the 'today' pin of the defect: two generations built, the
+        second never cancelled). One turn after the answer the restart has not come due and the
+        generation that crashed is the only one there has been. The stop withdraws the timer -
+        it never fires - and the log, which had said 'restarting strategy_runtime in 5s', says
+        once that the restart was dropped."""
+        timers = _restart_timers(stage)
+        with caplog.at_level(logging.INFO):
+            generations = self._stop_so_many_turns_after_a_crash_was_answered_with_a_restart(stage, 1)
+        (timer,) = timers
+        assert timer.cancelled()
+        assert len(generations.built) == 1 and generations.of(2) == []
+        said = [record.getMessage() for record in caplog.records if 'restart' in record.getMessage()]
+        assert said == ['restarting strategy_runtime in 5s', self.DROPPED]
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'NEW-WP-21-1: a restart that is waiting when the stop arrives is neither cancelled by the stop nor '
-        'refused by _start_runtime: it comes due while the service is stopping, and a new runtime generation '
-        'is built that the stop never reaches'))
     def test_once_a_stop_was_requested_no_new_generation_is_built(self, stage):
         generations = self._stop_so_many_turns_after_a_crash_was_answered_with_a_restart(stage, 1)
         assert len(generations.built) == 1, generations.events
+
+    def test_a_restart_that_is_run_after_the_stop_all_the_same_builds_nothing(self, stage, caplog):
+        """The second half of the rule, held without the first: ``_start_runtime`` itself looks
+        at whether the service is stopping. Here it is called directly, in the turn of the stop
+        and after it - as a restart would be whose timer the stop could not withdraw. Built
+        there, a generation's task is in no list the stop cancelled."""
+        with caplog.at_level(logging.INFO):
+            generations = self._stop_so_many_turns_after_a_crash_was_answered_with_a_restart(
+                stage, 1, and_then=lambda restart: restart())
+        assert len(generations.built) == 1 and generations.of(2) == [], generations.events
+        assert [record.getMessage() for record in caplog.records].count(self.DROPPED) == 2   # the stop, then the call
+
+    def test_a_stop_after_the_restart_came_due_drops_nothing(self, stage, caplog):
+        """Only a restart that is still WAITING is dropped. Three turns after the answer it has
+        come due and the replacement is built, as before; its timer was not withdrawn, and
+        nothing is said about a restart that was dropped."""
+        timers = _restart_timers(stage)
+        with caplog.at_level(logging.INFO):
+            generations = self._stop_so_many_turns_after_a_crash_was_answered_with_a_restart(
+                stage, A_RESTART_IS_BUILT_WITHIN_TURNS)
+        (timer,) = timers
+        assert not timer.cancelled()
+        assert len(generations.built) == 2 and generations.of(2)[0] == 'built'
+        assert self.DROPPED not in caplog.text
+
+    def test_a_restart_that_would_come_due_while_the_stop_waits_for_a_slow_task_is_not_built(self, stage, caplog):
+        """The shape the defect needs in production, with a clock: the restart's wait is real
+        (0.3 s here for the service's 5 s), the stop arrives in the turn after it was armed, and
+        a task that takes twice that long over its cancellation keeps the loop running past the
+        moment the restart was due."""
+        generations, seen = Generations(stage, 'crash', 'park'), {}
+
+        def timer(delay, callback):
+            if getattr(callback, '__name__', '') == '_start_runtime':
+                generations.delays.append(delay)
+                seen['armed'] = stage.loop.time()
+                stage.loop.call_soon(stage.deliver, signal.SIGTERM)
+                return 0.3
+            return delay
+
+        stage.on_timer = timer
+
+        async def slow_to_stop():
+            try:
+                await stage.wait_until(lambda: False)        # bounded: only a wrong outcome waits it out
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.6)
+                seen['stopped'] = stage.loop.time()
+                raise
+
+        with caplog.at_level(logging.INFO):
+            ended = _strategy_service(stage, slow_to_stop)
+        assert generations.delays == [5]
+        assert seen['stopped'] - seen['armed'] > 0.3, 'the loop was not kept running past the restart'
+        assert len(generations.built) == 1 and generations.of(2) == [], generations.events
+        assert [record.getMessage() for record in caplog.records].count(self.DROPPED) == 1
+        assert ended.code == 0 and stage.loop.is_running() is False
 
 
 # --------------------------------------------------------------------------------------------

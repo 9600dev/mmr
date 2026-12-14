@@ -1,9 +1,10 @@
-from asyncio import AbstractEventLoop
+from asyncio import AbstractEventLoop, TimerHandle
 from trader.common.logging_helper import LogLevels, prune_old_logs, set_all_log_level, setup_logging
 from trader.common.loop_health import configure_event_loop
 from trader.container import Container, default_config_path
 from trader.strategy.strategy_runtime import StrategyRuntime
 from trader.trading.supervision_policy import EXIT, restart_decision, WAIT
+from typing import Optional
 
 import asyncio
 import click
@@ -35,13 +36,24 @@ def main(simulation: bool,
     prune_old_logs(logger=logging)
 
     is_stopping = False
+    # The restart that is waiting for its delay, if there is one: armed by
+    # on_runtime_done after a crash, cleared when it comes due.
+    restart_timer: Optional[TimerHandle] = None
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
     def stop_loop(loop: AbstractEventLoop):
-        nonlocal is_stopping
+        nonlocal is_stopping, restart_timer
         if loop.is_running() and not is_stopping:
             is_stopping = True
+            if restart_timer is not None:
+                # A restart waiting for its delay is a TIMER of the loop, not a
+                # task: the cancellations below do not reach it, and the loop
+                # is kept running for up to 30 s. Left armed it came due during
+                # the stop and built a runtime generation that nothing stopped.
+                restart_timer.cancel()
+                restart_timer = None
+                logging.info('strategy_runtime restart dropped: the service is stopping')
             pending_tasks = [
                 task for task in asyncio.all_tasks(loop) if not task.done()
             ]
@@ -73,7 +85,7 @@ def main(simulation: bool,
         restart_count = 0
 
         def on_runtime_done(task: asyncio.Task):
-            nonlocal restart_count, is_stopping
+            nonlocal restart_count, is_stopping, restart_timer
             # What follows this ending is decided by the pure, contracted
             # supervision_policy.restart_decision. The task's exception is
             # asked for only where it was before: not while stopping (it is
@@ -102,9 +114,19 @@ def main(simulation: bool,
 
             delay = decision.delay
             logging.info('restarting strategy_runtime in {}s'.format(delay))
-            loop.call_later(delay, _start_runtime)
+            restart_timer = loop.call_later(delay, _start_runtime)
 
         def _start_runtime():
+            nonlocal restart_timer
+            restart_timer = None
+            if is_stopping:
+                # Once a stop was asked for nothing is built
+                # (supervision_policy.restart_decision's rule, held here for
+                # the restart it had already granted): a generation created
+                # now is in no list the stop cancelled, so its own shutdown
+                # would never run before the process is gone.
+                logging.info('strategy_runtime restart dropped: the service is stopping')
+                return
             async def run_generation():
                 # A stopped executor/thread pool/socket set is not reusable.
                 # Each supervised restart owns a fresh runtime generation.
