@@ -2323,6 +2323,14 @@ class AutoExecutor:
                 # close's action is SELL and never reaches this block.
                 if not authority or self.kill_switch or not self._opening_still_permitted():
                     self.intents.update(intent, status='REJECTED', error='opening authority revoked before approval')
+                    # Said and recorded like every other refused opening
+                    # (BUG-328): until now this one left no log line and no
+                    # row in the decisions `mmr strategies signals` shows.
+                    self._say_opening_stopped_before_approval(
+                        intent, proposal_id,
+                        'its deployment authority was withdrawn' if not authority
+                        else f'the kill switch ({self.KILL_SWITCH_ENV}) was set' if self.kill_switch
+                        else f'the live arm ({self.LIVE_ARM_ENV}) was removed')
                     return
             approve_started = True
             if payload.get('resume_approval'):
@@ -2441,6 +2449,23 @@ class AutoExecutor:
                             proposal_id, intent['strategy'], intent['conid'], line)
         self._last_exec[(intent['strategy'], intent['conid'])] = time.time()
         self._reconcile_intent(intent)
+
+    def _say_opening_stopped_before_approval(self, intent: dict, proposal_id, why: str) -> None:
+        """One WARNING and one decision row for an opening stopped between its
+        proposal and its approval (BUG-328). The intent is already filed
+        REJECTED; this reports it and changes nothing about that filing, so a
+        decision log that cannot be written is said and not raised."""
+        logging.warning('auto-executor: %s conId %s BUY - opening stopped before approval: %s; '
+                        'proposal #%s was not approved and nothing was sent',
+                        intent['strategy'], intent['conid'], why, proposal_id)
+        try:
+            self.state.log_decision(intent['strategy'], intent['conid'],
+                                    dt.datetime.fromisoformat(intent['payload']['bar_ts']), 'BUY', 'refused',
+                                    f'opening stopped before approval: {why}')
+        except Exception:
+            logging.exception('auto-executor: the decision row of the opening stopped before approval '
+                              '(%s conId %s, intent %s) could not be written',
+                              intent['strategy'], intent['conid'], intent['intent_id'])
 
     def _unconfirmed_close_without_stop(self, intent: dict) -> str:
         """What the line of a CLOSE filed UNKNOWN adds when the holding's stop
