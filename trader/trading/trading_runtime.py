@@ -5179,6 +5179,17 @@ class Trader():
             # read off the snapshot just awaited. No reference, or a position
             # that was not read at classification: nothing is judged. Nothing
             # has been reserved or sent at this point.
+            #
+            # Among the orders refused here is one that is in truth a CLOSE
+            # (BUG-248): shares the broker has not reported yet read 0, so
+            # the sale of them is "opening", and a stop that is sound against
+            # the bid and the ask is refused when a stale last trade lies
+            # beyond it (100 just bought, 13.4 / 13.6, last 15: SELL 100 at
+            # market with a stop at 14). That order was a sell and a RESTING
+            # stop, not a close with a child that reverses it at once. The
+            # server cannot tell it from the opening of a short; the "current
+            # price" its reply names is the last trade; the way out is the
+            # same order without the stop leg, or `mmr close`.
             if (reference is not None and spec.order_type == 'MARKET'
                     and spec.exit_type != 'NONE' and opening_is_a_read):
                 leg_errors = spec.validate(action=action, reference_price=reference)

@@ -249,6 +249,24 @@ def market_entry_reference(
     can refuse a sound stop; the caller re-proposes or uses a LIMIT entry),
     and it is not the price the order pays (a BUY's take-profit between the
     last trade and the ask is accepted).
+
+    What the first of the two costs at the server, where the order may in
+    truth be a CLOSE (BUG-248). The broker reports an execution before the
+    position it creates; until it does, shares just bought read 0 and a
+    SELL of them is classified as opening, so its legs are judged. With a
+    stale last trade, a stop that is sound against the bid and the ask can
+    then be on the wrong side of the reference: 100 just bought, quoted
+    13.4 / 13.6, last trade 15 - SELL 100 at market with a stop at 14 is
+    answered "stop_loss_price 14 is at or below the current price 15 for a
+    SELL" and nothing is sent, where until 2026-12 the sell and a resting
+    buy stop at 14 were placed. (The "current price" of that reply is the
+    last trade.) That order is NOT "a close plus a child that reverses it at
+    once", which is what the change that brought the server's check said of
+    every order it newly refuses: the stop would have rested above the
+    market. The server cannot know it is a close, and the rule is left as
+    it is - it is the one propose applies. The way out is the same order
+    without its stop leg, or ``mmr close``; once the position is reported
+    the order is an exit and is never judged.
     """
     traded = _price(last)
     if traded is not None:
