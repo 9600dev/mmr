@@ -227,3 +227,131 @@ class TestAReadWithRowsMissingStillReportsAPriceThatTraded:
         result = fill_outcome(read, [1], 5.0, action='BUY')
         assert result['filled_quantity'] == 5.0
         assert result['avg_fill_price'] in (None, 11.0), result['avg_fill_price']
+
+
+# What every fill row of an order holds when the broker gave no price for it at
+# all: the values of the all-unpriced property above. (A positive number that
+# is not a price - infinity, the unset sentinel, a price marked unproven - is
+# BUG-45 and stays with the marked property.)
+_UNPRICED = st.sampled_from([0.0, -1.0, -0.0, float('nan'), None])
+
+
+def _priced_and_unpriced_orders():
+    """The orders of one side of a proposal: each wholly priced or wholly
+    unpriced, at least one of each, in any order."""
+    priced = st.lists(_order_fills(), min_size=1, max_size=2)
+    unpriced = st.lists(_order_fills(_UNPRICED), min_size=1, max_size=2)
+    return st.tuples(priced, unpriced).flatmap(lambda both: st.permutations(both[0] + both[1]))
+
+
+def _has_prices(fills):
+    return _proven(fills[0][1])
+
+
+def _journal(entries, legs, action, unproven_marked):
+    """The rows of a proposal's entry orders (ids from 1) and of its exit legs
+    (the ids after them, the other side). `unproven_marked`: every row without
+    a price also carries the order tracker's own mark, price_evaluable False."""
+    other = 'SELL' if action == 'BUY' else 'BUY'
+    events = _events(entries, action=action) + _events(legs, action=other, first_id=len(entries) + 1)
+    if unproven_marked:
+        for event in events:
+            if not _proven(event.price):
+                event.metadata['price_evaluable'] = False
+    return events
+
+
+class TestAnOrderWithNoPriceAtAllDoesNotMoveTheAverage:
+    """A proposal is often more than one order on a side: a position-crossing
+    order is placed as a reduction and an opening remainder, a bracket has a
+    take-profit and a stop. One of them can be known to have filled with no
+    price at all (a completedOrder replay proves the shares and nothing else)
+    while another has every price. The shares of the first are fills of the
+    proposal. Its missing price is not a price of zero: spread over, it drags
+    the average below every fill - the harm this file names - and nothing
+    else in the file put such an order beside a priced one and passed."""
+
+    @_SETTINGS
+    @given(entries=_priced_and_unpriced_orders(), legs=_priced_and_unpriced_orders(),
+           action=st.sampled_from(['BUY', 'SELL']), unproven_marked=st.booleans())
+    def test_the_average_of_each_side_lies_between_the_prices_of_its_orders_that_have_one(
+            self, entries, legs, action, unproven_marked):
+        """For the entry side and for the exit legs, each holding at least one
+        order with prices and one without: every share is reported, and the
+        side's average is None or lies between the lowest and the highest
+        price of ITS priced orders."""
+        events = _journal(entries, legs, action, unproven_marked)
+        result = fill_outcome(events, range(1, len(entries) + len(legs) + 1), action=action)
+        for orders, shares, figure in ((entries, 'filled_quantity', 'avg_fill_price'),
+                                       (legs, 'exit_filled_quantity', 'exit_avg_fill_price')):
+            prices = [price for fills in orders if _has_prices(fills) for _q, price in fills]
+            assert result[shares] == sum(quantity for fills in orders for quantity, _p in fills)
+            assert result[figure] is None or _between(result[figure], prices), (figure, result[figure])
+
+    @_SETTINGS
+    @given(entries=_priced_and_unpriced_orders(), legs=_priced_and_unpriced_orders(),
+           action=st.sampled_from(['BUY', 'SELL']), unproven_marked=st.booleans())
+    def test_taking_the_orders_with_no_price_out_of_the_journal_changes_neither_average(
+            self, entries, legs, action, unproven_marked):
+        """Between the prices is not yet the average. An order with no price
+        valued at what the order before it traded at, or at any other price
+        of the proposal, leaves the figure between the fills and makes it a
+        price nobody proved. So: each side's average is None, or it is the
+        average the same journal reports once the orders with no price are
+        taken out of it - on either side, wherever they stood among the
+        others."""
+        ids = range(1, len(entries) + len(legs) + 1)
+        events = _journal(entries, legs, action, unproven_marked)
+        unpriced = {order for order, fills in zip(ids, entries + legs) if not _has_prices(fills)}
+        result = fill_outcome(events, ids, action=action)
+        without = fill_outcome([event for event in events if event.order_id not in unpriced],
+                               [order for order in ids if order not in unpriced], action=action)
+        for figure in ('avg_fill_price', 'exit_avg_fill_price'):
+            assert without[figure] is not None
+            assert result[figure] is None or result[figure] == pytest.approx(without[figure], rel=1e-12), (
+                figure, result[figure], without[figure])
+
+    @pytest.mark.parametrize('no_price, unproven_marked', [
+        (0.0, True),                    # what the order tracker writes: zero, marked unproven
+        (0.0, False), (-1.0, False), (float('nan'), False), (None, False),
+    ], ids=repr)
+    def test_ten_shares_with_no_price_and_ten_at_twelve_in_two_orders_are_not_twenty_at_six(
+            self, no_price, unproven_marked):
+        """Pinned. A proposal placed as two orders on its side: one proven to
+        have filled 10 shares with no price, the other filled 10 @ 12.00. The
+        proposal filled 20. What the second cost divided by all twenty is
+        6.00, a price below every fill; the only shares with a price traded
+        at 12.00."""
+        events = _journal([[(10.0, no_price)], [(10.0, 12.0)]], [], 'BUY', unproven_marked)
+        result = fill_outcome(events, [1, 2], 20.0, action='BUY')
+        assert result['filled_quantity'] == 20.0
+        assert result['avg_fill_price'] in (None, 12.0), result['avg_fill_price']
+        # ... whichever of the two orders was placed first.
+        events = _journal([[(10.0, 12.0)], [(10.0, no_price)]], [], 'BUY', unproven_marked)
+        result = fill_outcome(events, [1, 2], 20.0, action='BUY')
+        assert result['filled_quantity'] == 20.0
+        assert result['avg_fill_price'] in (None, 12.0), result['avg_fill_price']
+
+    def test_an_exit_leg_with_no_price_and_one_at_fourteen_are_not_ten_at_seven(self):
+        """Pinned. A bracket: the entry bought 12 @ 9.50; one leg is proven to
+        have sold 5 with no price, the other sold 5 @ 14.00. The legs sold 10,
+        and 7.00 is a price neither of them traded at. The entry's own average
+        is the 9.50 every share of it cost: the leg with no price is not the
+        entry's either."""
+        events = _journal([[(12.0, 9.5)]], [[(5.0, 0.0)], [(5.0, 14.0)]], 'BUY', True)
+        result = fill_outcome(events, [1, 2, 3], 12.0, action='BUY')
+        assert (result['filled_quantity'], result['exit_filled_quantity']) == (12.0, 10.0)
+        assert result['exit_avg_fill_price'] in (None, 14.0), result['exit_avg_fill_price']
+        assert result['avg_fill_price'] == 9.5
+
+    def test_thirty_shares_with_no_price_between_eight_at_twelve_and_four_at_eighteen(self):
+        """Pinned. Three orders on the proposal's side: 8 @ 12.00, then 30
+        with no price, then 4 @ 18.00. The twelve shares that have a price
+        cost 168.00: 14.00 a share. Spread over all 42 that is 4.00, below
+        every fill. With the 30 valued at the order before them it is 12.57,
+        at the order after them 16.86: both between the fills, and neither is
+        a price anything is known to have traded at."""
+        events = _journal([[(8.0, 12.0)], [(30.0, None)], [(4.0, 18.0)]], [], 'SELL', False)
+        result = fill_outcome(events, [1, 2, 3], 42.0, action='SELL')
+        assert result['filled_quantity'] == 42.0
+        assert result['avg_fill_price'] in (None, 14.0), result['avg_fill_price']
