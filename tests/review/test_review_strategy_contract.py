@@ -23,6 +23,7 @@ from trader.data.gauntlet_store import GauntletRecord, GauntletStore
 from trader.data.backtest_store import compute_strategy_hash
 from trader.objects import Action, BarSize
 from ib_async import Ticker, Contract
+from trading_identity_support import paper_identity
 
 
 TS = pd.Timestamp('2026-07-06 10:39:00')
@@ -71,6 +72,8 @@ class LifecycleSDK:
 
     def resolve(self, symbol, **kwargs):
         return [self.secdef] if symbol in (1111, 'WDS') else []
+
+    trading_identity = staticmethod(paper_identity)     # the trader this stands in for states paper (decision 14a)
 
     def propose(self, **kwargs):
         pid = self.next_id

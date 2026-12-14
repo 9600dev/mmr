@@ -20,7 +20,7 @@ from trader.messaging.clientserver import (
 )
 from trader.objects import Action, BarSize, WhatToShow
 from trader.data.event_store import EventStore, EventType, TradingEvent
-from trader.strategy.auto_executor import AutoExecutor
+from trader.strategy.auto_executor import AutoExecutor, read_trader_identity
 from trader.strategy.parameters import session_bar_ts
 from trader.strategy.signal_handoff import build_signal_work
 from trader.trading.strategy import Signal, Strategy, StrategyConfig, StrategyContext, StrategyState
@@ -696,12 +696,20 @@ class StrategyRuntime():
         runtime's own ``_opening_authorized``: a queued BUY is executed only
         under the deployment generation that is current when the executor
         reaches it.
+
+        ``trader_identity`` is the production reader, named here so that what
+        this service builds is seen to ask the trader: paper rules apply to
+        an open only when trader_service states mode paper on a paper account
+        as well (owner decision 14a). It is read on the executor's worker
+        thread through the executor's own SDK, never through this runtime's
+        RPC client.
         """
         return AutoExecutor(
             duckdb_path=self.duckdb_path,
             paper_trading=(self.trading_mode == 'paper'),
             event_store=self.event_store,
             authority_check=self._opening_authorized,
+            trader_identity=read_trader_identity,
         )
 
     @log_method

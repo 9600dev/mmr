@@ -30,7 +30,7 @@ the strategy runtime's event loop.
 """
 
 import math
-from typing import Optional, Tuple
+from typing import Mapping, Optional, Tuple
 
 import deal
 
@@ -204,3 +204,93 @@ def decide(
         return ('close', 'SELL while holding', held_qty)
 
     return ('skip', f'unsupported action {action_label}', None)
+
+
+# ---------------------------------------------------------------------------
+# Which rules an OPEN is decided under (owner decision 14a, BUG-86)
+# ---------------------------------------------------------------------------
+# The executor is built from its own process's mode. The orders it proposes
+# are placed by trader_service - another process, started at another instant,
+# from an environment of its own. An executor that believed paper beside a
+# trader pinned to a live account opened real positions without the second
+# arm. So an open is decided under PAPER rules only when the executor's own
+# mode is paper AND the trader it is about to send to states mode `paper` on
+# a paper account; under LIVE rules (the arm is required, a `paper_only`
+# strategy does not open) for every other statement; and not at all when the
+# trader's statement cannot be read. Opens only: no close reads it.
+#
+# No precondition, on purpose: a contract must never change what a call does
+# (it runs on every call in production), so the function answers for an
+# argument of any type - an own mode that is not exactly True is not paper.
+
+_IDENTITY_FIELDS = ('account', 'paper_account', 'mode', 'boot_id')
+
+
+def identity_is_readable(identity: Optional[Mapping[str, object]]) -> bool:
+    """Is this the statement ``Trader.trading_identity`` makes?
+
+    A mapping of the four fields: ``account`` a non-empty text, ``paper_account``
+    exactly True or False and what the account's first letter says (the rule
+    the trader's pin enforces: a paper account starts with "D"), ``mode``
+    exactly ``'paper'`` or ``'live'``, ``boot_id`` a non-empty text. Anything
+    else - no answer, an older trader's error, a field missing, `Paper`, 1 for
+    True, a statement that contradicts itself - is not one.
+    """
+    if not isinstance(identity, Mapping):
+        return False
+    for field in _IDENTITY_FIELDS:
+        if field not in identity:
+            return False
+    account, paper_account = identity['account'], identity['paper_account']
+    mode, boot_id = identity['mode'], identity['boot_id']
+    if not isinstance(account, str) or account == '':
+        return False
+    if paper_account is not True and paper_account is not False:
+        return False
+    if paper_account is not account.startswith('D'):
+        return False
+    if not isinstance(mode, str) or mode not in ('paper', 'live'):
+        return False
+    if not isinstance(boot_id, str) or boot_id == '':
+        return False
+    return True
+
+
+@deal.ensure(lambda _: _.result[0] in ('paper', 'live', 'unreadable'))
+@deal.ensure(
+    lambda _: _.result[0] != 'paper' or (
+        'paper rules for an executor whose own mode is not paper' if _.own_mode_paper is not True
+        else 'paper rules on a statement that cannot be read' if not identity_is_readable(_.identity)
+        else 'paper rules beside a trader whose mode is not paper' if _.identity['mode'] != 'paper'
+        else 'paper rules beside a trader that does not state a paper account' if (
+            _.identity['paper_account'] is not True)
+        else 'paper rules on an account that is not a paper account' if not (
+            isinstance(_.identity['account'], str) and _.identity['account'].startswith('D'))
+        else True))
+@deal.ensure(
+    lambda _: (_.result[0] == 'unreadable') == (not identity_is_readable(_.identity)),
+    message='unreadable exactly when the statement is not one')
+@deal.safe
+def opening_rules(own_mode_paper: bool, identity: Optional[Mapping[str, object]]) -> Tuple[str, str]:
+    """('paper' | 'live' | 'unreadable', why) for one open.
+
+    ``own_mode_paper`` is the executor's own flag (its process's mode is the
+    word ``paper``); ``identity`` is what trader_service answered to
+    ``get_trading_identity``, or None when it did not answer.
+
+    'paper' needs all three: the executor's own mode, the trader's mode, and
+    the trader's account. 'unreadable' refuses the open. 'live' is every
+    other readable statement: the caller then requires the live arm and
+    skips a ``paper_only`` strategy.
+    """
+    if not identity_is_readable(identity):
+        return ('unreadable',
+                "the trader's account and mode could not be read (get_trading_identity) - "
+                'opens refused, closes unaffected')
+    assert identity is not None
+    mode, account = identity['mode'], identity['account']
+    if identity['paper_account'] is not True or mode != 'paper':
+        return ('live', f'the trader states mode {mode} on account {account}')
+    if own_mode_paper is not True:
+        return ('live', "the executor's own mode is not paper")
+    return ('paper', f'the trader states mode paper on paper account {account}')

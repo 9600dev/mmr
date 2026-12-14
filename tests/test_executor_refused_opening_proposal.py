@@ -52,6 +52,7 @@ from test_intent_support import CONID, OWNER, SnapshotSDK, TS, build_executor, m
 from trader.data.proposal_store import ProposalStore
 from trader.objects import Action
 from trader.trading.proposal import TradeProposal
+from trading_identity_support import paper_identity
 
 REFUSAL = 'opening authority revoked before approval'
 GENERATION = 'generation-1'
@@ -67,6 +68,8 @@ class StoreSDK(SnapshotSDK):
         super().__init__()
         self.store = None
         self.after_propose = []
+
+    trading_identity = staticmethod(paper_identity)     # the trader this stands in for states paper (decision 14a)
 
     def propose(self, **kwargs):
         number = self.store.add(TradeProposal(

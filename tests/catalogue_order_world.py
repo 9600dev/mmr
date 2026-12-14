@@ -63,6 +63,7 @@ from trader.data.data_access import PortfolioSummary
 from trader.data.proposal_store import ProposalStore
 from trader.data.universe import Universe, UniverseAccessor
 from trader.messaging.clientserver import pack, unpack
+from trading_identity_support import paper_identity
 
 # One unit of each currency in the account's (USD), as IB's account rows state it.
 FX_TO_BASE = {'AUD': 0.65, 'GBP': 1.25, 'EUR': 1.10}
@@ -265,6 +266,9 @@ class World:
         are in the service's database, where `propose` and `approve` of two processes meet."""
         sdk = sdk_over(self.service)[0]
         sdk._prop_store = ProposalStore(self.trader.duckdb_path)
+        # The trader behind this SDK states paper (decision 14a): an executor handed this SDK asks
+        # before each opening, and a trader that states nothing is one it does not open beside.
+        sdk.trading_identity = paper_identity
         return sdk
 
     def mmr(self, *argv) -> dict:

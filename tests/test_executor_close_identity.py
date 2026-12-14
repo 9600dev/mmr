@@ -30,6 +30,7 @@ from ib_async import Position, Stock
 
 from executor_model_broker import ALPHA, BRAVO, ExecutorHarness
 from review.test_review_strategy_contract import TS, make_work
+from trading_identity_support import paper_identity
 from trader.objects import Action
 from trader.strategy.auto_executor import AutoExecutor
 
@@ -176,6 +177,7 @@ def native(tmp_path, monkeypatch):
                     and (not currency or contract.currency == currency)]
 
         rpc = SimpleNamespace(
+            get_trading_identity=paper_identity,        # the trader states paper (decision 14a)
             place_expressive_order=lambda **kwargs: asyncio.run(api.place_expressive_order(**kwargs)),
             execution_snapshot=lambda **kwargs: asyncio.run(api.execution_snapshot(**kwargs)),
             get_snapshot=lambda contract, generic: server.client.ib.tickers()[0],

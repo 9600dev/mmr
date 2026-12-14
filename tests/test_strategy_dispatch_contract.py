@@ -12,6 +12,7 @@ from review.test_review_market_data_contract import _frame, _runtime, _ticker
 from review.test_review_strategy_contract import runtime_and_strategy
 from ib_async import Contract
 from types import SimpleNamespace
+from trading_identity_support import paper_identity
 
 
 def test_incremental_bars_match_batch_across_boundaries_and_volume_reset():
@@ -282,6 +283,7 @@ def test_native_open_recovers_session_and_interval_before_timer_exit(tmp_path, m
             execution_snapshot=lambda **kwargs: asyncio.run(server.execution_snapshot(**kwargs)),
             resolve=lambda symbol, **kwargs: [_stock()] if symbol in (conid, 'AUDIT') else [],
             propose=propose, approve=approve,
+            trading_identity=paper_identity,                 # the trader states paper (decision 14a)
             _proposal_store=lambda: SimpleNamespace(get=lambda _pid: None))
         path = str(tmp_path / 'native_entry.duckdb')
         executor = AutoExecutor(path, paper_trading=True, sdk_factory=lambda: sdk)

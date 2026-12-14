@@ -16,6 +16,7 @@ import pytest
 
 from review.test_review_strategy_contract import FakeResult
 from test_intent_support import build_executor, inline_worker
+from trading_identity_support import paper_identity
 
 OWNER, CONID, STOP = 'legacy_owner', 4391, 900
 ENTRY = dt.datetime(2026, 9, 1, 15, tzinfo=dt.timezone.utc)
@@ -40,6 +41,8 @@ class LegacyStopSDK:
 
     def resolve(self, symbol, **kwargs):
         return [self.secdef] if symbol in (CONID, 'LEG') else []
+
+    trading_identity = staticmethod(paper_identity)     # the trader this stands in for states paper (decision 14a)
 
     def propose(self, **kwargs):
         pid = self.next_id

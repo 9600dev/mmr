@@ -42,6 +42,7 @@ from trader.data.db_backup import RESTORE_MARKER
 from trader.data.event_store import EventStore
 from trader.strategy.auto_executor import AutoExecutor
 from trader.trading.order_lifecycle import OrderLifecycleTracker
+from trading_identity_support import paper_identity
 
 # ---------------------------------------------------------------------------
 # Instruments. Deliberately not a unit fixture: two venues, two currencies,
@@ -107,6 +108,8 @@ class AccountBroker(SnapshotSDK):
             return None
         from trader.data.proposal_store import ProposalStore
         return ProposalStore(str(self.proposal_path))
+
+    trading_identity = staticmethod(paper_identity)     # the trader this stands in for states paper (decision 14a)
 
     def propose(self, **kwargs):
         metadata = dict(kwargs.get('metadata') or {})
@@ -440,6 +443,7 @@ def native_stack(directory, monkeypatch, *, held, first_order_id: int = 1,
         return api.cancel_order(order_id)        # MMR.cancel returns the RPC result directly
 
     rpc = SimpleNamespace(
+        get_trading_identity=paper_identity,            # the trader states paper (decision 14a)
         place_expressive_order=place_expressive_order,
         place_standalone_order=place_standalone_order,
         cancel_order=cancel_order,

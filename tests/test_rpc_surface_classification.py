@@ -226,6 +226,7 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'check_order_margin': _row(READ, 'check_order_margin', 'routable_contract'),   # a what-if; never transmits
     'get_risk_limits': _row(READ, 'risk_gate.limits'),
     'get_ib_account': _row(READ, 'ib_account'),
+    'get_trading_identity': _row(READ, 'trading_identity'),                       # four attribute reads (D23)
     'debug_raw_account_values': _row(READ, 'client.ib.accountValues'),
     'reconcile_with_broker': _row(READ, 'reconcile_with_broker'),                 # report-only
     'get_fx_rates': _row(READ, 'fx_rates_to_base'),
@@ -286,7 +287,7 @@ def test_every_endpoint_is_classified(api_class):
 
 def test_the_surface_is_the_size_it_was_counted_at():
     assert {api.__name__: len(_walked(api)) for api in APIS} == {
-        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 56}
+        'DataServiceApi': 4, 'StrategyServiceApi': 10, 'TraderServiceApi': 57}      # 56 + get_trading_identity (D23)
 
 
 def test_exactly_two_endpoints_may_open_exposure():

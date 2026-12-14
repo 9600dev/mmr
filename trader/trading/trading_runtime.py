@@ -394,6 +394,24 @@ class Trader():
 
         self.disposables: List[DisposableBase] = []
 
+    def trading_identity(self) -> dict:
+        """The account and mode this trader places orders under, for a process
+        that is about to send it an opening (owner decision 14a, BUG-86).
+
+        ``account``: the account it is pinned to. ``paper_account``: whether
+        that is a paper account, by the rule ``_assert_account_pinned``
+        enforces (it starts with "D"). ``mode``: ``paper`` or ``live``, from
+        this trader's own flag. ``boot_id``: this process, so a reader can tell
+        a restarted trader from the one it asked before. No I/O.
+        """
+        account = self.ib_account if isinstance(self.ib_account, str) else ''
+        return {
+            'account': account,
+            'paper_account': account.startswith('D'),
+            'mode': 'paper' if self.paper_trading else 'live',
+            'boot_id': _BOOT_ID,
+        }
+
     def _assert_account_pinned(self, managed: list) -> str:
         """Verify the trader is pinned to exactly one configured account that
         IB actually manages, matching the trading mode. Returns the active

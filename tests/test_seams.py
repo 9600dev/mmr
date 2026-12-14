@@ -32,6 +32,7 @@ from trader.trading.strategy import Signal
 # wall clock, so the same code always produces the same result.
 from trader.strategy import auto_executor as auto_executor_module
 from test_intent_support import age_opening_fills
+from trading_identity_support import paper_identity
 
 TS = pd.Timestamp('2026-07-06 10:39:00')
 
@@ -125,6 +126,8 @@ class ExecutorSDK:
         ok = self.b.cancel(oid)
         return SimpleNamespace(is_success=lambda: ok,
                                error=None if ok else 'not found')
+
+    trading_identity = staticmethod(paper_identity)     # the trader this stands in for states paper (decision 14a)
 
     def propose(self, **kw):
         pid = self.next_pid

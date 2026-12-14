@@ -4089,6 +4089,20 @@ class MMR:
             return None
         return account_trading_mode(account)
 
+    def trading_identity(self, timeout: float = 2.0) -> Optional[dict]:
+        """What the trader_service this client talks to states about itself:
+        ``{account, paper_account, mode, boot_id}`` (``get_trading_identity``),
+        or None when it cannot be asked within ``timeout`` seconds - no reply,
+        or a service that predates the call. One request, nothing added: the
+        strategy executor reads it before each opening and decides nothing on
+        an answer it does not get.
+        """
+        try:
+            answer = consume(self._rpc.rpc(return_type=dict, timeout=timeout).get_trading_identity())
+        except Exception:
+            return None
+        return answer if isinstance(answer, dict) else None
+
     def link_status(self, timeout: float = 2.0) -> Optional[dict]:
         """What the trader_service says about its own link to IB, in one call.
 

@@ -76,7 +76,7 @@ from trader.objects import Action
 from trader.trading.emergency_quantity import OnDemand, emergency_inventory_as_reached, emergency_reduction_quantity
 from trader.trading.order_math import reducible_quantity
 from trader.trading.protective_stop import protective_stop_plan
-from trader.trading.signal_decision import decide
+from trader.trading.signal_decision import decide, opening_rules
 from trader.trading.order_reference import split_order_reference
 from trader.trading.submission_outcome import (
     DEFERRED, NEVER_APPROVED, NEVER_PROPOSED, ORDER_IDS_RECORDED, PROPOSAL_MISSING, REJECTED, RETRYABLE,
@@ -267,6 +267,27 @@ def decide_signal(
         action_label=f'{work.action}',
     )
     return Directive(kind, reason, quantity)
+
+
+def read_trader_identity(sdk) -> Optional[dict]:
+    """What trader_service states about itself, read through the executor's
+    own SDK (``MMR.trading_identity``: ``{account, paper_account, mode,
+    boot_id}``), or None.
+
+    None is "could not be read", and an open is refused on it: an SDK that
+    has no such call, a call that raises, a trader that does not answer. This
+    is the production reader and the default of ``AutoExecutor``'s
+    ``trader_identity`` - the default IS the check, it does not switch one
+    off. It is called on the executor's worker thread, for a BUY that would
+    open and for nothing else (owner decision 14a).
+    """
+    reader = getattr(sdk, 'trading_identity', None)
+    if not callable(reader):
+        return None
+    try:
+        return reader()
+    except Exception:
+        return None
 
 
 def accept_empty_broker_read(
@@ -1046,6 +1067,11 @@ class AutoExecutor:
     KILL_SWITCH_ENV = 'MMR_AUTO_EXECUTE_DISABLED'
     LIVE_ARM_ENV = 'MMR_AUTO_EXECUTE_LIVE'
 
+    # What the trader last stated, as _opening_rules saw it: None before the
+    # first read. Only what is SAID about a change depends on it - every open
+    # reads the trader again and is decided on that answer.
+    _trader_identity_seen: Optional[tuple] = None
+
     def __init__(
         self,
         duckdb_path: str,
@@ -1054,8 +1080,12 @@ class AutoExecutor:
         cooldown_seconds: float = 300.0,
         sdk_factory=None,
         authority_check=None,
+        trader_identity=read_trader_identity,
     ):
         self.paper_trading = paper_trading
+        # Handed this executor's SDK; answers what the trader states about its
+        # account and mode, or None. Read per OPEN (see _opening_rules).
+        self._trader_identity = trader_identity
         self.cooldown_seconds = cooldown_seconds
         self.event_store = event_store
         self._duckdb_path = duckdb_path
@@ -1138,6 +1168,61 @@ class AutoExecutor:
         if self._sdk is None:
             self._sdk = self._sdk_factory()
         return self._sdk
+
+    def _opening_rules(self) -> Tuple[str, str]:
+        """('paper' | 'live' | 'unreadable', why): the rules ONE open is
+        decided under, from what the trader states at this moment.
+
+        OPENS ONLY (owner decision 14a): called for a BUY the executor's own
+        decision would open, and once more just before its approval. No close,
+        time exit, stop or operator close comes through here. Nothing is
+        remembered between two opens - a trader restarted on another account
+        is asked again by the next one - except what was last SAID.
+        """
+        # An executor that was not built by __init__ (tests build some with
+        # __new__) has no reader of its own: it gets the production one.
+        reader = self.__dict__.get('_trader_identity', read_trader_identity)
+        # An SDK that cannot be BUILT raises here, as it always did a few
+        # lines later for an open (the worker reports the error and goes on).
+        sdk = self._get_sdk()
+        try:
+            identity = reader(sdk)
+        except Exception:
+            identity = None
+        own_paper = self.paper_trading is True
+        rules, why = opening_rules(own_paper, identity if isinstance(identity, dict) else None)
+        if rules == 'unreadable':
+            seen: tuple = ('unreadable',)
+        else:
+            assert isinstance(identity, dict)
+            seen = (identity['account'], identity['paper_account'], identity['mode'], identity['boot_id'])
+        previous = self._trader_identity_seen
+        if seen != previous:
+            self._trader_identity_seen = seen
+            stated = ('nothing that can be read' if rules == 'unreadable'
+                      else f'mode {seen[2]} on account {seen[0]} (boot {str(seen[3])[:8]})')
+            disagrees = own_paper and rules == 'live' and (seen[2] != 'paper' or seen[1] is not True)
+            if disagrees:
+                logging.error(
+                    "auto-executor: this executor's mode is paper and the trader states %s - "
+                    'opens are decided under LIVE rules (%s=1 is required, paper_only '
+                    'strategies do not open); closes unaffected', stated, self.LIVE_ARM_ENV)
+            elif previous is not None or rules == 'unreadable':
+                logging.warning(
+                    'auto-executor: the trader now states %s%s - %s; closes unaffected',
+                    stated, '' if previous is None else ' (it stated something else at the last open)',
+                    'opens are refused until it can be read' if rules == 'unreadable'
+                    else f'opens are decided under {rules} rules')
+        return rules, why
+
+    def _opening_still_permitted(self) -> bool:
+        """The pre-approval re-check of an opening's arm, on the rules read at
+        this moment: paper rules need nothing more, live rules need
+        ``MMR_AUTO_EXECUTE_LIVE=1``, and an identity that cannot be read
+        permits nothing. (It was ``paper_trading or live_armed`` on the
+        executor's own flag.)"""
+        rules, _why = self._opening_rules()
+        return rules == 'paper' or (rules == 'live' and self.live_armed)
 
     @property
     def kill_switch(self) -> bool:
@@ -2009,19 +2094,50 @@ class AutoExecutor:
         age = bar_age_seconds(work.bar_ts, self._now_utc())
         self._warn_if_stale_gate_inert(work, age)
 
+        already_executed_bar = self.state.executed_for_bar(
+            work.strategy_name, work.conid, work.bar_ts)
         directive = decide_signal(
             work,
             kill_switch=self.kill_switch,
             paper_trading=self.paper_trading,
             held_qty=held_qty,
-            already_executed_bar=self.state.executed_for_bar(
-                work.strategy_name, work.conid, work.bar_ts),
+            already_executed_bar=already_executed_bar,
             cooldown_active=cooldown_active,
             bar_age_seconds=age,
             stale_bar_multiple=self.stale_bar_multiple,
             live_armed=self.live_armed,
             held_lots=pos['lots'] if pos else 0,
         )
+
+        if directive.kind == 'open' and work.action == Action.BUY:
+            # OPENS ONLY (owner decision 14a). The decision above was made on
+            # this executor's own flag, as it always was; a BUY it would not
+            # open has cost no call. For one it would, the trader is asked
+            # which account and mode the order would be placed under: paper
+            # rules need the trader to state paper on a paper account as well.
+            # A SELL never comes through here.
+            rules, why = self._opening_rules()
+            if rules == 'unreadable':
+                logging.info('auto-executor: %s conId %s %s — refused: %s',
+                             work.strategy_name, work.conid, work.action, why)
+                self.state.log_decision(work.strategy_name, work.conid, work.bar_ts,
+                                        'BUY', 'refused', why)
+                return
+            if rules == 'live' and self.paper_trading:
+                # Decided again under live rules: the arm is required and a
+                # paper_only strategy does not open, in today's words.
+                directive = decide_signal(
+                    work,
+                    kill_switch=self.kill_switch,
+                    paper_trading=False,
+                    held_qty=held_qty,
+                    already_executed_bar=already_executed_bar,
+                    cooldown_active=cooldown_active,
+                    bar_age_seconds=age,
+                    stale_bar_multiple=self.stale_bar_multiple,
+                    live_armed=self.live_armed,
+                    held_lots=pos['lots'] if pos else 0,
+                )
 
         if directive.kind == 'skip':
             logging.info('auto-executor: %s conId %s %s — skip: %s',
@@ -2200,7 +2316,12 @@ class AutoExecutor:
                 generation = payload.get('deployment_generation', '')
                 authority = not generation or (self.authority_check is not None and
                                                self.authority_check(intent['strategy'], generation))
-                if not authority or self.kill_switch or (not self.paper_trading and not self.live_armed):
+                # The trader is asked again here, just before approval, only
+                # when nothing local has already refused: what it states NOW
+                # decides whether this opening needs the live arm (owner
+                # decision 14a). Unreadable is a refusal. Opens only - a
+                # close's action is SELL and never reaches this block.
+                if not authority or self.kill_switch or not self._opening_still_permitted():
                     self.intents.update(intent, status='REJECTED', error='opening authority revoked before approval')
                     return
             approve_started = True

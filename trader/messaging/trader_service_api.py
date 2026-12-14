@@ -759,6 +759,14 @@ class TraderServiceApi(RPCHandler):
         return self.trader.ib_account
 
     @rpcmethod
+    def get_trading_identity(self) -> dict:
+        """``{account, paper_account, mode, boot_id}``: the account this
+        trader is pinned to, whether it is a paper account, its own mode and
+        its boot id. Read-only; the strategy executor asks it before each
+        opening (Trader.trading_identity)."""
+        return self.trader.trading_identity()
+
+    @rpcmethod
     def debug_raw_account_values(self) -> list:
         """Every AccountValue row the service currently holds (all tags, all
         currencies, all accounts). Diagnostic — used to see whether IB is

@@ -39,6 +39,7 @@ from trader.strategy.auto_executor import AutoExecutor, SignalWork
 from trader.strategy.strategy_runtime import StrategyRuntime
 from trader.trading.strategy import Signal, StrategyState
 from trader_connect_harness import Stage
+from trading_identity_support import paper_identity
 
 NAME = 'orb_us'
 AMD, AAPL = 4391, 265598
@@ -87,6 +88,8 @@ class Broker(SnapshotSDK):
                 return [SimpleNamespace(symbol=ticker, exchange='NASDAQ', primaryExchange='NASDAQ',
                                         currency='USD', secType='STK', conId=conid)]
         return []
+
+    trading_identity = staticmethod(paper_identity)     # the trader this stands in for states paper (decision 14a)
 
     def propose(self, **kwargs):
         if self.hold_the_next_proposal:

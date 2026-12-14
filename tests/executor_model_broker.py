@@ -66,6 +66,7 @@ from trader.strategy import auto_executor as auto_executor_module
 from trader.strategy import execution_intents as execution_intents_module
 from trader.strategy import execution_queue as execution_queue_module
 from trader.strategy.auto_executor import AutoExecutor, SignalWork
+from trading_identity_support import paper_identity
 
 
 class Instrument(NamedTuple):
@@ -412,6 +413,8 @@ class ModelBroker:
             raise LookupError(f'No exact contract for {key!r} with sec_type={sec_type!r}, '
                               f'exchange={exchange!r}, currency={currency!r}')
         return self.instruments[found[0].conId]
+
+    trading_identity = staticmethod(paper_identity)     # the trader this stands in for states paper (decision 14a)
 
     def propose(self, **kwargs):
         self.propose_calls.append(copy.deepcopy(kwargs))

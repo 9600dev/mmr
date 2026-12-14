@@ -32,6 +32,7 @@ from trader.strategy.auto_executor import (
 # is frozen by the _freeze_bar_age fixture below rather than taken from the
 # wall clock, so the same code always produces the same result.
 from trader.strategy import auto_executor as auto_executor_module
+from trading_identity_support import paper_identity
 
 TS = pd.Timestamp('2026-07-06 10:39:00')
 
@@ -282,6 +283,8 @@ class FakeSDK:
         if symbol == 1111 or symbol == 'WDS':
             return [self.secdef]
         return []
+
+    trading_identity = staticmethod(paper_identity)     # the trader this stands in for states paper (decision 14a)
 
     def propose(self, **kwargs):
         pid = self.next_id
@@ -2144,6 +2147,7 @@ def native_submit_owner(tmp_path, monkeypatch):
             return asyncio.run(api.execution_snapshot(**kwargs))
 
         rpc = SimpleNamespace(
+            get_trading_identity=paper_identity,        # the trader states paper (decision 14a)
             place_expressive_order=place_expressive_order,
             execution_snapshot=execution_snapshot,
             get_snapshot=lambda contract, generic: server.client.ib.tickers()[0],

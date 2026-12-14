@@ -1247,6 +1247,18 @@ def test_a_contract_never_changes_what_a_call_does():
             ['OPEN', 'CLOSE', 'PROTECTIVE', 'X', None, 5], odd_facts, odd_facts, texts, odd_facts, odd_facts),
         'emergency_inventory': _odd_books(20000),
         'decide': _odd_calls_of_decide(),
+        # opening_rules (fix unit D23, decision 14a): the executor's own flag and what the trader stated, each
+        # of any type - a whole statement, one with a field missing or of the wrong type, and no mapping at all.
+        'opening_rules': itertools.product(
+            [True, False, None, 1, 'paper'],
+            [None, {}, [], 'paper', 5, object(),
+             *({'account': account, 'paper_account': flag, 'mode': mode, 'boot_id': boot}
+               for account in ('DU1', 'U1', '', None, 7)
+               for flag in (True, False, None, 1, 'true')
+               for mode in ('paper', 'live', 'Paper', None, 7)
+               for boot in ('b', '', None)),
+             {'account': 'DU1', 'paper_account': True, 'mode': 'paper'},
+             {'paper_account': True, 'mode': 'paper', 'boot_id': 'b'}]),
     }
     contracted = {}
     for module in (decision_module, outcome_module, emergency_quantity_module):
