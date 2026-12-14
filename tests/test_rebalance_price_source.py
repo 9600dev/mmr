@@ -333,7 +333,17 @@ def test_a_held_name_whose_price_could_not_be_read_refuses_the_plan_and_names_it
     that name, with nothing sized - where it used to be SELL 25 AAPL at a notional of infinity."""
     targets, gateway = _sleeve_of_two(tmp_duckdb_path, {'AAPL': aapl, 'MSFT': {'last': 400.0}},
                                       {'AAPL': 0.5, 'MSFT': 0.3})
-    assert gateway.price('AAPL') >= 1e300, 'control: the adapter hands the planner that number'
+    # The control, as merged beside unit D122 (BUG-159, decision 70; on the trunk before this unit): the
+    # adapter itself now answers None for a field that holds the sentinel and takes no midpoint from one
+    # sentinel side, so it hands the planner a number of 1e300 or more only in the last row. This unit
+    # (C4) was built where the adapter handed the sentinel on in all four, and the control read
+    # `gateway.price('AAPL') >= 1e300`. The planner's own bound over the sentinel and half of it is held
+    # on the pure sizing function, two tests below.
+    handed_on = gateway.price('AAPL')
+    if aapl == {'last': 1e300}:
+        assert handed_on == 1e300, 'control: the adapter hands the planner that number'
+    else:
+        assert handed_on is None, 'control: the adapter (D122) hands the planner no price for a sentinel'
     with pytest.raises(Refusal) as refusal:
         make_plan(targets, gateway, today=TODAY)
     assert refusal.value.code == 'UNPRICEABLE'
