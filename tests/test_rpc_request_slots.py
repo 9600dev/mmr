@@ -17,6 +17,7 @@ One correction to the obvious assertion: an idle server shows 63 free slots, not
 64 - the slot for the request it is waiting for is already taken.
 """
 import asyncio
+import logging
 import os
 import threading
 import time
@@ -28,8 +29,8 @@ import zmq
 from hypothesis import HealthCheck, given, settings, strategies as st
 from hypothesis import Phase
 
-from trader.messaging.clientserver import (EXT_OBJECT, RPCHandler, RPCServer, ext_pack, rpcmethod,
-                                           unpack)
+from trader.messaging.clientserver import (EXT_OBJECT, RPCClient, RPCHandler, RPCServer, ext_pack,
+                                           rpcmethod, unpack)
 
 CAPACITY = 64
 
@@ -337,8 +338,9 @@ KINDS_WITH_CANCELLED = KINDS + ['cancelled']
 def _read_until_answered(rpc, awaited, unnamed=0) -> None:
     """Read replies until every id of ``awaited`` (and ``unnamed`` replies
     without one) has come; each is the answer its kind deserves. A request that
-    ends cancelled gets no reply today. Should it ever get one, it has to be
-    an error, and it is never read as another request's answer."""
+    ends cancelled got no reply until BUG-140 was repaired and gets one now,
+    some time after it was read: whenever it comes it has to be an error, and
+    it is never read as another request's answer."""
     named, anonymous = {}, []
     deadline = time.monotonic() + 15
     while (awaited - named.keys() or len(anonymous) < unnamed) and time.monotonic() < deadline:
@@ -431,11 +433,6 @@ def test_for_all_request_sequences_with_cancelled_requests_among_them_the_free_s
         f'are free and {rpc.in_flight()} request(s) in flight; an idle server has {idle} and none')
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW-WP-24-1: a request whose handler ends in CancelledError while the server keeps serving is never '
-    'answered, and nothing is logged: RPCServer._handle_request catches Exception only (clientserver.py:1432) '
-    'and _dispatch re-raises (1370-1371). The caller waits out its whole RPC timeout and is told "timed out ... '
-    'outcome UNKNOWN" about a request the server knows has failed'))
 def test_a_request_that_ends_cancelled_inside_its_handler_is_answered_with_an_error(rpc):
     """An undecodable request is answered with an error rather than left to
     time out (the dispatcher's ``_reject_request``); so is a handler that
@@ -466,3 +463,123 @@ def test_a_request_that_ends_cancelled_inside_its_handler_is_answered_with_an_er
     answered(rpc.send('answered'))
     assert cancelled in received, 'the request ended cancelled inside its handler and its caller was never told'
     assert received[cancelled]['error'] is True, received[cancelled]
+
+
+# --------------------------------------------------------------------------- what that answer is (BUG-140)
+#
+# Until BUG-140 was repaired the test above was a strict xfail (NEW-WP-24-1):
+# the request got no reply and no log line, and its caller waited out its whole
+# RPC timeout. The answer it gets now has four rules, one test each:
+#
+#   1  it is the caller's own timeout, said at once: the type TimeoutError and
+#      the words "outcome UNKNOWN" - a handler that ended this way may already
+#      have sent an order, so the reply may not say more than the server knows
+#      (not a success, not a refusal, not another exception type, which callers
+#      would file differently);
+#   2  the server logs it, at WARNING, with the method's name;
+#   3  a real client raises it as its own timeout and goes on using its socket;
+#   4  a request that the server's close() cancelled is NOT answered: its task
+#      ends cancelled, as before, and nothing is written to a socket that is gone.
+
+CANCELLED_WORDS = 'RPC abandon: the request ended cancelled inside its handler; outcome UNKNOWN'
+
+
+def _reply_to(rpc, req_id) -> dict:
+    """The reply that carries ``req_id``. An ordinary request is sent once the
+    server lists nothing in flight (a request ends cancelled a turn or two of
+    the loop after it was read), so that a server which says nothing is not
+    waited for: a reply to ``req_id`` is on the wire ahead of that one's."""
+    deadline = time.monotonic() + 10
+    while (rpc.in_flight() or not rpc.on_loop(lambda: rpc.service.abandoned)) and time.monotonic() < deadline:
+        time.sleep(0.005)
+    last = rpc.send('answered')
+    received = {}
+    while last not in received:
+        replies = rpc.replies(1)
+        assert replies, 'the server stopped reading'
+        received[replies[0]['req_id']] = replies[0]
+    assert req_id in received, 'the request ended cancelled inside its handler and its caller was never told'
+    return received[req_id]
+
+
+def test_the_answer_to_a_request_that_ended_cancelled_is_a_timeout_whose_outcome_is_unknown(rpc):
+    """Rule 1. The whole reply, field by field: nothing in it says that the
+    handler did nothing, and nothing in it is a result."""
+    cancelled = rpc.send('cancelled')
+    reply = _reply_to(rpc, cancelled)
+    assert set(reply) == {'req_id', 'error', 'exc_type', 'exc_args'}, reply
+    assert reply['error'] is True and reply['exc_type'] == 'TimeoutError', reply
+    assert list(reply['exc_args']) == [CANCELLED_WORDS], reply
+
+
+@pytest.mark.parametrize('kind', ['OPEN', 'CLOSE', 'PROTECTIVE'])
+def test_the_executor_files_that_answer_exactly_as_it_files_its_own_timeout(kind):
+    """Rule 1, read by the one place that classifies a failed submission by its
+    words: an open, a close and a stop that ended this way are UNKNOWN - as
+    they are for the client's own "timed out" - whether the words arrive as an
+    exception or inside a failed reply, and never a refusal ("nothing sent")."""
+    from trader.trading.submission_outcome import UNKNOWN, classify_submission
+    words = CANCELLED_WORDS.replace('abandon', 'place_expressive_order')
+    own = 'RPC place_expressive_order timed out after 30.0s; outcome UNKNOWN'
+    for raised in (True, False):
+        filed = classify_submission(kind, True, raised, words, False, False)
+        assert filed == classify_submission(kind, True, raised, own, False, False) == UNKNOWN
+
+
+def test_a_request_that_ended_cancelled_is_logged_at_warning_with_its_method(rpc, caplog):
+    """Rule 2. One line per request, and none for a request that was answered."""
+    with caplog.at_level(logging.WARNING):
+        _reply_to(rpc, rpc.send('cancelled'))
+        _reply_to(rpc, rpc.send('cancelled'))
+    lines = [record for record in caplog.records if 'ended cancelled inside its handler' in record.getMessage()]
+    assert len(lines) == 2, [record.getMessage() for record in caplog.records]
+    assert all(record.levelno == logging.WARNING and 'abandon' in record.getMessage() for record in lines)
+
+
+def test_a_real_client_reads_the_answer_as_its_own_timeout_at_once_and_keeps_its_socket(rpc):
+    """Rule 3. The client's timeout here is a minute: without the answer this
+    test waits it out and then reads "timed out after 60s" instead."""
+    client = RPCClient[_Service](zmq_server_address='tcp://127.0.0.1', zmq_server_port=rpc.port, timeout=60)
+    asyncio.run(client.connect())
+    try:
+        socket = client.socket
+        began = time.monotonic()
+        with pytest.raises(TimeoutError) as raised:
+            client.rpc().abandon()
+        assert raised.value.args == (CANCELLED_WORDS,)
+        assert time.monotonic() - began < 30, 'the caller waited for its own timeout'
+        # an answer, not a timeout of the client's: the socket was not thrown away,
+        # and the next request on it is answered
+        assert client.socket is socket
+        assert client.rpc().add(20, 22) == 42
+    finally:
+        client.close()
+
+
+def test_a_request_cancelled_by_the_servers_close_is_not_answered_and_ends_cancelled(rpc, caplog):
+    """Rule 4. close() cancels the request's own task. That is not "the work it
+    waited for was cancelled": the cancellation goes on (the task ends
+    cancelled - an answered one would end normally), nothing is logged as a
+    request that ended cancelled inside its handler, and no reply is attempted
+    on the socket close() has just taken away."""
+    for _ in range(3):
+        rpc.send('held')
+    deadline = time.monotonic() + 10
+    while rpc.on_loop(lambda: rpc.service.holding) < 3 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    tasks = rpc.on_loop(lambda: tuple(rpc.server._requests))
+    assert len(tasks) == 3
+
+    async def restart():
+        await rpc.server.aclose()
+        await rpc.server.serve()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run_coroutine_threadsafe(restart(), rpc.loop).result(10)
+        assert rpc.on_loop(lambda: [task.cancelled() for task in tasks]) == [True, True, True]
+        assert rpc.nothing_arrives(), 'a request the close cancelled was answered'
+    said = [record.getMessage() for record in caplog.records]
+    assert not [line for line in said if 'ended cancelled inside its handler' in line], said
+    assert not [line for line in said if 'failed to send response' in line], said
+    _send_and_collect(rpc, ['answered', 'raising', 'undecodable'])
+    assert rpc.free_slots() == CAPACITY - 1 and rpc.in_flight() == 0

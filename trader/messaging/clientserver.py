@@ -1429,6 +1429,33 @@ class RPCServer(Generic[T]):
                 result = await result
 
             response = {'req_id': req_id, 'result': result, 'error': False}
+        except asyncio.CancelledError:
+            # Two different things end a handler in CancelledError. close()
+            # cancels the request's own task: the server is going away, the
+            # request stays unanswered and the cancellation goes on. Or the
+            # work the handler was waiting for was cancelled by something else
+            # (ib_async 3 cancels every awaiter of a broker request that is
+            # withdrawn) while nobody cancelled the request and the server
+            # goes on serving. That one used to be the only failure a caller
+            # was told nothing about: no reply, no log line, and the caller
+            # waited out its whole timeout. It is answered now, at once, with
+            # the type and the words the caller's own timeout would have
+            # given it - and no more than that, because a handler that ended
+            # this way may already have sent an order.
+            task = asyncio.current_task()
+            if task is None or task.cancelling() > 0:
+                raise
+            logging.warning(
+                'RPCServer: request %s ended cancelled inside its handler (work it was waiting for '
+                'was cancelled; the request itself was not); answering its caller with outcome UNKNOWN',
+                method_name)
+            response = {
+                'req_id': req_id,
+                'error': True,
+                'exc_type': 'TimeoutError',
+                'exc_args': (
+                    f'RPC {method_name}: the request ended cancelled inside its handler; outcome UNKNOWN',),
+            }
         except Exception as exc:
             logging.debug(f"RPCServer error handling {method_name}: {exc}")
             response = {
