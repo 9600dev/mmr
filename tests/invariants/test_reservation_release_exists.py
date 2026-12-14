@@ -266,9 +266,6 @@ class TestEveryDeferredExitHasARelease:
         once), and whatever another account left on the same files (nothing)."""
         assert _run(tmp_path, state) == []
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'BUG-62: a row journaled as working for an order that ended while the service was down '
-        'defers the exit after the restart and the operator settlement refuses it'))
     @_SETTINGS
     @given(state=_journal_states((STILL_WORKING, ENDED_KNOWN, NEVER_OBSERVED, ENDED_UNOBSERVED)))
     @example(state=_EXP1)

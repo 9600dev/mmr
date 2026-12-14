@@ -148,9 +148,6 @@ async def _restart_after_the_order_ended(tmp_path, contract, journaled_status):
     return second, stop
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-62: a journal row for a working order that ended while the service was down reserves '
-    'the position after the restart, and the operator settlement refuses it as broker evidence'))
 @pytest.mark.parametrize('journaled_status', WORKING)
 @pytest.mark.parametrize('contract', [LONG, SHORT], ids=['long-sell-stop', 'short-buy-stop'])
 def test_an_exit_is_not_stranded_behind_an_order_that_ended_while_the_service_was_down(
@@ -219,9 +216,6 @@ async def _restart_after_an_end_with_no_fill_quantity(tmp_path):
     return second, journaled
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'decision needed: 17 - a hydrated row whose final fill quantity is unknown, for an order the '
-    'broker of this session no longer reports, reserves the position and no release applies'))
 def test_an_order_with_an_unknown_final_fill_that_the_broker_no_longer_reports_has_a_release(tmp_path):
     """The sibling of BUG-62 for a row that is TERMINAL at the broker with an
     unknown fill quantity (IB's completedOrder can omit it). In one process
