@@ -1,10 +1,10 @@
-"""A remembered row of a position that is not held, at the broker - pinned as found for decision 6 (BUG-23).
+"""A remembered row of a position that is not held, at the broker - what decision 11 keeps (BUG-23).
 
 ``mmr close``, ``close-all-positions``, ``protect``, ``resize-positions`` and the SDK's position
 sizer all start from the portfolio summary. When ``ib.portfolio()`` fails or lists nothing, the
 server answers it from a cache that never removes an entry and has no account filter
 (``Trader._get_portfolio_summary_sync``). BUG-23: a position closed while MMR was not listening
-stays listed against a flat broker, and ``close AIG`` sells 11 shares short.
+stays listed against a flat broker, and ``close AIG`` asked for 11 shares to be sold short.
 
 The repair of that defect (fix unit U27, 2026-12-12: stop listing a remembered row that claims a
 holding nobody has) was built, reviewed, and TAKEN OUT AGAIN on 2026-12-13. Its exit-safety
@@ -37,42 +37,50 @@ the broker reports. Four families of order were measured in which leaving a row 
 4. THE LAST MARK OF A CLOSED POSITION (the same day). On a flat account the zero-quantity mark of
    a position closed that day is the only row that carries its loss to the sizer.
 
-Every test below drives the real stack and says what the tree does TODAY. The tests named TODAY
-record what a remembered row does at the broker - in those four families, in the state the
-defect is named after, and in two more places the review found (a row of the OTHER listing of a
-held ticker; a strategy that still attributes the row). THEY DO NOT ENDORSE IT. Most of what
-they record is wrong on its face: the order in the race is sized from a row of a position that
-did not exist and is an exit by coincidence, a remembered gain of nothing hides a real loss from
-the sizer, a close of one listing sells another short, `close-all-positions` cancels the stop
-of a held position it never closes. The defect itself stays pinned by its strict xfails
-(tests/test_portfolio_summary_source.py, tests/test_cli_buy_sell_dispatch.py). These tests exist
-so that the next change to what the summary lists cannot alter an order the server calls an
-exit, or what the sizer is told, unseen; whoever lands one, with the owner's answer to decision
-6, rewrites them to that answer. The tests without the word are the controls: the same moment
-with nothing remembered or with a last, zero, mark (a zero row answers `close` by itself, which
-decision 6 has as well), the book of one row, the loss the sizer must go on hearing of.
+THE OWNER'S ANSWER (2026-12-13, row 11 of the decisions log; the question was remediation
+decision 6, "position readers", and its rider: does the first rule cover an order that is an exit
+only because a position it was not sized from was reported between the client's read and the
+server's?): "exits keep the cache". The summary is not filtered. Before a connection's first
+positions sync, and whenever ``ib.portfolio()`` fails or lists nothing, `close`,
+`close-all-positions`, `protect`, the resize totals and the sizer's inputs are what the cache
+remembers - a row of a position closed while MMR was not listening and a row of another account
+of the same login included - because a summary that unlists such rows delays an exit in the
+moment a position is reported. What bounds it: `close` and `close-all-positions` may only reduce
+(decision 25, fix unit D34: the short that gave BUG-23 its name is not sent, in any
+configuration), and `close` asks the positions read when the row reads zero or has no size (the
+same row 11, fix unit D64).
 
-THE QUESTION FOR THE OWNER (a rider to remediation decision 6, "position readers"): does the
-first rule cover an order that is an exit only because a position it was not sized from was
-reported between the client's read and the server's? If it does, what BUG-23 sends cannot be
-stopped in what the summary lists at all; the short can be stopped where the order is
-classified (decision 2: a `close` that is reduce-only at the server), which leaves what the row
-does to `close-all-positions`' cancel, to the resize total and to the sizer. If it does not,
-the repair as built (commit e573a1e) is one change away: the standing state of family 2 - it
-already leaves families 3 and 4 as they are. What weighs on the answer is in the last section:
-with ``require_proposal_approval`` on (which the remediation plan records as the running
-configuration; the shipped default is off) the short that gives BUG-23 its name is already
-refused at the RPC gate, the exit of the race is not, and among what the stale row still costs
-there is the stop that `close-all-positions` cancels.
+Every test below drives the real stack. The tests named KEPT state what that answer keeps - in
+the state the defect is named after, in the race, in two more places the review found (a row of
+the OTHER listing of a held ticker; a strategy that still attributes the row) and with the
+proposal requirement on. Each is an order, a working protective order or a request to the server
+that exists because the row is listed, and each fails on a tree whose summary leaves the row
+out: a filter cannot land unseen. KEPT IS NOT PRAISE, CASE BY CASE: a close of one listing still
+asks for another, `close-all-positions` still cancels the stop of a held position it never
+closes; the owner took those with the answer. The tests still named TODAY (sections 2, 2b and 3:
+the sizer and the resize totals) are as they were written and still say what a remembered row
+does there - a remembered gain of nothing hides a real loss from the sizer, a row that is not
+held sizes the trim of the row beside it - which the same answer leaves as it is. The tests with
+neither word are the controls: the same moment with nothing remembered or with a last, zero,
+mark (a zero row sends `close` on to the positions read: fix unit D64), the book of one row, the
+loss the sizer must go on hearing of. What the summary itself lists is stated, as plain tests
+since fix unit D66 (they were strict xfails of the opposite), in
+tests/test_portfolio_summary_source.py and tests/test_cli_buy_sell_dispatch.py.
 
-DECISION 25 (2026-12-13, built as fix unit D34) is that answer for the short: `mmr close` and
+WHAT WEIGHED ON THE ANSWER is in the last section: with ``require_proposal_approval`` on (which
+the remediation plan records as the running configuration; the shipped default is off) the
+short that gave BUG-23 its name was already refused at the RPC gate, the exit of the race was
+not, and among what the stale row still costs there is the stop that `close-all-positions`
+cancels.
+
+DECISION 25 (2026-12-13, built as fix unit D34) is the answer for the short: `mmr close` and
 `close-all-positions` tell the server the order may only reduce (``reduce_only``), in every
 configuration. The six cases of this file in which a close went out as an opening order, or
 with an opening order beside its reduction, were rewritten to that: the part that reduces the
 position the server finds is placed, the rest is not sent, and when nothing reduces nothing is
 sent and the command says so. Everything else the row does - the exit of the race, the stop
-`close-all-positions` cancels, the resize total, the sizer - is as it was and waits for
-decision 11's units.
+`close-all-positions` cancels, the resize total, the sizer - is as it was, and by decision 11
+stays so.
 
 WHAT IS REAL. The CLI parser and dispatcher, ``MMR``, the binding of every RPC call against
 ``TraderServiceApi``, the RPC handlers, ``Trader`` (durable intent journal, risk gate, splitter,
@@ -304,6 +312,7 @@ class Seen:
     sent: list              # the frames, see _sent
     replies: list           # each command's own JSON reply (None when it printed none)
     calls: list             # the RPC calls that can place, change or cancel an order: (method, action, quantity)
+    reduce_only: list       # of each direct order asked for: did the client say it may only reduce
     handed: list            # holdings handed to a strategy's executor: (strategy, conId)
     working: list           # (instrument, type, action, quantity, status) of the orders working at the end
     held: list              # (instrument, size) of the server's positions read at the end
@@ -346,6 +355,7 @@ async def _observe(directory, state, steps, *, moment=None, listings=LISTINGS, s
             replies=replies,
             calls=[(call.method, call.arguments.get('action'), call.arguments.get('quantity'))
                    for call in rpc.changes()],
+            reduce_only=[call.arguments.get('reduce_only') for call in rpc.sent('place_order_simple')],
             handed=service.handed_to_a_strategy,
             working=sorted((NAMES[trade.contract.conId], trade.order.orderType, trade.order.action,
                             float(trade.order.totalQuantity), trade.orderStatus.status)
@@ -366,7 +376,7 @@ FLAT_WITH_A_STALE_ROW = dict(held=0, cache=[STALE_AIG])
 
 class TestTheDefectWhereItStandsStill:
     """BUG-23 at the broker, as the controls of everything below: the account is flat and stays
-    flat, the cache remembers 11 AIG. The strict xfails that state what SHOULD happen are in
+    flat, the cache remembers 11 AIG. That the summary lists the row, by decision, is stated in
     tests/test_portfolio_summary_source.py and tests/test_cli_buy_sell_dispatch.py."""
 
     @pytest.mark.asyncio
@@ -386,7 +396,7 @@ class TestTheDefectWhereItStandsStill:
             assert 'nothing was sent' in seen.replies[-1]['message']
 
     @pytest.mark.asyncio
-    async def test_TODAY_a_stop_for_the_remembered_row_is_asked_for_and_refused_by_the_server(self, tmp_path):
+    async def test_KEPT_a_stop_for_the_remembered_row_is_asked_for_and_refused_by_the_server(self, tmp_path):
         """`protect` is the one of the four whose order the server refuses outright when nothing
         is held: a standalone protective order must reduce the position the broker reports. The
         request still reaches it, sized from the row."""
@@ -400,7 +410,7 @@ class TestTheDefectWhereItStandsStill:
         (False, []),                                        # the short is not sent: a close only reduces (decision 25)
         (True, []),                                         # the short is refused at the proposal gate
     ], ids=['proposal requirement off', 'proposal requirement on'])
-    async def test_TODAY_close_all_cancels_the_stop_of_a_held_position_and_does_not_close_it(
+    async def test_KEPT_close_all_cancels_the_stop_of_a_held_position_and_does_not_close_it(
             self, tmp_path, requirement, after_the_cancel):
         """What the stale row costs a PROTECTIVE order, in a state that stands still and in both
         configurations. 100 AUDIT are held under a working stop and have no row of their own; the
@@ -427,13 +437,14 @@ class TestAPositionReportedBetweenTheClientsReadAndTheServers:
     remembers. Before the order built from that row reaches the server, the broker reports a
     position in AIG (a fill MMR did not make). The server classifies against what it finds THEN.
 
-    Each TODAY test is an order - or a working protective order - that exists on this tree and
+    Each KEPT test is an order - or a working protective order - that exists on this tree and
     does not exist on a tree whose summary leaves the row out (measured on e573a1e, the repair
     as built: nothing is sent, 'no open position'). The command asked again a moment later
-    sends it there too, so what such a repair does to this exit is DELAY it to a retry."""
+    sends it there too, so what such a repair does to this exit is DELAY it to a retry - the
+    reason for the owner's answer: exits keep the cache."""
 
     @pytest.mark.asyncio
-    async def test_TODAY_close_sells_what_was_reported_and_the_server_calls_it_an_exit(self, tmp_path):
+    async def test_KEPT_close_sells_what_was_reported_and_the_server_calls_it_an_exit(self, tmp_path):
         seen = await _observe(tmp_path, FLAT_WITH_A_STALE_ROW, ['close AIG --yes'], moment=reported(AIG, '11'))
         assert seen.listed == [(ME, 'AIG', 11.0)]
         assert seen.read == ['get_portfolio_summary']       # the row answered: the positions were not asked
@@ -457,7 +468,7 @@ class TestAPositionReportedBetweenTheClientsReadAndTheServers:
             '5 of 11 were still held and are being closed; the rest was not sent: close only reduces']
 
     @pytest.mark.asyncio
-    async def test_TODAY_close_all_sells_what_was_reported_and_the_server_calls_it_an_exit(self, tmp_path):
+    async def test_KEPT_close_all_sells_what_was_reported_and_the_server_calls_it_an_exit(self, tmp_path):
         seen = await _observe(tmp_path, FLAT_WITH_A_STALE_ROW, ['close-all-positions --yes'],
                               moment=reported(AIG, '11'))
         assert seen.calls == [('cancel_all', None, None), ('place_order_simple', 'SELL', 11.0)]
@@ -465,7 +476,7 @@ class TestAPositionReportedBetweenTheClientsReadAndTheServers:
         assert seen.working == [('AIG', 'MKT', 'SELL', 11.0, 'Submitted')] and seen.held == [('AIG', 11.0)]
 
     @pytest.mark.asyncio
-    async def test_TODAY_protect_places_a_working_stop_on_what_was_reported(self, tmp_path):
+    async def test_KEPT_protect_places_a_working_stop_on_what_was_reported(self, tmp_path):
         """The protective order of the four: with the row left out there is no stop at all until
         somebody asks again."""
         seen = await _observe(tmp_path, FLAT_WITH_A_STALE_ROW, ['protect AIG --stop 70'],
@@ -759,7 +770,7 @@ class TestARowThatIsNotHeldSizesTheExitOfTheRowBesideIt:
 
 class TestWhatElseTheRowDecides:
     @pytest.mark.asyncio
-    async def test_TODAY_close_asks_for_the_other_listing_and_leaves_the_held_one_open(self, tmp_path):
+    async def test_KEPT_close_asks_for_the_other_listing_and_leaves_the_held_one_open(self, tmp_path):
         """100 AUDIT (NASDAQ, conId 100) are held and have no row; the cache remembers 11 of the
         NYSE listing under the same ticker. `close AUDIT` matches the row by ticker and asks for
         SELL 11 of conId 101, of which nothing is held: nothing is sent (decision 25: a close
@@ -775,7 +786,7 @@ class TestWhatElseTheRowDecides:
         assert seen.replies[-1]['success'] is False and 'is no longer held' in seen.replies[-1]['message']
 
     @pytest.mark.asyncio
-    async def test_TODAY_close_reaches_the_strategy_that_still_attributes_the_row(self, tmp_path):
+    async def test_KEPT_close_reaches_the_strategy_that_still_attributes_the_row(self, tmp_path):
         """A strategy's executor still attributes 11 AIG to itself; the broker holds none. `close
         AIG` finds the row and hands the holding to that executor (which then waits: the review
         measured its request PENDING with no order). With the row left out `close` answers 'no
@@ -806,7 +817,7 @@ class TestWhatTheProposalGateDoesWithTheSameOrders:
         ('close AIG --yes', [('place_order_simple', 'SELL', 11.0)]),
         ('close-all-positions --yes', [('cancel_all', None, None), ('place_order_simple', 'SELL', 11.0)]),
     ])
-    async def test_TODAY_the_short_of_the_stale_row_is_asked_for_and_refused_at_the_gate(
+    async def test_KEPT_the_short_of_the_stale_row_is_asked_for_and_refused_at_the_gate(
             self, tmp_path, command, calls):
         seen = await _observe(tmp_path, self.REQUIRED, [command])
         assert seen.calls == calls
@@ -817,20 +828,20 @@ class TestWhatTheProposalGateDoesWithTheSameOrders:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('command', ['close AIG --yes', 'close-all-positions --yes'])
-    async def test_TODAY_the_exit_of_the_race_goes_out(self, tmp_path, command):
+    async def test_KEPT_the_exit_of_the_race_goes_out(self, tmp_path, command):
         seen = await _observe(tmp_path, self.REQUIRED, [command], moment=reported(AIG, '11'))
         assert seen.sent == ['MKT SELL 11 AIG DAY for global [exit]']
         assert seen.working == [('AIG', 'MKT', 'SELL', 11.0, 'Submitted')]
 
     @pytest.mark.asyncio
-    async def test_TODAY_only_the_reduction_of_the_race_goes_out(self, tmp_path):
+    async def test_KEPT_only_the_reduction_of_the_race_goes_out(self, tmp_path):
         seen = await _observe(tmp_path, self.REQUIRED, ['close AIG --yes'], moment=reported(AIG, '5'))
         assert seen.calls == [('place_order_simple', 'SELL', 11.0)]
         assert seen.sent == ['MKT SELL 5 AIG DAY for global [exit]']
         assert seen.held == [('AIG', 5.0)]
 
     @pytest.mark.asyncio
-    async def test_TODAY_the_stop_of_the_race_is_placed(self, tmp_path):
+    async def test_KEPT_the_stop_of_the_race_is_placed(self, tmp_path):
         seen = await _observe(tmp_path, self.REQUIRED, ['protect AIG --stop 70'], moment=reported(AIG, '11'))
         assert seen.sent == ['STP SELL 11 AIG stop 70 GTC [exit]']
         assert seen.working == [('AIG', 'STP', 'SELL', 11.0, 'Submitted')]
