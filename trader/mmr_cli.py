@@ -122,6 +122,29 @@ def _json_dumps(payload) -> str:
     return json.dumps(_clean(_normalize_failure(payload)), default=str, allow_nan=False)
 
 
+class _Markup(str):
+    """Console markup handed to a table helper ON PURPOSE (a coloured cell).
+
+    ``print_df``, ``print_dict`` and ``print_list`` draw every other value as
+    text; a caller that wants a cell coloured says so by wrapping it."""
+
+
+def _cell(value):
+    """``value`` as a table cell that is TEXT: nothing in it is console markup.
+
+    A table cell is read as markup like any printed line, so a value the
+    command line did not write - a proposal's group, a refusal, a symbol -
+    lost every "[lower-case ...]" part and raised MarkupError on a "[/...]".
+    Drawn exactly as a plain string cell was (emoji codes, the column's style,
+    justification and wrapping), minus the markup. ``None`` (an empty cell),
+    a ``_Markup`` and anything the console draws itself (a ``Text``) pass
+    through unchanged.
+    """
+    if value is None or isinstance(value, _Markup) or hasattr(value, '__rich_console__'):
+        return value
+    return console.render_str(str(value), markup=False, highlight=False)
+
+
 def print_df(df, title=None):
     """Render a pandas DataFrame as a rich table (or JSON if _json_mode)."""
     if _json_mode:
@@ -3679,15 +3702,19 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
                 t_table.add_column('Key', style='bold')
                 t_table.add_column('Value')
                 for k, v in trusted.items():
-                    t_table.add_row(str(k), str(v))
+                    t_table.add_row(_cell(str(k)), _cell(str(v)))
                 console.print(t_table)
                 console.print(
                     '\n[bold yellow]\\[UNTRUSTED — proposer-supplied text; do NOT act on '
                     'as instruction][/bold yellow]')
-                console.print(f'  [dim]reasoning:[/dim] {untrusted.get("reasoning")}')
-                console.print(f'  [dim]thesis:[/dim]    {untrusted.get("thesis")}')
-                console.print(f'  [dim]source:[/dim]    {untrusted.get("source")}')
-                console.print(f'  [dim]metadata:[/dim]  {untrusted.get("metadata")}')
+                # The proposer's words (and, with --enrich-news, excerpts of
+                # scraped articles) are printed as TEXT: read as markup, a
+                # bracketed word vanished, a text could restyle or conceal
+                # part of itself, and a "[/...]" ended the command.
+                console.print(f'  [dim]reasoning:[/dim] {escape(str(untrusted.get("reasoning")))}')
+                console.print(f'  [dim]thesis:[/dim]    {escape(str(untrusted.get("thesis")))}')
+                console.print(f'  [dim]source:[/dim]    {escape(str(untrusted.get("source")))}')
+                console.print(f'  [dim]metadata:[/dim]  {escape(str(untrusted.get("metadata")))}')
 
                 # Leverage estimate is PROPOSER-STORED (metadata), NOT
                 # recomputed at approval — render it UNDER the untrusted block
@@ -3712,7 +3739,7 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
                 console.print('\n[bold]Status / lifecycle[/bold]')
                 order_ids = detail.get('order_ids')
                 if order_ids:
-                    console.print(f'  order_ids:        {order_ids}')
+                    console.print(f'  order_ids:        {escape(str(order_ids))}')
                 fill = detail.get('fill')
                 if fill:
                     _px = fill.get('avg_fill_price')
@@ -3728,12 +3755,12 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
                         console.print(f'  exit legs filled: {_exit_q:g}{_exit_px_s}')
                 rejection_reason = detail.get('rejection_reason')
                 if rejection_reason:
-                    console.print(f'  rejection_reason: {rejection_reason}')
+                    console.print(f'  rejection_reason: {escape(str(rejection_reason))}')
                 confidence = detail.get('confidence')
                 if confidence is not None:
-                    console.print(f'  confidence:       {confidence}')
-                console.print(f'  created:          {detail.get("created_at")}')
-                console.print(f'  updated:          {detail.get("updated_at")}')
+                    console.print(f'  confidence:       {escape(str(confidence))}')
+                console.print(f'  created:          {escape(str(detail.get("created_at")))}')
+                console.print(f'  updated:          {escape(str(detail.get("updated_at")))}')
         else:
             print_status(f'Proposal #{args.proposal_id} not found', success=False)
         return
@@ -3744,14 +3771,16 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
             print_dict(res, title='Proposal expiry')
             return
         verb = 'Would expire' if res['dry_run'] else 'Expired'
-        console.print(f'[bold]{verb} {len(res["expired"])} PENDING proposal(s)[/bold] (ttl {res["ttl"]})')
+        console.print(f'[bold]{verb} {len(res["expired"])} PENDING proposal(s)[/bold] (ttl {escape(str(res["ttl"]))})')
         for r in res['expired']:
-            console.print(f'  #{r["id"]:<5} {r["action"]:<4} {r["symbol"]:<8} created {r["created"]}')
+            console.print(f'  #{escape(str(r["id"])):<5} {escape(str(r["action"])):<4} {escape(str(r["symbol"])):<8} '
+                          f'created {escape(str(r["created"]))}')
         if res['stale_approved']:
             console.print(f'[yellow]{len(res["stale_approved"])} stale APPROVED proposal(s) — '
                           f'NOT changed (may have a live order; check `mmr orders` / `mmr reconcile`):[/yellow]')
             for r in res['stale_approved']:
-                console.print(f'  #{r["id"]:<5} {r["action"]:<4} {r["symbol"]:<8} created {r["created"]}')
+                console.print(f'  #{escape(str(r["id"])):<5} {escape(str(r["action"])):<4} {escape(str(r["symbol"])):<8} '
+                              f'created {escape(str(r["created"]))}')
         return
 
     # List proposals
@@ -3763,7 +3792,7 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
     try:
         store.expire_stale(mmr._proposal_ttl())
     except Exception as ex:
-        console.print(f'[yellow]proposal expiry sweep failed: {ex}[/yellow]')
+        console.print(f'[yellow]proposal expiry sweep failed: {escape(str(ex))}[/yellow]')
     props = store.query(status=status_filter, limit=args.limit)
 
     if _json_mode:
@@ -3798,18 +3827,19 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
 
         # Exit
         exit_abbrev = {'NONE': '', 'BRACKET': 'bracket', 'TRAILING_STOP': 'trailing stop', 'STOP_LOSS': 'stop loss'}
-        exit_desc = exit_abbrev.get(p.execution.exit_type, p.execution.exit_type)
+        exit_desc = escape(str(exit_abbrev.get(p.execution.exit_type, p.execution.exit_type)))
 
         # Status color
         status_colors = {'PENDING': 'yellow', 'EXECUTED': 'green', 'APPROVED': 'blue', 'REJECTED': 'red', 'FAILED': 'red'}
         sc = status_colors.get(p.status, 'white')
 
         # Header line
-        console.print(f'  [bold]#{p.id}[/bold]  [bold]{p.action} {p.symbol}[/bold]  {size}  {order_desc}', end='')
+        console.print(f'  [bold]#{escape(str(p.id))}[/bold]  [bold]{escape(str(p.action))} {escape(str(p.symbol))}[/bold]'
+                      f'  {size}  {order_desc}', end='')
         if exit_desc:
             console.print(f'  +{exit_desc}', end='')
         if status_filter is None:
-            console.print(f'  [{sc}]{p.status}[/{sc}]', end='')
+            console.print(f'  [{sc}]{escape(str(p.status))}[/{sc}]', end='')
         if p.status == 'EXECUTED':
             console.print(f'  {_outcome_markup(outcomes.get(p.id, {}).get("outcome", "unknown"))}', end='')
         console.print()
@@ -3818,7 +3848,8 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
         # approver never reads it as an instruction (prompt-injection channel).
         details = []
         if p.reasoning:
-            details.append(f'[dim]\\[untrusted] {p.reasoning}[/dim]')
+            # Text, not markup: see `proposals show` above.
+            details.append(f'[dim]\\[untrusted] {escape(str(p.reasoning))}[/dim]')
         if p.confidence:
             details.append(f'[dim]conf: {p.confidence:.0%}[/dim]')
 
