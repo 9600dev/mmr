@@ -26,15 +26,16 @@ that leaves the SDK for the trader. The server is deliberately absent: with
 it consults no proposal at all, so the SDK is the only place these properties
 can hold.
 
-Three statements are FALSE today and are pinned ``xfail(strict=True)``:
+Two statements are FALSE today and are pinned ``xfail(strict=True)``:
 approval trades ``metadata['con_id']`` instead of the reviewed symbol
-(BUG-07), the review block omits fields the order is built from (BUG-07), and
-a retry is rebuilt from metadata that may have changed since the first attempt
-(NEW-WP-09-1: found while writing this file, not in the gap register; what
-each key does on its own is section 7). A fourth was
-repaired on 2026-12-11 and has held since: approval read
-``metadata['submission_quantity']`` ahead of the reviewed quantity (BUG-06;
-section 2). The counterexamples are pinned as explicit examples.
+(BUG-07), and the review block omits fields the order is built from (BUG-07).
+Two more were repaired and have held since. Approval read
+``metadata['submission_quantity']`` ahead of the reviewed quantity (BUG-06,
+repaired 2026-12-11; section 2). And a retry was rebuilt from metadata that
+may have changed since the first attempt (found while writing this file and
+labelled NEW-WP-09-1 then; registered as BUG-345 and repaired 2026-12-15 by
+fix unit C60; what each key does on its own is section 7). The
+counterexamples are pinned as explicit examples.
 """
 from __future__ import annotations
 
@@ -611,12 +612,14 @@ def test_a_retry_after_a_lost_reply_sends_the_order_that_was_first_sent(
     assert len(rpc.trader.orders_for(proposal_id)) == 1
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'NEW-WP-09-1: found by WP-09, not in the gap register (the root of BUG-06 / BUG-07, on the '
-    'resume path): a RETRY is rebuilt from the metadata blob, which any writer may change while the '
-    'row is APPROVED. A merged client_intent_id makes the retry a NEW intent and the trader places '
-    'a SECOND order; a merged strategy / submission_quantity / con_id makes it a different payload, '
-    'whose refusal is filed FAILED / never sent beside the first order (sdk.py::MMR.approve)'))
+# Binding since fix unit C60 (BUG-345, 2026-12-15): the first attempt records
+# the request it sends in a column of its own, which no metadata merge
+# reaches, and a retry re-sends that record. The strict xfail that stood here
+# (labelled NEW-WP-09-1: a RETRY was rebuilt from the metadata blob - a merged
+# client_intent_id made it a NEW intent and a SECOND order, a merged strategy /
+# submission_quantity / con_id a different payload whose refusal was filed
+# FAILED / never sent beside the first order) is gone; nothing else in the
+# property changed.
 @_SETTINGS
 @example(instrument=BHP, merged={'client_intent_id': 'orb_bhp:open:other'})
 @example(instrument=BHP, merged={'strategy': 'someone_else'})
@@ -984,7 +987,8 @@ def test_a_resume_sends_the_order_that_was_reviewed(
     the refusal is filed "never sent" beside the live order.
 
     (A note is a key approval does not read. A key it DOES read, merged
-    between the attempts, changes the retry today: NEW-WP-09-1, section 7.)
+    between the attempts, changed the retry until fix unit C60: BUG-345,
+    section 7.)
 
     The same of the instrument, the side and the size: before the first
     attempt and again before the resume the block names the listing, the
@@ -1366,16 +1370,17 @@ def test_each_named_kind_of_proposal_is_resumed_as_the_order_that_was_reviewed(
 
 
 # --------------------------------------------------------------------------
-# 7. A retry and the metadata, key by key (NEW-WP-09-1)
+# 7. A retry and the metadata, key by key (NEW-WP-09-1, registered as BUG-345)
 # --------------------------------------------------------------------------
 #
-# The property of section 5 that is pinned ``xfail`` draws its merges and is
-# stopped by the first explicit example; what each key does on its own is
-# stated here, one case per key and per fate of the first attempt, so that
-# each is known to fail today and a repair of one is seen as that one passing.
-# (One has been repaired since, for the proposal these cases write, and is
-# seen passing: the quantity to submit - remediation unit U05, further down.
-# That key is merged twice, above the reviewed quantity and below it.)
+# The property of section 5 draws its merges, and while it was pinned
+# ``xfail`` it was stopped by the first explicit example; what each key does
+# on its own is stated here, one case per key and per fate of the first
+# attempt, so that each was known to fail and a repair of one was seen as that
+# one passing. (The quantity to submit was repaired first, for the proposal
+# these cases write - remediation unit U05, further down; that key is merged
+# twice, above the reviewed quantity and below it. The other three keys were
+# repaired by fix unit C60.)
 
 _AN_AMBIGUOUS_FIRST_ATTEMPT = ['the reply is lost after the trader placed', 'the request never arrives']
 
@@ -1444,25 +1449,17 @@ def test_a_key_approval_does_not_read_changes_nothing_about_a_retry(store_path, 
     assert sent(rpc)[1]['contract'].conId == instrument.con_id
 
 
-_A_RETRY_IS_REBUILT_FROM_THE_METADATA = pytest.mark.xfail(strict=True, reason=(
-    'NEW-WP-09-1: a RETRY of an approval is rebuilt from the metadata blob, which any writer may change '
-    'while the row is APPROVED - and the payload approve persists for the retry (submission_quantity, '
-    'con_id) is kept in that same blob. A merged client_intent_id makes the retry a NEW intent: a SECOND '
-    'order beside the first, or the only order under an id nobody journalled. A merged strategy, '
-    'submission_quantity or con_id makes it another payload: refused by a trader that placed the first '
-    'request and filed FAILED / never sent beside that order, or placed as an order that was never '
-    'reviewed (sdk.py::MMR.approve)'))
-
 # Binding since remediation unit U05 (BUG-06): the two cases of 'a quantity
-# to submit'. The marker above stood on all eight cases. Since that unit
-# approval takes the size of a proposal that states a QUANTITY from that
-# reviewed quantity, on the first attempt and on a resume alike, so the key
-# merged into the claimed row is not read and the retry is the first request
-# again. The marker stays, strict and with its reason unchanged, on the six
-# cases of the other three keys. (What U05 did not change: the resume of a
-# proposal sized by an AMOUNT still sends what the key holds - its recorded
-# residual, tests/test_approve_reviewed_size.py. The cases here state a
-# quantity, so they say nothing about that.)
+# to submit'. A strict xfail (NEW-WP-09-1: a RETRY of an approval is rebuilt
+# from the metadata blob, which any writer may change while the row is
+# APPROVED - and the payload approve persists for the retry is kept in that
+# same blob) stood on all eight cases. Since that unit approval takes the
+# size of a proposal that states a QUANTITY from that reviewed quantity, on
+# the first attempt and on a resume alike, so the key merged into the claimed
+# row is not read and the retry is the first request again. (What U05 did not
+# change: the resume of a proposal sized by an AMOUNT still sent what the key
+# held, tests/test_approve_reviewed_size.py. The cases here state a quantity,
+# so they say nothing about that.)
 #
 # The same key merged BELOW the reviewed quantity - 7 into BUY 40 - is two
 # more binding cases, written after that unit: the marker never stood on
@@ -1470,13 +1467,17 @@ _A_RETRY_IS_REBUILT_FROM_THE_METADATA = pytest.mark.xfail(strict=True, reason=(
 # reviewed quantity and the key ("never more than was reviewed") passes
 # those. It would retry BUY 40 as BUY 7: refused and filed FAILED / never
 # sent beside the first order, or placed as an order nobody reviewed.
-_HOLDS_SINCE_UNIT_U05 = ('a quantity to submit', 'a smaller quantity to submit')
+#
+# Binding since fix unit C60 (BUG-345, 2026-12-15): the six cases of the other
+# three keys - the intent id, the owner label, the conId. The marker stayed on
+# them, strict and with its reason unchanged, until that unit: the first
+# attempt now records the request it sends where no metadata merge reaches
+# it, and a retry re-sends that record. The marker is gone; no case and no
+# assertion changed.
 
 
 @pytest.mark.parametrize('lost', _AN_AMBIGUOUS_FIRST_ATTEMPT)
-@pytest.mark.parametrize('what', [
-    what if what in _HOLDS_SINCE_UNIT_U05 else pytest.param(what, marks=_A_RETRY_IS_REBUILT_FROM_THE_METADATA)
-    for what in _KEYS_APPROVAL_READS])
+@pytest.mark.parametrize('what', list(_KEYS_APPROVAL_READS))
 def test_no_single_key_merged_while_the_row_is_approved_changes_the_retry(store_path, what, lost):
     """For EACH key approval reads from the metadata and BOTH ways a first
     attempt can be ambiguous: merged while the row is APPROVED, it leaves the
@@ -1484,20 +1485,22 @@ def test_no_single_key_merged_while_the_row_is_approved_changes_the_retry(store_
     quantity and instrument - with at most one order at the broker and
     nothing filed "never sent".
 
-    What happens instead today (BUY 40; the reply lost / the request lost):
+    What happened instead (BUY 40; the reply lost / the request lost):
 
       client_intent_id      a second BUY 40 under the new id, the row EXECUTED
                             with only that order's id / one order, under an id
-                            the first attempt never used
+                            the first attempt never used (until fix unit C60,
+                            BUG-345)
       strategy              "intent ID reused with a different account or
                             payload" -> FAILED, flagged never sent, beside the
                             first order / the order carries the other owner
-      submission_quantity   nothing any more: the retry is BUY 40 again. Until
-                            remediation unit U05 (BUG-06) it was the same
-                            refusal, FAILED / never sent beside the order /
-                            BUY 99 placed (BUY 7, where 7 was merged)
+                            (until C60)
+      submission_quantity   the same refusal, FAILED / never sent beside the
+                            order / BUY 99 placed (BUY 7, where 7 was merged)
+                            (until remediation unit U05, BUG-06)
       con_id                the same refusal beside the AMD order / BUY 40 NVDA
-                            is placed for a proposal reviewed as AMD
+                            is placed for a proposal reviewed as AMD (until
+                            C60)
     """
     instrument, merged = _KEYS_APPROVAL_READS[what]
     rpc, proposal_id, retry_reply, row = _retry_after_a_merge(store_path, instrument, merged, lost)
