@@ -329,8 +329,8 @@ class Trader():
                  approver_key: str = '',
                  proposal_ttl_hours: float = 24.0,
                  gateway_lost_after_s: float = 600.0,
-                 trader_config: str = '',
-                 config_findings: tuple = ()):
+                 config_findings: tuple = (),
+                 trader_config: str = ''):
         # The trader.yaml this service's Container read, as the Container hands
         # it on (Container.__init__ puts its path into the configuration).
         # connect() loads the risk limits from it, so that the account and the

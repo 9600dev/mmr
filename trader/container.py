@@ -212,8 +212,13 @@ class Container():
         # loaded, before anything is written back into it. The service STARTS;
         # a Trader resolved from this Container refuses every opening - never
         # an exit - until it is restarted on a file with none.
+        #
+        # Only of a document that is a mapping. A file that is a list, a word
+        # or a number fails below, at the first key lookup, as it always did
+        # (tests/test_identity_precedence.py pins that failure).
         self.findings: tuple = config_findings(
-            self.configuration, KNOWN_TOP_LEVEL_KEYS, LIMIT_NAMES, duplicates)
+            self.configuration, KNOWN_TOP_LEVEL_KEYS, LIMIT_NAMES, duplicates
+        ) if isinstance(self.configuration, dict) else ()
 
         self._resolve_lock = threading.Lock()
         # Tracks types currently being resolved (for circular-dep detection).
