@@ -137,7 +137,7 @@ ORDER_NOT_SENT = ('order not sent: the IB socket was not connected when the orde
 _RESERVATION_TOOLING_HINT = (
     'inspect them with `mmr reservations`; once the broker confirms a send never '
     'reached IB, release it with `mmr reservations settle <intent_id> <client_id> '
-    '<order_id> --reason "..."` (refused while a live broker observation matches)')
+    '<order_id> --reason "..." --attest` (refused while a live broker observation matches)')
 
 
 def _working_reduction_quantity(trade: Trade) -> float:

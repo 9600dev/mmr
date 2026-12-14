@@ -21,11 +21,12 @@ filled in. The two known offenders are pinned as strict expected failures
 through the real paths that produce them.
 
 A command can exist and still not be followable as written: four commands
-act only with `--attest`. The same scan found one instruction that leaves it
-out - the DEFERRED reason of an exit says to release an unconfirmed send with
+act only with `--attest`. The same scan found one instruction that left it
+out - the DEFERRED reason of an exit said to release an unconfirmed send with
 `mmr reservations settle <intent_id> <client_id> <order_id> --reason "..."`,
-which the handler turns away. It has no BUG id yet; it is pinned as a strict
-expected failure, and the corrected BUG-107 text is held to the same rule.
+which the handler turns away (BUG-139; the text carries `--attest` now, and
+the command it gives is run through the real handler below). The corrected
+BUG-107 text is held to the same rule.
 """
 import ast
 import contextlib
@@ -217,11 +218,9 @@ ATTESTED = {      # the command without its attestation -> the SDK call its hand
     'strategies resolve-intent auto-5f3a --reason "no order at IB"': 'resolve_execution_intent',
     'strategies adopt orb_amd 4391': 'adopt_legacy_holding',
 }
-UNATTESTED_SETTLE = ('new finding of WP-25, no BUG id yet (the class of BUG-107): the DEFERRED reason of an exit names '
-                     '`mmr reservations settle <intent_id> <client_id> <order_id> --reason "..."` without --attest, '
-                     'which the handler turns away')
-KNOWN_UNATTESTED = {('trader/trading/executioner.py',
-                     'mmr reservations settle <intent_id> <client_id> <order_id> --reason "..."')}
+#: None today. Until BUG-139 was corrected the DEFERRED reason of an exit (trader/trading/executioner.py) named
+#: `mmr reservations settle <intent_id> <client_id> <order_id> --reason "..."` without --attest.
+KNOWN_UNATTESTED: set = set()
 
 
 def lacks_its_attestation(command: str) -> bool:
@@ -253,11 +252,29 @@ def test_a_command_that_needs_an_attestation_does_nothing_without_it(command, ca
     assert lacks_its_attestation('mmr restore-ack --status') is False
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=UNATTESTED_SETTLE)
 def test_every_command_a_message_names_carries_the_attestation_its_handler_demands():
     wrong = sorted({(module, command) for module, command in SHOWN if lacks_its_attestation(command)})
     assert wrong == [], 'a message names a command its handler turns away for want of --attest:\n' + '\n'.join(
         f'  {module}: `{command}`' for module, command in wrong)
+
+
+def test_the_release_a_deferred_exit_names_acts_when_run_as_written(capsys):
+    """BUG-139. The DEFERRED reason of an exit held behind an unconfirmed send
+    tells the operator how to release it. That command, taken out of the
+    sentence the executioner appends and given to the real handler with only
+    its placeholders filled in, settles the reservation - it used to be
+    answered "settle requires --attest" and release nothing."""
+    from trader.trading.executioner import _RESERVATION_TOOLING_HINT
+
+    (command,) = [shown for shown in re.findall(r'`(mmr [^`]*)`', _RESERVATION_TOOLING_HINT) if ' settle ' in shown]
+    argv = ['1' if _PLACEHOLDER.match(word) else word for word in shlex.split(command)[1:]]
+    sdk = MagicMock()
+
+    cli._dispatch(sdk, _PARSER.parse_args(argv))
+
+    assert sdk.settle_order_reservation.called, (
+        f'`{command}` run as written released nothing: {capsys.readouterr().out}')
+    assert ('trader/trading/executioner.py', command) in SHOWN, 'the scan above no longer reads this sentence'
 
 
 def test_the_one_instruction_known_to_lack_its_attestation_is_the_only_one():
