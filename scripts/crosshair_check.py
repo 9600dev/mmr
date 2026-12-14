@@ -483,6 +483,15 @@ TARGETS = [
     # the opening part of a position-crossing order - the one counted, and
     # never less than the part itself. Three floats, no text.
     "trader.trading.gate_valuation.opening_part_exposure",
+    # D123 (decision 70). Capped: the arguments are sequences of journal rows
+    # (a ten-field record with two dates), so each condition is a search over
+    # rows. Three planted defects were each found inside the budget (the first
+    # row dropped; every matched row returned; the two sides of a ticker
+    # netted). The check that USES them is held by tests
+    # (tests/test_rebalance_fills.py::TestUnjournaledFills and
+    # tests/test_rebalance_exact_journal_check.py), not by this pass.
+    ("trader.rebalance.fills.unjournaled_fills", 10),
+    ("trader.rebalance.fills.missing_by_ticker", 10),
 ]
 
 
