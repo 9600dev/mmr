@@ -510,8 +510,8 @@ def test_every_kind_of_alert_alone_or_beside_the_others_is_put_before_the_model(
 def test_a_check_that_is_due_is_made_however_close_the_next_cycle_is(seconds_to_the_next_cycle):
     """The monitor keeps its own interval. A check that is due is made on this pass -
     one batch asked, the alert injected, no sleep - whether the next cycle is a
-    second away or two minutes. (A cycle that IS due goes first and restarts the
-    monitor's timer: tests/test_loop_engine_config.py.)"""
+    second away or two minutes. (A cycle that IS due makes the check itself, at its
+    start: BUG-341 below, and tests/test_loop_engine_config.py.)"""
     loop = _Loop({'data': [{'symbol': 'BHP', 'last': 48.00}]}, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)])
     interval = loop.engine.TradingLoop.config['scan_interval_seconds']
     loop.state['last_cycle_time'] = loop.clock.now - (interval - seconds_to_the_next_cycle)
@@ -598,12 +598,13 @@ def test_a_quote_outage_reaches_the_model_as_monitoring_degraded(batch):
 
 
 # --------------------------------------------------------------------------- BUG-341: when the check is made
-
-BUG_341 = pytest.mark.xfail(strict=True, reason=(
-    'BUG-341: a cycle that is due restarts the monitor\'s clock and makes no position check (its prompt asks for no '
-    'quote of a tracked position either), and the only call of the check needs a whole monitor interval without a '
-    'cycle. With the intervals the loop ships with - a cycle every 120 s, a check every 180 s - no tracked position '
-    'is ever checked: a long that falls through its stop is never reported'))
+#
+# A cycle that was due restarted the monitor's clock and made no position check (its prompt asks for no quote
+# of a tracked position either), and the only call of the check needed a whole monitor interval without a
+# cycle. With the intervals the loop ships with - a cycle every 120 s, a check every 180 s - no tracked position
+# was ever checked: a long that fell through its stop was never reported. Each test below was a strict xfail
+# until the repair: a cycle makes the check itself, at its start, and only a check that was made restarts the
+# monitor's clock.
 
 QUIET_AT_50 = {'data': [{'symbol': 'BHP', 'last': 50.10}]}          # inside the thresholds of the long from 50
 THROUGH_ITS_STOP = {'data': [{'symbol': 'BHP', 'last': 48.00}]}
@@ -642,7 +643,6 @@ def _an_hour(loop, changes=()) -> tuple:
     return checks, said
 
 
-@BUG_341
 @pytest.mark.parametrize('scan_interval,monitor_interval', [(120, 180), (900, 180), (120, 600), (120, 120), (300, 45)],
                          ids=['the shipped intervals', 'a check every 180 s and a cycle every 15 minutes',
                               'a cycle every 120 s and a check every 10 minutes', 'the two intervals the same',
@@ -668,7 +668,6 @@ def test_in_an_hour_no_monitor_interval_passes_without_a_position_check(scan_int
     assert all(message.startswith('[Trading Loop] Cycle ') for _, message in said)
 
 
-@BUG_341
 @pytest.mark.parametrize('falls_at', [7, 1207, 1260, 1319, 3000], ids=lambda second: f'{second} s after the start')
 def test_with_the_shipped_intervals_a_long_that_falls_through_its_stop_is_reported_within_one_monitor_interval(falls_at):
     """The case the monitor is for. The loop runs with the intervals it ships with
@@ -685,7 +684,6 @@ def test_with_the_shipped_intervals_a_long_that_falls_through_its_stop_is_report
     assert not [message for _, message in said if 'MONITORING DEGRADED' in message]
 
 
-@BUG_341
 def test_a_due_cycle_checks_the_tracked_positions_and_its_alerts_follow_the_cycles_prompt():
     """A cycle that is due makes the position check itself, at its start: one batch
     is asked, the cycle's prompt is injected first - the message it always was - and
@@ -704,7 +702,6 @@ def test_a_due_cycle_checks_the_tracked_positions_and_its_alerts_follow_the_cycl
     assert loop.state['cycle'] == 1 and loop.state['last_monitor_time'] == loop.clock.now
 
 
-@BUG_341
 def test_a_due_cycle_with_nothing_through_a_threshold_is_its_prompt_alone_and_the_check_was_made():
     loop = _Loop(QUIET_AT_50, [THE_LONG], last_cycle_time=0, last_monitor_time=_Clock().now - 60)
     (prompt,) = loop.pass_().inject
@@ -712,7 +709,6 @@ def test_a_due_cycle_with_nothing_through_a_threshold_is_its_prompt_alone_and_th
     assert len(loop.quotes.asked) == 1 and loop.state['last_monitor_time'] == loop.clock.now
 
 
-@BUG_341
 def test_a_cycle_that_made_no_check_leaves_the_monitors_clock_where_it_was():
     """Only a check that was made restarts the monitor's clock. A cycle with nothing
     tracked makes none and asks for no quote; a position that is tracked after it is
@@ -731,7 +727,6 @@ def test_a_cycle_that_made_no_check_leaves_the_monitors_clock_where_it_was():
     assert loop.state['cycle'] == 1 and loop.state['last_monitor_time'] == loop.clock.now
 
 
-@BUG_341
 def test_a_check_that_raises_at_the_start_of_a_cycle_is_told_and_the_cycle_starts_all_the_same():
     """The check is guarded at a cycle as it is between two: an exception out of it
     does not leave the hook. The cycle's prompt is injected, and after it the one
@@ -750,7 +745,6 @@ def test_a_check_that_raises_at_the_start_of_a_cycle_is_told_and_the_cycle_start
     assert loop.state['cycle'] == 1 and loop.state['last_monitor_time'] == loop.clock.now
 
 
-@BUG_341
 def test_a_hook_cancelled_during_the_check_of_a_due_cycle_has_not_started_the_cycle():
     """A cancellation is not an alert, at a cycle as between two: it leaves the hook.
     The check is made BEFORE the cycle is counted, so the cycle the cancelled pass

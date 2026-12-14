@@ -286,22 +286,28 @@ def test_each_due_cycle_takes_the_next_preset_and_a_cycle_that_is_not_due_inject
     assert seen == ['momentum', 'gap-down', 'breakout', 'momentum', 'gap-down']
 
 
-def test_a_due_cycle_wins_over_a_due_position_check(engine):
-    """Both due at once: the cycle's prompt alone - one message - and the monitor's
-    timer restarts with the cycle's (the cycle's own MONITOR phase covers it)."""
+def test_a_due_cycle_makes_the_due_position_check_itself(engine):
+    """Both due at once: the cycle's prompt first, word for word the message it is
+    with nothing tracked, and after it what the cycle's own position check found.
+    One batch is asked, and the monitor's timer restarts with the cycle's BECAUSE
+    the check was made. (BUG-341: the cycle used to restart that timer and ask for
+    nothing - its MONITOR phase asks for no quote of a tracked position - so with
+    cycles no further apart than checks no position was ever checked.)"""
     asked = []
 
-    class _NeverAsked:
+    class _NoQuotes:
         async def snapshots_batch(self, symbols, exchange='', currency=''):
             asked.append(symbols)
             return {'data': []}
 
-    engine.MMRHelpers = _NeverAsked()
+    engine.MMRHelpers = _NoQuotes()
     asyncio.run(engine.track_position('BHP', 'LONG', 50.0, 350))
     asyncio.run(engine.start_trading_loop())
-    (message,) = _hook_pass(engine).inject
+    message, found = _hook_pass(engine).inject
+    assert message == engine.TradingLoop._build_cycle_prompt(1, engine.DEFAULT_CONFIG['scan_presets'][0])
     assert message.startswith('[Trading Loop] Cycle 1 ') and '[Position Monitor]' not in message
-    assert asked == [] and engine.TradingLoop._state['last_monitor_time'] == engine.time.now
+    assert found.startswith('[Position Monitor] 1 alert(s) detected:\n\nMONITORING DEGRADED: no current price for BHP')
+    assert asked == [['BHP']] and engine.TradingLoop._state['last_monitor_time'] == engine.time.now
 
 
 _text = st.text(alphabet='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-', max_size=10)

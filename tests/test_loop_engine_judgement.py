@@ -1224,24 +1224,28 @@ CLOSED_VENUE = {'data': [{'symbol': 'BHP', 'last': None, 'bid': None, 'ask': Non
                           'previous_close': 50.0}]}
 
 
-@pytest.mark.parametrize('scan_interval,cycles,checks', [(120, 30, 0), (900, 4, 16), (3600, 1, 19)],
+@pytest.mark.parametrize('scan_interval,cycles,turns,checks', [(120, 30, 0, 30), (900, 4, 16, 20), (3600, 1, 19, 20)],
                          ids=['the shipped intervals', 'a cycle every 15 minutes', 'a cycle an hour'])
-def test_today_an_hour_of_a_closed_venue_is_a_message_per_position_check_and_none_with_the_shipped_intervals(
-        scan_interval, cycles, checks):
+def test_an_hour_of_a_closed_venue_is_a_turn_per_position_check_between_cycles_and_none_for_a_cycles_own_check(
+        scan_interval, cycles, turns, checks):
     """What a position that cannot be priced costs, in turns of the model. One long
     is tracked and its venue is closed for the hour: the quote has yesterday's
     close and nothing else. Before the repair that close was taken for the price
-    and the monitor was silent; now every position check names the position, and
-    each such message is a turn of the model.
+    and the monitor was silent; now every position check names the position.
 
-    How many checks there are is the engine's scheduling, as it was before the
-    repair and not this unit's (TODAY, not endorsed): a cycle restarts the
-    monitor's timer, so a check is made only when cycles are further apart than
-    checks. With the shipped intervals - a cycle every 120 s, a check every 180 s
-    - no position check is EVER due: thirty cycles in the hour, and not one quote
-    is asked for the tracked position (the cycle's prompt asks for none either).
-    With a cycle every 15 minutes there are 16 checks, and 16 messages; with one
-    cycle an hour, 19."""
+    When the checks are made is the engine's scheduling (BUG-341, repaired since:
+    tests/test_loop_engine_monitor.py). Every cycle makes one at its start, and
+    what it finds is injected after the cycle's prompt - in the turn the cycle
+    takes anyway; between two cycles a check is made when the monitor's interval
+    is up, and each of THOSE messages is a turn of the model of its own. With the
+    shipped intervals - a cycle every 120 s, a check every 180 s - that is thirty
+    checks in the hour and no turn beside the thirty cycles. With a cycle every 15
+    minutes there are 20 checks, 16 of them a turn of their own; with one cycle an
+    hour 20, and 19.
+
+    (Before that repair a cycle restarted the monitor's timer and checked nothing:
+    this test stated 30 cycles and no check at all with the shipped intervals, 16
+    with a cycle every 15 minutes, 19 with one an hour.)"""
     loop = Loop([LONG_FROM_50], CLOSED_VENUE)
     loop.state['running'] = False
     asyncio.run(loop.engine.start_trading_loop(scan_interval_seconds=scan_interval))
@@ -1259,9 +1263,10 @@ def test_today_an_hour_of_a_closed_venue_is_a_message_per_position_check_and_non
             seen['messages'] += 1
         else:
             assert result.inject[0].startswith('[Trading Loop] Cycle ')
+            assert result.inject[1:] == [named]                    # the cycle's own check, told with its prompt
             seen['cycles'] += 1
         loop.clock.now += 1                                        # the model's turn
-    assert seen == {'cycles': cycles, 'messages': checks} and len(loop.quotes.asked) == checks
+    assert seen == {'cycles': cycles, 'messages': turns} and len(loop.quotes.asked) == checks
 
 
 def test_today_the_watchlist_is_kept_in_the_loaded_module_and_nowhere_else():

@@ -231,8 +231,9 @@ class TradingLoop:
     @classmethod
     async def _loop_hook(cls, ctx):
         """Unified hook: if it's cycle time, inject the cycle prompt.
-        Between cycles, check if position monitoring is due.
-        If neither, actually sleep in the hook (no LLM turn wasted)."""
+        The tracked positions are checked at the start of every cycle and,
+        between cycles, whenever the monitor's interval is up.
+        If nothing is due, actually sleep in the hook (no LLM turn wasted)."""
         if not cls._state["running"]:
             return HookResult()
 
@@ -257,31 +258,17 @@ class TradingLoop:
         monitor_elapsed = now - cls._state["last_monitor_time"]
         monitor_interval = cls.config["monitor_interval_seconds"]
 
-        # Priority 1: Full cycle is due
-        if cycle_elapsed >= cycle_interval:
-            cls._state["cycle"] += 1
-            cls._state["last_cycle_time"] = time.time()
-            cls._state["last_monitor_time"] = time.time()  # monitor runs as part of cycle
-            cycle_num = cls._state["cycle"]
+        cycle_due = cycle_elapsed >= cycle_interval
 
-            preset = cls.config["scan_presets"][
-                cls._state["preset_index"] % len(cls.config["scan_presets"])
-            ] if cls.config["scan_presets"] else "momentum"
-            cls._state["preset_index"] += 1
-
-            tracked = cls._state["tracked_positions"]
-            tracked_str = f" | tracking {len(tracked)}: {', '.join(tracked.keys())}" if tracked else ""
-            print(f"[loop] ▶ Cycle {cycle_num} starting — preset: {preset}{tracked_str}")
-
-            prompt = cls._build_cycle_prompt(cycle_num, preset)
-
-            return HookResult(
-                inject=[User(prompt)],
-                continue_loop=True,
-            )
-
-        # Priority 2: Position monitor check is due (between cycles)
-        if cls._state["tracked_positions"] and monitor_elapsed >= monitor_interval:
+        # The position check: at the start of every cycle, and between cycles
+        # when the monitor's interval is up. Only a check that was MADE
+        # restarts the monitor's clock. A due cycle used to restart it and
+        # check nothing (its prompt asks for no quote of a tracked position),
+        # so the check was made only after a whole monitor interval without a
+        # cycle: with the shipped 120 s / 180 s, never. It is made before the
+        # cycle is counted, so a hook cancelled here has not used the cycle up.
+        monitor_message = None
+        if cls._state["tracked_positions"] and (cycle_due or monitor_elapsed >= monitor_interval):
             cls._state["last_monitor_time"] = time.time()
             try:
                 alerts = await cls._check_tracked_positions()
@@ -299,17 +286,42 @@ class TradingLoop:
                 ]
             if alerts:
                 alert_text = "\n".join(alerts)
-                return HookResult(
-                    inject=[User(
-                        f"[Position Monitor] {len(alerts)} alert(s) detected:\n\n"
-                        f"{alert_text}\n\n"
-                        f"Review these alerts and take action if needed. "
-                        f"Use `await MMRHelpers.propose(...)` to create proposals. "
-                        f"Be concise — save context."
-                    )],
-                    continue_loop=True,
+                monitor_message = User(
+                    f"[Position Monitor] {len(alerts)} alert(s) detected:\n\n"
+                    f"{alert_text}\n\n"
+                    f"Review these alerts and take action if needed. "
+                    f"Use `await MMRHelpers.propose(...)` to create proposals. "
+                    f"Be concise — save context."
                 )
-            # No alerts — fall through to sleep
+
+        # Priority 1: Full cycle is due
+        if cycle_due:
+            cls._state["cycle"] += 1
+            cls._state["last_cycle_time"] = time.time()
+            cycle_num = cls._state["cycle"]
+
+            preset = cls.config["scan_presets"][
+                cls._state["preset_index"] % len(cls.config["scan_presets"])
+            ] if cls.config["scan_presets"] else "momentum"
+            cls._state["preset_index"] += 1
+
+            tracked = cls._state["tracked_positions"]
+            tracked_str = f" | tracking {len(tracked)}: {', '.join(tracked.keys())}" if tracked else ""
+            print(f"[loop] ▶ Cycle {cycle_num} starting — preset: {preset}{tracked_str}")
+
+            prompt = cls._build_cycle_prompt(cycle_num, preset)
+
+            # The cycle's prompt first, as it always was; what its position
+            # check found, if anything, after it.
+            return HookResult(
+                inject=[User(prompt)] + ([monitor_message] if monitor_message else []),
+                continue_loop=True,
+            )
+
+        # Priority 2: A position check between cycles found something
+        if monitor_message:
+            return HookResult(inject=[monitor_message], continue_loop=True)
+        # No alerts — fall through to sleep
 
         # Not time for anything — actually sleep in the hook instead of
         # wasting an LLM turn with a "run this sleep code" prompt.
