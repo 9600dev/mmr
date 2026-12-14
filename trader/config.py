@@ -29,7 +29,9 @@ def _config_dir_default(name: str):
 @dataclass
 class IBConfig:
     server_address: str = '127.0.0.1'
-    server_port: int = 7496
+    # The port of the mode a default-constructed MMRConfig reports (paper, below): left at the
+    # live port it would say paper on the live port. from_yaml overwrites it from the rule.
+    server_port: int = IB_PAPER_PORT
     account: str = ''
     paper_account: str = ''
     live_account: str = ''
@@ -95,8 +97,10 @@ class MMRConfig:
     root_directory: str = '.'
     config_file: str = field(default_factory=_config_dir_default('trader.yaml'))
     logfile: str = '~/.local/share/mmr/logs/trader.log'
-    trading_mode: str = 'live'
-    paper_trading: bool = False
+    # A mode that nothing names is paper (owner decision 14b; it was live, BUG-87). These two
+    # repeat trader.trading.service_identity.DEFAULT_MODE, which from_yaml resolves both from.
+    trading_mode: str = 'paper'
+    paper_trading: bool = True
     simulation: bool = False
 
     # Mapping from flat YAML keys to nested config fields

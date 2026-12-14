@@ -17,15 +17,14 @@ WHY THIS MODULE EXISTS
     of (mode in the YAML) x TRADING_MODE x PAPER_TRADING x IB_ACCOUNT x IB_SERVER_PORT is
     pinned in ``tests/invariants/test_service_identity.py`` and compared, cell by cell, with
     what the inline code answered before the extraction
-    (``tests/identity_lattice_14a.tsv``).
+    (``tests/identity_lattice_14b.tsv``; the 72 cells in which nothing names a mode were
+    recorded again with owner decision 14b).
 
 WHAT IS STATED HERE IS TODAY'S RULE, HAZARDS INCLUDED
-    The contracts below describe what the code does, not what it should do. Two parts of it
-    are registered defects and are the owner's to change (decision 15 of the wave-2
-    register); the spec states the opposite as xfail(strict):
+    The contracts below describe what the code does, not what it should do. One part of it
+    is a registered defect and is the owner's to change (decision 15 of the wave-2
+    register):
 
-    * A mode that NOTHING names - no ``TRADING_MODE`` variable and no ``trading_mode`` key,
-      or the key with no value - is LIVE (BUG-87). Every other unusable spelling refuses.
     * ``IB_ACCOUNT`` and ``IB_SERVER_PORT`` replace what the mode chose and are compared
       with nothing, so the identity can name a live account under the paper mode (one half
       of BUG-86; the trader's account pin is what then refuses it - the paper flag it pins
@@ -36,7 +35,9 @@ THE RULE
     it is set - an empty string counts as set - and the YAML value otherwise.
 
     mode      ``trading_mode``, as text, trimmed and lowered; exactly ``paper`` or ``live``,
-              anything else raises. Absent (or null) everywhere: ``live``.
+              anything else raises. Absent (or null) everywhere: ``paper`` (owner decision
+              14b, 2026-12-13; it was ``live`` until then, BUG-87) - real money is never
+              selected by omission. An EMPTY ``TRADING_MODE`` is a value, and refuses.
     account   a non-empty ``IB_ACCOUNT`` variable; otherwise ``ib_paper_account`` or
               ``ib_live_account``, by mode. A YAML ``ib_account`` is never the answer.
     port      a non-empty ``IB_SERVER_PORT`` variable; otherwise ``ib_paper_port`` or
@@ -66,7 +67,7 @@ MODES = ('paper', 'live')
 # The values of trader/config.py's dataclass defaults, which this function is handed no
 # other way (config.py imports this module). tests/test_identity_precedence.py holds the two
 # to each other.
-DEFAULT_MODE = 'live'           # BUG-87: what an absent or null mode means today
+DEFAULT_MODE = 'paper'          # owner decision 14b: what an absent or null mode means (it was 'live', BUG-87)
 DEFAULT_PAPER_PORT = 7497       # TWS / the gateway's host-side mapping
 DEFAULT_LIVE_PORT = 7496
 
@@ -140,7 +141,7 @@ def _whole(value: Any, default: int) -> int:
 @deal.ensure(
     lambda yaml, env, result: (env.get('TRADING_MODE') is not None or yaml.get('trading_mode') is not None
                                or result.mode == DEFAULT_MODE),
-    message='TODAY (BUG-87): a mode that nothing names is live')
+    message='a mode that nothing names is paper')
 @deal.ensure(
     lambda yaml, env, result: not env.get('IB_ACCOUNT') or result.account == env['IB_ACCOUNT'],
     message='a non-empty IB_ACCOUNT is the account, whatever the mode')

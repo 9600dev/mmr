@@ -20,9 +20,13 @@ WHAT IS HERE
       ``trader_service.py`` and ``strategy_service.py`` build them. Nothing is stubbed.
     * The lattice: (mode in the YAML) x TRADING_MODE x PAPER_TRADING x IB_ACCOUNT x
       IB_SERVER_PORT, 1,260 cells, each resolved through that same real path and compared with
-      ``identity_lattice_14a.tsv``. Its ``identity`` column is the answers recorded at commit
+      ``identity_lattice_14b.tsv``. Its ``identity`` column is the answers recorded at commit
       a46ee8a, BEFORE ``trader/trading/service_identity.py`` existed - the evidence that the
-      extraction changed nothing; a difference names the cell. What the Trader and the runtime
+      extraction changed nothing; a difference names the cell - in every cell where something
+      NAMES a mode. The 72 cells where nothing does (no ``trading_mode`` line or the key with
+      no value, and TRADING_MODE unset) were recorded again with owner decision 14b
+      (2026-12-13, "a mode that nothing names is paper"): each resolved live at a46ee8a and
+      is now, word for word, the cell with ``trading_mode: paper`` in the file. What the Trader and the runtime
       are BUILT with was recorded again with owner decision 14a (2026-12-15): PAPER_TRADING no
       longer replaces their paper flag, which moved 324 cells (every cell that resolves with
       PAPER_TRADING set against its mode) and no identity. Each cell is resolved BY ITSELF, under its
@@ -43,13 +47,16 @@ WHAT IS HERE
     Sections 1-8b pass on the unmodified code and are unchanged by the extraction. Section 9
     was added with the extracted module: the pure function against the same recorded table,
     cell by cell, and against an oracle of its own - the rule as config.py spelt it inline at
-    a46ee8a, written out here and itself held to the recorded table - for every generated file
-    and environment; and a property that the function, from_yaml and the Container's
-    write-back can never disagree. The properties (and the two that fail today, BUG-86 and
-    BUG-87) are in ``tests/invariants/test_service_identity.py``.
+    a46ee8a, written out here WITH THAT COMMIT'S DEFAULTS and itself held to the recorded
+    table - for every generated file and environment; and a property that the function,
+    from_yaml and the Container's write-back can never disagree. Since decision 14b the
+    oracle is asked through ``the_rule_since_decision_14b``: the frozen rule itself wherever
+    something names a mode, and the frozen rule's answer for the same file with ``paper``
+    written in it where nothing does (section 10 says the same through the real stack). The
+    properties are in ``tests/invariants/test_service_identity.py``.
 
-THE RECORDED TABLE IS NOT A SPEC. It pins what the code DID, hazards included (an absent or null
-``trading_mode`` is live: BUG-87). When a deliberate change moves a cell, dump the new table
+THE RECORDED TABLE IS NOT A SPEC. It pins what the code DOES, hazards included. (Until decision
+14b an absent or null ``trading_mode`` was live: BUG-87.) When a deliberate change moves a cell, dump the new table
 (``MMR_DUMP_IDENTITY_LATTICE=/some/file pytest tests/test_identity_precedence.py -k lattice``),
 read the diff, and replace the file as a reviewed act.
 """
@@ -77,7 +84,7 @@ from trader.trading.service_identity import (
 )
 from trader.trading.trading_runtime import AccountNotPinnedError, Trader
 
-RECORDED = Path(__file__).with_name('identity_lattice_14a.tsv')
+RECORDED = Path(__file__).with_name('identity_lattice_14b.tsv')
 
 # Deliberately not the unit fixture: two accounts of each kind (the YAML's and the
 # environment's) and host-style ports in the YAML against the gateway container's in the
@@ -852,7 +859,10 @@ def render(answers: dict) -> str:
             '# every cell is as recorded at commit a46ee8a, BEFORE trader/trading/service_identity.py was\n'
             '# extracted. Re-recorded with owner decision 14a (BUG-86): PAPER_TRADING no longer replaces\n'
             '# the paper flag of the Trader or of the runtime - 324 cells moved in `trader ... paper=`,\n'
-            '# `pin=` and `runtime paper=`, none in `identity`. Not a spec - see that file.\n'
+            '# `pin=` and `runtime paper=`, none in `identity`. Re-recorded with owner decision 14b\n'
+            '# (BUG-87): a mode that nothing names is paper - the 72 cells with no value for the YAML\n'
+            '# key (absent, null) and TRADING_MODE unset moved from the live identity to the paper one\n'
+            '# and are, word for word, the cells with `paper` in the file. Not a spec - see that file.\n'
             '# yaml trading_mode\tTRADING_MODE\tPAPER_TRADING\tIB_ACCOUNT\tIB_SERVER_PORT\tanswer\n')
     return head + ''.join('\t'.join(labels) + '\t' + answer + '\n' for labels, answer in answers.items())
 
@@ -890,6 +900,25 @@ class TestTheLatticeAgainstTheRecordedAnswers:
         recorded = read_recorded()
         assert len(recorded) == 7 * 5 * 3 * 4 * 3 == 1260
         assert list(recorded) == [labels for labels, _, _ in lattice_cells()]
+
+    def test_the_recorded_cells_in_which_nothing_names_a_mode_are_the_paper_cells(self):
+        """Owner decision 14b, read off the table itself - so that a table dumped from a tree
+        that still defaults to live (as this one's predecessor was, in these 72 cells) cannot
+        be put in its place: where the file has no value for ``trading_mode`` and TRADING_MODE
+        is unset, the whole answer - identity, Trader, pin, runtime, executor - is the one
+        recorded for the same variables with ``trading_mode: paper`` in the file. Nowhere
+        else does the table say paper without something naming it."""
+        recorded = read_recorded()
+        nothing_names_a_mode = [labels for labels in recorded if labels[0] in ('absent', 'null') and labels[1] == 'unset']
+        assert len(nothing_names_a_mode) == 2 * 1 * 3 * 4 * 3 == 72
+        for labels in nothing_names_a_mode:
+            assert recorded[labels] == recorded[('paper',) + labels[1:]], labels
+            assert recorded[labels].startswith('identity mode=paper '), labels
+        # ... and an EMPTY TRADING_MODE over such a file is still a refusal, never the default
+        for labels in recorded:
+            if labels[0] in ('absent', 'null') and labels[1] == 'empty':
+                assert recorded[labels] == ("REFUSED ValueError: trading_mode must be 'paper' or 'live', got '' — "
+                                            "refusing to guess which account to trade"), labels
 
     def test_the_recorded_table_is_not_vacuous(self):
         """Every kind of answer is present, so a table of one repeated line cannot pass."""
@@ -971,7 +1000,8 @@ EDGES = [
     ('trading_mode: paper\n', {'IB_PAPER_PORT': ' '}, ValueError),
     ('trading_mode: paper\n', {'IB_LIVE_PORT': '\t'}, ValueError),               # the OTHER mode's port
     # A mode that YAML reads as something falsy - `false`, `off`, `0` - is still a STATED mode:
-    # it refuses like any other word. It is not "nothing names a mode" (which is live, BUG-87).
+    # it refuses like any other word. It is not "nothing names a mode" (which is paper: decision
+    # 14b; it was live, BUG-87).
     ('trading_mode: false\n', {}, ValueError),
     ('trading_mode: off\n', {}, ValueError),
     ('trading_mode: 0\n', {}, ValueError),
@@ -1111,9 +1141,15 @@ PARTIAL = [
                  id='TRADING_MODE=paper, the file has only the live account'),
     pytest.param(f'trading_mode: paper\nib_paper_account: {PAPER_ACCOUNT}\nib_live_account:\n', {'TRADING_MODE': 'live'},
                  NO_ACCOUNT_LIVE, id='TRADING_MODE=live, the file has only the paper account'),
-    # ... with no mode named anywhere, which is live today (BUG-87)
-    pytest.param(f'ib_paper_account: {PAPER_ACCOUNT}\n', {}, NO_ACCOUNT_LIVE,
-                 id='no mode anywhere (live, BUG-87), the file has only the paper account'),
+    # ... with no mode named anywhere, which is paper (owner decision 14b; until then it was
+    # live, BUG-87, and the first of these rows had NO account): a file with only the paper
+    # account has it, and a file with only the LIVE account has none - never the live one.
+    pytest.param(f'ib_paper_account: {PAPER_ACCOUNT}\n', {}, ('paper', PAPER_ACCOUNT, DEFAULT_PAPER, True),
+                 id='no mode anywhere (paper, decision 14b), the file has only the paper account'),
+    pytest.param(f'ib_live_account: {LIVE_ACCOUNT}\n', {}, NO_ACCOUNT_PAPER,
+                 id='no mode anywhere (paper, decision 14b), the file has only the live account'),
+    pytest.param(f'trading_mode:\nib_paper_account:\nib_live_account: {LIVE_ACCOUNT}\n', {}, NO_ACCOUNT_PAPER,
+                 id='trading_mode with no value (paper, decision 14b), no paper account beside the live account'),
     # ... beside the EMPTY IB_ACCOUNT compose forwards
     pytest.param(f'trading_mode: paper\nib_paper_account:\nib_live_account: {LIVE_ACCOUNT}\n', {'IB_ACCOUNT': ''},
                  NO_ACCOUNT_PAPER, id='paper, no paper account, an empty IB_ACCOUNT'),
@@ -1409,12 +1445,18 @@ class TestTheExtractedFunctionAgainstTheRecordedAnswers:
     def test_the_functions_defaults_are_config_pys(self):
         """The function is handed the dataclass defaults no other way than by repeating
         them; this holds the two to each other."""
-        assert DEFAULT_MODE == MMRConfig().trading_mode
+        assert DEFAULT_MODE == MMRConfig().trading_mode == 'paper'       # owner decision 14b (it was 'live')
+        assert MMRConfig().paper_trading is (DEFAULT_MODE == 'paper') is True
         assert DEFAULT_PAPER_PORT == IBConfig().paper_port == IB_PAPER_PORT
         assert DEFAULT_LIVE_PORT == IBConfig().live_port == IB_LIVE_PORT
         assert IBConfig().paper_account == IBConfig().live_account == ''
-        assert tuple(resolve_identity({}, {})) == (DEFAULT_MODE, '', DEFAULT_LIVE_PORT, False)
+        # A default-constructed config is ONE identity: the mode's port, never paper on the live port.
+        assert MMRConfig().ib.server_port == IBConfig().server_port == DEFAULT_PAPER_PORT
+        assert tuple(resolve_identity({}, {})) == ('paper', '', DEFAULT_PAPER_PORT, True)
+        assert tuple(resolve_identity({}, {})) == (
+            MMRConfig().trading_mode, MMRConfig().ib.account, MMRConfig().ib.server_port, MMRConfig().paper_trading)
         assert tuple(resolve_identity({'trading_mode': 'paper'}, {})) == ('paper', '', DEFAULT_PAPER_PORT, True)
+        assert tuple(resolve_identity({'trading_mode': 'live'}, {})) == ('live', '', DEFAULT_LIVE_PORT, False)
 
 
 # ── an oracle of its own ─────────────────────────────────────────────────────────────────────
@@ -1435,8 +1477,16 @@ def the_inline_rule_at_a46ee8a(raw: dict, env: dict) -> tuple:
     ``env.get(NAME)`` and nothing else changed. Left out: opening the file, the two API-key
     fallbacks and the path expansion, none of which reads a mode, an account or a port.
     Compare with ``git show a46ee8a:trader/config.py``.
+
+    FROZEN. The loop starts from the dataclass defaults, and those were that commit's:
+    ``trading_mode = 'live'``, ``paper_trading = False``, ``ib.server_port = 7496``. They are
+    written out below. While this copy took them from ``MMRConfig()`` it followed config.py:
+    the day the default mode changed (owner decision 14b) it answered paper where a46ee8a
+    answered live, and every comparison with it went on passing - an oracle that moves with
+    what it judges.
     """
     config = MMRConfig()
+    config.trading_mode, config.paper_trading, config.ib.server_port = 'live', False, 7496
 
     for flat_key, nested_path in config._FLAT_KEY_MAP.items():
         # Check env var override first (uppercase)
@@ -1491,14 +1541,45 @@ def the_inline_rule_at_a46ee8a(raw: dict, env: dict) -> tuple:
     return (config.trading_mode, config.ib.account, config.ib.server_port, config.paper_trading)
 
 
+def names_a_mode(raw: dict, env: dict) -> bool:
+    """Whether anything states a mode: the TRADING_MODE variable when it is SET (an empty one
+    is a statement - of no mode, and refuses), else a value for the file's ``trading_mode``."""
+    return env.get('TRADING_MODE') is not None or raw.get('trading_mode') is not None
+
+
+def the_rule_since_decision_14b(raw: dict, env: dict) -> tuple:
+    """What the configuration answers since owner decision 14b (2026-12-13), stated with the
+    frozen rule and nothing else:
+
+      * something names a mode - exactly what a46ee8a answered (or refused);
+      * nothing does - what a46ee8a answered for the SAME file and environment with
+        ``trading_mode: paper`` written in the file. "A mode that nothing names is paper",
+        and nothing else of the identity moves: the same account rule, the same port rule,
+        the same refusals in the same order.
+    """
+    if names_a_mode(raw, env):
+        return the_inline_rule_at_a46ee8a(raw, env)
+    return the_inline_rule_at_a46ee8a({**raw, 'trading_mode': 'paper'}, env)
+
+
 class TestTheInlineRuleWrittenOutHereIsTheOneRecorded:
     """An oracle is only as good as its own evidence. The copy above is held to everything
     that was recorded from a46ee8a through the real from_yaml: the 1,260-cell table and every
-    example whose answer is written out in sections 8 and 8b."""
+    example whose answer is written out in sections 8 and 8b - where something names a mode.
+    Where nothing does it must answer LIVE, as that commit did (the copy is frozen), and the
+    decided rule built from it must answer what is recorded today."""
 
     def test_it_reproduces_the_recorded_table_cell_by_cell(self):
-        moved = cells_that_differ_from_the_recorded_table(rule=the_inline_rule_at_a46ee8a)
+        """The decided rule gives every one of the 1,260 cells; the frozen copy gives all but
+        the 72 in which nothing names a mode, and answers the LIVE identity in each of those
+        (so it has not followed config.py's default)."""
+        moved = cells_that_differ_from_the_recorded_table(rule=the_rule_since_decision_14b)
         assert not moved, f'{len(moved)} of 1260 cells differ:\n' + '\n'.join(moved[:12])
+        frozen = cells_that_differ_from_the_recorded_table(rule=the_inline_rule_at_a46ee8a)
+        assert len(frozen) == 72
+        for line in frozen:
+            assert line.startswith(("('absent', 'unset', ", "('null', 'unset', ")), line
+            assert "recorded 'identity mode=paper " in line and "today 'identity mode=live " in line, line
 
     def test_it_reproduces_every_edge_input_and_every_refusal_word_for_word(self):
         wrong = []
@@ -1517,13 +1598,25 @@ class TestTheInlineRuleWrittenOutHereIsTheOneRecorded:
         assert not wrong, '\n'.join(wrong)
 
     def test_it_reproduces_every_file_that_states_only_part_of_the_identity(self):
-        wrong = []
+        """Every row that names a mode, by the frozen copy; every row, by the decided rule.
+        The three rows in which nothing names one are the ones the frozen copy answers LIVE."""
+        wrong, nothing_names_a_mode = [], []
         for param in PARTIAL:
             lines, env, expected = param.values
-            answer = the_inline_rule_at_a46ee8a(yaml.safe_load(_without_the_accounts_and_ports() + lines), env)
+            document = yaml.safe_load(_without_the_accounts_and_ports() + lines)
+            answer = the_rule_since_decision_14b(document, env)
             if answer != expected:
-                wrong.append(f'{param.id}: expected {expected!r}, the copy {answer!r}')
+                wrong.append(f'{param.id}: expected {expected!r}, the decided rule {answer!r}')
+            frozen = the_inline_rule_at_a46ee8a(document, env)
+            if names_a_mode(document, env):
+                if frozen != expected:
+                    wrong.append(f'{param.id}: expected {expected!r}, the copy {frozen!r}')
+            else:
+                nothing_names_a_mode.append(param.id)
+                if frozen[0] != 'live' or expected[0] != 'paper':
+                    wrong.append(f'{param.id}: the copy {frozen!r}, expected {expected!r}')
         assert not wrong, '\n'.join(wrong)
+        assert len(nothing_names_a_mode) == 3, nothing_names_a_mode
 
 
 # ── generated files and environments ──────────────────────────────────────────────────────────
@@ -1627,6 +1720,24 @@ ALWAYS_TRIED = [
     ({'trading_mode': 'paper', 'ib_account': 'DU_STATED', 'ib_paper_account': 'DU111'}, {'IB_ACCOUNT': 'U888'}),
 ]
 
+# Owner decision 14b, tried in every run of the properties that take ANY file and environment:
+# nothing names a mode (no key, the key with no value) - beside both accounts, beside only the
+# live one, beside IB_ACCOUNT / IB_SERVER_PORT, beside a port that refuses - and an EMPTY
+# TRADING_MODE or an empty text in the file, which are statements and still refuse.
+ALWAYS_TRIED_SINCE_14B = [
+    ({}, {}),
+    ({'ib_paper_account': 'DU111', 'ib_live_account': 'U999', 'ib_paper_port': 14004, 'ib_live_port': 14003}, {}),
+    ({'trading_mode': None, 'ib_paper_account': 'DU111', 'ib_live_account': 'U999'}, {}),
+    ({'trading_mode': None, 'ib_live_account': 'U999'}, {'IB_ACCOUNT': ''}),
+    ({'ib_paper_account': 'DU111', 'ib_live_account': 'U999'}, {'IB_ACCOUNT': 'U888', 'IB_SERVER_PORT': '4003'}),
+    ({'ib_paper_account': 'DU111', 'ib_live_account': 'U999', 'paper_trading': False}, {'PAPER_TRADING': 'false'}),
+    ({'ib_paper_port': 'abc', 'ib_live_account': 'U999'}, {}),
+    ({'ib_paper_account': 'DU111', 'ib_live_account': 'U999'}, {'TRADING_MODE': ''}),
+    ({'trading_mode': None, 'ib_paper_account': 'DU111'}, {'TRADING_MODE': ' '}),
+    ({'trading_mode': '', 'ib_paper_account': 'DU111', 'ib_live_account': 'U999'}, {}),
+    ({'trading_mode': False, 'ib_paper_account': 'DU111', 'ib_live_account': 'U999'}, {}),
+]
+
 # What a file and an environment can make the configuration raise: the mode refusal, and a
 # port that is not a whole number (int() raises ValueError for text and NaN, TypeError for a
 # list, OverflowError for infinity).
@@ -1654,11 +1765,22 @@ def _always_tried(test):
     return test
 
 
+def _always_tried_since_14b(test):
+    for case in ALWAYS_TRIED_SINCE_14B:
+        test = example(case=case)(test)
+    return test
+
+
 class TestTheFunctionIsTheInlineRule:
     """resolve_identity against the rule as it was written inline, with no file, no process
     environment and no contract in between. Every example is one comparison of two answers:
     it holds or fails the same with deal switched off, and does not depend on which fields
-    from_yaml's loop happens to fill."""
+    from_yaml's loop happens to fill.
+
+    Since owner decision 14b the function is NOT the inline rule in one place, and the
+    comparison says exactly where: something names a mode - the frozen rule's answer, word
+    for word; nothing does - the frozen rule's answer for the same file with ``paper`` in it
+    (``the_rule_since_decision_14b``)."""
 
     @given(case=a_file_and_environment_that_resolve())
     @_always_tried
@@ -1675,14 +1797,64 @@ class TestTheFunctionIsTheInlineRule:
 
     @given(case=ANY_FILE_AND_ENVIRONMENT)
     @_always_tried
+    @_always_tried_since_14b
     @settings(max_examples=2000, deadline=None)
     def test_for_any_file_and_environment_the_same_answer_or_the_same_refusal(self, case):
         """For ALL values the keys can hold, unusable ones included: the same four values,
         or the same exception with the same message. A refusal the function ADDS where the
         inline code answered is a difference like any other."""
         document, env = case
-        assert _outcome(lambda: tuple(resolve_identity(document, env))) == \
-            _outcome(lambda: the_inline_rule_at_a46ee8a(document, env))
+        today = _outcome(lambda: tuple(resolve_identity(document, env)))
+        assert today == _outcome(lambda: the_rule_since_decision_14b(document, env))
+        before = _outcome(lambda: the_inline_rule_at_a46ee8a(document, env))
+        if names_a_mode(document, env):
+            # A mode that IS stated is read exactly as it was: the same four values or the same refusal.
+            assert today == before
+        elif len(today) == 4:
+            # Nothing names one: paper, on the account and port the paper mode has - where
+            # a46ee8a answered live. An EMPTY variable is not "nothing" (names_a_mode).
+            mode, account, port, paper = today
+            assert (mode, paper) == ('paper', True) and before[0] == 'live'
+            if not env.get('IB_ACCOUNT'):
+                stated = env['IB_PAPER_ACCOUNT'] if 'IB_PAPER_ACCOUNT' in env else document.get('ib_paper_account')
+                assert account == ('' if stated is None else str(stated))
+            else:
+                assert account == env['IB_ACCOUNT'] == before[1]        # IB_ACCOUNT still replaces it
+            if env.get('IB_SERVER_PORT'):
+                assert port == int(env['IB_SERVER_PORT']) == before[2]  # and IB_SERVER_PORT the port
+        else:
+            # ... or the refusal a46ee8a raised for the same input (a port that is no whole
+            # number: read before the mode is judged).
+            assert today == before
+
+    def test_the_any_family_reaches_files_in_which_nothing_names_a_mode(self):
+        """What the property above is worth for decision 14b, counted with a fixed seed: how
+        often the generator draws a file and environment in which nothing names a mode, and
+        how often such a draw RESOLVES (so that the paper identity is compared, not only a
+        port refusal)."""
+        seen = {'drawn': 0, 'nothing names a mode': 0, 'and it resolves': 0, 'beside IB_ACCOUNT': 0,
+                'an empty TRADING_MODE over a file with no mode': 0}
+
+        @given(case=ANY_FILE_AND_ENVIRONMENT)
+        @settings(max_examples=600, deadline=None, derandomize=True, database=None)
+        def count(case):
+            document, env = case
+            seen['drawn'] += 1
+            if env.get('TRADING_MODE') == '' and document.get('trading_mode') is None:
+                seen['an empty TRADING_MODE over a file with no mode'] += 1
+            if names_a_mode(document, env):
+                return
+            seen['nothing names a mode'] += 1
+            if len(_outcome(lambda: tuple(resolve_identity(document, env)))) == 4:
+                seen['and it resolves'] += 1
+                seen['beside IB_ACCOUNT'] += bool(env.get('IB_ACCOUNT'))
+
+        count()
+        assert seen['drawn'] >= 500, seen
+        assert seen['nothing names a mode'] >= 0.15 * seen['drawn'], seen
+        assert seen['and it resolves'] >= 0.03 * seen['drawn'], seen
+        assert seen['beside IB_ACCOUNT'] >= 3, seen
+        assert seen['an empty TRADING_MODE over a file with no mode'] >= 3, seen
 
     def test_the_files_that_resolve_reach_both_modes_and_every_shape_that_was_missed(self):
         """What the first property is worth: the generator it draws from, counted. The
@@ -1736,13 +1908,15 @@ class TestTheFunctionAndFromYamlNeverDisagree:
     @example(case=({'trading_mode': 'paper', 'ib_paper_account': ' DU111 '}, {}))
     @example(case=({'trading_mode': 'live', 'ib_paper_account': 'DU111'}, {'TRADING_MODE': '\t'}))
     @_always_tried
+    @_always_tried_since_14b
     @settings(max_examples=400, deadline=None)
     def test_for_any_file_and_environment(self, scratch_yaml, case):
         """For ALL documents and environments over the keys the rule reads - half of them
         drawn so that they resolve, in either mode, half from every value the keys can hold:
         from_yaml on the file and resolve_identity on its parsed mapping give the same four
         values or raise the same exception with the same message - and so do the Container's
-        write-back and the rule as it was written inline before the extraction.
+        write-back and the rule as it was written inline before the extraction (asked, since
+        owner decision 14b, with ``paper`` in the file where nothing names a mode).
 
         Also what the moved lines used to say in so many words: with no IB_ACCOUNT /
         IB_SERVER_PORT, the active account and port are the typed config's OWN per-mode
@@ -1761,7 +1935,7 @@ class TestTheFunctionAndFromYamlNeverDisagree:
                 patch.setenv(name, value)
 
             expected = _outcome(lambda: tuple(resolve_identity(parsed, env)))
-            assert _outcome(lambda: the_inline_rule_at_a46ee8a(parsed, env)) == expected
+            assert _outcome(lambda: the_rule_since_decision_14b(parsed, env)) == expected
             config = _outcome(lambda: MMRConfig.from_yaml(str(scratch_yaml)))
             if isinstance(config, MMRConfig):
                 assert typed_fields(config) == expected
@@ -1789,3 +1963,129 @@ class TestTheFunctionAndFromYamlNeverDisagree:
 
 def typed_fields(config: MMRConfig) -> tuple:
     return (config.trading_mode, config.ib.account, config.ib.server_port, config.paper_trading)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 10. A mode that nothing names is paper (owner decision 14b, 2026-12-13) - through the real stack
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# Until this decision a trader.yaml with no value for `trading_mode`, read by a process with no
+# TRADING_MODE, selected the LIVE account and the live port (BUG-87): real money by omission.
+# The three rules of the decision, each through the real from_yaml, Container, Trader and
+# StrategyRuntime - the way the two services are built:
+#
+#   1. nothing names a mode (no line, the key with no value, `~`, `null`): mode paper - the
+#      paper account (`ib_paper_account`, or a non-empty IB_ACCOUNT), the paper port, flag True;
+#   2. a mode that IS stated is read exactly as before: the variable beats the file, any word
+#      other than paper or live refuses, and an EMPTY TRADING_MODE still refuses;
+#   3. nothing else of the identity moves: IB_ACCOUNT and IB_SERVER_PORT still replace what
+#      the mode chose - and the trader's pin is then what refuses a live account under paper.
+
+NOTHING_NAMES_A_MODE = {
+    'no line': '',
+    'the key with no value': 'trading_mode:\n',
+    'a tilde': 'trading_mode: ~\n',
+    'null': 'trading_mode: null\n',
+    'Null, and a comment': 'trading_mode: Null   # set by hand\n',
+}
+
+
+class TestAModeThatNothingNamesIsPaper:
+    @pytest.mark.parametrize('lines', list(NOTHING_NAMES_A_MODE.values()), ids=list(NOTHING_NAMES_A_MODE))
+    def test_every_process_resolves_the_paper_account_the_paper_port_and_the_paper_flag(self, stack, lines):
+        """Rule 1. The file configures BOTH accounts and both ports; no variable is set."""
+        path = stack.write('trader.yaml', lines)
+        assert yaml.safe_load(Path(path).read_text()).get('trading_mode') is None      # the file names none
+        config = MMRConfig.from_yaml(path)
+        assert typed_fields(config) == ('paper', PAPER_ACCOUNT, PAPER_PORT, True)
+        container = Container(path)
+        assert written_back(container) == typed(container) == ('paper', PAPER_ACCOUNT, PAPER_PORT, True)
+        trader = stack.trader(container)
+        assert (trader.ib_account, trader.ib_server_port, trader.paper_trading) == (PAPER_ACCOUNT, PAPER_PORT, True)
+        trader._assert_account_pinned([PAPER_ACCOUNT, LIVE_ACCOUNT])            # starts, on the paper account
+        runtime = stack.runtime(container)
+        assert (runtime.paper_trading, runtime.trading_mode, runtime.ib_server_port) == (True, 'paper', PAPER_PORT)
+
+    @pytest.mark.parametrize('lines', list(NOTHING_NAMES_A_MODE.values()), ids=list(NOTHING_NAMES_A_MODE))
+    def test_a_file_with_only_the_live_account_gets_no_account_and_the_trader_does_not_start(self, stack, lines):
+        """Rule 1, where it newly REFUSES: only `ib_live_account` is filled in. It started on
+        that account (live, port 7496) until the decision; now the mode is paper, the paper
+        mode has no account, and the real pin refuses - against a gateway that manages it."""
+        path = stack.write('trader.yaml', lines + f'ib_live_account: {LIVE_ACCOUNT}\n',
+                           base=_without_the_accounts_and_ports())
+        container = Container(path)
+        assert written_back(container) == ('paper', '', DEFAULT_PAPER, True)
+        trader = stack.trader(container)
+        assert (trader.ib_account, trader.paper_trading) == ('', True)
+        with pytest.raises(AccountNotPinnedError, match='no ib_account configured'):
+            trader._assert_account_pinned([LIVE_ACCOUNT])
+
+    @pytest.mark.parametrize('lines', list(NOTHING_NAMES_A_MODE.values()), ids=list(NOTHING_NAMES_A_MODE))
+    @pytest.mark.parametrize('port', [None, '4003'])
+    def test_a_live_ib_account_is_still_the_account_and_the_real_pin_refuses_to_start_on_it(self, stack, lines, port):
+        """Rule 3, and the other start that is newly refused: IB_ACCOUNT (and IB_SERVER_PORT)
+        still replace what the mode chose, compared with nothing - so the Trader holds the
+        live id under the paper flag, and its pin refuses where, until the decision, the
+        service started LIVE on that account."""
+        path = stack.write('trader.yaml', lines)
+        stack.env(IB_ACCOUNT='U888', IB_SERVER_PORT=port)
+        container = Container(path)
+        assert written_back(container) == ('paper', 'U888', int(port) if port else PAPER_PORT, True)
+        trader = stack.trader(container)
+        assert (trader.ib_account, trader.paper_trading) == ('U888', True)
+        with pytest.raises(AccountNotPinnedError, match='trading_mode is "paper" but ib_account "U888" looks live'):
+            trader._assert_account_pinned(['U888'])
+
+    @pytest.mark.parametrize('lines', list(NOTHING_NAMES_A_MODE.values()), ids=list(NOTHING_NAMES_A_MODE))
+    def test_a_paper_ib_account_and_port_replace_the_files_and_the_trader_starts_on_them(self, stack, lines):
+        """Rule 3, the start that is newly PERMITTED: with a D id in IB_ACCOUNT such a file
+        resolved live and the pin refused it; now it is a paper trader on that paper account."""
+        path = stack.write('trader.yaml', lines)
+        stack.env(IB_ACCOUNT='DU222', IB_SERVER_PORT='4004')
+        container = Container(path)
+        assert written_back(container) == ('paper', 'DU222', 4004, True)
+        trader = stack.trader(container)
+        assert (trader.ib_account, trader.ib_server_port, trader.paper_trading) == ('DU222', 4004, True)
+        trader._assert_account_pinned(['DU222'])
+
+    @pytest.mark.parametrize('lines', list(NOTHING_NAMES_A_MODE.values()), ids=list(NOTHING_NAMES_A_MODE))
+    @pytest.mark.parametrize('stated, expected', [
+        ('live', ('live', LIVE_ACCOUNT, LIVE_PORT, False)),
+        (' LIVE ', ('live', LIVE_ACCOUNT, LIVE_PORT, False)),
+        ('paper', ('paper', PAPER_ACCOUNT, PAPER_PORT, True)),
+        ('', ValueError), (' ', ValueError), ('papr', ValueError), ('null', ValueError), ('~', ValueError),
+    ])
+    def test_a_mode_the_variable_states_is_read_as_it_always_was_and_an_empty_one_still_refuses(
+            self, stack, lines, stated, expected):
+        """Rule 2. The default is for a mode that NOTHING names. TRADING_MODE set is a
+        statement: `live` is live over such a file, and an empty or blank variable, a word
+        that is no mode, and the WORDS `null` and `~` (text in a variable, not a YAML null)
+        refuse to start - none of them falls back to paper."""
+        path = stack.write('trader.yaml', lines)
+        stack.env(TRADING_MODE=stated)
+        if isinstance(expected, tuple):
+            assert typed_fields(MMRConfig.from_yaml(path)) == written_back(Container(path)) == expected
+        else:
+            for build in (MMRConfig.from_yaml, Container):
+                with pytest.raises(ValueError) as refusal:
+                    build(path)
+                assert str(refusal.value) == (f"trading_mode must be 'paper' or 'live', got {stated!r} — "
+                                              "refusing to guess which account to trade")
+
+    @pytest.mark.parametrize('lines, expected', [
+        ('trading_mode: live\n', ('live', LIVE_ACCOUNT, LIVE_PORT, False)),
+        ('trading_mode: LIVE\n', ('live', LIVE_ACCOUNT, LIVE_PORT, False)),
+        ('trading_mode: paper\n', ('paper', PAPER_ACCOUNT, PAPER_PORT, True)),
+        ('trading_mode: ""\n', ValueError), ('trading_mode: "null"\n', ValueError), ('trading_mode: "~"\n', ValueError),
+        ('trading_mode: false\n', ValueError), ('trading_mode: papr\n', ValueError),
+    ])
+    def test_a_mode_the_file_states_is_read_as_it_always_was(self, stack, lines, expected):
+        """Rule 2, for the file: a word is a statement - `live` is live, and an EMPTY text,
+        the quoted words "null" and "~", a YAML false and a misspelling all refuse. Only a
+        key with NO VALUE is "nothing names a mode"."""
+        path = stack.write('trader.yaml', lines)
+        if isinstance(expected, tuple):
+            assert typed_fields(MMRConfig.from_yaml(path)) == written_back(Container(path)) == expected
+        else:
+            for build in (MMRConfig.from_yaml, Container):
+                with pytest.raises(ValueError, match="trading_mode must be 'paper' or 'live'"):
+                    build(path)

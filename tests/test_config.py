@@ -23,8 +23,9 @@ class TestMMRConfig:
         minimal.write_text("ib_server_address: 10.0.0.1\n")
         config = MMRConfig.from_yaml(str(minimal))
         assert config.ib.server_address == '10.0.0.1'
-        # Default trading_mode is 'live' → live port
-        assert config.ib.server_port == IB_LIVE_PORT
+        # A mode that nothing names is paper (owner decision 14b; it was live) → paper port
+        assert config.trading_mode == 'paper' and config.paper_trading is True
+        assert config.ib.server_port == IB_PAPER_PORT
         # duckdb_path is resolved to absolute against project root
         assert config.storage.duckdb_path.endswith('data/mmr.duckdb')
         assert os.path.isabs(config.storage.duckdb_path)
