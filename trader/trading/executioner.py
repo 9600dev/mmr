@@ -11,7 +11,8 @@ from reactivex.disposable import Disposable
 from reactivex.subject import Subject
 from trader.common.exceptions import trader_exception, TraderException
 from trader.common.ib_compat import (
-    DEFAULT_TIF, OrderNotSent, ensure_tif, is_inventory_listing_route, new_limit_order, new_market_order,
+    DEFAULT_TIF, OrderNotSent, blank_exchange_route, ensure_tif, is_inventory_listing_route, new_limit_order,
+    new_market_order,
     new_ticker, num, num_or_none, reported, set_order_number,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging
@@ -471,9 +472,9 @@ class TradeExecutioner():
             if getattr(contract, 'secType', '') in ('STK', 'OPT') and primary:
                 # US listings route SMART. Elsewhere SMART is a per-listing
                 # capability (some SEHK names reject it), but the primary
-                # listing exchange is always a valid direct route.
-                us_venues = {'NYSE', 'NASDAQ', 'AMEX', 'ARCA', 'BATS', 'IEX', 'ISLAND', 'NYSEARCA'}
-                route = 'SMART' if (primary in us_venues or getattr(contract, 'currency', '') == 'USD') else primary
+                # listing exchange is always a valid direct route. One rule,
+                # shared with Trader.routable_contract (decision 77).
+                route = blank_exchange_route(primary, getattr(contract, 'currency', ''))
                 logging.info('routing %s (conId %s) via %s: contract had no exchange (primaryExchange %s)',
                              getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'),
                              route, primary)

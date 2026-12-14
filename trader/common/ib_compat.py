@@ -42,6 +42,7 @@ import dataclasses
 import math
 import sys
 
+import deal
 from ib_async import IB, AccountValue, Contract, IBDefaults, Order, Ticker
 from ib_async.order import orderDecimal
 
@@ -521,3 +522,35 @@ def is_inventory_listing_route(contract: Any) -> bool:
     sec_type = str(getattr(contract, 'secType', '') or '').strip().upper()
     return (bool(exchange) and primary in ('', exchange) and sec_type in ('STK', 'ETF')
             and exchange in US_LISTING_VENUES)
+
+
+@deal.pre(lambda primary, currency: bool(primary.strip()))
+@deal.ensure(lambda primary, currency, result: result in ('SMART', primary.strip().upper()))
+@deal.ensure(lambda primary, currency, result:
+             result == 'SMART' or not (primary.strip().upper() in US_LISTING_VENUES or currency == 'USD'))
+@deal.safe
+def blank_exchange_route(primary: str, currency: Optional[str]) -> str:
+    """The exchange an order goes to when a stock or an option contract
+    names NO exchange and ``primary`` as its listing: ``'SMART'`` when the
+    listing is a US listing venue or the instrument is in US dollars,
+    otherwise the listing exchange (upper-cased, blanks around it dropped).
+
+    One rule for every server path (owner decision 77, 2026-12-13). Until
+    then the placement chokepoint and ``Trader.routable_contract`` each had
+    their own - SMART for eight US venues or USD and otherwise the listing,
+    against SMART whatever the listing - and named two venues for one
+    contract in 48 of 276 cells (BUG-161). US listings route through SMART;
+    elsewhere SMART is a per-listing capability (some SEHK names refuse it),
+    and the listing exchange is always a valid direct route.
+
+    The currency is compared as it is written: ``'usd'`` in lower case, a
+    blank and ``None`` are not US dollars, as they were not at the
+    chokepoint. The listing is read whatever its case.
+
+    Not for a contract that names an exchange, for one with no listing, or
+    for any other security type: the callers decide those, as before.
+    """
+    listing = primary.strip().upper()
+    if listing in US_LISTING_VENUES or currency == 'USD':
+        return 'SMART'
+    return listing

@@ -14,8 +14,8 @@ from trader.common.dataclass_cache import DataClassCache, DataClassEvent, Update
 from trader.common.exceptions import trader_exception, TraderConnectionException, TraderException
 from trader.common.helpers import ListHelper
 from trader.common.ib_compat import (
-    DEFAULT_TIF, UNSET_DOUBLE, account_money, forget_unanswered, is_inventory_listing_route, listing_lookup,
-    new_limit_order, new_market_order, new_order, new_stop_order, new_ticker, num, num_or_none,
+    DEFAULT_TIF, UNSET_DOUBLE, account_money, blank_exchange_route, forget_unanswered, is_inventory_listing_route,
+    listing_lookup, new_limit_order, new_market_order, new_order, new_stop_order, new_ticker, num, num_or_none,
     set_order_number,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging, TRACE
@@ -5900,6 +5900,11 @@ class Trader():
           broker record, but the same direct route, and nothing in MMR asks
           for it on purpose (``is_inventory_listing_route``).
 
+        A stock or an option of the first shape goes where
+        ``ib_compat.blank_exchange_route`` says, as it does from the
+        placement chokepoint: SMART for a US listing or a US-dollar
+        instrument, otherwise its listing exchange.
+
         The conId is kept exactly; only the routing venue changes. A contract
         that names a route and a DIFFERENT listing is returned as a copy,
         unchanged. A non-US listing exchange in ``exchange`` is left alone:
@@ -5916,6 +5921,12 @@ class Trader():
         sec_type = (routed.secType or '').upper()
         if sec_type == 'CASH':
             routed.exchange = 'IDEALPRO'
+        elif sec_type in ('STK', 'OPT') and str(routed.primaryExchange or '').strip():
+            # A listed stock or option that names no exchange: the one rule
+            # the placement chokepoint applies too (decision 77) - SMART for
+            # a US listing or a US-dollar instrument, otherwise its listing
+            # exchange.
+            routed.exchange = blank_exchange_route(str(routed.primaryExchange), routed.currency)
         elif sec_type in {'STK', 'ETF', 'OPT', 'WAR', 'CFD', 'BOND', 'FUND', ''}:
             routed.exchange = 'SMART'
         elif (routed.primaryExchange or '').strip():
