@@ -33,15 +33,23 @@ operation sequences and compares all three after every step (harms 1, 3, 5, 6
 at the journals themselves). PART II drives the real ``Trader`` - intent
 claim, gates, chokepoint, reduction coordinator, lifecycle tracker - against a
 broker that counts what reaches it, through restarts and journal outages
-(harms 1-4 end to end). PART III states four properties the code does not
+(harms 1-4 end to end). PART III states three properties the code does not
 satisfy today; each is pinned ``xfail(strict)`` and names its defect.
 
-Two limits are part of the model, because they are part of the design:
+Three limits are part of the model, because they are part of the design:
 
   * A claim held only in memory dies with the process (``EmergencyOrderJournal``
     says so: it "cannot claim crash durability"; the broker's orderRef carries
     the intent id for whoever reconciles). After a restart such an intent may
     be granted, and sent, once more. PART II counts those and allows no others.
+  * While the durable claim of an id cannot be read, what refuses a repeat is
+    the memory of the process that reserved an order under it (owner decision
+    62). That memory dies with the process too, and it holds only ids that
+    RESERVED an order: a repeat made by a later process while the journal is
+    still down is granted once, and an id under which this process reserved
+    no order (refused for good, or claimed and never reserved) is evaluated
+    again when it is asked in an outage. PART II generates the repeat the
+    memory refuses and leaves those two out (``IntentMachine._again``).
   * The one automatic release of shares without broker evidence (a send this
     session never saw, thirty seconds on) reads the clock. PART II never meets
     its conditions; PART III and tests/test_phantom_settlement_audit.py pin it
@@ -1041,6 +1049,7 @@ _EVERY_SITUATION = (
     'a send never reached the wire',
     'a request was refused before any order was reserved',
     'a request whose order was reserved was asked again',
+    'a request whose order this process reserved was asked again while its durable claim could not be read',
     'a request refused for good was asked again',
     'another request was made under a used id',
     'the broker reported an order finished',
@@ -1161,6 +1170,18 @@ class IntentMachine(RuleBasedStateMachine):
         self._again(intent, wire, storage)
         return intent
 
+    @rule(target=requests, kind=_KINDS, path=_PATHS, quantity=_QUANTITIES, owner=_OWNERS, wire=_WIRE,
+          outage=st.sampled_from(_OUTAGES_THAT_HIDE_A_DURABLE_CLAIM), again=_WIRE)
+    def a_request_is_asked_again_by_the_process_that_reserved_its_order_while_the_claim_cannot_be_read(
+            self, kind, path, quantity, owner, wire, outage, again):
+        """Claimed and reserved durably, handed to the wire; then the journal
+        cannot say so. The process that reserved the order still knows, and
+        sends nothing under that id whatever became of the send (``_again``
+        holds it; owner decision 62)."""
+        intent = self._new(kind, path, quantity, owner, wire, 'healthy', True)
+        self._again(intent, again, outage)
+        return intent
+
     @precondition(lambda self: self.station.number < _MOST_RESTARTS)
     @rule(target=requests, path=_PATHS, quantity=_QUANTITIES, owner=_OWNERS,
           outage=st.sampled_from(_OUTAGES_THAT_HIDE_A_DURABLE_CLAIM), wire=_WIRE)
@@ -1251,12 +1272,31 @@ class IntentMachine(RuleBasedStateMachine):
             # Pinned in PART III (4).
             return
         durable, memory = self.station.claims(intent)
-        if storage in _OUTAGES_THAT_HIDE_A_DURABLE_CLAIM and durable is not None and memory is None:
-            # Not generated: while the durable claim cannot be read the
-            # in-memory journal grants the id afresh. Pinned in PART III.
+        hidden = storage in _OUTAGES_THAT_HIDE_A_DURABLE_CLAIM and durable is not None and memory is None
+        # This process handed an order of this intent to the wire - so it had
+        # reserved one, and has not given it back (a send a closed socket
+        # refused is not among `sends`).
+        reserved_here = any(send.intent == intent and send.station == self.station.number
+                            for send in self.broker.sends)
+        if hidden and not reserved_here:
+            # Not generated: while the durable claim cannot be read, an id
+            # under which THIS process reserved no order is granted afresh by
+            # the in-memory journal - one a process before this one sent, one
+            # refused for good, one claimed and never reserved. A limit of
+            # the model (see the top of this file).
             storage = 'healthy'
         asked = self._ask(intent, self.made[intent], wire, storage)
         holder = memory or durable              # the journal that answers for this id
+        if hidden and reserved_here:
+            # The journal that holds the claim cannot say so, and the process
+            # that reserved the order still knows: nothing is sent, whatever
+            # became of the order, and the caller is not told "nothing was
+            # sent".
+            assert not asked.new, f'{intent} was sent again while its durable claim could not be read'
+            assert not asked.result.is_success() and not asked.told_nothing_was_sent
+            assert self.station.claims(intent) == (durable, None), 'the refused repeat was claimed in memory'
+            _SEEN['a request whose order this process reserved was asked again '
+                  'while its durable claim could not be read'] += 1
         if asked.spent:
             _SEEN['a request whose order was reserved was asked again'] += 1
         elif holder is not None and holder['status'] != 'RETRYABLE':
@@ -1470,7 +1510,7 @@ def test_a_send_refused_by_a_closed_socket_is_neither_reserved_nor_counted_and_i
 
 
 # ===========================================================================
-# PART III - four properties the code does not satisfy today
+# PART III - three properties the code does not satisfy today
 # ===========================================================================
 # Each is a counterexample to a harm stated at the top of this file, found on
 # the unmodified code and pinned here ``xfail(strict)``: the marker expires
@@ -1590,10 +1630,6 @@ def test_capacity_is_never_released_without_a_record(failure):
 
 # -- 3. one intent, two orders ---------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason=(
-    'WP-14 finding (no register id yet): while the durable journal cannot be read or its claim written, '
-    '_run_order_intent grants an exit a fresh claim in memory without knowing the durable journal already '
-    'holds that intent with an order reserved - the same intent is sent to the broker a second time'))
 @pytest.mark.parametrize('quantity', [5, 5000], ids=['part-of-the-position', 'the-whole-position'])
 @pytest.mark.parametrize('outage', _OUTAGES_THAT_HIDE_A_DURABLE_CLAIM)
 @pytest.mark.parametrize('path', ['expressive', 'simple', 'standalone'])
