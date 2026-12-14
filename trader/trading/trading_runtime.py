@@ -3315,6 +3315,10 @@ class Trader():
             # the exception arm compares it with this one.
             started = journal
             journal_token = _CURRENT_JOURNAL.set(started)
+            # What the placement RETURNED, kept for the exception arm: when the
+            # journal read or write that follows the send fails, the caller is
+            # told which order went out (BUG-185).
+            result = None
             try:
                 result = await call(*args, **kwargs)
                 if isinstance(result, Observable):
@@ -3371,6 +3375,38 @@ class Trader():
                     status = 'UNKNOWN'
                 failure = SuccessFail.fail(error=f'{status}: intent {intent_id}: {ex}')
                 failure.client_intent_id = intent_id
+                if status == 'UNKNOWN' and isinstance(result, SuccessFail):
+                    # The placement had RETURNED: what raised is the journal
+                    # read or write that follows the send. The order numbers
+                    # it returned (and the outcome of an order through zero)
+                    # were dropped here, and the caller was told 'UNKNOWN:
+                    # intent X: database is locked' and not which order
+                    # (BUG-185). They are named, in the text and as a field.
+                    # The verdict is the one computed above - UNKNOWN - and
+                    # the "nothing was sent" mark below is never reached for
+                    # it. A placement that RAISED returned nothing and is
+                    # answered exactly as before.
+                    placed_outcome = (result.obj if isinstance(result.obj, dict)
+                                      else getattr(result, 'execution_outcome', None))
+                    placed_ids: list = []
+                    if isinstance(placed_outcome, dict):
+                        for half in placed_outcome.values():
+                            if isinstance(half, dict):
+                                placed_ids.extend(half.get('order_ids') or [])
+                    for trade in (result.obj if isinstance(result.obj, (list, tuple)) else
+                                  [] if isinstance(result.obj, dict) else [result.obj]):
+                        placed_ids.append(getattr(getattr(trade, 'order', None), 'orderId', None))
+                    placed_ids = list(dict.fromkeys(
+                        order_id for order_id in placed_ids
+                        if isinstance(order_id, int) and not isinstance(order_id, bool) and order_id > 0))
+                    if placed_ids:
+                        failure.error = f'{failure.error}; broker order id(s) {placed_ids}'
+                        failure.broker_order_ids = placed_ids
+                    if isinstance(placed_outcome, dict) and 'reduction' in placed_outcome:
+                        failure.execution_outcome = placed_outcome
+                        if (placed_outcome.get('opening') or {}).get('status') != 'SUBMITTED':
+                            failure.error = (f'{failure.error} (the closing part of an order through zero; '
+                                             'its opening part is not among them)')
                 if (status == 'REJECTED' or (status == 'RETRYABLE' and operation == 'simple')) and journal is started:
                     # "Nothing was sent": the statement the branch above makes
                     # for a refusal that comes back as a result, made here for

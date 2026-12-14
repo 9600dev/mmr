@@ -13,6 +13,8 @@ that.
   * BUG-181: the answers given before any placement runs name the request,
     and the replay of a refused record from the stored journal repeats
     "nothing was sent" when it holds no order under the id.
+  * BUG-185: an UNKNOWN reply after a storage failure that follows the send
+    names the order that went out.
 """
 import inspect
 
@@ -269,4 +271,112 @@ async def test_a_request_made_while_the_journal_cannot_be_claimed_carries_its_id
         assert first.is_success(), first.error
         assert not again.is_success() and again.not_submitted is False
         assert _sent(server) == [('MKT', 'SELL', 40.0)], 'the exit goes out once, journal or no journal'
+
+
+# ---------------------------------------------------------------------------
+# BUG-185: storage fails right after the order has gone to the broker
+# ---------------------------------------------------------------------------
+
+def _journal_that_cannot_say_how_it_ended(server, lasting):
+    """The journal read that follows the send fails - once (a lock that was
+    held and then freed) or from then on (and the write of the outcome too)."""
+    journal = server.server_order_journal()
+    read, finish = journal.get, journal.finish
+    failed = []
+
+    def unavailable(*args, **kwargs):
+        if lasting == 'once' and failed:
+            return read(*args, **kwargs)
+        failed.append(1)
+        raise OSError('database is locked')
+
+    journal.get = unavailable
+    if lasting == 'from then on':
+        journal.finish = unavailable
+
+    def heal():
+        journal.get, journal.finish = read, finish
+
+    return heal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('lasting', ['once', 'from then on'])
+@pytest.mark.parametrize('path', ['expressive', 'simple', 'standalone'])
+async def test_an_unknown_reply_after_a_storage_failure_names_the_order_that_went_out(servers, path, lasting):
+    """As found: 'UNKNOWN: intent the-intent: database is locked' and not
+    which order. The verdict and the mark are as they were."""
+    server = servers(held=100)
+    heal = _journal_that_cannot_say_how_it_ended(server, lasting)
+    try:
+        result = await _send(server, path, 'SELL', 40, 'the-intent')
+    finally:
+        heal()
+
+    assert _sent(server) == [('STP' if path == 'standalone' else 'MKT', 'SELL', 40.0)]
+    order_id = server.placed[0].order.orderId
+    assert not result.is_success() and result.not_submitted is False
+    assert str(result.error).startswith('UNKNOWN: intent the-intent: database is locked')
+    assert f'; broker order id(s) [{order_id}]' in str(result.error)
+    assert result.client_intent_id == 'the-intent'
+    if path != 'simple':            # the direct path's reply is rebuilt from the words alone
+        assert result.broker_order_ids == [order_id]
+    assert _claim(server, 'the-intent') == ('UNKNOWN' if lasting == 'once' else 'SUBMITTING', 1)
+
+
+@pytest.mark.asyncio
+async def test_an_order_through_zero_keeps_its_partly_placed_outcome_through_a_storage_failure(servers):
+    server = servers(held=100, gate=False)          # the reduction goes out; the opening part has no gate
+    heal = _journal_that_cannot_say_how_it_ended(server, 'from then on')
+    try:
+        result = await _send(server, 'expressive', 'SELL', 130, 'the-intent')
+    finally:
+        heal()
+
+    assert _sent(server) == [('MKT', 'SELL', 100.0)]
+    order_id = server.placed[0].order.orderId
+    assert not result.is_success() and result.not_submitted is False
+    assert str(result.error).startswith('UNKNOWN: intent the-intent: database is locked')
+    assert f'; broker order id(s) [{order_id}]' in str(result.error)
+    assert 'its opening part is not among them' in str(result.error)
+    assert result.broker_order_ids == [order_id]
+    assert result.execution_outcome['reduction'] == {'status': 'SUBMITTED', 'quantity': 100.0,
+                                                     'order_ids': [order_id]}
+    assert result.execution_outcome['opening']['status'] == 'REJECTED'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['expressive', 'simple', 'standalone'])
+async def test_a_placement_that_raised_returned_no_order_and_is_answered_as_it_was(servers, path):
+    """Control: the send itself did not report back. Nothing was returned, so
+    nothing is named; the words are the ones this reply always had."""
+    server = servers(held=100)
+
+    async def no_receipt(contract, order):
+        raise ConnectionError('the send did not report back')
+
+    server.client.subscribe_place_order.side_effect = no_receipt
+    result = await _send(server, path, 'SELL', 40, 'the-intent')
+
+    assert not result.is_success() and result.not_submitted is False
+    assert 'broker order id(s)' not in str(result.error)
+    assert not hasattr(result, 'broker_order_ids')
+    assert _claim(server, 'the-intent') == ('UNKNOWN', 1)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_whose_record_could_not_be_read_once_names_no_order(servers):
+    """Control: nothing was placed, so there is nothing to name, and the
+    reply keeps the verdict and the mark it had."""
+    server = servers(held=0, gate=False)
+    heal = _journal_that_cannot_say_how_it_ended(server, 'once')
+    try:
+        result = await _send(server, 'expressive', 'BUY', 3, 'the-intent')
+    finally:
+        heal()
+
+    assert not result.is_success() and server.placed == []
+    assert 'broker order id(s)' not in str(result.error) and not hasattr(result, 'broker_order_ids')
+    assert str(result.error) == 'REJECTED: intent the-intent: database is locked'
+    assert result.not_submitted is True
 
