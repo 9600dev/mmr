@@ -47,12 +47,14 @@ def is_lock_contention(message: str) -> bool:
     the text, and the caller passes only an IOException's: any other exception
     class is never retried, whatever it says.
 
-    The whole text is searched, and DuckDB puts the file's PATH in it. An error
+    The whole text is searched, and DuckDB puts the file's PATH in it. A text
     about a file whose path contains one of the words is therefore read as
-    contention whatever went wrong (a corrupt database under `/srv/blocker/`
-    is retried for the whole budget). That is what this function does today,
-    stated here rather than hidden; tests/invariants/test_lock_retry.py pins it
-    as a defect.
+    contention whatever went wrong. That is what this function does, stated
+    here rather than hidden; tests/invariants/test_lock_retry.py pins it as a
+    defect. The store does not hand it such a text: `execute_atomic` takes its
+    own database path out of the error before it asks (BUG-127 - a corrupt
+    database under `/srv/blocker/` used to be re-opened for the whole budget).
+    A caller that passes a text with a path in it gets the answer above.
     """
     lowered = message.lower()
     return 'lock' in lowered or 'conflict' in lowered

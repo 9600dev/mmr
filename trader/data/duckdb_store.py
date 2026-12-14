@@ -173,7 +173,14 @@ class DuckDBConnection:
                     # Only retry on lock contention — not on malformed
                     # files or permission errors. The error string is
                     # the most portable signal across DuckDB versions.
-                    if not is_lock_contention(str(ex)):
+                    # DuckDB quotes the file's path in that string, and the
+                    # path is not part of what went wrong: it is taken out
+                    # before the text is read, so a database under
+                    # `/srv/blocker/` that is corrupt is not waited for as if
+                    # somebody held it. A held file is still recognised -
+                    # 'Could not set lock on file "...": Conflicting lock is
+                    # held in ...' says so outside the path.
+                    if not is_lock_contention(str(ex).replace(self.db_path, '')):
                         raise
                     last_err = ex
                     _time.sleep(delay + random.uniform(0, delay))
