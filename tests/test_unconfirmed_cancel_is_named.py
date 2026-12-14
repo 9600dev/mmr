@@ -185,6 +185,46 @@ async def test_an_order_whose_cancel_is_outstanding_is_never_put_back(make):
 
 
 @pytest.mark.asyncio
+async def test_a_put_back_stop_whose_cancel_a_later_re_placement_did_not_see_end_stays_re_placed(make, caplog):
+    """The put-back is handed two of the operator's exits that cannot both
+    stand: a stop for 100 and a take-profit for 100 against 100 held. The
+    stop is re-placed. Re-placing the take-profit asks for the cancel of that
+    copy, the broker does not confirm it, and the take-profit is not sent.
+
+    The copy is NOT known to be cancelled, so it stays "re-placed" - what
+    the put-back reported before cancels that were not confirmed were kept
+    on the record. Read as an exit the put-back cancelled again, it moved to
+    "lost" and the reply said 'PREVIOUS PROTECTION ... COULD NOT BE RESTORED
+    - UNPROTECTED' of an order that may still be working. The ERROR line is
+    the trace of the cancel that is outstanding."""
+    from trader.common.ib_compat import new_limit_order, new_stop_order
+    trader = make(100)
+    own, account = trader.trading_runtime_ib_client_id, trader.ib_account
+    stop = new_stop_order('SELL', 100, 8.0, orderId=901, clientId=own, account=account, tif='GTC')
+    limit = new_limit_order('SELL', 100, 12.5, orderId=902, clientId=own, account=account, tif='GTC')
+    record = [(_stock(), stop, 100.0), (_stock(), limit, 100.0)]
+    _require(isinstance(own, int) and split_displaced(record, own) == (record, [], []),
+             f'premise: both entries are plain exits of this client ({own!r})')
+    asked = _the_broker_holds_back_the_confirmation(trader)
+
+    with caplog.at_level(logging.ERROR):
+        restored, lost = await trader._restore_displaced(record)
+
+    (copy,) = trader.placed
+    _require(_book(trader) == [('AUDIT', 'STP', 'SELL', 100.0, 'PendingCancel')] and asked == [copy.order.orderId],
+             f'premise: the stop was re-placed and its cancel then requested and held back: {_book(trader)} {asked}')
+    assert (restored, lost) == ([copy.order.orderId], [902])
+    # nothing further is written to the broker: no take-profit, no second cancel
+    assert _sent_after(trader, 1) == [] and asked == [copy.order.orderId]
+    assert trader.executioner.pop_displaced() == []      # read once, by the put-back
+    errors = [logged.getMessage() for logged in caplog.records if logged.levelno >= logging.ERROR]
+    assert (f'restoring displaced protective orders: a cancel was requested for working STP SELL 100 AUDIT stop 8 '
+            f'(order {copy.order.orderId}) and its end has not been seen — that order may still be working or may '
+            f'already be gone') in errors, errors
+    assert not [line for line in errors if 'CANCELLED again' in line], errors
+
+
+@pytest.mark.asyncio
 async def test_control_a_cancel_that_is_confirmed_is_reported_as_before(make):
     trader = make(100)
     stop = await _protect(trader, 100)
