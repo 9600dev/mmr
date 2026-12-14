@@ -54,17 +54,17 @@ WHAT IS STATED
 
     3. What must hold. BUG-86 - an executor built for paper implies the trader's account is
        a paper account - holds since owner decision 14a (PAPER_TRADING no longer replaces the
-       paper flag of the Trader or of the runtime). One property still FAILS today, as
-       xfail(strict), naming its defect:
-       BUG-87 - an absent or null mode never selects the live account.
+       paper flag of the Trader or of the runtime). BUG-87 - an absent or null mode never
+       selects the live account - holds since owner decision 14b (2026-12-13: a mode that
+       nothing names is paper). Neither is an xfail any more.
 
 READING THE TABLE
-    It pins TODAY'S answers so that any change is seen, cell by cell. Most cells are also what
-    the system should do. The ones marked BUG-87 below are not: they are pinned as they are
-    because the fix is the owner's decision (wave-2 register, decision 15), and the
-    properties in section 3 say what is right. When the owner decides, those lines of the
-    table change WITH the xfail markers. (The lines that were BUG-86's changed that way on
-    2026-12-15, with decision 14a: ``todays_consumers`` no longer reads PAPER_TRADING.)
+    It pins TODAY'S answers so that any change is seen, cell by cell. The cells that were
+    registered defects were pinned as they were until the owner decided, and changed WITH
+    their xfail markers: BUG-86's on 2026-12-15, with decision 14a (``todays_consumers`` no
+    longer reads PAPER_TRADING), and BUG-87's with decision 14b - the 72 cells in which
+    nothing names a mode answered the LIVE account and port and now answer the paper ones
+    (``MODE_WHEN_NOTHING_NAMES_ONE``).
 
 Nothing here opens a socket or reads a file outside pytest's tmp directory.
 """
@@ -164,9 +164,11 @@ CELLS = list(cells())
 
 REFUSED = 'REFUSED'
 
-# The answers the owner has to decide (decision 15). Pinned so a change is seen, not because
-# they are right - section 3 states what is.
-MODE_WHEN_NOTHING_NAMES_ONE = 'live'                                    # BUG-87
+# What a mode that NOTHING names is: no TRADING_MODE variable and no value for the file's
+# `trading_mode`. Paper, by owner decision 14b (2026-12-13) - real money is never selected by
+# omission. It was 'live' (BUG-87), pinned here until the owner decided; section 3 states the
+# property, which now holds.
+MODE_WHEN_NOTHING_NAMES_ONE = 'paper'
 
 
 def todays_identity(yaml_mode, trading_mode, ib_account, ib_server_port,
@@ -1260,9 +1262,6 @@ class TestWhatMustHoldAndDoesNotYet:
         assert not offending, f'{len(offending)} cells, e.g. {offending[:3]}'
 
     @pytest.mark.parametrize('yaml_label', ['absent', 'null'])
-    @pytest.mark.xfail(strict=True, reason='BUG-87 (decision needed: 15): with no trading_mode line, or the key with '
-                                           'no value, and no TRADING_MODE in the environment, the mode defaults to '
-                                           'live: the LIVE account and port are selected')
     def test_an_absent_or_null_mode_never_selects_the_live_account(self, real, yaml_label):
         """A missing or unreadable mode never selects real money: the service refuses, or
         resolves the paper account and port."""
