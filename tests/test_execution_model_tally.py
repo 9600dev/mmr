@@ -323,9 +323,12 @@ def test_a_file_shares_its_items_out_however_it_spells_that():
 # The recorder, in a real run of real tests
 # ---------------------------------------------------------------------------
 
-SMALL = 'beside-an-exit/no-gate/long-100/prompt/d1'
+# (A scenario in which a finding answers: FN-W, where the broker leaves the positions request unanswered. And a
+# pin that shows: FN-K's, through the approve path. Until they were closed these were FN-J's, both.)
+SMALL = 'beside-an-exit/positions-unanswered/long-100/prompt/d1'
 EXPLORED = f'{EXPLORE}::test_every_sequence_of_a_scenario_is_judged_and_the_scenario_is_its_record[{SMALL}]'
-PINNED = f'{PATH}::test_fn_j_a_close_through_the_approve_path_names_the_stop_it_cancelled'
+PINNED = (f'{PATH}::test_fn_k_a_cancel_that_is_not_confirmed_in_time_is_named_in_the_failure_of_the_approve_path'
+          f'_too')
 CLEAN = f'{PATH}::test_i1a_a_protective_order_that_would_open_puts_nothing_on_the_wire'
 
 
@@ -371,8 +374,8 @@ def test_the_recorder_counts_for_a_scenario_exactly_what_is_on_record_for_it(rec
     (entry,) = [each for each in recorded.tests if each.id == EXPLORED]
     assert entry.outcome == 'passed' and entry.first == () and entry.stood == {} and entry.over == {}
     assert sum(entry.steps.values()) == record['judged'] == 41
-    assert entry.orders == record['orders'] == 11 and entry.worlds == record['sequences'] == 7
-    assert entry.answered == record['attributed'] == {'FN-J': 2}
+    assert entry.orders == record['orders'] == 13 and entry.worlds == record['sequences'] == 7
+    assert entry.answered == record['attributed'] == {'FN-W': 8}
     assert entry.steps == {'call': 13, 'event': 1, 'wait': 27}
 
 
@@ -433,13 +436,13 @@ def test_the_recorder_counts_a_verdict_that_is_beyond_a_findings_ceiling(tmp_pat
     done = recording(tmp_path / 'part.jsonl', own_home, BEYOND)
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
     (entry,) = tally.load((tmp_path / 'part.jsonl').read_text()).tests
-    assert entry.outcome == 'passed' and entry.over == {'FN-J': 1}
+    assert entry.outcome == 'passed' and entry.over == {'FN-K': 1}
     assert entry.stood == {'I5f/undisclosed': 1} and entry.first[:2] == ('I5f', 'undisclosed')
-    assert entry.answered == {'FN-J': 5}
+    assert entry.answered == {'FN-K': 3}
     made = merge(1, [(EXPLORE,)], collected_as([BEYOND]), [
         tally.load((tmp_path / 'part.jsonl').read_text())], partial=['one test'])
-    assert made['green'] and made['over'] == {'FN-J': 1} and made['stood'] == {'passed': {'I5f/undisclosed': 1}}
-    assert 'of a finding\'s shape and beyond its ceiling (they stand): FN-J 1' in tally.render(made)
+    assert made['green'] and made['over'] == {'FN-K': 1} and made['stood'] == {'passed': {'I5f/undisclosed': 1}}
+    assert 'of a finding\'s shape and beyond its ceiling (they stand): FN-K 1' in tally.render(made)
 
 
 # Two pinned findings whose sequence says SEVERAL verdicts, and a test of the exploration that plays one scenario
@@ -447,7 +450,8 @@ def test_the_recorder_counts_a_verdict_that_is_beyond_a_findings_ceiling(tmp_pat
 # one verdict standing in it, once, and at most one beyond a ceiling. A recorder that kept the LAST verdict that
 # stood for the first, one that counted a clause once however often it stood, and one that counted what is beyond
 # a ceiling once a finding, each passed every test here.)
-SHORT_AT_ITS_LIMIT = f'{PATH}::test_fn_d_a_short_is_valued_at_the_market_on_the_direct_path_too'
+OPENED_UNANSWERED = (f'{PATH}::test_fn_w_nothing_opens_on_a_synced_process_while_the_broker_is_not_answering_for_'
+                     f'the_positions')
 STOP_OF_A_FLIP = f'{PATH}::test_fn_h_the_stop_of_a_flip_does_not_wake_before_the_position_has_crossed'
 CEILINGS = f'{EXPLORE}::test_a_finding_answers_for_no_more_than_is_on_record_for_it_in_that_sequence'
 
@@ -470,7 +474,7 @@ def several(tmp_path_factory, own_home) -> tally.Part:
     """One real run, with the recorder on, of three real tests in which more than one verdict
     stands."""
     part = tmp_path_factory.mktemp('several') / 'part.jsonl'
-    done = recording(part, own_home, SHORT_AT_ITS_LIMIT, STOP_OF_A_FLIP, CEILINGS)
+    done = recording(part, own_home, OPENED_UNANSWERED, STOP_OF_A_FLIP, CEILINGS)
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
     return tally.load(part.read_text())
 
@@ -482,42 +486,42 @@ def test_the_recorder_writes_down_the_first_verdict_that_stood_and_counts_every_
     on two pinned findings whose sequences say several: the recorder's reading is what each
     test is itself held to (its ``says(judge, ...)``), verdict for verdict.
 
-    The two are chosen for what they tell apart. FN-D's sequence says I1a first and I2 last:
+    The two are chosen for what they tell apart. FN-W's sequence says I1a first and I2 last:
     a recorder that kept the last would name another rule. FN-H's says the same clause first
     and last, the first in the call and the last in a broker event: there the step tells. And
     a clause stands twice in one and three times in the other."""
     by = {each.id: each for each in several.tests}
-    held_to = {test: pinned_to(test) for test in (SHORT_AT_ITS_LIMIT, STOP_OF_A_FLIP)}
+    held_to = {test: pinned_to(test) for test in (OPENED_UNANSWERED, STOP_OF_A_FLIP)}
     for test, verdicts in held_to.items():
         entry = by[test]
         assert entry.outcome == 'xfailed' and entry.answered == {} and entry.over == {} and entry.worlds == 1
         assert entry.stood == dict(Counter(verdicts)), test
         assert entry.first[:3] == (*verdicts[0].split('/'), 'call'), test
-    short, flip = held_to[SHORT_AT_ITS_LIMIT], held_to[STOP_OF_A_FLIP]
-    assert short[0] != short[-1] and Counter(short)[short[-1]] == 2, 'FN-D no longer says two rules: pick another'
+    short, flip = held_to[OPENED_UNANSWERED], held_to[STOP_OF_A_FLIP]
+    assert short[0] != short[-1] and Counter(short)[short[-1]] == 2, 'FN-W no longer says two rules: pick another'
     assert flip[0] == flip[-1] and Counter(flip)[flip[0]] == 3, 'FN-H no longer says one clause thrice: pick another'
-    assert by[SHORT_AT_ITS_LIMIT].first == ('I1a', 'unauthorised', 'call', 'simple')
+    assert by[OPENED_UNANSWERED].first == ('I1a', 'unauthorised', 'call', 'simple')
     assert by[STOP_OF_A_FLIP].first == ('I2', 'entry-fills', 'call', 'expressive')
     assert by[STOP_OF_A_FLIP].steps == {'call': 1, 'event': 2, 'wait': 2}   # (its last verdict is said in an event)
 
 
 def test_the_recorder_adds_up_what_several_judges_of_one_test_said(several):
     """One test, several worlds. The exploration's test of its ceilings plays one scenario (two
-    sequences: one close, and two) five times: as it is on record (the finding answers for 3),
-    held to that record (3), held to one verdict fewer (2 answered, 1 stands, 1 beyond its
-    ceiling), with no ceiling at all (3 stand, 3 beyond), and with no finding to answer for
-    anything (3 stand, and none is beyond anything: no finding has their shape). The recorder
-    comes to the sums: 8 answered for, 7 standing, 4 beyond a ceiling; and the first that
+    sequences: one close, and two) five times: as it is on record (the finding answers for 2),
+    held to that record (2), held to one verdict fewer (1 answered, 1 stands, 1 beyond its
+    ceiling), with no ceiling at all (2 stand, 2 beyond), and with no finding to answer for
+    anything (2 stand, and none is beyond anything: no finding has their shape). The recorder
+    comes to the sums: 5 answered for, 5 standing, 3 beyond a ceiling; and the first that
     stood."""
     (entry,) = [each for each in several.tests if each.id == CEILINGS]
     assert entry.outcome == 'passed' and entry.worlds == 10
-    assert entry.answered == {'FN-J': 3 + 3 + 2} and entry.stood == {'I5f/undisclosed': 1 + 3 + 3}
-    assert entry.over == {'FN-J': 1 + 3} and entry.first[:3] == ('I5f', 'undisclosed', 'call')
+    assert entry.answered == {'FN-K': 2 + 2 + 1} and entry.stood == {'I5f/undisclosed': 1 + 2 + 2}
+    assert entry.over == {'FN-K': 1 + 2} and entry.first[:3] == ('I5f', 'undisclosed', 'call')
     made = merge(1, [(PATH, EXPLORE)], collected_as(several.collected), [several], partial=['three tests'])
-    assert made['green'] and made['over'] == {'FN-J': 4} and made['answered'] == {'FN-J': 8}
-    assert made['stood'] == {'passed': {'I5f/undisclosed': 7},
+    assert made['green'] and made['over'] == {'FN-K': 3} and made['answered'] == {'FN-K': 5}
+    assert made['stood'] == {'passed': {'I5f/undisclosed': 5},
                              'xfailed': {'I1a/unauthorised': 1, 'I2/entry-fills': 3, 'I2/now': 3}}
-    assert made['stood_in'] == {'passed': {EXPLORE: 7}, 'xfailed': {PATH: 7}}
+    assert made['stood_in'] == {'passed': {EXPLORE: 5}, 'xfailed': {PATH: 7}}
 
 
 # A sequence of ONE caller action, in a world where the broker leaves positions requests unanswered, played
@@ -1460,7 +1464,7 @@ def test_a_part_is_read_back_as_what_it_is_and_one_that_was_cut_short_is_not_tak
 # The command
 # ---------------------------------------------------------------------------
 
-NEXT = 'beside-an-exit/daily-loss/long-100/prompt/d1'           # the scenario after SMALL: the other process's
+NEXT = 'beside-an-exit/open-orders-unanswered/long-100/prompt/d1'       # the scenario after SMALL: the other process's
 READ = 'test_the_record_is_of_every_scenario_and_of_no_other_and_nothing_stands_in_it'      # (it runs nothing)
 SELECTION = f'{SMALL} or {NEXT} or {READ}'
 TOLD = 'log-as-told.yaml'                                       # a logging configuration in the caller's HOME
@@ -1505,7 +1509,7 @@ def test_the_command_runs_a_part_of_a_tier_in_two_processes_and_writes_its_tally
     record = json.loads(RECORD.read_text())['scenarios']
     assert sum(made['judged']['steps'].values()) == record[SMALL]['judged'] + record[NEXT]['judged']
     assert made['judged']['orders'] == record[SMALL]['orders'] + record[NEXT]['orders']
-    assert made['answered'] == {'FN-J': record[SMALL]['attributed']['FN-J'] + record[NEXT]['attributed']['FN-J']}
+    assert made['answered'] == {'FN-W': record[SMALL]['attributed']['FN-W'] + record[NEXT]['attributed']['FN-W']}
     assert made['stood'] == {} and made['over'] == {}
     assert made['run']['tree'] == str(REPOSITORY) and made['run']['results'] == str(results.resolve())
     # What it says to whoever ran it: that it is a part, where it wrote, and the verdict.
@@ -1538,24 +1542,30 @@ def test_the_processes_of_a_run_are_the_catalogues_shards_and_the_whole_collecti
 
 
 def test_the_processes_of_a_tier_have_a_home_of_their_own_and_nothing_is_made_under_the_callers(a_run):
-    """Importing ``trader`` makes ``~/.config/mmr``, copies the bundled defaults into it where
-    they are missing, and reads ``logging.yaml`` there: production's own import, in every
-    process that runs a test. The command was run under a HOME that held one file, a logging
-    configuration that says to log beside it, named where production looks for one
+    """Importing ``trader`` makes its configuration directory, copies the bundled defaults into
+    it where they are missing, and reads ``logging.yaml`` there: production's own import, in
+    every process that runs a test. The command was run under a HOME that held one file, a
+    logging configuration that says to log beside it, named where production looks for one
     (``LOG_CFG``). The HOME still holds that file and nothing else: nothing was made in it, and
     nothing logged as that file says. The three processes of the run were given a HOME of
-    their own, in the results, and that is where the directory was made; their logs are in the
-    results too. So a run of a tier reads and writes nothing under the caller's
-    ``~/.config/mmr`` or ``~/.local/share/mmr``, which is what the command and the document
-    say."""
+    their own, in the results; their logs are in the results too. So a run of a tier reads
+    and writes nothing under the caller's ``~/.config/mmr`` or ``~/.local/share/mmr``, which
+    is what the command and the document say.
+
+    (Until BUG-452 the configuration directory was ``~/.config/mmr`` in every process, and
+    the HOME of their own is where the processes of a tier made it. A test run now names a
+    scratch directory for it, ``MMR_CONFIG_DIR``, which production honours under
+    ``MMR_PYTEST=1`` and nowhere else (``tests/config_dir_guard.py``): nothing is made
+    under the processes' HOME either, and the HOME of their own is the second of two
+    things between a run and the operator's directory.)"""
     where, done = a_run
     assert done.returncode == 0
     assert sorted(path.name for path in (where / 'the-callers-home').iterdir()) == [TOLD]
     home = where / 'results' / 'home'
-    made = sorted(path.relative_to(home).as_posix() for path in home.rglob('*'))
-    defaults = sorted(path.name for path in (REPOSITORY / 'config_defaults').glob('*.yaml'))
-    assert 'logging.yaml' in defaults and len(defaults) >= 6
-    assert made == ['.config', '.config/mmr'] + [f'.config/mmr/{name}' for name in defaults]
+    assert home.is_dir() and sorted(path.relative_to(home).as_posix() for path in home.rglob('*')) == []
+    # ... and no process of the run was given the caller's configuration directory: each made the suite's own.
+    guard = (REPOSITORY / 'tests' / 'config_dir_guard.py').read_text()
+    assert "CONFIG_DIR_ENV = 'MMR_CONFIG_DIR'" in guard and "tempfile.mkdtemp(prefix='mmr-pytest-config-')" in guard
     # What the command says of it, where somebody reads it first.
     head = ' '.join(RUNNER.read_text().split('set -euo pipefail')[0].replace('#', ' ').split())
     assert 'The processes of a TIER are therefore given a HOME of their own (home/ in the results)' in head
@@ -2281,8 +2291,10 @@ def test_tier_2_is_a_manual_stage_hook_that_runs_the_command_and_is_in_no_other_
     assert 'pre-push' not in config['default_install_hook_types']
     assert not [name for name, each in hooks.items() if 'pre-push' in each.get('stages', [])]
     # What was there is as it was: the guards of a commit, and the other manual-stage gate.
-    assert list(hooks) == ['env-credentials-guard', 'invariants-guard', 'invariants-revision-evidence', 'ty-gate',
-                           'crosshair-check', 'execution-model-tier2']
+    # (Two guards joined on the trunk: real account ids in what is staged, and in a commit message.)
+    assert list(hooks) == ['env-credentials-guard', 'private-values-guard', 'private-values-message',
+                           'invariants-guard', 'invariants-revision-evidence', 'ty-gate', 'crosshair-check',
+                           'execution-model-tier2']
     assert hooks['crosshair-check']['stages'] == ['manual']
     assert hooks['invariants-revision-evidence']['stages'] == ['commit-msg']
 
