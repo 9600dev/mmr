@@ -69,10 +69,18 @@ def _is_lock_error(ex: BaseException, paths: Iterable = ()) -> bool:
     # part of what went wrong, so the paths the action was about are taken out
     # before the text is searched (BUG-127: a corrupt database under `blocker/`
     # was waited for and then reported as "stayed locked by another process").
+    # The filesystem need not spell a name the way the caller did (on a
+    # case-insensitive one DuckDB quotes `blocker/` for a file opened as
+    # `BLOCKER/`), so the paths are taken out as given and then again without
+    # regard to case (BUG-379).
+    named = sorted({str(path) for path in paths}, key=len, reverse=True)
     text = str(ex)
-    for path in sorted({str(path) for path in paths}, key=len, reverse=True):
+    for path in named:
         text = text.replace(path, '')
-    return 'lock' in text.lower()
+    text = text.lower()
+    for path in named:
+        text = text.replace(path.lower(), '')
+    return 'lock' in text
 
 
 def _retry_on_lock(action, max_attempts: int, paths: Iterable = ()):

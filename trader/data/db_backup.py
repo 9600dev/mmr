@@ -217,6 +217,10 @@ def backup_database(src_path: str, dst_path: str, max_attempts: int = 8) -> int:
     # taken out before the text is searched for "lock" (BUG-127 - a backup of a
     # corrupt file under `blocker/`, or one written to `before_unlock/`, was
     # waited for eight times). A held file says so outside its path.
+    # The filesystem need not spell a name the way the caller did: on a
+    # case-insensitive one DuckDB quotes `blocker/` for a source given as
+    # `BLOCKER/`, so the names are taken out as given and then again without
+    # regard to case (BUG-379).
     named = sorted({str(path) for path in (src, src.resolve(), dst, dst.resolve())}, key=len, reverse=True)
 
     last_err: Optional[Exception] = None
@@ -236,7 +240,10 @@ def backup_database(src_path: str, dst_path: str, max_attempts: int = 8) -> int:
             text = str(ex)
             for path in named:
                 text = text.replace(path, '')
-            if 'lock' not in text.lower():
+            text = text.lower()
+            for path in named:
+                text = text.replace(path.lower(), '')
+            if 'lock' not in text:
                 raise   # not contention (corrupt/other) — fail fast
             time.sleep(min(2.0, 0.1 * (2 ** attempt)) + random.random() * 0.1)
         finally:
