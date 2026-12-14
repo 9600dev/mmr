@@ -4681,6 +4681,7 @@ class AutoExecutor:
             if self._retry_blocked('protective', strategy, conid):
                 return
             snapshot = self._execution_snapshot()
+            self._note_stop_repair_read(strategy, conid, pos, snapshot)
             if not snapshot.get('complete', False):
                 return
             rows = snapshot.get('orders', [])
@@ -4741,6 +4742,7 @@ class AutoExecutor:
                     or self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE', active=True)):
                 return
             snapshot = self._execution_snapshot()
+            self._note_stop_repair_read(strategy, conid, pos, snapshot)
             if not snapshot.get('complete', False):
                 return
             rows = snapshot.get('orders', [])
@@ -5032,6 +5034,57 @@ class AutoExecutor:
                 ', '.join(str(row.get('orderId')) for row in own))
         except Exception as ex:
             logging.debug('auto-executor: stop shortfall of %s conId %s not assessed: %r', strategy, conid, ex)
+
+    def _note_stop_repair_read(self, strategy, conid, position, snapshot):
+        """Say, once per wait, that a holding's stop repair is waiting for a complete read.
+
+        Stop repair returns without a word while the trader's account-wide
+        order snapshot is incomplete, and plans no stop while its position
+        read is. On an ordinary day either lasts a moment. When the trader
+        cannot complete its read at all it lasts for good, for every holding,
+        and until 2026-12 strategy_service wrote nothing about it: no stop is
+        placed or re-sized, and the log is quiet.
+
+        Called with every read stop repair makes. An incomplete read starts
+        the wait, a complete one ends it. Once stop repair has had no
+        complete read for ``STOP_REPAIR_WAIT_REPORT_S``, one WARNING per
+        holding names which read is incomplete and what the trader stated
+        about it; a later wait is said again. A pass that returns before it
+        reads (a close in flight, a retry backoff) neither ends the wait nor
+        makes it longer than it is: the line says how long no complete read
+        was had, which stays true.
+
+        A report and nothing more: the caller returns exactly where it did,
+        no order, cancellation, intent or holding is touched, and nothing
+        that goes wrong in here may end the pass - it runs inside stop repair.
+        """
+        try:
+            waits = self._volatile('_stop_repair_read_waits', dict)
+            key = (strategy, int(conid))
+            if not snapshot.get('complete', False):
+                what = 'order snapshot'
+            elif 'positions_complete' in snapshot and not snapshot['positions_complete']:
+                what = 'position read'
+            else:
+                waits.pop(key, None)
+                return
+            now = time.monotonic()
+            since = waits.setdefault(key, now)
+            if now - since < self.STOP_REPAIR_WAIT_REPORT_S:
+                return
+            stated = ', '.join(f'{name}=False' for name in (
+                'orders_complete', 'executions_complete', 'positions_complete', 'account_confirmed')
+                if name in snapshot and not snapshot[name])
+            self._warn_once(
+                ('stop-repair-read-wait', strategy, int(conid), position.get('ownership_epoch'), since),
+                logging.warning,
+                'auto-executor: stop repair for %s conId %s has had no complete read from the trader for more '
+                "than %ss: the trader's %s is incomplete (%s); no protective stop is placed or re-sized for "
+                'holding %s until a read is complete',
+                strategy, conid, f'{self.STOP_REPAIR_WAIT_REPORT_S:g}', what,
+                stated or 'the trader names no part', position.get('ownership_epoch'))
+        except Exception as ex:
+            logging.debug('auto-executor: stop repair read of %s conId %s not assessed: %r', strategy, conid, ex)
 
     @staticmethod
     def _is_owned_protective(row, strategy, conid):
