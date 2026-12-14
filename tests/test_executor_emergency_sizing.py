@@ -1234,6 +1234,9 @@ def test_a_contract_never_changes_what_a_call_does():
     odd_facts = [True, False, None, 1, '']
     texts = ['', 'rejected', 'DEFERRED: x', 'UNKNOWN: a DEFERRED: b', 'timeout refused', 'risk gate', None, 5,
              b'DEFERRED: x', 'REJECTED: intent a: DEFERRED: y', 'İ']
+    claim_rows = [None, *itertools.product(
+        ['REJECTED', 'RETRYABLE', 'CLAIMED', 'SUBMITTED', 'UNKNOWN', 'rejected', None, 5, []],
+        [0, 1, -1, 0.0, float('nan'), None, '0', False, 10 ** 400])]
     cases = {
         'deferral_text': itertools.product(odd),
         'approval_reached': itertools.product(odd),
@@ -1259,6 +1262,11 @@ def test_a_contract_never_changes_what_a_call_does():
                for boot in ('b', '', None)),
              {'account': 'DU1', 'paper_account': True, 'mode': 'paper'},
              {'paper_account': True, 'mode': 'paper', 'boot_id': 'b'}]),
+        # claim_never_sent (fix unit D09, decision 18; the case was added when batch 8 was integrated - the unit
+        # landed the contracted function and not its row here): whether the durable journal answered, of any
+        # type, and the two claim rows - none, or a (status, reserved orders) pair holding values of any type.
+        'claim_never_sent': itertools.product([True, False, None, 1, '', 'yes', 0, float('nan')],
+                                              claim_rows, claim_rows),
     }
     contracted = {}
     for module in (decision_module, outcome_module, emergency_quantity_module):
@@ -1284,6 +1292,31 @@ def test_a_contract_never_changes_what_a_call_does():
         counts[name] = count
     assert all(count >= 19 for count in counts.values()), counts
     assert counts['decide'] > 5000 and counts['classify_submission'] > 15000 and counts['emergency_inventory'] == 20000
+
+    # A claim row that is NOT a pair (fix unit D09; integration of batch 8). Its one caller,
+    # Trader.execution_snapshot, hands None or (str, int) and nothing else, so the rows above are every row
+    # there is. Stated rather than left undrawn: the bare body raises on such a row where it reads it
+    # (IndexError, TypeError), and claim_never_sent - alone of the functions above whose body can raise at
+    # all - declares deal.safe, under which an exception of the body is reported as RaisesContractError. The
+    # KIND of the failure differs there and nowhere else; an ANSWER of the body is never changed.
+    function = contracted['claim_never_sent']
+    bare = deal.introspection.unwrap(function)
+    not_a_pair = [(), ('REJECTED',), ['RETRYABLE'], 5, 1.5, True, object()]
+    a_pair = [None, ('REJECTED', 0), ('RETRYABLE', 0), ('RETRYABLE', 1), ('SUBMITTED', 1)]
+    raised = answered = 0
+    for read in (True, False, None, 1):
+        for durable, memory in itertools.chain(itertools.product(not_a_pair, a_pair + not_a_pair),
+                                               itertools.product(a_pair, not_a_pair)):
+            of_the_body = _result_of(bare, (read, durable, memory))
+            if of_the_body[0] == 'raised':
+                assert of_the_body[1] in ('IndexError', 'TypeError'), (read, durable, memory)
+                assert _result_of(function, (read, durable, memory)) == ('contract', 'RaisesContractError'), (
+                    read, durable, memory)
+                raised += 1
+            else:
+                assert _result_of(function, (read, durable, memory)) == of_the_body, (read, durable, memory)
+                answered += 1
+    assert (raised, answered) == (105, 371)     # it raises only when the durable journal answered (True)
 
 
 def test_the_books_put_beside_their_bodies_hold_holdings_no_float_can_hold():
