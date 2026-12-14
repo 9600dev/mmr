@@ -15670,6 +15670,12 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
         print_dict(counts, title='Universes')
 
     elif action == 'show':
+        # The accessor answers an empty universe for a name that is not
+        # stored, so a mistyped name used to read 'Universe "NAME" is empty'.
+        # The stored names themselves, as for `delete` below.
+        if args.name not in accessor.library.list_symbols():
+            print_status(f'No universe named "{args.name}"', success=False)
+            return
         universe = accessor.get(args.name)
         if not universe.security_definitions:
             console.print(f'[dim]Universe "{args.name}" is empty[/dim]')
