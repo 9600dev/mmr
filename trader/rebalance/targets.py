@@ -20,11 +20,14 @@ from typing import Any, Mapping
 
 SCHEMA = 'mmr.targets.v1'
 
+# The three patterns end in \Z, the true end of the text. `$` also matches just before a
+# trailing newline, so "s2p\n" was a valid sleeve name: a sleeve of its own, with an empty
+# journal, that prints like s2p.
 # D08: sleeve = lowercase letters, digits, underscore.
-_SLEEVE_RE = re.compile(r'^[a-z][a-z0-9_]*$')
+_SLEEVE_RE = re.compile(r'^[a-z][a-z0-9_]*\Z')
 # D08: US common-stock symbols as traded today (BRK.B, BF-B style suffixes allowed).
-_TICKER_RE = re.compile(r'^[A-Z][A-Z0-9]{0,5}([.\-][A-Z0-9]{1,3})?$')
-_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+_TICKER_RE = re.compile(r'^[A-Z][A-Z0-9]{0,5}([.\-][A-Z0-9]{1,3})?\Z')
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}\Z')
 # Numbers a JSON document can carry: ints, floats, and Decimals when the file
 # was parsed exactly (load_targets uses parse_float=Decimal so "0.1"+"0.2"+"0.7"
 # is exactly 1.0 and "1.0000000001" is exactly above it — no tolerance, D08).

@@ -69,6 +69,28 @@ def test_document_rules_refuse_the_edge_cases(bad, why):
         T.validate_targets_document(dict(GOOD, **bad))
 
 
+# BUG-399. SLEEVE_RE ended in `$` and is applied with `match`, which in Python also matches just before
+# a trailing newline: the writer could produce a file for the sleeve "paper_s2p\n", which the rebalancer's
+# loader (same pattern shape) accepted as a sleeve of its own. Anchored at the true end of the text.
+@pytest.mark.parametrize('sleeve', ['paper_s2p', 'x', '9_'])
+def test_the_document_check_and_the_writer_refuse_a_sleeve_name_that_ends_in_a_newline(tmp_path, sleeve):
+    T.validate_targets_document(dict(GOOD, sleeve=sleeve))                          # the name itself: accepted
+    for ended in (sleeve + '\n', sleeve + '\n\n', sleeve + '\r\n'):
+        with pytest.raises(ValueError, match=r"sleeve '.*' must match"):
+            T.validate_targets_document(dict(GOOD, sleeve=ended))
+        with pytest.raises(ValueError, match=r"sleeve '.*' must match"):
+            T.write_targets(T.TargetsResult(document=dict(GOOD, sleeve=ended), benchmarks={}),
+                            targets_dir=str(tmp_path))
+    assert list(tmp_path.iterdir()) == []                                           # and nothing was written
+
+
+def test_compute_targets_refuses_a_sleeve_name_that_ends_in_a_newline(equity_family):
+    with pytest.raises(T.TargetsRefused) as exc:
+        T.compute_targets('equity', 'tiny_s2p', 'paper_s2p\n', 25_000.0, AS_OF)
+    assert str(exc.value).startswith("sleeve 'paper_s2p\\n' must match ") and str(exc.value).endswith(' (D08)')
+    assert T.compute_targets('equity', 'tiny_s2p', 'paper_s2p', 25_000.0, AS_OF).document['sleeve'] == 'paper_s2p'
+
+
 def test_fractional_capital_is_a_valid_document():                                  # _91
     T.validate_targets_document(dict(GOOD, capital_usd=0.5))
 

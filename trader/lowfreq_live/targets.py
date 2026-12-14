@@ -34,7 +34,9 @@ from trader.simulation.panel import normalise_weights
 
 SCHEMA = 'mmr.targets.v1'                    # D08
 BENCHMARK_SCHEMA = 'mmr.lowfreq_benchmark.v1'
-SLEEVE_RE = re.compile(r'^[a-z0-9_]+$')       # D08: lowercase letters, digits, underscore
+# \Z, the true end of the text: `$` also matches just before a trailing newline, so the
+# writer could name a sleeve "paper_s2p\n" (the rebalancer's loader ends its patterns the same way).
+SLEEVE_RE = re.compile(r'^[a-z0-9_]+\Z')      # D08: lowercase letters, digits, underscore
 DEFAULT_TARGETS_DIR = '~/.local/share/mmr/data/targets'
 DEFAULT_MAX_FUNDAMENTALS_LAG_DAYS = 7
 

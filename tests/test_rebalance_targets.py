@@ -5,6 +5,7 @@ import datetime as dt
 import json
 
 import pytest
+from hypothesis import example, given, settings, strategies as st
 
 from rebalance_fakes import SHA, make_doc, write_targets
 from trader.rebalance.targets import (
@@ -194,6 +195,53 @@ def test_a_file_whose_name_is_not_a_date_stays_ignored(tmp_path, ignored):
     newest = write_targets(tmp_path, make_doc(), '2026-09-28.json', sleeve_dir=True)
     (tmp_path / 's2p' / ignored).write_text('{}')
     assert latest_targets_path('s2p', tmp_path) == newest
+
+
+# BUG-399. The three name patterns ended in `$` and are applied with `match`: in Python `$` also matches
+# just before a trailing newline, so "s2p\n" was a valid sleeve - a sleeve of its own that prints like
+# s2p, with an empty journal - and "AAPL\n" a ticker. They are anchored at the true end of the text.
+@pytest.mark.parametrize('mutation, needle', [
+    ({'sleeve': 's2p\n'}, "sleeve 's2p\\n' must match"),
+    ({'weights': {'AAPL\n': 0.5}}, "weights key 'AAPL\\n' is not a US common-stock symbol"),
+    ({'weights': {'MSFT': 0.3, 'BRK.B\n': 0.5}}, "weights key 'BRK.B\\n' is not a US common-stock symbol"),
+    ({'strategy': {**make_doc()['strategy'], 'source_sha256': SHA + '\n'}},
+     f"strategy: source_sha256 must be 64 lowercase hex chars, got '{SHA}\\n'"),
+], ids=['the sleeve', 'a ticker', 'a ticker with a class suffix', 'the source hash'])
+def test_a_name_that_ends_in_a_newline_is_refused_with_the_field_named(tmp_path, mutation, needle):
+    with pytest.raises(TargetsError) as exc:
+        validate_targets(make_doc(**mutation), path='t.json')
+    assert str(exc.value).startswith('t.json: ') and needle in str(exc.value)
+    path = write_targets(tmp_path, make_doc(**mutation))            # and read from a file, as plan / propose read it
+    with pytest.raises(TargetsError) as exc:
+        load_targets(path)
+    assert str(exc.value).startswith(f'{path}: ') and needle in str(exc.value)
+
+
+def test_the_same_names_without_the_newline_are_accepted():
+    t = validate_targets(make_doc(weights={'MSFT': 0.3, 'BRK.B': 0.5}))
+    assert (t.sleeve, sorted(t.weights), t.strategy.source_sha256) == ('s2p', ['BRK.B', 'MSFT'], SHA)
+
+
+def test_the_folder_lookup_refuses_a_sleeve_name_that_ends_in_a_newline(tmp_path):
+    newest = write_targets(tmp_path, sleeve_dir=True)
+    with pytest.raises(TargetsError) as exc:
+        latest_targets_path('s2p\n', tmp_path)
+    assert str(exc.value).startswith("sleeve 's2p\\n' must match ")
+    assert latest_targets_path('s2p', tmp_path) == newest
+
+
+@settings(max_examples=60, deadline=None)                      # this file runs once per covered mutant: kept short
+@example(name='s2p')
+@example(name='a')
+@given(name=st.from_regex(r'[a-z][a-z0-9_]{0,11}', fullmatch=True))
+def test_every_valid_sleeve_name_is_accepted_and_the_name_plus_a_newline_is_refused(name):
+    assert validate_targets(make_doc(sleeve=name)).sleeve == name
+    assert latest_targets_path(name, 'no-such-directory') is None
+    for ended in (name + '\n', name + '\n\n', name + '\r\n'):
+        with pytest.raises(TargetsError, match='sleeve'):
+            validate_targets(make_doc(sleeve=ended))
+        with pytest.raises(TargetsError, match='sleeve'):
+            latest_targets_path(ended, 'no-such-directory')
 
 
 def test_default_targets_dir_honours_env(monkeypatch, tmp_path):
