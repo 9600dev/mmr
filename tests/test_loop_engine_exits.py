@@ -32,13 +32,16 @@ parts, each measured here:
    with no previous close in the way - the alerts are word for word the old ones.
    Where they differ, the difference is one of a written list, each with the old
    answer beside the new one: the old one is produced by the reference, not
-   remembered. The list is of answers (``data`` that is not a list, an entry
-   that is no row, a price that is none) and of records (a side, an entry, a
-   record that is no dict; a threshold that is no number, where the old check
-   raised on it). It names thirteen things a session can hold, and a generated
-   differential holds it whole: a session with none of the thirteen - and no
-   watchlist key that is not text, the one thing beside the list - is answered
-   word for word as the reference answers it.
+   remembered. The list is of answers - ``data`` that is not a list, an entry
+   that is no row, a symbol that is not text, a last trade that is no price,
+   yesterday's close in the way, a bid that is no price - and of records: one
+   that is no dict, a side that is not LONG or SHORT, an entry that is not a
+   finite number above zero or is text, a threshold that is no number or is
+   text (where the old check came to compare with it, and raised), no quantity.
+   Thirteen things a session can hold, and a generated differential holds the
+   list whole: a session with none of the thirteen - and no watchlist key that
+   is not text, the one thing beside the list - is answered word for word as
+   the reference answers it.
 
    A threshold that is a NUMBER is not on the list, whatever number it is. An
    infinity, a NaN, a bool: the old check compared them as they stand - a target
@@ -916,6 +919,8 @@ def test_one_more_difference_needs_a_watchlist_key_that_is_not_text(batch, was, 
 
 
 # ---- a threshold that is a number is NOT on the list: the old check's answer, kept
+#
+# decision needed: should a threshold that is NaN be named, and is an infinite threshold the way to say no target / no stop?
 
 @pytest.mark.parametrize('record,last,alerts', THRESHOLDS_COMPARED_AS_THEY_STAND,
                          ids=[f'{_thresholds_of(record)} at {last}' for record, last, _ in
@@ -1293,8 +1298,10 @@ def test_every_difference_from_the_old_check_is_on_the_list_and_no_alert_on_a_cu
        something of the list is in what is left.
 
     (Measured beside this, in scratch, with the engine FILE of 4bbe2ef in the
-    reference's place: the same statements over 120,000 sessions of the review's
-    two generators, six seeds.)"""
+    reference's place: statements 1 and 2 over 120,000 sessions of the review's
+    two generators, six seeds; statement 3 over the 30,488 positions of 12,000
+    more of their sessions, 18,010 of which hold nothing of the list when asked
+    alone.)"""
     tracked, batch, single = session
     was, now = _both_answers(tracked, batch, single)
 
@@ -1953,6 +1960,8 @@ def test_a_block_that_does_what_the_check_says_does_something_else_where_the_che
 # One position for which that was in doubt - a version of this unit named it instead of judging it, and the close
 # below was then not sent: a long tracked with a stop only (``add_pct=float("inf")``, a target no move reaches),
 # beside a working protective stop, its last trade 5% down.
+#
+# decision needed: should a threshold that is NaN be named, and is an infinite threshold the way to say no target / no stop?
 _THE_STOP_ONLY_POSITION_IS_CLOSED = left(
     None, [_cancelled(STOP_UNDER_THE_LONG), CLOSE_OF_THE_LONG], cancelled=[1], entries=['place_order_simple'],
     commands=[('close', None)],

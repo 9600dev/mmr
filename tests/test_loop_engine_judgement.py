@@ -480,10 +480,10 @@ def _reached(now, pct, threshold) -> str:
             'Consider taking profit or adding.')
 
 
-# decision needed: should a threshold that is NaN be named, and is an infinite threshold the way to say no target /
-# no stop? Until that is decided, a threshold that is a number is compared AS IT STANDS, whatever number it is.
-# Every answer below is the one the check of 4bbe2ef gave for the same record and the same last trade, measured
-# with that commit's engine file - which returned in every one of these cases.
+# decision needed: should a threshold that is NaN be named, and is an infinite threshold the way to say no target / no stop?
+# Until that is decided, a threshold that is a number is compared AS IT STANDS, whatever number it is. Every answer
+# below is the one the check of 4bbe2ef gave for the same record and the same last trade, measured with that
+# commit's engine file - which returned in every one of these cases.
 # (the record written into the watchlist, the last trade, the alerts)
 THRESHOLDS_COMPARED_AS_THEY_STAND = [
     # an infinite target is never reached: a position with a stop only
@@ -1070,11 +1070,11 @@ SHORT_STOPPED_AT_52 = 'STOP-LOSS BHP: SHORT 350@50.00, now 52.00 (-4.00%). Thres
 SHORT_AT_ITS_TARGET_AT_48 = ('TARGET-HIT BHP: SHORT 350@50.00, now 48.00 (+4.00%). Threshold: +2.0%. '
                              'Consider taking profit or adding.')
 
-# decision needed: should a threshold that is NaN be named, and is an infinite threshold the way to say no target /
-# no stop? ``track_position`` stores float("inf"), float("-inf") and float("nan") - and the texts "inf" and "nan",
-# which float() reads - like any other number, as it always did, and the monitor compares what is stored as it
-# stands. Every answer below is the one the check of 4bbe2ef gave for the same call and the same last trade,
-# measured with that commit's engine file. (the call, the last trade, the alerts)
+# decision needed: should a threshold that is NaN be named, and is an infinite threshold the way to say no target / no stop?
+# ``track_position`` stores float("inf"), float("-inf") and float("nan") - and the texts "inf" and "nan", which
+# float() reads - like any other number, as it always did, and the monitor compares what is stored as it stands.
+# Every answer below is the one the check of 4bbe2ef gave for the same call and the same last trade, measured with
+# that commit's engine file. (the call, the last trade, the alerts)
 TRACKED_WITH_A_THRESHOLD_THAT_IS_NOT_FINITE = [
     # a stop only: an infinite target
     (('BHP', 'LONG', 50.0, 350, -1.5, INF), 48.0, [STOP_AT_48]),
