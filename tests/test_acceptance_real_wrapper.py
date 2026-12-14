@@ -1683,13 +1683,17 @@ class TestWhatTheVerdictDoesWhenNothingWasDisplaced:
         assert len(gateway.place_requests()) == 1 and gateway.cancel_requests() == []
         assert _working(ib) == [(order_type, float(abs(held)))]
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_43)
+    # An ordinary test since fix unit U09 (BUG-43): the hold notice is a notice about a live order and
+    # no longer a rejection, also when it arrives before the order's first status. The strict xfail that
+    # stood here gave the module's BUG_43 as its reason, and since that unit BUG_43 names the part of the
+    # defect that is NOT fixed (decision N3): true of the table's cells and of the property that keep
+    # it, not of this case.
     @pytest.mark.asyncio
     async def test_a_first_stop_the_broker_is_holding_is_not_reported_rejected(self, stack, clock):
         # BUG-43 where nothing was displaced: 399 "will not be placed at the exchange until 09:30" arrives
         # before the order's first status, the order is accepted and held, and IB says nothing more inside
-        # the wait. Today the caller is told "IB REJECTED" about a stop that is live at the broker - and a
-        # caller that believes it sends another.
+        # the wait. Until BUG-43 was fixed for this notice the caller was told "IB REJECTED" about a stop
+        # that is live at the broker - and a caller that believes that sends another.
         trader, ib, gateway = stack(held=137)
         trader.ACCEPTANCE_TIMEOUT_S = 0.3
         gateway.on_place = lambda request: clock.at(0.05, lambda: gateway.error(
@@ -1698,7 +1702,7 @@ class TestWhatTheVerdictDoesWhenNothingWasDisplaced:
 
         result = await self._place(trader, 'SELL', 137, 'STP', dict(aux_price=8.37))
 
-        assert _working(ib) == [('STP', 137.0)]                 # the broker has it (this part holds today)
+        assert _working(ib) == [('STP', 137.0)]                 # the broker has it (this part held before the fix)
         assert result.is_success(), result.error
 
     @pytest.mark.parametrize('code, text', _REJECTIONS, ids=[str(code) for code, _ in _REJECTIONS])
