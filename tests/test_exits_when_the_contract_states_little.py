@@ -1,13 +1,18 @@
 """What reaches the broker for an EXIT whose contract says little about itself.
 
-Fix unit D84 (owner decision 26, the interim refusals for BUG-27) refuses an
-OPENING in two states, both of which only a raw RPC peer can build:
+Owner decision 26 (the interim refusals for BUG-27, fix unit D84) refuses an
+OPENING in two states:
 
 * a trading-filter rule is configured and the contract leaves blank the field
   that rule reads (no symbol under a symbol rule, no security type under a
-  type rule, no listing venue under a venue rule);
+  type rule, no listing venue under a venue rule). D84 built the rule and the
+  gate's question (``RiskGate.check_instrument(..., opening=True)``); the two
+  opening checks of the order paths do not ask it yet (handed back: landed
+  tests pin the call's shape and the refusal's words). This file holds for
+  the exits either way, and was run with that line in place as well;
 * the contract states a multiplier that is not a positive finite number
-  ('0', '-1', 'inf', 'nan', text): the opening is then not evaluable.
+  ('0', '-1', 'inf', 'nan', text): the opening is then not evaluable. In
+  force since D84.
 
 "For anything that opens exposure" is the owner's sentence, and an exit is
 never refusable. This file is that half, measured: the exits below are sent in
