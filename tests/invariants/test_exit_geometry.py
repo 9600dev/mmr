@@ -2319,3 +2319,103 @@ async def test_a_market_entry_on_a_stock_whose_position_was_not_read_is_refused_
         assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
     finally:
         stack.close()
+
+
+# ===========================================================================
+# BUG-248: a close the broker has not reported yet, and a last trade that is stale
+# ===========================================================================
+#
+# AS FOUND, said so that it is not read as a rule somebody chose. The reference a MARKET
+# entry is judged against is the last trade when there is one, and a last trade has no age.
+# The broker reports an execution before the position it creates: for a moment 100 shares
+# just bought still read 0, and a SELL of them is, for the server, the opening of a short.
+# In that window an order that really closes the holding is refused when its stop is sound
+# against the bid and the ask and on the wrong side of a stale last trade - where, until the
+# server judged a MARKET entry against the quote, the sell and a resting stop were placed.
+# The change that brought the judgement said of every order it newly refuses that it "is a
+# close plus a child that reverses it at once". Not this one: the buy stop at 14 rests above
+# a market of 13.4 / 13.6.
+#
+# The server cannot know better (it classifies on the position it reads), the rule is the
+# one pinned above for the proposal door, and neither is changed here. The way out is the
+# same order without its stop leg (stated with the refusal, on the same book), or
+# `mmr close`. The order is an exit again, and goes out whole, the moment the position is
+# reported: stated last.
+
+_STOP_SOUND_AGAINST_BID_AND_ASK = [
+    # side, the last trade (stale), the stop, what the refusal says of it
+    ('SELL', 15.0, 14.0, 'stop_loss_price 14 is at or below the current price 15 for a SELL'),
+    ('BUY', 12.0, 13.0, 'stop_loss_price 13 is at or above the current price 12 for a BUY'),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side, stale, stop, said', _STOP_SOUND_AGAINST_BID_AND_ASK, ids=['sell', 'buy'])
+async def test_a_close_the_broker_has_not_reported_yet_is_refused_for_a_stop_beyond_a_stale_last_trade(
+        tmp_path, side, stale, stop, said):
+    """AUDIT is quoted 13.4 / 13.6. 100 were just bought (sold) and the position still reads
+    0. SELL (BUY) 100 at market with a stop at 14 (13): on its side of the bid and of the
+    ask, and beyond a last trade of 15 (12) that the market has left."""
+    other_side = 'BUY' if side == 'SELL' else 'SELL'
+    with_the_stop = {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS', 'stop_loss_price': stop}
+
+    # refused: nothing sent, cancelled or reserved, and the reply names the price it judged
+    # against - the last trade, not the bid, the ask or their midpoint
+    stack = staged_stack(tmp_path / 'stale', gate=True)
+    broker = stack.broker
+    try:
+        broker.quote(audit(), bid=13.4, ask=13.6, last=stale)
+        result = await stack.api.place_expressive_order(
+            audit(), side, 100, dict(with_the_stop), algo_name=OWNER, client_intent_id='stale')
+        assert not result.is_success()
+        assert str(result.error).startswith('Invalid execution spec: ') and said in result.error
+        assert broker.sent == [] and broker.cancels == []
+        row = stack.journal('stale')
+        assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+
+        # the way out, on the same book at the same quote: the same order without its stop leg
+        bare = await stack.api.place_expressive_order(
+            audit(), side, 100, {'order_type': 'MARKET'}, algo_name=OWNER, client_intent_id='bare')
+        assert bare.is_success(), bare.error
+        (only,) = broker.sent
+        assert (only.order_type, only.action, only.quantity, only.parent_id, only.transmit) == (
+            'MKT', side, 100.0, 0, True)
+    finally:
+        stack.close()
+
+    # the twin: a last trade inside the quote, and the same order is placed with its stop
+    stack = staged_stack(tmp_path / 'fresh', gate=True)
+    broker = stack.broker
+    try:
+        broker.quote(audit(), bid=13.4, ask=13.6, last=13.5)
+        result = await stack.api.place_expressive_order(
+            audit(), side, 100, dict(with_the_stop), algo_name=OWNER, client_intent_id='fresh')
+        assert result.is_success(), result.error
+        assert [(s.order_type, s.action, s.quantity, s.aux_price, s.parent_id != 0) for s in broker.sent] == [
+            ('MKT', side, 100.0, None, False), ('STP', other_side, 100.0, stop, True)]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side, stale, stop, said', _STOP_SOUND_AGAINST_BID_AND_ASK, ids=['sell', 'buy'])
+async def test_once_the_position_is_reported_the_same_order_is_a_close_and_goes_out_whole(
+        tmp_path, side, stale, stop, said):
+    """The same quote, the same stale last trade, the same order - and the 100 are reported.
+    It is an exit: ONE order, its legs dropped, no quote asked for, nothing refused."""
+    stack = staged_stack(tmp_path, held=100 if side == 'SELL' else -100, gate=True)
+    broker = stack.broker
+    try:
+        broker.quote(audit(), bid=13.4, ask=13.6, last=stale)
+        result = await stack.api.place_expressive_order(
+            audit(), side, 100, {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS', 'stop_loss_price': stop},
+            algo_name=OWNER, client_intent_id='reported')
+        assert result.is_success(), result.error
+        (only,) = broker.sent
+        assert (only.order_type, only.action, only.quantity, only.parent_id, only.transmit) == (
+            'MKT', side, 100.0, 0, True)
+        assert broker.working() == [only] and broker.cancels == []
+        assert stack.trader.client.get_snapshot.await_count == 0
+        assert stack.journal('reported')['status'] == 'SUBMITTED'
+    finally:
+        stack.close()
