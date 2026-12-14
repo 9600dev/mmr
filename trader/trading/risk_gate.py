@@ -15,6 +15,7 @@ from trader.trading.gate_decision import (
     UnreadableHistory,
     coerce_limit,
     gate_decision,
+    history_is_unreadable,
     is_forex,
     turnover_caps,
 )
@@ -139,6 +140,9 @@ class OrderHistory:
     """
     recent_order_count: Union[int, UnreadableHistory, None] = None
     turnover: Union[TurnoverHistory, UnreadableHistory, None] = None
+    # The same read as ``recent_order_count``, without the owner filter: what
+    # the account ceiling (``max_opening_orders_per_hour``) is judged on.
+    recent_account_order_count: Union[int, UnreadableHistory, None] = None
 
 
 class RiskGate:
@@ -223,9 +227,14 @@ class RiskGate:
         result = gate_decision(self.limits, inputs)
         if 'order_rate' in result.checks:
             # Every account check passed and the decision stopped at the order
-            # rate for want of the count.
-            inputs = replace(inputs, recent_order_count=(
-                self._recent_order_count(signal) if history is None else history.recent_order_count))
+            # rate for want of the count. ONE read answers both counts: the
+            # owner's (max_signals_per_hour) and the account's
+            # (max_opening_orders_per_hour, judged only while it is on).
+            if history is None:
+                by_owner, by_account = self._recent_order_count(signal)
+            else:
+                by_owner, by_account = history.recent_order_count, history.recent_account_order_count
+            inputs = replace(inputs, recent_order_count=by_owner, recent_account_order_count=by_account)
             result = gate_decision(self.limits, inputs)
         if 'daily_turnover' in result.checks:
             # ... and at the turnover cap for want of the day's history.
@@ -299,10 +308,15 @@ class RiskGate:
         # request to read it.
         asked = gate_decision(self.limits, inputs)
         if 'order_rate' in asked.checks:
-            history = replace(history, recent_order_count=await self._read_off_loop(
-                'the last hour\'s order submissions', self._recent_order_count, signal))
-            asked = gate_decision(
-                self.limits, replace(inputs, recent_order_count=history.recent_order_count))
+            counts = await self._read_off_loop(
+                'the last hour\'s order submissions', self._recent_order_count, signal)
+            # One read, two counts: the owner's and the account's. A read that
+            # could not be made answers neither.
+            by_owner, by_account = (counts, counts) if history_is_unreadable(counts) else counts
+            history = replace(
+                history, recent_order_count=by_owner, recent_account_order_count=by_account)
+            asked = gate_decision(self.limits, replace(
+                inputs, recent_order_count=by_owner, recent_account_order_count=by_account))
         if 'daily_turnover' in asked.checks:
             history = replace(history, turnover=await self._read_off_loop(
                 'today\'s opening submissions', self._turnover_history, signal))
@@ -398,15 +412,18 @@ class RiskGate:
             spent_by_source=spent_by_strategy.get(signal.source_name, 0.0),
             unvaluable=unvaluable)
 
-    def _recent_order_count(self, signal: Signal) -> int:
-        """Opening submissions stamped with the signal's source in the last hour."""
+    def _recent_order_count(self, signal: Signal) -> Tuple[int, int]:
+        """Opening submissions of the last hour as ``(by_owner, account)``:
+        those stamped with the signal's source, and all of them whatever
+        their stamp. ONE read of the event store for both: the account's
+        count is the owner's without the owner filter (exit-class submissions
+        are in neither)."""
         one_hour_ago = dt.datetime.now() - dt.timedelta(hours=1)
         recent = self.event_store.query_since(
             since=one_hour_ago, event_type=EventType.ORDER_SUBMITTED)
-        return sum(
-            1 for e in recent
-            if e.strategy_name == signal.source_name
-            and not (e.metadata or {}).get('exit_class'))
+        opening = [e for e in recent if not (e.metadata or {}).get('exit_class')]
+        return (sum(1 for e in opening if e.strategy_name == signal.source_name),
+                len(opening))
 
     def _daily_open_notional(self) -> Tuple[float, Dict[str, float], int, int]:
         """Today's opening notional as

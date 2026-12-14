@@ -20,6 +20,11 @@ WHAT IS HERE
       ``daily_loss_check``, ``concentration_check``, ``order_rate_check``,
       ``turnover_check`` — and beside each the FACT it checks
       (``open_orders_hold`` ... ``turnover_holds``).
+    * a sixth, off unless its limit is set: ``account_order_rate_check`` (and
+      ``account_order_rate_holds``), the account-wide ceiling on opening orders
+      per hour. It runs after ``order_rate_check`` and, like the turnover caps
+      when they are off, records nothing while ``max_opening_orders_per_hour``
+      is 0.
 
     This module imports nothing that does I/O, so the functions here are
     ``deal``-contracted, CrossHair targets (scripts/crosshair_check.py) and in
@@ -71,6 +76,18 @@ class GateLimits:
     # bounding opens bounds the loop while leaving every close untouchable.
     max_daily_open_notional: float = 0.0              # whole account
     max_daily_open_notional_per_strategy: float = 0.0  # one runaway strategy
+    # Opening orders per hour for the WHOLE ACCOUNT, whatever owner label they
+    # carry. 0 = OFF (the default: the decision and its record are then what
+    # they were before the limit existed).
+    #
+    # max_signals_per_hour counts per owner label, so a caller that labels
+    # each order differently is never limited by it (BUG-26: four opens under
+    # each of two labels were all accepted with max_signals_per_hour = 2).
+    # This bounds the same count - the last hour's ORDER_SUBMITTED rows without
+    # the exit_class stamp - with no owner filter. Openings only, like every
+    # limit here: an exit is neither counted nor asked. The per-label limit is
+    # unchanged and both apply.
+    max_opening_orders_per_hour: int = 0
 
 
 # The contracts state what a limit that got through looks like. They are what
@@ -196,10 +213,13 @@ def history_is_unreadable(history: Union[int, TurnoverHistory, UnreadableHistory
 class GateInputs:
     """Everything one gate evaluation compares, as plain values.
 
-    No field has a default: a call site that forgets one fails to construct
-    this rather than getting an approving default for it.
+    No field but the last has a default: a call site that forgets one fails
+    to construct this rather than getting an approving default for it. The
+    last, ``recent_account_order_count``, defaults to ``None`` = NOT READ,
+    which approves nothing: it is asked for only while the account ceiling
+    (``max_opening_orders_per_hour``) is on, and refuses then.
 
-    The last two come from the event store and may be ``None`` = NOT READ.
+    The last three come from the event store and may be ``None`` = NOT READ.
     ``RiskGate.evaluate`` reads them only when the decision asks (the store is
     never touched for an order an account input already refuses), so "not read
     yet" is a state this record has to be able to say. ``gate_decision`` never
@@ -219,6 +239,10 @@ class GateInputs:
     recent_order_count: Union[int, UnreadableHistory, None]
     # Read only when a turnover cap is on and the order is not forex.
     turnover: Union[TurnoverHistory, UnreadableHistory, None]
+    # Opening ORDER_SUBMITTED events of ANY source in the last hour: the same
+    # read as ``recent_order_count``, without the owner filter. Judged only
+    # while ``max_opening_orders_per_hour`` is on.
+    recent_account_order_count: Union[int, UnreadableHistory, None] = None
 
 
 def is_forex(sec_type: str) -> bool:
@@ -295,6 +319,18 @@ def order_rate_holds(limits: GateLimits, inputs: GateInputs) -> bool:
     return not count >= limits.max_signals_per_hour
 
 
+def account_order_rate_holds(limits: GateLimits, inputs: GateInputs) -> bool:
+    """Opening orders in the last hour, by ANY owner, below the account's
+    ceiling, on a count that was read - or no ceiling to hold: it is off
+    (``max_opening_orders_per_hour`` not above zero)."""
+    if limits.max_opening_orders_per_hour <= 0:
+        return True
+    count = inputs.recent_account_order_count
+    if count is None or isinstance(count, UnreadableHistory):
+        return False
+    return not count >= limits.max_opening_orders_per_hour
+
+
 def turnover_holds(limits: GateLimits, inputs: GateInputs) -> bool:
     """The day's opening notional within each cap that is on, counting this
     order, on a history that was read and holds nothing unvalued — or no cap to
@@ -315,12 +351,17 @@ def turnover_holds(limits: GateLimits, inputs: GateInputs) -> bool:
 
 def history_was_read(limits: GateLimits, inputs: GateInputs) -> bool:
     """Whether every order history this order is judged on was READ: the
-    hour's submissions always, the day's turnover when a cap is on and the
+    hour's submissions always (the account's count of them as well while the
+    account ceiling is on), the day's turnover when a cap is on and the
     order is not forex. Not asked yet (``None``) is not read; asked for and
     unreadable (``HISTORY_UNREADABLE``) is not read."""
     count = inputs.recent_order_count
     if count is None or isinstance(count, UnreadableHistory):
         return False
+    if not limits.max_opening_orders_per_hour <= 0:
+        account_count = inputs.recent_account_order_count
+        if account_count is None or isinstance(account_count, UnreadableHistory):
+            return False
     account_cap, strategy_cap = turnover_caps(limits)
     if (account_cap <= 0 and strategy_cap <= 0) or is_forex(inputs.sec_type):
         return True
@@ -332,14 +373,16 @@ def approval_is_justified(limits: GateLimits, inputs: GateInputs) -> bool:
     """Whether an open with these inputs breaches nothing: every limit it is
     subject to holds, on inputs that were read and are finite.
 
-    This is the postcondition of ``gate_decision``: the five facts above, all
-    of them. Each is also the contract of its own check, where it is checked
+    This is the postcondition of ``gate_decision``: the facts above, all of
+    them (the account's order ceiling holds by being off unless it is set).
+    Each is also the contract of its own check, where it is checked
     symbolically on its own.
     """
     return (open_orders_hold(limits, inputs)
             and daily_loss_holds(limits, inputs)
             and concentration_holds(limits, inputs)
             and order_rate_holds(limits, inputs)
+            and account_order_rate_holds(limits, inputs)
             and turnover_holds(limits, inputs))
 
 
@@ -496,6 +539,54 @@ def order_rate_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
 
 
 @deal.ensure(
+    lambda _: check_refuses(_.result[0]) is not account_order_rate_holds(_.limits, _.inputs),
+    message='the account order-rate check must refuse exactly when the ceiling is on and reached, '
+            'or on and its count was not read')
+@deal.ensure(
+    lambda _: bool(_.result[1]) is check_refuses(_.result[0]),
+    message='a check that refuses must say why, and one that does not must give no reason')
+@deal.ensure(
+    lambda _: _.result[0] != ORDER_HISTORY_UNREADABLE or history_is_unreadable(_.inputs.recent_account_order_count),
+    message='only an account order count that could not be read is recorded as one')
+def account_order_rate_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
+    """Opening orders in the last hour, by ANY owner, below the account's
+    ceiling (``max_opening_orders_per_hour``). The record is EMPTY while the
+    ceiling is off, which is the default.
+
+    ``order_rate_check`` counts the submissions that carry the label of the
+    order being judged, so a caller that labels each order differently never
+    reaches its limit (BUG-26). This is the same count without the owner
+    filter: the last hour's ORDER_SUBMITTED rows that are not stamped
+    ``exit_class``. Exits are not in the count, and this is only reached on
+    the non-exit path, so the ceiling never stands in the way of a close.
+
+    The per-label limit is unchanged; both apply, and the per-label check is
+    asked first.
+    """
+    ceiling = limits.max_opening_orders_per_hour
+    if ceiling <= 0:
+        # Record NOTHING while the ceiling is off, as the turnover check does:
+        # `checks` describes how THIS order was evaluated, and an order judged
+        # with the ceiling off carries the record it always carried.
+        return ('', '')
+    count = inputs.recent_account_order_count
+    if count is None:
+        return ('unevaluable:order-history-not-read',
+                'the account\'s order submissions of the last hour were not read — refusing '
+                'to open new exposure while the account order ceiling is on (fail-closed)')
+    if isinstance(count, UnreadableHistory):
+        return (ORDER_HISTORY_UNREADABLE,
+                'the account\'s order submissions of the last hour could not be read (the '
+                'event store failed the read, or did not answer within its deadline) — '
+                'refusing to open new exposure while the account order ceiling is on '
+                '(fail-closed; the read is made again for the next order)')
+    if count >= ceiling:
+        return ('fail',
+                f'account order rate limit exceeded: {count} >= {ceiling}/hour')
+    return ('pass', '')
+
+
+@deal.ensure(
     lambda _: check_refuses(_.result[0]) is not turnover_holds(_.limits, _.inputs),
     message='the turnover check must refuse exactly when a cap is breached or the day was not read or not valued')
 @deal.ensure(
@@ -600,6 +691,7 @@ _CHECKS = (
     ('daily_loss', daily_loss_check),
     ('concentration', concentration_check),
     ('order_rate', order_rate_check),
+    ('account_order_rate', account_order_rate_check),
     ('daily_turnover', turnover_check),
 )
 

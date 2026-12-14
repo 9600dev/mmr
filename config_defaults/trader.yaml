@@ -222,3 +222,20 @@ equity_decimation: daily
 #   # the concentration check exempts it — a currency conversion is not a
 #   # position and its notional is not comparable. Turnover in a CASH pair is
 #   # real, so this is a gap, not a judgement that it does not matter.
+#
+#   # Opening orders per hour for the WHOLE ACCOUNT. 0 = OFF (default).
+#   #
+#   # max_signals_per_hour counts per owner label (the strategy's name,
+#   # 'manual', 'proposal', ...), so orders that each carry a different label
+#   # are never limited by it. This bounds the same count - opening submissions
+#   # of the last hour, exits excluded - whatever label they carry. Both apply;
+#   # the per-label limit is unchanged. Forex openings count like any other.
+#   #
+#   # CALIBRATE FROM YOUR OWN HISTORY, as for the turnover caps: count the
+#   # opening ORDER_SUBMITTED events per hour in the event store first. A
+#   # ceiling that trips in normal operation gets switched off and protects
+#   # nothing. A whole number; a fraction is refused.
+#   #
+#   # Rolling back to a build that does not know this key: remove it first
+#   # (that build does not accept an unknown risk_limits key).
+#   max_opening_orders_per_hour: 0
