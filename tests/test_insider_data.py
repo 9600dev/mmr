@@ -267,6 +267,49 @@ def test_request_throttle_and_user_agent(monkeypatch):
     assert F.MIN_REQUEST_INTERVAL_S >= 0.1     # <= 10 requests/second
 
 
+def _build_argv(tmp_path):
+    return ['build', '--cache-dir', str(tmp_path / 'cache'), '--full-db', str(tmp_path / 'full.duckdb'), '--dev-db', '']
+
+
+def test_a_download_is_refused_until_a_contact_is_stated(monkeypatch, tmp_path, capsys):
+    """The SEC asks an automated client for a contact it can reach. The script's default User-Agent is a
+    placeholder that shows the format and names nobody, so a build that would download refuses - before any
+    request - until SEC_USER_AGENT or --user-agent states one. --no-download asks the SEC nothing and needs none."""
+    def no_request(*args, **kwargs):
+        raise AssertionError('a request was made with no contact stated')
+
+    monkeypatch.setattr(F.urllib.request, 'urlopen', no_request)
+    monkeypatch.delenv('SEC_USER_AGENT', raising=False)
+    assert F.main(_build_argv(tmp_path)) == 2
+    assert 'SEC_USER_AGENT' in capsys.readouterr().err
+    for names_nobody in ('', '   ', 'no address here', 'Someone someone@example.org', 'X x@EXAMPLE.com', F.DEFAULT_USER_AGENT):
+        assert F.main(_build_argv(tmp_path) + ['--user-agent', names_nobody]) == 2, names_nobody
+        assert 'SEC_USER_AGENT' in capsys.readouterr().err, names_nobody
+    monkeypatch.setenv('SEC_USER_AGENT', F.DEFAULT_USER_AGENT)
+    assert F.main(_build_argv(tmp_path)) == 2
+    assert 'SEC_USER_AGENT' in capsys.readouterr().err
+    assert not (tmp_path / 'full.duckdb').exists()
+    assert F.main(_build_argv(tmp_path) + ['--no-download']) == 2      # as far as looking for cached zips
+    assert 'no cached zips' in capsys.readouterr().err
+
+
+def test_a_stated_contact_is_what_the_first_request_carries(monkeypatch, tmp_path):
+    class _Reached(Exception):
+        pass
+
+    def fake_urlopen(req, timeout=0):
+        raise _Reached(req.get_header('User-agent'))
+
+    monkeypatch.setattr(F.urllib.request, 'urlopen', fake_urlopen)
+    monkeypatch.setenv('SEC_USER_AGENT', 'Research Desk desk@research.test')
+    with pytest.raises(_Reached) as from_the_environment:
+        F.main(_build_argv(tmp_path))
+    assert str(from_the_environment.value) == 'Research Desk desk@research.test'
+    with pytest.raises(_Reached) as from_the_flag:
+        F.main(_build_argv(tmp_path) + ['--user-agent', 'Another Desk other@research.test'])
+    assert str(from_the_flag.value) == 'Another Desk other@research.test'
+
+
 # --------------------------------------------------------------------------- ingest
 
 def test_parse_zip_types_and_columns(fixture_zips):

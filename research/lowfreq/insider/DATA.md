@@ -122,4 +122,6 @@ transactions; per-quarter 4/A and superseded counts: `fetch_insider_form345.py r
   purchase value (0.18%); within PIT tickers 105 of 152,676 (0.07%) and $155 M of $278 B (0.06%).
   Value sums exclude 430 rows above $10 B or $100,000/share (mis-keyed prices).
   `link_tier` (NULL = unmatched) and `amends_accession` are persisted per amendment.
-- `www.sec.gov/Archives` 403s a parenthesised User-Agent; `MMR Research mmr-research@example.com` works.
+- `www.sec.gov/Archives` 403s a parenthesised User-Agent; the form `<name> <e-mail address>` works. The script's
+  default is a placeholder that shows the form: set `SEC_USER_AGENT` (or pass `--user-agent`) to a contact the SEC
+  can reach - a build that would download refuses until one is stated.
