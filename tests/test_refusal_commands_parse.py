@@ -6,19 +6,22 @@ command in backticks: "inspect them with `mmr reservations`", "resolve it with
 a blocked open or a deferred exit in front of them; an instruction that cannot
 be typed as written is worse than none.
 
-Two such instructions name commands the CLI does not have (BUG-107): every
-open refused behind a restore marker says to review `mmr execution-snapshot`
+Two such instructions named commands the CLI does not have (BUG-107): every
+open refused behind a restore marker said to review `mmr execution-snapshot`
 and then run `mmr restore-marker ack --reason "..."` - the command is
 `restore-ack` (and it also needs `--attest`), and there is no
-`execution-snapshot` command - and the placement-deadline answer names
-`mmr execution-snapshot` too. Two existing tests assert those very texts
-(tests/test_restore_ack_marker.py:62, tests/test_reservation_rpc_deadline.py:43).
+`execution-snapshot` command - and the placement-deadline answer named
+`mmr execution-snapshot` too. Both are corrected (owner decision 52, 23d: the
+messages name real commands, no command was added): the marker refusal names
+`mmr restore-ack --status`, `mmr orders`, `mmr trades` and
+`mmr restore-ack --reason "..." --attest`; the deadline answer names
+`mmr orders`, `mmr trades` and `mmr reservations`.
 
 So the rule is stated once, structurally, over every string the package can
 show: each backticked `mmr ...` is given to the CLI's own parser
 (`build_parser()`), with placeholders (`<id>`, `...`, NAME, an f-string field)
-filled in. The two known offenders are pinned as strict expected failures
-through the real paths that produce them.
+filled in - with no exception - and the two corrected texts are read through
+the real paths that produce them.
 
 A command can exist and still not be followable as written: four commands
 act only with `--attest`. The same scan found one instruction that left it
@@ -49,9 +52,10 @@ from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.risk_gate import RiskGate, RiskLimits
 
 PACKAGE = Path(trader.__file__).resolve().parent
-BUG_107 = ('BUG-107: the restore-marker refusal and the placement-deadline answer name `mmr execution-snapshot` and '
-           '`mmr restore-marker ack`; the CLI has `restore-ack` (which also needs --attest) and no execution-snapshot')
-KNOWN_BUG_107 = {'mmr execution-snapshot', 'mmr restore-marker ack --reason "..."'}
+#: None today. Until BUG-107 was corrected the restore-marker refusal and the placement-deadline answer named
+#: `mmr execution-snapshot` and `mmr restore-marker ack --reason "..."`; the CLI has `restore-ack` (which also
+#: needs --attest) and no execution-snapshot.
+KNOWN_BUG_107: set = set()
 
 _PARSER = cli.build_parser()
 _COMMAND = re.compile(r'`(mmr [^`]*)`')
@@ -185,9 +189,9 @@ def test_the_scan_sees_the_instructions_it_is_about():
 
 
 def test_every_command_a_message_names_exists_in_the_cli():
-    """Apart from the two commands of BUG-107, pinned below."""
+    """With no exception: the two commands of BUG-107 are gone."""
     wrong = sorted({(module, command, said) for module, command in SHOWN
-                    if command not in KNOWN_BUG_107 and (said := complaint(command)) is not None})
+                    if (said := complaint(command)) is not None})
     assert wrong == [], 'a message tells the operator to run a command the CLI refuses:\n' + '\n'.join(
         f'  {module}: `{command}` -> {said}' for module, command, said in wrong)
 
@@ -286,7 +290,6 @@ def test_the_one_instruction_known_to_lack_its_attestation_is_the_only_one():
 # ── BUG-107, through the paths that say it ───────────────────────────────────
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_107)
 async def test_an_open_refused_behind_a_restore_marker_names_commands_that_exist(tmp_path):
     trader_under_marker = _coordinated_trader(tmp_path)
     trader_under_marker.risk_gate = RiskGate(RiskLimits(), trader_under_marker.event_store)
@@ -307,7 +310,6 @@ async def test_an_open_refused_behind_a_restore_marker_names_commands_that_exist
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_107)
 async def test_a_placement_that_outlived_its_deadline_names_commands_that_exist(monkeypatch):
     mocked = MagicMock()
     mocked.require_proposal_approval = False

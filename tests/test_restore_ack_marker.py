@@ -59,7 +59,7 @@ async def test_marker_status_rpc_reports_blocking_marker(tmp_path):
         status = api.restore_marker_status()
         assert status['present'] and status['opening_blocked']
         assert status['marker']['snapshot_id'] == 'snap-1'
-        assert 'restore-marker ack' in status['reason']
+        assert '`mmr restore-ack --reason "..." --attest`' in status['reason']
     finally:
         trader.order_tracker.close(timeout=1)
 

@@ -40,6 +40,6 @@ async def test_timeout_says_the_order_may_have_been_placed_and_names_the_tools(m
     assert not result.is_success()
     assert result.error.startswith('UNKNOWN:')
     assert 'MAY have been placed' in result.error
-    assert 'mmr reservations' in result.error and 'mmr execution-snapshot' in result.error
+    assert 'mmr reservations' in result.error and 'mmr orders' in result.error
     assert 'slow-close' in result.error
     assert 'Do not resend' in result.error

@@ -70,7 +70,8 @@ _REFUSAL = ('placement refused: exposure-increasing order reached the IB chokepo
             'Only the APPROVE branch of the risk gate may place an opening order.')
 _NO_RECORD = _REFUSAL.format(why='no gate record (checks was empty)')
 _RESTORE_REFUSAL = ('broker reconciliation is required after database restore; new exposure is disabled '
-                    '(review `mmr execution-snapshot`, then `mmr restore-marker ack --reason "..."`)')
+                    '(review `mmr restore-ack --status`, `mmr orders` and `mmr trades`, '
+                    'then `mmr restore-ack --reason "..." --attest`)')
 
 # Everything a token can say about WHY it would be an exit. The first is what
 # both order paths state on every entry they mint, opening entries included.

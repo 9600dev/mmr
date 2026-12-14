@@ -331,7 +331,7 @@ class TraderServiceApi(RPCHandler):
                 result = SuccessFail.fail(error=(
                     f'UNKNOWN: order placement did not confirm within {self._placement_deadline_s():.0f}s; '
                     'the order MAY have been placed. Do not resend: reconcile with '
-                    '`mmr execution-snapshot` and `mmr reservations`'
+                    '`mmr orders`, `mmr trades` and `mmr reservations`'
                     + (f' (intent {client_intent_id})' if client_intent_id else '')))
         disposable.dispose()
         # The working exits reduction coordination cancelled for this order.

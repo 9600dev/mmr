@@ -2206,7 +2206,8 @@ class Trader():
         except OSError as ex:
             return f'broker reconciliation marker cannot be read: {ex}'
         return ('broker reconciliation is required after database restore; new exposure is disabled '
-                '(review `mmr execution-snapshot`, then `mmr restore-marker ack --reason "..."`)')
+                '(review `mmr restore-ack --status`, `mmr orders` and `mmr trades`, '
+                'then `mmr restore-ack --reason "..." --attest`)')
 
     def opening_config_error(self) -> Optional[str]:
         """A trader.yaml that is not understood authorizes no exposure (owner
