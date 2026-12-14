@@ -15,7 +15,7 @@ from ib_async.contract import Contract
 from ib_async.objects import PortfolioItem, Position
 from ib_async.order import Order, Trade
 from ib_async.ticker import Ticker
-from trader.common.ib_compat import num, num_or_none, reported
+from trader.common.ib_compat import account_money, num, num_or_none, reported
 from trader.common.reactivex import SuccessFail
 from trader.data.data_access import PortfolioSummary, SecurityDefinition
 from trader.data.listing_guard import vendor_ticker
@@ -168,6 +168,26 @@ def compute_resize_deltas(
 
     return scale_factor, adjustments
 
+
+
+def _net_liquidation_unreadable(text: Any) -> str:
+    """The sentence for a NetLiquidation row ``ib_compat.account_money`` reads
+    as no number: what the row held, and that it is not the account's value.
+
+    The server reads the row with ``account_money`` and treats ``None`` as
+    "could not be read"; the SDK's views read the same text with ``float()``,
+    which believes IBKR's "no value" markers ('2147483647' is an account worth
+    2.1 billion). Every view that reads the row now says this instead of
+    showing a figure computed against it. Never raises.
+    """
+    try:
+        shown = repr(text)
+    except Exception:
+        shown = '<unprintable>'
+    if len(shown) > 40:
+        shown = shown[:37] + '...'
+    return ('NetLiquidation could not be read: the account row carries no number '
+            f'(it holds {shown} - one of IBKR\'s "no value" markers, or text that is not a number)')
 
 
 def _gate_daily_loss_limit() -> Optional[float]:
@@ -1111,11 +1131,21 @@ class MMR:
         if not trades_raw:
             return pd.DataFrame()
 
-        # Get net liquidation for account % calculation
+        # Get net liquidation for account % calculation. The row is read as
+        # the server reads it (``account_money``): one of IBKR's "no value"
+        # markers ('2147483647') is no balance, and a share of it is no
+        # percentage - ``acctPct`` is then left empty, as it is when the
+        # account call fails.
         net_liq = 0.0
         try:
             acct_vals = consume(self._rpc.rpc(return_type=dict).get_account_values())
-            net_liq = float(acct_vals.get('NetLiquidation', {}).get('value', 0))
+            _net_liq_text = acct_vals.get('NetLiquidation', {}).get('value', 0)
+            _net_liq = account_money(_net_liq_text)
+            if _net_liq is None:
+                logger.warning('orders: %s; no account percentage is shown',
+                               _net_liquidation_unreadable(_net_liq_text))
+            else:
+                net_liq = _net_liq
         except Exception:
             pass
 
@@ -1862,6 +1892,10 @@ class MMR:
         shared across calls by long-lived callers (the web dashboard) so the
         daily-close history behind correlation clustering is not re-read from
         DuckDB on every call. Default None reads fresh, as before.
+
+        Raises ``ValueError`` naming NetLiquidation when the account row
+        carries no number (one of IBKR's "no value" markers included): every
+        percentage in the report is a share of that value.
         """
         from trader.trading.portfolio_risk import PortfolioRiskAnalyzer
         cfg = self._container.config()
@@ -1883,7 +1917,20 @@ class MMR:
         # Let RPC failures propagate — silently defaulting net_liq to 0 makes
         # every exposure %/HHI/group-budget number wrong without signaling why.
         acct_vals = consume(self._rpc.rpc(return_type=dict).get_account_values())
-        net_liq = float(acct_vals.get('NetLiquidation', {}).get('value', 0)) if acct_vals else 0.0
+        net_liq = 0.0
+        if acct_vals:
+            # Read as the server reads it. A row that carries no number - one
+            # of IBKR's "no value" markers included, which float() believed as
+            # an account worth 2,147,483,647 - is not a balance of anything:
+            # every weight, the HHI and each group's share would be computed
+            # against it and nothing would look concentrated.
+            _net_liq_text = acct_vals.get('NetLiquidation', {}).get('value', 0)
+            _net_liq = account_money(_net_liq_text)
+            if _net_liq is None:
+                raise ValueError(
+                    f'{_net_liquidation_unreadable(_net_liq_text)}; the report\'s '
+                    f'percentages cannot be computed without the account\'s value')
+            net_liq = _net_liq
 
         analyzer = PortfolioRiskAnalyzer(duckdb_path, history_duckdb_path,
                                          history_cache=history_cache)
@@ -1905,6 +1952,10 @@ class MMR:
         Returns a small JSON object with just the key metrics an LLM needs
         to decide whether to dig deeper: total value, daily P&L, position count,
         and the top movers (biggest daily % changes). Requires trader_service.
+
+        ``net_liquidation`` and ``exposure_pct`` are None, with the reason in
+        ``warnings``, when the account's NetLiquidation row carries no number
+        (one of IBKR's "no value" markers: ``ib_compat.account_money``).
         """
         import math
 
@@ -1915,7 +1966,10 @@ class MMR:
 
         acct_vals = consume(self._rpc.rpc(return_type=dict).get_account_values())
         nl = (acct_vals or {}).get('NetLiquidation', {}) or {}
-        net_liq = float(nl.get('value', 0) or 0)
+        # Read as the server reads it: None when the row carries no number
+        # (one of IBKR's "no value" markers, text that is not a number). No
+        # row at all is the 0 it was.
+        net_liq: Optional[float] = account_money(nl.get('value', 0))
         base_ccy = str(nl.get('currency', '') or '')
 
         # Positions are valued in their own currency (USD stocks in a CAD
@@ -1923,6 +1977,9 @@ class MMR:
         # or they are meaningless (2026-11-05: exposure 13.7% vs the true
         # 19.2%). Missing FX makes the totals unavailable, never "rate 1".
         warnings: list = []
+        if net_liq is None:
+            warnings.append(f'{_net_liquidation_unreadable(nl.get("value", 0))}; '
+                            f'net_liquidation and exposure_pct omitted')
         try:
             fx = self._fx_rates()
         except Exception as ex:
@@ -1963,12 +2020,13 @@ class MMR:
         # Sort by absolute change — biggest movers first
         movers.sort(key=lambda m: abs(m['change_pct']), reverse=True)
 
-        exposure_pct = (total_value / net_liq) if (total_value is not None and net_liq > 0) else None
+        exposure_pct = ((total_value / net_liq)
+                        if (total_value is not None and net_liq is not None and net_liq > 0) else None)
 
         out = {
             'currency': base_ccy,
             'total_value': round(total_value, 2) if total_value is not None else None,
-            'net_liquidation': round(net_liq, 2),
+            'net_liquidation': round(net_liq, 2) if net_liq is not None else None,
             'daily_pnl': round(daily_pnl, 2) if daily_pnl is not None else None,
             'position_count': len(portfolio_df),
             'exposure_pct': round(exposure_pct, 4) if exposure_pct is not None else None,
@@ -2404,7 +2462,11 @@ class MMR:
 
             acct_vals = consume(self._rpc.rpc(return_type=dict).get_account_values())
             if acct_vals:
-                net_liq = float(acct_vals.get('NetLiquidation', {}).get('value', 0))
+                # Read as the server reads it: None when the row carries no
+                # number (one of IBKR's "no value" markers). There is then no
+                # account value to estimate against, and no estimate is made
+                # or stored - what happens when the account call fails.
+                net_liq = account_money(acct_vals.get('NetLiquidation', {}).get('value', 0))
                 gross_pos = float(acct_vals.get('GrossPositionValue', {}).get('value', 0))
                 buying_power = float(acct_vals.get('BuyingPower', {}).get('value', 0))
 
@@ -2425,7 +2487,8 @@ class MMR:
                 else:
                     order_value = amount or 0  # Amount is explicitly account-base currency.
 
-                if net_liq > 0 and all(math.isfinite(value) for value in (net_liq, gross_pos, order_value)):
+                if (net_liq is not None and net_liq > 0
+                        and all(math.isfinite(value) for value in (net_liq, gross_pos, order_value))):
                     current_leverage = gross_pos / net_liq
                     estimated_leverage = (gross_pos + order_value) / net_liq
                     leverage_info = {
@@ -4424,10 +4487,15 @@ class MMR:
             account_values: dict[str, dict] — for each of NetLiquidation,
                 TotalCashValue, AvailableFunds, BuyingPower:
                     {value: float, currency: str}
-                (omitted when account values aren\'t streaming)
-            account_values_warning: str (only when values can\'t be fetched)
-            leverage: float (gross_position / net_liquidation), nullable
-            margin_used: dict {init_margin: float, net_liq: float, currency: str}, nullable
+                (omitted when account values aren\'t streaming; NetLiquidation
+                alone is omitted when its row carries no number - one of
+                IBKR\'s "no value" markers, read as the server reads it)
+            account_values_warning: str (only when values can\'t be fetched,
+                or the NetLiquidation row carries no number)
+            leverage: float (gross_position / net_liquidation), nullable;
+                absent when NetLiquidation carries no number
+            margin_used: dict {init_margin: float, net_liq: float, currency: str}, nullable;
+                absent when NetLiquidation carries no number
             cushion: float, nullable
             positions: int (count of non-zero positions)
             pnl: dict {daily, unrealized, realized, total} as floats, each the
@@ -4484,43 +4552,63 @@ class MMR:
             if acct_vals and 'NetLiquidation' in acct_vals:
                 # Raw structured account values (value + currency separated).
                 # Lets consumers do math; CLI formats for display.
+                # The NetLiquidation row is read as the server reads it
+                # (``account_money``): None when it carries no number. One of
+                # IBKR's "no value" markers ('2147483647') was shown as the
+                # account's value, with a leverage and a margin figure
+                # computed against it. Such a row is not shown, neither is
+                # anything computed from it, and the warning below says so.
+                net_liq_entry = acct_vals.get('NetLiquidation')
+                net_liq: Optional[float] = (
+                    account_money(net_liq_entry['value']) if net_liq_entry else None)
                 account_values: dict[str, dict] = {}
                 for key in ('NetLiquidation', 'TotalCashValue', 'AvailableFunds', 'BuyingPower'):
                     entry = acct_vals.get(key)
                     if entry:
+                        if key == 'NetLiquidation':
+                            if net_liq is None:
+                                continue
+                            value = net_liq
+                        else:
+                            value = float(entry['value'])
                         account_values[key] = {
-                            'value': float(entry['value']),
+                            'value': value,
                             'currency': entry['currency'],
                         }
                 if account_values:
                     result['account_values'] = account_values
 
                 # Leverage / margin info
-                net_liq_entry = acct_vals.get('NetLiquidation')
                 gross_pos_entry = acct_vals.get('GrossPositionValue')
                 init_margin_entry = acct_vals.get('InitMarginReq')
                 cushion_entry = acct_vals.get('Cushion')
 
                 if net_liq_entry and gross_pos_entry:
-                    net_liq = float(net_liq_entry['value'])
                     gross_pos = float(gross_pos_entry['value'])
-                    if net_liq > 0:
+                    if net_liq is not None and net_liq > 0:
                         result['leverage'] = round(gross_pos / net_liq, 4)
 
                 if init_margin_entry and net_liq_entry:
                     init_margin = float(init_margin_entry['value'])
-                    net_liq = float(net_liq_entry['value'])
-                    result['margin_used'] = {
-                        'init_margin': init_margin,
-                        'net_liq': net_liq,
-                        'currency': init_margin_entry.get('currency', net_liq_entry.get('currency', '')),
-                    }
+                    if net_liq is not None:
+                        result['margin_used'] = {
+                            'init_margin': init_margin,
+                            'net_liq': net_liq,
+                            'currency': init_margin_entry.get('currency', net_liq_entry.get('currency', '')),
+                        }
 
                 if cushion_entry:
                     try:
                         result['cushion'] = float(cushion_entry['value'])
                     except (TypeError, ValueError):
                         result['cushion'] = None
+
+                if net_liq_entry and net_liq is None:
+                    unreadable = (
+                        f'{_net_liquidation_unreadable(net_liq_entry["value"])}; it is not '
+                        f'shown, and the figures computed from it are left out')
+                    result['account_values_warning'] = unreadable
+                    logger.warning('status: %s', unreadable)
             else:
                 # acct_vals is empty / missing NetLiquidation. This is the
                 # classic IB-Gateway-demo-account symptom (DUM* accounts don't
