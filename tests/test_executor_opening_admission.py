@@ -23,6 +23,8 @@ That is today's behaviour and it is pinned as such, by name, at the end of the
 authority section.
 
 BUG-21 (strict xfail): a NaN probability reaches the sizer as confidence 1.0.
+It stays, by decision (decision 8 of 2026-12-13: no order is refused or
+resized for what its Signal carries).
 """
 import math
 
@@ -315,12 +317,18 @@ def test_the_real_sizer_scales_the_amount_with_the_confidence(tmp_path, monkeypa
     assert amounts[-0.5] is not None and amounts[-0.5] < amounts[0.25], 'clamped below, not sized by magnitude'
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-21: a NaN signal probability is clamped to 1.0 by '
-                                       'max(0.0, min(1.0, nan)) and sized at full confidence')
+@pytest.mark.xfail(strict=True, reason='decided 2026-12-13 (decision 8): no order is refused or resized; a NaN '
+                                       'probability is sized at full confidence (BUG-21 stays)')
 def test_an_unreadable_probability_is_never_sized_above_no_confidence(tmp_path, monkeypatch):
     """The sizer itself sizes a NaN confidence as 0 (2026-11-14); the executor's
-    clamp runs first and hands it a clean 1.0. Any fix satisfies this: refuse
-    the opening, pass 0.0, or pass the NaN through to the sizer's own guard."""
+    clamp, max(0.0, min(1.0, nan)), runs first and hands it a clean 1.0. Any fix
+    satisfies this: refuse the opening, pass 0.0, or pass the NaN through to the
+    sizer's own guard.
+
+    None of the three is built (decision 8). Each refuses or resizes an order
+    that, over a short the executor did not see, the server places as an exit
+    (tests/test_executor_entry_over_unseen_short.py: BUY 30 for BUY 100). The
+    statement stays executable and stays failing."""
     unreadable = _sized_amount(tmp_path, monkeypatch, 'nan', float('nan'))
     none = _sized_amount(tmp_path, monkeypatch, 'zero', 0.0)
     full = _sized_amount(tmp_path, monkeypatch, 'full', 1.0)
