@@ -1001,10 +1001,19 @@ pytest_add_cli_args_test_selection = [
     # assigned again before anything can read it).
     # NOT tests/test_executor_proposal_bookkeeping_exits.py: it drives the
     # exits of a holding over the model broker and through both real services,
-    # those that pass through the check with it and with it switched off; what
-    # it asserts about the check is asserted in the two files above, and its
-    # sixty executor runs would be paid again by every surviving mutant of the
-    # executor functions an exit passes through.
+    # those that pass through the check with it and with it switched off, and
+    # states what the check changes at the broker. The RULE of the check is
+    # asserted in the two files above - whose a proposal is: the intent id its
+    # row carries, in each of the six statuses a proposal can be in, never its
+    # strategy or its instrument - and so is what the branch of _submit_intent
+    # does with the answer. (The six statuses were given to the second file's
+    # tables after the third review: until then a wrong rule on the other
+    # row's STATUS - a row that has ended taken for the intent's own, an
+    # APPROVED one resumed whoever owns it - passed both files above and
+    # failed only the exits file; now each fails the second file, 40 and 10
+    # tests of it.) The exits file's more than eighty executor runs would be
+    # paid again by every surviving mutant of the executor functions an exit
+    # passes through.
     # NOT tests/test_executor_submit_intent_source.py either (added after the
     # first review of the unit). It holds the mutant named above - the local
     # `proposal_id = None` before the `try` of _submit_intent, which a later
