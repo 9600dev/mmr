@@ -151,13 +151,12 @@ def account_money(text: Any) -> Optional[float]:
     none. For ``AccountValue.value`` of the NetLiquidation row and of the
     ``ExchangeRate`` / ``$LEDGER-ExchangeRate`` rows, which IB sends as TEXT.
 
-    Read with it today: the NetLiquidation row (``Trader.gather_risk_inputs``).
-    NOT read with it: the exchange-rate rows. ``Trader.fx_rates_to_base``
-    still reads those with ``float()``, so an unset sentinel in one of them
-    is a rate. Dropping such a row refuses an exit that goes out today and
-    places orders that are refused today
-    (tests/test_account_rows_exchange_rate_today.py), and whether it may is
-    the owner's decision, not this reader's.
+    Read with it: the NetLiquidation row (``Trader.gather_risk_inputs``) and
+    the exchange-rate rows (``Trader.fx_rates_to_base``, which keeps a row
+    only when this answers a number above zero). For a rate row that was the
+    owner's decision, because dropping an unset sentinel there refuses an
+    exit sized from an AMOUNT that used to go out and places orders that used
+    to be refused (tests/test_account_rows_exchange_rate.py).
 
     ``None`` means "could not be read", and a caller must treat it as that: an
     account worth an unknown amount, a currency with no rate. It is answered
@@ -208,8 +207,10 @@ def account_money(text: Any) -> Optional[float]:
     ``Decimal`` as the number it prints, ``None`` and a bool as no number
     (``'None'`` and ``'True'`` spell none). Never raises, whatever it is
     handed: the readers of account rows sit on the order path, where an
-    exception out of this would be an exception out of them, so an object
-    whose ``__str__`` raises is "no number" too.
+    exception out of this would be an exception out of them
+    (``Trader.fx_rates_to_base`` is read for the audit record of every order,
+    an exit's included), so an object whose ``__str__`` raises is "no number"
+    too.
     """
     try:
         spelling = str(text)

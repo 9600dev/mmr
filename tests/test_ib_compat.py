@@ -128,9 +128,9 @@ class TestPlain:
 # billion, a currency converting at 1.8e308 (BUG-17). account_money asks
 # ib_async's own typed reader whether the text is a number at all.
 #
-# The NetLiquidation row is read with it. The FX-rate rows still have float()
+# The NetLiquidation row is read with it, and so are the FX-rate rows
 # (Trader.fx_rates_to_base): what dropping a sentinel there does to orders is
-# in tests/test_account_rows_exchange_rate_today.py, and is with the owner.
+# in tests/test_account_rows_exchange_rate.py, as the owner decided it.
 # This file is about the reader, whoever calls it.
 
 # IBKR's unset sentinels as they are SPELLED in a monetary account row. Written
