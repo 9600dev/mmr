@@ -22,6 +22,19 @@ Why the message rather than a separate document: the evidence then lives in the
 history beside the change it justifies, and is still there when someone asks in
 a year why a property looks weaker than it reads.
 
+WHAT GIT PRINTS IS READ AS GIT PRINTED IT (``_as_text``), whatever the
+caller's git is set to print for people. The names of the staged files are
+asked for as they are (``-z``): a name that holds a byte outside ASCII, a quote
+or a backslash is printed in quotes otherwise, began with neither prefix, and a
+file of the spec so named moved with the implementation unseen. The patch is
+asked for in a fixed form (``AS_IT_IS_READ``): under ``color.ui = always`` an
+escape code stood before every ``-`` and nothing was a removed line; an
+external diff tool or a text-conversion filter can print anything, or nothing;
+a ``binary`` attribute prints "Binary files differ" and no line. And a line
+ends at a line feed and nowhere else: read in Python's text mode and cut with
+``splitlines``, a removed line was cut at a carriage return, a form feed or a
+U+2028 as well, and an assertion after one was no part of a removed line.
+
 SCOPE, honestly stated: this is review hygiene, not a security control. It
 enforces exactly one thing — spec and implementation do not move in the SAME
 commit — so the spec change is reviewable on its own. It does not stop two
@@ -47,17 +60,65 @@ PROTOCOL_MARKERS = ("Counterexample:", "Falsification:", "Still caught:",
                     "Newly allowed:")
 
 
+def _as_text(printed: bytes) -> str:
+    """What git printed, as text, and as git printed it: bytes that are no
+    UTF-8 are read as the replacement character, and nothing is done to the
+    ends of its lines. (Read in Python's text mode, a carriage return became a
+    line feed on the way: a line of a file was then two lines of a patch, and
+    a file was numbered otherwise than git numbers it.) A line of what git
+    prints ends at a line feed and nowhere else: it is split with
+    ``split("\\n")``, never with ``splitlines()``, which also ends a line at a
+    form feed, a U+2028 and six more."""
+    return printed.decode("utf-8", "replace")
+
+
 def staged_files() -> list[str]:
     # ACMRD — the D matters. With the previous ACMR filter a staged DELETION was
     # invisible, so `git rm tests/invariants/test_x.py` plus an implementation
     # change sailed through: the single most direct way to weaken the spec was
     # the one the guard could not see, even though the policy names deletion
     # explicitly ("agents may not weaken, loosen, or DELETE a property").
+    #
+    # -z: a name is printed as it is, and ends at a NUL. Without it git prints a
+    # name that holds a byte outside ASCII inside double quotes, with the byte
+    # escaped, and such a name began with neither prefix this script knows.
     out = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMRD"],
-        capture_output=True, text=True, check=True,
+        ["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRD"],
+        capture_output=True, check=True,
     ).stdout
-    return [ln.strip() for ln in out.splitlines() if ln.strip()]
+    return [name for name in _as_text(out).split("\0") if name]
+
+
+# What git is asked for, so that the patch is the one this script reads
+# whatever the caller's git is configured to print: no lines around a change,
+# and no two hunks fused over the lines between them; no colour (``color.ui =
+# always`` put an escape code before every ``-``, and nothing was seen at
+# all); no external diff driver and no text-conversion filter (either can print
+# anything, or nothing); every file as text (a ``binary`` or ``-diff``
+# attribute prints "Binary files differ" and no line); and the ``a/`` and
+# ``b/`` prefixes the headers are read by.
+AS_IT_IS_READ = ("--unified=0", "--inter-hunk-context=0", "--no-color",
+                 "--no-ext-diff", "--no-textconv", "--text", "--src-prefix=a/",
+                 "--dst-prefix=b/")
+
+# Two variables change what ``git diff`` prints whatever it is asked on the
+# command line: GIT_DIFF_OPTS takes precedence over --unified, and
+# GIT_EXTERNAL_DIFF names another program. git is not handed either. (Every
+# other GIT_ variable a hook inherits says WHICH index and repository the
+# commit is of, and is handed on.)
+NOT_HANDED_ON = ("GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF")
+
+
+def staged_patch() -> str:
+    """The staged change to the spec, as this script reads a patch. (Bytes that
+    are no text are read as the replacement character: with every file printed
+    as text, what a real binary file prints must not stop the hook.)"""
+    environment = {name: value for name, value in os.environ.items()
+                   if name not in NOT_HANDED_ON}
+    return _as_text(subprocess.run(
+        ["git", "diff", "--cached", *AS_IT_IS_READ, "--", SPEC_PREFIX],
+        capture_output=True, check=True, env=environment,
+    ).stdout)
 
 
 def removed_spec_lines() -> dict[str, list[str]]:
@@ -67,23 +128,24 @@ def removed_spec_lines() -> dict[str, list[str]]:
     is not revising a property. What counts is losing an assertion, a test, a
     property decorator, or a generator bound.
     """
-    out = subprocess.run(
-        ["git", "diff", "--cached", "--unified=0", "--", SPEC_PREFIX],
-        capture_output=True, text=True, check=True,
-    ).stdout
+    out = staged_patch()
     removed: dict[str, list[str]] = {}
     current = ""
-    for line in out.splitlines():
+    for line in out.split("\n"):        # (see ``_as_text``: at a line feed only)
         if line.startswith("+++ b/"):
             current = line[6:]
         elif line.startswith("-") and not line.startswith("---"):
-            body = line[1:].strip()
-            if not body or body.startswith("#"):
-                continue
-            if any(k in body for k in
-                   ("assert", "def test", "@given", "@settings", "@_SETTINGS",
-                    "st.", "assume(", "xfail")):
-                removed.setdefault(current, []).append(body)
+            # (What a carriage return begins inside a line of git's is a line
+            # of its own for Python: each is read as one. A file whose lines
+            # END with one alone is a single line for git, and all of it is
+            # read here.)
+            for body in (part.strip() for part in line[1:].split("\r")):
+                if not body or body.startswith("#"):
+                    continue
+                if any(k in body for k in
+                       ("assert", "def test", "@given", "@settings",
+                        "@_SETTINGS", "st.", "assume(", "xfail")):
+                    removed.setdefault(current, []).append(body)
     return removed
 
 
