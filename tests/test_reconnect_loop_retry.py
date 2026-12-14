@@ -25,6 +25,7 @@ minutes takes milliseconds and its instants are exact.
 """
 import asyncio
 import datetime
+import gc
 import logging
 import pathlib
 import tempfile
@@ -360,19 +361,19 @@ def test_a_replay_that_times_out_during_setup_does_not_fail_it_and_is_retried_un
     assert trader.order_tracker.health['replay_required'] is False and trader._execution_history_ready is True
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'decision needed: 21 (the reconnect contract) - the loop has no post-condition: it returns when '
-    'connected_event returns and does not look at the socket again. It holds today only because the LAST '
-    'thing setup_subscriptions waits on is an IB request, which ib_async fails on a drop. One wait that is '
-    'not an IB request after it (a journal write, a sleep) and a drop in that window ends the loop '
-    'disconnected with nothing reconnecting.'))
 def test_with_one_more_wait_added_after_setups_last_ib_request_a_drop_during_it_is_still_noticed(world):
-    """The post-condition the loop does not have, stated the only way it can
-    be today: the TEST adds one wait after setup's last IB request and drops
-    the socket inside it. On setup as it is, the statement holds - its last
-    wait is an IB request, and every FAILED_SETUPS case above pins that - so
-    this is about the next edit to setup, not about a failure reachable now.
-    If the owner declines a stated post-condition (decision 21), delete it."""
+    """BUG-435: the loop's post-condition - it ends connected and set up, or
+    keeps trying. Until fix unit C53 the loop returned when connected_event
+    returned and did not look at the socket again; that held only because the
+    LAST thing setup_subscriptions waits on is an IB request, which ib_async
+    fails on a drop (every FAILED_SETUPS case above pins that). The statement
+    is made the only way it can be: the TEST adds one wait after setup's last
+    IB request - a journal write, a sleep - and drops the socket inside it.
+    Before, that ended the loop disconnected with nothing reconnecting; it is
+    about the next edit to setup, not about a failure reachable on setup as
+    it is. (It follows from decision 17a, "until setup completes"; the marker
+    this test carried named the second register's decision 21, under which
+    the post-condition was listed and never asked.)"""
     world.start()
     real_setup = world.trader.setup_subscriptions
 
@@ -389,6 +390,127 @@ def test_with_one_more_wait_added_after_setups_last_ib_request_a_drop_during_it_
     world.reconnected()
     world.advance(600)                          # ten minutes of pulses later
     assert world.reconnecting() or world.set_up()
+
+
+def test_a_drop_in_a_wait_after_setups_last_ib_request_is_said_once_and_ends_on_a_third_connection(world, caplog):
+    """The same scenario, to its end: what the loop says and where it stops.
+    One ERROR for the attempt that ended on a dead socket, the next attempt
+    on the backoff's schedule (4 s after the drop was found), and then
+    nothing more - the loop has returned, connected and set up, and no
+    fourth connection is made."""
+    world.start()
+    real_setup = world.trader.setup_subscriptions
+
+    async def setup_then_one_more_step():
+        await real_setup()
+        await asyncio.sleep(0.05)
+
+    world.trader.setup_subscriptions = setup_then_one_more_step
+    _drop(world)
+    world.until(lambda: len(world.gateway.sessions) == 2 and 'allOpenOrders' in world.gateway.session.names())
+    world.settle()
+    found_at = world.loop.time()
+    world.drop()
+    world.reconnected()
+    assert world.set_up() and not world.reconnecting() and world.reconnect_loops() == 0
+    assert len(world.gateway.sessions) == 3 and world.gateway.attempts[-1] - found_at == pytest.approx(4, abs=0.1)
+    said = [record.getMessage() for record in caplog.records
+            if record.levelno >= logging.ERROR and record.getMessage().startswith('reconnection attempt')]
+    assert said == ['reconnection attempt 1 did not end connected and set up (the socket closed while the '
+                    'setup was running): trying again']
+    world.advance(600)
+    assert len(world.gateway.sessions) == 3 and world.set_up() and world.errors == []
+
+
+def _the_ib_fired_setup_starts_first(world) -> None:
+    """Reverse the one ordering the loop leaned on: give up control once
+    between ib_async's connect returning and the loop's own call of
+    connected_event. The copy that IB's connectedEvent fired - a task that is
+    only scheduled - then starts first and does the work, and the loop's call
+    is the duplicate that returns at once."""
+    connect_async = world.client.connect_async
+
+    async def connect_then_give_up_control_once():
+        connected = await connect_async()
+        await asyncio.sleep(0)
+        return connected
+
+    world.client.connect_async = connect_then_give_up_control_once
+
+
+def test_a_setup_that_was_already_running_when_the_loops_call_arrived_is_waited_for_not_ended_under(world):
+    """BUG-435, the second accident. The loop's call of connected_event
+    returns at once when another invocation is running (the guard against
+    IB's connectedEvent firing the same handler). Until C53 the loop then
+    ended as if the setup were done: the marker was cleared while the setup
+    was still asking for the positions and the open orders - so a second
+    notice of a drop would have started a second loop under it, and a forced
+    reconnect would have closed its socket. Now the loop waits for that
+    setup: the marker is set at every request of it."""
+    world.start()
+    _the_ib_fired_setup_starts_first(world)
+    gateway, seen = world.gateway, []
+    _drop(world)
+    world.settle()
+    gateway.observers.append(lambda: seen.append((gateway.session.names()[-1:], world.reconnecting())))
+    world.reconnected()
+    during = {last[0]: marker for last, marker in seen if last}
+    assert {'positions', 'allOpenOrders'} <= set(during), 'control: the setup ran on the new connection'
+    assert all(during.values()), f'the loop ended while the setup was still running: {during}'
+    assert len(gateway.sessions) == 2 and world.set_up() and not world.reconnecting()
+    assert gateway.session.outcomes_of('allOpenOrders') == ['answered'], 'the setup was run twice, or torn down'
+    assert world.errors == []
+
+
+def test_a_setup_that_was_already_running_and_then_fails_is_this_attempts_failure_and_is_run_again(world, caplog):
+    """... and when that setup fails - here the open-orders request is not
+    answered in its 30 s - the failure is the attempt's: said by the loop as
+    its own call's failure is, run again on the backoff's schedule on the
+    same connection, and not left in a task nobody reads. Before C53 the
+    loop had ended 30 s earlier: the TimeoutError was asyncio's to report
+    ('Task exception was never retrieved'), and the trader stayed connected
+    and deaf with nothing retrying."""
+    world.start()
+    _the_ib_fired_setup_starts_first(world)
+    world.gateway.unanswered['allOpenOrders'] = 1
+    dropped = _drop(world)
+    world.reconnected()
+    session = world.gateway.session
+    assert len(world.gateway.sessions) == 2 and world.set_up() and not world.reconnecting()
+    assert session.outcomes_of('allOpenOrders') == ['silent', 'answered']
+    assert [at - dropped for at in session.times('allOpenOrders')] == [2, 36]       # 2 s; +30 s waited; +4 s backoff
+    said = [record.getMessage() for record in caplog.records
+            if record.levelno >= logging.ERROR and record.getMessage().startswith('reconnection attempt')]
+    assert said == ['reconnection attempt 1 failed: TimeoutError: ']
+    gc.collect()
+    world.settle()
+    assert world.errors == [], 'the failed setup was left for asyncio to report'
+
+
+def test_a_setup_that_was_already_running_and_ends_without_completing_is_run_again(world, caplog):
+    """... and when that setup ends with no failure to read and no setup done
+    - its task is cancelled while it waits for the open orders - the loop
+    reads the connection, not the way the task ended: connected, but no
+    setup completed on it. Said once, and run again on the same connection."""
+    world.start()
+    _the_ib_fired_setup_starts_first(world)
+    world.gateway.unanswered['allOpenOrders'] = 1
+    _drop(world)
+    world.until(lambda: len(world.gateway.sessions) == 2 and 'allOpenOrders' in world.gateway.session.names())
+    world.settle()
+    running = world.trader._setup_task
+    assert world.reconnecting() and running is not None and not running.done()
+    assert getattr(running.get_coro(), '__qualname__', '') == 'Trader.connected_event', 'control: IB fired it'
+    running.cancel()
+    world.reconnected()
+    session = world.gateway.session
+    assert len(world.gateway.sessions) == 2 and world.set_up() and not world.reconnecting()
+    assert session.outcomes_of('allOpenOrders') == ['silent', 'answered']
+    said = [record.getMessage() for record in caplog.records
+            if record.levelno >= logging.ERROR and record.getMessage().startswith('reconnection attempt')]
+    assert said == ['reconnection attempt 1 did not end connected and set up (no setup completed on this '
+                    'connection): trying again']
+    assert world.trader._setup_task is None and world.errors == []
 
 
 # --------------------------------------------------------------------------- the in-progress marker
@@ -562,6 +684,35 @@ def test_a_shutdown_while_the_new_connection_is_being_set_up_makes_no_further_at
     assert len(world.gateway.sessions) == 2, 'another attempt was made after the shutdown'
     assert world.gateway.session.closed_by == 'client' and world.gateway.live == []
     assert world.reconnect_loops() == 0 and not world.reconnecting()
+
+
+def test_a_shutdown_in_a_wait_after_setups_last_ib_request_ends_the_loop_and_is_not_an_error(world, caplog):
+    """The loop's end condition (BUG-435) meets the stop: the setup call
+    returns on a socket the stop has closed. That is not an attempt that
+    "did not end connected and set up": the loop says that the service is
+    shutting down, as at its other reads of the stop, and makes no attempt."""
+    world.start()
+    real_setup = world.trader.setup_subscriptions
+
+    async def setup_then_one_more_step():
+        await real_setup()
+        await asyncio.sleep(0.05)               # any wait that is not an IB request
+
+    world.trader.setup_subscriptions = setup_then_one_more_step
+    _drop(world)
+    world.until(lambda: len(world.gateway.sessions) == 2 and 'allOpenOrders' in world.gateway.session.names())
+    world.settle()                              # open orders answered; setup is inside its last wait
+    assert world.reconnecting() and world.reconnect_loops() == 1
+    _shut_down(world)
+    world.advance(1)
+    assert world.reconnect_loops() == 0 and not world.reconnecting()
+    world.advance(600)
+    assert len(world.gateway.sessions) == 2 and world.gateway.live == []
+    said = [record.getMessage() for record in caplog.records if record.getMessage().startswith('reconnection attempt')]
+    assert said == [], 'a stop was reported as a failed reconnection attempt'
+    assert [record.getMessage() for record in caplog.records
+            if record.getMessage().startswith('IB Gateway reconnection ended')] == [
+        'IB Gateway reconnection ended (after the setup of attempt 1): trader_service is shutting down']
 
 
 def test_a_disconnected_event_that_runs_after_the_shutdown_began_starts_no_attempt(world):

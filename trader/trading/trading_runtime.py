@@ -1357,6 +1357,10 @@ class Trader():
             logging.debug('connected_event already running — skipping duplicate invocation')
             return
         self._in_connected_event = True
+        # Whose work this setup is - for the reconnect loop, when ITS call is
+        # the duplicate that was skipped above (_reconnect_shortfall): it waits
+        # for this invocation and reads how it ended. Dropped with the marker.
+        self._setup_task = asyncio.current_task()
         try:
             # Capture the main event loop now that we're running inside it. Used
             # to schedule async work from IB callback threads without spinning up
@@ -1440,6 +1444,7 @@ class Trader():
                     pass
         finally:
             self._in_connected_event = False
+            self._setup_task = None
 
     def _republish_ticker_subscriptions(self):
         """Replay remembered publish_contract() calls after a reconnect."""
@@ -1531,12 +1536,63 @@ class Trader():
                         self.client.ib.disconnectedEvent += self.disconnected_event
                     logging.info('reconnected to IB Gateway on attempt %d', attempt)
                     await self.connected_event()
-                    return
+                    # The loop ends connected and set up, or keeps trying. A
+                    # disconnect that arrives while this marker is set is
+                    # ignored (above), the silent-link reconnect does nothing
+                    # on a closed socket and the gateway's watchdog does not
+                    # act on 'down': returning here without looking left
+                    # nothing that would ever connect again.
+                    shortfall = await self._reconnect_shortfall()
+                    if not shortfall:
+                        return
+                    if self._reconnect_ended_by_shutdown('after the setup of attempt %d' % attempt):
+                        return
+                    logging.error('reconnection attempt %d did not end connected and set up (%s): trying again',
+                                  attempt, shortfall)
                 except Exception as ex:
                     logging.error('reconnection attempt %d failed: %s: %s',
                                   attempt, type(ex).__name__, ex)
         finally:
             self._reconnecting = False
+
+    async def _reconnect_shortfall(self) -> str:
+        """What a reconnect attempt still lacks when its call of
+        connected_event has returned; '' when the trader is connected and
+        set up on the connection it holds.
+
+        Until 2026-12-15 the loop returned as soon as that call returned.
+        That was enough only by two accidents of ordering. (1) The last thing
+        setup waits on is an IB request, which ib_async fails when the socket
+        drops - so a drop during setup always raised. One wait after it that
+        is not an IB request, and a drop inside it, ended the loop
+        disconnected. (2) The loop's own call always starts before the copy
+        that IB's connectedEvent fires (a task that is only scheduled), so the
+        call the loop waits on is the one that does the work. Were that order
+        reversed, the loop's call would be the duplicate, return at once, and
+        the loop would end while the setup was still running in a task
+        nothing awaits.
+
+        So: a setup another invocation is running is waited for - never torn
+        down - and how it ended is read here: its failure is this attempt's,
+        raised to the loop as the loop's own call would have raised it (and
+        so not left for asyncio to report). Then the socket must be connected
+        and the setup complete on it (_ib_setup_pending). A marker that is
+        set with no invocation behind it - a Trader wired by hand that set it
+        to keep the setup out; connected_event sets both together - leaves
+        nothing to wait for and no setup to judge: the socket alone is read,
+        and the loop ends as it always did."""
+        if getattr(self, '_in_connected_event', False):
+            running = getattr(self, '_setup_task', None)
+            if running is not None and running is not asyncio.current_task():
+                await asyncio.wait([running])
+                failure = None if running.cancelled() else running.exception()
+                if failure is not None:
+                    raise failure
+        if self.client.ib.isConnected() is not True:
+            return 'the socket closed while the setup was running'
+        if not getattr(self, '_in_connected_event', False) and self._ib_setup_pending():
+            return 'no setup completed on this connection'
+        return ''
 
     def _reconnect_ended_by_shutdown(self, where: str) -> bool:
         """True, and said once, when shutdown() has begun: the reconnect loop
