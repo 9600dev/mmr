@@ -67,6 +67,9 @@ PURE_MODULES = {'math', 'typing'}
 # passes; `pd.read_csv(...)` and the bare module object do not.
 PURE_MODULE_ATTRIBUTES = {
     'pandas': {'Timedelta', 'Timestamp'},
+    # A time of day is a value: parsing one from text reads nothing. `dt.datetime` (now, today,
+    # utcnow) and `dt.date` (today) read the clock and stay out.
+    'datetime': {'time'},
 }
 
 MUTATING_METHODS = {
@@ -326,6 +329,17 @@ class TestTheCheckItself:
                      '    return pd.Timedelta(x) + pd.to_timedelta(x)\n'):
             problems = self._check(tmp_path, monkeypatch, 'import pandas as pd\ndef f(x):\n' + body)
             assert any("uses module 'pandas'" in problem for problem in problems), (body, problems)
+
+    def test_a_time_of_day_is_a_value_and_the_clock_is_not(self, tmp_path, monkeypatch):
+        """datetime reads the clock; a time of day parsed from text is arithmetic on its argument
+        (auto_executor.kept_close_by_time, fix unit D71, is the function that needs it)."""
+        clean = 'import datetime as dt\ndef f(x):\n    return dt.time.fromisoformat(x).tzinfo is None\n'
+        assert self._check(tmp_path, monkeypatch, clean) == []
+        for body in ('    return dt.datetime.now()\n', '    return dt.date.today()\n', '    return dt\n',
+                     '    return dt.datetime.fromisoformat(x)\n',
+                     '    return dt.time.fromisoformat(x), dt.datetime.utcnow()\n'):
+            problems = self._check(tmp_path, monkeypatch, 'import datetime as dt\ndef f(x):\n' + body)
+            assert any("uses module 'datetime'" in problem for problem in problems), (body, problems)
 
     def test_a_helper_in_another_module_is_followed(self, tmp_path, monkeypatch):
         package = tmp_path / 'trader' / 'probe'
