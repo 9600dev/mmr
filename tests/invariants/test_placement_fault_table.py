@@ -575,3 +575,56 @@ class TestTheSameIntentSentAgainWhileStorageIsStillDown:
         beyond = [f'{_resend_of(cell)}; working: {cell.working_after_resend} against {most:g}'
                   for cell in cells if sum(quantity for _a, quantity, _c in cell.working_after_resend) > most]
         assert not beyond, '\n'.join(beyond)
+
+
+# ---------------------------------------------------------------------------
+# Statement 8: a reply that says UNKNOWN or PARTIAL after the send names the
+# order the broker holds.
+# ---------------------------------------------------------------------------
+
+def _order_ids_named_by(reply):
+    """Every broker order id a reply NAMES: in its fields (``_order_ids_in``,
+    and the list a failure carries), or in the words ``broker order id(s)
+    [..]`` - the direct path's reply crosses the RPC wrapper as words."""
+    import re
+    ids = set(_order_ids_in(reply)) | set(getattr(reply, 'broker_order_ids', None) or [])
+    for listed in re.findall(r'broker order id\(s\) \[([0-9, ]*)\]', str(reply.error or '')):
+        ids |= {int(number) for number in listed.split(',') if number.strip()}
+    return ids
+
+
+class TestAReplyThatSaysUnknownOrPartialAfterTheSendNamesTheOrder:
+    """Statement 1 lets a reply about an order the broker holds say UNKNOWN or
+    PARTIAL, and statement 7 asks a PARTIAL one for the id. An UNKNOWN one is
+    the reply an operator acts on - "reconcile before retrying" - and "UNKNOWN:
+    intent X: database is locked" does not say WHICH order to look for. For
+    every cell whose failing storage call FOLLOWS the send (the broker already
+    held an order when storage first failed) and whose reply says UNKNOWN or
+    PARTIAL: the reply names every order the broker holds."""
+
+    @_SCENARIOS
+    @pytest.mark.asyncio
+    async def test_it_carries_the_ids_of_the_orders_the_broker_holds(self, scenario, tmp_path_factory):
+        _healthy, cells = await _table(scenario, tmp_path_factory)
+        after_the_send = [cell for cell in cells
+                          if cell.at_broker_when_storage_failed and cell.reply.error.startswith(_SAYS_NOT_ALL)]
+        base = tmp_path_factory.mktemp('named')
+        unnamed = []
+        for serial, cell in enumerate(after_the_send):
+            reply, at_broker = await _the_reply_itself(base / str(serial), scenario, cell)
+            if (not str(reply.error).startswith(_SAYS_NOT_ALL) or not at_broker
+                    or not at_broker <= _order_ids_named_by(reply)):
+                unnamed.append(f'{_where(cell)}: the broker holds order ids {sorted(at_broker)}; the reply '
+                               f'({str(reply.error)[:70]!r}) names {sorted(_order_ids_named_by(reply))}')
+        assert not unnamed, '\n'.join(unnamed)
+
+    @pytest.mark.asyncio
+    async def test_some_cell_of_the_table_is_such_a_reply(self, tmp_path_factory):
+        """About this file: the statement above is empty for a scenario none
+        of whose storage calls after the send ends in UNKNOWN or PARTIAL."""
+        counted = 0
+        for scenario in SCENARIOS:
+            _healthy, cells = await _table(scenario, tmp_path_factory)
+            counted += sum(1 for cell in cells if cell.at_broker_when_storage_failed
+                           and cell.reply.error.startswith(_SAYS_NOT_ALL))
+        assert counted >= len(SCENARIOS), counted
