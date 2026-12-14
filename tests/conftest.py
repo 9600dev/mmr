@@ -57,6 +57,21 @@ import container_runtime_guard
 
 container_runtime_guard.install()
 
+# Keep tests out of the operator's live configuration directory (~/.config/mmr:
+# the strategy roster, the sizing rules, the trading filter and the risk limits
+# of the running stack, bind-mounted into the container). Importing `trader`
+# creates that directory when it is missing, copies every bundled template it
+# does not hold into it, and reads logging.yaml and trader.yaml there; a save
+# through a default path writes there. MMR_CONFIG_DIR now names a scratch
+# directory for this process and every child it starts - production honours the
+# variable only under MMR_PYTEST=1, set above - and a session at whose end
+# anything under the REAL directory appeared, changed or went away FAILS (the
+# two hooks below). See tests/config_dir_guard.py. Installed before any `trader`
+# import, like the guards above.
+import config_dir_guard
+
+config_dir_guard.install()
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -68,6 +83,10 @@ def pytest_sessionfinish(session, exitstatus):
     container."""
     if container_runtime_guard.recorded_calls() and session.exitstatus == 0:
         session.exitstatus = 1
+    # The same for a run that left the live configuration directory other than
+    # it found it: nothing may have gone wrong yet, and the next run reads it.
+    if config_dir_guard.changes() and session.exitstatus == 0:
+        session.exitstatus = 1
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
@@ -75,6 +94,10 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
     if calls:
         terminalreporter.section('container runtime reached', sep='=', red=True, bold=True)
         terminalreporter.write_line(container_runtime_guard.failure_report(calls))
+    changed = config_dir_guard.changes()
+    if changed:
+        terminalreporter.section('live configuration directory changed', sep='=', red=True, bold=True)
+        terminalreporter.write_line(config_dir_guard.failure_report(changed))
 
 
 # ---------------------------------------------------------------------------

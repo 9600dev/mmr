@@ -1,7 +1,7 @@
 from pathlib import Path
 from trader.config import MMRConfig
 from trader.trading.service_identity import resolve_identity
-from typing import ClassVar, Dict, Optional, Set, Type
+from typing import ClassVar, Dict, Mapping, Optional, Set, Tuple, Type
 
 import inspect
 import logging
@@ -15,7 +15,74 @@ class ContainerResolutionError(ValueError):
     """Raised when Container.resolve cannot satisfy a constructor parameter."""
 
 
-MMR_CONFIG_DIR = Path('~/.config/mmr').expanduser()
+# The configuration directory of every deployed process. It holds the strategy
+# roster, the sizing rules, the trading filter and the risk limits, and it is
+# bind-mounted into the running container.
+DEFAULT_CONFIG_DIR = '~/.config/mmr'
+
+# A TEST RUN is given another one, and nothing else is: importing this package
+# creates the directory when it is missing, copies every bundled template it
+# does not hold into it and reads logging.yaml and trader.yaml there, so a
+# host pytest run used to do all of that in the operator's live directory.
+# tests/conftest.py names a scratch directory in CONFIG_DIR_VARIABLE before the
+# first `trader` import. The variable is honoured only under the suite's own
+# switch - TEST_RUN_SWITCH set to exactly '1', the switch under which a process
+# already refuses the live services' ports
+# (clientserver._refuse_live_ports_under_pytest).
+# Anywhere else it is IGNORED, and said so once: honoured by every process it
+# would be a second way to move a deployed service's policy files, and because
+# a missing directory is created and filled with the templates, a stray setting
+# would start a stack on template policy.
+CONFIG_DIR_VARIABLE = 'MMR_CONFIG_DIR'
+TEST_RUN_SWITCH = 'MMR_PYTEST'
+
+
+def config_dir_in_force(environ: Mapping[str, str]) -> Tuple[str, str]:
+    """``(directory, ignored)`` for a process with this environment.
+
+    ``directory`` is the configuration directory as written (a leading ``~``
+    is not expanded): DEFAULT_CONFIG_DIR, or what CONFIG_DIR_VARIABLE names
+    when TEST_RUN_SWITCH is exactly ``'1'``. ``ignored`` is the variable's
+    value when it was set and NOT honoured, otherwise ``''``.
+    """
+    asked = (environ.get(CONFIG_DIR_VARIABLE) or '').strip()
+    if not asked:
+        return DEFAULT_CONFIG_DIR, ''
+    if environ.get(TEST_RUN_SWITCH) == '1':
+        return asked, ''
+    return DEFAULT_CONFIG_DIR, asked
+
+
+_CONFIG_DIR_TEXT, _IGNORED_CONFIG_DIR = config_dir_in_force(os.environ)
+
+MMR_CONFIG_DIR = Path(_CONFIG_DIR_TEXT).expanduser()
+
+
+def ignored_config_dir_notice(ignored: str, directory: Path) -> str:
+    """What a process says when CONFIG_DIR_VARIABLE is set outside a test run."""
+    return (
+        f'{CONFIG_DIR_VARIABLE}={ignored!r} is IGNORED: the variable is honoured only in a '
+        f'test run ({TEST_RUN_SWITCH}=1). The configuration directory of this process is '
+        f'{directory}.'
+    )
+
+
+if _IGNORED_CONFIG_DIR:
+    # Once per process, at the import that fixes the directory. Logging is
+    # normally not configured yet at this point (its own set-up imports this
+    # module to find logging.yaml), so the line goes to stderr through
+    # logging's handler of last resort.
+    logging.getLogger(__name__).warning(
+        ignored_config_dir_notice(_IGNORED_CONFIG_DIR, MMR_CONFIG_DIR))
+
+
+def config_file_default(name: str) -> str:
+    """The default path of a file of the configuration directory, as written:
+    ``~/.config/mmr/<name>`` for every deployed process (the text the
+    hard-coded defaults carried), and under the directory a test run named
+    otherwise. Every default of that directory in the code is this.
+    """
+    return f'{_CONFIG_DIR_TEXT}/{name}'
 
 
 def mmr_root() -> Path:

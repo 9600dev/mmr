@@ -454,9 +454,12 @@ def _load_default_data_source() -> str:
     val = os.environ.get('MMR_DEFAULT_DATA_SOURCE')
     if val:
         return val
+    # Outside the try: a default that cannot be worked out is an error, never
+    # a silent fall-back on the built-in value below.
+    from trader.container import config_file_default
     try:
         import yaml
-        path = Path(os.environ.get('TRADER_CONFIG', '~/.config/mmr/trader.yaml')).expanduser()
+        path = Path(os.environ.get('TRADER_CONFIG', config_file_default('trader.yaml'))).expanduser()
         if path.exists():
             with path.open() as f:
                 cfg = yaml.safe_load(f) or {}
@@ -492,9 +495,10 @@ def _load_equity_decimation() -> str:
     val = os.environ.get('MMR_EQUITY_DECIMATION')
     if val:
         return val
+    from trader.container import config_file_default    # outside the try, as above
     try:
         import yaml
-        path = Path(os.environ.get('TRADER_CONFIG', '~/.config/mmr/trader.yaml')).expanduser()
+        path = Path(os.environ.get('TRADER_CONFIG', config_file_default('trader.yaml'))).expanduser()
         if path.exists():
             with path.open() as f:
                 cfg = yaml.safe_load(f) or {}
@@ -12787,8 +12791,9 @@ def _load_data_refresh_yaml() -> Dict[str, Any]:
     or malformed. Returns the parsed dict."""
     import os
     import yaml
+    from trader.container import config_file_default
     path = Path(os.environ.get('DATA_REFRESH_CONFIG',
-                               '~/.config/mmr/data_refresh.yaml')).expanduser()
+                               config_file_default('data_refresh.yaml'))).expanduser()
     if not path.exists():
         raise FileNotFoundError(
             f'data_refresh.yaml not found at {path}. '

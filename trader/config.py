@@ -14,6 +14,18 @@ IB_GATEWAY_LIVE_PORT = 4003
 IB_GATEWAY_PAPER_PORT = 4004
 
 
+def _config_dir_default(name: str):
+    """The default of a field that names a file of the configuration directory:
+    ``~/.config/mmr/<name>`` as written, for every deployed process. The
+    directory is decided in ONE place, trader.container (which imports this
+    module, hence the look-up at construction): a test run is given a scratch
+    directory there and nothing else is."""
+    def default() -> str:
+        from trader.container import config_file_default
+        return config_file_default(name)
+    return default
+
+
 @dataclass
 class IBConfig:
     server_address: str = '127.0.0.1'
@@ -48,7 +60,7 @@ class ZMQConfig:
 
 @dataclass
 class PycronConfig:
-    config_file: str = '~/.config/mmr/pycron.yaml'
+    config_file: str = field(default_factory=_config_dir_default('pycron.yaml'))
     server_address: str = '127.0.0.1'
     server_port: int = 7425
 
@@ -68,7 +80,7 @@ class TwelveDataConfig:
 @dataclass
 class StrategyRuntimeConfig:
     strategies_directory: str = 'strategies'
-    config_file: str = '~/.config/mmr/strategy_runtime.yaml'
+    config_file: str = field(default_factory=_config_dir_default('strategy_runtime.yaml'))
 
 
 @dataclass
@@ -81,7 +93,7 @@ class MMRConfig:
     massive: MassiveConfig = field(default_factory=MassiveConfig)
     twelvedata: TwelveDataConfig = field(default_factory=TwelveDataConfig)
     root_directory: str = '.'
-    config_file: str = '~/.config/mmr/trader.yaml'
+    config_file: str = field(default_factory=_config_dir_default('trader.yaml'))
     logfile: str = '~/.local/share/mmr/logs/trader.log'
     trading_mode: str = 'live'
     paper_trading: bool = False
