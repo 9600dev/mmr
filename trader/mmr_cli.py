@@ -7165,6 +7165,17 @@ def _handle_strategy_deploy(args: argparse.Namespace, mmr=None):
     # run the gauntlet instead); a signal-only strategy deploys with an
     # advisory, since it cannot place any order.
     auto_execute = bool(getattr(args, 'auto_execute', False))
+    # A strategy named like the operator (global, proposal, manual, operator)
+    # is never armed: its orders would be grouped with the operator's own and
+    # each could cancel the other's stops (BUG-254). The loader's own rule -
+    # it would load this entry DISARMED - asked before the gauntlet, so that
+    # the operator is not sent to run a gauntlet that cannot help. Without
+    # --auto-execute such a name deploys as before.
+    if auto_execute:
+        from trader.strategy.strategy_runtime import named_like_the_operator, operator_name_reason
+        if named_like_the_operator(name):
+            print_status(f'deploy refused: {operator_name_reason(name)}', success=False)
+            return
     refusal = _gauntlet_pass_refusal(strategy_file, class_name, module_path)
     if refusal:
         if auto_execute:

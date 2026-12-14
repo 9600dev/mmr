@@ -156,6 +156,42 @@ def gauntlet_enforced(raw: str) -> bool:
     return raw not in ('', '0')
 
 
+# The names an AUTO-EXECUTING strategy may not have (BUG-254). Working orders
+# are grouped by owner (``TradeExecutioner._owner_class``): an order labelled
+# blank, 'global', 'proposal' or 'manual' is the operator's, and so is one
+# labelled 'operator' - the name of the group itself; every other label is a
+# group of its own. An order makes room for itself by cancelling working exits
+# of its OWN group and no others, and a strategy's orders carry the strategy's
+# name as their label. A strategy with one of these names would therefore
+# trade as the operator: its exit could cancel the operator's stop, and the
+# operator's close could cancel its stop. Exact names only - the owner class is
+# the label as written, so 'Global' or 'globals' is a group of its own.
+# tests/test_reserved_strategy_name.py holds this set to the executioner's.
+OPERATOR_OWNER_NAMES = frozenset({'global', 'proposal', 'manual', 'operator'})
+
+
+def named_like_the_operator(name) -> bool:
+    """Is ``name`` one of the operator's order-owner labels?
+
+    Asked by the two doors through which a strategy is armed: the loader
+    (``StrategyRuntime.load_strategy``, which loads such a strategy DISARMED)
+    and ``mmr strategies deploy --auto-execute`` (which refuses). Only ARMING
+    is refused: the shipped template has a no-op strategy named ``global``
+    that places no orders, and it loads as it always did. A name that is not
+    text is not one of them (and is refused elsewhere).
+    """
+    return isinstance(name, str) and name in OPERATOR_OWNER_NAMES
+
+
+def operator_name_reason(name) -> str:
+    """Why a strategy named ``name`` is not armed - one text for both doors."""
+    return (
+        f"the name {name!r} is one of the operator's order-owner labels "
+        f"({', '.join(sorted(OPERATOR_OWNER_NAMES))}): the orders of a strategy with this name would be "
+        f"grouped with the operator's own, so each could cancel the other's working stops. Such a "
+        f"strategy can run only without auto_execute; give it another name to arm it")
+
+
 # The auto-executor is long-only by construction (decide_signal has no
 # short-open path); only 'long' is an honourable declaration. 'short'/'both'
 # describe an executor that does not exist, so declaring them is a config
@@ -2217,6 +2253,20 @@ class StrategyRuntime():
                 # Do this BEFORE imports/validation. Failed replacement cannot
                 # leave the superseded opening authority alive.
                 self._retire_strategy(existing)
+            # A strategy named like the operator is never armed (BUG-254): its
+            # orders would be grouped with the operator's and each could cancel
+            # the other's stops. Loaded DISARMED, as for a refused gauntlet:
+            # it opens nothing and still closes and protects what it holds.
+            # Before the gauntlet, which would otherwise say "arming anyway"
+            # about a strategy that is not armed. `mmr strategies deploy`
+            # refuses the same names; this is the authoritative check, because
+            # the YAML can be edited by hand.
+            if auto_execute and named_like_the_operator(name):
+                logging.error(
+                    'refusing to arm auto_execute strategy %r: %s — loading DISARMED '
+                    '(auto_execute stripped; it opens nothing and still closes what it holds)',
+                    name, operator_name_reason(name))
+                auto_execute = False
             # Gauntlet arm gate ("no hash, no live"): auto_execute needs a
             # PASS gauntlet record for the exact current source hash. The
             # CLI enforces this at deploy/enable, but the YAML can be
