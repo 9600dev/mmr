@@ -455,6 +455,10 @@ only_mutate = [
     # its absence). No mutation pass was run for this unit and the baseline
     # has no floor for the module yet.
     "trader/trading/order_identity.py",
+    # D112 (decision 51, BUG-58): the totals of the `portfolio` header and of
+    # `strategies pnl`, per currency. Report code - but a figure that adds an
+    # AUD amount to a USD one is believed, and it carries contracts.
+    "trader/data/currency_totals.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -1116,4 +1120,8 @@ pytest_add_cli_args_test_selection = [
     # text, nothing), "two records are one order iff their identities are
     # equal and not None", and placed_by over the same values.
     "tests/test_order_identity.py",
+    # D112: currency_totals over generated books and ledgers (one currency
+    # gives the figures of the code before, a second currency changes no
+    # figure of the first, long and short apart, `unknown` its own bucket).
+    "tests/test_currency_totals_properties.py",
 ]
