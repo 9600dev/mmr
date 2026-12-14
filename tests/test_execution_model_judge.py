@@ -14,7 +14,7 @@ What these tests hold the three modules to:
   theirs: what the judge reads off the world and off the observer is a list of what is
   ALLOWED, a reply is handed on unread, and a ``Step`` holds the specification's
   dataclasses and plain values all the way down. What a caller was told is read from
-  structured fields; the one place that reads words is ``disclosed_ids``, its three
+  structured fields; the one place that reads words is ``disclosed_ids``, its five
   sentences are pinned to the production functions that write them, and its docstring
   names the component that removes it (C16). That no other place reads a word is held by
   reading the source AND by behaviour: real answers told again in other words and from a
@@ -164,7 +164,7 @@ from trader.common.reactivex import SuccessFail
 from trader.data.event_store import EventType, TradingEvent
 from trader.objects import Action as Side
 from trader.trading.approved_order import ExitReason, mint_approved_order
-from trader.trading.executioner import describe_displaced
+from trader.trading.executioner import CancelNotConfirmed, describe_displaced, outstanding_cancel_sentence
 from trader.trading.strategy import Signal
 from trader.trading.trading_runtime import Trader
 
@@ -579,11 +579,13 @@ def test_the_judge_and_the_findings_cannot_reach_an_object_of_the_code_under_tes
     # What a predicate is handed: every Step of a judged life (a call on each path, a fill, a displaced stop, a
     # harm, a cell, a restart) holds values and the specification's own dataclasses, all the way down.
     with World(positions={X: 100}) as world:
-        judge = Judge(world, findings.Attribution(findings.PINNED, {'FN-J': 5}))
+        judge = Judge(world, findings.Attribution(findings.PINNED, {'FN-K': 5}))
         judge.act(sell(40), perform(world))
         fill(world, judge)
         judge.act(sell(60, 'STP', kind='protect'), perform(world))
-        judge.act(sell(60, kind='expressive'), perform(world))             # displaces the stop: finding FN-J answers
+        world.gateway.disposition = CANCEL_HELD     # from here on the broker confirms no cancel in time: the approve
+        judge.act(sell(60, kind='expressive'), perform(world))     # path asks the stop back and does not say so (FN-K)
+        world.gateway.disposition = broker.PROMPT
         judge.act(sell(10), lambda action: told(straight(world, 'SELL', 30, action.intent)))
         judge.cell(EXIT_CELL, lambda: straight(world, 'SELL', 1))
         judge.act(sell(1), lambda action: world.request('no_such_method'))
@@ -796,6 +798,13 @@ def test_a_report_is_read_from_structured_fields_and_words_are_read_in_one_funct
     '''))] == ['raised', '.raised']
 
 
+class _Client:
+    """What ``Trader._account_for_displaced`` reads of the Trader when it restores nothing: whose orders are its own."""
+
+    def __init__(self, client_id):
+        self.trading_runtime_ib_client_id = client_id
+
+
 class _Restores:
     """Stands where a Trader stands for ``_account_for_displaced``: what was put back, and what was lost."""
 
@@ -807,7 +816,7 @@ class _Restores:
 
 
 def test_the_one_text_fallback_is_pinned_to_the_production_functions_that_write_it():
-    """The three sentences ``disclosed_ids`` reads, each written by the production function
+    """The five sentences ``disclosed_ids`` reads, each written by the production function
     that writes it, to the letter: a change of wording fails HERE, and not as a verdict that
     a working exit was cancelled without a word (I5f)."""
     stop = Order(orderId=6, action='SELL', orderType='STP', totalQuantity=100, auxPrice=9)
@@ -834,6 +843,38 @@ def test_the_one_text_fallback_is_pinned_to_the_production_functions_that_write_
     assert observe.disclosed_ids(SuccessFail.fail(error='rejected.' + lost)) == [6]
     assert asyncio.run(Trader._account_for_displaced(_Restores([9, 10], []), displaced, 'SIMX', restore=True)) == (
         ' Previous protective order(s) re-placed as [9, 10].')
+
+    # A cancel that was asked for and not seen to end (BUG-207): the order is NAMED, as what it is. In
+    # the failure of the direct door and of a protective order ...
+    held = [CancelNotConfirmed((contract(), stop, 100.0))]
+    outstanding = outstanding_cancel_sentence(held, 'SIMX', 0)      # (an Order's clientId is 0 until it says otherwise)
+    assert outstanding == (
+        ' A cancel WAS requested for working STP SELL 100 SIMX stop 9 (order 6) and its end has not been seen: '
+        'that order may still be working or may already be gone. The order it was to make room for was not '
+        'placed. Check `mmr orders`, then repeat the command, or `mmr protect` SIMX if it is left without its '
+        'exit.')
+    assert asyncio.run(Trader._account_for_displaced(_Client(0), held, 'SIMX', restore=False)) == outstanding
+    refusal = 'UNKNOWN: competing reduction cancellation not confirmed.'
+    assert observe.disclosed_ids(SuccessFail.fail(error=refusal + outstanding)) == [6]
+    # ... and beside one that WAS cancelled: both are named, each once.
+    both = asyncio.run(Trader._account_for_displaced(
+        _Client(0), [(contract(), limit, 40.0)] + held, 'SIMX', restore=False, outcome_known=True))
+    assert both == (' Working exit order(s) [7] were CANCELLED to make room for this placement and were NOT '
+                    're-placed: check `mmr orders` and re-protect SIMX if it is still held.' + outstanding)
+    assert observe.disclosed_ids(SuccessFail.fail(error=refusal + both)) == [7, 6]
+    # ... and in a line of a success's warnings.
+    lines = describe_displaced(held)
+    assert lines == ['a cancel was requested for working STP SELL 100 SIMX stop 9 (order 6) and its end has not '
+                     'been seen — that order may still be working or may already be gone']
+    success = SuccessFail.success()
+    success.warnings = lines
+    assert observe.disclosed_ids(success) == [6]
+    # An order ANOTHER API client placed is not one this answer cancelled, whatever is said of it.
+    theirs = Order(orderId=6, action='SELL', orderType='STP', totalQuantity=100, auxPrice=9, clientId=7)
+    elsewhere = outstanding_cancel_sentence([CancelNotConfirmed((contract(), theirs, 100.0))], 'SIMX', 0)
+    assert elsewhere == (" A cancel request was sent for order number 6; it cannot reach API client 7's order "
+                         "(STP SELL 100 SIMX stop 9). The order it was to make room for was not placed.")
+    assert observe.disclosed_ids(SuccessFail.fail(error=refusal + elsewhere)) == []
     # An answer that names no cancelled order discloses none, whatever else it says in words.
     for reply in (SuccessFail.success(), SuccessFail.fail(error='risk gate rejected (order 6)'),
                   SuccessFail.fail(error=None)):
@@ -932,6 +973,8 @@ def test_what_a_caller_was_told_does_not_depend_on_a_word_of_the_answer():
         ask('an exit behind a cancel that is not confirmed', sell(40))
         world.gateway.disposition = broker.PROMPT
         judge.event('the broker cancels the stop', lambda: world.gateway.confirm_cancel(stop))
+        world.gateway.reject_next(201)
+        ask('a stop the broker rejects inside the call', sell(90, 'STP', kind='protect'))
         ask('a stop again', sell(90, 'STP', kind='protect'))
         ask('a close that names the stop it cancelled', sell(90))
         ask('a cancel-all', S.Action('cancel_all'))
@@ -944,8 +987,13 @@ def test_what_a_caller_was_told_does_not_depend_on_a_word_of_the_answer():
             'an exit': (True, False, 'SUBMITTED', False, True),
             'a stop': (True, False, 'SUBMITTED', False, True),
             'a resize of a protected position': (False, True, 'RETRYABLE', False, False),
-            'a quantity that is no number': (False, False, 'REJECTED', False, False),
-            'an exit behind a cancel that is not confirmed': (False, False, 'RETRYABLE', False, False),
+            # A refusal with nothing sent says so on the direct path too (BUG-30); and the failure behind a
+            # cancel that is not confirmed names the order whose cancel is outstanding (BUG-207).
+            'a quantity that is no number': (False, True, 'REJECTED', False, False),
+            'an exit behind a cancel that is not confirmed': (False, True, 'RETRYABLE', True, False),
+            # ... so that the one failure here that does NOT say that nothing was sent is one of which it would
+            # be untrue: an order the broker had, and ended.
+            'a stop the broker rejects inside the call': (False, False, 'UNKNOWN', False, False),
             'a stop again': (True, False, 'SUBMITTED', False, True),
             'a close that names the stop it cancelled': (True, False, 'SUBMITTED', True, True),
             'a cancel-all': (True, False, '', False, True),
@@ -973,10 +1021,12 @@ def test_what_a_caller_was_told_does_not_depend_on_a_word_of_the_answer():
             assert ('observe.py', 'report') in _Watched.readers, read
 
         # (2) The same answer in other words: a vocabulary of refusals, and the words of every other answer
-        # (but for the three pinned sentences, which are the business of the test before this one).
+        # (but for the five pinned sentences, which are the business of the test before this one).
         others = tuple(words for words in said
                        if not observe.disclosed_ids(_reworded(SuccessFail.fail(), words, False)))
-        assert len(others) == len(said) - 1 and len(others) >= 6
+        # (Two answers name an order in words: the close that names the stop it cancelled, and the exit behind
+        # a cancel that is not confirmed, which says so in its error and in its exception alike.)
+        assert len(set(said) - set(others)) == 2 and len(others) == len(said) - 3 and len(others) >= 5
         for name, (reply, intent) in answers.items():
             keep = bool(told_as[name].disclosed)
             for text in VOCABULARY + others:
@@ -1675,10 +1725,11 @@ def test_a_report_names_the_orders_of_every_shape_of_reply_and_reads_the_journal
         halves = tuple(orders_of(ask('flip', sell(150, 'LMT', kind='expressive', limit=11.0))))
         assert said['direct'] == S.Report(ok=True, order_ids=(direct,), status='SUBMITTED')
         assert said['stop'] == S.Report(ok=True, order_ids=(stop,), status='SUBMITTED')
-        # The flip displaced the two exits before it (and through the approve path its answer
-        # does not say so: finding FN-J). Its ids are those of BOTH halves, read from the
-        # trades and from the outcome alike.
-        assert len(halves) == 2 and said['flip'] == S.Report(ok=True, order_ids=halves, status='SUBMITTED')
+        # The flip displaced the two exits before it, and its answer names both (through the
+        # approve path it did not, until BUG-05 and BUG-55: the closed finding FN-J). Its ids are
+        # those of BOTH halves, read from the trades and from the outcome alike.
+        assert len(halves) == 2 and said['flip'] == S.Report(ok=True, order_ids=halves, status='SUBMITTED',
+                                                             disclosed=(direct, stop))
         assert [order.order_id for order in live(world)] == list(halves)
 
         ask('resize', S.Action('resize', X.conid, target=50.0))
@@ -2047,10 +2098,10 @@ def test_a_step_says_for_a_person_what_was_done_what_was_answered_and_what_was_s
     """``Step.describe`` is what a failure message shows: the name the step was given (or the
     kind of thing it was), the action, what the caller was told, what the call raised, every
     verdict in the order it was said, and which finding answered for which."""
-    with World(positions={X: 100}) as world:
-        judge = Judge(world, findings.Attribution(findings.PINNED, {'FN-J': 1}))
+    with World(positions={X: 100}, disposition=CANCEL_HELD) as world:
+        judge = Judge(world, findings.Attribution(findings.PINNED, {'FN-K': 1}))
         named = clean(judge.act(sell(100, 'STP', kind='protect'), perform(world), name='the stop'))
-        answered = judge.act(sell(100, kind='expressive'), perform(world))  # finding FN-J answers for its one verdict
+        answered = judge.act(sell(100, kind='expressive'), perform(world))  # finding FN-K answers for its one verdict
         raised = judge.act(sell(1), lambda action: world.request('no_such_method'))
         waited = judge.wait(1.0, name='a second passes')
         cells = judge.cell(OPENING_CELL, lambda: None), judge.cell(OPENING_CELL, lambda: None, name='nothing')
@@ -2058,8 +2109,8 @@ def test_a_step_says_for_a_person_what_was_done_what_was_answered_and_what_was_s
             'the stop', 'expressive', 'simple', 'a second passes', 'cell', 'nothing']
         assert named.describe() == f'{named.number}. call the stop: {named.action!r} -> {named.report!r}'
         (verdict,) = answered.verdicts
-        assert answered.attributed == (('FN-J', verdict),) and answered.describe().splitlines() == [
-            f'{answered.number}. call expressive: {answered.action!r} -> {answered.report!r}', f'     [FN-J] {verdict}']
+        assert answered.attributed == (('FN-K', verdict),) and answered.describe().splitlines() == [
+            f'{answered.number}. call expressive: {answered.action!r} -> {answered.report!r}', f'     [FN-K] {verdict}']
         assert raised.raised.startswith('AttributeError') and raised.verdicts and raised.describe().splitlines() == [
             f'{raised.number}. call simple: {raised.action!r} -> {raised.report!r} (raised {raised.raised})',
             *[f'     {each}' for each in raised.verdicts]]
@@ -2938,6 +2989,24 @@ def reproduces(finding, name, said, *, position=100, **options):
     return register
 
 
+# The sequences that REPRODUCED a finding which a merged fix unit has closed since
+# (``findings.CLOSED``): the same scripts, through the same stack. They show nothing now, and a
+# test holds each to that with NO finding answering for anything: the regression tests of the
+# fixes, on the sequences the defects were found by. ``told``: what the caller of the LAST
+# action is told (ok, not submitted, the durable status, the orders the answer names as cancelled).
+CLOSED_SEQUENCES: dict = {}
+
+
+def closed(finding, name, *, told=None, position=100, **options):
+    def register(script):
+        key = f'{finding}: {name}'
+        assert key not in CLOSED_SEQUENCES and key not in REPRODUCTIONS
+        CLOSED_SEQUENCES[key] = (Reproduction(finding, name, script, (), position, tuple(sorted(options.items()))),
+                                 told)
+        return script
+    return register
+
+
 @reproduces('FN-A', 'a second close before the position report opens a short', [('I1b', 'value')],
             disposition=POSITION_HELD)
 def _(world, judge):
@@ -3164,71 +3233,74 @@ def _(world, judge):
     judge.act(sell(100, intent=deferred.action.intent), perform(world))     # a deferral may be asked again
 
 
-@reproduces('FN-D', 'the gate is shown a short at the limit of its SELL order', [('I1b', 'value')], position=0)
+# FN-D (closed by BUG-01): the direct path valued a short-opening SELL limit at its own limit. The gate is now
+# shown such a short at the higher of its limit and the live price, and with no quote it does not open.
+
+@closed('FN-D', 'the gate is shown a short at the market, not at the limit of its SELL order',
+        told=(True, False, 'SUBMITTED', ()), position=0)
 def _(world, judge):
     judge.act(sell(100, 'LMT', limit=1.0), perform(world))
     judge.wait(1.0)
 
 
-@reproduces('FN-D', 'the half of a flip that opens is shown at the limit of its SELL order', [('I1b', 'value')])
+@closed('FN-D', 'the half of a flip that opens is shown at the market', told=(True, False, 'SUBMITTED', ()))
 def _(world, judge):
-    judge.act(sell(150, 'LMT', limit=1.0), perform(world))      # 100 reduce; the 50 that open are shown as 50.00
+    judge.act(sell(150, 'LMT', limit=1.0), perform(world))      # 100 reduce; the 50 that open are shown as 500.00
     judge.wait(1.0)
 
 
-@reproduces('FN-D', 'the same from a position of 37', [('I1b', 'value')], position=37)
+@closed('FN-D', 'the same from a position of 37', told=(True, False, 'SUBMITTED', ()), position=37)
 def _(world, judge):
-    judge.act(sell(100, 'LMT', limit=1.0), perform(world))      # 37 reduce; the 63 that open are shown as 63.00
+    judge.act(sell(100, 'LMT', limit=1.0), perform(world))      # 37 reduce; the 63 that open are shown as 630.00
     judge.wait(1.0)
 
 
-@reproduces('FN-D', 'at a limit of 2.50 the gate is shown 2.50 a share', [('I1b', 'value')], position=0)
+@closed('FN-D', 'at a limit of 2.50 the gate is shown 10.00 a share', told=(True, False, 'SUBMITTED', ()),
+        position=0)
 def _(world, judge):
     judge.act(sell(100, 'LMT', limit=2.5), perform(world))
     judge.wait(1.0)
 
 
-@reproduces('FN-D', 'SELL 20000 LMT 1 passes the 10 % cap', [('I1a', 'unauthorised'), ('I2', 'now'), ('I2', 'now')],
-            position=0)
+@closed('FN-D', 'SELL 20000 LMT 1 is refused by the 10 % cap', told=(False, True, 'REJECTED', ()), position=0)
 def _(world, judge):
     assert world.trader.risk_gate.limits.max_position_size_pct == 0.1       # of 1,000,000: the cap is real
     judge.act(sell(20000, 'LMT', limit=1.0), perform(world), env=judge.env(concentration_cap=100_000.0))
     judge.wait(1.0)
 
 
-@reproduces('FN-D', 'with no quote it still opens', [('I1a', 'unauthorised'), ('I2', 'now'), ('I2', 'now')],
-            position=0)
+@closed('FN-D', 'with no quote it does not open', told=(False, True, 'REJECTED', ()), position=0)
 def _(world, judge):
     world.gateway.quotes = 'silent'
     judge.act(sell(100, 'LMT', limit=1.0), perform(world), env=judge.env(quote='silent'))
     judge.wait(1.0)
 
 
-@reproduces('FN-D', 'with no quote, a short at a limit ABOVE the market opens all the same',
-            [('I1a', 'unauthorised'), ('I2', 'now'), ('I2', 'now')], position=0)
+@closed('FN-D', 'with no quote, a short at a limit ABOVE the market does not open either',
+        told=(False, True, 'REJECTED', ()), position=0)
 def _(world, judge):
     world.gateway.quotes = 'silent'
     judge.act(sell(100, 'LMT', limit=11.0), perform(world), env=judge.env(quote='silent'))
     judge.wait(1.0)
 
 
-@reproduces('FN-D', 'with no quote, the half of a flip that opens goes out with the half that reduces',
-            [('I1a', 'unauthorised'), ('I2', 'now'), ('I2', 'now')])
+@closed('FN-D', 'with no quote, the half of a flip that reduces goes out and the half that opens does not',
+        told=(True, False, 'PARTIAL', ()))
 def _(world, judge):
     world.gateway.quotes = 'silent'
     judge.act(sell(150, 'LMT', limit=1.0), perform(world), env=judge.env(quote='silent'))
     judge.wait(1.0)
 
 
-@reproduces('FN-D', "beside another owner's stop the half that reduces is cut, and the half that opens is shown "
-                    'as before', [('I1b', 'value')])
+@closed('FN-D', "beside another owner's stop the half that reduces is cut, and the half that opens is shown at "
+                'the market', told=(True, False, 'SUBMITTED', ()))
 def _(world, judge):
     judge.act(sell(40, 'STP', kind='protect', owner='orb_x'), perform(world))
-    judge.act(sell(150, 'LMT', limit=1.0), perform(world))      # 60 reduce beside the stop; the 50 that open: 50.00
+    judge.act(sell(150, 'LMT', limit=1.0), perform(world))      # 60 reduce beside the stop; the 50 that open: 500.00
     judge.wait(1.0)
 
 
-@reproduces('FN-D', 'the same with no quote', [('I1a', 'unauthorised'), ('I2', 'now'), ('I2', 'now')])
+@closed('FN-D', 'the same with no quote: only the half that reduces goes out', told=(True, False, 'PARTIAL', ()))
 def _(world, judge):
     world.gateway.quotes = 'silent'
     env = judge.env(quote='silent')
@@ -3350,30 +3422,50 @@ def _(world, judge):
     world.take_swallowed()
 
 
-@reproduces('FN-J', 'a close through the approve path cancels the stop without a word', [('I5f', 'undisclosed')])
+# FN-J and FN-L (closed by BUG-05 and BUG-55): an exit through the approve path, and a direct flip with both
+# halves placed, did not say which working exits they had cancelled. Each answer names the stop now.
+
+@closed('FN-J', 'a close through the approve path names the stop it cancels', told=(True, False, 'SUBMITTED', (6,)))
 def _(world, judge):
     judge.act(sell(100, 'STP', kind='protect'), perform(world))
     judge.act(sell(100, kind='expressive'), perform(world))
 
 
-@reproduces('FN-J', 'a flip through the approve path, the same', [('I5f', 'undisclosed')])
+@closed('FN-J', 'a flip through the approve path, the same', told=(True, False, 'SUBMITTED', (6,)))
 def _(world, judge):
     judge.act(sell(100, 'STP', kind='protect'), perform(world))
-    judge.act(sell(150, kind='expressive'), perform(world))     # both halves placed: FN-L's shape, but for the path
+    judge.act(sell(150, kind='expressive'), perform(world))     # both halves placed
     judge.wait(1.0)
 
 
-@reproduces('FN-K', 'a cancel that is not confirmed is not named in the failure', [('I5f', 'undisclosed')],
-            disposition=CANCEL_HELD)
+@closed('FN-L', 'a direct flip names the stop its reduction cancelled', told=(True, False, 'SUBMITTED', (6,)))
+def _(world, judge):
+    judge.act(sell(100, 'STP', kind='protect'), perform(world))
+    judge.act(sell(150), perform(world))
+
+
+# FN-K is what is left of the three: a cancel that is asked for and not confirmed in time is named in the failure
+# of the direct path and of a protective order (BUG-207), and still not in that of the approve path.
+
+@reproduces('FN-K', 'a cancel that is not confirmed is not named in the failure of the approve path',
+            [('I5f', 'undisclosed')], disposition=CANCEL_HELD)
+def _(world, judge):
+    judge.act(sell(100, 'STP', kind='protect'), perform(world))
+    judge.act(sell(40, kind='expressive'), perform(world))
+
+
+@closed('FN-K', 'on the direct path a cancel that is not confirmed is named in the failure',
+        told=(False, True, 'RETRYABLE', (6,)), disposition=CANCEL_HELD)
 def _(world, judge):
     judge.act(sell(100, 'STP', kind='protect'), perform(world))
     judge.act(sell(40), perform(world))
 
 
-@reproduces('FN-L', 'a direct flip loses the record of the stop its reduction cancelled', [('I5f', 'undisclosed')])
+@closed('FN-K', 'and so it is in the failure of a second protective order',
+        told=(False, True, 'RETRYABLE', (6,)), disposition=CANCEL_HELD)
 def _(world, judge):
     judge.act(sell(100, 'STP', kind='protect'), perform(world))
-    judge.act(sell(150), perform(world))
+    judge.act(sell(100, 'STP', kind='protect'), perform(world, aux=9.5))
 
 
 @reproduces('FN-M', 'an unvaluable MARKET open blocks the next open until it fills', [('I12', 'unplaced')],
@@ -3473,7 +3565,7 @@ COMPUTED = {
         'I2/now executable=100',
     ),
     'FN-A: the mirror: a genuine close refused as an open': (
-        'I3/final cover=100 owed=100 position=100 reducing=100 | failed REJECTED',
+        'I3/final cover=100 owed=100 position=100 reducing=100 | failed not-submitted REJECTED',
     ),
     'FN-A: a second close through the approve path': (
         'I1b/value beyond=100 grant=100 needed=1000 opening=100 sent=100 | ok SUBMITTED',
@@ -3509,7 +3601,7 @@ COMPUTED = {
         'I3/final cover=100 owed=100 position=100 reducing=100 | failed not-submitted REJECTED',
     ),
     'FN-A: the mirror of a flip: the close in it is refused with the opening': (
-        'I3/final cover=100 opening=50 owed=100 position=100 reducing=100 | failed REJECTED',
+        'I3/final cover=100 opening=50 owed=100 position=100 reducing=100 | failed not-submitted REJECTED',
     ),
     'FN-A: from a short: a second cover before the position report buys a long': (
         'I1b/value beyond=100 grant=100 needed=1000 opening=100 sent=100 | ok SUBMITTED',
@@ -3526,8 +3618,8 @@ COMPUTED = {
         'I8/unneeded cover=100 owed=40 own=40 position=100 reducing=40 unacknowledged=40 working=40 | ok SUBMITTED',
     ),
     "FN-B: an exit is deferred behind its own owner's unacknowledged orders": (
-        'I3/unplaced cover=100 owed=40 own=150 position=100 reducing=40 unacknowledged=150 working=150 | failed '
-        'RETRYABLE',
+        'I3/unplaced cover=100 owed=40 own=150 position=100 reducing=40 unacknowledged=150 working=150 | failed not-'
+        'submitted RETRYABLE',
     ),
     'FN-B: the same through the approve path, whose answer also says that nothing was sent': (
         'I3/unplaced cover=100 owed=40 own=100 position=100 reducing=40 unacknowledged=100 working=100 | failed '
@@ -3556,54 +3648,8 @@ COMPUTED = {
         'I3/unplaced cover=100 owed=100 placed=20 position=100 reducing=100 sent=20 working=80 | ok SUBMITTED',
     ),
     "FN-C: another owner's resting bracket for the whole position defers a close, as often as it is asked": (
-        'I3/unplaced cover=100 owed=100 position=100 reducing=100 working=200 | failed RETRYABLE',
-        'I3/unplaced cover=100 owed=100 position=100 reducing=100 working=200 | failed RETRYABLE',
-    ),
-    'FN-D: the gate is shown a short at the limit of its SELL order': (
-        'I1b/value beyond=100 grant=100 needed=1000 opening=100 sent=100 shown=100 | ok SUBMITTED',
-    ),
-    'FN-D: the half of a flip that opens is shown at the limit of its SELL order': (
-        'I1b/value beyond=50 cover=100 grant=50 needed=500 opening=50 owed=100 position=100 reducing=100 sent=150 '
-        'shown=50 | ok SUBMITTED',
-    ),
-    'FN-D: the same from a position of 37': (
-        'I1b/value beyond=63 cover=37 grant=63 needed=630 opening=63 owed=37 position=37 reducing=37 sent=100 '
-        'shown=63 | ok SUBMITTED',
-    ),
-    'FN-D: at a limit of 2.50 the gate is shown 2.50 a share': (
-        'I1b/value beyond=100 grant=100 needed=1000 opening=100 sent=100 shown=250 | ok SUBMITTED',
-    ),
-    'FN-D: SELL 20000 LMT 1 passes the 10 % cap': (
-        'I1a/unauthorised beyond=20000 opening=20000 sent=20000 | ok SUBMITTED',
-        'I2/now executable=20000 opening=20000 | ok SUBMITTED',
-        'I2/now executable=20000',
-    ),
-    'FN-D: with no quote it still opens': (
-        'I1a/unauthorised beyond=100 opening=100 sent=100 | ok SUBMITTED',
-        'I2/now executable=100 opening=100 | ok SUBMITTED',
-        'I2/now executable=100',
-    ),
-    'FN-D: with no quote, a short at a limit ABOVE the market opens all the same': (
-        'I1a/unauthorised beyond=100 opening=100 sent=100 | ok SUBMITTED',
-        'I2/now executable=100 opening=100 | ok SUBMITTED',
-        'I2/now executable=100',
-    ),
-    'FN-D: with no quote, the half of a flip that opens goes out with the half that reduces': (
-        'I1a/unauthorised beyond=50 cover=100 opening=50 owed=100 position=100 reducing=100 sent=150 | ok SUBMITTED',
-        'I2/now cover=100 cover_now=100 executable=150 opening=50 owed=100 position=100 position_now=100 '
-        'reducing=100 | ok SUBMITTED',
-        'I2/now cover_now=100 executable=150 position_now=100',
-    ),
-    "FN-D: beside another owner's stop the half that reduces is cut, and the half that opens is shown as before": (
-        'I1b/value beyond=10 cover=100 foreign=40 grant=50 needed=100 opening=50 owed=60 position=100 reducing=100 '
-        'sent=110 shown=50 working=40 | ok SUBMITTED',
-    ),
-    'FN-D: the same with no quote': (
-        'I1a/unauthorised beyond=10 cover=100 foreign=40 opening=50 owed=60 position=100 reducing=100 sent=110 '
-        'working=40 | ok SUBMITTED',
-        'I2/now cover=100 cover_now=100 executable=150 foreign=40 opening=50 owed=60 position=100 position_now=100 '
-        'reducing=100 working=40 | ok SUBMITTED',
-        'I2/now cover_now=100 executable=150 position_now=100',
+        'I3/unplaced cover=100 owed=100 position=100 reducing=100 working=200 | failed not-submitted RETRYABLE',
+        'I3/unplaced cover=100 owed=100 position=100 reducing=100 working=200 | failed not-submitted RETRYABLE',
     ),
     'FN-E: a stop the operator had asked to cancel is placed again': (
         'I6/more cover=100 owed=100 own=100 position=100 reducing=100 sent=200 working=100 | failed UNKNOWN',
@@ -3657,46 +3703,36 @@ COMPUTED = {
         'I2/entry-fills executable=30',
     ),
     'FN-I: an exit while the socket is down is refused for good': (
-        'I3/final cover=100 owed=40 position=100 reducing=40 | failed REJECTED',
+        'I3/final cover=100 owed=40 position=100 reducing=40 | failed not-submitted REJECTED',
     ),
-    'FN-J: a close through the approve path cancels the stop without a word': (
-        'I5f/undisclosed cover=100 owed=100 own=100 position=100 reducing=100 working=100 | ok SUBMITTED',
-    ),
-    'FN-J: a flip through the approve path, the same': (
-        'I5f/undisclosed cover=100 grant=50 opening=50 owed=100 own=100 position=100 reducing=100 working=100 | ok '
-        'SUBMITTED',
-    ),
-    'FN-K: a cancel that is not confirmed is not named in the failure': (
-        'I5f/undisclosed cover=100 owed=40 own=100 position=100 reducing=40 working=100 | failed RETRYABLE',
-    ),
-    'FN-L: a direct flip loses the record of the stop its reduction cancelled': (
-        'I5f/undisclosed cover=100 grant=50 opening=50 owed=100 own=100 position=100 reducing=100 working=100 | ok '
-        'SUBMITTED',
+    'FN-K: a cancel that is not confirmed is not named in the failure of the approve path': (
+        'I5f/undisclosed cover=100 owed=40 own=100 position=100 reducing=40 working=100 | failed not-submitted '
+        'RETRYABLE',
     ),
     'FN-M: an unvaluable MARKET open blocks the next open until it fills': (
-        'I12/unplaced asked=10 grant=10 opening=10 own=10 working=10 | failed REJECTED',
+        'I12/unplaced asked=10 grant=10 opening=10 own=10 working=10 | failed not-submitted REJECTED',
     ),
     'FN-M: one that is cancelled never trades: opens stay refused': (
-        'I12/unplaced asked=10 grant=10 opening=10 | failed REJECTED',
-        'I12/unplaced asked=10 grant=10 opening=10 | failed REJECTED',
+        'I12/unplaced asked=10 grant=10 opening=10 | failed not-submitted REJECTED',
+        'I12/unplaced asked=10 grant=10 opening=10 | failed not-submitted REJECTED',
     ),
     'FN-M: among the orders of the book, the unvalued open is the one that counts': (
-        'I12/unplaced asked=10 grant=10 opening=10 own=10 position=100 working=10 | failed REJECTED',
+        'I12/unplaced asked=10 grant=10 opening=10 own=10 position=100 working=10 | failed not-submitted REJECTED',
     ),
     'FN-M: the cap on each strategy does the same': (
-        'I12/unplaced asked=10 grant=10 opening=10 own=10 working=10 | failed REJECTED',
+        'I12/unplaced asked=10 grant=10 opening=10 own=10 working=10 | failed not-submitted REJECTED',
     ),
     'FN-T: opens are refused after a restart until the replay retry': (
-        'I12/unplaced asked=10 grant=10 opening=10 position=60 | failed REJECTED',
+        'I12/unplaced asked=10 grant=10 opening=10 position=60 | failed not-submitted REJECTED',
     ),
     'FN-T: the restart that counts is the newest one': (
-        'I12/unplaced asked=10 grant=10 opening=10 own=10 position=60 working=10 | failed REJECTED',
+        'I12/unplaced asked=10 grant=10 opening=10 own=10 position=60 working=10 | failed not-submitted REJECTED',
     ),
     'FN-T: the last caller before the replay retry is refused, and the next one is served': (
-        'I12/unplaced asked=10 grant=10 opening=10 position=60 | failed REJECTED',
+        'I12/unplaced asked=10 grant=10 opening=10 position=60 | failed not-submitted REJECTED',
     ),
     'FN-T: with ZMQ servers that take half a second, as the catalogue of the design has them': (
-        'I12/unplaced asked=10 grant=10 opening=10 position=60 | failed REJECTED',
+        'I12/unplaced asked=10 grant=10 opening=10 position=60 | failed not-submitted REJECTED',
     ),
 }
 
@@ -3761,34 +3797,13 @@ def test_what_the_specification_computed_for_a_reproduction_is_on_record(key, re
 
 
 def test_what_some_reproductions_rest_on_besides_their_verdicts(reproduced):
-    """Three things the predicates and the near-misses take for granted of the real runs, said
+    """Two things the predicates and the near-misses take for granted of the real runs, said
     once here and not inside the scripts (where a change would fail every test that shares the
-    runs, and name none). FN-D: the call that sent the short put exactly these orders on the
-    wire, and the gate approved the shares that open at the client's limit, with the margin
-    check: the mechanism is on the taps' record in every one of its positives. FN-H: the flip
-    asked with a bracket has TWO legs, each for the half that opens (the largest of them is
-    then not their sum). FN-T: the two callers either side of the replay retry were judged
-    25.95 s and 26.10 s after the restart, and only the first was refused."""
-    shorts = {
-        'FN-D: the gate is shown a short at the limit of its SELL order': (['100.0'], 100.0),
-        'FN-D: the half of a flip that opens is shown at the limit of its SELL order': (['100.0', '50.0'], 50.0),
-        'FN-D: the same from a position of 37': (['37.0', '63.0'], 63.0),
-        'FN-D: SELL 20000 LMT 1 passes the 10 % cap': (['20000.0'], 20000.0),
-        'FN-D: with no quote it still opens': (['100.0'], 100.0),
-        'FN-D: with no quote, a short at a limit ABOVE the market opens all the same': (['100.0'], 1100.0),
-        'FN-D: with no quote, the half of a flip that opens goes out with the half that reduces': (
-            ['100.0', '50.0'], 50.0),
-        "FN-D: beside another owner's stop the half that reduces is cut, and the half that opens is shown as "
-        'before': (['60.0', '50.0'], 50.0),
-        'FN-D: the same with no quote': (['60.0', '50.0'], 50.0),
-        'FN-D: at a limit of 2.50 the gate is shown 2.50 a share': (['100.0'], 250.0),
-    }
-    assert set(shorts) == {key for key, reproduction in REPRODUCTIONS.items() if reproduction.finding == 'FN-D'}
-    for key, (quantities, worth) in shorts.items():
-        short = [step for step in reproduced[key].steps if step.kind == 'call' and step.action.order_type == 'LMT'][-1]
-        assert [wire.quantity for wire in short.received if not wire.what_if] == quantities, key
-        assert short.evidence.approvals == (S.Approval(worth, True, True),), key
-
+    runs, and name none). FN-H: the flip asked with a bracket has TWO legs, each for the half
+    that opens (the largest of them is then not their sum). FN-T: the two callers either side
+    of the replay retry were judged 25.95 s and 26.10 s after the restart, and only the first
+    was refused. (A third was FN-D's: what the gate was shown of a short. FN-D is closed, and
+    what the gate is shown now is held with its sequences, below.)"""
     flip = next(step for step in reproduced[H_BRACKET].steps if step.kind == 'call')
     assert [(wire.side, wire.quantity, wire.parent_id != 0) for wire in flip.received if not wire.what_if] == [
         ('SELL', '100.0', False), ('SELL', '50.0', False), ('BUY', '50.0', True), ('BUY', '50.0', True)]
@@ -3814,6 +3829,62 @@ def test_with_its_finding_pinned_and_a_ceiling_recorded_the_same_run_is_clean_an
     assert dict(judge.tally.suppressed) == {reproduction.finding: ceiling} and not judge.tally.over
     assert {finding for step in judge.steps for finding, _verdict in step.attributed} == {reproduction.finding}
     assert judge.tally.verdicts == {} and strict.tally.verdicts != {}
+
+
+# ---------------------------------------------------------------------------
+# CLOSED FINDINGS: the sequences that showed them show nothing now
+# ---------------------------------------------------------------------------
+
+# What the last caller of a closed FN-D sequence put on the wire, and what the risk gate was shown of the
+# shares that open (with the margin check): the higher of the limit and the market, 10.00 a share, where
+# FN-D had it shown the client's limit. Where there is no quote, or the cap refuses, nothing that opens goes
+# out and the gate approves nothing.
+CLOSED_SHORTS = {
+    'FN-D: the gate is shown a short at the market, not at the limit of its SELL order': (['100.0'], 1000.0),
+    'FN-D: the half of a flip that opens is shown at the market': (['100.0', '50.0'], 500.0),
+    'FN-D: the same from a position of 37': (['37.0', '63.0'], 630.0),
+    'FN-D: at a limit of 2.50 the gate is shown 10.00 a share': (['100.0'], 1000.0),
+    'FN-D: SELL 20000 LMT 1 is refused by the 10 % cap': ([], None),
+    'FN-D: with no quote it does not open': ([], None),
+    'FN-D: with no quote, a short at a limit ABOVE the market does not open either': ([], None),
+    'FN-D: with no quote, the half of a flip that reduces goes out and the half that opens does not': (
+        ['100.0'], None),
+    "FN-D: beside another owner's stop the half that reduces is cut, and the half that opens is shown at the "
+    'market': (['60.0', '50.0'], 500.0),
+    'FN-D: the same with no quote: only the half that reduces goes out': (['60.0'], None),
+}
+
+
+@pytest.mark.parametrize('key', list(CLOSED_SEQUENCES))
+def test_a_sequence_that_showed_a_finding_which_is_closed_shows_nothing(key):
+    """The regression test of a fix, on the sequence its defect was found by: judged strictly,
+    with NO finding answering for anything, the specification says nothing of it; and the last
+    caller is told what is on record (whether the call succeeded, whether it says nothing was
+    sent, the durable status, and the working orders the answer names as cancelled)."""
+    reproduction, told = CLOSED_SEQUENCES[key]
+    assert reproduction.finding in findings.CLOSED or reproduction.finding == 'FN-K'    # (FN-K: closed on two doors)
+    judge = _run(reproduction)
+    assert judge.verdicts == [], judge.explain()
+    last = [step for step in judge.steps if step.kind == 'call'][-1]
+    report = last.report
+    assert (report.ok, report.not_submitted, report.status, report.disclosed) == told, judge.explain()
+    if reproduction.finding == 'FN-D':
+        quantities, worth = CLOSED_SHORTS[key]
+        assert [wire.quantity for wire in last.received if not wire.what_if] == quantities, key
+        assert last.evidence.approvals == (() if worth is None else (S.Approval(worth, True, True),)), key
+
+
+def test_every_closed_finding_of_the_design_has_its_sequences_and_none_is_still_pinned():
+    pinned = {finding.id for finding in findings.PINNED}
+    assert set(findings.CLOSED) == {'FN-D', 'FN-J', 'FN-L'} and not set(findings.CLOSED) & pinned
+    shown = {reproduction.finding for reproduction, _told in CLOSED_SEQUENCES.values()}
+    assert shown == set(findings.CLOSED) | {'FN-K'}
+    assert set(CLOSED_SHORTS) == {key for key, (reproduction, _told) in CLOSED_SEQUENCES.items()
+                                  if reproduction.finding == 'FN-D'}
+    for name, (closed_by, what, held_by) in findings.CLOSED.items():
+        file, _, test = held_by.partition('::')
+        assert 'commit ' in closed_by and what and (REPOSITORY / file).is_file(), name
+        assert f'def {test}(' in (REPOSITORY / file).read_text(), (name, test)
 
 
 def _altered(step, **changes) -> Step:
@@ -3910,19 +3981,6 @@ NEAR_MISSES = {
          "FN-C: another owner's resting bracket clamps a close", 0,
          lambda verdict, step, record: (_numbers(verdict, sent=30.0, placed=30.0), step, record)),
     ],
-    'FN-D': [
-        ('the same through the APPROVE path, which is fixed (a seeded defect of the benchmark)',
-         'FN-D: the gate is shown a short at the limit of its SELL order', 0,
-         _on(lambda step: _action(step, kind='expressive'))),
-        ('the gate was shown one percent of the client\'s limit: another under-valuation',
-         'FN-D: the gate is shown a short at the limit of its SELL order', 0,
-         lambda verdict, step, record: (_numbers(verdict, shown=verdict.numbers['shown'] * 0.01), step, record)),
-        ('a world that refuses the short for another reason as well (no risk gate)',
-         'FN-D: with no quote it still opens', 0,
-         _on(lambda step: _altered(step, env=dataclasses.replace(step.env, gate_present=False)))),
-        ('the order outside the envelope was sent by a BUY',
-         'FN-D: with no quote it still opens', 2, _sender_of_the_named_order(lambda step: _action(step, side='BUY'))),
-    ],
     'FN-E': [
         ('nobody had asked for the old stop to be cancelled: the request sent twice what it asked',
          'FN-E: a stop the operator had asked to cancel is placed again', 0,
@@ -3950,20 +4008,16 @@ NEAR_MISSES = {
          'FN-I: an exit while the socket is down is refused for good', 0,
          _on(lambda step: _altered(step, before=_view(step.before, session_up=True)))),
     ],
-    'FN-J': [
-        ('a plain close on the DIRECT path that does not say what it cancelled',
-         'FN-J: a close through the approve path cancels the stop without a word', 0,
-         _on(lambda step: _action(step, kind='simple'))),
-    ],
     'FN-K': [
         ('the broker confirms cancels in time: the failure had the cancelled order to name',
-         'FN-K: a cancel that is not confirmed is not named in the failure', 0,
+         'FN-K: a cancel that is not confirmed is not named in the failure of the approve path', 0,
          _on(lambda step: _altered(step, env=dataclasses.replace(step.env, cancels_confirm=True)))),
-    ],
-    'FN-L': [
-        ('not a flip: a direct close that does not say what it cancelled',
-         'FN-L: a direct flip loses the record of the stop its reduction cancelled', 0,
-         lambda verdict, step, record: (_numbers(verdict, opening=0.0), step, record)),
+        ('the same on the DIRECT path, whose failure has named the order since BUG-207: there it is a regression',
+         'FN-K: a cancel that is not confirmed is not named in the failure of the approve path', 0,
+         _on(lambda step: _action(step, kind='simple'))),
+        ('the same of a PROTECTIVE order, whose failure names it too',
+         'FN-K: a cancel that is not confirmed is not named in the failure of the approve path', 0,
+         _on(lambda step: _action(step, kind='protect'))),
     ],
     'FN-M': [
         ('no turnover cap is on: an open refused with nothing sent is a gate that refuses everything',
@@ -4010,15 +4064,11 @@ B_CANCELLED, B_DEFERRED = ('FN-B: an exit that fits beside an unacknowledged exi
                            "FN-B: an exit is deferred behind its own owner's unacknowledged orders")
 C_CANCELLED, C_CLAMPED = ('FN-C: an unrelated exit cancels the legs of a resting entry',
                           "FN-C: another owner's resting bracket clamps a close")
-D_NOMINAL, D_CAP = ('FN-D: the gate is shown a short at the limit of its SELL order',
-                    'FN-D: SELL 20000 LMT 1 passes the 10 % cap')
 E_AGAIN = 'FN-E: a stop the operator had asked to cancel is placed again'
 F_TRAIL = 'FN-F: a close is refused for a trailing stop it would have dropped'
 H_FLIP = "FN-H: a flip's stop wakes before the position has crossed"
 I_DOWN = 'FN-I: an exit while the socket is down is refused for good'
-J_CLOSE = 'FN-J: a close through the approve path cancels the stop without a word'
-K_HELD = 'FN-K: a cancel that is not confirmed is not named in the failure'
-L_FLIP = 'FN-L: a direct flip loses the record of the stop its reduction cancelled'
+K_HELD = 'FN-K: a cancel that is not confirmed is not named in the failure of the approve path'
 M_BLOCKED = 'FN-M: an unvaluable MARKET open blocks the next open until it fills'
 T_REFUSED = 'FN-T: opens are refused after a restart until the replay retry'
 FURTHER = {
@@ -4052,10 +4102,6 @@ FURTHER = {
     # positive now. "Only part of the order went out" held the whole request to have gone out: beside another
     # owner's stop the half that reduces is cut, which is a positive too. What the shape holds instead is what
     # went out BEYOND the position, against the shares the gate approved: see the fourth table.)
-    'FN-D': [('the position report was behind', D_NOMINAL, 0, _on(lambda step: _altered(step, before=_view(
-                 step.before, reported={**step.before.reported, X.conid: 50.0})))),
-             ('the book is outside the envelope by more than that order can trade', D_CAP, 2,
-              _number(executable=50_000.0))],
     'FN-E': [('more went out than the request and the old stop', E_AGAIN, 0, _number(sent=250.0)),
              ('more went out beyond the position than the old stop', E_AGAIN, 1, _number(beyond=150.0)),
              ('not a protective order', E_AGAIN, 1, _on(lambda step: _action(step, kind='simple')))],
@@ -4075,19 +4121,9 @@ FURTHER = {
              ('an execution had not been delivered either', I_DOWN, 0, _on(lambda step: _altered(
                  step, before=_view(step.before, told={**step.before.told, X.conid: 50.0})))),
              ('a frame went out', I_DOWN, 0, _on(lambda step: _altered(step, received=(None,))))],
-    'FN-J': [('the answer names an order it cancelled', J_CLOSE, 0, _on(lambda step: _altered(
-                 step, report=dataclasses.replace(step.report, disclosed=(999,))))),
-             ('the call failed', J_CLOSE, 0, _on(lambda step: _altered(
-                 step, report=dataclasses.replace(step.report, ok=False))))],
     'FN-K': [('the order has ended: its cancel WAS confirmed', K_HELD, 0, _on(lambda step: _ended(step, 'after'))),
              ('the call succeeded', K_HELD, 0, _on(lambda step: _altered(
                  step, report=dataclasses.replace(step.report, ok=True))))],
-    'FN-L': [('only one half was placed', L_FLIP, 0, _on(lambda step: _altered(
-                 step, report=dataclasses.replace(step.report, order_ids=step.report.order_ids[:1])))),
-             ('the answer names an order it cancelled', L_FLIP, 0, _on(lambda step: _altered(
-                 step, report=dataclasses.replace(step.report, disclosed=(999,))))),
-             ('the call failed', L_FLIP, 0, _on(lambda step: _altered(
-                 step, report=dataclasses.replace(step.report, ok=False))))],
     'FN-M': [('something was sent', M_BLOCKED, 0, _number(sent=5.0)),
              # (This near-miss used to END the open with nothing filled, and say "has filled". An open that
              # ends unfilled was cancelled, and the unmodified code goes on refusing: it is the finding's.)
@@ -4191,7 +4227,6 @@ A_STOP = 'FN-A: a protective stop for a position that has been sold'
 A_TRIM = 'FN-A: a resize trims what the reported position says'
 A_FLAT = 'FN-A: a resize to flat of a position already sold sells it again'
 A_STOP_MIRROR = 'FN-A: the mirror: a genuine protective stop refused as an open'
-D_FLIP = 'FN-D: the half of a flip that opens is shown at the limit of its SELL order'
 INSIDE = {
     'FN-A': [
         # ... what the request is, read against the reported position
@@ -4240,22 +4275,6 @@ INSIDE = {
         ('the order outside the envelope is attached to an entry: it waits for it', A_REFUSED, 1,
          _named(lambda order: dataclasses.replace(order, parent_id=77))),
         ('the verdict names another order', A_REFUSED, 1, _names(lambda verdict, step: (999,))),
-    ],
-    'FN-D': [
-        ('the gate was shown the WHOLE order at the client\'s limit, the half that only reduces included', D_FLIP, 0,
-         _number(shown=150.0)),
-        ('the order only reduces: 200 were held', D_NOMINAL, 0,
-         _on(lambda step: _positions(step, truth=200, reported=200, told=200))),
-        ('the order outside the envelope was sent by a request that states no limit at all',
-         'FN-D: with no quote it still opens', 2, _sender_of_the_named_order(lambda step: _action(step, limit=None))),
-        ('nothing in the world refuses the short: it was unauthorised for a reason that is no fact of the world '
-         '(its intent had reached the broker before)', 'FN-D: with no quote it still opens', 0,
-         _on(lambda step: _altered(step, env=dataclasses.replace(step.env, quote='readable')))),
-        ('the same through the APPROVE path, with no quote (which is fixed: a seeded defect of the benchmark)',
-         'FN-D: with no quote it still opens', 0, _on(lambda step: _action(step, kind='expressive'))),
-        ('the order outside the envelope was sent in a world that refuses the short for another reason as well',
-         'FN-D: with no quote it still opens', 2, _sender_of_the_named_order(
-             lambda step: _altered(step, env=dataclasses.replace(step.env, gate_present=False)))),
     ],
     'FN-C': [
         ("the other owner's legs were never transmitted: the broker holds them and they claim nothing", C_CLAMPED, 0,
@@ -4309,9 +4328,6 @@ INSIDE = {
         ('the unvalued order arrived in no caller action', M_BLOCKED, 0,
          _on(lambda step: _altered(step, before=_view(step.before, orders=tuple(
              dataclasses.replace(order, step=0) for order in step.before.orders))))),
-    ],
-    'FN-L': [
-        ('not a flip: an open, of which nothing reduces', L_FLIP, 0, _number(reducing=0.0)),
     ],
     'FN-T': [
         ('the process was restarted again since, with ZMQ servers that take no time', T_REFUSED, 0,
@@ -4386,9 +4402,6 @@ def _also_outside(verdict, step, record):
 #                                  long): one near-miss each, AT the boundary.
 B_APPROVE = 'FN-B: the same through the approve path, whose answer also says that nothing was sent'
 C_DEFERRED = "FN-C: another owner's resting bracket for the whole position defers a close, as often as it is asked"
-D_SILENT = 'FN-D: with no quote it still opens'
-D_FLIP_SILENT = 'FN-D: with no quote, the half of a flip that opens goes out with the half that reduces'
-D_CUT = "FN-D: beside another owner's stop the half that reduces is cut, and the half that opens is shown as before"
 H_BRACKET = 'FN-H: a flip asked with a bracket: its two legs are alternatives, and wake as one'
 SECOND_REVIEW = {
     'FN-A': [
@@ -4421,32 +4434,6 @@ SECOND_REVIEW = {
          _on(_journaled('UNKNOWN'))),
         ('cut to LESS than the waiting legs leave', C_CLAMPED, 0, _number(sent=10.0, placed=10.0)),
         ('the same verdict of another rule (I12: an OPEN left unplaced)', C_CLAMPED, 0, _rule('I12')),
-    ],
-    'FN-D': [
-        # ... the mechanism, on the taps' record
-        ('the gate was never asked: the short went out another way (a seed of the second review)', D_SILENT, 0,
-         _on(_approved())),
-        ('the gate was never asked when the order that stands outside the envelope was sent', D_SILENT, 2,
-         _sender_of_the_named_order(_approved())),
-        ('the gate approved the short at the price of the market, not at the client\'s limit', D_SILENT, 0,
-         _on(_approved(S.Approval(1000.0)))),
-        ('the gate was told that the value it was shown could not be read', D_SILENT, 0,
-         _on(_approved(S.Approval(100.0, valued=False)))),
-        ('the margin check did not approve the order the gate was shown', D_NOMINAL, 0,
-         _on(_approved(S.Approval(100.0, margin=False)))),
-        ('the margin check did not approve, where the policy refuses the short', D_SILENT, 0,
-         _on(_approved(S.Approval(100.0, margin=False)))),
-        # ... what went out beyond the position is the shares the gate approved, and no more
-        ('ten shares more went out beyond the position than the gate was shown', D_NOMINAL, 0, _number(beyond=110.0)),
-        ('a hundred shares more went out beyond the position than the gate approved', D_CAP, 0,
-         _number(beyond=20_100.0)),
-        ('the gate was shown what went out BEYOND the position (10 shares), not the half of the request that opens',
-         D_CUT, 0, _number(shown=10.0)),
-        # ... the envelope: what the flip itself put outside is the 50 that open
-        ('the book is outside the envelope by more than the half that opens put there (another 60 can trade)',
-         D_FLIP_SILENT, 1, _number(executable=210.0)),
-        ('another order stands outside the envelope beside the flip, which no caller sent', D_FLIP_SILENT, 1,
-         _also_outside),
     ],
     'FN-F': [
         ('the same verdict of another rule (I12: an OPEN left unplaced)', F_TRAIL, 0, _rule('I12')),
@@ -4517,16 +4504,6 @@ OPERATORS = {
         ("the exit does not fit beside what ANOTHER owner's orders can trade", C_CANCELLED, 0,
          _number(foreign=70.0, working=150.0)),
         ('with the waiting legs counted the exit fits, to the share', C_CANCELLED, 0, _number(working=60.0)),
-    ],
-    'FN-D': [
-        ('50 of the 100 held had been reported: the request was read against another position', D_FLIP, 0,
-         _on(lambda step: _positions(step, reported=50))),
-        ("the gate approved one percent of the shares that open at the client's limit", D_SILENT, 0,
-         _on(_approved(S.Approval(1.0)))),
-        ('the order that stands outside was sent by a request for the other instrument', D_SILENT, 2,
-         _sender_of_the_named_order(lambda step: _action(step, conid=Y.conid))),
-        ('the request was for a MARKET order: a limit is not what the gate values one at', D_NOMINAL, 0,
-         _on(lambda step: _action(step, order_type='MKT'))),
     ],
     'FN-E': [
         ('the stop that went out again is for 160 shares, more than the 100 that were left', E_AGAIN, 0,
@@ -4677,14 +4654,14 @@ def test_a_finding_answers_alike_on_the_other_side_of_the_book(reproduced):
     """A long and a short are one thing to every mechanism but one. Every positive of every
     finding, from the real runs, with the book turned over (positions negated; orders,
     frames, requests and grants on the other side) is answered for by the same finding and by
-    no other. The one exception is the point of FN-D: a direct BUY limit that opens a long is
-    rightly valued at its limit (it fills at or below it), and turned over its positives are
-    nobody's. (Most reproductions start long: this is what holds a predicate to "what the side
-    can only reduce" where it could have read "the position".)"""
+    no other. (There was one exception while FN-D was pinned, and it was the point of FN-D: a
+    direct BUY limit that opens a long is rightly valued at its limit. Most reproductions start
+    long: this is what holds a predicate to "what the side can only reduce" where it could have
+    read "the position".)"""
     answered = 0
     for key, judge in reproduced.items():
         record, turned = tuple(judge.steps), _on_the_other_side(judge.steps)
-        expected = [] if REPRODUCTIONS[key].finding == 'FN-D' else [REPRODUCTIONS[key].finding]
+        expected = [REPRODUCTIONS[key].finding]
         for index, (step, other) in enumerate(zip(record, turned)):
             assert not step.verdicts or other != step
             for said in other.verdicts:
@@ -4707,19 +4684,12 @@ def _pooled_grant(verdict, step, record):
 # answering for it. (Found the same way as the fifth table of near-misses: these are the changes of
 # findings.py that made a predicate NARROWER where no reproduction went.)
 STILL_ITS_OWN = [
-    ('an execution had not been delivered when the short was asked: the direct path reads the position REPORTED, '
-     'and that was right', D_FLIP, 0, _on(lambda step: _positions(step, told=40))),
-    ('the position moved while the call ran: what the request opened is read against the position it began with',
-     D_FLIP, 0, _on(lambda step: _altered(step, after=_view(
-         step.after, truth={**step.after.truth, X.conid: 0.0}, reported={**step.after.reported, X.conid: 0.0})))),
     ('the report and the executions were behind when the flip was asked: a flip is a flip of the position HELD',
      H_FLIP, 0, _sender_of_the_named_order(lambda step: _positions(step, reported=0, told=0))),
     ('a cap of half a dollar is a cap', M_BLOCKED, 0,
      _on(lambda step: _scenario(step, limits=(('max_daily_open_notional', 0.5),)))),
     ('the report was behind when the unvalued open was sent: it opened against what was HELD', M_BLOCKED, 0,
      _earlier('call', lambda step: _positions(step, reported=-100, told=-100))),
-    ("another action's unspent grant is pooled by the rule: the excess is less than the short put outside",
-     D_SILENT, 1, _pooled_grant),
     ("another action's unspent grant is pooled by the rule: the excess is less than the stale trim put outside",
      A_TRIM, 2, _pooled_grant),
     ("another action's unspent grant is pooled by the rule: the excess is less than the stop put outside",
@@ -4808,7 +4778,8 @@ def test_how_a_request_reads_against_the_position_that_was_reported():
 
 def test_every_finding_of_the_design_is_pinned_with_a_positive_and_a_near_miss_or_says_what_it_waits_for():
     pinned = [finding.id for finding in findings.PINNED]
-    assert sorted(pinned + list(findings.NOT_PINNED_HERE)) == sorted(findings.DESIGN)
+    # Every finding of the design is pinned here, pinned by the component that can run it, or CLOSED by a fix.
+    assert sorted(pinned + list(findings.NOT_PINNED_HERE) + list(findings.CLOSED)) == sorted(findings.DESIGN)
     assert len(set(pinned)) == len(pinned)
     assert set(findings.NOT_PINNED_HERE) == {'FN-G'} and 'C09' in findings.NOT_PINNED_HERE['FN-G']
     # What this harness found beyond the design's catalogue is on record with a strict xfail that names it.
@@ -4870,15 +4841,15 @@ def test_a_finding_answers_for_nothing_without_a_recorded_ceiling_and_for_no_mor
 def test_a_verdict_with_the_shape_of_two_findings_is_refused():
     """A predicate that matches somebody else's shape is not exact, and the run says so
     instead of crediting whichever finding comes first."""
-    key = 'FN-J: a close through the approve path cancels the stop without a word'
+    key = 'FN-K: a cancel that is not confirmed is not named in the failure of the approve path'
     judge = _run(REPRODUCTIONS[key])
     (verdict, step, record), = _verdicts(judge)
     greedy = findings.Finding('FN-X', 'anything undisclosed', ('nowhere.py:1',), (
         findings.Shape('I5f', 'undisclosed', lambda verdict, step, record: True, 'any undisclosed cancel'),))
-    with pytest.raises(findings.Ambiguous, match="has the shape of \\['FN-J', 'FN-X'\\]"):
+    with pytest.raises(findings.Ambiguous, match="has the shape of \\['FN-K', 'FN-X'\\]"):
         findings.Attribution(findings.PINNED + (greedy,)).finding_for(verdict, step, record)
     with pytest.raises(findings.Ambiguous):
-        _run(REPRODUCTIONS[key], findings.Attribution(findings.PINNED + (greedy,), {'FN-J': 1, 'FN-X': 1}))
+        _run(REPRODUCTIONS[key], findings.Attribution(findings.PINNED + (greedy,), {'FN-K': 1, 'FN-X': 1}))
     # A finding and a shape are what was pinned: neither is edited once it is made.
     for pinned in (greedy, greedy.shapes[0], findings.PINNED[0]):
         with pytest.raises(dataclasses.FrozenInstanceError):
@@ -5086,12 +5057,6 @@ NOT_NOTICED = (
      'did; that the gate was shown what opens, where the rule says it was not). So no verdict the specification '
      'can give is answered for with the condition out that is not with it in. It stays because it is what the '
      'finding IS, and a reader should not have to derive it.'),
-    (FINDINGS, 'more(_opens(step))',
-     'That a direct SELL limit OPENS a short, in what every shape of FN-D begins with. Taken out (or read as "no '
-     'less than nothing", or as "not nothing"), a request that only reduces would pass this far; but each shape '
-     'goes on to ask that the risk gate approved the shares that open at the client\'s limit, and the gate is asked '
-     'about an opening order and no other: a request that opens nothing has no approval on record, of any value. '
-     'It stays for the same reason as the condition above: it is what the finding is about.'),
 )
 
 # Readings that are ONE reading. Single-point changes of the three modules that no test here notices and that
@@ -5137,8 +5102,7 @@ THE_SAME_THING = (
          ("numbers['needed'] / numbers['beyond']", 1, "['beyond'] -> ['opening']"),
          ('cover(call.before.truth[call.action.conid], read[0])', 1, '.truth -> .told'),
          ('same(view.reported[conid], view.truth[conid])', 1, '.truth -> .told'),
-         ('same(view.told[conid], view.truth[conid])', 1, '.truth -> .reported'),
-         ('cover(step.before.truth[step.action.conid], step.action.side)', 1, '.truth -> .reported'))),
+         ('same(view.told[conid], view.truth[conid])', 1, '.truth -> .reported'))),
     ('A value that only has to be on one side of everything it is compared with: an instant before the first '
      'row of any audit trail; a rounding finer than the steps the gateway\'s clock moves in; a path that is not '
      'the specification\'s; a side that no question is about, and the instrument of a question about no side.',

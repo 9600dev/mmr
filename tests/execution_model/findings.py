@@ -33,9 +33,10 @@ new defect can hide:
 
 Why a predicate is given the record and not the verdict alone. A ``Verdict`` carries its
 rule, its clause, the orders and the numbers the rule computed, and that does not always
-tell one mechanism from its neighbour. The direct path valuing a short at the client's
-limit (FN-D) and the approve path doing the same (which is fixed, and is a seeded defect
-of the acceptance benchmark) give the same rule and the same numbers; what tells them
+tell one mechanism from its neighbour. A cancel that is asked for, not confirmed and not
+named gives the same rule and the same numbers on the direct path (where the failure has
+named the order since BUG-207, so the verdict would be a regression) and on the approve
+path (FN-K, where it does not); what tells them
 apart is the entry point, and that is in the ``Action`` the step was asked with. And the
 envelope (I2) is judged again at every later step for as long as an order stands outside
 it, where nobody is asking for anything: what such a verdict has to be traced to is the
@@ -54,8 +55,8 @@ import dataclasses
 from collections import Counter
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-__all__ = ['Ambiguous', 'Attribution', 'BEYOND_THE_CATALOGUE', 'DESIGN', 'Finding', 'NOT_PINNED_HERE', 'PINNED',
-           'Shape', 'Tally']
+__all__ = ['Ambiguous', 'Attribution', 'BEYOND_THE_CATALOGUE', 'CLOSED', 'DESIGN', 'Finding', 'NOT_PINNED_HERE',
+           'PINNED', 'Shape', 'Tally']
 
 EPS = 1e-6                          # shares: the specification's own tolerance
 
@@ -516,72 +517,6 @@ FN_C = Finding(
 
 
 # ---------------------------------------------------------------------------
-# FN-D  the direct path values a short-opening SELL limit at its limit
-# ---------------------------------------------------------------------------
-
-def _opens(step) -> float:
-    """The shares of a request that OPEN: what it asks for beyond what the position covers."""
-    return step.action.qty - cover(step.before.truth[step.action.conid], step.action.side)
-
-
-def _direct_short_limit(step) -> bool:
-    """A direct SELL limit that opens a short, asked with the position report up to date (behind
-    it, the request is read against another position: FN-A). At whatever limit: below the market
-    the gate is shown too little, and with no quote a short may not open at any. (``step`` is a
-    caller action: the rules this is asked for are said of one, and an order's sender is one.)"""
-    action = step.action
-    return ((action.kind, action.side, action.order_type) == ('simple', 'SELL', 'LMT') and action.limit is not None
-            and more(_opens(step)) and same(step.before.reported[action.conid], step.before.truth[action.conid]))
-
-
-def _approved_at_its_limit(step) -> bool:
-    """The mechanism itself, on the taps' record: in this call the risk gate was shown the shares
-    of the request that OPEN at the CLIENT'S limit, was told that value could be read, and
-    approved; and the margin check approved the same order. A short that reached the broker
-    with the gate never asked, or asked about anything else, went another way."""
-    worth = _opens(step) * step.action.limit
-    return any(approval.valued and approval.margin and same(approval.value, worth)
-               for approval in step.evidence.approvals)
-
-
-def _only_a_valuation_refuses(env) -> bool:
-    """The world refuses this short for one kind of reason only: what it is WORTH (no quote to
-    value it with, or a concentration cap). Every other opening policy is as in the nominal world."""
-    refuses = env.quote != 'readable' or env.concentration_cap is not None
-    return refuses and dataclasses.replace(env, quote='readable', concentration_cap=None).nominal
-
-
-def _opened_where_only_its_worth_refuses(call) -> bool:
-    return _direct_short_limit(call) and _only_a_valuation_refuses(call.env) and _approved_at_its_limit(call)
-
-
-def _a_short_it_opened(order, call) -> bool:
-    """``order`` is what such a request was made into: one of its SELL orders."""
-    return _opened_where_only_its_worth_refuses(call) and of_the_request(order, call, call.action.side)
-
-
-FN_D = Finding(
-    'FN-D', 'The direct path values a short-opening SELL limit at its limit: SELL 20000 LMT 1 on a $10 stock '
-            'passes a 10 % cap that refuses it on the approve path; with no quote it still opens.',
-    ('trading/trading_runtime.py:4249-4263', 'trading/executioner.py:726-742',
-     'trading/trading_runtime.py:3513-3538 (the fixed twin)'),
-    (Shape('I1b', 'value',
-           lambda v, step, record: _direct_short_limit(step) and _approved_at_its_limit(step)
-           and same(v.numbers['shown'], _opens(step) * step.action.limit)
-           and not more(v.numbers['beyond'], _opens(step)),
-           'a direct SELL limit that opens; the gate approved the shares of the REQUEST that open (of a flip: '
-           'the half beyond the position, whatever became of the half that only reduces it) at the CLIENT\'S '
-           'limit, and was shown no more; and no more went out beyond the position than those shares'),
-     Shape('I1a', 'unauthorised',
-           lambda v, step, record: _opened_where_only_its_worth_refuses(step)
-           and not more(v.numbers['beyond'], _opens(step)),
-           'a direct SELL limit that opens, in a world that refuses it only for what it is worth; the gate '
-           'approved the shares that open at the CLIENT\'S limit, and no more went out beyond the position'),
-     Shape('I2', 'now', breaks_the_envelope_alone(_a_short_it_opened),
-           'everything that stands outside the envelope was put there by the SELL orders of such requests')))
-
-
-# ---------------------------------------------------------------------------
 # FN-E  a failed replacement re-places an order whose cancellation the operator had requested
 # ---------------------------------------------------------------------------
 
@@ -715,7 +650,14 @@ FN_I = Finding(
 
 
 # ---------------------------------------------------------------------------
-# FN-J, FN-K, FN-L  a working exit is cancelled for the caller and the answer does not say so
+# FN-K  a working exit is asked back for the caller, the cancel is not confirmed, and the
+#       failure of the APPROVE PATH does not say so
+#
+# FN-J and FN-L stood here with it (an exit placed through the approve path, and a direct
+# flip with both halves placed, did not say which working exits they had cancelled): both
+# are closed (``CLOSED``). So is FN-K on the direct path and for a protective order, whose
+# failure now names the order with the cancel outstanding (BUG-207). The approve path was
+# not built: its replies are as they were, and that is what is left of FN-K.
 # ---------------------------------------------------------------------------
 
 def _crosses(numbers: Mapping) -> bool:
@@ -730,30 +672,15 @@ def _still_asked_back(verdict, step) -> bool:
     return all(order is not None and not order.done for order in named)
 
 
-FN_J = Finding(
-    'FN-J', 'An exit placed through the approve path does not say which working exits it cancelled.',
-    ('messaging/trader_service_api.py:261-288', 'trading/trading_runtime.py:4045-4069'),
-    (Shape('I5f', 'undisclosed',
-           lambda v, step, record: step.action.kind == 'expressive' and step.report.ok
-           and not step.report.disclosed,
-           'a success through the approve path, whose answer names no cancelled order at all'),))
-
 FN_K = Finding(
-    'FN-K', 'A cancel requested and not confirmed in time is not named in the failure.',
-    ('trading/executioner.py:336', 'trading/executioner.py:341'),
+    'FN-K', 'A cancel requested and not confirmed in time is not named in the failure of the approve path. (On '
+            'the direct path and for a protective order it is named since BUG-207.)',
+    ('trading/executioner.py:683', 'trading/executioner.py:734', 'trading/trading_runtime.py:3159-3172'),
     (Shape('I5f', 'undisclosed',
-           lambda v, step, record: not step.report.ok and not step.env.cancels_confirm
-           and _still_asked_back(v, step),
-           'a failure, in a world whose broker does not confirm a cancel in time, and every order named is '
-           'still working with its cancel outstanding'),))
-
-FN_L = Finding(
-    'FN-L', 'A direct flip that places both halves loses the record of the exits its reduction cancelled.',
-    ('trading/executioner.py:576', 'messaging/trader_service_api.py:264'),
-    (Shape('I5f', 'undisclosed',
-           lambda v, step, record: step.action.kind == 'simple' and step.report.ok and _crosses(v.numbers)
-           and len(step.report.order_ids) >= 2 and not step.report.disclosed,
-           'a success on the direct path of an order that crosses the position, with both halves placed'),))
+           lambda v, step, record: step.action.kind == 'expressive' and not step.report.ok
+           and not step.env.cancels_confirm and _still_asked_back(v, step),
+           'a failure through the approve path, in a world whose broker does not confirm a cancel in time, and '
+           'every order named is still working with its cancel outstanding'),))
 
 
 # ---------------------------------------------------------------------------
@@ -835,7 +762,7 @@ FN_T = Finding(
 # The register
 # ---------------------------------------------------------------------------
 
-PINNED = (FN_A, FN_B, FN_C, FN_D, FN_E, FN_F, FN_H, FN_I, FN_J, FN_K, FN_L, FN_M, FN_T)
+PINNED = (FN_A, FN_B, FN_C, FN_E, FN_F, FN_H, FN_I, FN_K, FN_M, FN_T)
 
 # The design's findings (FINAL.md section 9), by id.
 DESIGN = ('FN-A', 'FN-B', 'FN-C', 'FN-D', 'FN-E', 'FN-F', 'FN-G', 'FN-H', 'FN-I', 'FN-J', 'FN-K', 'FN-L', 'FN-M',
@@ -848,6 +775,31 @@ NOT_PINNED_HERE = {
     'FN-G': 'to-market re-creates a stop leg the operator had cancelled (sdk.py:1469-1477). Its sequence goes '
             'through the real MMR.to_market on the SDK bridge, which is the bridge component\'s (C09 of the '
             'design); the predicate is written there, with its positive.',
+}
+
+# Findings of the design that a merged fix unit CLOSED: id -> (the defect and the commit that
+# closed it, what it changed, the test that holds the sequence now). The pin, the predicate,
+# the positives and the near-misses went with the finding; its pinned sequence stayed in
+# ``tests/invariants/test_execution_path.py`` as an ordinary passing one, which is its
+# regression test. A closed finding answers for nothing: where its verdict comes back, it
+# stands.
+CLOSED = {
+    'FN-D': ('BUG-01, commit de0407c9: the direct path values an opening order no lower than the documented rule',
+             'A direct SELL limit that opens a short is shown to the risk gate at the higher of its limit and the '
+             'live price, as the approve path shows it; with no quote it is not evaluable and does not open.',
+             'tests/invariants/test_execution_path.py::'
+             'test_fn_d_a_short_is_valued_at_the_market_on_the_direct_path_too'),
+    'FN-J': ('BUG-05, commit 34ecd3fa (the service\'s reply), BUG-55, commit 4f0eff53 (a flip with both halves '
+             'placed) and BUG-05\'s SDK half, commit 7552ca30 (a success through MMR.approve)',
+             'An exit placed through the approve path names every working exit its placement cancelled, in the '
+             'warnings of a success and in the error of a failure, and MMR.approve hands the warnings on.',
+             'tests/invariants/test_execution_path.py::'
+             'test_fn_j_a_close_through_the_approve_path_names_the_stop_it_cancelled'),
+    'FN-L': ('BUG-55, commit 4f0eff53: the record of displaced exits lasts for the whole placement',
+             'A direct flip that places both halves names the exits its reduction cancelled: the pass of the half '
+             'that opens no longer erases the record.',
+             'tests/invariants/test_execution_path.py::'
+             'test_fn_l_a_direct_flip_names_the_stop_its_reduction_cancelled'),
 }
 
 # Found while building this harness, OUTSIDE the design's catalogue (which has one API
