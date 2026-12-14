@@ -4702,6 +4702,7 @@ class AutoExecutor:
                     # ...and when it covers another quantity than the holding,
                     # that is said: without a plan it cannot be re-sized.
                     self._warn_stop_cannot_be_resized(strategy, conid, pos, own)
+                    self._warn_stop_short_while_cost_pending(strategy, conid, pos, own)
                 return
             # Pending cancel remains executable. Never remove a reservation
             # until a fresh complete broker observation confirms termination.
@@ -4975,6 +4976,62 @@ class AutoExecutor:
             '(MMR_PROTECTIVE_STOP_PCT); working stop order(s) %s left as they are',
             strategy, conid, covered, held, position.get('avg_cost'), pct,
             ', '.join(str(row.get('orderId')) for row in own))
+
+    # How long a stop repair that cannot go ahead stays quiet before it says
+    # so. Stop repair runs in the very work item that applied a fill, and both
+    # a fill's price and a complete read usually follow within moments.
+    STOP_REPAIR_WAIT_REPORT_S = 60.0
+
+    def _warn_stop_short_while_cost_pending(self, strategy, conid, position, own):
+        """Say, once, that a working stop covers LESS than its holding because the holding has no cost yet.
+
+        ``_warn_stop_cannot_be_resized`` for the other reason no stop can be
+        planned: not "no cent price fits" but "the owned cost is unknown". A
+        pyramid add's fill was reported without a price - 140 held with a stop
+        for 140, an add of 140: 280 held, the stop still for 140. That stop is
+        left exactly as it is (the owner's decision 60, 2026-12-13); until
+        2026-12 the only line was ``_warn_cost_pending``'s "protective repair
+        deferred", which does not say that half the stack has no broker-side
+        stop.
+
+        NOT at the first pass: stop repair runs in the work item that applied
+        the fill, and a price usually follows its fill within moments. The
+        ERROR is written once the same facts (holding, covered, held) have
+        stood for ``STOP_REPAIR_WAIT_REPORT_S``, and then once per process.
+        Other facts - a stack that grows again, a stop that trades - start
+        their own wait and get their own line.
+
+        Only a SHORTFALL: stops that cover the whole holding are nothing to
+        say, and stops that cover more are the owner's to decide (decision
+        160). "Held" is the quantity attributed to the holding.
+
+        A report and nothing more: no order, cancellation, intent or holding
+        is touched, every pass still retries, and nothing that goes wrong in
+        here may end the pass - it runs inside stop repair.
+        """
+        try:
+            if position.get('cost_evaluable', False):
+                return  # the cost is known: ``_warn_stop_cannot_be_resized`` speaks for the price
+            held = float(position['quantity'])
+            covered = sum(max(0.0, float(row.get('totalQuantity', 0)) -
+                              float(row.get('filled', 0) or 0)) for row in own)
+            if not own or not covered < held - 1e-9:
+                return
+            facts = (strategy, int(conid), position.get('ownership_epoch'), covered, held)
+            since = self._volatile('_stop_short_since', dict)
+            now = time.monotonic()
+            if now - since.setdefault(facts, now) < self.STOP_REPAIR_WAIT_REPORT_S:
+                return
+            self._warn_once(
+                ('stop-short-cost-pending',) + facts, logging.error,
+                'auto-executor: the protective stop of %s conId %s covers %s of %s held and cannot be re-sized '
+                'yet: the owned fill price has been unavailable for more than %ss (%s), so no stop can be '
+                'planned for the whole holding; working stop order(s) %s left as they are',
+                strategy, conid, covered, held, f'{self.STOP_REPAIR_WAIT_REPORT_S:g}',
+                position.get('cost_unavailable_reason', 'owned fill cost is unknown'),
+                ', '.join(str(row.get('orderId')) for row in own))
+        except Exception as ex:
+            logging.debug('auto-executor: stop shortfall of %s conId %s not assessed: %r', strategy, conid, ex)
 
     @staticmethod
     def _is_owned_protective(row, strategy, conid):
