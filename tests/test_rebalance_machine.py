@@ -124,7 +124,10 @@ orders. Sequences written after the fix are plain tests, each for an implementat
 every pinned sequence before it:
 
     the FIRST order of a proposal sent as two rests and the second has filled - for a fix that looks
-        only at a proposal's last order (the machine found it in 4 runs of 5, nothing pinned did).
+        only at a proposal's last order (the machine found it in 4 runs of 5, nothing pinned did);
+    an order the broker has no status word for - for a fix that counts as working only the statuses
+        ib_async has for an order that is not over, and for one that takes no word to mean "over"
+        (the machine draws ib_async's words and passed with both).
 
 NEW-WP-16-3 (strict xfail, its own section): an order can rest at the broker under a FAILED proposal -
 the reduction `approve` placed before the opening half of a position-crossing SELL was refused - and
@@ -1476,6 +1479,23 @@ def test_the_scenario_an_order_in_any_status_that_is_not_over_is_one_the_rebalan
 def test_an_order_that_is_not_over_is_not_asked_for_again_whatever_status_the_broker_has_for_it(status):
     sleeve = _first_batch_working_as(status)
     try:
+        code, created = sleeve.propose()
+        assert sleeve.asked_twice() == {}
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
+    finally:
+        sleeve.close()
+
+
+# BUG-09: a plain test, written after fix unit U14 (76f3f876) had landed. A fix that counts as working
+# only the statuses ib_async HAS for an order that is not over, or takes no word to mean "over", fails it.
+def test_an_order_the_broker_has_no_status_word_for_is_not_asked_for_again():
+    """Not one of ib_async's words, and not one of the four that end an order: an observation with no
+    status word at all. Nobody has reported it finished, so it is working, and nothing is proposed
+    beside it. Every status above IS one of ib_async's: a positive list of them passed every sequence,
+    and so did taking an order without a word to be over - each proposes the whole batch again here."""
+    sleeve = _first_batch_working_as('')
+    try:
+        assert (sleeve.working('AAA'), sleeve.working('BBB')) == (100.0, 125.0)      # the scenario: not over
         code, created = sleeve.propose()
         assert sleeve.asked_twice() == {}
         assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
