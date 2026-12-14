@@ -35,6 +35,30 @@ from trader.strategy import auto_executor as auto_executor_module
 from trading_identity_support import paper_identity
 
 TS = pd.Timestamp('2026-07-06 10:39:00')
+# ONE ZONE (decision 45). ``TS`` is the bare digits, which is how a bar time is
+# stored (naive UTC), so the literals that compare stored values use it as is.
+# The bar the executor is HANDED is ``AWARE_TS`` - the same instant with its
+# zone, as in production, which never hands the executor a naive bar - and the
+# clock is pinned a few seconds after it. A bar without a zone is read two
+# ways (UTC by the freshness gate and the stores, the listing venue's wall
+# clock by the regular-session rule); with the old convention - a naive bar,
+# the same digits on a UTC clock, an ASX listing - the bar was "inside the
+# session" while the clock stood at 20:39 in Sydney. The fixture instrument is
+# now listed where bar and clock are both inside the regular session (the LSE,
+# 07:00-15:30 UTC on this date), so a rule that judges the bar's end and one
+# that judges the instant the order is sent agree about these tests.
+AWARE_TS = TS.tz_localize('UTC')
+
+
+def _aware_bar(bar_ts):
+    """``bar_ts`` as the executor is handed it in production. A timestamp given
+    without a zone is stated in UTC, the reading the freshness gate, the
+    stores and the pinned clock already give it; anything that is not a
+    timestamp (None, a value a test is refusing) is left alone."""
+    if isinstance(bar_ts, (pd.Timestamp, dt.datetime)) and not pd.isna(bar_ts) and bar_ts.tzinfo is None:
+        return pd.Timestamp(bar_ts).tz_localize('UTC')
+    return bar_ts
+
 
 @pytest.fixture(autouse=True)
 def _freeze_clock(monkeypatch):
@@ -51,7 +75,7 @@ def _freeze_clock(monkeypatch):
     seconds. Tests that are actually about staleness call `decide_signal`
     directly with an explicit age and are untouched by this.
     """
-    frozen = TS.tz_localize('UTC') + pd.Timedelta(seconds=10)
+    frozen = AWARE_TS + pd.Timedelta(seconds=10)
     monkeypatch.setattr(auto_executor_module.AutoExecutor, '_now_utc',
                         lambda self: frozen.to_pydatetime())
 
@@ -59,12 +83,13 @@ def _freeze_clock(monkeypatch):
 
 def make_work(**kwargs) -> SignalWork:
     defaults = dict(
-        strategy_name='orb_test', conid=1111, action=Action.BUY, bar_ts=TS,
+        strategy_name='orb_test', conid=1111, action=Action.BUY, bar_ts=AWARE_TS,
         bar_size_seconds=60.0,
         probability=0.6, risk=0.4, quantity=0.0,
         auto_execute=True, paper_only=False, state_running=True,
     )
     defaults.update(kwargs)
+    defaults['bar_ts'] = _aware_bar(defaults['bar_ts'])
     return SignalWork(**defaults)
 
 
@@ -260,9 +285,11 @@ class FakeSDK:
     """Records propose/approve calls; resolves conid 1111 <-> 'WDS' exactly."""
 
     def __init__(self):
+        # Listed where the fixture bar and clock (10:39 UTC) are inside the
+        # regular session: see the note on TS at the top of this file.
         self.secdef = SimpleNamespace(
-            symbol='WDS', exchange='ASX', primaryExchange='ASX',
-            currency='AUD', secType='STK', conId=1111)
+            symbol='WDS', exchange='LSE', primaryExchange='LSE',
+            currency='GBP', secType='STK', conId=1111)
         self.proposals = {}
         self.approve_results = {}
         self.next_id = 100
@@ -467,8 +494,8 @@ class TestAutoExecutorPipeline:
         call = sdk.propose_calls[0]
         assert call['action'] == 'BUY'
         assert call['symbol'] == 'WDS'
-        assert call['exchange'] == 'ASX'
-        assert call['currency'] == 'AUD'
+        assert call['exchange'] == 'LSE'
+        assert call['currency'] == 'GBP'
         assert call['quantity'] is None          # auto-sized
         assert call['source'] == 'strategy:orb_test'
         assert call['metadata']['auto_executed'] is True
@@ -750,7 +777,7 @@ class TestWorkerThread:
         assert len(calls) == 2  # second item still processed after first blew up
         assert len(errors) == 2
         assert all('error processing' in message for message, _ in errors)
-        assert [args[0].bar_ts for _, args in errors] == [TS, TS + pd.Timedelta(minutes=1)]
+        assert [args[0].bar_ts for _, args in errors] == [AWARE_TS, AWARE_TS + pd.Timedelta(minutes=1)]
 
 
 # ---------------------------------------------------------------------------
@@ -1614,7 +1641,7 @@ def _signal_nonexecution_rows(ctx, work):
         "SELECT strategy, conid, bar_ts, action, decision, reason "
         "FROM auto_exec_bar_log WHERE strategy=? AND conid=? AND bar_ts=? "
         "AND decision NOT IN ('open', 'close')",
-        [work.strategy_name, work.conid, work.bar_ts.to_pydatetime()], fetch='all')
+        [work.strategy_name, work.conid, auto_executor_module._naive(work.bar_ts)], fetch='all')
 
 
 def test_flat_legacy_request_is_retired_before_an_unrelated_native_open(signal_decision_owner):
@@ -2342,7 +2369,7 @@ def test_native_submission_refusal_retains_phase_direction_quantity_and_cause(
     rows = state.db.execute(
         'SELECT strategy, conid, action, decision, reason FROM auto_exec_bar_log '
         'WHERE strategy=? AND conid=? AND bar_ts=?',
-        [ctx.owner, ctx.contract.conId, work.bar_ts.to_pydatetime()], fetch='all')
+        [ctx.owner, ctx.contract.conId, auto_executor_module._naive(work.bar_ts)], fetch='all')
     assert rows == [(ctx.owner, ctx.contract.conId, 'BUY', 'open_failed', error)]
     assert not state.executed_for_bar(ctx.owner, ctx.contract.conId, work.bar_ts)
     rejected = EventStore(ctx.event_path).query_since(
@@ -2391,7 +2418,7 @@ def test_native_submission_receipt_survives_unavailable_scoped_replay(native_sub
     row, = state.db.execute(
         'SELECT action, decision, reason FROM auto_exec_bar_log '
         'WHERE strategy=? AND conid=? AND bar_ts=?',
-        [ctx.owner, ctx.contract.conId, work.bar_ts.to_pydatetime()], fetch='all')
+        [ctx.owner, ctx.contract.conId, auto_executor_module._naive(work.bar_ts)], fetch='all')
     assert row[:2] == ('BUY', 'open')
     assert isinstance(row[2], str)
     assert f"proposal #{proposal.id}" in row[2] and 'awaiting fills' in row[2]
@@ -2436,7 +2463,7 @@ def test_native_uncertain_submission_result_retains_canonical_unknown(native_sub
     rows = AutoExecState(ctx.path).db.execute(
         'SELECT action, decision, reason FROM auto_exec_bar_log '
         'WHERE strategy=? AND conid=? AND bar_ts=?',
-        [ctx.owner, ctx.contract.conId, work.bar_ts.to_pydatetime()], fetch='all')
+        [ctx.owner, ctx.contract.conId, auto_executor_module._naive(work.bar_ts)], fetch='all')
     assert rows == [('BUY', 'open_failed', error)]
     assert EventStore(ctx.event_path).query_since(
         dt.datetime(2000, 1, 1), event_type=EventType.ORDER_REJECTED) == []
@@ -4184,7 +4211,7 @@ def test_native_zero_fill_cancel_does_not_expand_cached_explicit_exit_authority(
     assert held is not None and held['quantity'] == 4
     later = ctx.work().bar_ts + pd.Timedelta(minutes=1)
     monkeypatch.setattr(ctx.manager, '_now_utc',
-                        lambda: (later.tz_localize('UTC') + pd.Timedelta(seconds=10)).to_pydatetime())
+                        lambda: (later + pd.Timedelta(seconds=10)).to_pydatetime())
     ctx.manager._process_signal(ctx.work(bar_ts=later, pyramid_max_adds=1))
     assert len(ctx.server.placed) == 2
     pending = ctx.server.placed[1]
@@ -6544,7 +6571,12 @@ def _clock_after(monkeypatch, bar_ts, seconds=10):
 
 
 def _signal_at(ex, monkeypatch, bar_ts, **kwargs):
-    _clock_after(monkeypatch, bar_ts)
+    """One signal on the bar STARTING at ``bar_ts``, acted on ten seconds after
+    that bar has ENDED - a bar is dispatched by the first tick after it is
+    complete, so the clock is never inside the bar it is acting on. (It used
+    to stand ten seconds after the bar's start: the 09:29 bar "sent" at
+    09:29:10, before the session it completes into has opened.)"""
+    _clock_after(monkeypatch, bar_ts, seconds=float(kwargs.get('bar_size_seconds', 60.0)) + 10)
     work = make_work(bar_ts=bar_ts, **kwargs)
     ex._process_signal(work)
     return work
@@ -6562,6 +6594,15 @@ def _list_on(sdk, *, exchange, primary, currency='USD', sec_type='STK'):
                                  currency=currency, secType=sec_type, conId=1111)
 
 
+@pytest.fixture
+def listed_on_the_asx(executor):
+    """The tests below are about a venue's session, so they state the venue:
+    the ASX (10:00-16:10 Sydney), with bars stamped in its zone and the clock
+    a few seconds after each (``_signal_at``). The file's default listing is
+    where the DEFAULT bar is in session, which is not what they are about."""
+    _list_on(executor[1], exchange='ASX', primary='ASX', currency='AUD')
+
+
 def _ny(text):
     return pd.Timestamp(text, tz='America/New_York')
 
@@ -6574,6 +6615,8 @@ class TestOpensNeedTheRegularSession:
     """IB holds a market order sent outside the regular session until the next
     one opens. An entry decided on the day's last bar, or after a 13:00 close,
     filled the next morning on a signal nobody would still act on."""
+
+    pytestmark = pytest.mark.usefixtures('listed_on_the_asx')
 
     def test_the_sessions_last_bar_is_refused_and_the_one_before_it_opens(self, executor, monkeypatch):
         """ASX closes 16:10. The 16:09 bar completes AT the close."""
@@ -6818,6 +6861,8 @@ class TestCloseByMovesWithAnEarlyClose:
 
 
 class TestCloseByToday:
+    pytestmark = pytest.mark.usefixtures('listed_on_the_asx')
+
     def test_no_close_by_asks_nothing(self, executor, monkeypatch):
         ex, sdk = executor
         monkeypatch.setattr(sdk, 'resolve', lambda *a, **k: pytest.fail('must not resolve'))
@@ -6871,6 +6916,8 @@ class TestCloseByToday:
 
 
 class TestVenueCalendar:
+    pytestmark = pytest.mark.usefixtures('listed_on_the_asx')
+
     def _counting(self, sdk, monkeypatch):
         calls = []
         real = sdk.resolve
