@@ -121,6 +121,16 @@ PURE_IMPORTED_NAMES = {
     ('fractions', 'Fraction'),
 }
 
+# One call written exactly so, with both names imported from `datetime`:
+#
+#     datetime.fromtimestamp(instant, timezone.utc)
+#
+# an instant as a UTC date-time - arithmetic on its first argument. Without the zone the same call
+# reads the process's time zone, and `datetime.now()` / `utcnow()` / `today()` read the clock: every
+# other use of either name is reported. quote_usability._clock_time (fix unit D58, BUG-64) words
+# the instant market data was lost as a UTC time of day with it.
+UTC_INSTANT_CALL = (('datetime', 'datetime'), 'fromtimestamp', ('datetime', 'timezone'), 'utc')
+
 MUTATING_METHODS = {
     'add', 'append', 'clear', 'discard', 'extend', 'insert', 'pop', 'popitem', 'remove', 'reverse',
     'setdefault', 'sort', 'update', 'write', 'writelines',
@@ -241,6 +251,20 @@ def impurities(module_name: str, function_name: str, _seen: Optional[Set[Tuple[s
         id(node.value) for node in body
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
     }
+    # The two names of `datetime.fromtimestamp(instant, timezone.utc)`, in that call and nowhere else.
+    utc_instant_names: Set[int] = set()
+    klass, method, zone, constant = UTC_INSTANT_CALL
+    for node in body:
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == method
+                and isinstance(node.func.value, ast.Name) and len(node.args) == 2 and not node.keywords):
+            continue
+        second = node.args[1]
+        if not (isinstance(second, ast.Attribute) and second.attr == constant and isinstance(second.value, ast.Name)):
+            continue
+        called, named = node.func.value.id, second.value.id
+        if (called not in bound and named not in bound
+                and module.imported.get(called) == klass and module.imported.get(named) == zone):
+            utc_instant_names.update((id(node.func.value), id(second.value)))
     for node in body:
         line = getattr(node, 'lineno', 0)
         if isinstance(node, (ast.Global, ast.Nonlocal)):
@@ -272,6 +296,8 @@ def impurities(module_name: str, function_name: str, _seen: Optional[Set[Tuple[s
                 if source in PURE_MODULES:
                     continue
                 if (source, original) in PURE_IMPORTED_NAMES and id(node) not in reached_through:
+                    continue
+                if id(node) in utc_instant_names:
                     continue
                 if not source.startswith('trader.'):
                     problems.append(f'{where}:{line} uses {name!r} from {source!r}')
@@ -426,6 +452,42 @@ class TestTheCheckItself:
             assert any(f"refers to '{name}'" in problem for problem in problems), (name, problems)
         problems = self._check(tmp_path, monkeypatch, 'def f(x):\n    x.extend(bytes(1))\n    return x\n')
         assert any("calls .extend() on 'x'" in problem for problem in problems), problems
+
+    def test_an_instant_as_a_utc_date_time_is_arithmetic_and_every_other_use_of_the_two_names_is_not(
+            self, tmp_path, monkeypatch):
+        """`datetime.fromtimestamp(instant, timezone.utc)` reads its first argument and nothing else:
+        quote_usability._clock_time (fix unit D58) words an instant as a UTC time of day with it.
+        The same call without the zone reads the process's time zone, and the class's other
+        constructors read the clock; they, the two names anywhere else, and a zone that only bears
+        the name are reported."""
+        head = 'from datetime import datetime, timezone\ndef f(x):\n'
+        clean = head + "    return datetime.fromtimestamp(x, timezone.utc).strftime('%H:%M:%S UTC')\n"
+        assert self._check(tmp_path, monkeypatch, clean) == []
+        for body, said in [
+                ('    return datetime.fromtimestamp(x)\n', "uses 'datetime' from 'datetime'"),
+                ('    return datetime.fromtimestamp(x, None)\n', "uses 'datetime' from 'datetime'"),
+                ('    return datetime.fromtimestamp(x, x)\n', "uses 'datetime' from 'datetime'"),
+                ('    return datetime.fromtimestamp(x, tz=None)\n', "uses 'datetime' from 'datetime'"),
+                ('    return datetime.now()\n', "uses 'datetime' from 'datetime'"),
+                ('    return datetime.now(timezone.utc)\n', "uses 'datetime' from 'datetime'"),
+                ('    return datetime.utcnow()\n', "uses 'datetime' from 'datetime'"),
+                ('    return datetime.today()\n', "uses 'datetime' from 'datetime'"),
+                ('    return datetime\n', "uses 'datetime' from 'datetime'"),
+                ('    return datetime.now(timezone.utc)\n', "uses 'timezone' from 'datetime'"),
+                ('    return timezone.utc\n', "uses 'timezone' from 'datetime'"),
+                ('    return timezone(x)\n', "uses 'timezone' from 'datetime'"),
+                ('    return datetime.fromtimestamp(x, timezone.utc), datetime.now()\n', "uses 'datetime' from 'datetime'"),
+                ('    return datetime.fromtimestamp(x, timezone.utc), timezone.utc\n', "uses 'timezone' from 'datetime'")]:
+            problems = self._check(tmp_path, monkeypatch, head + body)
+            assert any(said in problem for problem in problems), (body, problems)
+        # a parameter that only bears the zone's name is not the zone
+        shadowed = 'from datetime import datetime, timezone\ndef f(x, timezone):\n    return datetime.fromtimestamp(x, timezone.utc)\n'
+        problems = self._check(tmp_path, monkeypatch, shadowed)
+        assert any("uses 'datetime' from 'datetime'" in problem for problem in problems), problems
+        # and the call is `datetime`'s: another class with a method of that name is not it
+        other = 'from datetime import date, timezone\ndef f(x):\n    return date.fromtimestamp(x, timezone.utc)\n'
+        problems = self._check(tmp_path, monkeypatch, other)
+        assert any("uses 'date' from 'datetime'" in problem for problem in problems), problems
 
     def test_a_date_is_a_value_when_it_is_named_or_parsed_and_the_clock_behind_the_same_class_is_not(
             self, tmp_path, monkeypatch):
