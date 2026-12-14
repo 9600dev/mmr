@@ -314,6 +314,60 @@ def test_control_the_same_held_name_at_a_real_price_is_left_alone(tmp_duckdb_pat
     assert plan.holdings == {'AAPL': 25, 'MSFT': 7} and plan.orders == ()
 
 
+# BUG-136: the planner's own rule. A magnitude of 1e300 or more is "could not be read", not a price.
+
+def _sleeve_of_two(tmp_duckdb_path, snapshots, weights):
+    gateway = _gateway(tmp_duckdb_path, snapshots=snapshots, positions=[('AAPL', 'STK', 25.0), ('MSFT', 'STK', 7.0)])
+    gateway.record_fills([_journal_row('seed-aapl', 'AAPL', 25.0), _journal_row('seed-msft', 'MSFT', 7.0)])
+    return validate_targets(make_doc(weights=weights)), gateway
+
+
+@pytest.mark.parametrize('aapl', [
+    {'last': UNSET},                                              # the sentinel as the last trade
+    {'last': NAN, 'close': UNSET},                                # ... as the previous close
+    {'last': NAN, 'bid': 199.0, 'ask': UNSET},                    # ... as one side: a midpoint of half a sentinel
+    {'last': 1e300},                                              # the bound itself
+])
+def test_a_held_name_whose_price_could_not_be_read_refuses_the_plan_and_names_it(tmp_duckdb_path, aapl):
+    """Not "nothing planned for AAPL": the whole plan is refused UNPRICEABLE, naming the name and only
+    that name, with nothing sized - where it used to be SELL 25 AAPL at a notional of infinity."""
+    targets, gateway = _sleeve_of_two(tmp_duckdb_path, {'AAPL': aapl, 'MSFT': {'last': 400.0}},
+                                      {'AAPL': 0.5, 'MSFT': 0.3})
+    assert gateway.price('AAPL') >= 1e300, 'control: the adapter hands the planner that number'
+    with pytest.raises(Refusal) as refusal:
+        make_plan(targets, gateway, today=TODAY)
+    assert refusal.value.code == 'UNPRICEABLE'
+    assert refusal.value.message == 'no usable price for AAPL — nothing sized'
+
+
+def test_a_target_that_is_not_held_and_priced_at_the_sentinel_refuses_instead_of_silently_not_buying(
+        tmp_duckdb_path):
+    """floor(1,000 / 1.797e308) is 0 shares: NVDA's buy used to be left out of a plan that was produced."""
+    snapshots = {'AAPL': {'last': 200.0}, 'MSFT': {'last': 400.0}, 'NVDA': {'last': UNSET}}
+    targets, gateway = _sleeve_of_two(tmp_duckdb_path, snapshots, {'AAPL': 0.5, 'MSFT': 0.3, 'NVDA': 0.1})
+    with pytest.raises(Refusal) as refusal:
+        make_plan(targets, gateway, today=TODAY)
+    assert (refusal.value.code, refusal.value.message) == ('UNPRICEABLE', 'no usable price for NVDA — nothing sized')
+
+
+def test_the_bound_on_a_price_is_1e300_and_everything_below_it_is_still_a_price():
+    """The boundary, on the pure sizing function: one float below 1e300 is sized (to zero shares - a
+    price nobody will see, but a number), 1e300 and everything above it refuses."""
+    from trader.rebalance.plan import size_orders
+    targets = validate_targets(make_doc(weights={'AAPL': 0.5}))
+    below = math.nextafter(1e300, 0.0)
+    plan = size_orders(targets, {}, {'AAPL': below})
+    assert plan.orders == () and plan.gross_exposure_after == 0.0
+    for not_a_price in (1e300, math.nextafter(1e300, INF), UNSET / 2.0, UNSET, INF):
+        with pytest.raises(Refusal) as refusal:
+            size_orders(targets, {}, {'AAPL': not_a_price})
+        assert refusal.value.code == 'UNPRICEABLE' and 'AAPL' in refusal.value.message
+    # the largest price a US stock has printed is nowhere near the bound
+    priced = size_orders(validate_targets(make_doc(weights={'AAPL': 0.9}, capital_usd=2_000_000.0)), {},
+                         {'AAPL': 750_000.0})
+    assert [(o.action, o.symbol, o.quantity) for o in priced.orders] == [('BUY', 'AAPL', 2)]
+
+
 # ---------------------------------------------------------------------------
 # Through the adapter and the planner: the order QUANTITY follows the documented price
 # ---------------------------------------------------------------------------

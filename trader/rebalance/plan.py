@@ -319,14 +319,25 @@ def size_orders(targets: Targets, holdings: Mapping[str, int], prices: Mapping[s
     )
 
 
+NOT_A_PRICE_FROM = 1e300             # a magnitude this large is "could not be read", never a price
+
+
 def _priced(value: Optional[float]) -> bool:
+    """A price the planner may size with: a finite number above zero and below
+    :data:`NOT_A_PRICE_FROM`.
+
+    ib_async writes "unset" as ``sys.float_info.max`` (1.797e308): finite and
+    positive, so it used to pass, ``floor(weight * capital / 1.797e308)`` is 0
+    target shares, and a held, still-targeted name was planned as a full SELL at
+    an infinite notional. The bound also covers a midpoint computed with one
+    sentinel side, which is exactly half of it (8.99e307)."""
     if value is None or isinstance(value, bool):
         return False
     try:
         number = float(value)
     except (TypeError, ValueError):
         return False
-    return math.isfinite(number) and number > 0
+    return 0 < number < NOT_A_PRICE_FROM
 
 
 # ---------------------------------------------------------------------------
