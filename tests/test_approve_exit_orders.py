@@ -122,7 +122,7 @@ import pandas as pd
 import pytest
 from ib_async import Option, Position, Stock
 
-from quote_support import live_at_each_read, live_now
+from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader, _stock
 from test_auto_executor import (  # noqa: F401  (fixtures and the fixture's helpers)
     TS, _age_opening_fills, _freeze_clock, _native_open_with_protection, native_protection_owner,
@@ -222,7 +222,7 @@ class Stack:
             ticker = SimpleNamespace(contract=contract, last=10, close=10, ask=10, bid=10)
             server.get_positions = lambda: [Position(server.ib_account, contract, server.inventory, 10)]
             server.client.ib.tickers = lambda: [ticker]
-            server.client.get_snapshot = live_at_each_read(AsyncMock(return_value=ticker))
+            server.client.get_snapshot = AsyncMock(return_value=ticker)
         previous = server.order_tracker
         previous.close(timeout=1)
         if previous._journal is not None:

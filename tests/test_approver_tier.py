@@ -489,5 +489,5 @@ def test_enforce_tier_off_returns_none_for_everything():
     # A flip: None.
     assert _run(t.enforce_approver_tier(_contract(), 'SELL', 500, 'MARKET', None, '')) is None
     # Non-evaluable price while OFF: still None (the tier is never consulted).
-    t.client.get_snapshot = live_at_each_read(AsyncMock(return_value=_NoPriceTick()))
+    t.client.get_snapshot = AsyncMock(return_value=_NoPriceTick())
     assert _run(t.enforce_approver_tier(_contract(), 'BUY', 100_000, 'MARKET', None, '')) is None

@@ -214,12 +214,27 @@ def the_approve_pipeline_s_rpc(tmp_path):
     yield lambda: [rpc.rpc().get_snapshot(contract, False)]
 
 
+@contextlib.contextmanager
+def the_native_stack_s_rpc(tmp_path):
+    """tests/stale_state_support.py: both services on one trading database.
+    Its server is the review harness's (read above); what is read here is
+    the quote the real ``MMR.approve`` sizes an amount on - the RPC's
+    ``get_snapshot``, which that stack answers from the broker's tickers."""
+    from stale_state_support import native_stack
+    with pytest.MonkeyPatch.context() as patch:
+        stack = native_stack(tmp_path, patch, held=100)
+        try:
+            yield lambda: [stack.rpc.get_snapshot(stack.contract, False)]
+        finally:
+            stack.stop()
+
+
 FIXTURES = [
     the_review_harness, the_review_harness_given_a_tests_own_quote, the_review_harness_with_its_journal,
     the_gate_harness, the_gate_money_fixtures, the_in_memory_journal_world, the_non_stock_harness_alone,
     the_non_stock_harness_beside_another_holding, the_order_lock_harness, the_staged_broker,
     the_real_ib_boundary_harness, the_spec_s_order_paths_world, the_spec_s_world_of_quotes_that_hold_no_price,
-    the_spec_s_gate_state_no_usable_quote, the_approve_pipeline_s_rpc,
+    the_spec_s_gate_state_no_usable_quote, the_approve_pipeline_s_rpc, the_native_stack_s_rpc,
 ]
 each_fixture = pytest.mark.parametrize('fixture', FIXTURES, ids=lambda fixture: fixture.__name__)
 

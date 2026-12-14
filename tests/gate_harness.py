@@ -157,13 +157,10 @@ class Books:
     # quotes ---------------------------------------------------------------
     def quote(self, contract: Contract, bid: float, ask: float, last: Optional[float] = None,
               close: Optional[float] = None) -> SimpleNamespace:
-        """bid < last < ask unless told otherwise, so the three are never confused.
-
-        The quote says when it was received and of what type - just now, live
-        (tests/quote_support.py) - here, and again at every read of it."""
+        """bid < last < ask unless told otherwise, so the three are never confused."""
         last = round((bid + ask) / 2, 6) if last is None else last
-        ticker = live_now(SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last,
-                                          close=last if close is None else close))
+        ticker = SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last,
+                                 close=last if close is None else close)
         self.tickers[int(contract.conId)] = ticker
         return ticker
 
