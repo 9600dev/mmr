@@ -42,10 +42,19 @@ HELPERS = Path(__file__).resolve().parents[1] / 'skills' / 'mmr-skill' / 'script
 # `<this interpreter> -c <trampoline> python -c <program>`: drops the word `python`
 # and becomes `<this interpreter> -c <program>`. Anything that is not `python -c
 # ...` is refused - a helper that reached for the CLI here would start nothing.
+#
+# The place a program lands has the vendors' keys of its own, as the container
+# has: a helper decides WHICH vendor to ask by the keys in the session, and the
+# program runs with the keys that are there where it runs. (Until fix unit D81
+# the helper module kept a copy of the environment from its import and handed
+# that to every child; the fixture below replaced the copy, keys included. A
+# child now gets the session's environment as it is at the call, so everything
+# else the child needs is set there.)
 _LANDS_IN_THIS_INTERPRETER = (
     "import os, sys\n"
     "if sys.argv[1:3] != ['python', '-c'] or len(sys.argv) != 4:\n"
     "    sys.exit('only `python -c <program>` runs here: ' + repr(sys.argv[1:3]))\n"
+    "os.environ.update(MASSIVE_API_KEY='not-a-key', TWELVEDATA_API_KEY='not-a-key')\n"
     "os.execv(sys.executable, [sys.executable, '-c', sys.argv[3]])\n"
 )
 
@@ -109,10 +118,10 @@ def vendors(tmp_path, monkeypatch):
         (stand_ins / name / '__init__.py').write_text(source)
     record = tmp_path / 'asked.jsonl'
     monkeypatch.setattr(module, '_py_prefix', lambda: [sys.executable, '-c', _LANDS_IN_THIS_INTERPRETER])
-    monkeypatch.setattr(module, '_ENV', {
-        **{name: value for name, value in os.environ.items() if name not in ('POLYGON_API_KEY', 'PYTHONSTARTUP')},
-        'PYTHONPATH': str(stand_ins), 'PYTHONDONTWRITEBYTECODE': '1', 'VENDOR_WAS_ASKED': str(record),
-        'MASSIVE_API_KEY': 'not-a-key', 'TWELVEDATA_API_KEY': 'not-a-key'})
+    for name in ('POLYGON_API_KEY', 'PYTHONSTARTUP'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('PYTHONPATH', str(stand_ins))
+    monkeypatch.setenv('VENDOR_WAS_ASKED', str(record))
 
     def asked() -> list:
         return [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []

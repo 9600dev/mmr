@@ -7,10 +7,13 @@ client's environment, so ``MMR_ROLE`` reaches the in-container CLI without being
 written into a command line. Nothing tested it: "forward no MMR_* name" and
 "append -e MMR_ROLE=operator" both passed every test.
 
-The defect pinned here (BUG-101): the NAMES are read from the live environment
-when a command is built, but the VALUES every child receives are a snapshot taken
-when the helper module was imported. A session that becomes a proposer after the
-skill was loaded names MMR_ROLE and delivers nothing - in host mode as well.
+The defect that was pinned here (BUG-101; repaired by fix unit D81, the owner's
+decision 13 of 2026-12-13): the NAMES were read from the live environment when a
+command was built, but the VALUES every child received were a snapshot taken
+when the helper module was imported. A session that became a proposer after the
+skill was loaded named MMR_ROLE and delivered nothing - in host mode as well.
+Every child now gets the environment as it is when the helper is called
+(``_child_env``); tests/test_helper_env_at_the_call.py holds the rule itself.
 
 The subprocess layer is a recorder (argv, environment, stdin); for the end-to-end
 statements the command is the real CLI run in process with the role the helper
@@ -29,10 +32,6 @@ from agent_surface_harness import (NO_SUCH_MARKER, InProcessMmr, RecordingSdk, c
                                    environment, load_helpers, no_role_from_the_shell,
                                    nothing_leaves_the_process)
 
-BUG_101 = pytest.mark.xfail(strict=True, reason=(
-    'BUG-101: the helper builds the -e names from the live environment but hands every child the '
-    'environment it copied at import, so a role set after the skill was loaded is named and not delivered'))
-
 # Every way a helper starts a command. The first three go through _invoke; the
 # last two call subprocess.run themselves (to pipe an answer to a prompt).
 ENTRY_POINTS = {
@@ -42,7 +41,6 @@ ENTRY_POINTS = {
     'close_all_positions': lambda module: asyncio.run(module.MMRHelpers.close_all_positions()),
     'universe_delete': lambda module: asyncio.run(module.MMRHelpers.universe_delete('old_watchlist')),
 }
-THROUGH_INVOKE = ('a text helper', 'a JSON helper', 'an SDK script')
 
 
 def _docker_options(run) -> list:
@@ -169,8 +167,7 @@ def test_the_helper_under_test_never_looks_into_the_developers_own_mmr_directori
 # --------------------------------------------------------------------------- BUG-101
 
 def _late(entry: str, mode: str):
-    marks = [BUG_101] if entry in THROUGH_INVOKE else []
-    return pytest.param(entry, mode, id=f'{entry}, {mode} mode', marks=marks)
+    return pytest.param(entry, mode, id=f'{entry}, {mode} mode')
 
 
 @pytest.mark.parametrize('entry,mode', [_late(entry, mode) for entry in ENTRY_POINTS for mode in ('host', 'container')])
@@ -209,11 +206,10 @@ def test_a_proposer_sessions_helpers_are_refused_by_the_gate(mode, call):
     assert 'Refused by role policy' in text
 
 
-@BUG_101
 @pytest.mark.parametrize('mode', ['host', 'container'])
 @pytest.mark.parametrize('call', _helper_calls())
 def test_a_session_that_became_a_proposer_cannot_approve_or_open_through_a_helper(mode, call):
-    """The harm BUG-101 allows, stated at the far end: the role is set after the skill
+    """The harm BUG-101 allowed, stated at the far end: the role is set after the skill
     was loaded, the helper is called, and the capability the role removes is
     exercised."""
     invoke, capability = _helper_calls()[call]

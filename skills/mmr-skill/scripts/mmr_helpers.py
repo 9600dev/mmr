@@ -203,7 +203,30 @@ def _translate_paths(cmd: List[str]) -> List[str]:
 _CLI_SLOTS = asyncio.Semaphore(16)
 
 _ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
-_ENV = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"}
+
+
+def _child_env() -> Dict[str, str]:
+    """The environment of a command a helper starts: this process's own AS IT IS
+    WHEN THE HELPER IS CALLED, and the two constants.
+
+    There is no copy taken when this module is loaded (there was until
+    2026-12-15, BUG-101). _py_prefix() names the session's MMR_* variables for
+    `docker exec -e` from the environment at the call, and docker copies each
+    value from the environment its client is started with: with a copy from the
+    import, a role set after the skill was loaded (an llmvm session loads the
+    skill first and is told its role later) was named and not delivered, and the
+    command ran as operator - on the host as well, where the child simply
+    inherits. Names and values are now from the same environment, in both modes.
+
+    Every command a helper starts takes its environment from here; a helper with
+    a `subprocess` call of its own does too.
+
+    It follows that the role is judged as it is at the call: one removed or
+    relaxed inside this process after the skill was loaded no longer binds, and
+    an approver key set here after load reaches the CLI (the owner's decision 13,
+    2026-12-13). The role is a rail for a cooperating loop; the control is the
+    key and the notional tier."""
+    return {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"}
 
 
 def _dockers_own_words(cmd: List[str]) -> int:
@@ -236,7 +259,7 @@ def _invoke(cmd: List[str], timeout: int) -> subprocess.CompletedProcess:
         cmd = [*cmd[:own], *_translate_paths(cmd[own:])]
     return subprocess.run(
         cmd, capture_output=True, text=True,
-        cwd=_STARTED_IN, timeout=timeout, env=_ENV,
+        cwd=_STARTED_IN, timeout=timeout, env=_child_env(),
     )
 
 
@@ -1671,7 +1694,7 @@ class MMRHelpers:
                 text=True,
                 cwd=_STARTED_IN,
                 timeout=15,
-                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"},
+                env=_child_env(),
             )
         except subprocess.TimeoutExpired:
             # The deletion may have happened: the verdict every other helper gives
@@ -3311,7 +3334,7 @@ class MMRHelpers:
             result = subprocess.run(
                 cmd, input="y\n", capture_output=True, text=True,
                 cwd=_STARTED_IN, timeout=_LIQUIDATION_BUDGET_S,
-                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"},
+                env=_child_env(),
             )
         except subprocess.TimeoutExpired:
             # Orders may have been cancelled and closes sent: the verdict every other

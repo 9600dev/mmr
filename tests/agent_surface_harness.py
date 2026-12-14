@@ -661,9 +661,10 @@ def load_helpers(mode: str = 'host', respond: Optional[Callable[[Run], Any]] = N
     container: `docker exec`) so nothing probes docker, and the DB marker is moved
     to :data:`NO_SUCH_MARKER` so nothing looks into the developer's data directory.
 
-    Returns ``(module, FakeSubprocess)``. The module snapshots the environment when
-    it is loaded (that is BUG-101's subject): set variables before calling this to
-    model "set before the skill was loaded"."""
+    Returns ``(module, FakeSubprocess)``. Set variables before calling this to
+    model "set before the skill was loaded", and between this and the helper call
+    to model "set after": a command gets the environment as it is at the call
+    (until fix unit D81 the module kept a copy from its load - BUG-101)."""
     spec = importlib.util.spec_from_file_location(f'mmr_helpers_under_test_{next(_serial)}', HELPERS_PATH)
     module = importlib.util.module_from_spec(spec)
     with sealed():                                       # the module's own top-level code runs here
