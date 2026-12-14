@@ -67,8 +67,8 @@ while orders of THAT batch are working, made all four BUG-09 markers expire exac
 does and left the machine green, while the next decision - a new targets file, so a new batch - was
 still proposed in full beside the working orders. `Sleeve.decide_again` writes the sleeve's next
 targets file (the next session, the same weights unless told otherwise); the machine has a rule for
-it; and both defects have pinned sequences below, the second as strict xfails that name BUG-09 and
-outlive the half fix.
+it; and both defects have pinned sequences below, the second as sequences that name BUG-09 and fail
+under the half fix - strict xfails until the right fix landed (fix unit U14, commit 76f3f876).
 
 Measured with that rule (2026-12-14, ten fresh example databases each, the shrink phase off): nothing
 changed, 0 of 10 runs fail; the right fix of BUG-09 (any working order of the sleeve refuses), 0 of 10;
@@ -86,11 +86,11 @@ right fix does: one that looks only at working orders of proposals carrying the 
 (the machine passed 6 of 6 with it - while BUY 50 AAA typed into the sleeve's group by hand and
 resting at the broker, target 100, was answered with BUY 100), one that looks back a single session
 (told apart by the machine alone), one that counts only those two statuses as working. Section (3)
-of the BUG-09 markers pins all three, and two more of the same kind (only a proposal's FIRST broker
+of the BUG-09 sequences pins all three, and two more of the same kind (only a proposal's FIRST broker
 order looked at; only orders with shares LEFT, computed from a size the broker did not report):
-seventeen more strict xfails, each of which stays red under the half fix it is named for and expires
-under the right one, with the controls that say what the sleeve does once the order in question is
-over.
+seventeen more sequences - strict xfails until the right fix landed -, each of which fails under the
+half fix it is named for and passes under the right one, with the controls that say what the sleeve
+does once the order in question is over.
 
 The same verifier found the journal check's counterpart: every pinned sequence of section (1) types
 the command for targets that still hold the name the journal is behind in, and so does the machine,
@@ -1002,14 +1002,16 @@ def test_on_the_real_stack_last_months_journal_does_not_hide_this_mornings_fill(
 # while orders of that batch are working - the shape DUPLICATE_BATCH already has - stops all of them,
 # and the next decision, which is a new batch, is still proposed in full beside the working orders
 # (third review: such a fix expired the four markers above exactly as the right one does, and nothing
-# else failed). The markers below are BUG-09's as well and stay red under that fix. Each states harm in
-# shares or dollars, not the way a fix must reach it: "create nothing" and "size net of what is still
-# working" both satisfy them.
+# else failed). The sequences below are BUG-09's as well and fail under that fix; they were strict
+# xfails until the right one landed (fix unit U14, 76f3f876). Each states harm in shares or dollars,
+# not the way a fix must reach it: "create nothing" and "size net of what is still working" both
+# satisfy them.
 
 def _the_scenario_is(as_described: bool, what: str) -> None:
-    """A precondition INSIDE a strict-xfail test. Written as an assertion it would fail as an
-    AssertionError - which is exactly what the marker expects of the defect - and a scenario that had
-    stopped being the one the marker is about would go on reading as BUG-09."""
+    """A precondition INSIDE a strict-xfail test (the BUG-09 sequences were such tests until fix unit
+    U14; NEW-WP-16-3's still is). Written as an assertion it would fail as an AssertionError - which
+    is exactly what the marker expects of the defect - and a scenario that had stopped being the one
+    the marker is about would go on reading as the defect."""
     if not as_described:
         raise RuntimeError(f'the scenario is no longer the one this marker is about: {what}')
 
@@ -1043,11 +1045,7 @@ def test_the_scenario_the_next_decision_is_another_batch_than_the_one_resting_at
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: the NEXT decision (a new targets file, so a new batch) proposed while the '
-                          'previous batch\'s orders are still working at the broker creates the whole batch '
-                          'again - BUY 100 AAA and BUY 125 BBB beside the working 100 and 125. A fix that '
-                          'refuses only while orders of the batch being planned are working leaves this open')
+# BUG-09: a strict xfail until fix unit U14 (76f3f876). A fix keyed on the batch being planned fails it.
 @pytest.mark.parametrize('partly_filled', [False, True], ids=['nothing filled', '80 of 100 filled and journaled'])
 def test_the_next_decision_proposed_while_the_previous_batch_is_working_asks_for_no_share_twice(partly_filled):
     """Either answer is right: create nothing, or size net of what is still working."""
@@ -1058,10 +1056,7 @@ def test_the_next_decision_proposed_while_the_previous_batch_is_working_asks_for
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: the dry run of the NEXT decision, made while the previous batch\'s orders '
-                          'are working, sizes the working shares again (BUY 100 AAA beside a working BUY 100 '
-                          'AAA), with no warning')
+# BUG-09, the dry run of the next decision: a strict xfail until fix unit U14 (76f3f876) refused the plan too.
 def test_a_plan_of_the_next_decision_made_while_the_previous_batch_is_working_does_not_size_it_again():
     sleeve = _first_batch_working()
     try:
@@ -1077,11 +1072,7 @@ def test_a_plan_of_the_next_decision_made_while_the_previous_batch_is_working_do
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: a next decision that wants MORE of a name whose order is still working is '
-                          'sized as if nothing were working - BUY 100 AAA beside a working BUY 50 AAA, where '
-                          'the target is 100. A fix that refuses only an order identical to a working one '
-                          'leaves this open')
+# BUG-09: a strict xfail until fix unit U14 (76f3f876). A fix that refuses only an identical working order fails it.
 def test_a_next_decision_that_wants_more_of_a_working_name_asks_only_for_the_difference():
     """The first decision targets 50 AAA and its order rests at the broker; the next targets 100 AAA and
     125 BBB. Fifty are already asked for: the sleeve may ask for fifty more, or wait."""
@@ -1105,15 +1096,12 @@ def _asked_for_in_dollars(sleeve: Sleeve) -> float:
                      for name, price in PRICES.items()))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: a next decision in OTHER names, proposed while the previous batch is working, '
-                          'is sized on the whole capital - $8,748 of new buys beside a working $5,000 order, in '
-                          'a sleeve of $10,000 (D15 refuses a plan whose exposure exceeds the capital). A fix '
-                          'that refuses only when a planned NAME has a working order leaves this open')
+# BUG-09: a strict xfail until fix unit U14 (76f3f876). A fix that looks only at the NAMES being planned fails it.
 def test_a_next_decision_in_other_names_does_not_spend_the_capital_the_working_batch_is_spending():
     """The first decision puts half the sleeve into CCC and its order rests at the broker. The strategy
-    then rotates completely: AAA, BBB and DDD for $8,748. No share is asked for twice - and if all of it
-    executes the sleeve holds $13,748 of a capital of $10,000."""
+    then rotates completely: AAA, BBB and DDD for $8,748. Proposed beside the working order - as it was
+    until the fix - no share would be asked for twice, and if all of it executed the sleeve would hold
+    $13,748 of a capital of $10,000 (D15 refuses a plan whose exposure exceeds the capital)."""
     sleeve = Sleeve({'CCC': 0.5})
     try:
         _, (first,) = sleeve.propose()
@@ -1126,11 +1114,7 @@ def test_a_next_decision_in_other_names_does_not_spend_the_capital_the_working_b
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: a SELL that rests at the broker is proposed again - SELL 100 AAA beside a '
-                          'working SELL 100 AAA of the 100 the sleeve holds - for the same decision and for the '
-                          'next. Every other BUG-09 sequence is a purchase: a fix that looks only at working BUYs '
-                          'leaves this open')
+# BUG-09: a strict xfail until fix unit U14 (76f3f876). A fix that looks only at working BUYs fails it.
 @pytest.mark.parametrize('typed_for', ['the same decision', 'the next decision'])
 def test_a_sale_resting_at_the_broker_is_not_proposed_a_second_time(typed_for):
     """The sleeve holds 100 AAA and AAA has left its targets. `propose --sells-only` creates SELL 100
@@ -1168,7 +1152,7 @@ def test_control_once_the_previous_batch_has_filled_and_is_journaled_the_next_de
 def test_control_once_the_previous_batch_has_expired_unfilled_the_next_decision_asks_for_it_once():
     """Nothing is working any more and nothing filled: the next decision is the whole batch, exactly
     once, under its own source. (A fix of BUG-09 that refused every later decision of a sleeve that
-    has ever sent an order would expire the markers above too - and fail here.)"""
+    has ever sent an order would pass the sequences above too - and fail here.)"""
     sleeve = _first_batch_working()
     try:
         for order in list(sleeve.broker.working_orders()):
@@ -1185,7 +1169,7 @@ def test_control_once_the_previous_batch_has_expired_unfilled_the_next_decision_
 
 def test_control_an_open_proposal_of_the_previous_decision_blocks_the_next_one_as_another_batch():
     """Not BUG-09: PENDING / APPROVED proposals of an earlier decision are counted today (SLEEVE_BUSY),
-    which is why the defect needs the batch to be at the broker."""
+    which is why the defect needed the batch to be at the broker."""
     sleeve = Sleeve(WEIGHTS[0])
     try:
         _, batch = sleeve.propose()
@@ -1198,11 +1182,7 @@ def test_control_an_open_proposal_of_the_previous_decision_blocks_the_next_one_a
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: through the real ProposalStore, MMR.propose and SdkGateway, with the broker '
-                          'rows the real order tracker builds for two orders IB is holding, a propose of the '
-                          'NEXT decision exits 0 and stores BUY 25 AAPL and BUY 7 MSFT a second time, under '
-                          'the new batch source')
+# BUG-09 on the real stack, the next decision: a strict xfail until fix unit U14 (76f3f876) - AAPL 50 / MSFT 14 stored.
 def test_on_the_real_stack_the_next_decision_proposed_while_the_orders_rest_at_the_broker_stores_nothing_new(
         tmp_path, tmp_duckdb_path):
     gateway, store, _, first = _real_stack_after_the_first_batch_was_approved(tmp_path, tmp_duckdb_path)
@@ -1223,7 +1203,7 @@ def test_on_the_real_stack_the_next_decision_proposed_while_the_orders_rest_at_t
 # what STATUS leaves open
 # ---------------------------------------------------------------------------
 #
-# Every working order above - of every marker, and of the machine - is of a proposal the REBALANCER
+# Every working order above - of every BUG-09 sequence, and of the machine - is of a proposal the REBALANCER
 # stamped, is at most one session older than the decision typed, and is in a status the broker model
 # of this file produces by itself (PreSubmitted, or Submitted after a part). Three half fixes passed
 # for the right one because of it (verifier of the follow-up, 2026-12-14):
@@ -1240,9 +1220,10 @@ def test_on_the_real_stack_the_next_decision_proposed_while_the_orders_rest_at_t
 #     machine passed, while an order IB has not acknowledged yet (PendingSubmit), or whose cancel it has
 #     not confirmed (PendingCancel), can still fill.
 #
-# The markers below are BUG-09's as well and stay red under each of those. As above, each states harm
-# in shares - "create nothing" and "size net of what is still working" both satisfy them - and each
-# has its control: what the sleeve does once the order in question is no longer working.
+# The sequences below are BUG-09's as well and fail under each of those; they were strict xfails until
+# the right fix landed (fix unit U14, 76f3f876). As above, each states harm in shares - "create
+# nothing" and "size net of what is still working" both satisfy them - and each has its control: what
+# the sleeve does once the order in question is no longer working.
 
 TYPED_A_MONTH_BEFORE = dt.datetime(2026, 8, 31, 10, 5)       # when the operator typed it: a month before the decision
 A_MONTH_LATER = '2026-10-30'                                 # a Friday, 32 days after the first decision
@@ -1285,12 +1266,7 @@ def test_the_scenario_a_proposal_typed_into_the_sleeves_group_carries_nothing_of
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: a working order of a proposal typed into the sleeve\'s group BY HAND is sized '
-                          'again - BUY 100 AAA beside a working BUY 50 AAA, where the target is 100 - for the '
-                          'first decision, the next, and one a month later. A fix that looks only at working '
-                          'orders of proposals the rebalancer stamped (metadata["rebalance"], or a source that '
-                          'begins "rebalance:"), or only at recent ones, leaves this open')
+# BUG-09: a strict xfail until fix unit U14 (76f3f876). A fix that looks only at stamped or recent proposals fails it.
 @pytest.mark.parametrize('typed_for', ['the first decision', 'the next decision', 'a decision a month later'])
 def test_a_working_order_typed_into_the_sleeves_group_by_hand_is_shares_already_asked_for(typed_for):
     """Either answer is right: create nothing, or ask for the other fifty."""
@@ -1308,10 +1284,7 @@ def test_a_working_order_typed_into_the_sleeves_group_by_hand_is_shares_already_
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: the dry run made while an order typed into the sleeve\'s group by hand is '
-                          'working sizes its shares again (BUY 100 AAA beside a working BUY 50 AAA, target '
-                          '100), with no warning')
+# BUG-09, the dry run beside an order typed by hand: a strict xfail until fix unit U14 (76f3f876) refused the plan too.
 def test_a_plan_made_while_an_order_typed_by_hand_is_working_does_not_size_its_shares_again():
     sleeve = _a_purchase_typed_by_hand_rests_at_the_broker()
     try:
@@ -1320,11 +1293,7 @@ def test_a_plan_made_while_an_order_typed_by_hand_is_working_does_not_size_its_s
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: a SELL typed into the sleeve\'s group by hand and resting at the broker is '
-                          'proposed on top of - SELL 100 AAA beside a working SELL 60 AAA, of the 100 the '
-                          'sleeve holds. A fix that looks only at the rebalancer\'s own proposals, or only at '
-                          'working BUYs, leaves this open')
+# BUG-09: a strict xfail until fix unit U14 (76f3f876). A fix that looks only at stamped proposals or at BUYs fails it.
 def test_a_sale_typed_by_hand_and_resting_at_the_broker_is_not_proposed_on_top_of():
     """The sleeve holds 100 AAA and AAA has left its targets. The operator typed SELL 60 AAA into the
     sleeve's group and approved it after the close. `propose --sells-only` may ask for the other forty,
@@ -1343,7 +1312,7 @@ def test_a_sale_typed_by_hand_and_resting_at_the_broker_is_not_proposed_on_top_o
 def test_control_once_the_order_typed_by_hand_has_filled_and_is_journaled_the_batch_asks_for_the_rest():
     """The fifty are the sleeve's inventory like any other: unjournaled they refuse the plan, journaled
     they count - the batch is BUY 50 AAA, exactly. (A fix of BUG-09 that left proposals typed by hand
-    out of the sleeve altogether would expire the markers above too - and buy a hundred here.)"""
+    out of the sleeve altogether would pass the sequences above too - and buy a hundred here.)"""
     sleeve = _a_purchase_typed_by_hand_rests_at_the_broker()
     try:
         (order,) = sleeve.broker.working_orders()
@@ -1402,11 +1371,7 @@ def test_the_scenario_a_decision_made_long_after_the_batch_whose_orders_are_stil
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: a decision made two sessions, four sessions or a month after the batch whose '
-                          'orders are STILL working at the broker creates that batch again - BUY 100 AAA and '
-                          'BUY 125 BBB beside the working 100 and 125. A fix that looks back one session (or a '
-                          'week) and takes an older order to have expired leaves this open')
+# BUG-09: a strict xfail until fix unit U14 (76f3f876). A fix that looks back one session, or a week, fails it.
 @pytest.mark.parametrize('later', list(LATER))
 def test_a_decision_made_long_after_the_batch_whose_orders_are_still_working_asks_for_no_share_twice(later):
     sleeve = _a_decision_made(later)
@@ -1420,7 +1385,7 @@ def test_a_decision_made_long_after_the_batch_whose_orders_are_still_working_ask
 def test_control_a_month_later_with_the_batch_filled_and_journaled_there_is_nothing_to_do():
     """What the month changes is nothing: the decision is typed for its own day and is fresh, and a
     sleeve that is on target has nothing to do. (Typed for a stale file, or refused for its date, the
-    markers above would be about the calendar and not about the working orders.)"""
+    sequences above would be about the calendar and not about the working orders.)"""
     sleeve = _first_batch_working()
     try:
         for order in list(sleeve.broker.working_orders()):
@@ -1435,7 +1400,7 @@ def test_control_a_month_later_with_the_batch_filled_and_journaled_there_is_noth
 
 
 # Every status ib_async has for an order that is not over (read off ib_async, so that one it adds is a
-# case here), less the two the broker model produces by itself - the markers above are in those.
+# case here), less the two the broker model produces by itself - the sequences above are in those.
 NOT_OVER_AND_NOT_THE_MODELS = sorted(
     {value for name, value in vars(ib_async.OrderStatus).items() if isinstance(value, str) and name[:1].isupper()}
     - TERMINAL_ORDER_STATUSES - {'PreSubmitted', 'Submitted'})
@@ -1471,11 +1436,7 @@ def test_the_scenario_an_order_in_any_status_that_is_not_over_is_one_the_rebalan
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: an order that is not over is working in WHATEVER status the broker has for it '
-                          '- PendingSubmit before IB acknowledges it, PendingCancel while a cancel is not '
-                          'confirmed (it can still fill) - and the batch is created again beside it. A fix that '
-                          'counts only PreSubmitted and Submitted as working leaves this open')
+# BUG-09: a strict xfail until fix unit U14 (76f3f876). A fix that counts only two statuses as working fails it.
 @pytest.mark.parametrize('status', NOT_OVER_AND_NOT_THE_MODELS)
 def test_an_order_that_is_not_over_is_not_asked_for_again_whatever_status_the_broker_has_for_it(status):
     sleeve = _first_batch_working_as(status)
@@ -1509,11 +1470,7 @@ def test_the_scenario_an_order_whose_size_the_broker_did_not_report_is_one_the_r
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: an order whose size the broker has not reported (totalQuantity 0: "not '
-                          'reported") is working like any other, and the batch is created again beside it. A '
-                          'fix that refuses only while a working order has shares LEFT - its size less what it '
-                          'filled - computes none left and leaves this open')
+# BUG-09: a strict xfail until fix unit U14 (76f3f876). A fix that refuses only for shares LEFT to fill fails it.
 def test_an_order_whose_size_the_broker_did_not_report_is_not_asked_for_again():
     sleeve = _first_batch_working_with_no_size_reported()
     try:
@@ -1523,11 +1480,7 @@ def test_an_order_whose_size_the_broker_did_not_report_is_not_asked_for_again():
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: the SECOND broker order of a proposal the server sent as two is working like '
-                          'any other - the first 60 of BUY 100 AAA filled and are journaled, the other 40 rest - '
-                          'and `propose` asks for the 40 again. A fix that reads only a proposal\'s first order '
-                          'id (it is Filled) leaves this open')
+# BUG-09: a strict xfail until fix unit U14 (76f3f876). A fix that reads only a proposal's FIRST order id fails it.
 def test_the_second_order_of_a_proposal_sent_as_two_is_not_asked_for_again_while_it_rests():
     sleeve = Sleeve({'AAA': 0.5})
     try:
@@ -1575,11 +1528,7 @@ def test_the_real_stack_scenario_a_proposal_typed_by_hand_is_stored_with_no_stam
             for row in gateway._mmr.broker_orders] == [(901, 'PreSubmitted', 0.0, True, 10.0)]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: through the real ProposalStore, MMR.propose and SdkGateway - a proposal typed '
-                          'into the sleeve\'s group with the SDK\'s own defaults (source "manual", no rebalance '
-                          'metadata), its order resting at the broker - `propose` exits 0 and stores BUY 25 AAPL '
-                          'beside the working BUY 10: 35 asked for, where the target is 25')
+# BUG-09 on the real stack, an order typed by hand: a strict xfail until fix unit U14 (76f3f876) - 35 AAPL asked for.
 def test_on_the_real_stack_a_resting_order_typed_by_hand_is_not_bought_on_top_of(tmp_path, tmp_duckdb_path):
     gateway, store = _typed_by_hand_on_the_real_stack(tmp_duckdb_path)
     path = write_targets(tmp_path, make_doc(weights={'AAPL': 0.5}))          # 25 AAPL of $10,000
