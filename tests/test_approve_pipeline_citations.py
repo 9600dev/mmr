@@ -87,12 +87,21 @@ def test_the_citations_the_package_was_written_with_are_among_those_found():
     """The parametrized test above would pass with nothing to resolve. What
     the package cited when this file was written is still found (more may
     have been added since): approve, reject, propose and the review block in
-    the SDK; the CLI's reject handler and its parser; the server's handler of
-    an approved order; the two automated callers of approve."""
+    the SDK; the CLI's reject handler; the server's handler of an approved
+    order; the two automated callers of approve."""
+    # mmr_cli.py::build_parser was among them and is no longer expected. Its one
+    # citation stood in the reason of the strict xfail on
+    # test_approve_state_machine.py's
+    # test_every_approve_flag_a_remedy_names_is_one_the_cli_accepts ("the CLI
+    # defines no such flag"), and fix unit U05 (commit 7552ca30, BUG-36 C: the
+    # remedies name only commands that exist) removed that marker with the
+    # defect. No reason, docstring or comment of the package points at the
+    # parser now, so there is no true citation of it to expect. (Where the
+    # package CALLS build_parser, a rename fails by itself.)
     assert {(file_named, name) for _cited_in, file_named, name in _citations()} >= {
         ('sdk.py', 'MMR.approve'), ('sdk.py', 'MMR.reject'), ('sdk.py', 'MMR.propose'),
         ('sdk.py', 'MMR.proposal_detail'),
-        ('mmr_cli.py', '_handle_reject'), ('mmr_cli.py', 'build_parser'),
+        ('mmr_cli.py', '_handle_reject'),
         ('trader_service_api.py', 'TraderServiceApi.place_expressive_order'),
         ('auto_executor.py', 'AutoExecutor._submit_intent'), ('web/app.py', 'approve'),
     }

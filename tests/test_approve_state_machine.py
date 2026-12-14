@@ -877,7 +877,8 @@ def test_a_lost_final_transition_is_not_reported_as_a_recorded_success(tmp_duckd
 
 @pytest.mark.xfail(strict=True, reason=(
     'decision needed: N5 (BUG-36, the undecided part): `mmr reject --all` lists PENDING rows and then rejects '
-    'each id; a row an approver claimed in between is APPROVED by then and is retired to FAILED. Making the '
+    'each id; a row an approver claimed in between is APPROVED by then and is retired to FAILED '
+    '(mmr_cli.py::_handle_reject). Making the '
     'command pending-only (BUG-36 B) was tried on 2026-12-11 and taken back: with the approval requirement on, '
     'the retired claim is what stops an OPENING the reject reaches before the trader does, and leaving the '
     'claim alone sent it (tests/test_approve_exit_orders.py, the two `reject --all` sections)'))
