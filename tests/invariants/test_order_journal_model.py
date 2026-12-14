@@ -1509,6 +1509,68 @@ def test_a_send_refused_by_a_closed_socket_is_neither_reserved_nor_counted_and_i
         assert not any(retry.is_success() for retry in retries), 'the same intent was granted again'
 
 
+# -- the operator retires a send while the journal cannot be written, stated by itself ---
+# Owner decision 17b (2026-12-13): "`reservations settle --attest` accepted in
+# memory while the journal is down". The machine above retires sends with the
+# journal well. Here, for ALL exits whose send never arrived and both ways a
+# journal fails to take a record: the act is accepted, and a reservation
+# missing from the books has its audit row in the journal or a pending record
+# in the process that took the act - never neither, and never two rows. A
+# process that starts before the row is written has the reservation back.
+
+@settings(max_examples=30, deadline=None, derandomize=True, database=None, suppress_health_check=_EVERY_CHECK_OFF)
+@given(kind=st.sampled_from(['exit-long', 'exit-short']), path=_PATHS, quantity=st.integers(1, 3000),
+       outage=st.sampled_from(['the journal cannot be reached', 'the record cannot be written']),
+       evaluations=st.integers(0, 3), restarts_before_the_journal_answers=st.booleans())
+def test_a_reservation_the_operator_retires_while_the_journal_cannot_be_written_is_never_missing_without_a_record(
+        kind, path, quantity, outage, evaluations, restarts_before_the_journal_answers):
+    request = _Request(kind, path, quantity, 'orb_one')
+    side = (request.contract, request.action)
+    why = 'the broker confirms it never received this order'
+    with _traders() as (station, broker, run, restart):
+        broker.wire = 'never reached the wire'
+        run(station.ask('never-arrived', request))
+        broker.wire = 'acknowledged'
+        send, = broker.sends
+        key = ('never-arrived', CLIENT_ID, send.order_id)
+        assert run(station.reserved(*side)) == quantity
+
+        def records():
+            return [(row['actor'], row['reason']) for row in station.journal.settlements(station.account)
+                    if (row['intent_id'], row['client_id'], row['order_id']) == key]
+
+        def pending():
+            return key in station.trader.__dict__.get('_pending_operator_settlements', {})
+
+        def on_the_books():
+            return [(row['intent_id'], row['order_id']) for row in run(station.trader.list_order_reservations())]
+
+        with contextlib.ExitStack() as the_outage:
+            if outage == 'the journal cannot be reached':
+                the_outage.enter_context(station.storage(outage))
+            else:
+                station.journal.record_settlement = MagicMock(
+                    side_effect=sqlite3.OperationalError('database is locked'))
+                the_outage.callback(delattr, station.journal, 'record_settlement')
+            answer = run(station.trader.settle_order_reservation(*key, why))
+            assert answer['settled'] is True and answer['durable'] is False, answer
+            for _ in range(evaluations):
+                assert run(station.reserved(*side)) == 0, 'the act did not hold in the process that took it'
+                assert on_the_books() == []
+            assert pending() and records() == [], 'missing from the books: a pending record, and no row yet'
+            if restarts_before_the_journal_answers:
+                station = restart()
+        if restarts_before_the_journal_answers:
+            assert not pending() and records() == [], 'nothing remembers the act'
+            assert run(station.reserved(*side)) == quantity, 'so the shares are reserved again'
+            assert on_the_books() == [('never-arrived', send.order_id)]
+        else:
+            for _ in range(2):
+                assert run(station.reserved(*side)) == 0
+                assert not pending() and records() == [('operator', why)], 'exactly one row, the operator\'s'
+            assert on_the_books() == []
+
+
 # ===========================================================================
 # PART III - three properties the code does not satisfy today
 # ===========================================================================
