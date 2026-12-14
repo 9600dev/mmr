@@ -424,6 +424,26 @@ TARGETS = [
     # over-values, are held by tests/test_direct_opening_valuation.py, which
     # fails for each of the thirteen.
     "trader.trading.gate_valuation.direct_opening_valuation",
+    # D67 (BUG-155, owner decision 72): the position an OPENING order is
+    # valued against - unknown (None) exactly when a position row of the
+    # instrument states no size, and otherwise the sizes added as the exit
+    # classifier adds them. KNOW WHAT THIS ENTRY COVERS. Sixteen wrong bodies
+    # were seeded one at a time and searched at this budget (20 s a
+    # condition). Fourteen are reported NOT-CLEAN, each with its
+    # counterexample: the size-less row skipped (the defect), NaN for a
+    # missing size, a zero row taken for a missing one, unknown only when
+    # every row or only when the last row is missing, unknown for no rows at
+    # all, a sum that starts from one, subtracts, drops the last row, keeps
+    # only the last row, adds sizes without their sign, counts a zero row as
+    # one share or reads NaN as flat, and math.fsum (which RAISES on an
+    # infinity beside its opposite: the function is deal.safe). Two are
+    # reported clean: the builtin sum() and the rows added from the last to
+    # the first. Both are the right sum in another ORDER of rounding - they
+    # differ from the classifier's figure in the last place, for sizes like
+    # 1e16, 1.0, -1e16 - and the search does not construct such a list in the
+    # budget. Those two are held by tests/test_opening_position.py, which
+    # fails for each of the sixteen.
+    "trader.trading.gate_valuation.opening_position",
 ]
 
 

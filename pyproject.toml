@@ -962,4 +962,18 @@ pytest_add_cli_args_test_selection = [
     # the BUG-54 exits file above is left out: it drives each exit with the
     # report and with the report switched off and compares the two runs.
     "tests/test_executor_stop_coverage_report.py",
+    # D67 (BUG-155, owner decision 72, 2026-12-14): gate_valuation.
+    # opening_position - the position an OPENING order is valued against
+    # (unknown when a row of the instrument states no size, the exit
+    # classifier's own figure otherwise) - with the two clauses of its
+    # contract and the two helpers the clauses are written with. The table,
+    # the function against Trader._signed_position on the same rows, every
+    # clause against the wrong answer it names, and the number the gate is
+    # handed. NOT tests/test_opening_position_order_paths.py nor
+    # tests/test_opening_position_executor.py: their subject is the call site
+    # in trading_runtime.py and what reaches the broker, outside only_mutate,
+    # and their several hundred placements (a minute and a half together)
+    # would be re-run for every mutant of every kernel function an order
+    # touches.
+    "tests/test_opening_position.py",
 ]
