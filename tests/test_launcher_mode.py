@@ -1370,6 +1370,115 @@ class TestTheSetupWizardKeepsAValueWhole:
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
+# The setup wizard on a file that has no line for one of its keys
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# BUG-202. The wizard changes a setting by rewriting the line of its key. With no such line it
+# rewrote nothing - and still ended with "Setup complete" and the typed value. Measured in this
+# sandbox before the repair: the shipped template without its trading_mode line, `paper` typed ->
+# status 0, "Setup complete", "Trading mode: paper", the file unchanged and still without a mode
+# line (which a service started by hand reads as LIVE until decision 14b is built); the template
+# without its paper-port line, 14004 typed -> the summary reads "paper:14004".
+#
+# WHAT IS STATED
+#   1. Before its first prompt the wizard looks, for each of its eight keys, for the line it
+#      would rewrite: a line that BEGINS with `<key>:`.
+#   2. With no `trading_mode:` line it stops there, status 1: nothing asked, nothing written, the
+#      key named and the line to add shown. No "Setup complete".
+#   3. Another key with no line is named before the first prompt; at its prompt a typed value is
+#      not taken (asked again; Enter goes on); the summary says the file does not state it.
+#   4. It never adds a line. On a file that states every key - the shipped template - nothing of
+#      this is said.
+
+NOT_TAKEN = 'that answer was not taken'             # at the prompt of a key the file has no line for
+NOT_STATED = 'is not stated in the file'            # in the summary, after the key's name
+
+
+def without_the_line_of(text: str, key: str, instead: str = '') -> str:
+    """``text`` with its one `<key>:` line taken out - or replaced by ``instead``: what a hand
+    leaves in its place."""
+    lines = text.split('\n')
+    [at] = [number for number, line in enumerate(lines) if line.startswith(key + ':')]
+    lines[at:at + 1] = instead.split('\n') if instead else []
+    return '\n'.join(lines)
+
+
+# Three ways a file comes to have no mode line. In the last two the key's NAME is still in the
+# file - in a comment, nested under another key, at the start of a longer key: a wizard that
+# looks for the key anywhere in a line is satisfied, asks, and reports a mode it cannot write.
+NO_MODE_LINE = {
+    'the line taken out': '',
+    'the line commented out': '# trading_mode: paper     <- commented out on the 3rd',
+    'the key nested, and one that only begins like it': 'notes:\n  trading_mode: paper\ntrading_mode_was: paper',
+}
+
+
+class TestTheSetupWizardOnAFileThatDoesNotStateAKey:
+    @pytest.mark.parametrize('where, typed', [
+        ('the line taken out', 'paper'), ('the line taken out', ''), ('the line commented out', 'paper'),
+        ('the key nested, and one that only begins like it', 'live'),
+    ])
+    def test_with_no_trading_mode_line_it_stops_before_it_asks_anything(self, box, where, typed):
+        text = without_the_line_of(shipped_template(), 'trading_mode', NO_MODE_LINE[where])
+        assert where_the_mode_is_stated(text) == []
+        box.trader_yaml.write_text(text)
+        run = ended(box, '--setup', stdin=typed + '\n' + '\n' * 12)
+        assert run.returncode == 1 and 'Setup complete' not in run.output, run.output
+        assert 'has no trading_mode line' in run.output, run.output
+        assert 'trading_mode: paper' in [line.strip() for line in run.output.splitlines()], run.output   # the line to add
+        # nothing was asked: neither the mode prompt's introduction nor the next section's was reached
+        assert 'Trading mode determines' not in run.output and 'IB Gateway connection settings' not in run.output
+        assert run.calls == []
+        assert box.trader_yaml.read_text() == text
+        assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
+
+    def test_a_value_typed_for_a_key_the_file_has_no_line_for_is_not_taken_and_not_reported(self, box):
+        """The shipped template with its paper-port line commented out, and all eight prompts
+        answered: the port typed is turned away (the wizard says the file has no line for the
+        key) and the Enter that follows goes on. Every other answer is on its own line, the
+        file still has no paper-port line - none was added - and the summary says the paper
+        port is not stated instead of printing 14004 as if it had been saved."""
+        text = without_the_line_of(shipped_template(), 'ib_paper_port', '# ib_paper_port: 7497    <- taken out on the 3rd')
+        box.trader_yaml.write_text(text)
+        stdin = ''.join(typed + '\n' + ('\n' if line.startswith('ib_paper_port:') else '') for line, typed, _ in EVERY_ANSWER)
+        run = ended(box, '--setup', stdin=stdin)
+        assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+        before_the_first_prompt = run.output.split('Trading mode determines', 1)[0]
+        summary = run.output.split('Setup complete', 1)[1]
+        assert 'has no ib_paper_port line' in before_the_first_prompt, run.output
+        assert run.output.count(NOT_TAKEN) == 1, run.output
+        assert '14004' not in summary and f'ib_paper_port {NOT_STATED}' in summary, run.output
+        assert summary.count(NOT_STATED) == 1
+        answered = {line: afterwards for line, _, afterwards in EVERY_ANSWER if not line.startswith('ib_paper_port:')}
+        assert box.trader_yaml.read_text().split('\n') == [answered.get(line, line) for line in text.split('\n')]
+        assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
+
+    def test_an_api_key_typed_on_a_file_with_no_line_for_it_is_not_reported_as_configured(self, box):
+        """The small file has no host, API-key or database-path line. Enter at such a key
+        goes on, as it did (every test of TestTheSetupWizard); a key typed there is not
+        taken, the summary names the three keys, and the file is byte for byte what it was."""
+        box.write_yaml('trading_mode: paper')
+        was = box.trader_yaml.read_text()
+        run = ended(box, '--setup', stdin='\n' * 6 + 'pk_scratch_1234\n' + '\n' * 12)
+        assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+        summary = run.output.split('Setup complete', 1)[1]
+        assert 'configured' not in summary and 'pk_scratch_1234' not in summary, run.output
+        assert run.output.count(NOT_TAKEN) == 1
+        for key in ('ib_server_address', 'massive_api_key', 'duckdb_path'):
+            assert f'{key} {NOT_STATED}' in summary, run.output
+        assert summary.count(NOT_STATED) == 3
+        assert box.trader_yaml.read_text() == was
+
+    def test_on_the_shipped_template_every_key_is_stated_and_nothing_of_this_is_said(self, box):
+        """(A control: nothing is refused or reported on a file that states every key.)"""
+        box.write_template()
+        was = box.trader_yaml.read_text()
+        run = ended(box, '--setup', stdin='\n' * 13)
+        assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+        assert 'has no' not in run.output and NOT_TAKEN not in run.output and NOT_STATED not in run.output, run.output
+        assert box.trader_yaml.read_text() == was
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
 # The sandbox itself: what keeps "reaches nothing real" true
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 

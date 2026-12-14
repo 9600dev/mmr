@@ -599,6 +599,13 @@ wizard_cannot_hold() {
 # first and last four characters), or the default. Leaves in WIZARD_VALUE what
 # the summary shows for the key (the API key: without its quotes).
 #
+# A key the file has NO line for cannot be written - the wizard rewrites the
+# line of a key and never adds one. An answer typed there is not taken: the
+# wizard says so and asks again, and Enter goes on. WIZARD_VALUE then says that
+# the file does not state the key (for the API key it is empty: not set), in
+# place of a value that was never saved. (The answer used to be dropped and
+# reported under "Setup complete" as if it had been written.)
+#
 # The rule: after the prompt the line of the key holds exactly what was typed,
 # or - on Enter at a key that has a value - is byte for byte what it was;
 # otherwise the question is asked again. Enter at a key whose line holds no
@@ -638,13 +645,22 @@ wizard_ask() {
                     fi
                     ;;
             esac
-            if [ -z "$current" ] && [ -n "$default" ] && [ "$count" -gt 0 ]; then
+            if [ "$count" -eq 0 ]; then
+                WIZARD_VALUE="(not stated in the file)"
+                if [ "$kind" = apikey ]; then
+                    WIZARD_VALUE=""
+                fi
+            elif [ -z "$current" ] && [ -n "$default" ]; then
                 wizard_write "$key" "$default"
                 WIZARD_VALUE="$default"
             else
-                WIZARD_VALUE="${current:-$default}"
+                WIZARD_VALUE="$current"
             fi
             return 0
+        fi
+        if [ "$count" -eq 0 ]; then
+            warn "$TRADER_CONFIG has no $key line, and the wizard never adds one: that answer was not taken and nothing was written. Press Enter to go on, and add a line for $key to the file to set it."
+            continue
         fi
         reason=$(wizard_cannot_hold "$kind" "$answer")
         if [ -n "$reason" ]; then
@@ -675,6 +691,42 @@ run_setup() {
     hdr "MMR Setup Wizard"
     kv "Config file:" "$TRADER_CONFIG"
     echo ""
+
+    # ── The lines the wizard would rewrite ──
+    # Before its first prompt the wizard looks, for each of its eight keys, for
+    # the line it would rewrite: a line that begins with `<key>:`. It never adds
+    # one, so an answer for a key the file does not state cannot be written.
+    # With no trading_mode line it stops here - nothing asked, nothing written,
+    # status 1: it used to report the typed mode under "Setup complete" and leave
+    # a file with no mode in it. Any other key with no line is named now, takes
+    # no answer at its prompt (see wizard_ask) and is named again in the summary.
+    local key
+    WIZARD_ABSENT=""
+    for key in trading_mode ib_server_address ib_paper_account ib_live_account \
+               ib_paper_port ib_live_port massive_api_key duckdb_path; do
+        if [ "$(wizard_lines_of "$key")" -eq 0 ]; then
+            WIZARD_ABSENT="$WIZARD_ABSENT $key"
+        fi
+    done
+    case " $WIZARD_ABSENT " in
+        *" trading_mode "*)
+            fail "$TRADER_CONFIG has no trading_mode line. The wizard rewrites the line of a key and never adds one, so it could not write the mode: nothing was asked and nothing was written."
+            {
+                echo "    Add this line to the file (or the same with live), at the start of a line of its own,"
+                echo "    and run the wizard again:"
+                echo ""
+                echo "        trading_mode: paper"
+                echo ""
+            } >&2
+            exit 1
+            ;;
+    esac
+    for key in $WIZARD_ABSENT; do
+        warn "$TRADER_CONFIG has no $key line. The wizard never adds a line: it takes no answer for $key, and the built-in default applies until the file states it."
+    done
+    if [ -n "$WIZARD_ABSENT" ]; then
+        echo ""
+    fi
 
     # ── Trading Mode ──
     local current_mode
@@ -787,6 +839,9 @@ run_setup() {
         kv "Massive API key:" "not set (US scanning/data disabled)"
     fi
     kv "DuckDB:"          "$db_path"
+    for key in $WIZARD_ABSENT; do
+        warn "$key is not stated in the file: nothing was written for it, and the built-in default applies."
+    done
     echo ""
     info "Run again anytime with: ./start_mmr.sh --setup"
     echo ""
