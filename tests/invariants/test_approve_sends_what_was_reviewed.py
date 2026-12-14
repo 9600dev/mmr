@@ -1373,6 +1373,8 @@ def test_each_named_kind_of_proposal_is_resumed_as_the_order_that_was_reviewed(
 # stopped by the first explicit example; what each key does on its own is
 # stated here, one case per key and per fate of the first attempt, so that
 # each is known to fail today and a repair of one is seen as that one passing.
+# (One has been repaired since, for the proposal these cases write, and is
+# seen passing: the quantity to submit - remediation unit U05, further down.)
 
 _AN_AMBIGUOUS_FIRST_ATTEMPT = ['the reply is lost after the trader placed', 'the request never arrives']
 
@@ -1440,7 +1442,7 @@ def test_a_key_approval_does_not_read_changes_nothing_about_a_retry(store_path, 
     assert sent(rpc)[1]['contract'].conId == instrument.con_id
 
 
-@pytest.mark.xfail(strict=True, reason=(
+_A_RETRY_IS_REBUILT_FROM_THE_METADATA = pytest.mark.xfail(strict=True, reason=(
     'NEW-WP-09-1: a RETRY of an approval is rebuilt from the metadata blob, which any writer may change '
     'while the row is APPROVED - and the payload approve persists for the retry (submission_quantity, '
     'con_id) is kept in that same blob. A merged client_intent_id makes the retry a NEW intent: a SECOND '
@@ -1448,8 +1450,24 @@ def test_a_key_approval_does_not_read_changes_nothing_about_a_retry(store_path, 
     'submission_quantity or con_id makes it another payload: refused by a trader that placed the first '
     'request and filed FAILED / never sent beside that order, or placed as an order that was never '
     'reviewed (sdk.py::MMR.approve)'))
+
+# Binding since remediation unit U05 (BUG-06): the two cases of 'a quantity
+# to submit'. The marker above stood on all eight cases. Since that unit
+# approval takes the size of a proposal that states a QUANTITY from that
+# reviewed quantity, on the first attempt and on a resume alike, so the key
+# merged into the claimed row is not read and the retry is the first request
+# again. The marker stays, strict and with its reason unchanged, on the six
+# cases of the other three keys. (What U05 did not change: the resume of a
+# proposal sized by an AMOUNT still sends what the key holds - its recorded
+# residual, tests/test_approve_reviewed_size.py. The cases here state a
+# quantity, so they say nothing about that.)
+_HOLDS_SINCE_UNIT_U05 = ('a quantity to submit',)
+
+
 @pytest.mark.parametrize('lost', _AN_AMBIGUOUS_FIRST_ATTEMPT)
-@pytest.mark.parametrize('what', list(_KEYS_APPROVAL_READS))
+@pytest.mark.parametrize('what', [
+    what if what in _HOLDS_SINCE_UNIT_U05 else pytest.param(what, marks=_A_RETRY_IS_REBUILT_FROM_THE_METADATA)
+    for what in _KEYS_APPROVAL_READS])
 def test_no_single_key_merged_while_the_row_is_approved_changes_the_retry(store_path, what, lost):
     """For EACH key approval reads from the metadata and BOTH ways a first
     attempt can be ambiguous: merged while the row is APPROVED, it leaves the
@@ -1465,8 +1483,10 @@ def test_no_single_key_merged_while_the_row_is_approved_changes_the_retry(store_
       strategy              "intent ID reused with a different account or
                             payload" -> FAILED, flagged never sent, beside the
                             first order / the order carries the other owner
-      submission_quantity   the same refusal, FAILED / never sent beside the
-                            order / BUY 99 is placed
+      submission_quantity   nothing any more: the retry is BUY 40 again. Until
+                            remediation unit U05 (BUG-06) it was the same
+                            refusal, FAILED / never sent beside the order /
+                            BUY 99 placed
       con_id                the same refusal beside the AMD order / BUY 40 NVDA
                             is placed for a proposal reviewed as AMD
     """
