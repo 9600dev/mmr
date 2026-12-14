@@ -6412,11 +6412,8 @@ class Trader():
                     [o for p in executed for o in p.order_ids], since=since)
                 for p in executed:
                     # `since` is the OLDEST proposal's bound; each proposal has
-                    # its own, and its events end at the next submission under
-                    # the same order number: the rule the SDK reads its
-                    # outcome through, with the intent id approve sent under.
-                    intent_id = str((p.metadata or {}).get('client_intent_id') or f'proposal:{p.id}')
-                    mine = events_for_proposal(events, p.order_ids, p.created_at, intent_id)
+                    # its own, the same one the SDK reads its outcome through.
+                    mine = events_for_proposal(events, p.order_ids, p.created_at)
                     qty = p.quantity if (p.quantity is not None and p.quantity == p.quantity) else None
                     known_outcomes[p.id] = fill_outcome(
                         mine, p.order_ids, qty, action=p.action)['outcome']

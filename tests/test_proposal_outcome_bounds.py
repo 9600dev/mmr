@@ -16,14 +16,13 @@ None of the three was reached by a test whose events were not stamped "now":
 `since=None` in either caller, the floor removed, and the SQL clause never
 applied each passed everything.
 
-Two defects sat beside the guard (BUG-45). There was no UPPER bound, so an old
-proposal read a newer order's fill: the owner's decision 50 (N14) is that the
-next submission under the same order number ends a proposal's order events
-(tests/test_proposal_event_span.py is the rule), and its tests here are plain
-ones. And reconcile had no per-proposal floor, so one old EXECUTED proposal in
-the batch let a recent one be settled from a 90-day-old order: repaired, both
-readers now select through ``proposal_outcome.events_for_proposal``
-(tests/test_proposal_event_selection.py), and its test here is a plain one.
+Two defects sat beside the guard (BUG-45). There is no UPPER bound, so an old
+proposal reads a newer order's fill: still pinned as a strict xfail, for the
+owner's decision N14. And reconcile had no per-proposal floor, so one old
+EXECUTED proposal in the batch let a recent one be settled from a 90-day-old
+order: repaired, both readers now select through
+``proposal_outcome.events_for_proposal`` (tests/test_proposal_event_selection.py),
+and its test here is a plain one.
 
 Instants are fixed. `reconcile` reads the clock to decide which EXECUTED
 proposals are recent enough to check; it is pinned for those tests.
@@ -269,9 +268,14 @@ def test_reconcile_judges_filled_against_the_shares_the_proposal_asked_for(book,
 
 
 # ---------------------------------------------------------------------------
-# BUG-45: the bounds that were missing
+# BUG-45: the bounds that are missing
 # ---------------------------------------------------------------------------
 
+@pytest.mark.xfail(strict=True, reason='decision needed: N14 (what ends a proposal\'s order events when IB '
+                                       're-issues its order number; the undecided part of BUG-45) - a '
+                                       'proposal\'s order events have no upper bound, so a proposal whose '
+                                       'order was cancelled unfilled reports the fill of a later order '
+                                       'that re-uses the id')
 @pytest.mark.parametrize('through', ['detail', 'listing'])
 def test_a_proposal_does_not_report_the_fill_of_a_newer_order_that_got_its_id(book, through):
     old = book.executed(OLD)
@@ -300,10 +304,9 @@ def test_reconcile_does_not_settle_a_recent_proposal_from_an_older_proposal_s_or
 
 
 def test_what_the_older_proposal_of_two_that_share_an_id_reports_today(book):
-    """Was pinned beside the xfails so that the fix is a visible change: the
-    older proposal kept its own fill (the target quantity is met), but the
-    state of its order was the newer order's cancellation. Its events now end
-    at the newer order's submission (decision 50), so the state is its own."""
+    """Pinned beside the xfails so the fix is a visible change: the older
+    proposal keeps its own fill (the target quantity is met), but the state of
+    its order is the newer order's cancellation."""
     old = book.executed(OLD)
     book.filled(OLD + dt.timedelta(seconds=1), 5.0, 8.0)
     book.executed(NOW)
@@ -311,7 +314,7 @@ def test_what_the_older_proposal_of_two_that_share_an_id_reports_today(book):
 
     fill = book.detail(old)
     assert (fill['outcome'], fill['filled_quantity'], fill['avg_fill_price']) == ('filled', 5.0, 8.0)
-    assert fill['orders'][REUSED]['state'] == 'filled'
+    assert fill['orders'][REUSED]['state'] == 'cancelled'
 
 
 # ---------------------------------------------------------------------------

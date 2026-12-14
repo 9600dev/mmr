@@ -2394,12 +2394,9 @@ class MMR:
             return {}
         out = {}
         for p in executed:
-            # The per-proposal bounds (its own creation less a day; the next
-            # submission under the same order number), by the one rule
-            # reconcile reads the same journal through. The intent id is the
-            # one approve sent its orders under.
-            intent_id = str((p.metadata or {}).get('client_intent_id') or f'proposal:{p.id}')
-            mine = events_for_proposal(events, p.order_ids, p.created_at, intent_id)
+            # The per-proposal bound (its own creation less a day), by the one
+            # rule reconcile reads the same journal through.
+            mine = events_for_proposal(events, p.order_ids, p.created_at)
             qty = p.quantity if (p.quantity is not None and p.quantity == p.quantity) else None
             # The proposal's action names the entry side: bracket / stop legs
             # trade the other side and are not fills of the proposal.

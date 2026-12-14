@@ -25,13 +25,6 @@ which events a proposal gets, and neither reader can drift from the other
 without this failing. The recorder stands where ``fill_outcome`` is called:
 both readers import it at call time.
 
-Since decision 50 (N14) a proposal's events also END, at the next submission
-under the same order number (tests/test_proposal_event_span.py is that rule).
-The generated journals re-use four order numbers and submit under them again
-and again, with and without a submission identity, so the rule written out
-here has that end too, and both readers must pass the proposal's intent id to
-agree with it.
-
 Not in the mutation oracle (pyproject.toml): it opens a database per step and
 would be run for every mutant of ``fill_outcome``.
 """
@@ -91,13 +84,10 @@ class _Stores:
                                   [created, updated or created, proposal_id])
         return proposal_id
 
-    def record(self, kind, when, order_id, quantity=5.0, price=10.0, identity=None):
-        metadata = {'cumulative_filled': quantity, 'remaining': 0.0}
-        if identity is not None:
-            metadata['submission_identity'] = identity
+    def record(self, kind, when, order_id, quantity=5.0, price=10.0):
         self.events.append(TradingEvent(event_type=kind, timestamp=when, strategy_name='manual',
                                         order_id=order_id, symbol='F', action='BUY', quantity=quantity,
-                                        price=price, metadata=metadata))
+                                        price=price, metadata={'cumulative_filled': quantity, 'remaining': 0.0}))
 
     def journal(self):
         """Every order's lifecycle events, with no bound at all."""
@@ -138,32 +128,7 @@ _OFFSET = st.one_of(
 _PROPOSAL = st.tuples(st.integers(min_value=0, max_value=200),                       # created, days before NOW
                       st.sampled_from([0, 1, 30, 24 * 9]),                           # last changed, hours later
                       st.lists(_ORDER, min_size=1, max_size=2, unique=True))
-# ... and, for a submission row, whose it says it is: nobody's (a row older
-# than the identities), or the n-th proposal's - which may not hold that order.
-_EVENT = st.tuples(st.sampled_from(_KINDS), _ORDER, st.integers(min_value=0, max_value=3), _OFFSET,
-                   st.one_of(st.none(), st.integers(min_value=0, max_value=3)))
-
-
-def _written_out(journal, order_ids, created, proposal_id):
-    """The rule over the WHOLE journal, without the function: for each of its
-    orders, the rows from a day before it was created, in the journal's
-    sequence, from its own submission row (else from the first) up to the next
-    submission row that is not its own."""
-    kept = []
-    for order_id in order_ids:
-        rows = sorted((event for event in journal
-                       if event.order_id == order_id and event.timestamp >= created - DAY),
-                      key=lambda event: event.id)
-        submitted = [event.event_type is EventType.ORDER_SUBMITTED for event in rows]
-        own = [is_submission and event.metadata.get('submission_identity', '').endswith(
-                   f':proposal:{proposal_id}:{order_id}')
-               for event, is_submission in zip(rows, submitted)]
-        first = own.index(True) if True in own else 0
-        for index in range(first, len(rows)):
-            if index > first and submitted[index] and not own[index]:
-                break
-            kept.append(rows[index].id)
-    return sorted(kept)
+_EVENT = st.tuples(st.sampled_from(_KINDS), _ORDER, st.integers(min_value=0, max_value=3), _OFFSET)
 
 
 @pytest.fixture(scope='module')
@@ -257,22 +222,17 @@ def test_the_sdk_and_reconcile_hand_fill_outcome_the_same_events_for_every_propo
     created = [NOW - dt.timedelta(days=days) for days, _hours, _order_ids in proposals]
     ids = [stores.executed(when, order_ids, quantity=float(index + 1), updated=when + dt.timedelta(hours=hours))
            for index, (when, (_days, hours, order_ids)) in enumerate(zip(created, proposals))]
-    for kind, order_id, anchor, offset, whose in events:
-        identity = None
-        if kind is EventType.ORDER_SUBMITTED and whose is not None:
-            identity = f'submission:DUM000001:7:proposal:{ids[whose % len(ids)]}:{order_id}'
-        stores.record(kind, created[anchor % len(created)] + dt.timedelta(seconds=offset), order_id,
-                      identity=identity)
+    for kind, order_id, anchor, offset in events:
+        stores.record(kind, created[anchor % len(created)] + dt.timedelta(seconds=offset), order_id)
 
-    # The rule, written out over the WHOLE journal: its orders, from a day before it was created,
-    # to the next submission under the same number.
+    # The rule, written out over the WHOLE journal: its orders, from a day before it was created.
     journal = stores.journal()
     assert len(journal) == len(events)
-    expected = {float(index + 1): _written_out(journal, order_ids, when, ids[index])
+    expected = {float(index + 1): sorted(event.id for event in journal
+                                         if event.order_id in order_ids and event.timestamp >= when - DAY)
                 for index, (when, (_days, _hours, order_ids)) in enumerate(zip(created, proposals))}
     for index, (when, (_days, _hours, order_ids)) in enumerate(zip(created, proposals)):
-        assert sorted(event.id for event in events_for_proposal(
-            journal, order_ids, when, f'proposal:{ids[index]}')) == expected[index + 1.0]
+        assert sorted(event.id for event in events_for_proposal(journal, order_ids, when)) == expected[index + 1.0]
 
     # reconcile: every EXECUTED proposal of the store, in one batch
     assert _handed_over(monkeypatch, stores.reconcile) == expected
