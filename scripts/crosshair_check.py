@@ -450,6 +450,13 @@ TARGETS = [
     # that anything ELSE goes to its listing exchange (not SMART for all) is
     # held by tests/test_route_agreement.py, cell by cell.
     "trader.common.ib_compat.blank_exchange_route",
+    # D84 (decision 26): a filter rule that cannot read the field it judges.
+    # The contract states the rule from both sides (no rule of any kind ->
+    # readable; a described contract -> readable; a configured kind whose
+    # field is blank -> a reason). Its venue clause shares one helper with
+    # the body, so "a router read as a listing venue" is held by
+    # tests/test_filter_unreadable_identity.py, whose table is written out.
+    "trader.trading.trading_filter.unreadable_identity",
 ]
 
 
