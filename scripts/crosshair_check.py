@@ -467,6 +467,10 @@ TARGETS = [
     # differential against the inline arithmetic it replaces, and the
     # positions-read guard beside it, are tests/invariants/test_close_order.py.
     "trader.trading.close_order.close_order",
+    # Fix unit D23 (owner decision 14a, BUG-86): which rules an OPEN is decided
+    # under, from the executor's own mode and what the trader states. Takes a
+    # mapping of text and booleans; capped like the other text-taking targets.
+    ("trader.trading.signal_decision.opening_rules", 10),
 ]
 
 
