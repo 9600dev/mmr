@@ -152,7 +152,10 @@ def test_p3_every_sell_reduces_the_live_broker_position(weights, journal, ib, pr
         assert o.quantity <= min(sleeve, broker), (o, sleeve, broker)
         assert broker - o.quantity >= 0.0                         # the account is never taken short by the sleeve
         assert o.held_before - o.quantity >= 0                    # nor is the sleeve
-    assert gw.method_names <= {'proposals_in_group', 'sleeve_holdings', 'stock_positions', 'price'}   # read-only
+    # read-only: the READS of the ports, by name - the journal (its sums, or its rows) and, since the
+    # owner's decision 44, the split history of the journaled names. No write is among them.
+    assert gw.method_names <= {'proposals_in_group', 'sleeve_holdings', 'sleeve_fills', 'splits_for',
+                               'stock_positions', 'price'}
 
 
 @settings(max_examples=100, deadline=None)
