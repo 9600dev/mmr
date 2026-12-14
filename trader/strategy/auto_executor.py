@@ -57,7 +57,10 @@ import uuid
 import queue
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple, Union
+
+import deal
+import duckdb
 
 from trader.common.logging_helper import setup_logging
 from trader.data.duckdb_store import DuckDBConnection
@@ -344,6 +347,51 @@ def check_time_exit(
     return None
 
 
+# What a rule field of an intent's payload can hold: the payload is stored as JSON.
+_RuleValue = Union[None, bool, int, float, str, list, dict]
+
+
+def _reads_as_a_time_without_a_timezone(text: str) -> bool:
+    try:
+        return dt.time.fromisoformat(text).tzinfo is None
+    except ValueError:
+        return False
+
+
+@deal.safe
+@deal.ensure(lambda _: _.result[0] is None or _.result[0] == ''
+             or _reads_as_a_time_without_a_timezone(_.result[0]),
+             message='what is kept is read back as no rule or as a time of day without a timezone')
+@deal.ensure(lambda _: _.result[0] is None or (_.result[0] == _.text and _.result[1] is None),
+             message='what is kept is the text as given, and it has no reason')
+@deal.ensure(lambda _: (_.result[1] is None) == (_.text is None or _.result[0] is not None),
+             message='a reason is given exactly when a rule was given and is not kept')
+def kept_close_by_time(text: _RuleValue) -> Tuple[Optional[str], Optional[str]]:
+    """The ``close_by_time`` to record with a holding, and why it is none when
+    the intent carried one that cannot be kept.
+
+    The holding's readers (``open_position``, ``ownership_snapshot``) parse
+    the stored text with ``dt.time.fromisoformat`` and ``check_time_exit``
+    compares it with a bar's time of day, which has no timezone. A text that
+    is no time made the read raise, for every holding; a time that carries a
+    timezone made every comparison raise. Empty text is read as no rule and
+    is kept as it is.
+    """
+    if text is None:
+        return None, None
+    if not isinstance(text, str):
+        return None, 'is not a time of day'
+    if text == '':
+        return '', None
+    try:
+        parsed = dt.time.fromisoformat(text)
+    except ValueError:
+        return None, 'is not a time of day'
+    if parsed.tzinfo is not None:
+        return None, 'carries a timezone'
+    return text, None
+
+
 def check_manifest(
     work: SignalWork,
     directive: Directive,
@@ -449,6 +497,9 @@ class AutoExecState:
 
     def __init__(self, duckdb_path: str):
         self.db = DuckDBConnection(duckdb_path)
+        # OPEN intents whose exit rule could not be kept and has been said so:
+        # apply_fill runs again for every later fill of the same order.
+        self._unkept_rule_reported: set[str] = set()
         self._ensure_tables()
 
     def _ensure_tables(self):
@@ -798,12 +849,64 @@ class AutoExecState:
             return positions, checkpoints
         return self.db.execute_atomic(_read)
 
+    def _bigint_or_none(self, value: Any) -> Tuple[Optional[int], Optional[str]]:
+        """The ``max_hold_bars`` to record with a holding, and why it is none
+        when the intent carried one the BIGINT column cannot take.
+
+        The store's own conversion decides, so that what is kept is exactly
+        what binding the value into the column stored before: 2.5 is 2, '5.7'
+        is 6, True is 1. It is asked in a statement of its own, never inside
+        the transaction that applies the fill - an error there aborts the
+        transaction, and the fill with it.
+
+        Only the store refusing THE VALUE means none. An error of the store
+        itself (a lock that is not released, an I/O error) propagates and the
+        fill is applied on a later pass: read as "cannot be kept", it would
+        record a value that stores ('5', 2.5) as none for good.
+        """
+        if value is None:
+            return None, None
+        if type(value) is int and -(2 ** 63) <= value < 2 ** 63:
+            return value, None
+        unstorable = 'is not a whole number of bars the store accepts'
+        ask = 'SELECT CAST(? AS BIGINT)'
+        try:
+            row = self.db.execute(ask, [value], fetch='one')
+        except (duckdb.ConversionException, duckdb.OutOfRangeException):
+            # The store's conversion and range errors: text that is no number,
+            # a list, a mapping, NaN, a number outside 64 bits.
+            return None, unstorable
+        except duckdb.InvalidInputException:
+            # The binder could not hand the Python value to the store at all
+            # (an integer beyond 128 bits, text that cannot be encoded, a
+            # nested list of mixed types). The exception type alone does not
+            # say that the VALUE was at fault, so the same question is asked
+            # with a value that stores: an answer means it was the value; an
+            # error means the store cannot be asked now, and propagates.
+            self.db.execute(ask, [1], fetch='one')
+            return None, unstorable
+        return (None if row is None or row[0] is None else int(row[0])), None
+
+    def _say_rule_not_kept(self, intent: dict, dropped: list) -> None:
+        """One ERROR per intent whose holding was recorded without a rule field."""
+        if not dropped or intent['intent_id'] in self._unkept_rule_reported:
+            return
+        self._unkept_rule_reported.add(intent['intent_id'])
+        logging.error(
+            'auto-executor: %s conId %s intent %s: %s; the holding is recorded WITHOUT that time exit; '
+            "its stop, the strategy's SELL and `mmr close` remain",
+            intent['strategy'], intent['conid'], intent['intent_id'],
+            ' and '.join(f'{name}={repr(value)[:200]} {why}' for name, value, why in dropped))
+
     def apply_fill(self, intent: dict, cumulative: float, *, cumulative_quote_notional=None):
         """Atomically apply only the unseen execution delta to owned inventory.
 
         The checkpoint and position update share a transaction. A crash before
         or after it can replay the same broker observation without duplicating
         attribution; requested quantity never enters this calculation.
+
+        An OPEN's fill is applied whatever exit rule its intent carries: a
+        rule field that cannot be kept is recorded as none, with one ERROR.
         """
         payload = intent['payload']
         try:
@@ -818,6 +921,17 @@ class AutoExecState:
                          or payload.get('ownership_epoch') is None):
             return 0.0  # do not consume evidence until its ownership is proven
         strategy, conid = intent['strategy'], intent['conid']
+        close_by, hold, dropped = None, None, []
+        if intent['kind'] == 'OPEN':
+            # Decided before the transaction and never inside it: a value the
+            # store refuses there aborts the transaction, and the broker then
+            # holds shares that no holding records.
+            close_by, why = kept_close_by_time(payload.get('close_by_time'))
+            if why:
+                dropped.append(('close_by_time', payload.get('close_by_time'), why))
+            hold, why = self._bigint_or_none(payload.get('max_hold_bars'))
+            if why:
+                dropped.append(('max_hold_bars', payload.get('max_hold_bars'), why))
         def _apply(conn):
             checkpoint = conn.execute(
                 'SELECT quantity FROM auto_exec_fill_progress WHERE intent_id=?',
@@ -844,7 +958,7 @@ class AutoExecState:
                         "max_hold_bars,status,updated,lots,ownership_epoch,ownership_started_at) "
                         "VALUES (?,?,?,?,?,?,?,?,'OPEN',?,1,?,?)",
                         [strategy, conid, delta, bar, now, payload.get('proposal_id'),
-                         payload.get('close_by_time'), payload.get('max_hold_bars'), now,
+                         close_by, hold, now,
                          cost_epoch, payload.get('intent_created_at')])
                 else:
                     cost_epoch = position[1]
@@ -853,7 +967,7 @@ class AutoExecState:
                         "lots=COALESCE(lots,1)+?, entry_bar_ts=?, proposal_id=?, close_by_time=?, max_hold_bars=?, updated=? "
                         "WHERE strategy=? AND conid=? AND status='OPEN'",
                         [delta, 1 if applied == 0 else 0, bar, payload.get('proposal_id'),
-                         payload.get('close_by_time'), payload.get('max_hold_bars'), now, strategy, conid])
+                         close_by, hold, now, strategy, conid])
                 cost_delta = delta
             elif position is not None and (not reducing or (
                     payload.get('ownership_epoch') is not None
@@ -879,7 +993,10 @@ class AutoExecState:
                     payload.get('ownership_epoch') is None or payload['ownership_epoch'] != position[1]):
                 return 0.0  # this receipt belongs to an older holding, not the current row
             return delta
-        return self.db.execute_atomic(_apply)
+        applied_delta = self.db.execute_atomic(_apply)
+        if applied_delta:
+            self._say_rule_not_kept(intent, dropped)
+        return applied_delta
 
 
 def _naive(ts):
