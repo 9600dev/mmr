@@ -117,6 +117,63 @@ def _is_secret_argument(name: str) -> bool:
 _CURRENT_INTENT: ContextVar[Optional[str]] = ContextVar('mmr_order_intent', default=None)
 _CURRENT_JOURNAL: ContextVar[Any] = ContextVar('mmr_order_journal', default=None)
 
+# How old a quote that was read for an order BEFORE it took the account order
+# lock may be when the order, at its turn, values an opening part from it
+# (the owner's decision 16a of 2026-12-13: "an opening's quote read before the
+# lock"). The clock is the time since that read was made, on time.monotonic().
+# It is this rule's own bound and nobody else's: how old the market-data
+# stream's last tick may be is another rule with another clock.
+PRELOCK_QUOTE_MAX_AGE_S = 60.0
+
+
+class NoQuoteHandedOn(Exception):
+    """The quote read for an order before it took the account order lock is
+    no quote: the read failed, or it is older than ``PRELOCK_QUOTE_MAX_AGE_S``.
+    It is never read again under the lock."""
+
+
+@dataclass(frozen=True)
+class _QuoteHandedOn:
+    """What the read made for one order before the account order lock gave.
+
+    ``tick`` is None when the read failed, and ``error`` is then why. A
+    failure is REMEMBERED, not raised where it happened: whether the order
+    needed the quote at all is only known under the lock.
+    """
+    conid: int
+    tick: Any
+    error: Optional[BaseException]
+    read_at: float                 # time.monotonic() when the read returned
+
+    def age(self) -> float:
+        return time.monotonic() - self.read_at
+
+    def too_old(self) -> bool:
+        return self.age() > PRELOCK_QUOTE_MAX_AGE_S
+
+
+# The quote of the order this task is placing, read before the lock. Beside
+# _CURRENT_INTENT, and like it NOT an argument of the call a durable intent is
+# fingerprinted over: no fingerprint knows it exists.
+_QUOTE_HANDED_ON: ContextVar[Optional[_QuoteHandedOn]] = ContextVar('mmr_order_quote', default=None)
+
+
+def _conid_or_none(contract: Any) -> Optional[int]:
+    """The contract's conId as a whole number, or None when it cannot be read as one."""
+    try:
+        return int(getattr(contract, 'conId', 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _handed_on_for(contract: Any) -> Optional[_QuoteHandedOn]:
+    """What was read before the lock FOR THIS INSTRUMENT, or None when nothing
+    was: a quote of another conId is not this order's quote."""
+    handed = _QUOTE_HANDED_ON.get()
+    if handed is None or handed.conid != _conid_or_none(contract):
+        return None
+    return handed
+
 # notes
 # https://groups.io/g/insync/topic/using_reqallopenorders/27261173?p=,,,20,0,0,0::recentpostdate%2Fsticky,,,20,2,0,27261173
 # talks about trades/orders being tied to clientId, which means we'll need to always have a consistent clientid
@@ -3250,6 +3307,139 @@ class Trader():
         """
         return self.split_for_order(contract, action, quantity).open_qty
 
+    async def _quote_for_order(self, contract: Contract) -> Any:
+        """The quote an order on ``contract`` is sized or valued from: the ONE
+        reader of market data on the placement path (the owner's decision 16a
+        of 2026-12-13).
+
+        * A quote was read for this instrument before the order took the
+          account order lock and is at most ``PRELOCK_QUOTE_MAX_AGE_S`` old:
+          that quote. Nothing is requested.
+        * That read failed, or its quote is older than the bound: there is no
+          quote for this order - ``NoQuoteHandedOn``. It is NOT read again
+          here: a wait for market data under the lock is what the read before
+          it exists to remove, and every caller treats the exception as it
+          treats a snapshot that failed (an opening part is not evaluable and
+          is refused; a reducing part reads no quote at all).
+        * Nothing was handed on - the opening part arose under the lock, after
+          the look that was taken before it (the position moved while the
+          order queued), or the caller came past no such look: the adapter is
+          asked HERE, as every order's quote was until 2026-12, and its wait
+          (bounded inside the adapter only) is spent under the lock.
+        """
+        handed = _handed_on_for(contract)
+        if handed is None:
+            return await self.client.get_snapshot(contract)
+        if handed.tick is None:
+            raise NoQuoteHandedOn(str(handed.error) if handed.error is not None else 'no quote was read')
+        if handed.too_old():
+            raise NoQuoteHandedOn(
+                f'the quote read for this order before it took the account order lock is '
+                f'{handed.age():.0f}s old (at most {PRELOCK_QUOTE_MAX_AGE_S:.0f}s is used) and is not '
+                'read again under the lock')
+        return handed.tick
+
+    @asynccontextmanager
+    async def _quote_read_before_the_lock(self, contract: Contract, wanted: bool):
+        """Read the quote of the order that is about to be placed, BEFORE it
+        takes the account order lock, and hand it on to the placement (see
+        ``_quote_for_order``). Entered first in the ``async with`` that takes
+        the lock, so the adapter's wait - up to 17 s when market data is dark
+        - delays this order and no other order of the account.
+
+        ``wanted`` is the caller's look at the order: False for an order no
+        part of which uses a quote, and then nothing is requested at all.
+
+        The read is made by the OUTERMOST call only. A call made while this
+        task already holds the lock is one half of a position-crossing order:
+        it inherits what was handed on and never requests. So does any call
+        made where a quote of this instrument has already been handed on.
+
+        A read that fails is remembered as "no quote" and is not raised: the
+        order may turn out, under the lock, to need none.
+        """
+        conid = _conid_or_none(contract)
+        nested = getattr(self, '_order_lock_owner', None) is asyncio.current_task()
+        if not wanted or nested or conid is None or _handed_on_for(contract) is not None:
+            yield
+            return
+        tick: Any = None
+        error: Optional[BaseException] = None
+        try:
+            tick = await self.client.get_snapshot(contract)
+        except Exception as ex:
+            error = ex
+        if tick is None and error is None:
+            error = LookupError('market data answered with no quote')
+        token = _QUOTE_HANDED_ON.set(_QuoteHandedOn(conid, tick, error, time.monotonic()))
+        try:
+            yield
+        finally:
+            _QUOTE_HANDED_ON.reset(token)
+
+    def _direct_order_uses_a_quote(
+        self, contract: Contract, action: Any, quantity: Any, allow_open: bool,
+    ) -> bool:
+        """The look a DIRECT order is given before the lock: does any part of
+        it use a quote?
+
+        * An order that states no quantity is sized from an amount (or states
+          neither and is refused under the lock): it does, whatever it turns
+          out to be - the order builder's own test, ``not quantity``.
+        * An order that states its quantity and carries no authority to open
+          can only reduce: it does not, whatever the position is (every
+          ``mmr close``).
+        * Any other order does when it has an opening part by the split the
+          server makes again under the lock.
+
+        A look that cannot be taken answers False: nothing is read before the
+        lock, and an opening part found under it reads its quote there, as
+        every order did until 2026-12.
+        """
+        if not quantity:
+            return True
+        if not allow_open:
+            return False
+        try:
+            return self.split_for_order(contract, str(action), quantity).open_qty > 0
+        except Exception as ex:
+            logging.warning('could not look at %s %s %s before the order lock (%s: %s); its quote, if it '
+                            'needs one, is read under the lock',
+                            action, quantity, getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
+            return False
+
+    def _expressive_order_uses_a_quote(
+        self, contract: Contract, action: Any, quantity: Any, execution_spec: Any,
+        force_open: bool, allow_open: bool,
+    ) -> bool:
+        """The look an EXPRESSIVE order is given before the lock: does its
+        opening part ask for a quote?
+
+        Only an order with an opening part (the split the server makes again
+        under the lock) that may be opened, and of those only the ones that
+        ask today: an order valued off the live price (a MARKET order, a SELL
+        that opens a short - ``opening_needs_live_price``) and any opening
+        while the approver tier is on. A BUY limit that opens asks for none,
+        before the lock or under it. An order that is refused under the lock
+        before any quote is read (an action that is not one, a specification
+        that is not one) asks for none either; nor does a look that cannot be
+        taken - an opening part found under the lock reads its quote there.
+        """
+        try:
+            act = str(action).strip().upper()
+            if act not in ('BUY', 'SELL') or not allow_open:
+                return False
+            if not force_open and self.split_for_order(contract, act, quantity).open_qty <= 0:
+                return False
+            from trader.trading.proposal import ExecutionSpec
+            spec = ExecutionSpec.from_dict(execution_spec)
+            if opening_needs_live_price(act, spec.order_type, spec.limit_price):
+                return True
+            threshold = usable_threshold(getattr(self, 'approver_required_above_usd', 0.0))
+            return threshold is not None and threshold > 0
+        except Exception:
+            return False
+
     async def _marketable_price(
         self, contract: Contract, action: str, *, quote: Optional[list] = None,
     ) -> Optional[float]:
@@ -3259,10 +3449,12 @@ class Trader():
         ``quote``, when a caller hands one in, receives the snapshot this
         price was read from (nothing when there was none), so that
         ``_marketable_price_and_reference`` reads a second answer off the ONE
-        request made here. The request, and its bound, stay in this function.
+        quote read here. The quote is ``_quote_for_order``'s: the one read
+        for this order before it took the account order lock, and a request
+        made here only when nothing was handed on.
         """
         try:
-            tick = await self.client.get_snapshot(contract)
+            tick = await self._quote_for_order(contract)
         except Exception as ex:
             logging.warning('risk gate: no snapshot price to value %s %s: %s',
                             action, getattr(contract, 'symbol', '?'), ex)
@@ -3344,7 +3536,9 @@ class Trader():
         act = str(action).strip().upper()
         bid = ask = last = close = None
         try:
-            tick = await self.client.get_snapshot(contract)
+            # The quote read for this order before it took the account order
+            # lock; requested here only when nothing was handed on.
+            tick = await self._quote_for_order(contract)
             # Only the side the order trades against is read; the other stays
             # None. A snapshot object that lacks the other side is still a
             # quote for this order, as it was when the walk was inline here.
@@ -3787,7 +3981,15 @@ class Trader():
         # for the whole placement.
         owner = getattr(self, '_order_lock_owner', None)
         nested = owner is not None and owner is asyncio.current_task()
-        async with self.serialized_orders():
+        # The quote an opening part will ask for is read BEFORE the lock is
+        # taken, and handed on (the owner's decision 16a of 2026-12-13): an
+        # exit queued behind this order does not wait for it. An order no
+        # part of which asks for a quote - every exit on this path - is
+        # looked at and requests nothing, as before. Not an argument of the
+        # hashed call: no fingerprint changes.
+        uses_a_quote = not nested and self._expressive_order_uses_a_quote(
+            contract, action, quantity, execution_spec, force_open, allow_open)
+        async with self._quote_read_before_the_lock(contract, uses_a_quote), self.serialized_orders():
             result = await self._run_order_intent('expressive', client_intent_id,
                                                  self._place_expressive_order, args, kwargs)
             if not nested:
@@ -7155,7 +7357,18 @@ class Trader():
                 market_order, stop_loss_percentage)
         kwargs = dict(algo_name=algo_name, debug=debug, skip_risk_gate=skip_risk_gate,
                       approver_key=approver_key, allow_open=allow_open, allow_overnight=allow_overnight)
-        async with self.serialized_orders():
+        # A direct order's quote is read BEFORE the lock is taken, and handed
+        # on (the owner's decision 16a of 2026-12-13) - and only for an order
+        # that uses one: an order sized from an amount, and an order that has
+        # an opening part at this look. An order that states its quantity and
+        # only reduces (every `mmr close`, `sell --quantity` within the
+        # holding) requests no quote at all. Until 2026-12 every direct order
+        # awaited one under the lock - up to 17 s when market data is dark -
+        # and every other order of the account, exits included, queued behind
+        # that wait (BUG-66). Not an argument of the hashed call: no
+        # fingerprint changes.
+        uses_a_quote = self._direct_order_uses_a_quote(contract, action, quantity, allow_open)
+        async with self._quote_read_before_the_lock(contract, uses_a_quote), self.serialized_orders():
             intent_id = client_intent_id
             if not intent_id and not isinstance(getattr(self, 'duckdb_path', None), str):
                 return await self._place_order_simple(
@@ -7260,39 +7473,80 @@ class Trader():
         57 of 2026-12-13). It stays in this signature because these bound
         arguments are what a direct order's durable intent is fingerprinted
         over (see ``place_order_simple``)."""
-        # The snapshot is only NEEDED to size an amount.
-        # A quantity-specified order (every `mmr close`, `sell --quantity`)
-        # does not use it for the order at all — yet a failed snapshot used to
-        # raise here, so with market data dark (10197 competing session, a
-        # delayed-only venue, no ticks) a manual exit could not be sent, while
-        # also holding the account order lock for the snapshot's whole wait.
-        # Now it is best-effort unless sizing depends on it. Without a price an
-        # OPEN is still refused downstream (concentration is unevaluable).
+        # The quote is only NEEDED to size an amount, and to value an opening
+        # part. A quantity-specified order that only reduces (every `mmr
+        # close`, `sell --quantity` within the holding) uses it for nothing -
+        # and until 2026-12 this function awaited a snapshot HERE for every
+        # direct order, under the account order lock: 4.1 s for a stream with
+        # a last trade and no book, 15 s on a silent one, with every other
+        # order of the account, exits included, queued behind it (BUG-66; the
+        # owner's decision 16a of 2026-12-13). No snapshot is requested here
+        # any more:
         #
-        # An amount at a LIMIT needs it as well (BUG-134): by today's rule
-        # helper_create_order sizes every amount on the side of the quote the
-        # order pays, whatever limit it carries, so with no snapshot there is
-        # nothing to size it at. This line used to leave that order out
-        # ("an amount without a limit price"): it went on with an empty quote,
-        # after a WARNING that a "quantity-specified" order was being placed,
-        # and was refused by the sizing step. It is refused here now, in the
-        # words the amount at the market already gets; the same orders are
-        # refused, and nothing waits longer. Should the owner decide that a
-        # limit order's amount is sized at its own limit (the open question
-        # "an amount as a ceiling"), that order needs no quote and the second
-        # half of this condition goes with the rule. An order that states
-        # neither a quantity nor an amount keeps its own refusal below.
+        #   * the wrapper read one BEFORE it took the lock for an order that
+        #     uses one at its look (sized from an amount; an opening part),
+        #     and handed it on - it is used here, and its failure is "no
+        #     quote" here, without a second request;
+        #   * an order for which nothing was handed on and that states its
+        #     quantity is built without one (the empty ticker that stood in
+        #     for dark market data until now). Should it turn out, at the
+        #     split below, to have an opening part after all - the position
+        #     moved while it queued - that part reads its quote THERE, after
+        #     the reducing part has been placed.
+        #
+        # An amount at a LIMIT needs a quote as well (BUG-134): by today's
+        # rule helper_create_order sizes every amount on the side of the quote
+        # the order pays, whatever limit it carries, so with no snapshot there
+        # is nothing to size it at, and it is refused here in the words the
+        # amount at the market gets. Should the owner decide that a limit
+        # order's amount is sized at its own limit (the open question "an
+        # amount as a ceiling"), that order needs no quote and the second half
+        # of this condition goes with the rule. An order that states neither
+        # a quantity nor an amount keeps its own refusal below.
         needs_quote = quantity is None and (not limit_price or bool(equity_amount))
-        try:
-            latest_tick: Ticker = await self.client.get_snapshot(contract)
-        except Exception as ex:
+        # ``quote``: what an opening part of this order is valued from, when
+        # there is one to hand. ``quote_asked``: a quote was read for this
+        # order - before the lock, or just below - so none is requested again,
+        # whatever became of that read.
+        quote: Any = None
+        quote_asked = False
+        built_from: Any = None
+        no_quote_because: Optional[BaseException] = None
+        handed = _handed_on_for(contract)
+        if handed is not None:
+            quote_asked = True
+            if handed.tick is None:
+                no_quote_because = handed.error if handed.error is not None else LookupError('no quote was read')
+            else:
+                # An amount is sized from the quote that was read for it,
+                # whatever its age: the age bound is about VALUING an opening
+                # part, and refusing to size would refuse an amount-sized
+                # reduction that waited for the lock. A quote that is too old
+                # values nothing, and is not read again.
+                built_from = handed.tick
+                if handed.too_old():
+                    logging.warning(
+                        'the quote read for %s %s before the order lock is %.0fs old (at most %.0fs is '
+                        'used): an opening part of this order is not valued from it, and it is not read again',
+                        action, contract.symbol, handed.age(), PRELOCK_QUOTE_MAX_AGE_S)
+                else:
+                    quote = handed.tick
+        elif not quantity:
+            # Sized from an amount by a caller that came past no read before
+            # the lock: the quote is asked for here, as it always was.
+            quote_asked = True
+            try:
+                quote = built_from = await self._quote_for_order(contract)
+            except Exception as ex:
+                no_quote_because = ex
+        if no_quote_because is not None:
             if needs_quote:
                 return rx.throw(ValueError(
-                    f'Cannot size {contract.symbol} from an amount: no market data ({ex})'))
+                    f'Cannot size {contract.symbol} from an amount: no market data ({no_quote_because})'))
             logging.warning(
                 'no market-data snapshot for %s (%s); placing the quantity-specified '
-                '%s without one', contract.symbol, ex, action)
-            latest_tick = new_ticker(contract)
+                '%s without one', contract.symbol, no_quote_because, action)
+        latest_tick: Ticker = built_from if built_from is not None else new_ticker(contract)
 
         if quantity is None and equity_amount is not None:
             # An amount is in the ACCOUNT's base currency. Dividing it by the
@@ -7327,8 +7581,12 @@ class Trader():
         # short opened with a lowball limit, and a MARKET order with a low
         # limit riding along, were valued at that limit (BUG-01).
         #
-        # Read from the snapshot this path has already fetched: no second
-        # request, nothing new awaited under the order lock.
+        # Valued from the quote that is to hand - the one read for this order
+        # before the lock - and from an empty quote when there is none: no
+        # request is made for it here. An order for which nothing was read
+        # (it only reduced at the look before the lock) and that has an
+        # opening part at the split below is valued again THERE, from a quote
+        # read under the lock, after its reducing part has been placed.
         #
         # This runs BEFORE the order is classified, for every direct order, so
         # it is total: whatever goes wrong in here is logged and leaves the
@@ -7340,28 +7598,29 @@ class Trader():
         # OverflowError for an integer too large for a float, and out there
         # that failed every direct order on such a contract - a close as much
         # as an open.
-        position_value_hint: Optional[float] = None
-        try:
-            side = 'BUY' if action == Action.BUY else 'SELL'
-            value, evaluable = direct_opening_valuation(
-                side,
-                'MARKET' if market_order else 'LIMIT',
-                limit_price,
-                num_or_none(contract_order.order.lmtPrice),
-                latest_tick.ask if side == 'BUY' else latest_tick.bid,
-                getattr(latest_tick, 'last', None),
-                getattr(latest_tick, 'close', None),
-                num(contract_order.order.totalQuantity),
-                TradeExecutioner._multiplier(contract),
-            )
-            if evaluable:
-                position_value_hint = value
-        except Exception as ex:
-            logging.error(
-                'could not value %s %s for the concentration check (%s: %s); handing the gate '
-                '"not evaluable": an order with an opening part is refused, an exit is unaffected',
-                action, getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
-            position_value_hint = None
+        def value_from(tick: Any) -> Optional[float]:
+            try:
+                side = 'BUY' if action == Action.BUY else 'SELL'
+                value, evaluable = direct_opening_valuation(
+                    side,
+                    'MARKET' if market_order else 'LIMIT',
+                    limit_price,
+                    num_or_none(contract_order.order.lmtPrice),
+                    tick.ask if side == 'BUY' else tick.bid,
+                    getattr(tick, 'last', None),
+                    getattr(tick, 'close', None),
+                    num(contract_order.order.totalQuantity),
+                    TradeExecutioner._multiplier(contract),
+                )
+                return value if evaluable else None
+            except Exception as ex:
+                logging.error(
+                    'could not value %s %s for the concentration check (%s: %s); handing the gate '
+                    '"not evaluable": an order with an opening part is refused, an exit is unaffected',
+                    action, getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
+                return None
+
+        position_value_hint: Optional[float] = value_from(quote if quote is not None else new_ticker(contract))
 
         # FLIP SPLITTING on the direct path too. This is the path the
         # 2026-07-27 probe used (`mmr sell QBTS --quantity 5` against 3 held),
@@ -7406,6 +7665,20 @@ class Trader():
                     open_order = self.executioner.helper_create_order(
                         contract, action, latest_tick, None, plan.open_qty,
                         limit_price, market_order, stop_loss_percentage, algo_name)
+                    if position_value_hint is None and not quote_asked:
+                        # This opening part exists only under the lock: the
+                        # order only reduced at the look taken before it, so
+                        # no quote was read for it. Read here, AFTER the
+                        # reduction above has been placed. A read that fails
+                        # leaves the part without a value, and the gate
+                        # refuses it in its own words, as it always did.
+                        quote_asked = True
+                        try:
+                            position_value_hint = value_from(await self._quote_for_order(contract))
+                        except Exception as ex:
+                            logging.warning(
+                                'no market-data snapshot for %s (%s); the opening part of the %s is '
+                                'handed to the gate without a value', contract.symbol, ex, action)
                     open_value = position_value_hint * plan.open_qty / final_qty if position_value_hint is not None else None
                     open_obs = await self.executioner.place_order(
                         contract_order=open_order,
@@ -7465,6 +7738,23 @@ class Trader():
                 contract, 'MARKET' if market_order else 'LIMIT', True, allow_overnight)
             if overnight:
                 return rx.throw(ValueError(f'{contract.symbol}: {overnight}'))
+            if position_value_hint is None and not quote_asked:
+                # The WHOLE order opens, and only under the lock: it stated
+                # its quantity and only reduced at the look taken before the
+                # lock (a `sell --quantity` whose position went while it
+                # queued), so no quote was read for it. It is valued here,
+                # from a quote read under the lock - the one state in which
+                # this path still waits for market data there - and gated;
+                # it is not handed to the gate with no value. A read that
+                # fails leaves it without one, and the gate refuses it in its
+                # own words, as it always did.
+                quote_asked = True
+                try:
+                    position_value_hint = value_from(await self._quote_for_order(contract))
+                except Exception as ex:
+                    logging.warning(
+                        'no market-data snapshot for %s (%s); the %s is handed to the gate without '
+                        'a value', contract.symbol, ex, action)
 
         return await self.executioner.place_order(
             contract_order=contract_order,

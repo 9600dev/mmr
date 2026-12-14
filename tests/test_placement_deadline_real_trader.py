@@ -349,10 +349,6 @@ async def _a_close_queued_behind_another(trader, loop):
     return results[1], answered['at'] - sent_at
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    _BUG_67 + '. Measured: the second of two queued closes answers at 30.0 s. What stalls here is the quote '
-    'wait of BUG-66 (15.0 s for each close, under the order lock), so this case ALSO passes once BUG-66 is '
-    'fixed with BUG-67 untouched; the next test is the same queue behind a stall BUG-66 has no part in'))
 def test_a_close_queued_behind_another_closes_quote_wait_is_answered_within_the_deadline():
     async def main(loop):
         quotes = Quotes()
