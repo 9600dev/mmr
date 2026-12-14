@@ -78,6 +78,18 @@ PURE_MODULE_ATTRIBUTES = {
     'datetime': {'time'},
 }
 
+# Classes of a module that is not pure as a whole which may be NAMED - handed to `isinstance`, or
+# called to build a value from its arguments - and reached through only for the attributes listed
+# beside them, each of which builds a value from its argument alone. `isinstance(x, dt.datetime)`
+# asks what a value is and `dt.date.fromisoformat(text)` parses text; `dt.datetime.now()`,
+# `dt.date.today()` (the clock) and `dt.date.fromtimestamp(x)` (the process's time zone) are
+# reached through the same classes and stay reported, as `dt.datetime.fromisoformat` does until
+# a function needs it. rebalance.splits._day (fix unit D125, BUG-19) reads an execution date as
+# stored - a date, a timestamp or ISO text - with exactly these three uses.
+PURE_MODULE_CLASSES = {
+    'datetime': {'date': {'fromisoformat'}, 'datetime': set()},
+}
+
 # Names imported FROM a module that is not pure as a whole (`from module import name`) which are
 # side-effect free as a bare name - called, or handed to `isinstance`. Anything reached THROUGH
 # one (`Mapping.register(...)` changes a process-wide registry) is still reported, and so is
@@ -91,9 +103,22 @@ PURE_MODULE_ATTRIBUTES = {
 #                            it, and D27's function calls coerce_limit to ask whether a written
 #                            limit is usable - the first function declared side-effect free to
 #                            reach it.
+#   fractions.Fraction       an exact rational built from its arguments; arithmetic on one is exact
+#                            and reads nothing. rebalance.splits (fix unit D125, BUG-19) counts a
+#                            fill after a split in it, so that 45 shares x 7/5 are 63 and not
+#                            62.99999999999999;
+#   decimal.Decimal          a stored number as the decimal it is written as (`Decimal(repr(x))`),
+#                            the step before the Fraction above: building one from text is exact.
+#                            ARITHMETIC between Decimals reads the thread's decimal context
+#                            (precision, rounding), which this check cannot see - it does not look
+#                            at operators - and splits.py does none. `getcontext`, `setcontext`
+#                            and `localcontext`, the names that read or change that context, stay
+#                            reported.
 PURE_IMPORTED_NAMES = {
     ('collections.abc', 'Mapping'),
     ('dataclasses', 'fields'),
+    ('decimal', 'Decimal'),
+    ('fractions', 'Fraction'),
 }
 
 MUTATING_METHODS = {
@@ -187,12 +212,30 @@ def impurities(module_name: str, function_name: str, _seen: Optional[Set[Tuple[s
     parameters, bound = _bound_names(function)
     problems: List[str] = []
     body = [node for statement in function.body for node in ast.walk(statement)]  # type: ignore[attr-defined]
+    # The annotation of a LOCAL (`events: list[Event] = []`) is never evaluated: inside a function
+    # Python keeps no annotations and runs none of them, so what one names is not something the
+    # function reads (rebalance.splits names a module-level type alias this way; fix unit D125).
+    # The value after the `=` is read as before, and so is an annotation in a class body nested in
+    # the function, which IS evaluated.
+    in_nested_class = {id(inner) for node in body if isinstance(node, ast.ClassDef) for inner in ast.walk(node)}
+    never_evaluated = {id(leaf) for node in body
+                       if isinstance(node, ast.AnnAssign) and id(node) not in in_nested_class
+                       for leaf in ast.walk(node.annotation)}
+    body = [node for node in body if id(node) not in never_evaluated]
     # `module.Attribute` where that attribute of that module is a pure value type.
     allowed_module_uses = {
         id(node.value) for node in body
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
         and node.attr in PURE_MODULE_ATTRIBUTES.get(module.modules.get(node.value.id, ''), ())
     }
+    # `module.Class` named and not reached through, or reached through for an attribute listed for it.
+    reached_for = {id(node.value): node.attr for node in body
+                   if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute)}
+    for node in body:
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            may_reach = PURE_MODULE_CLASSES.get(module.modules.get(node.value.id, ''), {}).get(node.attr)
+            if may_reach is not None and (id(node) not in reached_for or reached_for[id(node)] in may_reach):
+                allowed_module_uses.add(id(node.value))
     # `name.attribute`: whatever `name` is, the function reaches through it.
     reached_through = {
         id(node.value) for node in body
@@ -383,6 +426,77 @@ class TestTheCheckItself:
             assert any(f"refers to '{name}'" in problem for problem in problems), (name, problems)
         problems = self._check(tmp_path, monkeypatch, 'def f(x):\n    x.extend(bytes(1))\n    return x\n')
         assert any("calls .extend() on 'x'" in problem for problem in problems), problems
+
+    def test_a_date_is_a_value_when_it_is_named_or_parsed_and_the_clock_behind_the_same_class_is_not(
+            self, tmp_path, monkeypatch):
+        """rebalance.splits._day (fix unit D125) reads an execution date as it is stored: it asks
+        `isinstance(value, dt.datetime)`, `isinstance(value, dt.date)` and parses ISO text with
+        `dt.date.fromisoformat`. The two classes may be named and `date.fromisoformat` reached;
+        everything else reached through them, the rest of the module and the module itself stay
+        reported."""
+        head = 'import datetime as dt\ndef f(x):\n'
+        clean = head + ('    if isinstance(x, dt.datetime):\n        return x.date()\n'
+                        '    if isinstance(x, dt.date):\n        return x\n'
+                        '    return dt.date.fromisoformat(x[:10])\n')
+        assert self._check(tmp_path, monkeypatch, clean) == []
+        assert self._check(tmp_path, monkeypatch, head + '    return dt.date(x, 1, 1), dt.datetime(x, 1, 1)\n') == []
+        for body in ('    return dt.datetime.now()\n', '    return dt.datetime.utcnow()\n', '    return dt.datetime.today()\n',
+                     '    return dt.date.today()\n', '    return dt.date.fromtimestamp(x)\n',
+                     '    return dt.datetime.fromtimestamp(x)\n', '    return dt.datetime.fromisoformat(x)\n',
+                     '    return dt.datetime.strptime(x, "%Y")\n', '    return dt.date.min\n',
+                     '    return dt.timedelta(x)\n', '    return dt.timezone.utc\n', '    return dt\n',
+                     '    return isinstance(x, dt.date), dt.date.today()\n',
+                     '    return dt.date.fromisoformat(x), dt.datetime.now()\n'):
+            problems = self._check(tmp_path, monkeypatch, head + body)
+            assert any("uses module 'datetime'" in problem for problem in problems), (body, problems)
+        # the allowance is the `datetime` module's, not any module with a `date` in it
+        problems = self._check(tmp_path, monkeypatch, 'import time as dt\ndef f(x):\n    return dt.date.fromisoformat(x)\n')
+        assert any("uses module 'time'" in problem for problem in problems), problems
+
+    def test_an_exact_rational_and_a_decimal_are_values_and_the_decimal_context_is_not(self, tmp_path, monkeypatch):
+        """`Fraction(Decimal(repr(x)))` is how rebalance.splits (fix unit D125) reads a stored number
+        as the decimal it is written as. The two types may be called by their bare names; reached
+        through, or by way of their modules, they are reported, and so is every name that reads or
+        changes the decimal context."""
+        head = ('import decimal\nimport fractions\n'
+                'from decimal import Decimal, getcontext, localcontext, setcontext\n'
+                'from fractions import Fraction\n'
+                'def f(x):\n')
+        clean = head + '    return float(Fraction(Decimal(repr(float(x)))) * Fraction(7, 5))\n'
+        assert self._check(tmp_path, monkeypatch, clean) == []
+        for body, said in [
+                ('    return getcontext().prec\n', "uses 'getcontext' from 'decimal'"),
+                ('    setcontext(x)\n    return x\n', "uses 'setcontext' from 'decimal'"),
+                ('    with localcontext() as context:\n        return context\n', "uses 'localcontext' from 'decimal'"),
+                ('    return Decimal.from_float(x)\n', "uses 'Decimal' from 'decimal'"),
+                ('    return Fraction.from_float(x)\n', "uses 'Fraction' from 'fractions'"),
+                ('    return decimal.Decimal(x)\n', "uses module 'decimal'"),
+                ('    return fractions.Fraction(x)\n', "uses module 'fractions'"),
+                ('    return Fraction(Decimal(x)), getcontext()\n', "uses 'getcontext' from 'decimal'")]:
+            problems = self._check(tmp_path, monkeypatch, head + body)
+            assert any(said in problem for problem in problems), (body, problems)
+
+    def test_the_annotation_of_a_local_is_not_read_and_everything_python_does_evaluate_is(self, tmp_path, monkeypatch):
+        """`events: list[Event] = []` inside a function evaluates no annotation (rebalance.splits
+        names a module-level type alias so; fix unit D125). What IS evaluated is read as before:
+        the value after the `=`, the same alias outside an annotation, and an annotation in a
+        class body nested in the function."""
+        head = 'import os\nEvent = tuple[int, str]\nstate = 0\ndef f(x):\n'
+        for clean in ('    events: list[Event] = []\n    return events\n',
+                      '    events: list[Event]\n    events = [x]\n    return events\n',
+                      '    where: os.PathLike = x\n    return where\n',
+                      '    def inner(y):\n        found: Event = (y, "")\n        return found\n    return inner(x)\n'):
+            assert self._check(tmp_path, monkeypatch, head + clean) == [], clean
+        for body, said in [
+                ('    return Event\n', "reads module-level 'Event'"),
+                ('    events: list[Event] = [Event]\n    return events\n', "reads module-level 'Event'"),
+                ('    events: list[Event] = [state]\n    return events\n', "reads module-level 'state'"),
+                ('    where: str = os.getcwd()\n    return where\n', "uses module 'os'"),
+                ('    events: list[Event] = print(x)\n    return events\n', "refers to 'print'"),
+                ('    class Local:\n        field: Event = None\n    return Local\n', "reads module-level 'Event'"),
+                ('    x.field: Event = 1\n    return x\n', "stores into 'x'")]:
+            problems = self._check(tmp_path, monkeypatch, head + body)
+            assert any(said in problem for problem in problems), (body, problems)
 
     def test_an_abstract_class_and_a_dataclasss_declared_fields_are_values_and_their_neighbours_are_not(
             self, tmp_path, monkeypatch):
