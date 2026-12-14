@@ -78,6 +78,24 @@ PURE_MODULE_ATTRIBUTES = {
     'datetime': {'time'},
 }
 
+# Names imported FROM a module that is not pure as a whole (`from module import name`) which are
+# side-effect free as a bare name - called, or handed to `isinstance`. Anything reached THROUGH
+# one (`Mapping.register(...)` changes a process-wide registry) is still reported, and so is
+# every other name of those modules:
+#   collections.abc.Mapping  an abstract class: `isinstance(value, Mapping)` asks what a value is
+#                            and reads nothing else. config_findings.config_findings (fix unit
+#                            D27, BUG-90) tells a limits section that is a mapping from one
+#                            that is not;
+#   dataclasses.fields       the fields a dataclass declares, a tuple built from the class's own
+#                            definition. gate_decision.coerce_limit reads the limit names with
+#                            it, and D27's function calls coerce_limit to ask whether a written
+#                            limit is usable - the first function declared side-effect free to
+#                            reach it.
+PURE_IMPORTED_NAMES = {
+    ('collections.abc', 'Mapping'),
+    ('dataclasses', 'fields'),
+}
+
 MUTATING_METHODS = {
     'add', 'append', 'clear', 'discard', 'extend', 'insert', 'pop', 'popitem', 'remove', 'reverse',
     'setdefault', 'sort', 'update', 'write', 'writelines',
@@ -175,6 +193,11 @@ def impurities(module_name: str, function_name: str, _seen: Optional[Set[Tuple[s
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
         and node.attr in PURE_MODULE_ATTRIBUTES.get(module.modules.get(node.value.id, ''), ())
     }
+    # `name.attribute`: whatever `name` is, the function reaches through it.
+    reached_through = {
+        id(node.value) for node in body
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+    }
     for node in body:
         line = getattr(node, 'lineno', 0)
         if isinstance(node, (ast.Global, ast.Nonlocal)):
@@ -204,6 +227,8 @@ def impurities(module_name: str, function_name: str, _seen: Optional[Set[Tuple[s
             elif name in module.imported:
                 source, original = module.imported[name]
                 if source in PURE_MODULES:
+                    continue
+                if (source, original) in PURE_IMPORTED_NAMES and id(node) not in reached_through:
                     continue
                 if not source.startswith('trader.'):
                     problems.append(f'{where}:{line} uses {name!r} from {source!r}')
@@ -358,6 +383,33 @@ class TestTheCheckItself:
             assert any(f"refers to '{name}'" in problem for problem in problems), (name, problems)
         problems = self._check(tmp_path, monkeypatch, 'def f(x):\n    x.extend(bytes(1))\n    return x\n')
         assert any("calls .extend() on 'x'" in problem for problem in problems), problems
+
+    def test_an_abstract_class_and_a_dataclasss_declared_fields_are_values_and_their_neighbours_are_not(
+            self, tmp_path, monkeypatch):
+        """`isinstance(value, Mapping)` and `fields(SomeDataclass)` read nothing but their argument:
+        config_findings.config_findings (fix unit D27) needs the first and, through
+        gate_decision.coerce_limit, the second. Every other name of the two modules, the modules
+        themselves, and anything reached through the two names stay refused."""
+        head = ('import collections.abc\nimport dataclasses\n'
+                'from collections.abc import Mapping, MutableMapping\n'
+                'from dataclasses import asdict, dataclass, fields, make_dataclass, replace\n'
+                '@dataclass(frozen=True)\nclass Limits:\n    size: float = 0.1\n'
+                'def f(x):\n')
+        clean = head + '    return isinstance(x, Mapping) and all(field.name in x for field in fields(Limits))\n'
+        assert self._check(tmp_path, monkeypatch, clean) == []
+        for body, said in [
+                ('    return isinstance(x, MutableMapping)\n', "uses 'MutableMapping' from 'collections.abc'"),
+                ('    return Mapping.register(x)\n', "uses 'Mapping' from 'collections.abc'"),
+                ('    return fields.__defaults__\n', "uses 'fields' from 'dataclasses'"),
+                ('    return replace(x, size=1.0)\n', "uses 'replace' from 'dataclasses'"),
+                ('    return asdict(x)\n', "uses 'asdict' from 'dataclasses'"),
+                ('    return make_dataclass("Made", ["size"])\n', "uses 'make_dataclass' from 'dataclasses'"),
+                ('    return dataclass(x)\n', "uses 'dataclass' from 'dataclasses'"),
+                ('    return dataclasses.fields(x)\n', "uses module 'dataclasses'"),
+                ('    return isinstance(x, collections.abc.Mapping)\n', "uses module 'collections.abc'"),
+                ('    return isinstance(x, Mapping), fields(Limits), replace(x)\n', "uses 'replace' from 'dataclasses'")]:
+            problems = self._check(tmp_path, monkeypatch, head + body)
+            assert any(said in problem for problem in problems), (body, problems)
 
     def test_a_helper_in_another_module_is_followed(self, tmp_path, monkeypatch):
         package = tmp_path / 'trader' / 'probe'
