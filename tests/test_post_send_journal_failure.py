@@ -13,8 +13,9 @@ test: answering REJECTED, RETRYABLE or "never sent" there, and dropping the rule
 
 And what the caller does next. Sent again once the journal answers, the same
 intent is not placed twice. Sent again while the journal is STILL failing - a
-caller cannot know which - an open is not placed twice either, and an exit is
-(NEW-WP24-A, strict xfails): a second reduction, never an oversell.
+caller cannot know which - an open is not placed twice either, and nor is an
+exit: the process remembers the ids under which it reserved an order (owner
+decision 62; it was placed a second time until then - NEW-WP24-A, BUG-156).
 
 Examples here; ``tests/invariants/test_placement_fault_table.py`` states the
 same thing for every storage call the placement makes. The real coordinated
@@ -174,18 +175,12 @@ async def test_a_journal_that_is_down_after_the_send_marks_the_journal_degraded(
 # A caller that is told UNKNOWN does not know when the journal answers again,
 # and some callers send the same intent again at once. "Cannot be sent again"
 # above is asked after the outage; here the journal is as the first send left
-# it. An OPEN is not placed twice. A REDUCTION is, whenever the journal can no
-# longer be read (NEW-WP24-A): the row that says "already sent" cannot be
-# read, a reduction is let through on an in-memory claim, and nothing in
-# memory knows that this intent was claimed durably and sent.
-
-NEW_WP24_A = (
-    'NEW-WP24-A (found in the review of WP-24; in neither gap register; it belongs with G19): the same EXIT '
-    'intent sent again while the journal is still down is placed a second time and answered success - the '
-    'resend\'s durable claim or read raises, the order reduces exposure, and the in-memory emergency journal '
-    'has never seen the intent (trading_runtime.py:2326-2351; the arm that answered the first send is '
-    '2383-2392). SELL 40 of 100 long leaves two working orders, 80 shares on offer where 40 were asked for '
-    'once; SELL 60 of 100 has its first order cancelled and a second placed. Never more than the position')
+# it. An OPEN is not placed twice. Nor is a REDUCTION. It was, whenever the
+# journal could no longer be read (NEW-WP24-A, BUG-156): the row that says
+# "already sent" cannot be read, a reduction is let through on an in-memory
+# claim, and nothing in memory knew that this intent was claimed durably and
+# sent. The process now remembers the ids under which it reserved an order
+# (owner decision 62) and answers such a resend UNKNOWN.
 
 #: The failures above that never clear.
 STILL_FAILING = [failure for failure in FAILURES if failure.values[1] is None]
@@ -214,14 +209,13 @@ async def _sent_and_answered_unknown(trader, failing, path, contract, action, qu
 
 
 def _exit_resends():
-    """Every exit under every lasting failure; the ones NEW-WP24-A makes false are strict xfails."""
+    """Every exit under every lasting failure. (With the row unreadable the
+    resend was placed again - 20 strict xfails until decision 62; with only
+    the final write failing, the claim and the read still answer.)"""
     cases = []
     for failure in STILL_FAILING:
         calls = failure.values[0]
-        # With the row unreadable the resend is placed again. With only the
-        # final write failing, the claim and the read still answer.
-        marks = [pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP24_A)] if 'get' in calls else []
-        cases += [pytest.param(calls, *order.values[:3], id=f'{failure.id}-{order.id}', marks=marks)
+        cases += [pytest.param(calls, *order.values[:3], id=f'{failure.id}-{order.id}')
                   for order in EXITS]
     return cases
 

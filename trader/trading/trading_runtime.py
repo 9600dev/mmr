@@ -333,6 +333,12 @@ class Trader():
         # Identities behind the most recent unobserved-capacity evaluation,
         # so a DEFERRED reason can name what is reserving the shares.
         self._unobserved_reservation_detail: List[dict] = []
+        # intent id -> the broker order ids this PROCESS reserved under it
+        # (durably or in memory) and has not released before a send. It is
+        # what still answers "an order of this intent is already out" while
+        # the order journal cannot be asked (_run_order_intent); it is never
+        # cleared, and it is gone at a restart.
+        self._intents_with_reserved_orders: dict[str, set[int]] = {}
 
         self.zmq_strategy_client: RPCClient[strategy_bus.StrategyServiceApi]
         self.zmq_messagebus: MessageBusServer
@@ -2805,6 +2811,25 @@ class Trader():
                 return SuccessFail.fail(error=str(ex))
             except Exception as ex:
                 self._journal_degraded = str(ex)
+                if intent_id in getattr(self, '_intents_with_reserved_orders', ()):
+                    # The journal that would answer "already claimed" cannot
+                    # be asked, and this process itself reserved a broker
+                    # order under this id (reserve_broker_order): an order of
+                    # this intent is already out, whatever became of it.
+                    # Claimed afresh in memory - which has never seen an id
+                    # that was claimed durably - the same exit went to the
+                    # broker a second time: 10 sold for a request of 5, or a
+                    # working stop cancelled and replaced. Nothing is claimed
+                    # and nothing is sent; the reply never says "not sent".
+                    # An id under which this process reserved nothing (a first
+                    # request, a refusal, a DEFERRED or RETRYABLE attempt)
+                    # is not remembered and goes on below as before.
+                    already_out = SuccessFail.fail(error=(
+                        f'UNKNOWN: intent {intent_id} already reserved a broker order in this process and '
+                        f'the order journal cannot be asked ({ex}); reconcile reserved broker orders '
+                        'before retrying'))
+                    already_out.client_intent_id = intent_id
+                    return already_out
                 contract = bound.arguments.get('contract')
                 action = str(bound.arguments.get('action', ''))
                 quantity = bound.arguments.get('quantity', 0)
@@ -3534,6 +3559,14 @@ class Trader():
             emergency.reserve_order(intent_id, order.orderId, self.trading_runtime_ib_client_id, **metadata)
             _CURRENT_JOURNAL.set(emergency)
             logging.error('DURABILITY DEGRADED: reserved emergency exit %s/%s in memory: %s', intent_id, order.orderId, ex)
+        # The reservation is recorded, durably or in memory: remember, for as
+        # long as this process lives, that it reserved an order under this
+        # intent (_run_order_intent reads it when the journal cannot be
+        # asked). A Trader built without __init__ gets the memory here.
+        remembered = getattr(self, '_intents_with_reserved_orders', None)
+        if remembered is None:
+            remembered = self._intents_with_reserved_orders = {}
+        remembered.setdefault(intent_id, set()).add(order.orderId)
         cached = getattr(self, '_server_reservation_cache', None)
         from trader.data.server_order_journal import ServerOrderJournal
         if ((cached is None or cached[0] != self.ib_account)
@@ -3574,6 +3607,14 @@ class Trader():
         if intent_id and journal is not None:
             await asyncio.to_thread(journal.discard_order, intent_id,
                                     order.orderId, self.trading_runtime_ib_client_id)
+            # Released (see the docstring: nothing left the process for it):
+            # this order is not out, so it is no longer a reason to refuse
+            # its intent during a journal outage.
+            remembered = getattr(self, '_intents_with_reserved_orders', None)
+            if remembered is not None and intent_id in remembered:
+                remembered[intent_id].discard(order.orderId)
+                if not remembered[intent_id]:
+                    del remembered[intent_id]
             cached = getattr(self, '_server_reservation_cache', None)
             if cached is not None and cached[0] == self.ib_account:
                 cached[1][:] = [row for row in cached[1] if (row['intent_id'], row['client_id'], row['order_id'])
