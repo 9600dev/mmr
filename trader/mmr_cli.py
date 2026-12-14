@@ -4979,7 +4979,12 @@ def _handle_logs(args: argparse.Namespace):
             # Truncate very long messages for display
             if len(msg) > 300:
                 msg = msg[:300] + '...'
-            console.print(f'[{style}]{ts} [{level:>8}] [{mod}] {msg}[/{style}]')
+            # A log line is text: read as markup, '[trading_runtime]' vanished
+            # from every line, 'farms_down=[usfarm,ushmds]' read 'farms_down='
+            # and a message holding '[/...]' ended the command. The colour tags
+            # stay (a red line sets the exit status, as it always did).
+            body = escape(f'{ts} [{level:>8}] [{mod}] {msg}')
+            console.print(f'[{style}]{body}[/{style}]')
 
 
 def _handle_risk(mmr: MMR, args: argparse.Namespace):
