@@ -1332,7 +1332,9 @@ class Trader():
         # (measured: order 11 reserved, the reconnect, the first ticker stream
         # numbered 11, the order sent as 11, and one 10197 for that stream
         # left the order Cancelled). So it is taken here, before the first of
-        # them; the call where an order is numbered stays, as the second line.
+        # them; the call where an order is numbered stays, as the second line,
+        # and this one does not stand in for it: the first order numbered on
+        # the connection reads the journal for itself, as it always did.
         # Inside its own guard, and bounded: a journal that cannot be read, or
         # not at once, leaves the gateway's counter in force for this set-up.
         # Not awaited: everything from here to the duplicate check below runs
@@ -4716,7 +4718,18 @@ class Trader():
         ORDER_ID_FLOOR_SETUP_WAIT_S and once per IB object. A journal that
         cannot be read, or not in that time, leaves the gateway's counter in
         force for the set-up (raised above the in-memory ids when there are
-        any); the order path reads the journal again, as it always did."""
+        any).
+
+        ADDED to the floor an order takes, never instead of it: this records
+        only that the set-up of ``ib`` has had its one read
+        (_order_id_floor_setup_ib) and never that the connection is floored
+        for the order path (_order_id_floor_ib, which _floor_order_ids alone
+        sets). The first order numbered on the connection reads the journal
+        at that moment, as it did before there was a floor here. A number
+        reserved on the old connection whose journal write was still queued
+        when this read ran is not in this read: with the order path switched
+        off by it, a held exit went out on the new connection as 26 and a
+        later exit was numbered 26 as well."""
         ib = self.client.ib
         if (getattr(self, '_order_id_floor_ib', None) is ib
                 or getattr(self, '_order_id_floor_setup_ib', None) is ib):
@@ -4769,13 +4782,13 @@ class Trader():
 
     def _floor_order_ids_above(self, ib, top: int, in_memory: int) -> None:
         """``top`` is the durable journal's highest id for this client: raise
-        ``ib``'s sequence above it and record that this connection is floored."""
+        ``ib``'s sequence above it. Records nothing: whether the connection is
+        floored for the order path is _floor_order_ids's to say."""
         if top > 0:
             ib.client.updateReqId(top + 1)
         if max(top, in_memory) > 0:
             logging.info('order ids for client %s start above %d (highest id ever reserved)',
                          self.trading_runtime_ib_client_id, max(top, in_memory))
-        self._order_id_floor_ib = ib
 
     def _order_ids_not_floored(self, ex: Exception, in_memory: int) -> None:
         if in_memory > 0:
@@ -4795,8 +4808,10 @@ class Trader():
         must not wait on this.
 
         The connection's set-up takes the same floor first, before any stream
-        is asked for (_floor_order_ids_at_setup); a connection it floored is
-        not read for again here, and one it could not floor is."""
+        is asked for (_floor_order_ids_at_setup). That one is additional: the
+        first order numbered on a connection reads the journal here whether
+        or not the set-up did, and only this read marks the connection as
+        floored."""
         ib = self.client.ib
         if getattr(self, '_order_id_floor_ib', None) is ib:
             return
@@ -4805,6 +4820,7 @@ class Trader():
             journal = await asyncio.to_thread(self.server_order_journal)
             top = await asyncio.to_thread(journal.max_order_id, self.trading_runtime_ib_client_id)
             self._floor_order_ids_above(ib, top, in_memory)
+            self._order_id_floor_ib = ib
         except Exception as ex:
             self._order_ids_not_floored(ex, in_memory)
 

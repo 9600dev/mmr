@@ -24,7 +24,10 @@ warning marker instead.
 
 Now the floor is taken once per connection when the connection is set up,
 before MMR's first stream (``Trader.connected_event`` ->
-``_floor_order_ids_at_setup``), and stays where it was as the second line. It
+``_floor_order_ids_at_setup``), and stays where it was as the second line:
+the set-up's floor is added to the one the first order of a connection takes
+for itself, and never switches that one off (a number whose journal write
+lands after the set-up's read is seen by the order's own read, as before). It
 refuses nothing and holds nothing up: a journal that cannot be read, or not
 within ``ORDER_ID_FLOOR_SETUP_WAIT_S``, leaves the gateway's counter in force
 for that set-up. The set-up handler gained no ``await`` for it (the journal
@@ -381,10 +384,66 @@ def test_a_journal_read_that_does_not_come_back_holds_up_neither_the_set_up_nor_
         world.trader.server_order_journal = real
 
 
+@pytest.mark.parametrize('restarted', ['at 1', 'not at all'])
+def test_a_reservation_written_after_the_set_up_read_the_journal_is_below_the_next_orders_number(
+        world, monkeypatch, restarted):
+    """The set-up's floor is ADDED to the one an order takes for itself; it
+    does not stand in for it. An exit takes its number on the old connection
+    and the write of its reservation is still queued when the link is
+    replaced (the hours of a slow journal). The new connection's set-up reads
+    a journal that does not hold that number yet; the write lands; the held
+    exit goes out on the new connection under its number. A later exit must
+    be numbered past it - which only the read made when THAT order is
+    numbered can see to, as it did before the set-up took a floor of its own.
+
+    Measured with a set-up that marked the connection as floored for the
+    order path too: the two exits below reached the broker on one connection
+    under ONE number (to IB the second is a modification of the first)."""
+    trader = world.trader
+    assert _exit(world, BHP, 'BUY', 5, 'earlier').is_success()
+    for _ in range(12):                                     # other requests of the old connection
+        world.ib.client.getReqId()
+    parked, release = asyncio.Event(), asyncio.Event()
+    real_to_thread = asyncio.to_thread
+
+    async def to_thread(func, *args, **kwargs):
+        if getattr(func, '__name__', '') == 'reserve_order' and args and args[0] == 'exit-held':
+            parked.set()
+            await release.wait()                            # the write is queued, not made
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'to_thread', to_thread)
+    placement = world.loop.create_task(
+        trader.place_expressive_order(AAPL, 'SELL', 100, MARKET, client_intent_id='exit-held'))
+    world.run(parked.wait())
+    before_the_write = _journal_numbers(world)
+    if restarted == 'at 1':
+        world.gateway.next_order_id = 1
+    _reconnect(world)                                       # the set-up reads the journal: the number is not in it
+
+    release.set()                                           # the write lands, and the held exit goes out
+    assert world.run(placement).is_success()
+    (connection, held), = _order_ids(world, 'exit-held')
+    assert connection == 1 and held > max(before_the_write)
+    assert _journal_numbers(world) == before_the_write + [held]
+    # the other requests of the new connection, until its counter stands at the held number
+    while world.ib.client._reqIdSeq < held:
+        world.ib.client.getReqId()
+
+    assert _exit(world, BHP, 'BUY', 35, 'after-the-write').is_success()
+    (_, number), = _order_ids(world, 'after-the-write')
+    assert number != held, f'two exits went out on one connection under order number {held}'
+    assert number > held
+    on_the_new_connection = [number for connection, number in _order_ids(world) if connection == 1]
+    assert len(set(on_the_new_connection)) == len(on_the_new_connection) == 2
+
+
 def test_the_floor_is_taken_once_for_a_connection_and_again_for_the_next(world):
-    """Once per connection, as before: the set-up takes it, and the orders
-    of that connection find it taken (one read of the journal's highest
-    number for the connection, however many orders follow)."""
+    """Once per connection for the order path, exactly as before the set-up
+    took a floor: the FIRST order numbered on a connection reads the
+    journal's highest number, and the orders after it find the floor taken.
+    The set-up's read is one more, before that, and is not counted as the
+    order path's: two reads for a connection, however many orders follow."""
     journal = world.trader.server_order_journal()
     real = journal.max_order_id
     reads = []
@@ -396,12 +455,15 @@ def test_the_floor_is_taken_once_for_a_connection_and_again_for_the_next(world):
     journal.max_order_id = counted
     world.drop()
     world.reconnected()
-    assert reads == [1]
+    assert reads == [1]                                     # the set-up's
     assert _exit(world, AAPL, 'SELL', 10, 'one').is_success()
+    assert reads == [1, 1]                                  # the first order's own, as it always was
     assert _exit(world, AAPL, 'SELL', 10, 'two').is_success()
-    assert reads == [1]
+    assert reads == [1, 1]
     world.drop()
     world.reconnected()
-    assert reads == [1, 2]
+    assert reads == [1, 1, 2]
     assert _exit(world, AAPL, 'SELL', 10, 'three').is_success()
-    assert reads == [1, 2]
+    assert reads == [1, 1, 2, 2]
+    assert _exit(world, AAPL, 'SELL', 10, 'four').is_success()
+    assert reads == [1, 1, 2, 2]
