@@ -52,16 +52,19 @@ WHAT IS STATED
        mode's account and never the file's ``ib_account``. For all such files in the pure
        function, and through the real ``Container`` and ``Trader``.
 
-    3. Two properties that FAIL today, as xfail(strict), each naming its defect:
-       BUG-86 - an executor built for paper implies the trader's account is a paper account;
+    3. What must hold. BUG-86 - an executor built for paper implies the trader's account is
+       a paper account - holds since owner decision 14a (PAPER_TRADING no longer replaces the
+       paper flag of the Trader or of the runtime). One property still FAILS today, as
+       xfail(strict), naming its defect:
        BUG-87 - an absent or null mode never selects the live account.
 
 READING THE TABLE
     It pins TODAY'S answers so that any change is seen, cell by cell. Most cells are also what
-    the system should do. The ones marked BUG-87 / BUG-86 below are not: they are pinned as
-    they are because the fix is the owner's decision (wave-2 register, decision 15), and the
+    the system should do. The ones marked BUG-87 below are not: they are pinned as they are
+    because the fix is the owner's decision (wave-2 register, decision 15), and the
     properties in section 3 say what is right. When the owner decides, those lines of the
-    table change WITH the xfail markers.
+    table change WITH the xfail markers. (The lines that were BUG-86's changed that way on
+    2026-12-15, with decision 14a: ``todays_consumers`` no longer reads PAPER_TRADING.)
 
 Nothing here opens a socket or reads a file outside pytest's tmp directory.
 """
@@ -198,13 +201,15 @@ class Consumers(NamedTuple):
 def todays_consumers(identity, trading_mode, paper_trading) -> Consumers:
     """What each object is built with, given the identity its process resolved.
 
-    Two more inputs get past the identity (the other half of BUG-86): PAPER_TRADING replaces
-    the paper FLAG of the Trader and of the runtime (which gates paper_only strategies), and
-    the runtime is handed TRADING_MODE as typed - so 'Paper' is paper to the trader and not
-    paper to the executor, which then asks for the live arm (the fail-closed direction).
+    The paper FLAG of the Trader and of the runtime (which gates paper_only strategies) is
+    the identity's, whatever PAPER_TRADING says: the variable is not read (owner decision
+    14a; until then it replaced both flags - the other half of BUG-86). One more input gets
+    past the identity: the runtime is handed TRADING_MODE as typed - so 'Paper' is paper to
+    the trader and not paper to the executor, which then asks for the live arm (the
+    fail-closed direction).
     """
     mode, account, port, paper = identity
-    flag = {'true': True, 'false': False}.get(paper_trading, paper)
+    flag = paper
     runtime_mode = trading_mode if trading_mode else mode
     return Consumers(trader=(account, port, flag), runtime=(flag, runtime_mode),
                      executor_paper=(runtime_mode == 'paper'))
@@ -1212,31 +1217,30 @@ class TestTheTraderNeverContradictsItself:
                     checked += 1
         assert checked > 20
 
-    def test_an_executor_believes_paper_beside_a_trader_on_a_live_account_in_exactly_the_cells_where_two_overrides_meet(
+    def test_an_executor_believes_paper_beside_a_trader_on_a_live_account_in_no_cell_not_even_where_two_overrides_met(
             self, real):
-        """BUG-86 as wide as it is today, and no wider (pinned like the table: when the owner
-        decides, this changes WITH the marker in section 3, which says what is right).
-
-        It takes two variables together: PAPER_TRADING=false, so that the trader believes
-        live and its pin accepts a U account, and IB_ACCOUNT naming one - under a runtime
-        that was given the word ``paper``. 27 cells. In no other cell does an executor that
-        believes paper sit beside a trader that starts on an account that is not a paper
-        account: not with the EMPTY IB_ACCOUNT compose forwards, not with either variable
-        alone. Read from every cell's OWN executor, an executor that believes paper for any
-        further reason adds a cell here, and a fix takes these away."""
+        """BUG-86 was 27 cells wide until owner decision 14a, and this test pinned exactly
+        those: PAPER_TRADING=false, so that the trader believed live and its pin accepted a U
+        account, and IB_ACCOUNT naming one - under a runtime that was given the word
+        ``paper``. PAPER_TRADING is no longer read: in those 27 cells the trader holds the
+        paper flag of its mode and its pin REFUSES the U account. In no cell at all does an
+        executor that believes paper sit beside a trader that starts on an account that is
+        not a paper account. Read from every cell's OWN executor, an executor that believes
+        paper for any further reason adds a cell here."""
         beside_a_live_trader = {cell.labels for cell in CELLS
                                 if real[cell.labels].refusal is None
                                 and real[cell.labels].executor_paper
                                 and real[cell.labels].pin_passes
                                 and not real[cell.labels].trader[0].startswith('D')}
-        two_overrides_meet = {cell.labels for cell in CELLS
-                              if cell.env['PAPER_TRADING'] == 'false' and cell.env['IB_ACCOUNT'] == 'U888'
-                              and (cell.env['TRADING_MODE'] == 'paper'
-                                   or (cell.env['TRADING_MODE'] is None and cell.yaml_mode in ('paper', 'Paper')))}
-        assert len(two_overrides_meet) == 27
-        assert beside_a_live_trader == two_overrides_meet, (
-            f'not named: {sorted(beside_a_live_trader - two_overrides_meet)[:5]}; '
-            f'named and not found: {sorted(two_overrides_meet - beside_a_live_trader)[:5]}')
+        two_overrides_met = {cell.labels for cell in CELLS
+                             if cell.env['PAPER_TRADING'] == 'false' and cell.env['IB_ACCOUNT'] == 'U888'
+                             and (cell.env['TRADING_MODE'] == 'paper'
+                                  or (cell.env['TRADING_MODE'] is None and cell.yaml_mode in ('paper', 'Paper')))}
+        assert len(two_overrides_met) == 27
+        for labels in two_overrides_met:
+            account, _, paper = real[labels].trader
+            assert (account, paper, real[labels].pin_passes) == ('U888', True, False), labels
+        assert not beside_a_live_trader, f'{len(beside_a_live_trader)} cells, e.g. {sorted(beside_a_live_trader)[:5]}'
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
@@ -1244,10 +1248,6 @@ class TestTheTraderNeverContradictsItself:
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 
 class TestWhatMustHoldAndDoesNotYet:
-    @pytest.mark.xfail(strict=True, reason='BUG-86: PAPER_TRADING, IB_ACCOUNT and IB_SERVER_PORT each override what the '
-                                           'mode chose for the Trader while the executor is built from trading_mode alone, '
-                                           'so the trader passes its pin on a live account beside an executor that believes '
-                                           'paper and never asks for the live arm (27 of 1,260 cells)')
     def test_an_executor_built_for_paper_implies_the_traders_account_is_a_paper_account(self, real):
         """For ALL combinations of the five inputs: if the trader can start (its pin passes)
         on an account that is not a paper account, no executor resolved from the same file
