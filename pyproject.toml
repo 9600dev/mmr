@@ -434,6 +434,14 @@ only_mutate = [
     # that is missed is a written safety setting silently not in force; a
     # threshold read where there is none is a tier that never asks for a key.
     "trader/trading/config_findings.py",
+    # D125 (decision 44, BUG-19): a journaled fill counted in today's shares -
+    # multiplied by the recorded splits executed after its trade date. Pure
+    # and contracted; a wrong factor is a sleeve that buys itself again after
+    # a split (BUG-19) or sells shares it does not hold. In scope because
+    # tests/test_verification_wiring.py holds every contracted module to it;
+    # no mutation pass was run for this unit and the baseline has no floor
+    # for the module yet.
+    "trader/rebalance/splits.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -1074,4 +1082,9 @@ pytest_add_cli_args_test_selection = [
     # tests/test_exits_with_a_trader_yaml_that_is_not_understood.py: ninety-six
     # service starts, which every surviving mutant would pay again.
     "tests/test_config_findings.py",
+    # D125 (decision 44, BUG-19): the oracle for trader/rebalance/splits.py -
+    # the factor per fill against exact rational arithmetic, the date edges
+    # (on the trade date, the day after, after the through date), the
+    # refusals by name and the split at hand, through the planner.
+    "tests/test_rebalance_splits.py",
 ]

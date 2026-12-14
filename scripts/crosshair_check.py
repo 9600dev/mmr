@@ -509,6 +509,15 @@ TARGETS = [
     # a reserved order on either row, never for "no claim", only for a row that
     # ended REJECTED or RETRYABLE, and always then. Text in two tuples: capped.
     ("trader.trading.submission_outcome.claim_never_sent", 10),
+    # D125 (decision 44, BUG-19): a journaled fill counted in today's shares.
+    # Capped like the two above, for the same reason: the arguments are
+    # sequences of journal rows and a mapping of stored split rows (any value
+    # in any field), so each condition is a search over rows. What a split
+    # does to a quantity is held by tests/test_rebalance_splits.py against
+    # exact rational arithmetic, and the wrong implementations tried there.
+    ("trader.rebalance.splits.unusable_split", 10),
+    ("trader.rebalance.splits.split_adjusted_holdings", 10),
+    ("trader.rebalance.splits.split_dates", 10),
 ]
 
 
