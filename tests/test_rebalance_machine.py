@@ -115,6 +115,12 @@ not walk, and which pinned sequences alone hold: an order whose size the broker 
 10 for the half fix that counts shares left), and shares of a name the sleeve trades that somebody
 buys or sells OUTSIDE it - the property of this file measures the sleeve against its own executions,
 and WP16-F3 is a defect in exactly that state.
+
+NEW-WP-16-3 (strict xfail, its own section): an order can rest at the broker under a FAILED proposal -
+the reduction `approve` placed before the opening half of a position-crossing SELL was refused - and
+the rebalancer reads EXECUTED proposals only, so nobody asks about it: `propose --sells-only` creates
+the same sale again. It is the working half of BUG-37, and it is NOT closed by the fix of BUG-09 that
+refuses for the working orders `reconcile` reports: this one is not reported.
 """
 from __future__ import annotations
 
@@ -1754,6 +1760,87 @@ def test_on_the_real_stack_a_decision_in_another_name_is_refused_for_the_fill_no
         ('EXECUTED', 'BUY', 25.0, 'AAPL', 'rebalance:s2p:2026-09-28'),
         ('PENDING', 'BUY', 7.0, 'MSFT', 'rebalance:s2p:2026-09-29'),
         ('PENDING', 'SELL', 25.0, 'AAPL', 'rebalance:s2p:2026-09-29')]
+
+
+# ---------------------------------------------------------------------------
+# NEW-WP-16-3: a reduction resting at the broker under a FAILED proposal
+# ---------------------------------------------------------------------------
+#
+# Found while asking whose working orders a fix of BUG-09 has to look at. A proposal can be FAILED and
+# still have an order at the broker: when `mmr approve` sends a SELL that crosses the account's position,
+# the server places the reduction and refuses the opening remainder, and the SDK ends the proposal FAILED
+# carrying the reduction's order id (trader/sdk.py: "A refused opening half does not erase the already
+# submitted reduction"). The rebalancer reads EXECUTED proposals only (fills.executed_order_ids), so that
+# order is asked about by nobody: once it has FILLED the sale is never journaled - BUG-37, pinned in the
+# spec - and while it is still WORKING it is not a working order of the sleeve to anything the rebalancer
+# computes. That second half is pinned here. It is not BUG-09's: the fix of BUG-09 that refuses while
+# any order `reconcile` reports as working leaves it exactly as it is, because `reconcile` does not
+# report this one.
+
+def _a_reduction_rests_under_a_failed_proposal() -> Sleeve:
+    """The sleeve holds 100 AAA (journaled) and AAA has left its targets: SELL 100 is proposed. Before it
+    is approved, 40 AAA are sold outside the sleeve - the account holds 60. `mmr approve` sends SELL 100:
+    the server places the 60-share reduction, refuses the 40-share opening remainder, and the SDK ends
+    the proposal FAILED carrying the reduction's order id. Approved after the close, the reduction rests."""
+    sleeve = Sleeve(WEIGHTS[2], seed={'AAA': 100}, band='0')                 # targets: BBB, CCC, DDD
+    _, (sale,) = sleeve.propose(sells_only=True)
+    sleeve.broker.trade_outside_the_sleeve('AAA', -40.0)
+    reduction = sleeve.broker.submit(sale.id, 'AAA', 'SELL', 60.0)
+    sleeve.gateway.proposals[sleeve.gateway.proposals.index(sale)] = dataclasses.replace(
+        sale, status='FAILED', order_ids=(reduction.order_id,),
+        metadata={**sale.metadata, 'submission_quantity': 100.0})
+    return sleeve
+
+
+def test_the_scenario_a_reduction_rests_at_the_broker_under_a_failed_proposal():
+    """The state of the world, and nothing about what the rebalancer makes of it: this must stay true
+    under a repair of BUG-37, of BUG-09, or of both."""
+    sleeve = _a_reduction_rests_under_a_failed_proposal()
+    try:
+        bought, sale = sleeve.gateway.proposals
+        assert (bought.status, tuple(bought.order_ids)) == ('EXECUTED', (901,))
+        assert (sale.status, sale.action, sale.quantity, sale.symbol, tuple(sale.order_ids)) == (
+            'FAILED', 'SELL', 100.0, 'AAA', (902,))
+        assert [(o.order_id, o.action, o.status, o.remaining) for o in sleeve.broker.working_orders()] == [
+            (902, 'SELL', 'PreSubmitted', 60.0)]
+        assert (sleeve.held('AAA'), sleeve.journal('AAA'), sleeve.broker.positions['AAA'], sleeve.working('AAA')) == (
+            100.0, 100.0, 60.0, -60.0)
+        sleeve.check()                                       # sixty of its hundred are being sold: nothing twice
+    finally:
+        sleeve.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='NEW-WP-16-3: a reduction resting at the broker under a FAILED proposal that carries its '
+                          'order id (what `approve` leaves when the opening half of a position-crossing SELL is '
+                          'refused: trader/sdk.py:2740) is not looked at - fills.executed_order_ids reads EXECUTED '
+                          'proposals only - so `propose --sells-only` creates SELL 60 AAA beside the working SELL '
+                          '60, of the 60 the account holds. The working half of BUG-37; a fix of BUG-09 that '
+                          'refuses for the working orders `reconcile` reports leaves it open')
+def test_a_reduction_resting_under_a_failed_proposal_is_not_sold_a_second_time():
+    """Either answer is right: create nothing, or wait - not a second sale of the same sixty shares."""
+    sleeve = _a_reduction_rests_under_a_failed_proposal()
+    try:
+        _the_scenario_is((sleeve.working('AAA'), sleeve.broker.positions['AAA'], sleeve.asked_twice()) == (-60.0, 60.0, {}),
+                         'SELL 60 AAA is working under a FAILED proposal, the account holds 60, nothing asked twice yet')
+        sleeve.propose(sells_only=True)
+        assert sleeve.asked_twice() == {}
+    finally:
+        sleeve.close()
+
+
+def test_control_once_that_reduction_has_been_cancelled_the_sleeve_sells_what_the_account_holds_once():
+    """With nothing resting, SELL 60 is the right batch: the account holds sixty of the sleeve's hundred
+    (the clamp to IB), and they are asked for once."""
+    sleeve = _a_reduction_rests_under_a_failed_proposal()
+    try:
+        (reduction,) = sleeve.broker.working_orders()
+        sleeve.broker.cancel(reduction.order_id)
+        code, created = sleeve.propose(sells_only=True)
+        assert code == 0 and [(r.action, r.quantity, r.symbol) for r in created] == [('SELL', 60.0, 'AAA')]
+        assert sleeve.asked_twice() == {}
+    finally:
+        sleeve.close()
 
 
 # ---------------------------------------------------------------------------
