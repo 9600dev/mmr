@@ -79,9 +79,17 @@ was not sent at all before" is not the whole of either:
 
   In both, the strategy's own SELL goes out in the pass that drops the number, where
   before it was never sent;
-* for a REJECTED other proposal the strategy's SELL went out before the check too, one
-  attempt later. With the check it is on the wire in the same management pass, never a
-  later one.
+* the strategy's SELL did go out before the check in some states: wherever the executor
+  read the answer to its approval of the OTHER proposal as a clean refusal - nothing was
+  sent - it filed the close REJECTED, and a second close sold in the same management
+  pass. Two kinds of that state are driven here. A REJECTED other row: the resume is
+  refused in so many words ('is REJECTED, not PENDING'). And a PENDING or an APPROVED
+  other proposal whose ORDER the trader refuses without sending it - an opening the risk
+  gate refuses, for want of a price (market data dark) or for its size; there the
+  executor's call had reached the trader, and the other proposal was left FAILED: spent
+  by the executor, on nobody's request. With the check that first, wasted attempt is not
+  made, the other proposal stays as it was, and the SELL is on the wire in the same
+  management pass, never a later one.
 """
 import contextlib
 import functools
@@ -433,12 +441,12 @@ def test_the_resumed_closes_pass_through_the_check():
 EXECUTOR = 'native_owner|mmr:auto-*'
 
 
-def _native(tmp_path, monkeypatch, name, protective_pct):
+def _native(tmp_path, monkeypatch, name, protective_pct, held=100):
     clock = Clock()
     executor_environment(monkeypatch, clock, protective_pct=protective_pct)
     directory = tmp_path / name
     directory.mkdir()
-    ctx = native_stack(directory, monkeypatch, held=100)
+    ctx = native_stack(directory, monkeypatch, held=held)
     ctx.clock = clock
     return ctx
 
@@ -780,9 +788,12 @@ def test_a_retried_close_leaves_the_other_proposal_alone_and_sells_its_own_holdi
     the number the close recorded is carried, in the (older) proposal store, by a BUY 9 that
     is not the strategy's. Before the fix: PENDING - the BUY was approved and placed as the
     close's order; APPROVED - it was re-sent; EXPIRED, EXECUTED, FAILED - nothing was placed
-    and the close stayed UNKNOWN on a proposal that was never its own; REJECTED - the one
-    status for which the strategy's SELL did go out, one attempt later (the test after the
-    next: with the check it is never later)."""
+    and the close stayed UNKNOWN on a proposal that was never its own; REJECTED - the
+    strategy's SELL did go out, one attempt later, because the executor read 'is REJECTED,
+    not PENDING' as a clean refusal of the close. (It read the trader's refusal of the other
+    proposal's ORDER the same way: not of this BUY 9, which the trader places, but of an
+    opening the risk gate refuses. Both are stated further down, under 'Where the close went
+    out BEFORE the check too': with the check the SELL is never later.)"""
     ctx = native_stack(tmp_path, monkeypatch, held=100)
     try:
         conid = ctx.contract.conId
@@ -1275,23 +1286,30 @@ def test_an_operators_approved_sell_that_was_never_sent_stays_unsent_when_no_num
 
 
 # ---------------------------------------------------------------------------
-# The one state in which the close went out BEFORE the check too: the other proposal REJECTED.
+# Where the close went out BEFORE the check too: the executor read the answer to its approval
+# of the other proposal as a clean refusal. The other row REJECTED; the other proposal's order
+# refused by the trader without being sent.
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('held,sold_outside_to,quantity', [(100, None, 4.0), (0, 3, 3.0)],
                          ids=['the account as it was', 'one of the four sold outside before the retry'])
 def test_where_the_close_went_out_before_the_check_it_goes_out_no_later_with_it(
         tmp_path, monkeypatch, clock, held, sold_outside_to, quantity):
-    """"A foreign number is a state in which the exit was not sent at all" is true of five of
-    the six statuses the other proposal can be in - not of REJECTED. There the resume of the
-    other proposal is refused in so many words ('is REJECTED, not PENDING'), the executor
-    reads that as a clean refusal of the close, and the standing request is retried with a
-    proposal of its own: the strategy's SELL went out before the check as well, one attempt
-    later. With the check that first, wasted attempt is not made. So this is the state in
-    which the check could have DELAYED an exit, and it does not: counted in management
-    passes, the SELL is on the wire no later with the check than as it was - with the
-    account unchanged, and when the fresh proposal is sized to a position that moved (the
-    trader then refuses the re-used intent id once, in both)."""
+    """"A foreign number is a state in which the exit was not sent at all" is not true of
+    every such state. Wherever the executor read the answer to its approval of the OTHER
+    proposal as a clean refusal, it filed the close REJECTED and the standing request was
+    retried with a proposal of its own: the strategy's SELL went out before the check as
+    well, one attempt later. Those are the states in which the check could have DELAYED an
+    exit, and two kinds of them are driven. This test is the first, a REJECTED other row:
+    the resume is refused in so many words ('is REJECTED, not PENDING'). The test after it
+    is the second: a PENDING or an APPROVED other proposal whose order the trader refuses
+    without sending it.
+
+    With the check the first, wasted attempt is not made, and the exit is not delayed:
+    counted in management passes, the SELL is on the wire no later with the check than as
+    it was - with the account unchanged, and when the fresh proposal is sized to a position
+    that moved (with the check the trader then refuses the re-used intent id once and a
+    second close sells: one refused attempt, as there was before the check)."""
     def passes_until_the_sell(bookkeeping):
         with contextlib.ExitStack() as stack:
             if not bookkeeping:
@@ -1338,3 +1356,119 @@ def test_where_the_close_went_out_before_the_check_it_goes_out_no_later_with_it(
                         [('REJECTED', 'intent ID reused with a different account or payload'), ('WORKING', '')])
     # Either way it is on the wire in the same management pass, or an earlier one.
     assert with_the_check.index(1) <= as_it_was.index(1), (with_the_check, as_it_was)
+
+
+def _market_data_goes_dark(ctx):
+    """No quote anywhere: not for the SDK, and not for the trader's own valuation of an opening."""
+    def dark(*args, **kwargs):
+        raise ConnectionError('market data farm connection is broken')
+
+    ctx.sdk.snapshot = dark
+    ctx.rpc.get_snapshot = dark
+    ctx.server.client.get_snapshot = mock.AsyncMock(side_effect=dark)
+    ctx.server.client.ib.tickers = lambda: []
+
+
+def _at_the_broker(ctx):
+    """(market SELLs, stop placements, cancels) the broker has received so far."""
+    return (len([trade for trade in ctx.server.placed
+                 if trade.order.action == 'SELL' and trade.order.orderType == 'MKT']),
+            len([trade for trade in ctx.server.placed if trade.order.orderType == 'STP']),
+            len(ctx.cancel_calls))
+
+
+NO_PRICE = 'Risk gate: no price available to value the position'
+TOO_LARGE = 'Risk gate: position concentration too high'
+# The other proposal is an operator's BUY that the trader REFUSES without sending anything:
+# (what it is, the account before the strategy's 4, what the account holds at the retry, what
+# the strategy then sells) -> (its quantity, already APPROVED by its owner, market data dark,
+# how the risk gate's refusal begins)
+REFUSED_BY_THE_TRADER = {
+    ('PENDING, and there is no price to value it', 100, None, 4.0): (9, False, True, NO_PRICE),
+    ('PENDING, no price, and one of the four sold outside before the retry', 0, 3, 3.0): (9, False, True, NO_PRICE),
+    ('PENDING, and far over the position limit', 100, None, 4.0): (5_000_000, False, False, TOO_LARGE),
+    ('APPROVED and never sent, and there is no price to value it', 100, None, 4.0): (9, True, True, NO_PRICE),
+}
+
+
+@pytest.mark.parametrize('the_other,held,sold_outside_to,quantity', list(REFUSED_BY_THE_TRADER),
+                         ids=[case[0] for case in REFUSED_BY_THE_TRADER])
+def test_where_the_trader_refused_the_other_proposals_order_the_close_goes_out_no_later_with_the_check(
+        tmp_path, monkeypatch, the_other, held, sold_outside_to, quantity):
+    """The other state in which the close went out before the check too: the number names a
+    PENDING or an APPROVED proposal whose ORDER the trader refuses without sending it - here
+    an operator's BUY the risk gate refuses, for want of a price (market data dark) or for
+    its size. Beside the strategy's own stop.
+
+    AS IT WAS - and on 4e44d43, the unit's base, where there is no check, measured in a
+    tree of it: the same counts after each pass, calls, rows and filings - the executor's
+    resume put the OTHER proposal to the trader (one call under 'proposal:N'); the risk gate
+    refused it and nothing was sent; that left the operator's proposal FAILED - spent by the
+    executor, on nobody's request; the close was filed REJECTED ('refused, nothing sent') and
+    a second close sold, in the same management pass.
+
+    WITH the check no call is made for the other proposal, its row stays exactly as it was
+    (PENDING, or APPROVED), and the same close sells under its own intent id - or, where the
+    position moved, the trader refuses the re-used intent id once and a second close sells:
+    one refused attempt, as before. So the exit is not delayed here either: after each of
+    six management passes the broker has received the same with the check as it had before
+    it - one SELL from the first pass on, the one stop placed for the holding, and its one
+    cancel, made by the close."""
+    amount, approved, dark, refusal = REFUSED_BY_THE_TRADER[(the_other, held, sold_outside_to, quantity)]
+
+    def six_passes(bookkeeping):
+        with contextlib.ExitStack() as stack:
+            if not bookkeeping:
+                stack.enter_context(_the_bookkeeping_switched_off())
+            ctx = _native(tmp_path, monkeypatch, 'with' if bookkeeping else 'without', '8', held=held)
+            try:
+                executor = ctx.executor
+                close = _a_holding_whose_close_was_refused_once(ctx, monkeypatch, ctx.clock)
+                assert _at_the_broker(ctx) == (0, 1, 1), 'premise: the refused close had cancelled the stop'
+                other = _operators_proposal(ctx, 'BUY', amount, 'not reviewed yet')
+                if approved:
+                    assert ctx.proposals.try_transition(other, 'PENDING', 'APPROVED')
+                before = _row(ctx.proposals, other)
+                executor.intents.update(close, proposal_id=int(other))
+                if dark:
+                    _market_data_goes_dark(ctx)
+                if sold_outside_to is not None:
+                    ctx.server.inventory = sold_outside_to
+                after_each_pass = []
+                for _pass in range(6):
+                    executor.manage_positions()
+                    after_each_pass.append(_at_the_broker(ctx))
+                return dict(
+                    after_each_pass=after_each_pass, before=before, after=_row(ctx.proposals, other),
+                    sells=[order for order in _orders(ctx.server.placed[1:]) if order[:2] == ('SELL', 'MKT')],
+                    put_to_the_trader=[(call['action'], float(call['quantity'])) for call in ctx.rpc_calls
+                                       if call.get('client_intent_id') == f'proposal:{other}'],
+                    attempts=[(intent['status'], intent['payload'].get('error') or '')
+                              for intent in executor.intents.all(kind='CLOSE')])
+            finally:
+                ctx.stop()
+
+    with_the_check, as_it_was = six_passes(True), six_passes(False)
+
+    # At the broker, after each pass: one SELL, the holding's one stop, its one cancel - the same.
+    assert with_the_check['after_each_pass'] == as_it_was['after_each_pass'] == [(1, 1, 1)] * 6
+    # The SELL is the strategy's, for what it holds - with the check and as it was.
+    for run in (with_the_check, as_it_was):
+        (_action, _order_type, sold, reference), = run['sells']
+        assert sold == quantity and reference.startswith('native_owner|mmr:auto-')
+    # As it was, the executor put the other proposal to the trader, which refused it: the first
+    # attempt was spent on it, the operator's proposal was left FAILED, and a second close sold.
+    assert as_it_was['put_to_the_trader'] == [('BUY', float(amount))]
+    assert as_it_was['before'][3] == ('APPROVED' if approved else 'PENDING')
+    assert (as_it_was['after'][3], as_it_was['after'][5]) == ('FAILED', [])
+    (first, error), second = as_it_was['attempts']
+    assert first == 'REJECTED' and error.startswith(refusal) and second == ('WORKING', '')
+    # With the check nothing is asked of the trader for it and its row is as it was...
+    assert with_the_check['put_to_the_trader'] == [] and with_the_check['after'] == with_the_check['before']
+    assert with_the_check['before'][3] == ('APPROVED' if approved else 'PENDING')
+    # ...and the same close sells under its own intent id - unless the fresh proposal is sized
+    # to a position that moved: the trader refuses that once, and a second close sells.
+    own = with_the_check['sells'][0][3].split(':')[1]
+    assert with_the_check['attempts'] == (
+        [('WORKING', f'RETRYABLE: intent {own}: {TRANSIENT}')] if sold_outside_to is None else
+        [('REJECTED', 'intent ID reused with a different account or payload'), ('WORKING', '')])
