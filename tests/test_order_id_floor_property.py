@@ -27,19 +27,22 @@ read when the connection's first order is placed: an exit does not wait for
 it).
 
 The last section is about an id the durable journal never heard of: one the
-Trader could reserve only in memory, because the reservation write failed.
-What becomes of it is pinned three ways: a defect (the same trader process
-hands it out again after a gateway restart, ``xfail(strict)``), a protection
-that is ib_async's and not the floor's (after a trader restart, the broker's
-report of an order still working), and a limit that is the design's (after a
-trader restart, an order that has finished).
+Trader could reserve only in memory, because the reservation write failed or
+because the claim itself had to be made in memory. What becomes of it is
+pinned three ways: the floor counts it for as long as the trader process
+lives (owner decision 73, 2026-12-13: "id floor includes in-memory
+reservations" - it was handed out again after a gateway restart, BUG-150), a
+protection that is ib_async's and not the floor's (after a trader restart, the
+broker's report of an order still working), and a limit that is the design's
+(after a trader restart, an order that has finished).
 
 Nothing here fakes ib_async: a real ``IB`` is driven to its API-ready state
 (tests/ib3_harness.py), ids come from ib_async's own allocator, orders go out
 through ``IB.placeOrder`` and the ids are read back from the protobuf frames
 it writes. Only the socket is replaced. Nothing fakes the Trader's journals
 either: an id "reserved only in memory" is one the Trader's own fallback put
-there (``reserve_broker_order``), after the durable write was made to fail.
+there (``reserve_broker_order``, or ``_run_order_intent`` for a claim), after
+the durable write was made to fail.
 """
 import asyncio
 import collections
@@ -50,12 +53,12 @@ from unittest.mock import MagicMock
 
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
-from ib_async import IB, Stock
+from ib_async import IB, Position, Stock
 from ib_async._pb import OpenOrder_pb2, OrderState_pb2, PlaceOrderRequest_pb2
 
 from ib3_harness import PLACE_ORDER, make_ready, order_ids_sent, proto_frame, sent_messages
 from trader.common.ib_compat import new_limit_order, new_stop_order
-from trader.common.reactivex import EventSubject
+from trader.common.reactivex import EventSubject, SuccessFail
 from trader.data.server_order_journal import ServerOrderJournal
 from trader.listeners.ibreactive import IBAIORx
 from trader.trading.trading_runtime import Trader, _CURRENT_INTENT, _CURRENT_JOURNAL
@@ -146,6 +149,33 @@ class _Desk:
                 del self.journal.reserve_order
             _CURRENT_JOURNAL.reset(journal_token)
             _CURRENT_INTENT.reset(intent_token)
+
+    async def place_exit_whose_claim_cannot_be_written(self, error):
+        """One exit through the Trader's own ``_run_order_intent`` while the
+        durable CLAIM raises ``error``: the Trader claims the reduction in its
+        in-memory journal, and the reservation is made there. Returns the id
+        written to the wire."""
+        self.intents += 1
+        intent = f'intent-{self.intents}'
+        self.server.get_positions = lambda: [Position(ACCOUNT, HELD, 100, 10.0)]    # the stop reduces a long
+
+        async def protect(contract, action, quantity):
+            order = new_stop_order(action, quantity, 8, account=ACCOUNT, orderRef='owner', tif='GTC')
+            await self.server.reserve_broker_order(order, is_exit=True, contract=contract)
+            await asyncio.wait_for(await self.adapter.subscribe_place_order(contract, order), timeout=30.0)
+            return SuccessFail.success(obj=order.orderId)
+
+        before = len(order_ids_sent(self.frames[-1]))
+        self.journal.claim = MagicMock(side_effect=error)
+        try:
+            result = await self.server._run_order_intent('protective', intent, protect, (HELD, 'SELL', 1), {})
+        finally:
+            del self.journal.claim
+        assert result.is_success(), result.error
+        wire_ids = order_ids_sent(self.frames[-1])
+        assert len(wire_ids) == before + 1 and wire_ids[-1] == result.obj
+        self.intent_of[result.obj] = intent
+        return result.obj
 
     def finish(self, order_id):
         """The broker proved the order finished: its reservation is retired,
@@ -633,20 +663,125 @@ async def _an_exit_reserved_only_in_memory(desk):
     return in_memory_only
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'WP-14 finding (no register id yet): an order id the Trader reserved only in its in-memory journal (an '
-    'exit sent while the durable reservation could not be written) is not in the durable floor, so when '
-    'the gateway restarts its counter the same trader process hands the id out a second time'))
 @pytest.mark.asyncio
 async def test_an_id_used_by_an_exit_recorded_only_in_memory_is_not_handed_out_again(desk):
-    """The trader process lives on and still holds the reservation; the floor
-    is read from the durable journal alone."""
+    """The trader process lives on and still holds the reservation. The floor
+    was read from the durable journal alone and the id went out a second time
+    (BUG-150: 53, 53 on the wire); it now counts what the in-memory journal
+    holds as well (decision 73)."""
     in_memory_only = await _an_exit_reserved_only_in_memory(desk)
 
     desk.connect(10)                                        # the gateway was recreated
 
     assert await desk.place() != in_memory_only
     assert len(set(desk.wire_ids())) == len(desk.wire_ids()), f'an order id went out twice: {desk.wire_ids()}'
+
+
+@pytest.mark.asyncio
+async def test_the_next_ids_after_one_held_only_in_memory_are_the_ones_above_it(desk):
+    """The number, not only "another one": 54 and 55 follow the 53 that only
+    the in-memory journal holds, whatever the recreated gateway announces
+    below it; the durable journal learns of them and never of 53."""
+    in_memory_only = await _an_exit_reserved_only_in_memory(desk)
+
+    desk.connect(10)
+
+    assert [await desk.place(), await desk.place(is_exit=False)] == [in_memory_only + 1, in_memory_only + 2]
+    assert desk.reserved_ids() == [50, 51, 52, 54, 55]
+    assert desk.wire_ids() == [50, 51, 52, 53, 54, 55]
+
+
+@pytest.mark.asyncio
+async def test_an_id_held_only_in_memory_stays_out_of_use_after_its_exit_has_finished(desk):
+    """The floor is over the ids EVER used. A finished exit is not reported
+    by the broker as working, so the in-memory journal's settled row is the
+    only thing in the process that still names its id: a floor over the
+    unsettled rows alone hands out 53 again."""
+    in_memory_only = await _an_exit_reserved_only_in_memory(desk)
+    in_memory = desk.server._emergency_order_journal
+    in_memory.settle_reservations([(desk.intent_of[in_memory_only], CLIENT_ID, in_memory_only)])
+    assert in_memory.list_reservations(ACCOUNT) == [], 'the exit has finished: nothing unsettled is left'
+
+    desk.connect(10)
+
+    assert await desk.place() == in_memory_only + 1
+    assert len(set(desk.wire_ids())) == len(desk.wire_ids()), f'an order id went out twice: {desk.wire_ids()}'
+
+
+@pytest.mark.asyncio
+async def test_an_id_reserved_under_a_claim_made_in_memory_is_not_handed_out_again(desk):
+    """The second way an id is known to the in-memory journal alone (triage
+    note T08): the durable CLAIM cannot be written, the Trader claims the
+    exit in memory and the reservation is made there - no durable write was
+    even tried for it. Measured before the change: durable ids [50, 51, 52],
+    53 under the in-memory claim, and after the gateway's counter restarted
+    at 10 the wire read [50, 51, 52, 53, 53]."""
+    desk.start_process()
+    desk.connect(50)
+    assert [await desk.place() for _ in range(3)] == [50, 51, 52]
+    claimed_in_memory = await desk.place_exit_whose_claim_cannot_be_written(OSError('database is locked'))
+    in_memory = desk.server._emergency_order_journal
+    assert [(row['client_id'], row['order_id']) for row in in_memory.list_reservations(ACCOUNT)] == [
+        (CLIENT_ID, claimed_in_memory)]
+    assert claimed_in_memory == 53 and desk.journal.max_order_id(CLIENT_ID) == 52
+
+    desk.connect(10)                                        # the gateway was recreated
+
+    assert await desk.place() == 54
+    assert desk.wire_ids() == [50, 51, 52, 53, 54]
+
+
+@pytest.mark.asyncio
+async def test_with_the_durable_journal_unreadable_at_the_reconnect_the_in_memory_ids_still_count(desk):
+    """The hours in which an id is reserved in memory are the hours in which
+    the durable journal cannot be read either. The in-memory ids are counted
+    whether or not the durable read answers - the recreated gateway announces
+    53, the very id the in-memory exit used - and the connection is still not
+    considered floored: the durable read is made again at the next order."""
+    in_memory_only = await _an_exit_reserved_only_in_memory(desk)
+    desk.connect(in_memory_only)                            # the gateway says 53 is next
+    readable = desk.server.server_order_journal
+
+    def unreadable():
+        raise OSError('database is locked')
+
+    desk.server.server_order_journal = unreadable
+    in_the_dark = await desk.place()
+    assert getattr(desk.server, '_order_id_floor_ib', None) is not desk.sessions[-1], (
+        'the durable journal was not read: this connection is not floored yet')
+    desk.server.server_order_journal = readable
+
+    assert in_the_dark == in_memory_only + 1, f'an order id went out twice: {desk.wire_ids()}'
+    assert await desk.place() == in_memory_only + 2
+    assert desk.server._order_id_floor_ib is desk.sessions[-1], 'the floor is taken once the journal can be read'
+    assert desk.wire_ids() == [50, 51, 52, 53, 54, 55]
+
+
+def _the_in_memory_journal_cannot_be_asked(desk):
+    desk.server._emergency_order_journal.max_order_id = MagicMock(side_effect=RuntimeError('dictionary changed size'))
+    return 53       # the durable floor still stands: above 52, the highest id the durable journal holds
+
+
+def _the_allocator_refuses_a_floor(desk):
+    desk.sessions[-1].client.updateReqId = MagicMock(side_effect=RuntimeError('no allocator'))
+    return 10       # nothing could be raised: the gateway's counter as it stood
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', [_the_in_memory_journal_cannot_be_asked, _the_allocator_refuses_a_floor],
+                         ids=['the-in-memory-journal-raises', 'updateReqId-raises'])
+async def test_an_exit_is_placed_whatever_fails_while_the_in_memory_ids_are_counted(desk, failure):
+    """Every order awaits the floor, so nothing in it may stop one. When the
+    in-memory journal cannot be asked, or ib_async refuses the floor, the
+    exit goes out on the counter as it stands - the limit that remains, by
+    name: with the in-memory ids unread the next id can be 53 again - and
+    the failure of the in-memory part does not take the durable part with it."""
+    await _an_exit_reserved_only_in_memory(desk)
+    desk.connect(10)
+    expected = failure(desk)
+
+    assert await desk.place() == expected, 'the exit was not placed on the counter that was left in force'
+    assert desk.wire_ids()[-1] == expected
 
 
 # When the trader restarts as well, nothing of its own remembers the id: the

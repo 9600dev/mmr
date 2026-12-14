@@ -164,6 +164,21 @@ class EmergencyOrderJournal:
             row['orders'].append(identity)
         row['status'] = 'SUBMITTING'
 
+    def max_order_id(self, client_id: int) -> int:
+        """Highest broker order id this journal holds for ``client_id`` (0 if
+        none), settled reservations included.
+
+        An id reserved here was never written to the durable journal, so
+        ``ServerOrderJournal.max_order_id`` does not know it: the exit that
+        went out as order 53 while the reservation could not be written was
+        followed, after the gateway's counter restarted, by another order 53
+        from the same process. A finished order keeps its id out of use like a
+        working one (the journals key a physical order by client and order
+        id), so ``settled`` is not looked at.
+        """
+        return max((int(item['order_id']) for item in list(self._reservations.values())
+                    if item['client_id'] == client_id), default=0)
+
     def finish(self, intent_id: str, status: str, error: str = '', outcome=None) -> None:
         self.rows[intent_id].update(status=status, error=error, outcome=outcome)
 

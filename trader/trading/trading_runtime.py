@@ -3682,23 +3682,49 @@ class Trader():
 
     async def _floor_order_ids(self) -> None:
         """Once per IB connection: never allocate an order id this client has
-        used before. See ServerOrderJournal.max_order_id. A journal that
-        cannot be read leaves IB's own counter in force — an exit must not
-        wait on this."""
+        used before. See ServerOrderJournal.max_order_id, and
+        EmergencyOrderJournal.max_order_id for the ids this process reserved
+        in memory only. A journal that cannot be read leaves IB's own counter
+        in force, raised above the in-memory ids when there are any — an exit
+        must not wait on this."""
         ib = self.client.ib
         if getattr(self, '_order_id_floor_ib', None) is ib:
             return
+        # What this process's in-memory journal holds comes first and has a
+        # guard of its own. An id reserved there (an exit sent while its
+        # reservation or its claim could not be written) is unknown to the
+        # durable journal, so the floor read from that alone handed it out
+        # again when the gateway's counter restarted: 53 twice on the wire.
+        # Not inside the guard below - the durable read aborts that one, and
+        # these are the ids of exactly the hours in which it does - and not
+        # outside any: every order awaits this, and nothing here may stop one.
+        in_memory = 0
+        try:
+            emergency = getattr(self, '_emergency_order_journal', None)
+            held = emergency.max_order_id(self.trading_runtime_ib_client_id) if emergency is not None else 0
+            if type(held) is int and held > 0:  # only ever a whole number: ib_async counts on from it
+                in_memory = held
+                ib.client.updateReqId(in_memory + 1)
+        except Exception as ex:
+            in_memory = 0
+            logging.warning('could not floor order ids from the in-memory order journal (%s)', ex)
         try:
             journal = await asyncio.to_thread(self.server_order_journal)
             top = await asyncio.to_thread(journal.max_order_id, self.trading_runtime_ib_client_id)
             if top > 0:
                 ib.client.updateReqId(top + 1)
+            if max(top, in_memory) > 0:
                 logging.info('order ids for client %s start above %d (highest id ever reserved)',
-                             self.trading_runtime_ib_client_id, top)
+                             self.trading_runtime_ib_client_id, max(top, in_memory))
             self._order_id_floor_ib = ib
         except Exception as ex:
-            logging.warning('could not floor order ids from the journal (%s); using the '
-                            "gateway's counter as is", ex)
+            if in_memory > 0:
+                logging.warning('could not floor order ids from the journal (%s); they start above %d, the '
+                                'highest id the in-memory order journal holds, and the journal is read again '
+                                'at the next order', ex, in_memory)
+            else:
+                logging.warning('could not floor order ids from the journal (%s); using the '
+                                "gateway's counter as is", ex)
 
     async def reserve_broker_order(self, order: Order, is_exit: bool = False,
                                    contract: Optional[Contract] = None) -> None:
