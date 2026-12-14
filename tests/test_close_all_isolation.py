@@ -20,6 +20,12 @@ What holds now:
    ``buy`` and ``sell`` report it; it is sent ONCE.
 4. A row whose size is not a number (BUG-24) is listed as unreadable, gets no
    order, and is named among the unconfirmed; the other rows are closed.
+5. Rule 1 holds for the REPORT of a close that raised as well: when the line
+   that says "UNKNOWN" cannot itself be printed (the write ends in an
+   exception), the positions after it are still attempted, once each, and the
+   position is named at the end. (A closed stdout is not that: Rich ends the
+   process there with SystemExit, which nothing in this loop catches - the
+   owner's decision 22, not this repair.)
 
 What is NOT changed, and is pinned as it stands in
 tests/invariants/test_close_all_liquidation.py: the cancel-all still comes
@@ -145,6 +151,38 @@ def test_a_close_that_comes_back_with_no_answer_is_reported_unknown_and_the_othe
 
     assert rpc.orders == [SELL_F, SELL_WDS, COVER_T]
     assert 'Close F: UNKNOWN - ' in result.flat and '(the order may have been placed; check `mmr orders`)' in result.flat
+    assert 'close-all-positions: 1 of 3 position(s) NOT confirmed closed: F.' in result.flat
+    assert result.returncode == 1
+
+
+@pytest.mark.parametrize('write_ends_in', [
+    OSError(5, 'Input/output error'),
+    UnicodeEncodeError('ascii', 'Close F: UNKNOWN \u2014', 17, 18, 'ordinal not in range(128)'),
+    RuntimeError('the console could not render the line'),
+], ids=lambda error: type(error).__name__)
+def test_an_unknown_line_that_cannot_be_printed_does_not_strand_the_positions_after_it(write_ends_in, monkeypatch):
+    """Rule 5. F's close comes back as no answer, and the line that reports it
+    raises where it is written. That exception left the loop: WDS and T were
+    never attempted, with every stop already cancelled."""
+    import trader.mmr_cli as cli
+    printed = cli._print_words
+
+    def a_console_that_cannot_write_one_line(message, style):
+        if str(message).startswith('Close F: UNKNOWN'):
+            raise write_ends_in
+        printed(message, style)
+
+    monkeypatch.setattr(cli, '_print_words', a_console_that_cannot_write_one_line)
+    rpc = AccountRpc(BOOK, place_order_simple=lambda **order: (
+        NOT_AN_ANSWER[0].of('place_order_simple') if int(order['contract'].conId) == 9599491
+        else SuccessFail.success()))
+
+    result = run_mmr(['close-all-positions', '--yes'], sdk_over(rpc))
+
+    assert rpc.orders == [SELL_F, SELL_WDS, COVER_T]            # each once: F is not sent again either
+    assert rpc.more_than_reads == ['cancel_all', 'place_order_simple', 'place_order_simple', 'place_order_simple']
+    assert 'Close F: UNKNOWN' not in result.flat                # the line that could not be written
+    assert [result.flat.count(f'Close {symbol}: submitted') for symbol in ('WDS', 'T')] == [1, 1]
     assert 'close-all-positions: 1 of 3 position(s) NOT confirmed closed: F.' in result.flat
     assert result.returncode == 1
 
