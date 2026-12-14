@@ -1546,9 +1546,17 @@ class AutoExecutor:
         if status == 'PENDING' and not detail:
             detail = ('the close is a durable request and is retried every management pass; '
                       f'`mmr strategies intents --strategy {strategy}` shows what it waits for')
-        return dict(strategy=strategy, conid=int(conid), quantity=held, status=status,
-                    order_ids=order_ids, intent_id=latest['intent_id'] if latest else None,
-                    emergency_pending=emergency, detail=detail)
+        report = dict(strategy=strategy, conid=int(conid), quantity=held, status=status,
+                      order_ids=order_ids, intent_id=latest['intent_id'] if latest else None,
+                      emergency_pending=emergency, detail=detail)
+        # What the close is waiting for, in the sentence the strategy log was
+        # given (BUG-168). A key of its own, present only while there is such
+        # a wait: ``detail`` keeps the words it has always had.
+        waits_for = (self._volatile('_close_wait_sentences', dict).get(latest['intent_id'])
+                     if latest is not None and status == 'PENDING' else None)
+        if waits_for:
+            report['waits_for'] = waits_for
+        return report
 
     def _adopt_legacy_holding_on_worker(self, strategy: str, conid: int, avg_cost: Optional[float]) -> dict:
         position = self.state.open_position(strategy, conid)
@@ -1710,6 +1718,12 @@ class AutoExecutor:
             if payload.get('deferred_at'):
                 notes.append(f"blocks opens; exit DEFERRED by the trader and retried with backoff "
                              f"({payload.get('deferred_reason')})")
+            elif (status in ('SUBMITTING', 'UNKNOWN', 'WORKING') and not payload.get('order_ids')
+                  and (payload.get('proposal_id') or payload.get('emergency') or 'cumulative_filled' in payload)):
+                # _advance_close's own condition for "wait for the trader's proof"
+                notes.append('blocks opens; exit pending: its earlier submission has no broker order on record '
+                             'and it is not retried until the trader proves nothing was sent or an operator '
+                             'resolves it (`mmr strategies resolve-intent`)')
             else:
                 notes.append('blocks opens; exit pending')
         elif kind == 'PROTECTIVE':
@@ -1718,6 +1732,10 @@ class AutoExecutor:
                              '`mmr strategies adopt NAME CONID --attest` for a legacy holding)')
             elif status != 'WORKING':
                 notes.append('blocks opens (protective placement not yet acknowledged)')
+                ids = payload.get('order_ids') or []
+                if not ids or not all(isinstance(oid, int) and not isinstance(oid, bool) and oid > 0
+                                      for oid in ids):
+                    notes.append('blocks exits and its own repair (no order number on record for it)')
         if (intent['strategy'], int(intent['conid'])) in emergency_keys:
             notes.append('emergency exit pending for this instrument')
         return '; '.join(notes) or 'none'
@@ -3090,6 +3108,111 @@ class AutoExecutor:
         self.intents.finish_exit_request(intent, token)
         self._advance_close(next_intent)
 
+    # -- an exit that is waiting says so (BUG-168) ------------------------------
+    #
+    # A strategy's close can wait inside _advance_close for as long as an
+    # operator takes to notice: behind an entry of its own with no broker
+    # order, behind a stop attempt with no order number, with its stop
+    # cancelled and the position unreadable, as a submission whose outcome is
+    # unknown, or behind a trader read that stays incomplete. Each of those
+    # was a bare ``return`` (measured: a SELL signal and four management
+    # passes, no SELL at the broker and not one record at INFO or above).
+    # Each now says so ONCE per close and cause - one log line - and keeps the
+    # sentence for the answer of `mmr close`. It reports and nothing else: no
+    # order, cancel, retry or resolution depends on anything kept here, and
+    # nothing is written to the decision log (whose 'open' / 'close' rows the
+    # per-bar dedup and the count of openings read).
+    CLOSE_WAIT_REPEAT_S = 300.0             # a line that is repeated while it lasts is said this often
+    CLOSE_WAIT_READ_AFTER_S = 60.0          # an incomplete read is an ordinary moment until it has lasted this long
+
+    @staticmethod
+    def _wait_now() -> float:
+        return time.time()
+
+    def _say_wait(self, key, cause: str, *, after_s: float = 0.0, repeat_s: Optional[float] = None) -> Optional[bool]:
+        """Is the wait ``cause`` of ``key`` to be said at this pass?
+
+        True: for the first time. False: again, ``repeat_s`` after it was
+        last said. None: not now - it was said and is not due again, or it
+        has not lasted ``after_s`` yet. A cause is said once however often
+        the wait changes to another cause and back; ``after_s`` counts from
+        the pass at which the wait became this cause.
+        """
+        waits = self._volatile('_waits_said', dict)
+        now = self._wait_now()
+        state: Optional[dict[str, Any]] = waits.get(key)
+        if state is None:
+            if len(waits) >= 256:
+                waits.clear()       # bounded: at worst a line is said once more than it had to be
+            state = {'cause': None, 'since': now, 'said': {}}
+            waits[key] = state
+        if state['cause'] != cause or now < state['since']:
+            state['cause'], state['since'] = cause, now     # a clock that ran backwards starts the count again
+        said: dict[str, float] = state['said']
+        last = said.get(cause)
+        if last is None:
+            if now - state['since'] < after_s:
+                return None
+        elif repeat_s is None or 0 <= now - last < repeat_s:
+            return None
+        said[cause] = now
+        return last is None
+
+    def _close_waits(self, intent: dict, cause: str, sentence: str, *, log=None, after_s: float = 0.0,
+                     repeat_s: Optional[float] = None) -> None:
+        """Say that the close ``intent`` is not going out, and why. Report only.
+
+        One line per close and cause (WARNING unless ``log`` says otherwise)
+        and the sentence kept for `mmr close` (_operator_close_report). Never
+        raises: what is said about a wait must not become a reason for the
+        close to fail.
+        """
+        try:
+            intent_id, strategy, conid = intent['intent_id'], intent['strategy'], intent['conid']
+            sentences = self._volatile('_close_wait_sentences', dict)
+            if len(sentences) >= 256 and intent_id not in sentences:
+                sentences.clear()
+            sentences[intent_id] = sentence
+            first = self._say_wait(('close', intent_id), cause, after_s=after_s, repeat_s=repeat_s)
+            if first is None:
+                return
+            (log or logging.warning)(
+                'auto-executor: CLOSE %s for %s conId %s is WAITING and has NOT been sent%s: %s',
+                intent_id, strategy, conid, '' if first else ' (still)', sentence)
+        except Exception:
+            try:
+                logging.exception('auto-executor: a waiting close could not be reported: %s',
+                                  intent.get('intent_id'))
+            except Exception:
+                pass
+
+    def _close_wait_over(self, intent: dict) -> None:
+        """The close left _advance_close's waits (sent, or finished): forget what was said."""
+        self._volatile('_waits_said', dict).pop(('close', intent['intent_id']), None)
+        self._volatile('_close_wait_sentences', dict).pop(intent['intent_id'], None)
+
+    def _close_wait_said(self, intent: dict, cause: str) -> bool:
+        state = self._volatile('_waits_said', dict).get(('close', intent['intent_id']))
+        return bool(state and cause in state['said'])
+
+    def _incomplete_read_words(self) -> str:
+        """What the trader's last account-wide snapshot said about itself.
+
+        Read from the snapshot this pass already holds - never a new request.
+        """
+        snapshot = (getattr(self, '_snapshot_cache', None) or {}).get(('', ()))
+        if not isinstance(snapshot, dict):
+            return 'the trader gave no completeness detail'
+        flags = ', '.join(f'{name}={snapshot[name]!r}' for name in (
+            'complete', 'orders_complete', 'executions_complete', 'positions_complete') if name in snapshot)
+        return f'the trader last answered {flags}' if flags else 'the trader gave no completeness detail'
+
+    @staticmethod
+    def _release_commands(strategy: str, conid, intent_id: str) -> str:
+        return (f'Inspect with `mmr strategies intents --strategy {strategy} --conid {conid}`; after confirming at '
+                f'the broker (`mmr orders`, `mmr trades`) that no order carries the intent id {intent_id}, '
+                f'release it with `mmr strategies resolve-intent {intent_id} --reason "..." --attest`')
+
     def _advance_close(self, intent):
         """Keep exit intent alive while cancelling conflicting executable work.
 
@@ -3102,8 +3225,10 @@ class AutoExecutor:
         foreign orders it named are no longer observed working.
         """
         self._reconcile_intent(intent)
-        if (intent['status'] in TERMINAL or intent['payload'].get('order_ids')
-                or intent['payload'].get('attribution_unresolved')):
+        if intent['status'] in TERMINAL or intent['payload'].get('order_ids'):
+            self._close_wait_over(intent)
+            return
+        if intent['payload'].get('attribution_unresolved'):
             return
         if intent['payload'].get('deferred_at') is not None:
             due = bool(intent['payload'].get('deferred_retry_requested')) or self._deferral_due(intent)
@@ -3132,6 +3257,15 @@ class AutoExecutor:
                                 intent['intent_id'], exc)
                 return
             if not snapshot.get('retry_safe', False):
+                proposal = intent['payload'].get('proposal_id')
+                self._close_waits(intent, 'unknown-close', (
+                    f"an earlier submission of this close ({intent['status']}"
+                    + (f', proposal #{proposal}' if proposal else '')
+                    + ') has no broker order on record and the trader has not proved that nothing was sent, so it '
+                    'is not sent again until the trader proves that or an operator resolves it. No sale is on '
+                    'record for this close, and the holding\'s protective stop is not put back while the close '
+                    'is on file: the holding may have NO stop. '
+                    + self._release_commands(intent['strategy'], intent['conid'], intent['intent_id'])))
                 return
             if intent['payload'].get('proposal_id'):
                 self.intents.update(intent, resume_approval=True)
@@ -3154,7 +3288,13 @@ class AutoExecutor:
                     continue
                 ids = opening['payload'].get('order_ids', [])
                 if not ids:
-                    return  # unresolved opening must be reconciled before exit size is final
+                    # unresolved opening must be reconciled before exit size is final
+                    self._close_waits(intent, f"behind-entry:{opening['intent_id']}", (
+                        f"it waits behind this strategy's own entry {opening['intent_id']} "
+                        f"({opening['status']}), which has no broker order on record: the size of the exit is not "
+                        'final until that entry is resolved, and the shares already held stay unsold meanwhile. '
+                        + self._release_commands(strategy, conid, opening['intent_id'])))
+                    return
                 if not all(self._cancel_order(oid) for oid in ids):
                     return
                 self._reconcile_intent(opening)
@@ -3165,6 +3305,15 @@ class AutoExecutor:
                 return
             broker, complete = self._position_snapshot()
             if not complete:
+                if not self._close_wait_said(intent, 'stop-cancelled-position-unreadable'):
+                    # (said already: this is that wait a pass later - its stop
+                    # is cancelled and the position still cannot be read)
+                    self._close_waits(intent, 'position-read', (
+                        "the trader's position read has stayed incomplete for longer than "
+                        f'{self.CLOSE_WAIT_READ_AFTER_S:g}s ({self._incomplete_read_words()}): the exit of this '
+                        'holding and the repair of its stop wait for a complete read; the close is sent at the '
+                        'first pass that has one. `mmr status` shows the trader\'s link to IB'),
+                        after_s=self.CLOSE_WAIT_READ_AFTER_S)
                 return
             broker_qty = broker.get(conid, 0.0)
             if not math.isfinite(broker_qty):
@@ -3175,6 +3324,12 @@ class AutoExecutor:
                 # incomplete position read above. Letting the protective lookup
                 # raise here escalated a routine, still-WAITING close into the
                 # emergency path: two independent submitters for one holding.
+                self._close_waits(intent, 'order-read', (
+                    "the trader's account-wide order snapshot has stayed incomplete for longer than "
+                    f'{self.CLOSE_WAIT_READ_AFTER_S:g}s ({self._incomplete_read_words()}): the exit of this '
+                    'holding and the repair of its stop wait for a complete read; the close is sent at the first '
+                    'pass that has one. `mmr status` shows the trader\'s link to IB and its execution journal'),
+                    after_s=self.CLOSE_WAIT_READ_AFTER_S)
                 return
             # Learn a certain DEFERRED verdict BEFORE cancelling our own stop:
             # if foreign working reductions already reserve the whole position
@@ -3192,7 +3347,14 @@ class AutoExecutor:
                 ids = protective['payload'].get('order_ids', [])
                 if not ids or not all(isinstance(oid, int) and not isinstance(oid, bool) and oid > 0
                                       for oid in ids):
-                    return  # a lost acknowledgment or legacy zero ID cannot release protection
+                    # a lost acknowledgment or legacy zero ID cannot release protection
+                    self._close_waits(intent, f"behind-stop-attempt:{protective['intent_id']}", (
+                        f"it waits behind the protective stop attempt {protective['intent_id']} "
+                        f"({protective['status']}), which has no order number on record: a stop may be working at "
+                        'the broker that cannot be cancelled by number, so the close is not sent, and that '
+                        'attempt also holds back the repair of the stop. '
+                        + self._release_commands(strategy, conid, protective['intent_id'])))
+                    return
                 for oid in ids:
                     if oid not in own:
                         own.append(oid)
@@ -3209,6 +3371,12 @@ class AutoExecutor:
             position = self.state.open_position(strategy, conid)
             broker, complete = self._position_snapshot()
             if not complete:
+                self._close_waits(intent, 'stop-cancelled-position-unreadable', (
+                    f"the holding's protective stop (order(s) {', '.join(str(oid) for oid in own) or 'none on record'}"
+                    ') has been cancelled for this close and the account position cannot be read '
+                    f'({self._incomplete_read_words()}): the holding has NO protective stop until the position '
+                    'reads again; the close is sent at the first pass that reads it. `mmr status` shows the '
+                    "trader's link to IB"))
                 return
             if not position or not self._close_entry_matches(intent, position):
                 self.intents.update(intent, status='RESOLVED',
@@ -3241,6 +3409,7 @@ class AutoExecutor:
                 return
             self.intents.update(intent, quantity=qty, ownership_epoch=epoch,
                                 ownership_started_at=position.get('ownership_started_at'))
+            self._close_wait_over(intent)
             self._submit_intent(intent)
         except Exception as exc:
             logging.warning('auto-executor: exit %s remains pending: %s', intent['intent_id'], exc)
