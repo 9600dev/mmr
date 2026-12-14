@@ -492,6 +492,17 @@ TARGETS = [
     # tests/test_rebalance_exact_journal_check.py), not by this pass.
     ("trader.rebalance.fills.unjournaled_fills", 10),
     ("trader.rebalance.fills.missing_by_ticker", 10),
+    # Fix unit D27 (owner decision 15, BUG-90 / BUG-28): what a trader.yaml
+    # states that nothing understands. usable_threshold - a float exactly for
+    # a finite number >= 0 that is not a boolean - is what the approver tier
+    # compares with; held_findings is the two policy values as a Trader holds
+    # them. The two functions that take text of any length (config_findings
+    # over a document, refusal_text over key names) are capped; their tables
+    # and properties are tests/test_config_findings.py.
+    "trader.trading.config_findings.usable_threshold",
+    "trader.trading.config_findings.held_findings",
+    ("trader.trading.config_findings.refusal_text", 10),
+    ("trader.trading.config_findings.config_findings", 10),
 ]
 
 

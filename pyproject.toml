@@ -428,6 +428,12 @@ only_mutate = [
     # "refused" is BUG-62 again - every exit of the instrument deferred behind
     # a journal row with no release.
     "trader/trading/reservation_release.py",
+    # D27 (owner decision 15, BUG-90 / BUG-28): what a trader.yaml states that
+    # nothing understands, the sentence an opening is refused with while such
+    # a finding stands, and which approver threshold is an amount. A finding
+    # that is missed is a written safety setting silently not in force; a
+    # threshold read where there is none is a tier that never asks for a key.
+    "trader/trading/config_findings.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -1061,4 +1067,11 @@ pytest_add_cli_args_test_selection = [
     # (tests/test_exits_behind_a_journal_only_row.py): its subject is what
     # reaches the broker, through trading_runtime.py, outside only_mutate.
     "tests/test_journal_only_rows.py",
+    # D27 (BUG-90 / BUG-28, owner decision 15): the oracle for
+    # config_findings.py - the known-key set against its three sources, the
+    # tables of thresholds, flags and limit sections, a key stated twice, the
+    # fixed sentence and the words it may not carry. NOT
+    # tests/test_exits_with_a_trader_yaml_that_is_not_understood.py: ninety-six
+    # service starts, which every surviving mutant would pay again.
+    "tests/test_config_findings.py",
 ]
