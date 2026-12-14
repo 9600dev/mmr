@@ -529,7 +529,10 @@ class TestCloseWithoutMarketData:
                 _stock(), 'SELL', equity_amount=None, quantity=100, limit_price=None,
                 market_order=True)
             assert result.is_success(), result.error
-            assert trader.client.get_snapshot.await_count == 1
+            # 1 until 2026-12: the one snapshot the direct path awaited for every
+            # order, under the account order lock. A quantity-specified order that
+            # only reduces requests none at all now (BUG-66, owner decision 16a).
+            assert trader.client.get_snapshot.await_count == 0
         finally:
             trader.order_tracker.close(timeout=1)
 
