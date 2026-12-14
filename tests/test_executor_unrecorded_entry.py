@@ -32,7 +32,11 @@ WHAT IT MUST NOT DO, each held by a test below:
   NOT written to. The executor has ONE worker thread: a second wait there is a wait in
   front of every exit queued behind the BUY. For the same reason a BUY that the intent
   journal dropped (``sqlite3.OperationalError`` - a held journal, after its 5 s) does not
-  have the journal read again: nothing is said for it, as before the change.
+  have the journal read again: nothing is said for it, as before the change;
+* ask the journal's file when the store has just failed: what holds one of the executor's
+  files can hold the other. Whether the entry's record exists is then answered from what
+  the executor last saw of the journal (all of it: the worker reads the whole journal
+  before a signal reaches the handler, and remembers what it writes), which costs no wait.
 
 Everything here goes through the real SDK (propose / approve), the proposal store, the
 request handlers and the coordinated Trader over a fake broker transport
@@ -108,6 +112,15 @@ def _hold_four(ctx):
     ctx.manager.manage_positions()
     assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId)['quantity'] == 4
     return entry
+
+
+def _hold_four_with_their_stop(ctx):
+    """The same on a strategy whose holdings are protected: the broker-side stop is working."""
+    ctx.manager._process_signal(ctx.work())
+    ctx.fill(ctx.server.placed[0])
+    ctx.manager.manage_positions()
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'STP')]
+    return ctx.server.placed[1]
 
 
 def _position_read_fails(ctx, monkeypatch, error):
@@ -425,7 +438,7 @@ def test_a_store_error_that_is_not_the_file_failing_still_leaves_its_row(native_
     assert reason in line
 
 
-def _uses_before_the_exit_queued_behind_a_dropped_add(ctx, monkeypatch, fails):
+def _uses_before_the_exit_queued_behind_a_dropped_add(ctx, monkeypatch, fails, hold=_hold_four):
     """The executor's real queue and worker thread, on a service that had been running. A
     holding of four; from then on one of the executor's own files fails at every use
     (``fails(first_use)`` arranges that, calls ``first_use`` inside the first failing use
@@ -433,7 +446,7 @@ def _uses_before_the_exit_queued_behind_a_dropped_add(ctx, monkeypatch, fails):
     strategy's SELL is queued behind it. Returns the uses that had been spent at the moment
     the SELL's journal-independent exit was first attempted - on a service, each one a wait
     in front of that exit."""
-    _hold_four(ctx)
+    hold(ctx)
     ctx.manager._reconcile_once()
     assert ctx.manager._reconciled
     in_the_handler, sell_is_queued, attempted = threading.Event(), threading.Event(), threading.Event()
@@ -587,6 +600,146 @@ def test_control_an_exit_queued_behind_a_buy_the_held_journal_dropped_waits_no_l
     assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'MKT')]           # the exit is at the broker
     assert len(ctx.rpc_calls) == 1                          # and no add is: the BUY of the holding only
     assert _all_rows(ctx) == [('BUY', 'open')]
+
+
+# BOTH files at once: what holds the executor's DuckDB can hold its journal. The store's
+# failure is what drops the BUY (it is used first), and whether the entry's record exists is
+# then answered from what the executor last saw of the journal, not from the journal's file:
+# counted on the tree before the change (54fec27c, where the control below passes as it
+# stands), a BUY the store dropped asks the journal for no transaction at all, and the
+# worker has asked for JOURNAL_USES_BEFORE_THE_EXIT_WITH_THE_STORE_FAILING when the exit
+# queued behind a dropped add is attempted (the exit's own, after the add).
+JOURNAL_USES_OF_A_BUY_THE_STORE_DROPPED_BEFORE_THE_CHANGE = 0
+JOURNAL_USES_BEFORE_THE_EXIT_WITH_THE_STORE_FAILING = 1
+
+
+class _BothFiles:
+    """The uses of the store and of the journal, as one list of (file, thread)."""
+
+    def __init__(self, store, journal):
+        self.store, self.journal = store, journal
+
+    def __iter__(self):
+        return iter([('store', thread) for thread in self.store] + [('journal', thread) for thread in self.journal])
+
+
+@pytest.mark.parametrize('text', STORE_FAILURES)
+def test_a_buy_the_failing_store_dropped_does_not_ask_a_journal_that_is_held_as_well(
+        native_submit_owner, monkeypatch, caplog, text):
+    """The line is said, and it costs neither file a wait: the store is not written to and
+    the journal is asked for no transaction - as before the change, when nothing was said."""
+    ctx = native_submit_owner
+    store_uses, raised_by_the_store = _the_store_fails(ctx, monkeypatch, text)
+    with _the_journal_is_held(ctx, monkeypatch) as journal_uses:
+        with caplog.at_level(logging.INFO), pytest.raises(duckdb.IOException) as raised:
+            ctx.manager._process_signal(ctx.work())
+
+    assert raised.value is raised_by_the_store[-1]
+    assert len(journal_uses) == JOURNAL_USES_OF_A_BUY_THE_STORE_DROPPED_BEFORE_THE_CHANGE
+    assert len(store_uses) == STORE_USES_OF_A_BUY_BEFORE_THE_CHANGE
+    line, = _lines(caplog)
+    assert ctx.owner in line and str(ctx.contract.conId) in line and 'IOException' in line
+    assert ctx.server.placed == [] and ctx.rpc_calls == []
+    assert _native_submit_read_intents(ctx) == []
+
+
+def test_a_buy_the_failing_store_dropped_after_its_record_existed_is_not_called_unsent(
+        native_submit_owner, monkeypatch, caplog):
+    """The order is at the broker and the store fails after it. The entry's record is one
+    this executor wrote, so it is known without the journal's file: no 'no order was sent'
+    line - it would be false - and no transaction asked of the journal on the way out."""
+    ctx = native_submit_owner
+    error = duckdb.IOException(HELD.format(path=ctx.path))
+    asked_after_the_failure = []
+    transaction = ctx.manager.intents.journal.transaction
+
+    def counted():
+        asked_after_the_failure.append(threading.current_thread().name)
+        return transaction()
+
+    def failing(strategy, conid):
+        monkeypatch.setattr(ctx.manager.intents.journal, 'transaction', counted)
+        raise error
+
+    monkeypatch.setattr(ctx.manager, '_ensure_protective', failing)
+    with caplog.at_level(logging.INFO), pytest.raises(duckdb.IOException) as raised:
+        ctx.manager._process_signal(ctx.work())
+
+    assert raised.value is error
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT')]              # sent: the entry's record says what became of it
+    assert asked_after_the_failure == []
+    assert _lines(caplog) == []
+    intent, = _native_submit_read_intents(ctx)
+    assert intent['status'] == 'WORKING'
+    assert [decision for _action, decision, _reason in _rows(ctx)] == ['open']
+
+
+def test_a_record_written_before_a_restart_is_known_when_the_store_then_fails(native_submit_owner, monkeypatch, caplog):
+    """What the executor last saw of the journal is all of it: the worker reads the whole
+    journal before a signal reaches the handler. The entry of this bar was recorded by an
+    earlier process (the executor's memory of it is emptied here, as a restart empties it);
+    the bar comes again and the store fails: the record is found and nothing is said."""
+    ctx = native_submit_owner
+    _hold_four(ctx)
+    with ctx.manager.intents._cache_lock:
+        ctx.manager.intents._cache.clear()
+    ctx.manager._reconciled = False
+    ctx.manager._reconcile_once()                           # what the worker does before every signal
+    store_uses, raised_by_the_store = _the_store_fails(ctx, monkeypatch)
+    with _the_journal_is_held(ctx, monkeypatch) as journal_uses:
+        with caplog.at_level(logging.INFO), pytest.raises(duckdb.IOException) as raised:
+            ctx.manager._process_signal(ctx.work(pyramid_max_adds=1))
+
+    assert raised.value is raised_by_the_store[-1]
+    assert len(store_uses) == STORE_USES_OF_A_BUY_BEFORE_THE_CHANGE and journal_uses == []
+    assert _lines(caplog) == []
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT')]              # the holding's entry and nothing since
+
+
+def test_control_an_exit_queued_behind_a_buy_the_failing_store_dropped_does_not_wait_for_a_held_journal(
+        native_submit_owner, monkeypatch):
+    """Both of the executor's files are held while an add is in the handler and the
+    strategy's SELL is queued behind it. The exit reaches the broker by the journal-
+    independent route - after as many waits for either file on the worker thread as before
+    the change: the dropped add costs the journal none."""
+    ctx = native_submit_owner
+    key = (ctx.owner, ctx.contract.conId)
+
+    with contextlib.ExitStack() as held:
+        spent = _uses_before_the_exit_queued_behind_a_dropped_add(
+            ctx, monkeypatch,
+            lambda first_use: _BothFiles(
+                _the_store_fails(ctx, monkeypatch, first_use=first_use)[0],
+                held.enter_context(_the_journal_is_held(ctx, monkeypatch))))
+
+    assert spent == ([('store', 'auto-executor')] * STORE_USES_BEFORE_THE_EXIT_BEFORE_THE_CHANGE
+                     + [('journal', 'auto-executor')] * JOURNAL_USES_BEFORE_THE_EXIT_WITH_THE_STORE_FAILING)
+    assert ctx.manager._emergency_exits[key]['reason'] == 'SELL signal (local state unavailable)'
+    assert ctx.manager._emergency_exits[key]['attempted'] is True
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'MKT')]           # the exit is at the broker
+    assert len(ctx.rpc_calls) == 1                          # and no add is: the BUY of the holding only
+
+
+def test_control_the_same_exit_beside_the_working_stop_with_both_files_held(native_protection_owner, monkeypatch):
+    """The same with the holding's broker-side stop working: the exit is sent after the same
+    waits, and the stop is neither cancelled nor replaced on the way - as before the change."""
+    ctx = native_protection_owner
+    key = (ctx.owner, ctx.contract.conId)
+
+    with contextlib.ExitStack() as held:
+        spent = _uses_before_the_exit_queued_behind_a_dropped_add(
+            ctx, monkeypatch,
+            lambda first_use: _BothFiles(
+                _the_store_fails(ctx, monkeypatch, first_use=first_use)[0],
+                held.enter_context(_the_journal_is_held(ctx, monkeypatch))),
+            hold=_hold_four_with_their_stop)
+
+    assert spent == ([('store', 'auto-executor')] * STORE_USES_BEFORE_THE_EXIT_BEFORE_THE_CHANGE
+                     + [('journal', 'auto-executor')] * JOURNAL_USES_BEFORE_THE_EXIT_WITH_THE_STORE_FAILING)
+    assert ctx.manager._emergency_exits[key]['attempted'] is True
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'STP'), ('SELL', 4.0, 'MKT')]
+    assert ctx.cancel_calls == [] and len(ctx.protection_calls) == 1
+    assert ctx.server.placed[1].orderStatus.status == 'Submitted'
 
 
 # ---------------------------------------------------------------------------

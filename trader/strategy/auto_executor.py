@@ -2222,22 +2222,36 @@ class AutoExecutor:
         execute_atomic's 55-110 s of retries), the line is said and the row
         is not attempted: it could not be written, and trying would wait that
         budget a second time on the one worker thread, in front of every exit
-        queued behind this BUY. When it is the intent journal's (a SQLite
-        OperationalError - a held journal, after its 5 s), the journal is not
-        read again for the same reason, and without it nothing can be said.
+        queued behind this BUY. The journal's FILE is not asked then either:
+        what holds one of the executor's files can hold the other, and a held
+        journal is 5 s more in front of the same exits. Whether the entry's
+        record exists is answered from what this process last saw of the
+        journal, which costs no wait and is the whole journal as far as this
+        entry goes - the worker reads all of it before any signal reaches
+        this handler (_reconcile_once), and an intent claimed since was
+        remembered when it was written. When the exception is the intent
+        journal's own (a SQLite OperationalError - a held journal, after its
+        5 s), the journal is not read again for the same reason, and nothing
+        is said.
         """
         try:
             if work.action != Action.BUY:
                 return
             if isinstance(exc, sqlite3.OperationalError):
                 return
+            store_failed = isinstance(exc, duckdb.IOException)
             bar = timestamp_text(work.bar_ts)
-            if any(intent['payload'].get('bar_ts') == bar for intent in self.intents.all(
-                    strategy=work.strategy_name, conid=work.conid, kind='OPEN')):
+            if store_failed:
+                key = (work.strategy_name, int(work.conid), 'OPEN')
+                openings = [intent for intent in self.intents.cached()
+                            if (intent['strategy'], int(intent['conid']), intent['kind']) == key]
+            else:
+                openings = self.intents.all(strategy=work.strategy_name, conid=work.conid, kind='OPEN')
+            if any(intent['payload'].get('bar_ts') == bar for intent in openings):
                 return
             reason = unrecorded_entry_reason(work, exc)
             logging.error('auto-executor: %s conId %s BUY %s', work.strategy_name, work.conid, reason)
-            if isinstance(exc, duckdb.IOException):
+            if store_failed:
                 return
             self.state.log_decision(work.strategy_name, work.conid, work.bar_ts, 'BUY', 'refused', reason)
         except Exception:
