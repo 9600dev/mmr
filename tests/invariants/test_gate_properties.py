@@ -327,7 +327,6 @@ def test_zero_order_count_is_a_pass_not_not_evaluable(gate_event_store, limits):
 #   * an above-threshold OPEN with the wrong key is refused and places nothing
 #     (pinned regression).
 
-from quote_support import live_at_each_read
 from trader.common.reactivex import SuccessFailEnum
 from trader.trading.proposal import ExecutionSpec
 from trader.trading.risk_gate import RiskInputs as _RiskInputs
@@ -385,7 +384,7 @@ def _tier_trader(threshold, key, *, is_exit):
         open_order_count=0, daily_pnl=0.0, daily_pnl_evaluable=True,
         portfolio_value=1e7, portfolio_value_evaluable=True))
     client = MagicMock()
-    client.get_snapshot = live_at_each_read(AsyncMock(return_value=_TierTick()))
+    client.get_snapshot = AsyncMock(return_value=_TierTick())
     t.client = client
     t.executioner = _TierStubExec()
     return t
@@ -452,7 +451,7 @@ def _tier_flip_trader(threshold, key, held_long):
     t.approver_key = key
     t.get_positions = MagicMock(return_value=[_TierPosition(4391, 'AMD', held_long)])
     client = MagicMock()
-    client.get_snapshot = live_at_each_read(AsyncMock(return_value=_TierTick()))
+    client.get_snapshot = AsyncMock(return_value=_TierTick())
     t.client = client
     return t
 
