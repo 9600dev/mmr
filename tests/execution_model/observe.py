@@ -626,11 +626,21 @@ def disclosed_ids(reply: Any) -> list:
     THE ONE TEXT FALLBACK OF THE HARNESS, and it goes with component C16 of the design
     (``SuccessFail.displaced``: the ids cancelled and the ids put back, as a structured
     field). Production has no such field yet. It says which working exits it cancelled in
-    words, in three places, and those three sentences are read here and nowhere else:
+    words, in five places, and those five sentences are read here and nowhere else:
 
-        a success     one line of ``warnings`` per order, as ``describe_displaced`` writes it
+        a success     one line of ``warnings`` per order, as ``describe_displaced`` writes it:
+                      "cancelled working .. (order N) — reducing orders may not exceed the position"
+        a success     ... and, of an order whose cancel was asked for and not seen to end (BUG-207):
+                      "a cancel was requested for working .. (order N) and its end has not been seen — .."
         a failure     "Working exit order(s) [..] were CANCELLED to make room for this placement"
         a failure     "PREVIOUS PROTECTION [..] WAS CANCELLED AND COULD NOT BE RESTORED"
+        a failure     "A cancel WAS requested for working .. (order N) and its end has not been seen: .."
+                      (``outstanding_cancel_sentence``, BUG-207: a cancel that was sent and is not
+                      confirmed is named as what it is; the specification asks that the order is NAMED)
+
+    What they do not read is what production says of an order ANOTHER API client placed ("a
+    cancel request was sent for order number N; it cannot reach API client M's order"): that
+    order was not cancelled, and no world of the catalogue has a second client.
 
     A test pins each sentence to the production function that writes it, so a change of
     wording fails there and not as a verdict. Nothing else in this module reads what an
@@ -639,16 +649,23 @@ def disclosed_ids(reply: Any) -> list:
     structured things), and real answers of every shape are told again with every word in
     them replaced, and from a copy that notes who reads its words. When C16 lands this
     function reads the field and the patterns go."""
-    on_success = re.compile(r'^cancelled working .* \(order (\d+)\) — reducing orders may not exceed the position$')
+    on_success = (
+        re.compile(r'^cancelled working .* \(order (\d+)\) — reducing orders may not exceed the position$'),
+        re.compile(r'^a cancel was requested for working .* \(order (\d+)\) and its end has not been seen — '
+                   r'that order may still be working or may already be gone$'),
+    )
     on_failure = (
         re.compile(r'Working exit order\(s\) \[([\d, ]*)\] were CANCELLED to make room for this placement'),
         re.compile(r'PREVIOUS PROTECTION \[([\d, ]*)\] WAS CANCELLED AND COULD NOT BE RESTORED'),
+        re.compile(r'A cancel WAS requested for working [^()]* \(order (\d+)\) and its end has not been seen: '
+                   r'that order may still be working or may already be gone\.'),
     )
     found: list = []
     for line in reply.warnings or []:
-        match = on_success.search(str(line))
-        if match:
-            found.append(int(match.group(1)))
+        for pattern in on_success:
+            match = pattern.search(str(line))
+            if match:
+                found.append(int(match.group(1)))
     said = str(reply.error)                         # (an answer with no error says 'None', which is no sentence)
     for pattern in on_failure:
         for match in pattern.finditer(said):
