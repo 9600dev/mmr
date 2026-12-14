@@ -31,7 +31,7 @@ from trader.trading.base_amount import NO_RATE, local_amount
 from trader.trading.exit_class import reduces_exposure
 from trader.trading.gate_valuation import (
     aggregate_exposure, direct_opening_valuation, exposure_readable, opening_needs_live_price,
-    opening_position, opening_valuation, tier_live_price, tier_valuation,
+    opening_part_exposure, opening_position, opening_valuation, tier_live_price, tier_valuation,
 )
 from trader.trading import gateway_marker, gateway_recovery, ib_farms
 from trader.trading import reservation_release
@@ -2095,7 +2095,8 @@ class Trader():
             return None
 
     def aggregate_position_value(self, contract: Contract, action: str,
-                                 quantity: float, order_value: float) -> float:
+                                 quantity: float, order_value: float,
+                                 opening_part: bool = False) -> float:
         """Post-order exposure including same-direction working openings.
 
         The arithmetic - and "unreadable is NaN, not flat" - is the pure,
@@ -2145,6 +2146,17 @@ class Trader():
         be read is still raised there. For an order whose concentration is
         not looked at (a currency pair) that is the only refusal there is in
         that state. The answer is NaN either way.
+
+        ``opening_part`` is said by the two order paths for the part of a
+        position-crossing order that the server itself split off as opening
+        (``force_open``), and for nothing else. Such a part is never judged
+        on less than itself: its closing part went out a moment ago, and
+        when that has filled while the position read here still shows the
+        holding, the part is netted against shares that are gone - 100 read,
+        SELL 150 to open, 50 shares for the gate (BUG-426). The figure is
+        then the larger of the one above and the part alone from flat
+        (``gate_valuation.opening_part_exposure``). It is never lowered, and
+        for any other order it is the figure it was.
         """
         held, as_classified = self._opening_position_read(int(contract.conId or 0))
         pending = 0.0
@@ -2190,6 +2202,8 @@ class Trader():
             # never replaced by a number (max() of a NaN and a number is
             # whichever came first).
             return float('nan')
+        if opening_part:
+            return opening_part_exposure(max(as_before, every_order), quantity, order_value)
         return max(as_before, every_order)
 
     def every_working_order(self, contract: Contract) -> list:
@@ -4857,7 +4871,12 @@ class Trader():
             position_value_evaluable = position_value_evaluable and converted is not None
             position_value = converted if converted is not None else 0.0
             try:
-                aggregate_value = self.aggregate_position_value(contract, action, quantity, position_value)
+                # Said only for the opening part of a position-crossing
+                # order (BUG-426); for any other order the call is the one
+                # it was.
+                aggregate_value = self.aggregate_position_value(
+                    contract, action, quantity, position_value,
+                    **({'opening_part': True} if force_open else {}))
             except WorkingOrdersUnreadableError as ex:
                 # Working openings on this instrument are part of the
                 # concentration input. Unreadable is unevaluable: refuse.

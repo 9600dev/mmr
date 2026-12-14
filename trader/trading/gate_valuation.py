@@ -588,3 +588,65 @@ def aggregate_exposure(
         return float('nan')
     sign = 1 if str(action).upper() == 'BUY' else -1
     return abs(held + sign * (quantity + pending)) * (order_value / quantity)
+
+
+# ---------------------------------------------------------------------------
+# The opening part of a position-crossing order
+# ---------------------------------------------------------------------------
+
+def _the_part_from_flat(quantity: float, order_value: float) -> float:
+    """What ``quantity`` shares worth ``order_value`` leave from a flat
+    position with nothing else working: ``aggregate_exposure``'s own figure
+    for that state, so that the floor below and an order for the same shares
+    placed from flat are judged on the same number to the last place. NaN
+    when the part has no positive size or no value that is a number."""
+    return aggregate_exposure(0.0, 'BUY', quantity, 0.0, order_value)
+
+
+@deal.safe
+@deal.ensure(
+    lambda _: not math.isnan(_.counted) or math.isnan(_.result),
+    message='a figure that is not a number was replaced by one the gate could pass')
+@deal.ensure(
+    lambda _: math.isnan(_.result) or _.result >= _.counted,
+    message='the floor lowered the figure the gate was handed before it')
+@deal.ensure(
+    lambda _: math.isnan(_.result) or _.result >= _the_part_from_flat(_.quantity, _.order_value),
+    message='the opening part of a position-crossing order was judged on less than itself')
+@deal.ensure(
+    lambda _: (math.isnan(_.result) or _.result == _.counted
+               or _.result == _the_part_from_flat(_.quantity, _.order_value)),
+    message='the figure is the one counted or the part itself, never a third')
+def opening_part_exposure(counted: float, quantity: float, order_value: float) -> float:
+    """The figure the position cap is asked about for the OPENING PART of a
+    position-crossing order: ``counted``, and never less than the part itself.
+
+    ``counted`` is what ``aggregate_exposure`` makes of the position read and
+    the working orders on the part's side; ``quantity`` and ``order_value``
+    are the part's own shares and their value.
+
+    Why the part needs a floor and no other order does. An order larger than
+    the position it closes is sent as two: the closing part first, then this
+    one, which the server gates as new exposure. ``counted`` nets the part
+    against the position as it is READ at that moment, and IB reports an
+    execution before the position it makes (0.38 s on 2026-12-09). When the
+    closing part has filled and the read still shows the holding, the part
+    is netted against shares that are gone: 100 read, the closing 100 filled,
+    SELL 150 to open - ``|100 - 150| = 50`` shares, 499.00 for a short worth
+    1,497, placed under a cap of 500 (BUG-426). The same part is refused
+    while the closing part is still working, once the read has caught up,
+    and as an order of its own from flat. What the closing part leaves is
+    not known here; that the part's own shares are new exposure is - the
+    server split them off as exactly that.
+
+    The LARGER of the two, so nothing an order was refused on before is
+    lowered: a part that is netted to more than itself (a read that still
+    shows far more than the part, working orders that reach past the
+    holding) is judged on that, as it was. Not a number - an unreadable
+    position, a part with no size or no value - stays not a number, which
+    the gate refuses.
+    """
+    alone = _the_part_from_flat(quantity, order_value)
+    if math.isnan(counted) or math.isnan(alone):
+        return float('nan')
+    return max(counted, alone)

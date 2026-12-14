@@ -1266,9 +1266,13 @@ class TradeExecutioner():
                 position_value_hint = self.trader.convert_notional(
                     position_value_hint, getattr(contract, 'currency', ''))
             try:
+                # Said only for the opening part of a position-crossing
+                # order (BUG-426); for any other order the call is the one
+                # it was.
                 aggregate_value = self.trader.aggregate_position_value(
                     contract, str(order.action), num(order.totalQuantity),
-                    position_value_hint or 0.0)
+                    position_value_hint or 0.0,
+                    **({'opening_part': True} if force_open else {}))
             except WorkingOrdersUnreadableError as ex:
                 # The concentration check needs the working openings on this
                 # instrument. Unreadable is not zero: refuse the open.
