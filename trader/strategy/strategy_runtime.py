@@ -1777,38 +1777,8 @@ class StrategyRuntime():
             ))
             context.disable()
             contexts[(name, conid)] = context
-            new = (name, conid) not in getattr(self, '_managed_contexts', {})
-            if new:
+            if (name, conid) not in getattr(self, '_managed_contexts', {}):
                 self._invalidate_history(conid, bar_size)
-            if self.__dict__.get('_backfill_serving'):
-                # The context's own history, planned like a late strategy's and
-                # fetched by the reconcile loop's backfill pass. Time-exit
-                # dispatch is never held for it. A key with a recorded failure
-                # is the bounded retry's.
-                pending, failures, done = self._backfill_state()
-                key = (conid, bar_size)
-                widened = self.__dict__.setdefault('_context_windows_planned', set())
-                if key in failures:
-                    pass
-                elif key not in done:
-                    # A context that appeared after the startup backfill was
-                    # planned. Only where no strategy is subscribed to the key:
-                    # there a pending key would hold that strategy's dispatch,
-                    # which today waits for nothing here.
-                    if new and not any(getattr(subscriber, 'bar_size', None) == bar_size
-                                       for subscriber in getattr(self, 'strategies', {}).get(conid, ())):
-                        pending.add(key)
-                elif self.__dict__.get('_backfill_startup_done') and (name, conid) not in widened:
-                    # Judged ONCE per holding, not once a day (its window grows
-                    # by a day every day). Primed with less than the holding's
-                    # own window - a strategy's, narrower: fetched once more
-                    # with the wider one, AFTER the strategies' hold on the key
-                    # was released. A strategy whose own window was primed is
-                    # not held for it (``_backfill_due``).
-                    widened.add((name, conid))
-                    if days > self.__dict__.get('_backfill_days', {}).get(key, 0):
-                        done.discard(key)
-                        pending.add(key)
         self._managed_contexts = contexts
 
     def _note_policy_unknown(self, name: str, conid: int) -> None:
@@ -2762,28 +2732,6 @@ class StrategyRuntime():
         explicit conId is resolved at fetch time, inside that instrument's own
         error handling; a universe that cannot be read costs that strategy its
         backfill, not the others'.
-
-        Called for ALL strategies (``strategies is None``), the managed
-        exit-policy contexts are targets too - ``(context, conId, None)``, for
-        the context's own bar size and its days since entry plus two - and
-        they come FIRST: the bars of a downtime count towards a holding's
-        ``max_hold_bars`` only if they are in a frame before its first live bar
-        is reported, so a listing that only a context names must not be the
-        last history fetched.
-
-        A context does not widen a fetch that a loaded strategy's DISPATCH is
-        held for. Where a loaded strategy is fetched for the same (conId, bar
-        size), the context is no target until that key has been primed in this
-        process with the strategies' own window: the fetch the hold waits for
-        is the one it waits for today, and the context's extra days ("days
-        since entry + 2" can be more than the strategy declares) are fetched
-        after the hold is released (``_refresh_management_contexts`` plans
-        that). Where a strategy is SUBSCRIBED to the context's instrument and
-        bar size without being fetched under that key (a conId written in
-        quotes, BUG-22; a universe member added since), the context is no
-        target at all: a key of its own would hold that strategy's dispatch
-        for a fetch it does not wait for today. Planning for the strategies
-        passed in - the late ones - is unchanged.
         """
         targets: List[tuple] = []
         for strategy in list(self.strategy_implementations if strategies is None else strategies):
@@ -2800,24 +2748,7 @@ class StrategyRuntime():
                                   'backfilled: %s', strategy.universe, strategy.name, ex)
                     continue
                 targets.extend((strategy, sd.conId, sd) for sd in definitions)
-        if strategies is not None:
-            return targets
-        waited_for: Dict[tuple, int] = {}                # what a strategy's dispatch hold waits for, per key
-        for strategy, conId, _ in targets:
-            key = (conId, strategy.bar_size)
-            waited_for[key] = max(waited_for.get(key, 0), strategy.historical_days_prior or 1)
-        primed = self.__dict__.get('_backfill_days', {})
-        contexts: List[tuple] = []
-        for (name, conid), context in list(getattr(self, '_managed_contexts', {}).items()):
-            key = (conid, context.bar_size)
-            if key in waited_for:
-                if primed.get(key, 0) < waited_for[key]:
-                    continue                             # the strategies' own fetch, with their own window
-            elif any(getattr(subscriber, 'bar_size', None) == context.bar_size
-                     for subscriber in getattr(self, 'strategies', {}).get(conid, ())):
-                continue                                 # subscribed under another key: never held for this one
-            contexts.append((context, conid, None))
-        return contexts + targets
+        return targets
 
     def _mark_backfill_pending(self) -> None:
         """Hold every instrument the startup backfill will visit from its FIRST

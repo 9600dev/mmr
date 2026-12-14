@@ -105,21 +105,6 @@ class TestAStartOfTheServiceWithoutTheHoldingsStrategy:
         assert seen.stops_placed == [(HELD, 7.0)], 'placed once, by the previous process'
         assert seen.cancels == [stop] and seen.stops == []
 
-    @pytest.mark.parametrize('history_read, second', [(THE_TICK_GOES_ON_FIRST, 10), (THE_READ_FINISHES_FIRST, 0)],
-                             ids=[THE_TICK_GOES_ON_FIRST, THE_READ_FINISHES_FIRST])
-    def test_the_bars_that_formed_while_the_service_was_down_count(self, service, tmp_path, monkeypatch, gone,
-                                                                    history_read, second):
-        """Down for fifteen one-minute bars, ten to hold. The holding's own
-        history is backfilled by the startup - the first history fetched - and
-        the exit is due on its first tick whose frame holds those bars.
-        Before: no history was requested for it at all, its feed came from the
-        first reconcile pass at second 30, and the SELL went out after ten bars
-        of the new process's own, at second 600."""
-        seen = _a_start(service, tmp_path, monkeypatch, conids=gone, max_hold_bars=10, down_bars=15, seconds=610,
-                        history_read=history_read)
-        assert seen.at_start.history_requested == [HELD]
-        assert seen.sent == [(second, 'SELL', 'BHP', 7.0)] and _exited(seen, 'BHP', 7.0), seen
-
     def test_a_holding_with_no_recorded_policy_is_fed_and_its_time_exit_is_still_deferred(
             self, service, tmp_path, monkeypatch, gone, caplog):
         """Adopted: its interval and session are recorded nowhere, and nothing
