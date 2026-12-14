@@ -2702,11 +2702,16 @@ class Trader():
         true open. No matching position or an unreadable portfolio returns
         False (gated like an open, fail-closed). A symbol never substitutes for
         an exact conId: stocks, options and futures can share the same ticker.
+
+        A number that cannot be HELD is unreadable too: ``int()`` of an
+        infinite conId and ``float()`` of a whole number too large for a
+        double (10**400) raise OverflowError, not ValueError. Either is
+        "not an exit", like text (BUG-249: the predicate raised instead).
         """
         try:
             conid = int(getattr(contract, 'conId', 0) or 0)
             qty = float(quantity or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return False
         if qty <= 0 or not math.isfinite(qty):
             return False
@@ -2744,14 +2749,19 @@ class Trader():
         action is not BUY/SELL. The arithmetic itself
         lives in the pure, contracted, mutation- and CrossHair-checked kernel
         (``trader.trading.order_split``); this method only resolves ``held``.
+
+        A number that cannot be held (an infinite conId, a quantity too large
+        for a double: OverflowError) is unreadable like any other: a conId
+        makes the whole quantity an opening, a quantity makes the plan empty
+        (BUG-249: the splitter raised instead).
         """
         try:
             conid = int(getattr(contract, 'conId', 0) or 0)
             qty = float(quantity or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             try:
                 return SplitPlan(0.0, abs(float(quantity or 0.0)))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return SplitPlan(0.0, 0.0)
         if qty <= 0 or not math.isfinite(qty):
             return SplitPlan(0.0, 0.0)
