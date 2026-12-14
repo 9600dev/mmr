@@ -3208,16 +3208,22 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             # block). Not healthy = every opening is refused, and `error` is
             # why. A service that states none, or cannot be asked: no line.
             _journal_block = None
+            # The configuration in force, as the same raw status states it
+            # (configuration_in_force): nothing for a service that states none.
+            _configuration: dict = {}
             if isinstance(result, dict) and result.get('connected'):
                 try:
                     _raw_status = mmr.link_status()
                     _journal_block = _raw_status.get('execution_journal') if isinstance(_raw_status, dict) else None
+                    _configuration = configuration_in_force(_raw_status)
                 except Exception:       # noqa: BLE001 - one more thing status could not read
                     _journal_block = None
+                    _configuration = {}
                 if isinstance(_journal_block, dict):
                     result['execution_journal'] = _journal_block
                 else:
                     _journal_block = None
+                result.update(_configuration)
             if _json_mode:
                 # JSON path: emit raw structured values verbatim. Agents
                 # / scripts can do math on result['pnl']['daily'] without
@@ -3250,6 +3256,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                                                     else 'NOT healthy (see below)')
                 print_dict(display, title='Status')
                 for line in execution_journal_status_lines(_journal_block):
+                    console.print(line)
+                for line in configuration_status_lines(_configuration):
                     console.print(line)
 
             if not _json_mode and result.get('ib_answering') is False:
@@ -7916,6 +7924,40 @@ def execution_journal_status_lines(block: Any) -> list:
         return []
     colour = 'red' if row[0] == 'FAIL' else 'yellow'
     return [f'\n[bold {colour}]Execution journal:[/bold {colour}] {escape(row[1])}']
+
+
+def configuration_in_force(raw: Any) -> dict:
+    """The blocks of the trader_service status that state the configuration in
+    force, each as `mmr status` shows it (the JSON view carries them under the
+    same names). ``{}`` for a service that states none, or an answer that is
+    not a status. Pure.
+
+    ``config_findings``: what the trader.yaml the service started with states
+    that nothing understands - a mistyped name or an unusable value under
+    ``risk_limits`` among them (the default limit is in force for it). While
+    one stands the service sends no opening."""
+    if not isinstance(raw, dict):
+        return {}
+    stated: dict = {}
+    findings = raw.get('config_findings')
+    if isinstance(findings, (list, tuple)) and findings:
+        stated['config_findings'] = [str(finding) for finding in findings]
+    return stated
+
+
+def configuration_status_lines(stated: Any) -> list:
+    """What `mmr status` prints under its table about the configuration in
+    force (``configuration_in_force``). Nothing when nothing is stated."""
+    if not isinstance(stated, dict):
+        return []
+    lines = []
+    findings = stated.get('config_findings')
+    if findings:
+        said = f'trader.yaml is not understood ({len(findings)} finding(s): ' + '; '.join(findings) + (
+            '): the stack cannot open a position (exits are served) until trader_service is restarted on a '
+            'corrected file')
+        lines.append(f'\n[bold red]Configuration:[/bold red] {escape(said)}')
+    return lines
 
 
 def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
