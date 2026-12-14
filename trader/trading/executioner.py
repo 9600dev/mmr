@@ -639,6 +639,23 @@ class TradeExecutioner():
         foreign = [t for t in working if self._owner_class(t.order.orderRef) != owner]
         untouchable = capacity(foreign) + unobserved
         if abs(held) - untouchable <= 0:
+            waiting = self._own_unacknowledged(own, unobserved) if not foreign and unobserved else []
+            if waiting:
+                # Words only (decision 158, BUG-209); the sums above are not
+                # touched. Every share is held by sends that are this
+                # owner's OWN working orders, counted a second time until
+                # IB's first status for them arrives. The deferral used to
+                # read "owned elsewhere []" and point at `mmr reservations
+                # settle` for a reservation that is simply waiting for its
+                # acknowledgement.
+                named = ', '.join(
+                    f'{item["order_id"]} ({item["quantity"]:g}, intent {item["intent_id"]})' for item in waiting)
+                raise RuntimeError(
+                    f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: all {abs(held):g} held '
+                    f"are reserved by this owner's own working order(s) [{named}], which IB has not "
+                    f'acknowledged yet ({unobserved:g} by unconfirmed earlier sends: these orders, counted until '
+                    "IB's first status for them); nothing has to be released for them - repeat the request "
+                    'once IB has acknowledged them (`mmr reservations` lists them while they wait)')
             competing = ', '.join(
                 f'{t.order.orderId} (owner {split_order_reference(t.order.orderRef)[0] or "operator"})'
                 for t in foreign)
@@ -724,7 +741,12 @@ class TradeExecutioner():
         (a position-crossing order is two; a restore one per re-placed order).
 
         Returns ``[(contract, order, remaining_qty), ...]`` and clears the
-        record. Orders are serialized (``Trader.serialized_orders``) and the
+        record. An entry that is NOT an exit this client cancelled has a type
+        of its own and unpacks the same way: ``CancelNotConfirmed`` (a cancel
+        requested, its end not seen) and ``CancelRequestForAnotherClientsOrder``
+        (another API client's order); ``split_displaced`` tells the three
+        apart, and only the plain ones may be put back or called cancelled.
+        Orders are serialized (``Trader.serialized_orders``) and the
         placement that produced the record reads it before it releases that
         lock, so what is returned belongs to the placement the caller is
         making. Nothing else clears the record: one that is left unread is
@@ -733,6 +755,30 @@ class TradeExecutioner():
         displaced = self.__dict__.get('_displaced', [])
         self._displaced = []
         return displaced
+
+    def _own_unacknowledged(self, own: list, unobserved: float) -> list:
+        """The unconfirmed sends behind the last unobserved-capacity
+        evaluation, when EVERY one of them is a working order of the caller's
+        own (same owner class, placed by this client) that IB has not
+        acknowledged yet, and together they account for ``unobserved``;
+        otherwise []. Used for the words of a deferral only: it decides no
+        order. Reads nothing it cannot read (a stub trader without the
+        detail, or without a client id, gets [] and the words there were)."""
+        try:
+            detail = getattr(self.trader, '_unobserved_reservation_detail', None)
+            own_id = getattr(self.trader, 'trading_runtime_ib_client_id', None)
+            if not isinstance(detail, list) or not detail or isinstance(own_id, bool) or not isinstance(own_id, int):
+                return []
+            ids = {trade.order.orderId for trade in own if getattr(trade.order, 'clientId', None) == own_id}
+            for item in detail:
+                if (not isinstance(item, dict) or item.get('client_id') != own_id
+                        or item.get('order_id') not in ids):
+                    return []
+            if abs(sum(float(item['quantity']) for item in detail) - float(unobserved)) > 1e-9:
+                return []
+            return list(detail)
+        except Exception:
+            return []
 
     def _unobserved_reservation_hint(self) -> str:
         """The identities behind the last unobserved-capacity evaluation, plus
