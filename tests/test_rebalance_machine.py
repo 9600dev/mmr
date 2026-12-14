@@ -116,6 +116,16 @@ not walk, and which pinned sequences alone hold: an order whose size the broker 
 buys or sells OUTSIDE it - the property of this file measures the sleeve against its own executions,
 and WP16-F3 is a defect in exactly that state.
 
+The fix that landed REFUSES (fix unit U14), and the BUG-09 sequences of sections (2) and (3) are held
+to that since the review of their adaptation to it (2026-12-14): exit 1, nothing created, and
+`refused (ORDERS_WORKING)` first on standard error - stating harm and that word alone, they passed
+for a command that printed it as a warning, exited 0 and proposed a batch sized net of the working
+orders. Sequences written after the fix are plain tests, each for an implementation that passed
+every pinned sequence before it:
+
+    the FIRST order of a proposal sent as two rests and the second has filled - for a fix that looks
+        only at a proposal's last order (the machine found it in 4 runs of 5, nothing pinned did).
+
 NEW-WP-16-3 (strict xfail, its own section): an order can rest at the broker under a FAILED proposal -
 the reduction `approve` placed before the opening half of a position-crossing SELL was refused - and
 the rebalancer reads EXECUTED proposals only, so nobody asks about it: `propose --sells-only` creates
@@ -1517,6 +1527,28 @@ def test_the_second_order_of_a_proposal_sent_as_two_is_not_asked_for_again_while
         _the_scenario_is(sleeve.reconcile() == 0, 'the first order\'s fill was journaled')
         _the_scenario_is((sleeve.held('AAA'), sleeve.journal('AAA'), sleeve.working('AAA'), sleeve.asked_twice())
                          == (60.0, 60.0, 40.0, {}), 'holds 60 AAA, journaled; 40 working; nothing asked for twice yet')
+        code, created = sleeve.propose()
+        assert sleeve.asked_twice() == {}
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
+    finally:
+        sleeve.close()
+
+
+# BUG-09, the mirror of the sequence above: a plain test, written after fix unit U14 (76f3f876) had
+# landed. A fix that reads only a proposal's LAST order id fails it.
+def test_the_first_order_of_a_proposal_sent_as_two_is_not_asked_for_again_while_it_rests():
+    """BUY 100 AAA goes out as 60 and 40; the SECOND order fills and is journaled, the first rests.
+    The follow-up's verifier asked for this sequence and it was not written: a fix that looks only at
+    a proposal's last order passed every pinned BUG-09 sequence, and only the machine - a search - told
+    it from the right one. Here it proposes BUY 60 AAA beside the sixty that rest."""
+    sleeve = Sleeve({'AAA': 0.5})
+    try:
+        _, (record,) = sleeve.propose()
+        _first, second = sleeve.operator.approve_in_two(record, 60)
+        sleeve.broker.fill(second.order_id, 40)
+        assert sleeve.reconcile() == 0                       # the second order's fill is journaled
+        assert (sleeve.held('AAA'), sleeve.journal('AAA'), sleeve.working('AAA'), sleeve.asked_twice()) == (
+            40.0, 40.0, 60.0, {})                            # 40 held, 60 working: nothing asked for twice yet
         code, created = sleeve.propose()
         assert sleeve.asked_twice() == {}
         assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
