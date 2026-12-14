@@ -4,6 +4,7 @@ from trader.trading.service_identity import resolve_identity
 from typing import ClassVar, Dict, Optional, Set, Type
 
 import inspect
+import logging
 import os
 import shutil
 import threading
@@ -68,6 +69,17 @@ def default_config_path() -> str:
 class Container():
     _instance: ClassVar[Optional['Container']] = None
     _instance_lock: ClassVar[threading.Lock] = threading.Lock()
+
+    # Constructor parameters whose value is the Container's own: what
+    # __init__ wrote back from resolve_identity for this file and this
+    # environment. resolve() never fills one of them from the environment
+    # variable of its name. `paper_trading` is the flag of the resolved MODE
+    # (trading_mode / TRADING_MODE); until 2026-12-15 PAPER_TRADING replaced
+    # it for the Trader and the StrategyRuntime and for nothing else, so a
+    # trader told PAPER_TRADING=false over a paper mode believed live, passed
+    # its pin on a live account, and sat beside an executor that was built
+    # from the mode and believed paper (BUG-86, owner decision 14a).
+    _OWNED: ClassVar[frozenset] = frozenset({'paper_trading'})
 
     def __init__(self, config_file: str = ''):
         if not config_file:
@@ -189,9 +201,30 @@ class Container():
             ) from ex
         return raw
 
+    def _say_owned_variable(self, name: str, raw: str, stated) -> None:
+        """Once per Container and variable value, at ERROR: the environment
+        states a value for a Container-owned parameter that disagrees with the
+        one in force. The variable is not read either way."""
+        in_force = self.configuration.get(name)
+        if stated == in_force:
+            return
+        said = self.__dict__.setdefault('_owned_variables_said', set())
+        if (name, raw) in said:
+            return
+        said.add((name, raw))
+        if name == 'paper_trading':
+            logging.error(
+                '%s=%s is no longer read: the mode is %s (trading_mode / TRADING_MODE)',
+                name.upper(), raw, self.configuration.get('trading_mode'))
+        else:
+            logging.error('%s=%s is not read: the value in force is %r', name.upper(), raw, in_force)
+
     def resolve(self, t: Type, **extra_args):
         """Build an instance of ``t`` by resolving constructor parameters from
-        extra_args, env vars, and the configuration dict — in that order."""
+        extra_args, env vars, and the configuration dict — in that order.
+
+        A parameter named in ``_OWNED`` is never filled from the environment:
+        its value is the one ``__init__`` wrote back into the configuration."""
         with self._resolve_lock:
             if t in self._resolving:
                 chain = ' → '.join(x.__name__ for x in self._resolving) + f' → {t.__name__}'
@@ -213,9 +246,16 @@ class Container():
                 ):
                     continue
                 _env_val = os.getenv(param.name.upper())
+                _owned = param.name in self._OWNED
+                if _owned and _env_val is not None and _env_val != '':
+                    # Not read. A malformed value still refuses the constructor
+                    # (a variable somebody exported and nobody can read is not
+                    # passed over in silence); one that disagrees with the
+                    # write-back is said once.
+                    self._say_owned_variable(param.name, _env_val, self._coerce_env_value(_env_val, param))
                 if extra_args and param.name in extra_args.keys():
                     args[param.name] = extra_args[param.name]
-                elif _env_val is not None and _env_val != '':
+                elif not _owned and _env_val is not None and _env_val != '':
                     # An empty-string env var is treated as UNSET so it can't
                     # clobber a valid YAML value. IB_ACCOUNT='' (a common
                     # docker-compose default) must not blank out the configured

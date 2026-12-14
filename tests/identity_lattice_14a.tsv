@@ -1,6 +1,9 @@
-# What each cell of the identity lattice resolved to at commit a46ee8a, through the real
-# MMRConfig.from_yaml, Container, Trader and StrategyRuntime (tests/test_identity_precedence.py).
-# Recorded BEFORE trader/trading/service_identity.py was extracted; not a spec - see that file.
+# What each cell of the identity lattice resolves to, through the real MMRConfig.from_yaml,
+# Container, Trader and StrategyRuntime (tests/test_identity_precedence.py). The identity of
+# every cell is as recorded at commit a46ee8a, BEFORE trader/trading/service_identity.py was
+# extracted. Re-recorded with owner decision 14a (BUG-86): PAPER_TRADING no longer replaces
+# the paper flag of the Trader or of the runtime - 324 cells moved in `trader ... paper=`,
+# `pin=` and `runtime paper=`, none in `identity`. Not a spec - see that file.
 # yaml trading_mode	TRADING_MODE	PAPER_TRADING	IB_ACCOUNT	IB_SERVER_PORT	answer
 absent	unset	unset	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	unset	unset	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -14,18 +17,18 @@ absent	unset	unset	D-id	live-port	identity mode=live account=DU222 port=4003 pap
 absent	unset	unset	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	unset	unset	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	unset	unset	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
-absent	unset	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	unset	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	unset	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	unset	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	unset	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	unset	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	unset	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-absent	unset	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-absent	unset	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-absent	unset	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	unset	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	unset	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
+absent	unset	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	unset	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	unset	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	unset	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	unset	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	unset	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	unset	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+absent	unset	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+absent	unset	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+absent	unset	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	unset	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	unset	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	unset	false	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	unset	false	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	unset	false	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -98,18 +101,18 @@ absent	paper	true	D-id	live-port	identity mode=paper account=DU222 port=4003 pap
 absent	paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 absent	paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 absent	paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
-absent	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-absent	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-absent	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-absent	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-absent	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-absent	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-absent	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-absent	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-absent	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-absent	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-absent	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-absent	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
+absent	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+absent	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+absent	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+absent	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+absent	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+absent	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+absent	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+absent	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+absent	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+absent	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+absent	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+absent	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 absent	live	unset	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	live	unset	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	live	unset	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -122,18 +125,18 @@ absent	live	unset	D-id	live-port	identity mode=live account=DU222 port=4003 pape
 absent	live	unset	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	live	unset	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	live	unset	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
-absent	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-absent	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-absent	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-absent	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-absent	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
+absent	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+absent	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+absent	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+absent	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+absent	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	live	false	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	live	false	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 absent	live	false	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -170,18 +173,18 @@ absent	Paper	true	D-id	live-port	identity mode=paper account=DU222 port=4003 pap
 absent	Paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 absent	Paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 absent	Paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
-absent	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-absent	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-absent	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-absent	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-absent	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-absent	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-absent	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-absent	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-absent	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-absent	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
-absent	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
-absent	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
+absent	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+absent	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+absent	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+absent	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+absent	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+absent	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+absent	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+absent	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+absent	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+absent	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+absent	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+absent	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 null	unset	unset	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	unset	unset	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	unset	unset	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -194,18 +197,18 @@ null	unset	unset	D-id	live-port	identity mode=live account=DU222 port=4003 paper
 null	unset	unset	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	unset	unset	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	unset	unset	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
-null	unset	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	unset	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	unset	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	unset	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	unset	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	unset	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	unset	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-null	unset	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-null	unset	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-null	unset	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	unset	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	unset	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
+null	unset	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	unset	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	unset	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	unset	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	unset	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	unset	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	unset	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+null	unset	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+null	unset	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+null	unset	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	unset	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	unset	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	unset	false	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	unset	false	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	unset	false	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -278,18 +281,18 @@ null	paper	true	D-id	live-port	identity mode=paper account=DU222 port=4003 paper
 null	paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 null	paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 null	paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
-null	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-null	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-null	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-null	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-null	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-null	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-null	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-null	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-null	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-null	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-null	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-null	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
+null	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+null	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+null	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+null	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+null	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+null	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+null	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+null	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+null	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+null	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+null	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+null	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 null	live	unset	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	live	unset	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	live	unset	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -302,18 +305,18 @@ null	live	unset	D-id	live-port	identity mode=live account=DU222 port=4003 paper=
 null	live	unset	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	live	unset	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	live	unset	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
-null	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-null	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-null	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-null	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-null	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
+null	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+null	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+null	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+null	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+null	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	live	false	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	live	false	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 null	live	false	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -350,18 +353,18 @@ null	Paper	true	D-id	live-port	identity mode=paper account=DU222 port=4003 paper
 null	Paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 null	Paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 null	Paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
-null	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-null	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-null	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-null	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-null	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-null	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-null	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-null	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-null	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-null	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
-null	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
-null	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
+null	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+null	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+null	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+null	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+null	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+null	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+null	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+null	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+null	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+null	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+null	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+null	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 paper	unset	unset	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
 paper	unset	unset	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
 paper	unset	unset	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
@@ -386,18 +389,18 @@ paper	unset	true	D-id	live-port	identity mode=paper account=DU222 port=4003 pape
 paper	unset	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 paper	unset	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 paper	unset	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
-paper	unset	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	unset	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	unset	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	unset	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	unset	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	unset	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	unset	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	unset	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	unset	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	unset	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-paper	unset	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-paper	unset	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
+paper	unset	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	unset	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	unset	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	unset	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	unset	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	unset	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	unset	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	unset	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	unset	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	unset	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+paper	unset	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+paper	unset	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 paper	empty	unset	unset	unset	REFUSED ValueError: trading_mode must be 'paper' or 'live', got '' — refusing to guess which account to trade
 paper	empty	unset	unset	paper-port	REFUSED ValueError: trading_mode must be 'paper' or 'live', got '' — refusing to guess which account to trade
 paper	empty	unset	unset	live-port	REFUSED ValueError: trading_mode must be 'paper' or 'live', got '' — refusing to guess which account to trade
@@ -458,18 +461,18 @@ paper	paper	true	D-id	live-port	identity mode=paper account=DU222 port=4003 pape
 paper	paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 paper	paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 paper	paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
-paper	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-paper	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-paper	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-paper	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
+paper	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+paper	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+paper	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+paper	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 paper	live	unset	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 paper	live	unset	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 paper	live	unset	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -482,18 +485,18 @@ paper	live	unset	D-id	live-port	identity mode=live account=DU222 port=4003 paper
 paper	live	unset	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 paper	live	unset	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 paper	live	unset	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
-paper	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-paper	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-paper	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-paper	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-paper	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-paper	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-paper	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-paper	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-paper	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-paper	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-paper	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-paper	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
+paper	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+paper	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+paper	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+paper	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+paper	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+paper	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+paper	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+paper	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+paper	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+paper	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+paper	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+paper	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 paper	live	false	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 paper	live	false	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 paper	live	false	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -530,18 +533,18 @@ paper	Paper	true	D-id	live-port	identity mode=paper account=DU222 port=4003 pape
 paper	Paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 paper	Paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 paper	Paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
-paper	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-paper	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-paper	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-paper	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-paper	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-paper	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-paper	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-paper	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-paper	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-paper	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
-paper	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
-paper	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
+paper	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+paper	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+paper	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+paper	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+paper	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+paper	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+paper	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+paper	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+paper	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+paper	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+paper	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+paper	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 live	unset	unset	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	unset	unset	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	unset	unset	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -554,18 +557,18 @@ live	unset	unset	D-id	live-port	identity mode=live account=DU222 port=4003 paper
 live	unset	unset	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	unset	unset	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	unset	unset	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
-live	unset	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	unset	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	unset	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	unset	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	unset	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	unset	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	unset	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-live	unset	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-live	unset	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-live	unset	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	unset	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	unset	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
+live	unset	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	unset	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	unset	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	unset	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	unset	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	unset	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	unset	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+live	unset	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+live	unset	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+live	unset	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	unset	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	unset	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	unset	false	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	unset	false	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	unset	false	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -638,18 +641,18 @@ live	paper	true	D-id	live-port	identity mode=paper account=DU222 port=4003 paper
 live	paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 live	paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 live	paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
-live	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-live	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-live	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-live	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-live	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-live	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-live	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-live	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-live	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-live	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-live	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-live	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
+live	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+live	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+live	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+live	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+live	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+live	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+live	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+live	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+live	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+live	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+live	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+live	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 live	live	unset	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	live	unset	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	live	unset	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -662,18 +665,18 @@ live	live	unset	D-id	live-port	identity mode=live account=DU222 port=4003 paper=
 live	live	unset	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	live	unset	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	live	unset	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
-live	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-live	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-live	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-live	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-live	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
+live	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+live	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+live	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+live	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+live	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	live	false	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	live	false	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 live	live	false	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -710,18 +713,18 @@ live	Paper	true	D-id	live-port	identity mode=paper account=DU222 port=4003 paper
 live	Paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 live	Paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 live	Paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
-live	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-live	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-live	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-live	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-live	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-live	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-live	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-live	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-live	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-live	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
-live	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
-live	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
+live	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+live	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+live	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+live	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+live	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+live	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+live	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+live	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+live	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+live	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+live	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+live	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 Paper	unset	unset	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
 Paper	unset	unset	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
 Paper	unset	unset	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
@@ -746,18 +749,18 @@ Paper	unset	true	D-id	live-port	identity mode=paper account=DU222 port=4003 pape
 Paper	unset	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 Paper	unset	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 Paper	unset	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
-Paper	unset	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	unset	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	unset	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	unset	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	unset	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	unset	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	unset	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	unset	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	unset	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	unset	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-Paper	unset	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-Paper	unset	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
+Paper	unset	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	unset	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	unset	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	unset	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	unset	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	unset	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	unset	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	unset	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	unset	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	unset	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+Paper	unset	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+Paper	unset	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 Paper	empty	unset	unset	unset	REFUSED ValueError: trading_mode must be 'paper' or 'live', got '' — refusing to guess which account to trade
 Paper	empty	unset	unset	paper-port	REFUSED ValueError: trading_mode must be 'paper' or 'live', got '' — refusing to guess which account to trade
 Paper	empty	unset	unset	live-port	REFUSED ValueError: trading_mode must be 'paper' or 'live', got '' — refusing to guess which account to trade
@@ -818,18 +821,18 @@ Paper	paper	true	D-id	live-port	identity mode=paper account=DU222 port=4003 pape
 Paper	paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 Paper	paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 Paper	paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
-Paper	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-Paper	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-Paper	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-Paper	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
+Paper	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+Paper	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+Paper	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+Paper	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 Paper	live	unset	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 Paper	live	unset	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 Paper	live	unset	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -842,18 +845,18 @@ Paper	live	unset	D-id	live-port	identity mode=live account=DU222 port=4003 paper
 Paper	live	unset	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 Paper	live	unset	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 Paper	live	unset	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
-Paper	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-Paper	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-Paper	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-Paper	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-Paper	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-Paper	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-Paper	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-Paper	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-Paper	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-Paper	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-Paper	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-Paper	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
+Paper	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+Paper	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+Paper	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+Paper	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+Paper	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+Paper	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+Paper	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+Paper	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+Paper	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+Paper	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+Paper	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+Paper	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 Paper	live	false	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 Paper	live	false	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 Paper	live	false	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -890,18 +893,18 @@ Paper	Paper	true	D-id	live-port	identity mode=paper account=DU222 port=4003 pape
 Paper	Paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 Paper	Paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 Paper	Paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
-Paper	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-Paper	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-Paper	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-Paper	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-Paper	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-Paper	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-Paper	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-Paper	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-Paper	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-Paper	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
-Paper	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
-Paper	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
+Paper	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+Paper	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+Paper	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+Paper	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+Paper	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+Paper	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+Paper	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+Paper	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+Paper	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+Paper	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+Paper	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+Paper	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
  live 	unset	unset	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	unset	unset	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	unset	unset	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -914,18 +917,18 @@ Paper	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 pape
  live 	unset	unset	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	unset	unset	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	unset	unset	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
- live 	unset	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	unset	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	unset	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	unset	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	unset	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	unset	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	unset	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
- live 	unset	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
- live 	unset	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
- live 	unset	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	unset	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	unset	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
+ live 	unset	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	unset	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	unset	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	unset	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	unset	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	unset	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	unset	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+ live 	unset	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+ live 	unset	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+ live 	unset	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	unset	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	unset	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	unset	false	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	unset	false	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	unset	false	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -998,18 +1001,18 @@ Paper	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 pape
  live 	paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
  live 	paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
  live 	paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
- live 	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
- live 	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
- live 	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
- live 	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
- live 	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
- live 	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
- live 	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
- live 	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
- live 	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
- live 	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
- live 	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
- live 	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
+ live 	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+ live 	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+ live 	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+ live 	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+ live 	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+ live 	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+ live 	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+ live 	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+ live 	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+ live 	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+ live 	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+ live 	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
  live 	live	unset	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	live	unset	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	live	unset	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -1022,18 +1025,18 @@ Paper	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 pape
  live 	live	unset	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	live	unset	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	live	unset	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
- live 	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
- live 	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
- live 	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
- live 	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
- live 	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
+ live 	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+ live 	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+ live 	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+ live 	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+ live 	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	live	false	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	live	false	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
  live 	live	false	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -1070,18 +1073,18 @@ Paper	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 pape
  live 	Paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
  live 	Paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
  live 	Paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
- live 	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
- live 	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
- live 	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
- live 	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
- live 	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
- live 	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
- live 	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
- live 	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
- live 	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
- live 	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
- live 	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
- live 	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
+ live 	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+ live 	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+ live 	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+ live 	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+ live 	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+ live 	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+ live 	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+ live 	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+ live 	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+ live 	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+ live 	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+ live 	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 junk	unset	unset	unset	unset	REFUSED ValueError: trading_mode must be 'paper' or 'live', got 'papr' — refusing to guess which account to trade
 junk	unset	unset	unset	paper-port	REFUSED ValueError: trading_mode must be 'paper' or 'live', got 'papr' — refusing to guess which account to trade
 junk	unset	unset	unset	live-port	REFUSED ValueError: trading_mode must be 'paper' or 'live', got 'papr' — refusing to guess which account to trade
@@ -1178,18 +1181,18 @@ junk	paper	true	D-id	live-port	identity mode=paper account=DU222 port=4003 paper
 junk	paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 junk	paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 junk	paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
-junk	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-junk	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-junk	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-junk	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-junk	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-junk	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-junk	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-junk	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-junk	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='paper' | executor paper=True
-junk	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-junk	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
-junk	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='paper' | executor paper=True
+junk	paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+junk	paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+junk	paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+junk	paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+junk	paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+junk	paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+junk	paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+junk	paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+junk	paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='paper' | executor paper=True
+junk	paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+junk	paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
+junk	paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='paper' | executor paper=True
 junk	live	unset	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 junk	live	unset	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 junk	live	unset	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -1202,18 +1205,18 @@ junk	live	unset	D-id	live-port	identity mode=live account=DU222 port=4003 paper=
 junk	live	unset	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 junk	live	unset	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 junk	live	unset	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
-junk	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-junk	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-junk	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-junk	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-junk	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-junk	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-junk	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-junk	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-junk	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='live' | executor paper=False
-junk	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-junk	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
-junk	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='live' | executor paper=False
+junk	live	true	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+junk	live	true	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+junk	live	true	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+junk	live	true	empty	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+junk	live	true	empty	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+junk	live	true	empty	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+junk	live	true	D-id	unset	identity mode=live account=DU222 port=7496 paper=False | trader account=DU222 port=7496 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+junk	live	true	D-id	paper-port	identity mode=live account=DU222 port=4004 paper=False | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+junk	live	true	D-id	live-port	identity mode=live account=DU222 port=4003 paper=False | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='live' | executor paper=False
+junk	live	true	U-id	unset	identity mode=live account=U888 port=7496 paper=False | trader account=U888 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+junk	live	true	U-id	paper-port	identity mode=live account=U888 port=4004 paper=False | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
+junk	live	true	U-id	live-port	identity mode=live account=U888 port=4003 paper=False | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 junk	live	false	unset	unset	identity mode=live account=U999 port=7496 paper=False | trader account=U999 port=7496 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 junk	live	false	unset	paper-port	identity mode=live account=U999 port=4004 paper=False | trader account=U999 port=4004 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
 junk	live	false	unset	live-port	identity mode=live account=U999 port=4003 paper=False | trader account=U999 port=4003 paper=False pin=ok | runtime paper=False mode='live' | executor paper=False
@@ -1250,15 +1253,15 @@ junk	Paper	true	D-id	live-port	identity mode=paper account=DU222 port=4003 paper
 junk	Paper	true	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 junk	Paper	true	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
 junk	Paper	true	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
-junk	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-junk	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-junk	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-junk	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-junk	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-junk	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-junk	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-junk	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-junk	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=False pin=refused | runtime paper=False mode='Paper' | executor paper=False
-junk	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
-junk	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
-junk	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=False pin=ok | runtime paper=False mode='Paper' | executor paper=False
+junk	Paper	false	unset	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+junk	Paper	false	unset	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+junk	Paper	false	unset	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+junk	Paper	false	empty	unset	identity mode=paper account=DU111 port=7497 paper=True | trader account=DU111 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+junk	Paper	false	empty	paper-port	identity mode=paper account=DU111 port=4004 paper=True | trader account=DU111 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+junk	Paper	false	empty	live-port	identity mode=paper account=DU111 port=4003 paper=True | trader account=DU111 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+junk	Paper	false	D-id	unset	identity mode=paper account=DU222 port=7497 paper=True | trader account=DU222 port=7497 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+junk	Paper	false	D-id	paper-port	identity mode=paper account=DU222 port=4004 paper=True | trader account=DU222 port=4004 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+junk	Paper	false	D-id	live-port	identity mode=paper account=DU222 port=4003 paper=True | trader account=DU222 port=4003 paper=True pin=ok | runtime paper=True mode='Paper' | executor paper=False
+junk	Paper	false	U-id	unset	identity mode=paper account=U888 port=7497 paper=True | trader account=U888 port=7497 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+junk	Paper	false	U-id	paper-port	identity mode=paper account=U888 port=4004 paper=True | trader account=U888 port=4004 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False
+junk	Paper	false	U-id	live-port	identity mode=paper account=U888 port=4003 paper=True | trader account=U888 port=4003 paper=True pin=refused | runtime paper=True mode='Paper' | executor paper=False

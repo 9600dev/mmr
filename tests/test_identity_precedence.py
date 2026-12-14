@@ -20,9 +20,12 @@ WHAT IS HERE
       ``trader_service.py`` and ``strategy_service.py`` build them. Nothing is stubbed.
     * The lattice: (mode in the YAML) x TRADING_MODE x PAPER_TRADING x IB_ACCOUNT x
       IB_SERVER_PORT, 1,260 cells, each resolved through that same real path and compared with
-      ``identity_lattice_a46ee8a.tsv`` - the answers recorded at commit a46ee8a, BEFORE
-      ``trader/trading/service_identity.py`` existed. It is the evidence that the extraction
-      changed nothing; a difference names the cell. Each cell is resolved BY ITSELF, under its
+      ``identity_lattice_14a.tsv``. Its ``identity`` column is the answers recorded at commit
+      a46ee8a, BEFORE ``trader/trading/service_identity.py`` existed - the evidence that the
+      extraction changed nothing; a difference names the cell. What the Trader and the runtime
+      are BUILT with was recorded again with owner decision 14a (2026-12-15): PAPER_TRADING no
+      longer replaces their paper flag, which moved 324 cells (every cell that resolves with
+      PAPER_TRADING set against its mode) and no identity. Each cell is resolved BY ITSELF, under its
       own environment: its own Container, Trader and runtime, and its own ``connect()`` - so
       the ``executor paper=`` of a row is the flag of the executor built for that row (972 of
       them; until review 18 were built and the rest answered from memory, which hid every
@@ -74,7 +77,7 @@ from trader.trading.service_identity import (
 )
 from trader.trading.trading_runtime import AccountNotPinnedError, Trader
 
-RECORDED = Path(__file__).with_name('identity_lattice_a46ee8a.tsv')
+RECORDED = Path(__file__).with_name('identity_lattice_14a.tsv')
 
 # Deliberately not the unit fixture: two accounts of each kind (the YAML's and the
 # environment's) and host-style ports in the YAML against the gateway container's in the
@@ -637,19 +640,62 @@ class TestEnvironmentOverYamlForAKeyPresentInBoth:
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 
 class TestWhatReachesAConstructorPastTheWriteBack:
-    """``Container.resolve`` lets the environment variable of ANY constructor parameter beat
-    the dict, so two more inputs decide who believes paper. Pinned as today's rule; that
-    nothing compares the results is BUG-86 (tests/invariants/test_service_identity.py)."""
+    """``Container.resolve`` lets the environment variable of a constructor parameter beat
+    the dict - except the paper flag, which is the Container's own (owner decision 14a): the
+    Trader and the runtime hold the flag of the resolved mode whatever PAPER_TRADING says. The
+    raw TRADING_MODE still reaches the runtime as typed. What the executor then asks the
+    trader before an open is in tests/test_executor_trading_identity.py."""
 
-    def test_paper_trading_overrides_the_flag_of_the_trader_and_of_the_runtime_but_not_the_identity(self, stack):
-        path = stack.write('trader.yaml', 'trading_mode: paper\n')
-        stack.env(PAPER_TRADING='false')
+    @pytest.mark.parametrize('mode, stated', [('paper', 'false'), ('paper', '0'), ('live', 'true'), ('live', 'on')])
+    def test_paper_trading_no_longer_overrides_the_flag_of_the_trader_or_of_the_runtime(
+            self, stack, mode, stated, caplog):
+        """Until decision 14a PAPER_TRADING replaced both flags and nothing else (this test
+        asserted it): a trader told PAPER_TRADING=false over a paper mode believed live and
+        passed its pin on a live account beside an executor built for paper (BUG-86). Both
+        hold the mode's flag now, and the variable that disagrees is said at ERROR."""
+        paper = mode == 'paper'
+        path = stack.write('trader.yaml', f'trading_mode: {mode}\n')
+        stack.env(PAPER_TRADING=stated)
         container = Container(path)
-        assert written_back(container) == ('paper', PAPER_ACCOUNT, PAPER_PORT, True)     # unchanged
-        assert stack.trader(container).paper_trading is False
+        assert written_back(container)[0] == mode and written_back(container)[3] is paper
+        with caplog.at_level('ERROR'):
+            trader = stack.trader(container)
+            again = stack.trader(container)
+        assert trader.paper_trading is paper and again.paper_trading is paper
         runtime = stack.runtime(container)
-        assert runtime.paper_trading is False
-        assert runtime.trading_mode == 'paper' and stack.executor_paper(runtime) is True  # the executor is not told
+        assert runtime.paper_trading is paper
+        assert runtime.trading_mode == mode and stack.executor_paper(runtime) is paper
+        said = [record.getMessage() for record in caplog.records if 'PAPER_TRADING' in record.getMessage()]
+        assert said == [f'PAPER_TRADING={stated} is no longer read: the mode is {mode} (trading_mode / TRADING_MODE)'], (
+            'said once by the Container that sees it, however many constructors it resolves')
+
+    @pytest.mark.parametrize('mode, stated', [('paper', 'true'), ('paper', ' TRUE '), ('live', 'false'), ('live', 'no')])
+    def test_a_paper_trading_that_agrees_with_the_mode_is_not_said(self, stack, mode, stated, caplog):
+        path = stack.write('trader.yaml', f'trading_mode: {mode}\n')
+        stack.env(PAPER_TRADING=stated)
+        with caplog.at_level('ERROR'):
+            assert stack.trader(Container(path)).paper_trading is (mode == 'paper')
+        assert not [record for record in caplog.records if 'PAPER_TRADING' in record.getMessage()]
+
+    def test_the_trader_of_a_paper_mode_told_paper_trading_false_refuses_a_live_account_at_its_pin(self, stack):
+        """BUG-86's one-environment case: mode paper, PAPER_TRADING=false and a live
+        IB_ACCOUNT. The trader believed live and its pin PASSED on the live account."""
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(PAPER_TRADING='false', IB_ACCOUNT='U888')
+        trader = stack.trader(Container(path))
+        assert (trader.ib_account, trader.paper_trading) == ('U888', True)
+        with pytest.raises(AccountNotPinnedError, match='trading_mode is "paper" but ib_account "U888" looks live'):
+            trader._assert_account_pinned(['U888'])
+
+    @pytest.mark.parametrize('mode, stated, account', [('live', 'true', LIVE_ACCOUNT), ('paper', 'false', PAPER_ACCOUNT)])
+    def test_a_trader_starts_in_the_mode_that_was_stated_on_that_modes_account(self, stack, mode, stated, account):
+        """What decision 14a newly permits: these two refused at the pin while PAPER_TRADING
+        replaced the flag ("trading_mode is paper but ib_account looks live", and the
+        reverse). The variable is not read: the trader starts on the mode's own account."""
+        path = stack.write('trader.yaml', f'trading_mode: {mode}\n')
+        stack.env(PAPER_TRADING=stated)
+        trader = stack.trader(Container(path))
+        assert trader._assert_account_pinned([account]) == account
 
     def test_a_malformed_paper_trading_refuses_the_constructor_not_the_container(self, stack):
         path = stack.write('trader.yaml', 'trading_mode: paper\n')
@@ -689,8 +735,8 @@ class TestWhatReachesAConstructorPastTheWriteBack:
 
         So in live mode no IB_ACCOUNT - not the empty one compose forwards, not a paper id,
         padded or lower-case - makes an executor believe paper. In paper mode a live id does
-        not stop it believing paper: beside a Trader told PAPER_TRADING=false that is BUG-86,
-        pinned here as it is and stated as it should be in tests/invariants/test_service_identity.py.
+        not stop it believing paper (the trader's pin refuses that account, and before an open
+        the executor asks the trader: tests/test_executor_trading_identity.py).
 
         Until review every id here had at most five characters, and an executor that believes
         paper when IB_ACCOUNT holds an id of the shape IBKR issues (`DU` and seven digits, `U`
@@ -801,9 +847,12 @@ def read_recorded() -> dict:
 
 
 def render(answers: dict) -> str:
-    head = ('# What each cell of the identity lattice resolved to at commit a46ee8a, through the real\n'
-            '# MMRConfig.from_yaml, Container, Trader and StrategyRuntime (tests/test_identity_precedence.py).\n'
-            '# Recorded BEFORE trader/trading/service_identity.py was extracted; not a spec - see that file.\n'
+    head = ('# What each cell of the identity lattice resolves to, through the real MMRConfig.from_yaml,\n'
+            '# Container, Trader and StrategyRuntime (tests/test_identity_precedence.py). The identity of\n'
+            '# every cell is as recorded at commit a46ee8a, BEFORE trader/trading/service_identity.py was\n'
+            '# extracted. Re-recorded with owner decision 14a (BUG-86): PAPER_TRADING no longer replaces\n'
+            '# the paper flag of the Trader or of the runtime - 324 cells moved in `trader ... paper=`,\n'
+            '# `pin=` and `runtime paper=`, none in `identity`. Not a spec - see that file.\n'
             '# yaml trading_mode\tTRADING_MODE\tPAPER_TRADING\tIB_ACCOUNT\tIB_SERVER_PORT\tanswer\n')
     return head + ''.join('\t'.join(labels) + '\t' + answer + '\n' for labels, answer in answers.items())
 
@@ -847,7 +896,7 @@ class TestTheLatticeAgainstTheRecordedAnswers:
         recorded = read_recorded()
         answers = set(recorded.values())
         assert sum(answer.startswith('REFUSED') for answer in recorded.values()) == 288
-        assert len(answers) == 56
+        assert len(answers) == 29      # 56 while PAPER_TRADING replaced the flag (until decision 14a)
         for fragment in ('mode=paper', 'mode=live', f'account={PAPER_ACCOUNT}', f'account={LIVE_ACCOUNT}',
                          'account=DU222', 'account=U888', f'port={PAPER_PORT}', f'port={LIVE_PORT}',
                          'port=4004', 'port=4003', 'pin=ok', 'pin=refused', "mode='Paper'",

@@ -17,7 +17,7 @@ WHY THIS MODULE EXISTS
     of (mode in the YAML) x TRADING_MODE x PAPER_TRADING x IB_ACCOUNT x IB_SERVER_PORT is
     pinned in ``tests/invariants/test_service_identity.py`` and compared, cell by cell, with
     what the inline code answered before the extraction
-    (``tests/identity_lattice_a46ee8a.tsv``).
+    (``tests/identity_lattice_14a.tsv``).
 
 WHAT IS STATED HERE IS TODAY'S RULE, HAZARDS INCLUDED
     The contracts below describe what the code does, not what it should do. Two parts of it
@@ -28,8 +28,8 @@ WHAT IS STATED HERE IS TODAY'S RULE, HAZARDS INCLUDED
       or the key with no value - is LIVE (BUG-87). Every other unusable spelling refuses.
     * ``IB_ACCOUNT`` and ``IB_SERVER_PORT`` replace what the mode chose and are compared
       with nothing, so the identity can name a live account under the paper mode (one half
-      of BUG-86; the trader's account pin is what then refuses it, unless ``PAPER_TRADING``
-      is overridden too).
+      of BUG-86; the trader's account pin is what then refuses it - the paper flag it pins
+      by is this identity's, and ``PAPER_TRADING`` no longer replaces it).
 
 THE RULE
     For each key, ``from_yaml`` takes the environment variable of the UPPER-CASED name when
@@ -46,10 +46,14 @@ THE RULE
 
 WHAT THIS IS NOT
     It is the identity ONE process resolves. ``Container.resolve`` still lets the
-    environment variable of any constructor parameter beat these values (``PAPER_TRADING``
-    for the Trader's and the runtime's flag, the raw ``TRADING_MODE`` for the executor's),
-    and nothing compares what trader_service resolved with what strategy_service did. Both
-    are BUG-86 and are pinned through the real constructors, not here.
+    environment variable of a constructor parameter beat these values - the raw
+    ``TRADING_MODE`` reaches the runtime as typed, and so decides the executor's flag - with
+    one exception since owner decision 14a (2026-12-15): ``paper_trading`` is the Container's
+    own, always this identity's flag, and a ``PAPER_TRADING`` that disagrees is said at ERROR
+    and not read. What trader_service resolved is not compared with what strategy_service
+    did HERE: the executor asks the trader (``get_trading_identity``) before each opening and
+    applies paper rules only when its own mode is paper and the trader states mode paper on a
+    paper account (``signal_decision.opening_rules``).
 """
 
 from collections.abc import Mapping
