@@ -7,7 +7,7 @@ All configuration is set via `TradingLoop.config` before starting the loop.
 | Key | Default | Description |
 |-----|---------|-------------|
 | `scan_interval_seconds` | `120` | Seconds between cycles. Market open + volatile → 120s. Calm → 300s. Closed → 3600s. |
-| `monitor_interval_seconds` | `180` | Seconds between position monitor checks (between full cycles). Uses `snapshots_batch()` for efficiency. |
+| `monitor_interval_seconds` | `180` | Longest time between two position monitor checks. Every cycle makes one at its start, so with `scan_interval_seconds` at or below this value the positions are checked once per cycle and never between cycles. Uses `snapshots_batch()` for efficiency. |
 
 ## Scanning
 
@@ -35,8 +35,7 @@ All configuration is set via `TradingLoop.config` before starting the loop.
 
 ## Safety
 
-| Key | Default | Description |
-|-----|---------|-------------|
+Nothing in this configuration decides whether the loop approves. Run the loop with `MMR_ROLE=proposer` (the CLI then refuses `approve`, on a Docker host too) and, with the approver tier on, do not give it the approver key.
 
 ## Context Management
 

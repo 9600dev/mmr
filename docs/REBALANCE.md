@@ -26,7 +26,7 @@ not even the journal table's schema.
 
 `--sleeve <name>` takes the newest `<as_of>.json` under
 `~/.local/share/mmr/data/targets/<name>/` (or `--targets-dir`); the
-`<as_of>.benchmark.json` sidecar C02 writes beside it is ignored. `plan
+`<as_of>.benchmark.json` sidecar C02 writes beside it is ignored. `plan` / `propose --sleeve <name>` refuse the file (`WRONG_SLEEVE`, exit 1, before any gateway is built) when its own `sleeve` field is not `<name>`; to plan a file for the sleeve it names, give its path. `plan
 --offline` needs no trader_service at all: the sleeve is taken as EMPTY (no
 positions, proposals or journal rows) and every ticker is priced at its stored
 `pit_daily_bars` close on the file's `prices_as_of` (`--bars-db`, default the
@@ -78,12 +78,28 @@ gateway exists.
    execution of the sleeve's EXECUTED proposals into `sleeve_fills` (D13), once
    each; `--dry-run` previews it. Until it runs the sleeve reads as flat — and a
    flat sleeve is bought again. So live `plan` and `propose` first ask whether
-   `reconcile` would add shares now (`fills.check_journal_current`, read-only):
+   `reconcile` would add a row now, or can it still (`fills.check_journal_current`, read-only):
 
    * `UNRECONCILED_EXECUTIONS` — the broker shows executions the journal does
-     not hold; the refusal lists each ticker's shortfall. Run `reconcile`.
+     not hold; the refusal lists each ticker's missing shares by side: bought
+     (would be bought again) or sold (still counted as held). The check is by
+     execution id against this sleeve's own rows: it refuses when, and only
+     when, `reconcile` would add a row. Run `reconcile`.
    * `JOURNAL_UNCONFIRMED` — the execution evidence cannot settle it (the
      reason `reconcile` itself would refuse is quoted). Fix that first.
+   * `ORDERS_WORKING` — the broker has not reported an order of one of the
+     sleeve's EXECUTED proposals finished. EXECUTED means submitted: a MARKET
+     DAY order approved after the close rests until the open, and a part-filled
+     order is still working. The refusal lists each order (order id, proposal,
+     broker status, filled / total; twelve at most, then `and N more`). Wait
+     for the orders to finish or `mmr cancel <order_id>`, then `reconcile`.
+     The journal is judged first: a part-filled, unjournaled, working order
+     answers `UNRECONCILED_EXECUTIONS` until `reconcile` has run. The whole
+     batch is withheld, whatever it would hold: `--sells-only` too, also when
+     the only unfinished order is a BUY. A sale is not held back by this -
+     `mmr sell` / `mmr close`, or `mmr propose <SYMBOL> SELL ... --group
+     sleeve_<name>` and `mmr approve`, go out as typed. An order `mmr orders`
+     does not list cannot be cancelled, and no command releases it yet.
 
    `status` prints the same condition as a warning above its table
    (`journal.current` in `--json`) rather than refusing. A sleeve with no
@@ -120,17 +136,21 @@ before `execDetails`, or a fill outside IB's bounded history window) or
 exceeding it, an unreadable snapshot, an incomplete replay or open-orders
 refresh, or trader_service's own `complete: false` left unexplained. Treating
 "no evidence" as "unfilled" would make the next plan buy the name again.
-Orders still working at the broker are reported: reconcile again once they
+Orders still working at the broker are reported, and until they have finished
+live `plan` and `propose` refuse (`ORDERS_WORKING`): reconcile again once they
 finish.
 
 Holdings are the journal's per-ticker sums **clamped to IB**: `min(journal, IB
-position)`, never more. A name IB no longer shows is flat (and warned about);
+position)`, never more. A name a COMPLETE position read does not list is flat (and warned about); a
+read trader_service does not report complete, or a stock position reported
+without a finite size, is refused (`IB_UNREADABLE`);
 IB positions the journal does not know are outside the sleeve, never touched.
 
 Sizing is `floor(weight × capital / price)` through the contracted
 `order_math.whole_shares_for_notional` kernel; a target worth less than one
 share is zero. Prices come from the live snapshot (last, else bid/ask midpoint,
-else close). A name that left the targets is sold in full even inside the band;
+else close; a field that holds IB's unset value is not a price, and a name
+with no price left refuses the plan as `UNPRICEABLE`). A name that left the targets is sold in full even inside the band;
 other changes smaller than `--band-pct` of capital (default 0.25%) are skipped.
 Turnover within a batch is not capped. There is no repair mode: every order is
 exactly target minus held. If banded names holding more than target push
@@ -151,14 +171,16 @@ never guessed.
 |---|---|
 | `STALE_TARGETS` / `FUTURE_TARGETS` | `as_of` more than 5 NYSE sessions ago, or after today |
 | targets refused (exit 2) | malformed file, weights summing above 1.0, non-long-only weights, bad sleeve name |
-| `UNPRICEABLE` | any target or held name has no usable price |
-| `IB_UNREADABLE` / `JOURNAL_UNREADABLE` | the IB book or the journal cannot be read |
+| `WRONG_SLEEVE` | `plan` / `propose --sleeve <name>`: the newest `<as_of>.json` under `<name>`'s directory names another sleeve (nothing is read or created). `status <name>`: the latest file, or `--targets-file`, names another sleeve |
+| `UNPRICEABLE` | any target or held name has no usable price (a price is a finite number above zero and below 1e300: ib_async's unset sentinel, 1.797e308, or a midpoint computed with it, is not one) |
+| `IB_UNREADABLE` / `JOURNAL_UNREADABLE` | the IB book cannot be read, was not read completely (`positions_complete` of trader_service's execution snapshot is not true) or carries a stock position whose size is not a finite number; or the journal cannot be read. For `plan` / `propose` of a sleeve with EXECUTED proposals the journal check reads the book first, and the code shown is `JOURNAL_UNCONFIRMED` with `(IB_UNREADABLE: ...)` inside its message |
 | `GROSS_EXPOSURE_EXCEEDS_CAPITAL` | post-execution gross exposure > `capital_usd` |
 | `DUPLICATE_BATCH` | PENDING/APPROVED proposals already exist for this `sleeve/as_of` |
 | `SLEEVE_BUSY` | PENDING/APPROVED proposals exist in the sleeve from an earlier batch |
 | `NOTHING_TO_DO` | `propose` on a plan with no orders |
+| `ORDERS_WORKING` | live `plan` / `propose`: an order of one of the sleeve's EXECUTED proposals (a manual proposal tagged into the sleeve's group included) has not been reported finished by the broker |
 | `EXECUTIONS_UNREADABLE` | `reconcile`: no snapshot, receipts unreadable, replay or open-orders refresh incomplete, account unconfirmed |
-| `EXECUTIONS_INCOMPLETE` | `reconcile`: no evidence or unknown fill quantity for an order, receipts not matching the broker's fill, unexplained `complete: false` |
+| `EXECUTIONS_INCOMPLETE` | `reconcile`: no evidence or unknown fill quantity for an order, a fill quantity the broker row vouches for that is not a finite number, receipts not matching the broker's fill, unexplained `complete: false` |
 | `EXECUTION_MISMATCH` | `reconcile`: a broker order contradicts its proposal's symbol or side |
 
 ## What it cannot do, by construction

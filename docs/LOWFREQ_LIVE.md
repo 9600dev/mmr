@@ -46,7 +46,16 @@ split history, the split adjustment of the stored prices, `reconcile`,
 the sleeve has no targets file for it, the monthly steps 1 and 2 plus a
 dry-run `plan`, saved to
 `~/.local/share/mmr/reports/sleeve_<sleeve>_<session>_plan.txt`. Candidate,
-capital and params come from the sleeve's newest targets file.
+capital and params come from the sleeve's newest targets file; the capital is
+passed on as text that reads back as exactly the declared number, not rounded
+to six significant digits. The dry-run
+`plan` step fails - `FAILED  plan [<sleeve>] (exit 1):`, no plan file saved,
+the job not OK - while an order of the sleeve has not finished at the broker
+(`refused (ORDERS_WORKING)`: for example one approved after that day's close
+and held for the open), and when the newest file in the sleeve's targets
+directory names another sleeve (`refused (WRONG_SLEEVE)`). Re-run `python -m
+trader.rebalance plan --sleeve <name>` after the order has finished and
+`reconcile` has run.
 
 **What is still yours:** step 3 from `propose` on. The job never proposes,
 approves or trades (D15). The morning after a month's first session, read the
@@ -54,7 +63,10 @@ saved plan, then `propose`, review and approve before the open; the fills are
 journaled by that evening's run.
 
 A failed step stops the later steps of that sleeve and fails the job, which
-`scripts/pycron_status.py` and `scripts/monitor_health.sh` report. The monthly
+`scripts/pycron_status.py` and `scripts/monitor_health.sh` report. `reconcile`
+(and the monthly `plan`) fail this way, naming `IB_UNREADABLE`, when
+trader_service's position read is not complete at that moment; the next run
+goes through. The monthly
 part needs `SEC_API_KEY` inside the container: `docker-compose.yml` forwards it
 from the host shell like the other vendor keys, so it must be exported where
 `./docker.sh` is run. By hand: `python3 scripts/sleeve_upkeep.py --dry-run`
@@ -191,7 +203,7 @@ $EXEC python3 -m trader.lowfreq_live report --sleeve paper_s2p
 
 `track` reads IB positions through `trader_service` first and **refuses**
 (exit 2, nothing appended) when the journaled holdings exceed what IB shows or
-when IB cannot be read - there is no bypass (D13: a sleeve may never own more
+when IB cannot be read, or when IB's size for a journaled name is not a finite number (NaN, an infinity: refused as unreadable, never taken as covering the journal) - there is no bypass (D13: a sleeve may never own more
 than IB shows). It then replays both sides from inception from durable inputs
 only (`sleeve_fills`, the target files and their sidecars, `pit_daily_bars`)
 and writes one row per stored session to `lowfreq_paper_ledger` (in the

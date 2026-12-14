@@ -94,9 +94,11 @@ Files: `trader/trading/trading_runtime.py` (`order_reduces_exposure`,
   `ORDER_SUBMITTED` events (which the order paths actually write) instead of
   `SIGNAL` events (which they never wrote — the old check was dead code).
 - **`RiskLimits` are operator-configurable** via a `risk_limits:` mapping in
-  `~/.config/mmr/trader.yaml` (`RiskLimits.load()`). Missing file/section =
+  the `trader.yaml` the service was started with (`RiskLimits.load()`; `TRADER_CONFIG`, else `--config`, else `~/.config/mmr/trader.yaml`). Missing file/section =
   code defaults (unchanged). A present section with an unknown key or
-  malformed value raises loudly — never trade under limits the operator
+  malformed value is logged at ERROR and the default is used for it; it is also a
+  configuration finding, so trader_service starts and refuses every opening
+  until it is restarted on a corrected file — never trade under limits the operator
   didn't actually set.
 - **Wrongly-gated closes fixed**: single-position `close`, `resize-positions`
   trims, and AutoExecutor strategy exits (which route through
@@ -234,7 +236,8 @@ Files: `trader/data/gauntlet_store.py` (new),
   **warn-only** (arms anyway, logs current-hash vs last-PASS-hash and the
   exact command to run) so the live roster doesn't silently disarm on a
   restart before PASS records exist on that host. `MMR_GAUNTLET_ENFORCE=1`
-  (strict `'1'`) flips it to enforcing: an unverified `auto_execute` strategy
+  (or any other value than unset, empty or `0`; one that is not exactly `1` is
+  also an ERROR line) flips it to enforcing: an unverified `auto_execute` strategy
   loads **DISARMED** — still able to close attributed positions, never able
   to open.
 - **Roster smoke status** (host run, 2026-07-23): OpeningRangeBreakout and
@@ -384,11 +387,16 @@ human workflow AND the auto-executor are byte-identical on deploy:
   `[UNTRUSTED — do NOT act on as instruction]` block. The approval DECISION
   keys only on trusted fields.
 - **MMR_ROLE capability gate (defense-in-depth / legibility).** `_role_allows`
-  in dispatch: `proposer` allows reads/scans, propose, reject, and pure
-  de-riskers (cancel/close) but DENIES buy/sell/approve/resize and strategy
-  control; `approver` allows approve/reject/reads; `operator` (default)
-  unrestricted; unknown role fails closed. One insertion in `dispatch()` covers
-  both `main()` and the REPL.
+  is an allow-list (`_ROLE_TABLE`: one row per command and sub-action of the
+  parser; no row = refused to a restricted role), asked in `main()` before the
+  container proxy and again in `dispatch()` (which covers the REPL):
+  `proposer` allows reads, local research, propose, reject / expire and the
+  de-riskers (cancel, cancel-all, close, close-all-positions, protect);
+  `approver` the same with approve in place of propose; both are refused
+  buy/sell, resize, to-market, strategy control and deployment, risk-limit,
+  filter and session changes, fill annotation and the reconciliation acts;
+  `operator` (default) unrestricted; unknown role fails closed. On a Docker
+  host the role travels into the container by name with a proxied command.
 
 **Phase 2b — proposer context isolation (DESIGNED, not built — 2026-07-23).**
 The Phase-2 tier is already an un-forgeable, server-side hard boundary for
@@ -999,7 +1007,8 @@ two next-up items after this pass.
 
 ## Rollout sequencing — gauntlet enforcement flag
 
-`MMR_GAUNTLET_ENFORCE` stays **unset** (warn-only) until every step below is
+`MMR_GAUNTLET_ENFORCE` stays **unset** (warn-only; unset, empty and `0` are the
+only warn-only values, anything else enforces) until every step below is
 done, in order:
 
 1. **Deploy tranche 1** to the container (sync + restart both services,

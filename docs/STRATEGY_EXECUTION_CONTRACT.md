@@ -30,7 +30,8 @@ flowchart LR
 
 An instrument is identified by its exact conId. Symbol matching cannot authorize
 an exit or transfer ownership. The trader pins its broker account and verifies
-paper/live mode. Quantities, security type, currency and multiplier are resolved
+paper/live mode. The strategy executor asks the trader for that account and mode
+before each opening and applies live rules unless both say paper. Quantities, security type, currency and multiplier are resolved
 before the opening portion is authorized.
 
 Native contract definitions retain the broker-supplied multiplier through
@@ -55,7 +56,8 @@ used in research and live execution. The hash covers the strategy source and
 configuration; it does **not** attest installed dependency versions or an entire
 container image. Gauntlet records match both source hash and class. CLI
 deploy/enable requires a PASS. Direct YAML runtime enforcement requires
-`MMR_GAUNTLET_ENFORCE=1`; the legacy default remains warn-only.
+`MMR_GAUNTLET_ENFORCE` set to any value other than empty or `0` (write `1`; any
+other such value also logs an ERROR); unset, empty and `0` remain warn-only.
 
 `strategies deploy` writes YAML atomically, requests application, and checks the
 runtime's applied configuration. A saved file with no runtime acknowledgment is
@@ -153,7 +155,7 @@ separate opening result if that opening is rejected or unknown.
 SDK approval saves a successful split outcome while the proposal is still
 `APPROVED`, before committing `EXECUTED`; terminal rows remain immutable.
 If receipt processing or persistence fails after placement begins, the
-returned failure explicitly reports `UNKNOWN`, retains the original error
+returned failure explicitly reports `UNKNOWN` - on every order path, the direct one included - retains the original error
 and available observed IDs or partial outcome, and does not attempt a new
 `FAILED` transition. A write may already have committed, so reconciliation
 uses the actual durable state and the same intent ID.
@@ -175,7 +177,7 @@ remain unknown.
 
 RPC deadlines include lock acquisition, send and reply wait. A timeout does not
 cancel a dispatched server handler. A legacy caller that discards its returned
-intent identity cannot safely implement retries by sending a new request.
+intent identity cannot safely implement retries by sending a new request. During an order-journal outage an intent id still deduplicates within one trader process: a repeat of an id under which that process already reserved an order is answered UNKNOWN. After a restart during the outage it does not.
 
 Normal recovery uses SQLite WAL with FULL synchronous commits, alongside the
 trading database as `<trading-db>.execution.sqlite3`. It is separate from
@@ -183,15 +185,16 @@ historical DuckDB contention. Broker callbacks snapshot primitive facts into a
 bounded queue; an ingestion worker durably records progress/execution receipts
 and an idempotent outbox retries DuckDB audit delivery. Overflow or ingestion
 failure is visible and disables opening readiness until broker replay recovers
-it. Order-attempt audit is committed to the outbox before broker send and awaited
+it. A replay that could not read one of the orders it was given is not a recovery. Order-attempt audit is committed to the outbox before broker send and awaited
 off the broker loop so opening-rate and turnover checks do not race
 fire-and-forget accounting. Unconfirmed attempts are charged conservatively;
 a crash cannot refund a potentially submitted opening. A never-sent attempt
 can therefore consume budget even though no broker fill exists.
 
 Snapshots report position and order observations, execution-replay readiness,
-and journal health separately. Reconnect replays IB execution history. Missing
-orders, an incomplete startup read, or an unresolved older intent are not
+and journal health separately. Reconnect replays IB execution history. `executions_complete`, and the completeness the reservation rules read, belong to the connection that replayed: a new connection reports them false until its own replay has completed, and nothing is released for absence before that. Missing
+orders, an incomplete startup read (openings are refused until the current
+connection's subscription setup has completed), or an unresolved older intent are not
 evidence of no fill.
 
 Numeric order lookups select the current broker client. An explicit intent
@@ -382,7 +385,15 @@ shortfall clamps the exit to the unreserved quantity. Standalone protective
 orders remain exit-only and size-clamped.
 Protective-stop price correction uses a bounded search for the accepted finite
 numeric domain. The price must remain below entry; if no cent price satisfies
-that rule, management retries without placing an invalid stop. This arithmetic
+that rule, management retries without placing an invalid stop. Where the
+instrument's catalogue row states a minimum tick coarser than a cent, the price
+is the largest multiple of that tick at or below the target and strictly below
+entry, and no stop is placed when no such multiple exists; a tick of a cent
+or finer is not used (IB's `minTick` is the smallest increment of the price
+bands, not the increment at the stop's price). A stop of the
+holding that is already working is left as it is meanwhile; when it covers
+another quantity than the holding the executor reports covered and held once
+at ERROR and changes nothing. This arithmetic
 bound does not promise a particular broker or RPC latency.
 Before broker submission, the server reserves the physical order identity and
 its account, instrument, direction and quantity. Durably recorded reservations
@@ -391,12 +402,37 @@ release their capacity. Once a send may have occurred, release requires exact
 terminal evidence with known final fill quantity; logical intent completion
 alone cannot release it. A definitely unsent preallocation can be discarded.
 During a journal outage, reductions can use a process-local emergency
-reservation. That fallback is logged and does not promise crash durability:
+reservation; an order that opens exposure is never reserved there - the
+opening half of a position-crossing order whose reduction fell back to it is
+refused, and so is a retried request claimed there whose order has become an
+opening. That fallback is logged and does not promise crash durability:
 recovery after process loss depends on the available broker evidence.
 In-place modifications retain their
 verified physical identity so they are not counted as a second order.
-A stale exit classification cannot authorize an opposite opening at the final
-placement boundary. Resizing is server-coordinated and trims only a position
+An exit is classified once, against the position the server reads under the
+account order lock, and that classification stands until the order is sent.
+For an exit classified against the position (close, sell, approve, a
+strategy's close, the reducing half of a position-crossing order) the
+placement chokepoint looks at the position a second time; when the order no
+longer reduces what it reads there - flat, the other side, or unreadable - it
+logs `STALE exit claim` and does not refuse the order for it. A position that
+is only smaller is not noticed there, and a bracket leg or a standalone
+protective order is not looked at again. Reduction coordination reads the
+position again only when another working order on the exit's side, or an
+unconfirmed earlier send, competes for the shares; then the exit is sized from
+the position as it reads after the caller's own orders have been cancelled -
+cut to what is left, refused `UNKNOWN` when nothing is - and that reading is
+not corrected by a fill those orders have just reported. So an exit whose
+position shrinks between its classification and its send goes out at the size
+it was asked for when nothing competes by the time coordination looks (its
+own stop has just filled, a second close has just filled) and when its own
+stop fills in answer to the cancel while the position feed still shows the
+shares; the excess opens a position on the other side that has not faced the
+opening gates. This is the owner's decision of 2026-12-13: an exit keeps the
+size it was asked for, and no new reading of the position is brought in to cut
+it down. The window is one placement long. `mmr close` is narrower in one
+respect: it tells the server it may only reduce, so the server sends no
+opening part of a close when it classifies the order under the lock. Resizing is server-coordinated and trims only a position
 with NO working exits on that side. A protected position returns DEFERRED
 before any order is changed: the handoff this document used to describe
 (modifying a matching protective tranche into a reduce-with-block OCA group
@@ -411,7 +447,13 @@ Time exits, pending-order reconciliation and protective repair are managed
 independently of strategy callbacks, through a periodic manager and retained
 position policies. Disabling/removing/erroring a strategy stops new openings
 while its inventory stays managed. Bar-count and close-by-time rules use bar
-timestamps, not a fabricated count of elapsed wall-clock bars. Daily timestamps
+timestamps, not a fabricated count of elapsed wall-clock bars. A rule that
+cannot be recorded with the holding (a bar count the store cannot hold as a
+whole number, a time of day that carries a timezone or is no time) is recorded
+as none with one error line and the fill is applied: the holding loses that
+time exit and keeps its stop, the strategy's SELL and `mmr close`. A signal's
+`max_hold_bars` should be None or a positive whole number, its `close_by_time`
+a naive `datetime.time`. Daily timestamps
 remain session labels; a daily callback is not an intraday clock scheduler.
 The observed-bar count persists per entry epoch, so frame eviction and service
 restart do not reset a holding period. A later BUY starts the new policy epoch
@@ -466,11 +508,17 @@ the basis was declared rather than observed. It is single-shot per holding and
 never runs automatically. Until it runs, the holding's time exits use the
 loaded strategy's real interval and session; a holding with no recorded policy
 and no loaded strategy has its time exits deferred with one error line, never
-run under a default interval or zone. Direct
+run under a default interval or zone. The market-data feed a holding's time
+exit is evaluated on is asked for the holding itself - its conId, by the exact
+catalogue row or not at all - at the start of the strategy service and on
+every reconcile pass, whether or not its strategy is loaded and also when the
+configuration could not be reloaded. A holding has no history backfill of its
+own: the bars of a downtime count towards a bar-count exit only where a loaded
+strategy's backfill fetches them. Direct
 server reductions can proceed against the live account position when the
 server can independently establish available reduction capacity. Legacy
 physical reservations with unknown instrument, direction or quantity keep
-deferring until this process has completed its open-order and execution
+deferring until the current IB connection has completed its open-order and execution
 replay; after that, an identity under this trader's own client id that no
 observation matches is not working and is settled durably. An identity under
 another client id can never be matched (IB reports such orders with orderId
@@ -514,7 +562,7 @@ is never invoked automatically:
 
 | Held state | Symptom | Read | Release |
 |---|---|---|---|
-| Unconfirmed-send reservation | `DEFERRED: ... reserved by ... unconfirmed earlier sends` | `mmr reservations` | `mmr reservations settle INTENT CLIENT_ID ORDER_ID --reason --attest`; refused while a live broker observation matches the identity |
+| Unconfirmed-send reservation | `DEFERRED: ... reserved by ... unconfirmed earlier sends` | `mmr reservations` | `mmr reservations settle INTENT CLIENT_ID ORDER_ID --reason --attest`; refused while the broker has reported the identity on the current connection. A row known only from the journal (`observation.observedSinceReplay` false in `mmr reservations`) is released by the same command once this connection has replayed and re-read its open orders and nothing matches. The command is accepted while the order journal is unavailable: it then holds for this process only and is written when the journal answers (`durable: false` in the reply). A send that ib_async refused because the socket was not connected is not an unconfirmed send: its reservation is released at once and the reply says nothing was sent |
 | Never-submitted or lost-reply intent | BUYs skipped as `unresolved execution intent reserves exposure`; a SELL stays WAITING | `mmr strategies intents` | `mmr strategies resolve-intent ID --reason --attest`; refused while the intent has an order with a non-terminal status or the intent-scoped snapshot matches an order |
 | Restore marker | every open `unevaluable:restored-state` | `mmr restore-ack --status` | `mmr restore-ack --reason --attest` |
 
@@ -533,7 +581,19 @@ provable: no proposal carries its intent id, or the proposal is still PENDING
 and is rejected, or approve was called and the complete intent-scoped snapshot
 shows no reserved physical order. A server `DEFERRED` verdict on a close is a
 retryable deferral with backoff and one pending request, not a rejection and
-not an unknown. Non-terminal intents are reconciled with per-intent backoff;
+not an unknown. The executor also defers a close on its own prediction of that
+verdict, and the intent journal records which of the two a deferral is. A
+deferral the trader issued is retried when due and only once the orders it
+named are no longer observed working. A predicted one is examined again at
+every due retry on a complete position read and order snapshot, and is
+released to the trader once the foreign working orders the executor sees,
+added up, no longer reserve the whole account position. While no single
+foreign order covers the position and together they still reserve all of it,
+the close waits as before for the order its deferral named. A close released
+while the order its prediction named still works, and then deferred by the
+trader, leaves no later than before: at the first pass that sees that order
+not working, whatever the trader's verdict names. The prediction is made again
+only for a close that still has shares to sell. Non-terminal intents are reconciled with per-intent backoff;
 a CANCELLED intent leaves the reconciliation set once its fill checkpoint is
 settled.
 
@@ -564,7 +624,9 @@ orders contribute to aggregate concentration. Unreadable, nonfinite or sentinel
 prices, margin values, account values and FX conversions refuse opens. Monetary
 comparisons use the named unit: account-base amounts for account limits and USD
 for USD tiers, including the contract multiplier. Missing conversion is not
-silently treated as rate 1.
+silently treated as rate 1. An order sized from an amount in a currency whose rate row carries
+no number is refused whichever way it trades; when an account carries both
+forms of a rate row, the one that is a number answers.
 
 The daily-loss input comes from IB's account-level PnL subscription for the
 exact configured account and empty model code. It requires a callback for the
@@ -635,7 +697,11 @@ backup API, per-file hashes and a snapshot interval manifest. Only complete
 snapshots replace `latest` or trigger retention pruning. The set is captured
 over an interval, not by an atomic transaction across all databases.
 
-Restore verifies the manifest/hashes, requires an empty target, and writes
+Restore verifies the manifest/hashes, refuses a target that holds a database
+file, the restore marker, or the log companion of a database it would publish
+(`<name>-wal` or `<name>-journal` beside a `.sqlite3`, `<name>.wal` beside a
+`.duckdb`) - by name, whatever the file holds, with nothing written - leaves
+anything else in the target alone, and writes
 `BROKER_RECONCILIATION_REQUIRED.json`. New exposure remains refused until an
 operator reviews reconciliation and deliberately acknowledges the marker;
 ordinary startup snapshots do not silently clear a possibly old restore gap.

@@ -178,10 +178,13 @@ class Signal:
     quantity: float = 0.0   # Shares (0 = auto-size by backtester/runtime)
     date_time: datetime     # Auto-set to now()
     metadata: Dict = {}     # Arbitrary key-value data
-    # Time-based exit conditions (backtester-only today; live runtime
-    # ignores them — it uses IB's own order-scheduling for these rules).
-    max_hold_bars: Optional[int] = None       # auto-SELL after N bars
-    close_by_time: Optional[datetime.time] = None  # auto-SELL when bar time-of-day ≥ this
+    # Time-based exit conditions. Honored by the backtester and, for an
+    # auto-executed strategy, by the live executor (on bar timestamps).
+    max_hold_bars: Optional[int] = None       # auto-SELL after N bars: None or a positive whole number
+    close_by_time: Optional[datetime.time] = None  # auto-SELL when bar time-of-day ≥ this: a naive datetime.time (no tzinfo)
+    # Live, a value that cannot be kept (a tuple from a trailing comma, text,
+    # a time with a timezone) does not stop the entry: the holding is recorded
+    # WITHOUT that time exit and one ERROR names the value.
 ```
 
 ### Time-based exits (for day-trading strategies)

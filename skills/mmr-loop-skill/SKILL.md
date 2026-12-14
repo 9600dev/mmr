@@ -77,9 +77,9 @@ The loop reads configuration from the `TradingLoop.config` dict. Override before
 ```python
 TradingLoop.config["scan_interval_seconds"] = 300  # 5 minutes between cycles
 TradingLoop.config["scan_presets"] = ["momentum", "mean-reversion"]
-TradingLoop.config["max_proposals_per_cycle"] = 1
-TradingLoop.config["auto_approve"] = False  # NEVER set to True without understanding the risks
 ```
+
+Nothing in this configuration decides whether the loop approves. Run the loop with `MMR_ROLE=proposer` (the CLI then refuses `approve`, on a Docker host too) and, with the approver tier on, do not give it the approver key.
 
 See [references/LOOP_CONFIG.md](references/LOOP_CONFIG.md) for full configuration reference.
 
@@ -94,7 +94,7 @@ See [references/LOOP_CONFIG.md](references/LOOP_CONFIG.md) for full configuratio
 7. **Scanner fails loudly**: `ideas()` with `location=` raises on "no results" rather than returning an empty list, so the loop will see a real error for misconfigured markets instead of silently making zero proposals. Log the error, skip the scan for that cycle, and continue.
 8. **Signed exposure in risk reports**: `portfolio_risk()` returns `net_exposure_pct`, `long_exposure_pct`, `short_exposure_pct` alongside `gross_exposure_pct`. For long-only loops these are effectively the same; for long/short loops, read `net_exposure_pct` first — correlation-cluster warnings now fire on net, so a correlated long/short hedge pair won't false-alarm.
 9. **Strategy gauntlet gate ("no hash, no live")**: If the loop ever deploys or enables a strategy, an `auto_execute` strategy is refused without a PASS record from `mmr strategies gauntlet <module> --class <Class>` for its exact source hash (no override flag). Not part of the propose/approve path, but a hard boundary if you touch the roster.
-10. **Opt-in approval hardening (default OFF — not on the running stack)**: Three Phase-2 defenses exist but ship disabled (see `docs/SAFETY_ROADMAP.md`). When enabled: a server-side **notional tier** requires an out-of-band `approver_key` for an above-threshold OPEN (exits exempt); `proposal_show` splits `trusted` (server-recomputed facts) from `untrusted` (proposer text) — decide only on `trusted`; and an `MMR_ROLE=proposer` context cannot approve/buy/sell/resize. Do not assume any of these are active unless configured.
+10. **Opt-in approval hardening (default OFF — not on the running stack)**: Three Phase-2 defenses exist but ship disabled (see `docs/SAFETY_ROADMAP.md`). When enabled: a server-side **notional tier** requires an out-of-band `approver_key` for an above-threshold OPEN (exits exempt); `proposal_show` splits `trusted` (server-recomputed facts) from `untrusted` (proposer text) — decide only on `trusted`; and an `MMR_ROLE=proposer` context cannot approve/buy/sell/resize, nor use `to-market`, strategy control or deployment, risk-limit, filter and session changes or fill annotation (on a Docker host too: the role is judged before a command is re-run in the container). Do not assume any of these are active unless configured.
 11. **Context management**: Aggressive compaction keeps context at ~12K tokens. Can run indefinitely.
 
 ## What Gets Written to Memory
@@ -115,7 +115,7 @@ for k in keys:
 
 ## Position Tracking
 
-The loop has a built-in position monitor that checks tracked positions between cycles. When a position hits its stop-loss or take-profit threshold, the LLM is alerted. Between alerts, monitoring happens silently in the hook — no LLM turns are wasted.
+The loop has a built-in position monitor that checks tracked positions at the start of every cycle and, between cycles, whenever `monitor_interval_seconds` has passed since the last check. When a position hits its stop-loss or take-profit threshold, the LLM is alerted. A position is judged on its last trade, else its bid - each only when it is a finite number above zero - and never on `close`, which in a snapshot is the previous session's close. A position the monitor cannot price (a quote timeout, a closed venue with neither last nor bid) or a record it cannot evaluate is put before the LLM at EVERY position check as one `MONITORING DEGRADED: ...` message, until quotes return or the position is untracked and tracked again. Otherwise monitoring happens silently in the hook. An alert found by a cycle's own check is injected after the cycle's prompt, in the same turn.
 
 ```python
 # Track positions after entering trades
@@ -134,7 +134,7 @@ await TradingLoop.untrack_position("BHP")
 await TradingLoop.untrack_all()  # clear all
 ```
 
-The monitor uses `snapshots_batch()` for efficiency (~4s for all symbols vs ~4s per symbol). Configure timing with `monitor_interval_seconds` (default 180s). Default thresholds: `monitor_stop_pct=-1.5`, `monitor_add_pct=2.0`.
+The monitor uses `snapshots_batch()` for efficiency (~4s for all symbols vs ~4s per symbol). Configure timing with `monitor_interval_seconds` (default 180s). Default thresholds: `monitor_stop_pct=-1.5`, `monitor_add_pct=2.0`. `track_position` stores what it is given: use exactly `"LONG"` or `"SHORT"` - a position tracked with an order side (`"BUY"`, `"SELL"`) or an entry that is not above 0 is never judged, and every check names it instead until it is untracked and tracked again. A threshold is compared as it is stored (an infinite target is never reached). Track under a ticker in text only.
 
 ## Quick Reference
 
@@ -154,7 +154,7 @@ The monitor uses `snapshots_batch()` for efficiency (~4s for all symbols vs ~4s 
 
 - Hook sleeps internally via `asyncio.sleep()` — no wasted LLM turns between cycles
 - Timer-based gating: pure elapsed time, no iteration-modulo tricks
-- Position monitor runs between full cycles, only alerts the LLM when thresholds are breached
+- Position monitor checks tracked positions at the start of every cycle and between cycles when its interval is up; it alerts the LLM when a threshold is breached, and at every check while a position cannot be priced or a record cannot be evaluated (`MONITORING DEGRADED`)
 - Uses `snapshots_batch()` for efficient multi-symbol price checks (~4s total)
 - Uses `delegate_task()` for parallel data gathering (portfolio + risk + scan simultaneously)
 - Context stays at ~12K tokens after compaction across unlimited cycles

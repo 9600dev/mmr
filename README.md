@@ -52,7 +52,7 @@ Use `mmr verify` to check actual broker readiness.
 # Once inside the container:
 ./start_mmr.sh              # Paper trading (default)
 ./start_mmr.sh --live        # Live trading
-./start_mmr.sh --cli         # CLI only (services already running)
+./start_mmr.sh --cli         # CLI only (services already running); launches nothing and never writes trader.yaml
 ```
 
 ### Other Docker Commands
@@ -75,7 +75,7 @@ pip install -e ".[test]"
 ./start_mmr.sh               # Start services
 ```
 
-On first run, `start_mmr.sh` auto-launches the setup wizard to configure IB Gateway host/port, account numbers, Massive.com API key, and trading mode. Re-run anytime with `./start_mmr.sh --setup`. Settings are saved to `~/.config/mmr/trader.yaml`.
+On first run, `start_mmr.sh` auto-launches the setup wizard to configure IB Gateway host/port, account numbers, Massive.com API key, and trading mode. Re-run anytime with `./start_mmr.sh --setup`. The wizard's trading-mode prompt accepts `paper` or `live` and nothing else: any other answer (`~` and `null` included) is asked again and nothing is written; when the input ends with the question open the wizard exits 1 with the file as it was. Settings are saved to `~/.config/mmr/trader.yaml`.
 
 ### Requirements
 
@@ -373,6 +373,7 @@ universe create my_universe
 universe add my_universe AAPL MSFT AMD
 universe import my_universe symbols.csv
 universe remove my_universe MSFT
+universe remove my_universe BHP --conid N   # N = the listing's conId, when the ticker has two listings there
 universe delete my_universe
 ```
 
