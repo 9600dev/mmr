@@ -104,17 +104,17 @@ def test_socket_already_down_the_exit_is_refused_with_nothing_reserved_and_nothi
     assert len(_sent(world)) == 1
 
 
-def test_today_a_replayed_refusal_no_longer_says_that_nothing_was_sent(world):
-    """Pinned by name, not endorsed. The first answer carries not_submitted;
-    the same stored refusal replayed for the same intent id does not
-    (trading_runtime.py:2327-2329), although the journal row still shows no
-    order was ever reserved."""
+def test_a_replayed_refusal_still_says_that_nothing_was_sent(world):
+    """The first answer carries not_submitted, and so does the same stored
+    refusal replayed for the same intent id: the journal row still shows that
+    no order was ever reserved. (Until BUG-181 was repaired the replay did
+    not, and this test pinned that by name: (True, False).)"""
     world.gateway.connects.append('refuse')
     world.drop()
     world.settle()
     first = _exit(world, AAPL, 'SELL', 100, 'exit-while-down')
     replayed = _exit(world, AAPL, 'SELL', 100, 'exit-while-down')
-    assert (first.not_submitted, replayed.not_submitted) == (True, False)
+    assert (first.not_submitted, replayed.not_submitted) == (True, True)
     assert _journal(world, 'exit-while-down') == ('REJECTED', []) and _sent(world) == []
 
 

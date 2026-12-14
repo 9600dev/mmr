@@ -10,11 +10,18 @@ that.
 
   * BUG-188: a request whose payload cannot be given a checksum is a worded
     refusal that says nothing was sent, not a raw TypeError.
+  * BUG-181: the answers given before any placement runs name the request,
+    and the replay of a refused record from the stored journal repeats
+    "nothing was sent" when it holds no order under the id.
 """
+import inspect
+
 import pytest
 
 from review.test_review_order_contract import _stock
-from test_intent_replay_rules import _claim, _send, _sent, servers  # noqa: F401  (servers is a fixture)
+from test_intent_replay_rules import SCOPE, _claim, _send, _sent, servers  # noqa: F401  (servers is a fixture)
+from trader.common.reactivex import SuccessFail
+from trader.data.server_order_journal import EmergencyOrderJournal
 from trader.messaging.trader_service_api import TraderServiceApi
 
 # A mapping json cannot put in order: its keys are a number and a text. The
@@ -101,3 +108,165 @@ async def test_the_same_id_is_free_for_the_request_once_it_can_be_read(servers):
 
     assert result.is_success(), result.error
     assert _sent(server) == [('MKT', 'SELL', 40.0)] and _claim(server, 'one-request') == ('SUBMITTED', 1)
+
+
+# ---------------------------------------------------------------------------
+# BUG-181: the answers given before any placement runs
+# ---------------------------------------------------------------------------
+
+def _placement_that(server, name, behaviour):
+    """Replace one placement of ``server`` by a coroutine with the same
+    signature (the request's checksum is taken over its bound arguments)."""
+    real = getattr(server, name)
+
+    async def fake(*args, **kwargs):
+        return behaviour()
+
+    fake.__signature__ = inspect.signature(real)
+    setattr(server, name, fake)
+
+
+def _raises_in_plain_words():
+    raise RuntimeError('the placement raised in plain words')
+
+
+def _returns_a_plain_failure():
+    return SuccessFail.fail(error='the placement answered in plain words')
+
+
+REFUSALS = [
+    pytest.param('expressive', None, id='approve, returned by the real placement'),
+    pytest.param('expressive', ('_place_expressive_order', _raises_in_plain_words), id='approve, raised'),
+    pytest.param('simple', None, id='direct, raised by the real placement'),
+    pytest.param('simple', ('_place_order_simple', _returns_a_plain_failure), id='direct, returned'),
+]
+
+
+async def _refused_once(servers, path, fake, intent='refused-once'):
+    server = servers(held=0, gate=False)
+    if fake is not None:
+        _placement_that(server, *fake)
+    first = await _send(server, path, 'BUY', 3, intent)
+    assert not first.is_success() and _claim(server, intent) == ('REJECTED', 0)
+    return server, first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path,fake', REFUSALS)
+async def test_the_replay_of_a_refusal_says_what_the_first_answer_said(servers, path, fake):
+    """As found: the replay carried the stored sentence and nothing else - no
+    "nothing was sent" mark in any of the four cells, and on the approve path
+    no request id either."""
+    server, first = await _refused_once(servers, path, fake)
+    assert first.not_submitted is True and first.client_intent_id == 'refused-once'
+
+    again = await _send(server, path, 'BUY', 3, 'refused-once')
+
+    assert not again.is_success() and server.placed == []
+    assert server.server_order_journal().get('refused-once')['error'] in str(again.error)
+    assert again.client_intent_id == first.client_intent_id
+    assert again.not_submitted is True, 'the record holds a refusal and no order: nothing was sent'
+    assert _claim(server, 'refused-once') == ('REJECTED', 0)
+
+
+def _in_memory_copy(server, intent, *, order):
+    """The in-memory journal holding ``intent`` as a refusal, under the very
+    checksum the stored record carries."""
+    stored = server.server_order_journal().get(intent)
+    memory = EmergencyOrderJournal()
+    memory.claim(intent, stored['fingerprint'], stored['account'])
+    if order:
+        memory.reserve_order(intent, 17, 7, **SCOPE)
+    memory.finish(intent, 'REJECTED', stored['error'])
+    server._emergency_order_journal = memory
+
+
+def _an_order_in_the_stored_record(server, intent):
+    journal = server.server_order_journal()
+    journal.reserve_order(intent, 17, 7, **SCOPE)
+    journal.finish(intent, 'REJECTED', 'refused, and an order is on record')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stored_order,in_memory,marked', [
+    (False, None, True),
+    (True, None, False),
+    (False, 'no order', False),
+    (False, 'an order', False),
+    (True, 'no order', False),
+    (True, 'an order', False),
+], ids=['stored: none', 'stored: an order', 'stored: none, in memory: none', 'stored: none, in memory: an order',
+        'stored: an order, in memory: none', 'stored: an order, in memory: an order'])
+async def test_a_replay_says_nothing_was_sent_only_from_a_stored_record_that_holds_no_order(
+        servers, stored_order, in_memory, marked):
+    """The dangerous direction. A refused record that holds a reserved order
+    in the stored journal or in the in-memory one is never replayed as
+    "nothing was sent" - and a replay from the in-memory journal never is: the
+    stored journal may hold an order under the id that it never saw (the last
+    two rows), and it is not read a second time under the account order lock."""
+    server, _first = await _refused_once(servers, 'expressive', None)
+    if in_memory is not None:
+        _in_memory_copy(server, 'refused-once', order=in_memory == 'an order')
+    if stored_order:
+        _an_order_in_the_stored_record(server, 'refused-once')
+
+    again = await _send(server, 'expressive', 'BUY', 3, 'refused-once')
+
+    assert not again.is_success() and server.placed == []
+    assert again.client_intent_id == 'refused-once'
+    assert again.not_submitted is marked
+
+
+@pytest.mark.asyncio
+async def test_already_claimed_carries_the_request_id_and_never_the_mark(servers):
+    server = servers(held=100)
+    assert (await _send(server, 'expressive', 'SELL', 40, 'sent-once')).is_success()
+
+    again = await _send(server, 'expressive', 'SELL', 40, 'sent-once')
+
+    assert str(again.error).startswith('UNKNOWN: intent sent-once already claimed')
+    assert again.client_intent_id == 'sent-once' and again.not_submitted is False
+    assert _sent(server) == [('MKT', 'SELL', 40.0)]
+
+
+@pytest.mark.asyncio
+async def test_a_reused_id_carries_the_request_id(servers):
+    """The earlier claim ended refused with no order: the plain refusal, as it
+    was, and now with the id."""
+    server, _first = await _refused_once(servers, 'expressive', None)
+
+    other = await _send(server, 'expressive', 'BUY', 4, 'refused-once')
+
+    assert str(other.error) == 'intent ID reused with a different account or payload'
+    assert other.client_intent_id == 'refused-once' and other.not_submitted is False
+    assert server.placed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action,quantity,held', [('BUY', 3, 0), ('SELL', 40, 100)], ids=['an opening', 'an exit'])
+async def test_a_request_made_while_the_journal_cannot_be_claimed_carries_its_id(servers, action, quantity, held):
+    """An opening is answered "Cannot durably claim intent ..."; an exit is
+    claimed in memory and goes out, as it always did. Both name the request."""
+    server = servers(held=held)
+    journal = server.server_order_journal()
+    claim = journal.claim
+
+    def unavailable(*args, **kwargs):
+        raise OSError('database is locked')
+
+    journal.claim = unavailable
+    try:
+        first = await _send(server, 'expressive', action, quantity, 'journal-down')
+        again = await _send(server, 'expressive', action, quantity, 'journal-down')
+    finally:
+        journal.claim = claim
+
+    assert first.client_intent_id == again.client_intent_id == 'journal-down'
+    if action == 'BUY':
+        assert str(first.error).startswith('Cannot durably claim intent journal-down')
+        assert server.placed == []
+    else:
+        assert first.is_success(), first.error
+        assert not again.is_success() and again.not_submitted is False
+        assert _sent(server) == [('MKT', 'SELL', 40.0)], 'the exit goes out once, journal or no journal'
+

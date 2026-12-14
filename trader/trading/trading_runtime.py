@@ -3233,6 +3233,17 @@ class Trader():
                 malformed.client_intent_id = intent_id
                 malformed.not_submitted = True
                 return malformed
+
+            def answered_before_any_placement(error, nothing_was_sent: bool = False) -> SuccessFail:
+                # The answers given before any placement runs carry the
+                # request id as a field, as every answer given after one does
+                # (BUG-181): a caller that repeats a request under its id is
+                # told which request the answer is about.
+                reply = SuccessFail.fail(error=error)
+                reply.client_intent_id = intent_id
+                reply.not_submitted = nothing_was_sent
+                return reply
+
             try:
                 emergency = getattr(self, '_emergency_order_journal', None)
                 journal = (emergency if emergency is not None and emergency.get(intent_id)
@@ -3240,11 +3251,23 @@ class Trader():
                 if not await asyncio.to_thread(journal.claim, intent_id, fingerprint, self.ib_account):
                     prior = await asyncio.to_thread(journal.get, intent_id)
                     if prior and prior['status'] == 'REJECTED':
-                        return SuccessFail.fail(error=prior['error'])
-                    return SuccessFail.fail(error=f'UNKNOWN: intent {intent_id} already claimed; '
-                                            f'reconcile reserved broker orders {prior}')
+                        # The stored refusal, replayed. It repeats "nothing was
+                        # sent" - which the first answer carried - when the
+                        # record holds no reserved order and the in-memory
+                        # journal holds nothing for the id: the record just
+                        # read is then the stored one (the in-memory journal
+                        # is the one in force whenever it holds the id). A
+                        # replay from the in-memory journal leaves the mark
+                        # off: the stored journal may hold an order under the
+                        # id that this one never saw. Never set with an order
+                        # reserved: told "nothing was sent", a caller is free
+                        # to send again.
+                        return answered_before_any_placement(
+                            prior['error'], not prior['orders'] and journal is not emergency)
+                    return answered_before_any_placement(
+                        f'UNKNOWN: intent {intent_id} already claimed; reconcile reserved broker orders {prior}')
             except ValueError as ex:
-                return SuccessFail.fail(error=str(ex))
+                return answered_before_any_placement(str(ex))
             except Exception as ex:
                 self._journal_degraded = str(ex)
                 if intent_id in getattr(self, '_intents_with_reserved_orders', ()):
@@ -3271,14 +3294,15 @@ class Trader():
                 quantity = bound.arguments.get('quantity', 0)
                 if (operation not in {'expressive', 'protective', 'simple'} or contract is None
                         or not self.order_reduces_exposure(contract, action, quantity)):
-                    return SuccessFail.fail(error=f'Cannot durably claim intent {intent_id}: {ex}')
+                    return answered_before_any_placement(f'Cannot durably claim intent {intent_id}: {ex}')
                 from trader.data.server_order_journal import EmergencyOrderJournal
                 journal = getattr(self, '_emergency_order_journal', None)
                 if journal is None:
                     journal = EmergencyOrderJournal()
                     self._emergency_order_journal = journal
                 if not journal.claim(intent_id, fingerprint, self.ib_account):
-                    return SuccessFail.fail(error=f'UNKNOWN: emergency intent {intent_id} already claimed; reconcile broker orders')
+                    return answered_before_any_placement(
+                        f'UNKNOWN: emergency intent {intent_id} already claimed; reconcile broker orders')
                 if operation in {'expressive', 'simple'}:
                     kwargs['allow_open'] = False
                 logging.error('DURABILITY DEGRADED: submitting only the reduction for intent %s: %s', intent_id, ex)
