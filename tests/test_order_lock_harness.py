@@ -379,7 +379,12 @@ def test_the_quote_source_answers_each_request_after_its_wait_and_counts_it():
         quotes = Quotes()
         quotes.full(LONG)
         quotes.late_first_tick(SHORT)
-        assert await quotes.get_snapshot(LONG) == full_quote(LONG) and loop.time() == 0.0
+        # the full quote, and beside its prices the two things a quote says of itself as it is answered:
+        # when it was received and of what type (tests/quote_support.py)
+        expected = vars(full_quote(LONG))
+        answered = vars(await quotes.get_snapshot(LONG))
+        assert {name: answered[name] for name in expected} == expected and loop.time() == 0.0
+        assert set(answered) - set(expected) == {'time', 'marketDataType'}
         late = await quotes.get_snapshot(SHORT)
         assert loop.time() == 17.0
         assert late.last == 12.50 and all(value != value for value in (late.bid, late.ask, late.close))

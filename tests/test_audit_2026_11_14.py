@@ -837,6 +837,7 @@ class TestShortOpenValuation:
     or ABOVE its price, so the client's limit is a floor, not a size."""
 
     async def _place(self, limit, quote, portfolio_value=100_000):
+        from quote_support import live_now
         from review.test_review_order_contract import _stock, _trader
         trader = _trader(held=0, gate_enabled=True, portfolio_value=portfolio_value)
         ticker = SimpleNamespace(contract=_stock(), last=quote, close=quote, ask=quote, bid=quote)
@@ -844,7 +845,7 @@ class TestShortOpenValuation:
         async def snapshot(contract, delayed=False):
             if quote is None:
                 raise RuntimeError('no market data')
-            return ticker
+            return live_now(ticker)             # received at this read, live (tests/quote_support.py)
 
         trader.client.get_snapshot = snapshot
         try:

@@ -30,6 +30,7 @@ from unittest.mock import AsyncMock
 import reactivex as rx
 from ib_async import Contract, Option, Position, Stock, Trade
 
+from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader, _submitted, _trader
 from trader.data.event_store import EventStore, EventType
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -156,10 +157,13 @@ class Books:
     # quotes ---------------------------------------------------------------
     def quote(self, contract: Contract, bid: float, ask: float, last: Optional[float] = None,
               close: Optional[float] = None) -> SimpleNamespace:
-        """bid < last < ask unless told otherwise, so the three are never confused."""
+        """bid < last < ask unless told otherwise, so the three are never confused.
+
+        The quote says when it was received and of what type - just now, live
+        (tests/quote_support.py) - here, and again at every read of it."""
         last = round((bid + ask) / 2, 6) if last is None else last
-        ticker = SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last,
-                                 close=last if close is None else close)
+        ticker = live_now(SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last,
+                                          close=last if close is None else close))
         self.tickers[int(contract.conId)] = ticker
         return ticker
 
@@ -178,7 +182,7 @@ class Books:
         ticker = self.tickers.get(int(contract.conId or 0))
         if ticker is None:
             raise ConnectionError(f'10197 no market data for conId {contract.conId}')
-        return ticker
+        return live_now(ticker)
 
     # holdings -------------------------------------------------------------
     def hold(self, contract: Contract, quantity: float, average_cost: float = 10.0) -> None:

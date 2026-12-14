@@ -122,6 +122,7 @@ import pandas as pd
 import pytest
 from ib_async import Option, Position, Stock
 
+from quote_support import live_at_each_read, live_now
 from review.test_review_order_contract import _coordinated_trader, _stock
 from test_auto_executor import (  # noqa: F401  (fixtures and the fixture's helpers)
     TS, _age_opening_fills, _freeze_clock, _native_open_with_protection, native_protection_owner,
@@ -221,7 +222,7 @@ class Stack:
             ticker = SimpleNamespace(contract=contract, last=10, close=10, ask=10, bid=10)
             server.get_positions = lambda: [Position(server.ib_account, contract, server.inventory, 10)]
             server.client.ib.tickers = lambda: [ticker]
-            server.client.get_snapshot = AsyncMock(return_value=ticker)
+            server.client.get_snapshot = live_at_each_read(AsyncMock(return_value=ticker))
         previous = server.order_tracker
         previous.close(timeout=1)
         if previous._journal is not None:
@@ -251,7 +252,7 @@ class Stack:
         self.rpc = SimpleNamespace(
             place_expressive_order=place_expressive_order,
             execution_snapshot=lambda **kwargs: asyncio.run(self.api.execution_snapshot(**kwargs)),
-            get_snapshot=lambda contract, generic: server.client.ib.tickers()[0],
+            get_snapshot=lambda contract, generic: live_now(server.client.ib.tickers()[0]),
             get_fx_rates=lambda: {'USD': 1.0},
             get_account_values=lambda: {},
             get_positions=lambda: server.get_positions(),
@@ -3023,7 +3024,7 @@ def _a_second_instrument(ctx, monkeypatch) -> None:
 
     def quote(contract):
         which = first if contract.conId == first.conId else second
-        return SimpleNamespace(contract=which, last=10, close=10, ask=10, bid=10)
+        return live_now(SimpleNamespace(contract=which, last=10, close=10, ask=10, bid=10))
 
     monkeypatch.setattr(ctx.server, 'get_positions', lambda: [
         Position(ctx.server.ib_account, first, ctx.server.inventory, 10),

@@ -355,6 +355,7 @@ def trader_on_real_ib(tmp_path, *, held: Any = 100, client_id: int = 7, next_val
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
+    from quote_support import live_at_each_read
     from review.test_review_order_contract import _coordinated_trader, _stock
     from trader.common.reactivex import EventSubject
     from trader.listeners.ibreactive import IBAIORx
@@ -366,7 +367,7 @@ def trader_on_real_ib(tmp_path, *, held: Any = 100, client_id: int = 7, next_val
     adapter = IBAIORx.__new__(IBAIORx)
     adapter.ib = ib
     adapter.trades_subject = EventSubject(ib.orderStatusEvent)
-    adapter.get_snapshot = AsyncMock(return_value=quote)
+    adapter.get_snapshot = live_at_each_read(AsyncMock(return_value=quote))
     trader.client = adapter
     trader.trading_runtime_ib_client_id = client_id
     # Positions: the real reader over the wrapper's own table. The review

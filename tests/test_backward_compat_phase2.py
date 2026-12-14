@@ -15,6 +15,7 @@ import pytest
 import reactivex as rx
 from ib_async.contract import Contract
 
+from quote_support import live_at_each_read
 from trader.common.reactivex import SuccessFailEnum
 from trader.trading.proposal import ExecutionSpec
 from trader.trading.risk_gate import RiskGateResult, RiskInputs
@@ -71,7 +72,7 @@ def _default_trader():
         portfolio_value=1_000_000.0, portfolio_value_evaluable=True,
     ))
     client = MagicMock()
-    client.get_snapshot = AsyncMock(return_value=_Tick())
+    client.get_snapshot = live_at_each_read(AsyncMock(return_value=_Tick()))
     t.client = client
     t.executioner = _StubExecutioner()
     return t

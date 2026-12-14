@@ -1,0 +1,281 @@
+"""The suite's order fixtures hand an order path a quote that says when it was
+received and of what type.
+
+An opening that takes its size or its value from a quote is to be refused on a
+quote of unknown age, or one IBKR did not report as live (the owner's decision
+7 of 2026-12-13). Almost every order test of this suite gets its quote from
+one of a dozen shared fixtures; until 2026-12-14 each handed over prices and
+nothing else. Each of them now says, at the moment the quote is read, that it
+was received just now and is live data (``tests/quote_support.py``).
+
+This file reads a quote from each of those fixtures THE WAY AN ORDER PATH
+READS IT - ``await trader.client.get_snapshot(contract)`` on the server's
+side, the RPC's ``get_snapshot`` on the client's - and holds what comes back
+to the rule as ``tests/test_quote_support.py`` restates it. It is a census,
+not a sample: a fixture that is added to the lists below and does not stamp
+its quote fails here by name, and so does one that stops.
+
+What it does not cover: a test that builds its own quote inline and puts its
+own reader where ``get_snapshot`` is. Those were found, and are found again,
+by running the suite with the judgement seeded into the order paths; from the
+day the order paths ask the question themselves, every opening placed in the
+suite is that run.
+"""
+import asyncio
+import contextlib
+import datetime as dt
+import time
+from types import SimpleNamespace
+
+import pytest
+from ib_async import Ticker
+
+from test_quote_support import why_not_usable
+
+PRICES = dict(bid=9.98, ask=10.02, last=10.01, close=9.90)
+
+def _reader(trader, *contracts):
+    """``await trader.client.get_snapshot(contract)``, as the order paths do."""
+    async def main():
+        return [await trader.client.get_snapshot(contract) for contract in contracts]
+    return lambda: asyncio.run(main())
+
+
+# --------------------------------------------------------------------------- the server's side
+@contextlib.contextmanager
+def the_review_harness(tmp_path):
+    from review.test_review_order_contract import _stock, _trader
+    trader = _trader(held=0)
+    try:
+        yield _reader(trader, _stock())
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+@contextlib.contextmanager
+def the_review_harness_given_a_tests_own_quote(tmp_path):
+    """``trader.client.get_snapshot.return_value = quote``: what a dozen test
+    files do with the harness's snapshot mock."""
+    from review.test_review_order_contract import _stock, _trader
+    trader = _trader(held=0)
+    try:
+        own = SimpleNamespace(contract=_stock(), **PRICES)
+        trader.client.get_snapshot.return_value = own
+        read = _reader(trader, _stock())
+
+        def handed():
+            quotes = read()
+            assert len(quotes) == 1 and quotes[0] is own, 'the test\'s quote, not the fixture\'s'
+            return quotes
+
+        yield handed
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+@contextlib.contextmanager
+def the_review_harness_with_its_journal(tmp_path):
+    from gate_money_fixtures import close_trader
+    from review.test_review_order_contract import _coordinated_trader, _stock
+    trader = _coordinated_trader(tmp_path, held=0)
+    try:
+        yield _reader(trader, _stock())
+    finally:
+        close_trader(trader)
+
+
+@contextlib.contextmanager
+def the_gate_harness(tmp_path):
+    from gate_harness import audit, bhp, gate_trader, kite, shut_down
+    trader, books = gate_trader()
+    try:
+        books.quote(kite(), bid=1480.0, ask=1482.0)
+        books.quote_without_stream(bhp(), bid=45.10, ask=45.20)
+        yield _reader(trader, audit(), kite(), bhp())
+    finally:
+        shut_down(trader)
+
+
+@contextlib.contextmanager
+def the_gate_money_fixtures(tmp_path):
+    from gate_money_fixtures import close_trader, money_trader, option, stock
+    trader = money_trader(tmp_path / 'desk')
+    try:
+        yield _reader(trader, stock(), option())
+    finally:
+        close_trader(trader)
+
+
+@contextlib.contextmanager
+def the_in_memory_journal_world(tmp_path):
+    from in_memory_journal_world import desk, forex, option, stock
+    with desk() as made:
+        yield _reader(made.server, stock(), option(), forex())
+
+
+@contextlib.contextmanager
+def the_non_stock_harness_alone(tmp_path):
+    from non_stock_harness import pair, retire, started_trader
+    trader = started_trader(pair())
+    try:
+        yield _reader(trader, pair())
+    finally:
+        retire(trader)
+
+
+@contextlib.contextmanager
+def the_non_stock_harness_beside_another_holding(tmp_path):
+    from non_stock_harness import option, retire, started_trader, stock
+    trader = started_trader(option(), beside=[(stock(), 100)])
+    try:
+        yield _reader(trader, option(), stock())
+    finally:
+        retire(trader)
+
+
+@contextlib.contextmanager
+def the_order_lock_harness(tmp_path):
+    from order_lock_harness import LONG, SHORT, book_trader, close_trader
+    trader = book_trader({LONG: 100, SHORT: -40})
+    try:
+        yield _reader(trader, LONG, SHORT)
+    finally:
+        close_trader(trader)
+
+
+@contextlib.contextmanager
+def the_staged_broker(tmp_path):
+    from staged_broker import audit, audit_call, other, staged_stack
+    stack = staged_stack(tmp_path)
+    try:
+        yield _reader(stack.trader, audit(), other(), audit_call())
+    finally:
+        stack.close()
+
+
+@contextlib.contextmanager
+def the_real_ib_boundary_harness(tmp_path):
+    from ib_boundary_harness import close_trader, trader_on_real_ib
+    from review.test_review_order_contract import _stock
+    trader, _ib, _gateway = trader_on_real_ib(tmp_path, held=0)
+    try:
+        yield _reader(trader, _stock())
+    finally:
+        close_trader(trader)
+
+
+# --------------------------------------------------------------------------- the client's side: what approve sizes on
+@contextlib.contextmanager
+def the_approve_pipeline_s_rpc(tmp_path):
+    from approve_pipeline_fakes import AMD, RecordingRpc
+    rpc = RecordingRpc()
+    contract = SimpleNamespace(conId=AMD.con_id, symbol=AMD.symbol)
+    yield lambda: [rpc.rpc().get_snapshot(contract, False)]
+
+
+FIXTURES = [
+    the_review_harness, the_review_harness_given_a_tests_own_quote, the_review_harness_with_its_journal,
+    the_gate_harness, the_gate_money_fixtures, the_in_memory_journal_world, the_non_stock_harness_alone,
+    the_non_stock_harness_beside_another_holding, the_order_lock_harness, the_staged_broker,
+    the_real_ib_boundary_harness, the_approve_pipeline_s_rpc,
+]
+each_fixture = pytest.mark.parametrize('fixture', FIXTURES, ids=lambda fixture: fixture.__name__)
+
+
+def _held_to_the_rule(name, quotes):
+    assert quotes, f'{name} answered nothing'
+    for quote in quotes:
+        why = why_not_usable(quote, time.time())
+        assert why is None, (f'{name} handed an order path a quote that an opening could not be sized or valued '
+                             f'on: {why} ({quote!r:.200})')
+
+
+@each_fixture
+def test_the_quote_a_fixture_hands_an_order_says_when_it_was_received_and_that_it_is_live(fixture, tmp_path):
+    with fixture(tmp_path) as read:
+        _held_to_the_rule(fixture.__name__, read())
+
+
+@each_fixture
+def test_the_quote_is_stamped_when_it_is_read_not_when_the_fixture_was_built(fixture, tmp_path):
+    """A world is built at the start of a test and its quote may be read a
+    minute into it: a property runs hundreds of orders through one world, and
+    a constant built when its module is imported is as old as the session. So
+    the stamp is the READ's. Here a minute passes between two reads: what the
+    first read answered has gone stale, and what the second answers has not."""
+    with fixture(tmp_path) as read:
+        first = read()
+        _held_to_the_rule(fixture.__name__, first)
+        for quote in first:
+            quote.time -= dt.timedelta(seconds=61)
+            if isinstance(quote, Ticker):
+                quote.timestamp -= 61.0
+        assert [why_not_usable(quote, time.time()) for quote in first] == ['it is older than the bound'] * len(first)
+        _held_to_the_rule(fixture.__name__, read())
+
+
+# --------------------------------------------------------------------------- the real quote path
+# A Ticker in ib_async's own registry, filled by IBKR's messages through the real ``IBAIORx``
+# (tests/snapshot_path_harness.py). Its receive time is the wrapper's, set when a packet has been processed - a
+# stream that stays silent DOES age, which is the thing the rule exists to see, so there is no "second read"
+# here. What the harness adds is the type: the message IBKR sends with a request's data, for a quote whose test
+# staged none.
+def _on_the_wire(staged):
+    from snapshot_path_harness import Wire, run_virtual, stock
+
+    async def main():
+        return await staged(Wire(), stock)
+    return run_virtual(main)
+
+
+def test_a_stream_quote_on_the_wire_says_when_it_was_received_and_that_it_is_live():
+    async def staged(wire, stock):
+        contract = stock(100, 'AUDIT')
+        wire.quote(wire.open_stream(contract), volume=120_000.0, **PRICES)
+        return wire, await wire.rx.get_snapshot(contract)
+
+    wire, ticker = _on_the_wire(staged)
+    _held_to_the_rule('a stream on the wire', [ticker])
+    assert wire.requests() and not wire.rx._md_lost_at, 'a stream was asked for, and no data loss is on record'
+
+
+def test_a_one_time_snapshot_on_the_wire_says_when_it_was_received_and_that_it_is_live():
+    async def staged(wire, stock):
+        contract = stock(272093, 'MSFT')
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(contract))
+        await asyncio.sleep(0.05)
+        wire.quote(wire.request_id(contract.conId), volume=5_400.0, **PRICES)
+        return await pending
+
+    _held_to_the_rule('a one-time snapshot on the wire', [_on_the_wire(staged)])
+
+
+def test_a_quote_worded_in_ibkrs_delayed_ticks_is_reported_as_delayed_data():
+    """... because that is what it is: ``delayed=True`` is a test's own word
+    for "this quote is not live", and the type the harness sends with it says
+    the same."""
+    async def staged(wire, stock):
+        contract = stock(4036812, 'BHP')
+        wire.quote(wire.open_stream(contract, delayed=True), delayed=True, volume=9_000.0, **PRICES)
+        return await wire.rx.get_snapshot(contract, delayed=True)
+
+    ticker = _on_the_wire(staged)
+    assert why_not_usable(ticker, time.time()) == 'IBKR did not report it as live data'
+    assert int(ticker.marketDataType) == 3
+
+
+def test_the_type_a_test_stages_itself_is_the_one_the_quote_carries():
+    """``Wire.quote`` speaks only where the test was silent: a type message
+    staged before the quote, or after it, is not overridden by the harness."""
+    async def staged(wire, stock):
+        frozen, late = stock(100, 'AUDIT'), stock(200, 'OTHER')
+        first = wire.open_stream(frozen)
+        wire.data_type(first, 2)                               # FROZEN, then the quote
+        wire.quote(first, volume=1.0, **PRICES)
+        second = wire.open_stream(late)
+        wire.quote(second, volume=1.0, **PRICES)                # the quote (LIVE by the harness), then DELAYED
+        wire.data_type(second, 3)
+        wire.quote(second, bid=9.97)                            # ... and a later quote does not say LIVE again
+        return [int((await wire.rx.get_snapshot(contract)).marketDataType) for contract in (frozen, late)]
+
+    assert _on_the_wire(staged) == [2, 3]
