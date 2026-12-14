@@ -3630,6 +3630,11 @@ class AutoExecutor:
                               | {int(row['orderId']) for row in matched if int(row['orderId']) > 0})
         if observed_ids != intent['payload'].get('order_ids'):
             self.intents.update(intent, order_ids=observed_ids)
+        if (not ids and observed_ids and intent['kind'] in ('OPEN', 'CLOSE')
+                and not intent['payload'].get('receipt_observed_at')):
+            # The intent had no broker order on file and no receipt from
+            # approve: this read is where it first gains one (BUG-325).
+            self._note_taken_over(intent, observed_ids)
         ambiguous = any(row.get('identityAmbiguous', False) for row in matched)
         cumulative = 0.0
         quote_notional = 0.0
@@ -3699,6 +3704,50 @@ class AutoExecutor:
                 self.intents.update(intent, reconciled_terminal=True)
         if delta:
             self._load_open_view()
+
+    def _note_taken_over(self, intent, order_ids) -> None:
+        """What a submission writes when its order is first found in the
+        broker's record instead of in approve's reply (BUG-325).
+
+        approve's reply was lost, or its result could not be recorded; the
+        order is at the broker and reconciliation has just put its number on
+        the intent. The ordinary receipt writes the per-bar row, the audit
+        line and the cooldown clock; this path wrote none, so a BUY signal
+        seconds after a close taken over this way opened the position again
+        (measured: BUY 4, SELL 4, BUY 4).
+
+        For a CLOSE: the cooldown clock and the 'close' row of the per-bar
+        log. For an OPENING or a CLOSE: the OPENING / CLOSING line. NOT
+        written, on purpose: the 'open' row of a taken-over OPENING. The
+        per-bar rule stops every later signal of that bar, a SELL included,
+        and a taken-over opening is already held by the cooldown and counted
+        against the opening caps through its own intent.
+
+        Nothing here sends, cancels or delays an order, and nothing here may
+        raise into the reconciliation it is called from: that runs on the
+        path of an exit.
+        """
+        closing = intent['kind'] == 'CLOSE'
+        payload = intent['payload']
+        if closing:
+            self._last_exec[(intent['strategy'], intent['conid'])] = time.time()
+        proposal = payload.get('proposal_id')
+        logging.info("auto-executor: %s %s conId %s (%s) - proposal %s, order(s) %s taken over from the "
+                     "broker's record (approve's reply did not report them); awaiting fills",
+                     'CLOSING' if closing else 'OPENING', intent['strategy'], intent['conid'],
+                     payload.get('reason') or 'signal', f'#{proposal}' if proposal is not None else 'not on file',
+                     ', '.join(str(int(oid)) for oid in order_ids))
+        if not closing:
+            return
+        try:
+            self.state.log_decision(intent['strategy'], intent['conid'],
+                                    dt.datetime.fromisoformat(payload['bar_ts']), 'SELL', 'close',
+                                    f"proposal #{proposal}; order(s) taken over from the broker's record",
+                                    intent_id=intent['intent_id'])
+        except Exception:
+            logging.exception('auto-executor: the bar record of the close taken over for %s conId %s (intent %s) '
+                              'could not be written; the cooldown holds a re-opening, the bar record does not',
+                              intent['strategy'], intent['conid'], intent['intent_id'])
 
     @staticmethod
     def _log_terminal(intent, status, filled, quote_notional) -> None:

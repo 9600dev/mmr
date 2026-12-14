@@ -3735,28 +3735,19 @@ def test_a_buy_signal_on_the_bar_of_the_executors_close_is_held_by_the_bar_recor
 
 # -- ... and after a close the executor ADOPTS by its receipt ----------------
 #
-# Not changed by the approve repairs, and measured the same on the tree before
-# them: when the reply to a close is lost, or its result cannot be recorded,
-# approve answers UNKNOWN, the executor finds the order at the broker and
-# adopts it under the close's intent - through the return of _submit_intent
-# that writes NEITHER rail. The close itself is whole (first test). The BUY
-# signal after it is not held: BUY 4, SELL 4, BUY 4, inside the production
-# cooldown and on the bar of the close alike (second test, xfail).
+# When the reply to a close is lost, or its result cannot be recorded, approve
+# answers UNKNOWN, the executor finds the order at the broker and adopts it
+# under the close's intent. The close itself is whole (first test). Until
+# BUG-325 was repaired that take-over wrote NEITHER rail, and the BUY signal
+# after it was not held: BUY 4, SELL 4, BUY 4, inside the production cooldown
+# and on the bar of the close alike. The take-over now writes the cooldown
+# clock and the close's bar record (AutoExecutor._note_taken_over), and the
+# second test holds.
 #
 # It is pinned here because it is what the decision about BUG-36 A turns on.
 # approve can only answer UNKNOWN for a lost final transition - which is what
 # the execution contract says of a result that could not be recorded - once a
-# close answered that way is held by both rails; until then the UNKNOWN reply
-# permits the re-open below in one more state.
-
-_ADOPTION_IS_A_DECISION = pytest.mark.xfail(strict=True, reason=(
-    'decision needed: new (U05 review; decide with N5 and with U29, which owns AutoExecutor._submit_intent) - '
-    'a close the executor adopts by its receipt (its reply was lost, or its result could not be recorded) '
-    'writes neither the bar record nor the cooldown clock: the `if recovered: return` of _submit_intent. The '
-    'next BUY signal then opens again - BUY 4, SELL 4, BUY 4 - on the tree before the approve repairs and on '
-    'this one alike. tests/test_executor_submission_filing.py::test_an_order_seen_at_the_broker_outranks_'
-    'whatever_the_reply_said requires that return to write no decision row. While this stands, approve '
-    'cannot answer UNKNOWN for a lost final transition (BUG-36 A) without permitting the same re-open'))
+# close answered that way is held by both rails.
 
 
 def _the_reply_is_lost(ctx, monkeypatch) -> None:
@@ -3819,7 +3810,6 @@ def test_a_close_adopted_by_its_receipt_is_sold_once_and_ends_flat(
         rows=[[1, 'BUY', 'EXECUTED', [1]], [2, 'SELL', 'APPROVED', []]], inventory=100.0, holding=None)
 
 
-@_ADOPTION_IS_A_DECISION
 @pytest.mark.parametrize('rail', ['the cooldown', 'the bar record'])
 @pytest.mark.parametrize('how', list(_ADOPTED))
 def test_a_buy_signal_after_a_close_adopted_by_its_receipt_is_held(
