@@ -39,34 +39,65 @@ it - frozen copies, their tables written out:
     before.
 * AN EXIT THAT ARRIVES DURING THE WAIT. A protective placement waits for IB's
   verdict under the account's order lock, and a notice is no verdict. What
-  the decision costs an exit is time. EVERY protective order one request
+  the decision costs an exit is time - and whatever the position does in
+  that time (next point). EVERY protective order one request
   places or puts back - the replacement, and each exit it had displaced when
   the replacement is refused - that draws one of the five takes its own
   acceptance wait: until IB's word, or the whole of it (4 s) when IB says
   nothing more. It used to be called rejected at once. The waits add up
   inside one hold of the lock, and an exit queued behind the request leaves
   when the last has ended: up to 4 s x (1 + the exits put back), where it
-  left after about 0.2 s. It is the wait every protective order IB says
-  nothing about took before and takes now, one per order. Where the exit
-  went out before it goes out now, the same frame, whole; and one close that
-  was DEFERRED before - behind the unconfirmed put-back of a falsely rejected
-  replacement - is sent. Held with the production wait on a virtual clock
-  (the seconds of acceptance wait that pass before the queued exit's frame),
-  for the replacement and for the put-back half.
+  left after about 0.2 s. The exits put back wait for each other too: the
+  second of two is back at the broker one wait after the first, where both
+  were back at once. It is the wait every protective order IB says
+  nothing about took before and takes now, one per order. The REQUEST is the
+  same request; what goes out is what the position read when the wait ends
+  makes of it. While the position stands still that is the exit that went
+  out before, the same frame, whole - and one close that was DEFERRED before,
+  behind the unconfirmed put-back of a falsely rejected replacement, is sent.
+  Held with the production wait on a virtual clock (the seconds of
+  acceptance wait that pass before the queued exit's frame), for the
+  replacement and for the put-back half.
+* A REQUEST JUDGED WHEN THE WAIT ENDS. When the position CHANGES while the
+  request is queued - a fill reported late, an order typed into TWS - the
+  request is judged against the position as it reads when the lock is free:
+  at the end of the wait, where it was judged about 0.2 s after it arrived.
+  What goes out is then not what went out before: a close of 100 that sold
+  100 becomes SELL 60 with its opening part refused, or nothing at all ("no
+  share of this order reduces the position held now", the kept trailing stop
+  left working), or SELL 60 and an opening SELL 40, or one opening SELL 100
+  beside the kept trailing stop. In each case it is what a request queued
+  behind a replacement that drew 2109 did before and does now. (This file
+  said, until its second review, that the queued exit goes out "the same
+  frame, whole" and that nothing refuses or defers it. True of a position
+  that stands still; false of these.)
+* A REPLACEMENT THAT TRADES INSIDE THE WAIT. A kept order can trade before it
+  has a verdict; a rejected one was cancelled first. With IB's status ahead
+  of the execution receipt the order is accepted and what is held then is
+  closed. With the receipt ahead of any status the fill is logged under the
+  marker and reads as a rejection: the remainder is cancelled and the old
+  stop put back at its old size - 100 shares of stop over the 70 that are
+  left, or over a flat position. That is the notice class's standing race
+  (2109 goes the same way under both rules); the five used to be in another
+  one, a fill crossing the cancel of the false rejection, with the same end.
 * A CANCEL THAT ARRIVES DURING THE WAIT. `cancel-all` takes no lock. One that
   arrives while a noticed replacement waits for IB's word ends the
   replacement, the ended order reads as a rejection, and the stop it had
   displaced is put back AFTER the cancel-all: one stop is working where
   nothing was (before, the restore had happened at the notice and the
   cancel-all took the restored stop with it). As behind a replacement IB
-  says nothing about, before and after. A socket that drops in the wait is
-  no verdict either: the order is kept and `protect` answers success.
+  says nothing about, before and after. All of it when the broker confirms
+  the cancel INSIDE the wait: confirmed after it, `protect` has answered
+  success showing PendingCancel, nothing is put back, and no stop is working
+  where the old one had been put back before. A socket that drops in the wait
+  is no verdict either: the order is kept and `protect` answers success.
 * AN ORDER THE BROKER ENDS AFTER THE WAIT. The other side of keeping the
   order: a refusal puts the displaced stop back only while `protect` is still
   waiting for IB's word. A kept order that the broker ends later - a hold
-  that fails - leaves the stock with no stop, where before the old stop had
-  been put back at the notice. As for a replacement that drew a notice MMR
-  knew before, or nothing at all, under both rules.
+  that fails, or the operator's own cancel confirmed late - leaves the stock
+  with no stop, where before the old stop had been put back at the notice. As
+  for a replacement that drew a notice MMR knew before, or nothing at all,
+  under both rules.
 * THE EXECUTOR, under both: the same orders reach the broker; what changed is
   how its own stop is filed on the pass that placed it (UNKNOWN on an
   "IB REJECTED" reply about a live stop -> WORKING), and that this pass - the
@@ -74,12 +105,16 @@ it - frozen copies, their tables written out:
   acceptance wait when the stop draws one of the five and nothing more.
 
 The base tree (4e44d43) and the tree with the decision were also compared
-directly, scenario by scenario, when the decision was built, and again in
-real time with the production wait after its review (the seconds quoted in
-``TestAnExitThatArrivesDuringTheWait``); this file is the part of that
-comparison that stays.
+directly, scenario by scenario, when the decision was built, again in real
+time with the production wait after its first review (the seconds quoted in
+``TestAnExitThatArrivesDuringTheWait``), and by its second review, whose
+scenarios - a position that changes during the wait, a replacement that
+trades inside it, a cancel confirmed after it - are the last three classes
+before the executor's; this file is the part of those comparisons that
+stays.
 """
 import asyncio
+import datetime as dt
 import logging
 import re
 import sys
@@ -90,12 +125,14 @@ import pandas as pd
 import pytest
 from google.protobuf.json_format import MessageToDict
 from ib_async._pb import PlaceOrderRequest_pb2
+from ib_async.objects import Execution
 
 from ib_boundary_harness import close_trader
 from review.test_review_order_contract import _stock
 from test_auto_executor import (TS, Action, _freeze_clock, _native_protection_intents,  # noqa: F401 (fixtures)
                                 native_protection_owner, native_submit_owner)
 from test_open_order_count_and_exits import CALL, _traffic, _world
+from trader.data.event_store import EventType
 from trader.listeners import ib_informational
 from trader.strategy.execution_intents import IntentStore
 from trader.trading import order_acceptance
@@ -774,6 +811,12 @@ class _WaitClock:
     def at(self, when, action):
         self._due.append((when, action))
 
+    async def run_out(self):
+        """No wait is running: the clock runs on until everything scheduled
+        on it has happened, in the order of its seconds."""
+        while self._due:
+            await self.sleep(max(0.0, min(when for when, _ in self._due) - self.now))
+
 
 WAIT = 4.0                              # production's acceptance wait: the 4.0 Trader waits when nothing overrides it
 A_POLL_OR_TWO = 0.25                    # an order whose verdict is there at once may still cost a 50 ms poll
@@ -959,7 +1002,10 @@ class TestAnExitThatArrivesDuringTheWait:
     The waits add up inside one hold of the lock: up to 4 s x (1 + the exits
     put back) before a queued exit leaves, where the lock was free about 0.2 s
     after the notice. (When the decision was built this was stated as "up to
-    4 s", and for the replacement alone. Both were wrong.)
+    4 s", and for the replacement alone. Both were wrong.) And what waits is
+    not only a queued request: each exit put back is waited for before the
+    next is placed, so the second of two displaced exits is back at the broker
+    one wait later than it was.
 
     Measured with the production wait in real time, the tree before the
     decision against the tree with it - the queued exit's frame, in seconds
@@ -977,13 +1023,20 @@ class TestAnExitThatArrivesDuringTheWait:
     behind two such put-backs, and 11.6-11.8 s behind such a replacement that
     the broker ends 3.5 s later and two such put-backs - on both trees.
 
-    What the exit IS does not change. Wherever it went out before it goes
-    out now: the same frame, whole, as soon as the request ahead of it has its
-    answer. The decision makes nothing refuse or defer it, and in one case
-    the reverse: a close that used to be deferred behind the unconfirmed
-    put-back of a falsely rejected replacement is sent. The seconds in the
-    tests below are seconds of ACCEPTANCE WAIT on a virtual clock, with the
-    production wait."""
+    What the REQUEST is does not change, and no line of the decision
+    refuses, defers or resizes it. What goes OUT is what the position read at
+    the end of the wait makes of the request. In every test of this class the
+    position stands still, and there the exit goes out as it went out before:
+    the same frame, whole, as soon as the request ahead of it has its answer -
+    and in one case more than before: a close that used to be deferred behind
+    the unconfirmed put-back of a falsely rejected replacement is sent. When
+    the position changes while the request is queued, what goes out can be a
+    smaller exit, an opening, or nothing: ``TestARequestJudgedWhenTheWaitEnds``.
+    (Until the second review of the decision this paragraph read "What the
+    exit IS does not change ... the same frame, whole ... The decision makes
+    nothing refuse or defer it", without the condition. Wrong for a position
+    that moves.) The seconds in the tests below are seconds of ACCEPTANCE WAIT
+    on a virtual clock, with the production wait."""
 
     @pytest.mark.parametrize('name', sorted(QUEUED_EXITS))
     @pytest.mark.parametrize('code', ['404', '481'])
@@ -1070,6 +1123,25 @@ class TestAnExitThatArrivesDuringTheWait:
         assert before.at('protect answered') <= before.at('sent MKT')
         assert exits * WAIT <= after.at('protect answered') <= after.at('sent MKT')
 
+    @pytest.mark.parametrize('says', ['404', '481', '10233', '131', '10018', '2109', '434'])
+    @pytest.mark.asyncio
+    async def test_the_second_exit_put_back_waits_for_the_first(self, tmp_path, says):
+        # It is not only a queued request that waits. The exits a refused replacement had displaced are put
+        # back one after the other, each waited for, so the SECOND - here the take-profit behind the stop; it
+        # is the stop when the take-profit was placed first - is back at the broker when the first has had
+        # its wait. Before the decision both were back at once (and both reported lost, live as they were);
+        # now the second is not working for four seconds more. As behind exits put back that draw 2109,
+        # before the decision and after it; a warning the decision left alone costs no wait under either.
+        before, after = await _reprotect_under_both(tmp_path, _says('321'), _says(says), exits=2)
+        for seen in (before, after):
+            assert seen.events == ['sent STP SELL 60', 'sent LMT SELL 40', 'protect answered ok=False']
+            assert seen.at('sent STP') < A_POLL_OR_TWO
+            assert [(kind, quantity) for _, kind, quantity, _ in seen.working] == [('STP', 60.0), ('LMT', 40.0)]
+        waited = {'2109': (WAIT, WAIT), '434': (0.0, 0.0)}.get(says, (0.0, WAIT))
+        for seen, wait in zip((before, after), waited):
+            assert wait <= seen.at('sent LMT') < wait + A_POLL_OR_TWO
+            assert 2 * wait <= seen.at('protect answered') < 2 * wait + A_POLL_OR_TWO
+
     # -- the seconds --------------------------------------------------------------------------------
 
     @pytest.mark.parametrize('name', sorted(_waits_that_changed('')))
@@ -1118,7 +1190,9 @@ class TestAnExitThatArrivesDuringTheWait:
     @pytest.mark.parametrize('code', ['404', '10233'])
     @pytest.mark.asyncio
     async def test_a_close_that_was_deferred_behind_the_stop_put_back_is_sent(self, tmp_path, code):
-        # The one place the decision changes whether a queued exit is SENT, and it is in the exit's favour.
+        # With the position standing still this is the one place where the decision changes whether a queued
+        # exit is SENT, and it is in the exit's favour. (With the position moving there are others, and not in
+        # its favour: TestARequestJudgedWhenTheWaitEnds.)
         # The replacement draws the notice and nothing more, and IB says nothing about a stop MMR puts
         # back. Before: the replacement was called rejected, the old stop put back and waited for; the close
         # of the stock then found that unconfirmed put-back holding its shares and was DEFERRED. Now nothing
@@ -1177,6 +1251,11 @@ class TestACancelThatArrivesDuringTheWait:
     against tree, the cancel-all one second after the replacement's frame:
     nothing working -> the old STP 100 working, put back at 1.05-1.07 s.
 
+    In every test of this class the broker confirms a cancel at once - INSIDE
+    the wait. The ended order is what brings the old stop back, so that is a
+    condition: a cancel the broker confirms when the wait is over brings
+    nothing back (``TestACancelTheBrokerConfirmsAfterTheWait``).
+
     The last two tests are the other thing that can reach a waiting order
     without the lock: the socket to the gateway drops."""
 
@@ -1233,7 +1312,11 @@ class TestACancelThatArrivesDuringTheWait:
     async def test_a_cancel_of_the_replacement_leaves_the_old_stop_working_under_both(self, tmp_path, code):
         # `cancel N` of the trailing stop. Before, the replacement was gone already and the old stop back
         # when the cancel arrived; now the cancel is what ends the replacement, and the old stop is put back
-        # after it. The same single stop is working either way.
+        # after it. The same single stop is working either way - because the broker confirms the cancel
+        # INSIDE the wait (here: at once). Confirmed after the wait has ended, the cancel leaves no stop at
+        # all where the old one was put back before: TestACancelTheBrokerConfirmsAfterTheWait. (Until the
+        # second review of the decision this comment, and the report it was written from, said "the same
+        # single stop is working either way" without that condition.)
         before, after = await _reprotect_under_both(tmp_path, _says(code), TAKEN, operator=_cancel_the_replacement)
         assert _without_cancels(before.events) == ['sent STP SELL 100', 'protect answered ok=False',
                                                    'the operator acts']
@@ -1295,7 +1378,11 @@ class TestAnOrderTheBrokerEndsAfterTheWait:
     ends the order at 6 s. At 7.5 s the old STP 100 is working on the tree
     before the decision (put back at 0.1 s, `protect` answered "IB REJECTED")
     and NOTHING is working on this one (`protect` answered success at 4.0 s).
-    Behind 2109 or no word at all, nothing is working on either."""
+    Behind 2109 or no word at all, nothing is working on either.
+
+    The operator can bring the same about: `cancel N` of the waiting
+    replacement, confirmed by the broker when the wait is over
+    (``TestACancelTheBrokerConfirmsAfterTheWait``)."""
 
     @pytest.mark.parametrize('code', [str(code) for code in FIVE])
     @pytest.mark.asyncio
@@ -1340,12 +1427,635 @@ class TestAnOrderTheBrokerEndsAfterTheWait:
 
 
 # --------------------------------------------------------------------------
+# What else happens while the noticed order waits for IB's word
+# --------------------------------------------------------------------------
+
+TRAILING_STOP = ('TRAIL', dict(trailing_percent=5))
+TAKE_PROFIT = ('LMT', dict(limit_price=14))
+CROSSES_A_CANCEL = 'or as soon as a cancel for it is requested'
+
+
+async def _protect_again(directory, clock, says, *, new=TRAILING_STOP, approval=False, queued=None, meanwhile=(),
+                         close_out=False):
+    """100 shares protected by a stop are protected anew with ONE order for
+    100 (``new``: a trailing stop, or a take-profit limit), which displaces the
+    stop. The broker says ``says`` about the new order at once (a name in
+    ``SAYS``; ``None``: not a word) and of itself nothing more. Every other
+    order it takes at once. It confirms a cancel at once (unless ``meanwhile``
+    says later) with the quantity that had traded, as IB reports a cancelled
+    order; it answers the cancel of an order that has filled with 10148; and
+    it never fills, or ends a second time, an order that is over.
+
+    ``meanwhile`` is what else happens, each ``(seconds, what, ...)``: seconds
+    of acceptance wait after the new order's frame - inside the wait when one
+    is running at that second, and otherwise once `protect` has answered (the
+    clock then runs on until all of it has happened):
+
+      (2.0, 'position', '60')          the broker reports the stock position
+                                       ('0': gone)
+      (1.0, 'trades', 30, 'status first')
+                                       30 of the new order execute: IB's
+                                       orderStatus, then the execution receipt
+      (1.0, 'trades', 30, 'receipt first')
+                                       ... the receipt alone, before any status
+      (1.0, 'trades', 30, ..., CROSSES_A_CANCEL)
+                                       ... at that second, or at the moment a
+                                       cancel for the order is requested if
+                                       that comes first: a fill that crosses
+                                       the cancel on the wire
+      (1.0, 'cancel', 3.5)             the operator cancels the new order
+                                       (`cancel N`); the broker confirms that
+                                       cancel 3.5 s later
+
+    ``queued`` is a request that arrives when the new order's frame is
+    written: the protective placement is in flight and holds the account's
+    order lock. ``approval``: the stack requires an approved proposal for
+    opening exposure (``require_proposal_approval``). ``close_out``: when all
+    of the above is over, the broker's position report catches up with what
+    traded - 100 less every share the stock's SELL orders executed - and the
+    operator closes what is held then, as `mmr close` does: a direct SELL of
+    the position as it is read.
+
+    Runs with the PRODUCTION acceptance wait on ``clock``; every event comes
+    with the seconds of acceptance wait since the new order's frame."""
+    trader, api, ib, gateway = await _world(directory, others=None, held=100)
+    del trader.ACCEPTANCE_TIMEOUT_S                      # the harness's short wait; from here on, production's
+    assert not hasattr(trader, 'ACCEPTANCE_TIMEOUT_S')
+    if approval:
+        trader.require_proposal_approval = True
+    kind, price = new
+    happened, frames, market_orders, acted, origin = [], [], [], [], []
+    over, filled, traded, crossing, late = set(), set(), {}, {}, {}
+    new_order_sent = asyncio.Event()
+
+    def note(what):
+        happened.append((round(clock.now - origin[0], 2) if origin else None, what))
+
+    def report_position(size):
+        gateway.position_rows[:] = [row for row in gateway.position_rows if row[1].conId != _stock().conId]
+        gateway.position_rows.append((trader.ib_account, _stock(), size, 10.0))
+        gateway.position(trader.ib_account, _stock(), size)
+        note(f'the broker reports the stock position {size}')
+
+    def execute(order_id, shares, messages):
+        if order_id in over:
+            return
+        crossing.pop(order_id, None)
+        trade = ib.wrapper.trades[(gateway.client_id, order_id)]
+        done = traded.get(order_id, 0) + shares
+        traded[order_id] = done
+        note(f'{shares:g} of the new order trade')
+        if messages == 'status first':                   # the usual order of IB's two messages
+            if done >= float(trade.order.totalQuantity):
+                over.add(order_id)
+                filled.add(order_id)
+            gateway.status(order_id, 'Filled' if order_id in filled else 'Submitted', filled=done)
+        else:
+            assert messages == 'receipt first', messages
+        # The execution receipt, as ib_async's own decoder hands it to the wrapper.
+        ib.wrapper.execDetails(-1, trade.contract, Execution(
+            execId=f'0000e.{order_id}.{len(trade.fills) + 1:02d}',
+            time=dt.datetime(2026, 12, 8, 14, 31, tzinfo=dt.timezone.utc), acctNumber=trade.order.account,
+            exchange='SCRIPTED', side='SLD', shares=Decimal(str(shares)), price=Decimal('10'),
+            permId=trade.orderStatus.permId or trade.order.permId, clientId=gateway.client_id, orderId=order_id,
+            cumQty=Decimal(str(done)), avgPrice=Decimal('10'), orderRef=trade.order.orderRef))
+
+    def confirm(order_id):
+        if order_id in over:
+            return
+        over.add(order_id)
+        gateway.status(order_id, 'Cancelled', filled=traded.get(order_id, 0))
+
+    def operator_cancels(order_id, confirmed_after):
+        note('the operator cancels the new order')
+        if order_id not in over:
+            late[order_id] = confirmed_after
+        acted.append(api.cancel_order(order_id))
+
+    def on_place(request):
+        order_id, placed_kind = request.orderId, request.order.orderType
+        if placed_kind == kind and not origin:
+            origin.append(clock.now)
+            new_order_sent.set()
+            for seconds, what, *details in meanwhile:
+                if what == 'position':
+                    clock.at(clock.now + seconds, lambda size=details[0]: report_position(size))
+                elif what == 'trades':
+                    shares, messages = details[:2]
+                    if details[2:] == [CROSSES_A_CANCEL]:
+                        crossing[order_id] = (shares, messages)
+                    else:
+                        assert not details[2:], details
+                    clock.at(clock.now + seconds, lambda s=shares, m=messages: execute(order_id, s, m))
+                elif what == 'cancel':
+                    clock.at(clock.now + seconds, lambda after=details[0]: operator_cancels(order_id, after))
+                else:
+                    raise AssertionError(what)
+            note(f'sent {placed_kind} {request.order.action} {float(request.order.totalQuantity):g}')
+            if says is not None:
+                gateway.error(order_id, *SAYS[says])
+            return
+        note(f'sent {placed_kind} {request.order.action} {float(request.order.totalQuantity):g}')
+        gateway.accept(order_id, 'Submitted')
+        if placed_kind == 'MKT':                         # an exit (or what became of one): its frame, without its ids
+            order = MessageToDict(request)
+            order.pop('orderId', None)
+            order['order'] = {key: value for key, value in order['order'].items()
+                              if key not in ('orderId', 'orderRef')}
+            frames.append(order)
+            market_orders.append(order_id)
+
+    def on_cancel(order_id):
+        note('cancel')
+        if order_id in crossing:                         # the fill crosses the cancel: the order trades first
+            execute(order_id, *crossing[order_id])
+        if order_id in filled:                           # as IB answers the cancel of an order that has filled
+            gateway.error(order_id, 10148, f'OrderId {order_id} that needs to be cancelled cannot be cancelled, '
+                                           'state: Filled.')
+        elif late.get(order_id) is not None:
+
+            def confirm_late():
+                note('the broker confirms the cancel')
+                confirm(order_id)
+            clock.at(clock.now + late.pop(order_id), confirm_late)
+        else:
+            confirm(order_id)
+
+    async def the_queued_request():
+        await new_order_sent.wait()
+        result = await queued(trader, api)
+        note(f'the exit answered ok={result.is_success()}')
+        return result
+
+    def working():
+        return [(t.order.orderId, t.order.orderType, float(t.order.totalQuantity), t.orderStatus.status)
+                for t in ib.openTrades()]
+
+    try:
+        first = await api.place_standalone_order(_stock(), 'SELL', 100, 'STP', aux_price=8)
+        assert first.is_success(), first.error
+        gateway.on_place, gateway.on_cancel = on_place, on_cancel
+        # The queued request is its own request (a task of its own, as an RPC request is), released by the
+        # new order's frame.
+        queued_task = asyncio.ensure_future(the_queued_request()) if queued is not None else None
+        protected = await api.place_standalone_order(_stock(), 'SELL', 100, kind, **price)
+        shown = getattr(getattr(protected.obj, 'orderStatus', None), 'status', None)
+        note(f'protect answered ok={protected.is_success()}')
+        when_answered = working()
+        closed = await queued_task if queued_task is not None else None
+        await clock.run_out()                            # whatever had not happened yet happens now
+        await asyncio.sleep(0.1)                         # what the broker says late has landed
+        closed_out = None
+        if close_out:
+            executed = sum(float(fill.execution.shares) for trade in ib.trades()
+                           if trade.contract.conId == _stock().conId and trade.order.action == 'SELL'
+                           for fill in trade.fills)
+            report_position(f'{100 - executed:g}')
+            held = [float(p.position) for p in ib.positions() if p.contract.conId == _stock().conId]
+            if held and held[0] > 0:
+                closed_out = await api.place_order_simple(
+                    _stock(), 'SELL', equity_amount=None, quantity=held[0], limit_price=None, market_order=True)
+                note(f'the close answered ok={closed_out.is_success()}')
+            else:
+                note('nothing is held: nothing to close')
+            await asyncio.sleep(0.1)
+        # first the cancel of the displaced stop, then the new order's frame at second zero
+        assert happened[:2] == [(None, 'cancel'), (0.0, f'sent {kind} SELL 100')], happened
+        later = happened[2:]
+        # How the chokepoint filed each MARKET order: the stamp of its ORDER_SUBMITTED event.
+        exit_class = {event.order_id: bool((event.metadata or {}).get('exit_class'))
+                      for event in trader.event_store.query_by_order_ids(market_orders)
+                      if event.event_type == EventType.ORDER_SUBMITTED}
+        return SimpleNamespace(
+            events=[what for _, what in later],
+            at=lambda start: next((seconds for seconds, what in later if what.startswith(start)), None),
+            frames=frames,
+            placed_as=['an exit' if exit_class[order_id] else 'an opening' for order_id in market_orders],
+            protected=protected, shown=shown, when_answered=when_answered, closed=closed, closed_out=closed_out,
+            acted=acted, working=working(),
+            held=[float(p.position) for p in ib.positions() if p.contract.conId == _stock().conId])
+    finally:
+        close_trader(trader)
+
+
+async def _protect_again_under_both(tmp_path, says, **options):
+    """``(as the functions stood, as they are)`` for one ``_protect_again``."""
+    seen = []
+    for directory, rule in (('before', _as_they_stood), ('after', None)):
+        with pytest.MonkeyPatch.context() as patch:
+            if rule is not None:
+                rule(patch)
+            seen.append(await _protect_again(tmp_path / directory, _WaitClock(patch), says, **options))
+    return seen
+
+
+def _sells(seen):
+    """The MARKET orders one scenario sent: ``(quantity, 'an exit' / 'an
+    opening')`` - how the chokepoint filed each (the ``exit_class`` stamp of
+    its ORDER_SUBMITTED event)."""
+    for frame in seen.frames:
+        assert (frame['order']['orderType'], frame['order']['action']) == ('MKT', 'SELL'), frame
+    return [(float(frame['order']['totalQuantity']), placed) for frame, placed in zip(seen.frames, seen.placed_as)]
+
+
+def _but_for_its_size(frame):
+    return {**frame, 'order': {**frame['order'], 'totalQuantity': None}}
+
+
+def _words(result):
+    """What a reply says besides ok / not ok ('' when nothing), without its intent id."""
+    return _clean(result.error)
+
+
+A_CLOSE = {'direct path': _direct('SELL', 100), 'expressive path': _expressive('SELL', 100, algo_name='global')}
+
+# A close of all 100 shares is requested when the trailing stop's frame is written, and two seconds later the
+# broker reports another position. ``name -> (how it runs; what follows `protect`'s answer as the functions
+# are; the MARKET orders that makes; what the close is told - ok, and words of its reply; what is left
+# working)``.
+JUDGED_WHEN_THE_WAIT_ENDS = {
+    'an opening needs an approved proposal; direct close; the position falls to 60': (
+        dict(approval=True, queued=A_CLOSE['direct path'], meanwhile=[(2.0, 'position', '60')]),
+        ['cancel', 'sent MKT SELL 60', 'the exit answered ok=True'],
+        [(60.0, 'an exit')],
+        (True, 'PARTIAL: reduction SUBMITTED; opening REJECTED: opening exposure requires an approved proposal'),
+        [(102, 'MKT', 60.0, 'Submitted')]),
+    'an opening needs an approved proposal; direct close; the position is reported gone': (
+        dict(approval=True, queued=A_CLOSE['direct path'], meanwhile=[(2.0, 'position', '0')]),
+        ['the exit answered ok=False'],
+        [],
+        (False, 'Opening exposure requires an approved proposal (this request carries no authority to open): '
+                'no share of this order reduces the position held now'),
+        [(101, 'TRAIL', 100.0, 'ValidationError')]),
+    'direct close; the position falls to 60': (
+        dict(queued=A_CLOSE['direct path'], meanwhile=[(2.0, 'position', '60')]),
+        ['cancel', 'sent MKT SELL 60', 'sent MKT SELL 40', 'the exit answered ok=True'],
+        [(60.0, 'an exit'), (40.0, 'an opening')],
+        (True, ''),
+        [(102, 'MKT', 60.0, 'Submitted'), (103, 'MKT', 40.0, 'Submitted')]),
+    'expressive close; the position is reported gone': (
+        dict(queued=A_CLOSE['expressive path'], meanwhile=[(2.0, 'position', '0')]),
+        ['sent MKT SELL 100', 'the exit answered ok=True'],
+        [(100.0, 'an opening')],
+        (True, ''),
+        [(101, 'TRAIL', 100.0, 'ValidationError'), (102, 'MKT', 100.0, 'Submitted')]),
+}
+
+
+class TestARequestJudgedWhenTheWaitEnds:
+    """What the wait can cost an exit besides time. A request that queues
+    behind a protective placement is JUDGED when the account's order lock is
+    free: how much of it reduces the position, how much would open exposure
+    and whether the stack lets that part through are read from the position
+    as it is THEN. (The owner's decision 3 - an exit whose position has
+    shrunk is placed as requested - is about an exit that has been classified,
+    under the order lock; a request that still waits for the lock has not
+    been.) Before the decision the lock was free about 0.15 s after a
+    replacement drew one of the five. Now it is free when the acceptance wait
+    ends, and whatever happens to the position in between - a fill reported
+    late, an order typed into TWS, another client - is part of what the
+    request is judged against.
+
+    Measured in real time with the production wait, the tree before the
+    decision (4e44d43) against the tree with it: a stop replaced by a
+    trailing stop that draws 404 / 481 and nothing more, a close of all 100
+    requested 20 ms after the trailing stop's frame, and the broker reporting
+    another position 2 s after that frame.
+
+      an opening needs an approved proposal (require_proposal_approval):
+        direct close, the position falls to 60
+            before: MKT SELL 100, 0.13 s after the request
+            now:    MKT SELL 60, 4.07-4.09 s after the request; the reply is
+                    "PARTIAL: reduction SUBMITTED; opening REJECTED: ..."
+        direct close, the position is reported gone
+            before: MKT SELL 100, 0.14 s after the request
+            now:    NOTHING is sent (answered at 4.0 s: "REJECTED: ... no
+                    share of this order reduces the position held now"); the
+                    kept trailing stop stays working
+      no such requirement:
+        direct close, the position falls to 60
+            before: MKT SELL 100, 0.13-0.14 s after the request
+            now:    MKT SELL 60 and then MKT SELL 40 as an opening, at
+                    4.08-4.15 s
+        expressive close, the position is reported gone
+            before: the stop cancelled, MKT SELL 100 as an exit, at
+                    0.13-0.14 s
+            now:    MKT SELL 100 as an OPENING at 4.02-4.04 s, beside the
+                    kept TRAIL SELL 100, which stays working
+
+    In all four the tree with the decision does exactly what BOTH trees do
+    behind a trailing stop that drew 2109 (and behind one that drew 434 both
+    trees still sell 100 at 0.13-0.22 s).
+
+    So: the REQUEST is the same request, and no line of the decision
+    refuses, defers or resizes it. What goes OUT is what the position read
+    at the end of the wait makes of it - and that can be a smaller exit, an
+    opening, or nothing, where the exit went out whole before. (Until its
+    second review this file said that the exit goes out "the same frame,
+    whole" and that nothing refuses or defers it. That holds while the
+    position stands still, and not otherwise.) Whether an exit may wait
+    behind a protective order's acceptance at all is with the owner, together
+    with the time itself."""
+
+    @pytest.mark.parametrize('name', sorted(JUDGED_WHEN_THE_WAIT_ENDS))
+    @pytest.mark.parametrize('code', [str(code) for code in FIVE])
+    @pytest.mark.asyncio
+    async def test_what_goes_out_is_what_the_position_read_then_makes_of_the_request(self, tmp_path, name, code):
+        options, then, sells, (ok, words), left = JUDGED_WHEN_THE_WAIT_ENDS[name]
+        size = options['meanwhile'][0][2]
+        before, after = await _protect_again_under_both(tmp_path, code, **options)
+
+        # Before: the replacement was called rejected at the notice and the stop put back, the lock was free
+        # at once, and the close was judged against the 100 shares held then. It cancelled the stop that had
+        # been put back and sold all 100 as an exit. The broker's report came two seconds later.
+        assert before.events == ['cancel', 'sent STP SELL 100', 'protect answered ok=False', 'cancel',
+                                 'sent MKT SELL 100', 'the exit answered ok=True',
+                                 f'the broker reports the stock position {size}']
+        assert _sells(before) == [(100.0, 'an exit')] and before.at('sent MKT') < A_POLL_OR_TWO
+        assert before.closed.is_success() and _words(before.closed) == ''
+        assert before.working == [(103, 'MKT', 100.0, 'Submitted')]
+
+        # Now: the replacement is kept and waited for. The report arrives two seconds into the wait, and the
+        # close is judged when the wait has ended - against the position as it reads then.
+        assert after.events == [f'the broker reports the stock position {size}', 'protect answered ok=True', *then]
+        assert after.at('the broker reports') == 2.0
+        assert WAIT <= after.at('protect answered') <= after.at('the exit answered') < WAIT + A_POLL_OR_TWO
+        assert after.protected.is_success() and after.shown == 'ValidationError'
+        assert _sells(after) == sells
+        assert after.closed.is_success() is ok and words in _words(after.closed)
+        assert words or _words(after.closed) == ''
+        assert bool(getattr(after.closed, 'not_submitted', False)) is (not sells)   # nothing sent, and said so
+        assert after.working == left
+        # The request is the same request: every order made of it is the order of before, but for its size.
+        for frame in after.frames:
+            assert _but_for_its_size(frame) == _but_for_its_size(before.frames[0])
+
+    @pytest.mark.parametrize('name', sorted(JUDGED_WHEN_THE_WAIT_ENDS))
+    @pytest.mark.asyncio
+    async def test_as_behind_a_notice_mmr_knew_under_both(self, tmp_path, name):
+        # The twin: the same request behind a trailing stop that drew 2109 is judged when that order's wait
+        # has ended - before the decision and after it, with the outcome one of the five has now. (A trailing
+        # stop about which IB says NOTHING is no twin here: it is an unconfirmed send, which holds its shares,
+        # and the stock's own close behind it is deferred while there is a position to reduce - another rule,
+        # the same before and after.)
+        options, then, sells, (ok, words), left = JUDGED_WHEN_THE_WAIT_ENDS[name]
+        size = options['meanwhile'][0][2]
+        before, after = await _protect_again_under_both(tmp_path, '2109', **options)
+        for seen in (before, after):
+            assert seen.events == [f'the broker reports the stock position {size}', 'protect answered ok=True', *then]
+            assert WAIT <= seen.at('protect answered') <= seen.at('the exit answered') < WAIT + A_POLL_OR_TWO
+            assert _sells(seen) == sells
+            assert seen.closed.is_success() is ok and words in _words(seen.closed)
+            assert seen.working == left
+        assert after.frames == before.frames
+
+
+def _trading(shares, messages, crosses=False):
+    """``shares`` of the new order execute one second into its wait: 30 of a
+    trailing stop for 100, or all 100 of a take-profit limit. Then the
+    position report catches up and what is held is closed."""
+    return dict(new=TRAILING_STOP if shares < 100 else TAKE_PROFIT, close_out=True,
+                meanwhile=[(1.0, 'trades', shares, messages, *([CROSSES_A_CANCEL] if crosses else []))])
+
+
+# As the functions stood, a replacement that drew one of the five never traded: it was called rejected at the
+# notice, the restore cancelled it and put the old stop back - 100 shares of stop over 100 held - and the close
+# that follows cancels that stop and sells all 100.
+REJECTED_BEFORE_IT_COULD_TRADE = ['cancel', 'sent STP SELL 100', 'protect answered ok=False',
+                                  'the broker reports the stock position 100', 'cancel', 'sent MKT SELL 100',
+                                  'the close answered ok=True']
+# As the functions are - and behind 2109 under both: ``(shares, how IB says so) -> (what happens; the status
+# `protect` shows, None when it answers IB REJECTED; what is working when it answers; what is left working in
+# the end; what is held in the end)``.
+TRADED_INSIDE_THE_WAIT = {
+    (30, 'status first'): (
+        ['30 of the new order trade', 'protect answered ok=True', 'the broker reports the stock position 70',
+         'cancel', 'sent MKT SELL 70', 'the close answered ok=True'],
+        'Submitted', [(101, 'TRAIL', 100.0, 'Submitted')], [(102, 'MKT', 70.0, 'Submitted')], [70.0]),
+    (100, 'status first'): (
+        ['100 of the new order trade', 'protect answered ok=True', 'the broker reports the stock position 0',
+         'nothing is held: nothing to close'],
+        'Filled', [], [], []),
+    (30, 'receipt first'): (
+        ['30 of the new order trade', 'cancel', 'sent STP SELL 100', 'protect answered ok=False',
+         'the broker reports the stock position 70', 'cancel', 'sent MKT SELL 70', 'the close answered ok=True'],
+        None, [(102, 'STP', 100.0, 'Submitted')], [(103, 'MKT', 70.0, 'Submitted')], [70.0]),
+    (100, 'receipt first'): (
+        ['100 of the new order trade', 'cancel', 'sent STP SELL 100', 'protect answered ok=False',
+         'the broker reports the stock position 0', 'nothing is held: nothing to close'],
+        None, [(102, 'STP', 100.0, 'Submitted')], [(102, 'STP', 100.0, 'Submitted')], []),
+}
+
+
+def _what_happened(seen):
+    return (seen.events, seen.shown, seen.when_answered, seen.working, seen.held)
+
+
+class TestAReplacementThatTradesInsideTheWait:
+    """A noticed replacement is kept, so it can TRADE before it has a verdict
+    - which it never could while the notice was read as a rejection: the
+    restore cancelled it at the notice. What follows depends on the order in
+    which IB's two messages for an execution arrive.
+
+    (i) The orderStatus first, then the execution receipt (the usual order).
+    The status is a working one: the order is accepted, `protect` answers
+    success (Submitted / Filled), nothing is put back, and a close of what is
+    then held goes out - MKT SELL 70 after 30 traded, nothing after a complete
+    fill. Before the decision the order had been cancelled before it could
+    trade: 100 shares of stop over 100 held, and the close sold 100.
+
+    (ii) The receipt BEFORE any status. ib_async logs "Fill 30@10" under the
+    marker the order still carries, with error code 0, and a marker entry
+    that is no notice is a hard one (``order_acceptance._hard_validation_
+    entry``; the plan's brief for this decision: "Unchanged and not this
+    unit's: an order whose log shows a fill under the marker and no working
+    status still reads REJECTED"). So `protect` answers "IB REJECTED
+    protective ...: ValidationError: Fill 30@10 ... re-placed as [102]", the
+    restore cancels the remainder of an order that TRADED and puts the old
+    stop back at its old size: STP SELL 100 over 70 held - and, when the
+    replacement filled completely, STP SELL 100 working over a FLAT position
+    with nothing to close. Before the decision the five did not come to this
+    by that road: they were rejected at the notice, before the order could
+    trade.
+
+    Both are, frame for frame, what happens behind 2109 before the decision
+    and after it: the decision moves the five into that class. And the tree
+    before the decision had its own way to the same end for the five - a fill
+    that crosses the cancel of the falsely rejected replacement on the wire
+    (the last test) left the old stop, 100 shares of it, over what remained:
+    over a flat position when the fill was complete. So the decision takes
+    the five OUT of one race (a fill crossing the false rejection's cancel)
+    and INTO the notice class's standing one (a receipt ahead of the first
+    working status). The result of either - a restored stop larger than the
+    position - is not new, is not repaired here, and is with the owner.
+
+    Measured in real time, tree against tree (the replacement trades 150 ms
+    after the notice), and held here with the production wait on the virtual
+    clock, the replacement trading one second into its wait.
+
+    The scripted gateway confirms a cancel with the quantity that had traded,
+    as IB reports a cancelled order. (Confirmed with 0 after an execution, the
+    order journal keeps the order's reservation and every later exit is
+    DEFERRED behind it - the script's doing, not the stack's.)"""
+
+    @pytest.mark.parametrize('shares', [30, 100], ids=['30 of it', 'all of it'])
+    @pytest.mark.parametrize('code', [str(code) for code in FIVE])
+    @pytest.mark.asyncio
+    async def test_the_status_first_it_is_kept_and_what_is_held_then_is_closed(self, tmp_path, shares, code):
+        before, after = await _protect_again_under_both(tmp_path, code, **_trading(shares, 'status first'))
+        kind = 'TRAIL' if shares < 100 else 'LMT'
+
+        assert before.events == REJECTED_BEFORE_IT_COULD_TRADE
+        assert f'IB REJECTED protective {kind} SELL 100 AUDIT (order 101): ValidationError: Warning {code}, ' \
+               'reqId 101' in before.protected.error
+        assert before.when_answered == [(102, 'STP', 100.0, 'Submitted')] and before.held == [100.0]
+        assert _sells(before) == [(100.0, 'an exit')]
+
+        assert _what_happened(after) == TRADED_INSIDE_THE_WAIT[(shares, 'status first')]
+        assert after.protected.is_success() and _words(after.protected) == ''
+        assert 1.0 <= after.at('protect answered') < 1.0 + A_POLL_OR_TWO     # at IB's word, not at the wait's end
+        assert 'sent STP SELL 100' not in after.events                       # nothing is put back
+        assert _sells(after) == ([(70.0, 'an exit')] if shares < 100 else [])
+
+    @pytest.mark.parametrize('shares', [30, 100], ids=['30 of it', 'all of it'])
+    @pytest.mark.parametrize('code', [str(code) for code in FIVE])
+    @pytest.mark.asyncio
+    async def test_the_receipt_before_any_status_it_reads_as_rejected_and_the_old_stop_comes_back_too_large(
+            self, tmp_path, shares, code):
+        before, after = await _protect_again_under_both(tmp_path, code, **_trading(shares, 'receipt first'))
+        kind = 'TRAIL' if shares < 100 else 'LMT'
+
+        # Before: rejected at the notice, before the order could trade. The stop put back fits the position.
+        assert before.events == REJECTED_BEFORE_IT_COULD_TRADE
+        assert before.when_answered == [(102, 'STP', 100.0, 'Submitted')] and before.held == [100.0]
+        assert _sells(before) == [(100.0, 'an exit')]
+
+        # Now: kept, it trades, and the receipt under the marker reads as a rejection.
+        assert _what_happened(after) == TRADED_INSIDE_THE_WAIT[(shares, 'receipt first')]
+        assert after.protected.error.endswith(
+            f'IB REJECTED protective {kind} SELL 100 AUDIT (order 101): ValidationError: Fill {shares}@10. '
+            'Previous protective order(s) re-placed as [102].')
+        assert 1.0 <= after.at('protect answered') < 1.0 + A_POLL_OR_TWO
+        # The stop that came back is the old one at its old size, over what the fill left: 100 over 70 ...
+        assert after.when_answered == [(102, 'STP', 100.0, 'Submitted')]
+        if shares < 100:
+            assert after.held == [70.0] and _sells(after) == [(70.0, 'an exit')]   # ... which the close then sells
+        else:                                                    # ... or 100 over nothing, and nothing to close
+            assert after.held == [] and after.frames == []
+            assert after.working == [(102, 'STP', 100.0, 'Submitted')]
+
+    @pytest.mark.parametrize('shares, messages', sorted(TRADED_INSIDE_THE_WAIT))
+    @pytest.mark.parametrize('crosses', [False, True], ids=['as scripted', 'a fill that may cross a cancel'])
+    @pytest.mark.asyncio
+    async def test_as_behind_a_notice_mmr_knew_under_both(self, tmp_path, shares, messages, crosses):
+        # The twin: a replacement that drew 2109 and trades inside its wait, before the decision and after it.
+        # (MMR sends no cancel for it before it trades, so a fill has no cancel to cross.)
+        before, after = await _protect_again_under_both(tmp_path, '2109', **_trading(shares, messages, crosses))
+        assert _what_happened(before) == _what_happened(after) == TRADED_INSIDE_THE_WAIT[(shares, messages)]
+        assert before.frames == after.frames
+        assert _words(before.protected) == _words(after.protected)
+
+    @pytest.mark.parametrize('shares, messages', sorted(TRADED_INSIDE_THE_WAIT))
+    @pytest.mark.parametrize('code', ['404', '481'])
+    @pytest.mark.asyncio
+    async def test_before_the_decision_a_fill_that_crossed_the_cancel_ended_the_same_way(
+            self, tmp_path, shares, messages, code):
+        # The race the five were in before: the notice read as a rejection, the restore cancelled the live
+        # replacement - and the order traded although its cancel was on the way. The old stop was put back at
+        # its old size while the position report still read 100.
+        before, after = await _protect_again_under_both(tmp_path, code, **_trading(shares, messages, crosses=True))
+        assert before.events[:4] == ['cancel', f'{shares} of the new order trade', 'sent STP SELL 100',
+                                     'protect answered ok=False']
+        assert f'ValidationError: Warning {code}, reqId 101' in before.protected.error
+        assert before.when_answered == [(102, 'STP', 100.0, 'Submitted')]
+        if shares < 100:                                         # 100 shares of stop over 70; the close sells 70
+            assert before.held == [70.0] and _sells(before) == [(70.0, 'an exit')]
+            assert before.events[4:] == ['the broker reports the stock position 70', 'cancel', 'sent MKT SELL 70',
+                                         'the close answered ok=True']
+        else:                                                    # a stop for 100 working over a flat position
+            assert before.held == [] and before.frames == []
+            assert before.events[4:] == ['the broker reports the stock position 0',
+                                         'nothing is held: nothing to close']
+            assert before.working == [(102, 'STP', 100.0, 'Submitted')]
+        # Now nothing is cancelled before the order trades: it goes as it goes without a crossing.
+        assert _what_happened(after) == TRADED_INSIDE_THE_WAIT[(shares, messages)]
+
+
+class TestACancelTheBrokerConfirmsAfterTheWait:
+    """`cancel N` of the waiting replacement, again - with the broker's
+    confirmation arriving when the wait is over. A cancel is a request until
+    the broker confirms it; the order is ``PendingCancel`` meanwhile, and that
+    is no verdict.
+
+    Confirmed INSIDE the wait, the ended replacement reads as a rejection and
+    the stop it had displaced is put back (``TestACancelThatArrivesDuringThe
+    Wait``): one stop is working, as before the decision. Confirmed AFTER the
+    wait, `protect` has answered success showing PendingCancel, nothing is put
+    back when the confirmation comes, and NOTHING is working - where before
+    the decision the old stop had been put back at the notice. It is "an order
+    the broker ends after the wait" reached by the operator's own cancel, and
+    it is what happens behind 2109 or no word at all under both rules.
+
+    Measured in real time, tree against tree (acceptance wait 0.4 s, `cancel
+    N` 250 ms after the replacement's frame, the broker confirming 400 ms
+    later): the old STP 100 working ("re-placed as [102]") on the tree before
+    the decision, nothing working on the tree with it; behind 2109 nothing
+    working on either."""
+
+    # the operator cancels one second into the wait; the broker confirms that many seconds later
+    INSIDE, AFTER = 2.5, 3.5
+
+    @pytest.mark.parametrize('code', [str(code) for code in FIVE])
+    @pytest.mark.asyncio
+    async def test_no_stop_is_working_where_the_old_one_was_put_back(self, tmp_path, code):
+        before, after = await _protect_again_under_both(tmp_path, code, meanwhile=[(1.0, 'cancel', self.AFTER)])
+
+        # Before: rejected at the notice and the old stop put back. The cancel, a second later, names an
+        # order that is over.
+        assert _without_cancels(before.events) == ['sent STP SELL 100', 'protect answered ok=False',
+                                                   'the operator cancels the new order']
+        assert 'Previous protective order(s) re-placed as [102]' in before.protected.error
+        assert before.working == [(102, 'STP', 100.0, 'Submitted')]
+
+        # Now: the cancel finds the replacement waiting. The wait ends with the cancel unconfirmed.
+        assert after.events == ['the operator cancels the new order', 'cancel', 'protect answered ok=True',
+                                'the broker confirms the cancel']
+        assert after.at('the operator cancels') == 1.0 and after.at('the broker confirms') == 1.0 + self.AFTER
+        assert WAIT <= after.at('protect answered') < WAIT + A_POLL_OR_TWO
+        assert after.protected.is_success() and after.shown == 'PendingCancel'
+        assert after.when_answered == [(101, 'TRAIL', 100.0, 'PendingCancel')]
+        assert after.working == [] and after.held == [100.0]       # 100 shares, and no order protects them
+
+    @pytest.mark.parametrize('says', ['2109', None], ids=['2109', 'not a word'])
+    @pytest.mark.asyncio
+    async def test_as_behind_a_notice_mmr_knew_or_no_word_at_all_under_both(self, tmp_path, says):
+        before, after = await _protect_again_under_both(tmp_path, says, meanwhile=[(1.0, 'cancel', self.AFTER)])
+        for seen in (before, after):
+            assert seen.events == ['the operator cancels the new order', 'cancel', 'protect answered ok=True',
+                                   'the broker confirms the cancel']
+            assert WAIT <= seen.at('protect answered') < WAIT + A_POLL_OR_TWO
+            assert seen.shown == 'PendingCancel' and seen.working == [] and seen.held == [100.0]
+
+    @pytest.mark.parametrize('says', ['404', '481', '2109', None], ids=['404', '481', '2109', 'not a word'])
+    @pytest.mark.asyncio
+    async def test_confirmed_inside_the_wait_the_old_stop_is_put_back(self, tmp_path, says):
+        # The other side of the line, on the same script: the confirmation half a second before the wait would
+        # have ended. As the functions are, for one of the five and for the notices MMR knew alike.
+        with pytest.MonkeyPatch.context() as patch:
+            seen = await _protect_again(tmp_path, _WaitClock(patch), says, meanwhile=[(1.0, 'cancel', self.INSIDE)])
+        assert seen.events == ['the operator cancels the new order', 'cancel', 'the broker confirms the cancel',
+                               'sent STP SELL 100', 'protect answered ok=False']
+        assert 1.0 + self.INSIDE <= seen.at('protect answered') < 1.0 + self.INSIDE + A_POLL_OR_TWO < WAIT
+        assert 'IB REJECTED protective TRAIL SELL 100 AUDIT (order 101): Cancelled' in seen.protected.error
+        assert 'Previous protective order(s) re-placed as [102]' in seen.protected.error
+        assert seen.working == [(102, 'STP', 100.0, 'Submitted')]
+
+
+# --------------------------------------------------------------------------
 # The executor
 # --------------------------------------------------------------------------
 
 def _stops_come_back_marked(ctx, monkeypatch, code, text):
-    import datetime as dt
-
     from ib_async.objects import TradeLogEntry
     place = ctx.server.client.subscribe_place_order.side_effect
 
