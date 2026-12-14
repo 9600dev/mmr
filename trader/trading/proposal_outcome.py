@@ -28,10 +28,24 @@ UNKNOWN = 'unknown'
 
 _EPS = 1e-9
 
+# The slack below a proposal's creation (``events_for_proposal``): one day.
+_SLACK = dt.timedelta(days=1)
+
 
 def _etype(ev: Any) -> str:
-    t = getattr(ev, 'event_type', '')
-    return str(getattr(t, 'value', t))
+    # ``t = getattr(ev, 'event_type', '')``, then ``str(getattr(t, 'value', t))``,
+    # written as the attribute reads they are: the kernel's side-effect-free
+    # vocabulary (tests/test_kernel_purity.py) has no ``getattr``, and a
+    # default taken on AttributeError is what its third argument means.
+    try:
+        t = ev.event_type
+    except AttributeError:
+        return ''                    # the default '' has no ``value``: str('')
+    try:
+        value = t.value
+    except AttributeError:
+        value = t
+    return str(value)
 
 
 def _side(value: Any) -> str:
@@ -86,7 +100,11 @@ def submission_span(marks: List[Optional[str]], own_suffix: str) -> Tuple[int, i
     The two are one walk: where no row is the submission's own, "not its own"
     is every ORDER_SUBMITTED row.
     """
-    start = next((index for index, mark in enumerate(marks) if _own(mark, own_suffix)), 0)
+    start = 0
+    for index, mark in enumerate(marks):
+        if _own(mark, own_suffix):
+            start = index
+            break
     for end in range(start + 1, len(marks)):
         if marks[end] is not None and not _own(marks[end], own_suffix):
             return start, end
@@ -97,13 +115,24 @@ def _mark(ev: Any) -> Optional[str]:
     """A journal row as ``submission_span`` reads it."""
     if _etype(ev) != 'ORDER_SUBMITTED':
         return None
-    metadata = getattr(ev, 'metadata', None)
+    try:
+        metadata = ev.metadata
+    except AttributeError:
+        metadata = None
     identity = metadata.get('submission_identity') if isinstance(metadata, dict) else None
     return identity if isinstance(identity, str) else ''
 
 
 def _not_older(ev: Any, floor: Optional[dt.datetime]) -> bool:
     return floor is None or ev.timestamp is None or ev.timestamp >= floor
+
+
+def _has_row_id(ev: Any) -> bool:
+    """Does the event carry the journal's row id (``getattr(ev, 'id', None) is not None``)?"""
+    try:
+        return ev.id is not None
+    except AttributeError:
+        return False
 
 
 def _by_order(rows: List[Any], ids: List[Any]) -> Dict[Any, List[Tuple[int, Any]]]:
@@ -117,14 +146,14 @@ def _by_order(rows: List[Any], ids: List[Any]) -> Dict[Any, List[Tuple[int, Any]
         if ev.order_id in wanted:
             groups.setdefault(ev.order_id, []).append((position, ev))
     for group in groups.values():
-        if all(getattr(ev, 'id', None) is not None for _, ev in group):
+        if all(_has_row_id(ev) for _, ev in group):
             group.sort(key=lambda row: (row[1].id, row[0]))
     return groups
 
 
 def _selection_is_the_rule(rows: List[Any], ids: List[Any], created_at: Optional[dt.datetime],
                            intent_id: Optional[str], result: List[Any]) -> bool:
-    floor = (created_at - dt.timedelta(days=1)) if created_at else None
+    floor = (created_at - _SLACK) if created_at else None
     wanted = set(ids)
     # the events themselves, in the order given ...
     remaining = iter(rows)
@@ -155,7 +184,7 @@ def _selection_is_the_rule(rows: List[Any], ids: List[Any], created_at: Optional
 def _selected_events(rows: List[Any], ids: List[Any], created_at: Optional[dt.datetime],
                      intent_id: Optional[str]) -> List[Any]:
     """``events_for_proposal`` over lists, which its contract reads again."""
-    floor = (created_at - dt.timedelta(days=1)) if created_at else None
+    floor = (created_at - _SLACK) if created_at else None
     kept = set()
     for order_id, group in _by_order(rows, ids).items():
         recent = [(position, ev) for position, ev in group if _not_older(ev, floor)]
