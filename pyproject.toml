@@ -943,4 +943,23 @@ pytest_add_cli_args_test_selection = [
     # mutation scope.
     "tests/test_fill_outcome_average_rule.py",
     "tests/test_proposal_event_selection.py",
+    # D54 (decision 60, 2026-12-14): what the executor says of a stop that is
+    # still working when no stop can be planned for the price - nothing while
+    # it covers the whole holding, one ERROR naming covered and held when it
+    # covers another quantity. The table of (what the holding's working stops
+    # cover) x (why there is no plan) with the exact line, said once, and every
+    # order at the broker as it was; and the rule asked of a bare executor: the
+    # two guards, the coverage sum, the tolerance, the six facts of the key.
+    # This file is what constrains AutoExecutor._warn_stop_cannot_be_resized
+    # and its call in _ensure_protective. Of mutmut's 107 mutants of that code
+    # (the helper's 98; #74 and #81-88 of _ensure_protective) it kills 101; the
+    # other six are equivalent: the default of position.get('cost_evaluable')
+    # under `not` (helper 3 and 5: None reads as False), the default of
+    # row.get('filled') before `or 0` (45 and 47: None or 0 is 0), and the tag
+    # string of the deduplication key (76 and 77: the only 7-tuple _warn_once
+    # is ever handed).
+    # NOT tests/test_executor_stop_coverage_report_exits.py, for the reason
+    # the BUG-54 exits file above is left out: it drives each exit with the
+    # report and with the report switched off and compares the two runs.
+    "tests/test_executor_stop_coverage_report.py",
 ]
