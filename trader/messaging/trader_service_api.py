@@ -171,6 +171,18 @@ class TraderServiceApi(RPCHandler):
             # an early refusal; it is no longer what withholds the authority.
             allow_open = False
             if quantity is None:
+                if equity_amount is None:
+                    # Neither a quantity nor an amount: the request has no
+                    # size, and is refused for that - at once, in the words
+                    # the executioner's order builder has always used and the
+                    # same request gets where proposals are not required. It
+                    # used to wait for a market-data quote first and was then
+                    # answered "FX rate unavailable" on an account whose rate
+                    # was there to be read (BUG-417). Nothing has been asked
+                    # of anybody: no quote, no position, no order lock, no
+                    # journal claim. (The SDK refuses such an order before it
+                    # gets here; this is for a caller that goes round it.)
+                    return SuccessFail.never_sent(error='equity_amount or quantity need to be specified')
                 try:
                     tick = await self.trader.client.get_snapshot(contract)
                     rate = self.trader.convert_notional(1.0, contract.currency)
