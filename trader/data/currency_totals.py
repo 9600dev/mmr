@@ -184,7 +184,8 @@ def fill_currency(recorded: FrozenSet[str], catalogue: Optional[str]) -> str:
     """
     codes = {currency_code(value) for value in recorded} - {UNKNOWN}
     if len(codes) == 1:
-        return next(iter(codes))
+        (only,) = codes
+        return only
     if codes:
         return UNKNOWN
     return currency_code(catalogue)
@@ -239,9 +240,10 @@ def _buckets(closed_trades: Sequence[ClosedTrade], open_lots: Sequence[OpenLot],
         b = bucket(trade['strategy'], trade['conid'])
         b['closed_trades'] += 1
         closed_at = trade['closed_at']
-        closed_today = bool(closed_at is not None
-                            and getattr(closed_at, 'date', None)
-                            and closed_at.date() == today)
+        # An instant is told by its type (a `dt.datetime`, which a pandas
+        # Timestamp is too); anything else - None, a bare date, text - closed
+        # on no day that can be read, as it always did.
+        closed_today = bool(isinstance(closed_at, dt.datetime) and closed_at.date() == today)
         if trade['pnl'] is None:
             b['realized_total'] = None
             b['wins'] = None
