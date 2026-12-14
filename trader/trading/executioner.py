@@ -725,8 +725,19 @@ class TradeExecutioner():
                 f'{str(ex).removeprefix("UNKNOWN: ")}; retry once the broker order book is readable') from ex
         if not working and not unobserved:
             return
+        # Shares held ONLY because the record of their automatic release could
+        # not be written (see _held_for_want_of_a_record). 0 everywhere else,
+        # and then nothing below differs from what it was.
+        unrecorded = self._held_for_want_of_a_record()
+        # Never more than the evaluation itself counted (claims that share one
+        # physical order are counted once there).
+        held_back = min(sum(item['quantity'] for item in unrecorded), unobserved)
         held = self.trader._signed_position(int(contract.conId or 0))
         if held is None or not math.isfinite(held):
+            if unrecorded and not working and unobserved - held_back <= 0:
+                # With those shares released this order went out without the
+                # position being read. It cannot be shown to fit beside them.
+                raise RuntimeError(self._waits_whole(order, unrecorded, 'the position cannot be read'))
             raise RuntimeError('UNKNOWN: cannot coordinate reductions without broker inventory')
         def capacity(trades):
             # Blocking OCA alternatives reserve their maximum, not their sum.
@@ -759,6 +770,19 @@ class TradeExecutioner():
         own = [t for t in working if self._owner_class(t.order.orderRef) == owner]
         foreign = [t for t in working if self._owner_class(t.order.orderRef) != owner]
         untouchable = capacity(foreign) + unobserved
+        if unrecorded:
+            # Owner's answer of 2026-12-15 ("wait whole, cancel nothing"): an
+            # exit that meets shares held for want of their release record
+            # goes out only as it would with them released - the same
+            # displacement of its owner's own reductions, its full size - and
+            # only when that leaves those shares untouched. Otherwise it waits
+            # at full size: it is not cut down, and nothing is cancelled for
+            # it. Decided here, before any cancel.
+            requested = num(order.totalQuantity)
+            displaces_anyway = reserved - held_back + requested > abs(held)
+            if not displaces_anyway or abs(held) - untouchable < requested:
+                raise RuntimeError(self._waits_whole(
+                    order, unrecorded, f'{abs(held):g} held, {reserved - held_back:g} reserved by other orders'))
         if abs(held) - untouchable <= 0:
             waiting = self._own_unacknowledged(own, unobserved) if not foreign and unobserved else []
             if waiting:
@@ -952,6 +976,44 @@ class TradeExecutioner():
         displaced = self.__dict__.get('_displaced', [])
         self._displaced = []
         return displaced
+
+    def _held_for_want_of_a_record(self) -> list:
+        """The claims of the last unobserved-capacity evaluation that reserve
+        ONLY because the record of their automatic release could not be
+        written (``release_unrecorded`` in the trader's detail: a send the
+        broker never reported, past its grace, whose audit row the order
+        journal did not take). [] when there are none, and for a trader that
+        keeps no such detail (a stand-in): the coordination is then what it
+        always was."""
+        try:
+            detail = getattr(self.trader, '_unobserved_reservation_detail', None)
+            if not isinstance(detail, list):
+                return []
+            marked = [item for item in detail if isinstance(item, dict)
+                      and isinstance(item.get('release_unrecorded'), str) and item['release_unrecorded']
+                      and isinstance(item.get('quantity'), float)
+                      and math.isfinite(item['quantity']) and item['quantity'] > 0]
+            return marked
+        except Exception:
+            return []
+
+    @staticmethod
+    def _waits_whole(order: Order, unrecorded: list, why: str) -> str:
+        """The DEFERRED reason of an exit that meets shares held for want of
+        their release record: the claims, why each has no record, that the
+        order was neither cut down nor made room for, and the two ways out."""
+        named = ', '.join(
+            f'{item["intent_id"]}/{item["client_id"]}/{item["order_id"]} ({item["quantity"]:g}; '
+            f'{item["release_unrecorded"]})' for item in unrecorded)
+        total = sum(item['quantity'] for item in unrecorded)
+        return (
+            f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: {total:g} are reserved by '
+            f'earlier send(s) the broker never reported [{named}]. Only their absence would release them, that '
+            'release needs its audit record, and the order journal did not take it (the reason after each '
+            f'quantity). This order does not fit beside them ({why}), so it waits at its full size: it was not '
+            'cut down and no working order was cancelled for it. It goes out when the journal can record the '
+            'release - repeat the request - or release them now with `mmr reservations settle <intent_id> '
+            '<client_id> <order_id> --reason "..." --attest`')
 
     def _own_unacknowledged(self, own: list, unobserved: float) -> list:
         """The unconfirmed sends behind the last unobserved-capacity
