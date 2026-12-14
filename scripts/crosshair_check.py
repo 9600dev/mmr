@@ -209,6 +209,10 @@ TARGETS = [
     "trader.trading.gate_decision.concentration_check",
     "trader.trading.gate_decision.order_rate_check",
     "trader.trading.gate_decision.turnover_check",
+    # D86 (decision 27 (4)): the account-wide ceiling on opening orders per
+    # hour - refuses exactly when the ceiling is on and reached or its count
+    # was not read; records nothing while it is off.
+    "trader.trading.gate_decision.account_order_rate_check",
     # WP-14. What this run covers is narrow, and worth knowing: the parameters
     # are unannotated and the body tests `action not in {'BUY', 'SELL'}`, a
     # set, which CrossHair cannot solve a symbolic string through. Measured by

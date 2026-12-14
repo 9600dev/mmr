@@ -137,11 +137,20 @@ _EFFECT = {
 }
 
 
+# The account's ceiling on opening orders per hour (decision 27 (4)) bounds what the account has
+# ALREADY submitted and is off at 0: no value of it refuses the first order of an empty hour, which
+# is what the rows of the table are made of. It is shown to take effect through the RPC, with an
+# order submitted first, in tests/test_account_order_ceiling.py
+# (test_a_ceiling_set_through_the_rpc_is_the_ceiling_the_next_order_meets).
+_SHOWN_WITH_A_HISTORY = {'max_opening_orders_per_hour'}
+
+
 def test_the_table_covers_every_limit_the_gate_enforces_per_order():
     """Walked: a limit added to RiskLimits must be shown to take effect through the RPC."""
     per_order = {field.name for field in dataclasses.fields(RiskLimits)
                  if not field.name.startswith('max_daily_open_notional')}
-    assert set(_EFFECT) == per_order
+    assert _SHOWN_WITH_A_HISTORY <= per_order
+    assert set(_EFFECT) == per_order - _SHOWN_WITH_A_HISTORY
 
 
 @pytest.mark.asyncio

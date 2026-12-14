@@ -36,6 +36,7 @@ from trader.trading.gate_decision import (GateInputs, GateLimits, RiskGateResult
                                           daily_loss_holds, gate_decision, is_forex, open_orders_check,
                                           open_orders_hold, order_rate_check, order_rate_holds,
                                           record_refuses, turnover_caps, turnover_check, turnover_holds)
+from trader.trading.gate_decision import account_order_rate_check
 from trader.trading.risk_gate import RiskLimits
 
 NAN = float('nan')
@@ -250,7 +251,15 @@ def test_the_inputs_have_no_defaults_and_cannot_be_changed_in_place():
         _inputs().daily_pnl = 5.0
     with pytest.raises(dataclasses.FrozenInstanceError):
         CLEAN['turnover'].spent = 5.0
-    assert [field.name for field in dataclasses.fields(GateInputs)] == list(CLEAN)
+    # The eleven fields above have no default. The twelfth and last, added with the account's
+    # order ceiling (decision 27 (4)), defaults to None = NOT READ: it approves nothing, and is
+    # asked for only while that ceiling is on (tests/test_account_order_ceiling.py).
+    assert [field.name for field in dataclasses.fields(GateInputs)] == list(CLEAN) + [
+        'recent_account_order_count']
+    assert [field.name for field in dataclasses.fields(GateInputs)
+            if field.default is not dataclasses.MISSING
+            or field.default_factory is not dataclasses.MISSING] == ['recent_account_order_count']
+    assert _inputs().recent_account_order_count is None
 
 
 # --------------------------------------------------------------------------
@@ -353,9 +362,12 @@ def test_the_decision_is_these_five_checks_in_this_order():
     assert [(name, check.__name__) for name, check in gate_decision_module._CHECKS] == [
         ('max_open_orders', 'open_orders_check'), ('daily_loss', 'daily_loss_check'),
         ('concentration', 'concentration_check'), ('order_rate', 'order_rate_check'),
+        # the sixth, since decision 27 (4): it records nothing while its limit is 0, the default
+        ('account_order_rate', 'account_order_rate_check'),
         ('daily_turnover', 'turnover_check')]
     assert [check for _, check in gate_decision_module._CHECKS] == [
-        open_orders_check, daily_loss_check, concentration_check, order_rate_check, turnover_check]
+        open_orders_check, daily_loss_check, concentration_check, order_rate_check,
+        account_order_rate_check, turnover_check]
     assert [fact.__name__ for fact in FACTS] == [
         'open_orders_hold', 'daily_loss_holds', 'concentration_holds', 'order_rate_holds', 'turnover_holds']
 
@@ -641,16 +653,22 @@ def test_risk_limits_is_the_same_record_it_was():
         ('max_position_size_pct', float, 0.10), ('max_daily_loss', float, 1000.0),
         ('max_open_orders', int, 15), ('max_signals_per_hour', int, 20),
         ('max_leverage', float, 1.0), ('min_margin_cushion', float, 0.10),
-        ('max_daily_open_notional', float, 0.0), ('max_daily_open_notional_per_strategy', float, 0.0)]
+        ('max_daily_open_notional', float, 0.0), ('max_daily_open_notional_per_strategy', float, 0.0),
+        # appended by decision 27 (4): the account's ceiling on opening orders per hour, 0 = off
+        ('max_opening_orders_per_hour', int, 0)]
     assert repr(RiskLimits(max_open_orders=3)) == (
         'RiskLimits(max_position_size_pct=0.1, max_daily_loss=1000.0, max_open_orders=3, '
         'max_signals_per_hour=20, max_leverage=1.0, min_margin_cushion=0.1, '
-        'max_daily_open_notional=0.0, max_daily_open_notional_per_strategy=0.0)')
+        'max_daily_open_notional=0.0, max_daily_open_notional_per_strategy=0.0, '
+        'max_opening_orders_per_hour=0)')
     assert RiskLimits() == RiskLimits() and RiskLimits() != RiskLimits(max_open_orders=3)
     assert RiskLimits(0.2, 500.0, 3, 4, 2.0, 0.05, 1e4, 1e3) == RiskLimits(
         max_position_size_pct=0.2, max_daily_loss=500.0, max_open_orders=3, max_signals_per_hour=4,
         max_leverage=2.0, min_margin_cushion=0.05, max_daily_open_notional=1e4,
         max_daily_open_notional_per_strategy=1e3)
+    # the new field is LAST, so every positional construction that existed means what it meant
+    assert RiskLimits(0.2, 500.0, 3, 4, 2.0, 0.05, 1e4, 1e3).max_opening_orders_per_hour == 0
+    assert RiskLimits(0.2, 500.0, 3, 4, 2.0, 0.05, 1e4, 1e3, 9).max_opening_orders_per_hour == 9
     assert dataclasses.asdict(RiskLimits())['max_open_orders'] == 15
     limits = RiskLimits()
     limits.max_open_orders = 4                        # set_risk_limits assigns in place
