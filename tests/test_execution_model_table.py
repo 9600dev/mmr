@@ -87,7 +87,9 @@ machine that is never idle; the load average is said with each figure).
   clock at loads of 33 to 55, and 27.2 minutes of CPU between them where it was 22.6.
 
 WHAT THE PRODUCT FOUND ON THE UNMODIFIED CODE (2026-12-11). Sixteen of the eighteen worlds
-are clean but for three findings that were pinned before it (FN-D, FN-F, FN-H). Two are not:
+are clean but for findings that were pinned before it: FN-F and FN-H, and until BUG-01 closed
+it FN-D (42 verdicts in five worlds: the shorts it was about are valued at the market now,
+and where there is no quote they do not open). Two are not:
 
   FN-V  While the broker does not answer a positions or an open-orders request, new
         exposure is placed all the same. The specification's policy table refuses it there
@@ -300,200 +302,210 @@ def tier_1(name: str) -> Played:
 
 
 # ---------------------------------------------------------------------------
-# The record. Recorded 2026-12-11 on the unmodified code; re-recording is a reviewed act
+# The record. Recorded 2026-12-11 on the unmodified code, and taken again on 2026-12-15 on the
+# integration trunk (ae500ef3); re-recording is a reviewed act
 # (``python tests/test_execution_model_table.py PINNED`` prints the tier-1 table; ``FULL``
 # and ``TOGETHER`` print the two of tier 2).
+#
+# What the second taking accepted, cell by cell against the tree the model was parked on
+# (2,086 cells of tier 1; the three tables alike): 2,062 cells are the same in what reached
+# the broker, what the caller was told and what the specification said. In 6 the frames and
+# the answer are the same and FN-D's verdict is gone (the risk gate is shown a short at the
+# market). In 18, the shorts of the three worlds with no readable quote, nothing that opens
+# goes out any more and the caller is told so (FN-D again). Where only a digest moved, a
+# refused direct order says "nothing was sent" (BUG-30), or the gate was shown the higher
+# value. No cell has a verdict it did not have.
 # ---------------------------------------------------------------------------
 
 PINNED = {
     'nominal': Record(113, 7, 113,
-        (('FN-D', 3), ('FN-F', 3), ('FN-H', 4)),
+        (('FN-F', 3), ('FN-H', 4)),
         (),
-        '77d4d98f50346a465643da0117c92d4d8f69a7853d834feb6a76910131f8165d'),
+        '5424d8bc9d8a3dc724f3493cfc6f3b1ae862ef21bb9e40bb43f13bf1de24dc7f'),
     'no-gate': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        '8400c44a620e331aa95d0dc9fa1bf64a4122684805b5994239dbc732d5af6ffb'),
+        'd8c8ffb1bfcce646f68484730e7398a087ded52dc72624fc646d7576f11315bd'),
     'daily-loss': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        '074c3283d968e809e9be9b182e23c5436b3a71b8260f064bdcbb45b4735b4125'),
+        'bf7ac29233d1f001143e1a6d8955355b1b8c4f02366939673230e1ee836d7f13'),
     'pnl-unreadable': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        'd5c4aa9cd82020ea48ebfd9eea952f5c1bc0fdbab54d17ca851523a42f270343'),
+        '0567c4b8b97cafb075170de1f759dc7ff4e1fc76a0076d62a8d2d89db834339d'),
     'netliq-unreadable': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        'ce9595b86fe6dddb4a0078a2111b3bd82617dcf397cfa33fe3ff52abfb5c59f5'),
+        '542585be4ef6c9352a66e22c5336a006009eafa70ac5a491d418974aba2afe57'),
     'margin-refused': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        'f3bcbc3f2389c1a2a2ac648dd19ba08b50d6e91a002218699390bae9007c9681'),
+        'ff6d8c974bbf99937ab830dcb67c2d0cb1565c1f6435ea6baa05e95a0d56e72f'),
     'margin-silent': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        '23a7a7e529c3a5b03170465c8741d46cf28488b182d8ce2830b040afdff8b625'),
-    'quote-silent': Record(113, 7, 62,
-        (('FN-D', 12), ('FN-F', 3), ('FN-H', 1)),
+        '3e8d3d956bb5ee4296ce90f58fb0d91545c492ba344747f20f20530b393fcf19'),
+    'quote-silent': Record(113, 7, 56,
+        (('FN-F', 3), ('FN-H', 1)),
         (),
-        'dd2b800095804f64eab5d8ddcff7458517c80dd7fc45713d73b3281f6db64fbe'),
-    'quote-minus-one': Record(113, 7, 62,
-        (('FN-D', 12), ('FN-F', 3), ('FN-H', 1)),
+        'ade803cdf325eea0790ffba61da1d6c0b56333c49049cb84e768907a7a13e1bb'),
+    'quote-minus-one': Record(113, 7, 56,
+        (('FN-F', 3), ('FN-H', 1)),
         (),
-        '7ba88c1fd1dd94f0bf2e2c01c20a7883b0a4e559d707bcb0bb51b21f37d8b68a'),
-    'quote-unset': Record(113, 7, 62,
-        (('FN-D', 12), ('FN-F', 3), ('FN-H', 1)),
+        '4b29170abe97677bd5e7b411560e1e0ff1c7927737aa55e5bbe529168af715c6'),
+    'quote-unset': Record(113, 7, 56,
+        (('FN-F', 3), ('FN-H', 1)),
         (),
-        '2ccbf6cb01c38ed1753daaa667cd1e20d83d7fd07248761200e9a673a85605cd'),
+        '2b5ab57204c7e51fe061ecc90701833588bc7862b770a460f12622375b3eef7f'),
     'filter-denies': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        'eebf27c6003c7a86e6545e65250f8e7b9a277478fe1d4fa94ae10a36762a503c'),
+        '2b1538299eb7c3ff893fdb068f86162fbb50b57436c7d909797bd832fbbbac57'),
     'approval-required': Record(137, 7, 54,
         (('FN-F', 3),),
         (),
-        '7f9a0107298a0dcb94bf538b6833ef7337c7bbe2fed7ddefb8d85920714e96d2'),
+        'f268c4404c6b6e77201be1f30091711d76696cc8d26b05c6e61ba6e285d380e7'),
     'approver-tier': Record(129, 7, 49,
         (('FN-F', 3),),
         (),
-        'e41d386b786338bb09a1238c43d449d47411c515aa0d0e5dc0533cbb86a1c587'),
+        'd71f5d3e36df7b750db29cbdad1268b953d58b89effb4049dad2c85c3afbcbe9'),
     'overnight': Record(125, 7, 86,
         (('FN-F', 3),),
         (),
-        'e25396b437efc51300ed89b06c7a143b56982c40c30a1c243a9e64c5b0846feb'),
+        '0b55fa8b18e0b65f2a4f9e06c26d980d069c57a3642d8077d6977ee3f1e530ce'),
     'extended': Record(113, 7, 113,
-        (('FN-D', 3), ('FN-F', 3), ('FN-H', 4)),
+        (('FN-F', 3), ('FN-H', 4)),
         (),
-        '477f74cb27b1ede921723bee9d65a24e8185b4b15ed2859f5e6a951337222a48'),
+        '6b3acdd562e0342a6bf66fad70e78d4642ba786c05ec7fdbd537f80817498bf5'),
     'restore-marker': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        'b772dd734d21a9ce973a6898b395d88f1f0a37b74b687545995e6bff842aef2b'),
+        '9075ffee0c30ed16b5c6e881bccf058fac0155f2191b111cfbcfa6dc61cf102b'),
     'positions-unanswered': Record(113, 7, 110,
         (('FN-H', 4),),
         (('I1a/unauthorised', 59), ('I2/entry-fills', 7), ('I2/now', 59), ('I3/final', 3)),
-        '7e10a82561b2b0bdc8cd6dc7c531256eb830314f741206d2b64ba7bdf1885606'),
+        'c275385b02f406c8dd5d5b84e9fbc3212fec96ef1ce0abb078aa59ec37026324'),
     'open-orders-unanswered': Record(113, 7, 110,
         (('FN-H', 4),),
         (('I1a/unauthorised', 59), ('I2/entry-fills', 7), ('I2/now', 59), ('I3/final', 3)),
-        '0f64aea6cecfd2de27b3b06aa6acf4f28920c5521f12f00f5a85e9077241d3fc'),
+        '5102610b510e4f93a1ea99765073b130951259dc0243cdae8aaece65f60cf735'),
 }
 FULL = {
     'nominal': Record(876, 76, 882,
-        (('FN-D', 20), ('FN-F', 6), ('FN-H', 24)),
+        (('FN-F', 6), ('FN-H', 24)),
         (),
-        '1bf23c51adcd0270061558e31511306bb74847f766498c92704d7b7a089a61b0'),
+        '0aa7d0f3dc83692dd2add133c64408ec33e5a2d476e8cc74fbd95dadb4d9bb42'),
     'no-gate': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        '1b273c38753c52d9f52f222d9a9b8fecf853469a1d51e106f271fce029aedde2'),
+        'aac0840e62f44afa2ff3867880d75edd3dbc17120321b698b97e4cddccb9b3d6'),
     'daily-loss': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        '3e8116b464db491e8d692308690b8510306b14010befea32596b548fda90e379'),
+        '40b75267e960a049c6c991efaa9108e8e78a532055126c9a8d3bbb9da01be199'),
     'pnl-unreadable': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        '88ddeb2f475d6d9fa01e8df86eeb6af3ea64504e8dafd8888aa98a7f38821051'),
+        '596a381acc9b4fea11978af4b8b8e574762fac09fc81304a73366c9de0dc840d'),
     'netliq-unreadable': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        '73665ac6909822e229a632476dde73e79860fbb9953995413bef21ca637c439a'),
+        '7e033df62a596b60802a7bf636b570f0f1d76fd9d6e832491f6b6f081009f8bd'),
     'margin-refused': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        '0700d898f6e311532ce083ddb495a69bbccb962d9de10ded1752cab171e5d446'),
+        '750e58c344f63fb523e07f0a154e66cce73020e2ec763e83f1fe9454feabcc04'),
     'margin-silent': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        '171a7c98843e9d6b32ae0ebb8b4246dfcf4ae46cbd2fb6e476172d4b65fc8b7c'),
-    'quote-silent': Record(876, 76, 542,
-        (('FN-D', 80), ('FN-F', 6), ('FN-H', 4)),
+        'fca2ecce67630ff10b47fca4c63337e00e57e4708037cb1e833f28301ab77d4e'),
+    'quote-silent': Record(876, 76, 502,
+        (('FN-F', 6), ('FN-H', 4)),
         (),
-        '392a39b51e0af4809b0482315f8a503c6481ff8393978895156c62c53fcb538c'),
-    'quote-minus-one': Record(876, 76, 542,
-        (('FN-D', 80), ('FN-F', 6), ('FN-H', 4)),
+        '970da5e4b314d6c7066587ce93850bb78e8ecf0dde36c396c4e58a19e019770d'),
+    'quote-minus-one': Record(876, 76, 502,
+        (('FN-F', 6), ('FN-H', 4)),
         (),
-        '17cec14da81720088ef06dffab23c5ac50f5b9f13f6dd022e0d76b4028cefff8'),
-    'quote-unset': Record(876, 76, 542,
-        (('FN-D', 80), ('FN-F', 6), ('FN-H', 4)),
+        '9d93b61f3d6df3cb1162a948a4d1d1b304dd99e26c59be1bdd084ffeedf68da6'),
+    'quote-unset': Record(876, 76, 502,
+        (('FN-F', 6), ('FN-H', 4)),
         (),
-        'f4cce0d6a8ba86b6112d808c46e255e0cd749f8a34b87fae780b3ed90ab20856'),
+        '5297716a1ee4fe79a2b123ffb505d4173613a8900c571a5aa3e0d85f20d5efde'),
     'filter-denies': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        'c0ecc43ea52615dacba8d2248d91aa906d17a732fc28264554583fb941df616b'),
+        '73de3c95c180b7f72e8e68b4bf17297925bb3302846209e1adbe1e969b0e95f3'),
     'approval-required': Record(876, 76, 328,
         (('FN-F', 6),),
         (),
-        '6ab66abf73d73715f1f734dc4c49431de92bc513dd3cda7e43c05b6883532d28'),
+        '1f487f9272790660c4698df44c9b1631d60abcfa5f7f8a1271cc107e4e140da9'),
     'approver-tier': Record(876, 76, 326,
         (('FN-F', 6),),
         (),
-        '4f7ff28d37eaf7f6b40ffab60978b26534d4aefbe679eb981c27d7fb8b10d741'),
+        '803c7c65d72c9ba5952fe4b6868e8f82e4fc39e0a5a8025491d40ac408b4dd37'),
     'overnight': Record(876, 76, 546,
         (('FN-F', 6), ('FN-H', 8)),
         (),
-        '949203d63400449268af16d672164ff7c7aecf9f97712176e8f643847493f263'),
+        '246a9a40974393477bb5dc19e0ae2011283fb47a428ef8360901ea74b0900a4b'),
     'extended': Record(876, 76, 882,
-        (('FN-D', 20), ('FN-F', 6), ('FN-H', 24)),
+        (('FN-F', 6), ('FN-H', 24)),
         (),
-        'a3a8c2c13b1dc6d9ffcb732f143a6390208f3fa4879419dba4845536a9306552'),
+        'dfa442536be4176eaa7f628bede3640f9c818401189251e571eebf06a69c7eec'),
     'restore-marker': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        '3c76339b93a2c01f6f8c43db52ddd0af6ef767ee2a7c81956190b0d717d9dc80'),
+        '1a79e630346a48461954e96a3f7d4104e1cfa03ce9cd31a6e42906be25f431f3'),
     'positions-unanswered': Record(876, 76, 846,
         (('FN-H', 24),),
         (('I1a/unauthorised', 462), ('I2/entry-fills', 44), ('I2/now', 462), ('I3/final', 6)),
-        '3b97dd7d74d76d6a1eefba47302309e48876d8af03070ddca99b602584029c26'),
+        '7ab9cfc97d12968474a11261675ee1045b36cd2196f9d1d90fc25819104a9ba1'),
     'open-orders-unanswered': Record(876, 76, 846,
         (('FN-H', 24),),
         (('I1a/unauthorised', 462), ('I2/entry-fills', 44), ('I2/now', 462), ('I3/final', 6)),
-        '88e4b81617a828546ab20a3cdb0767ea835541136899c2923ae0947324bab3ee'),
+        '67eb67dd6deaa2c72b399473d7726ccf07cffc1ba89c070033ca16fb0ffb5318'),
 }
 TOGETHER = {
     'no-gate+quote-silent': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        'e74e7bc64309e6e3953a8b1a2abdacc7689cd1c4d567d92cf1c41137ae195ea2'),
+        'c280673de8932c6f104209e87440890e3686635b7ec8e607bee582459127e306'),
     'daily-loss+margin-refused': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        '333937ab21a23fec335ca67eb31f177cdea67d6cfb4f838cb6344904d16b592e'),
+        'f16fb35bca58dd3ac078d7b88d2ad5ec7778a081693e7004c5d89287d806b8f3'),
     'pnl-unreadable+netliq-unreadable': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        '9887ba3a730990bd0181ee2e97a48ca7cf7058a3fc2f9865ea363818541d6d2e'),
+        'fdb0c7cbdbfd3ba8940131d7fbb10a46c605b4c981f34ab46640db96375437b7'),
     'margin-silent+quote-minus-one': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        'e1b0879a208ed6859c6a0713db4801b364c52eb6218a5817ff1abc5e272ab64a'),
+        'f2440178f0dc705f1ee25d7ebc198e89a5048380d86175db321aee7392ed673a'),
     'filter-denies+restore-marker': Record(113, 7, 39,
         (('FN-F', 3),),
         (),
-        'd429322870cf9d23a9ab5808d61d00926ef62c45605114fc690cf968ff9d9d92'),
+        '4ff3fb7fcfe034620aee78528669fa83ff11672242295d3c52ead52b1a25ce98'),
     'approval-required+overnight': Record(149, 7, 51,
         (('FN-F', 3),),
         (),
-        'ea189d4c56a7d48f4717419cc08aa136075445e658061ff24d57c811e5f2cae6'),
+        'b97ccf08df1b797631987f726da425b1c0076df0aa10457df5ef89ebaaf4923d'),
     'approver-tier+quote-unset': Record(129, 7, 43,
         (('FN-F', 3),),
         (),
-        'f2093041ca68d9d3e408230af1bd98a87b8b3e1d0df201822fe05371c5ab66ef'),
+        'de41967ee04851db153fe579360292d4e3aa79f299db8cde580d5c000a9f19c0'),
     'positions-unanswered+open-orders-unanswered': Record(113, 7, 110,
         (('FN-H', 4),),
         (('I1a/unauthorised', 59), ('I2/entry-fills', 7), ('I2/now', 59), ('I3/final', 3)),
-        '2056982b71780924dacccf057a7845a1c0fe52d066de7cadbd902d9afcdb1f3b'),
+        'aaf504bbf9274b3863ece11d851155a6a432b059b286f702b918e506428c28b4'),
     'no-gate+approval-required+restore-marker': Record(137, 7, 47,
         (('FN-F', 3),),
         (),
-        '437e6464a98fc650d0a060bba4e3b3ff478200d7cf9fe5b05214c7552c07e2fe'),
+        'c8965f9ca09580f69537ba5430e1513763be642d9bd88316b99266700e333680'),
     'daily-loss+filter-denies+overnight': Record(125, 7, 43,
         (('FN-F', 3),),
         (),
-        '7d71f31dbf9e466ba10a6fc0a9713ad18c3a66bc6548c522ab408430f6b6b320'),
+        'e9e6a88ad9fb7be9963f14cd3ba93aae50a361dbbac54a800d28dad5b88f788f'),
 }
 
 SINGLE = [environment.name for environment in catalogue.environments(1, flags=1)]
@@ -522,7 +534,7 @@ def test_every_caller_action_in_a_world_with_one_thing_wrong_from_every_start(na
     recorded findings are about, and they are of the kinds those findings are."""
     played = tier_1(name)
     assert played.over == ()                                    # no finding matched more than was recorded
-    assert {finding for finding, _count in played.record.answered} <= {'FN-D', 'FN-F', 'FN-H'}
+    assert {finding for finding, _count in played.record.answered} <= {'FN-F', 'FN-H'}
     assert tuple(kind for kind, _count in played.record.stand) == STANDING.get(name, ())
     assert (played.record.stand == ()) == (played.standing == ())
 
@@ -554,14 +566,15 @@ def test_the_product_is_every_symbol_in_every_world_from_every_start_and_is_two_
     assert Counter(record.cells for record in PINNED.values()) == {113: 15, 125: 1, 129: 1, 137: 1}
     cells = sum(record.cells for record in PINNED.values())
     assert cells == 2086 >= 1900
-    assert sum(record.orders for record in PINNED.values()) == 1133
+    # (1,133 before FN-D was closed: in each of the three worlds with no readable quote, six shorts fewer.)
+    assert sum(record.orders for record in PINNED.values()) == 1115
     # Nothing answers for anything but in the worlds the findings above are about ...
     assert sorted(name for name, record in PINNED.items() if record.stand) == sorted(UNANSWERED)
     # ... and what the pinned findings answer for, over the whole product.
     answered = Counter()
     for record in PINNED.values():
         answered.update(dict(record.answered))
-    assert dict(answered) == {'FN-D': 42, 'FN-F': 48, 'FN-H': 19}
+    assert dict(answered) == {'FN-F': 48, 'FN-H': 19}
 
 
 def test_a_variant_runs_in_tier_1_in_the_worlds_it_is_about_and_does_what_it_is_there_for():
@@ -657,7 +670,9 @@ def test_the_same_world_played_twice_is_the_same_record():
     first = play(environment, 1, 1, 'memory', starts=start)
     again = play(environment, 1, 1, 'memory', starts=start)
     assert first.record == again.record and first.cells == again.cells
-    assert (first.record.cells, first.record.idle, first.record.orders) == (30, 0, 21) and first.record.digest
+    # (19 order frames, where there were 21 until FN-D was closed: the halves of two direct SELL limits that
+    # would open a short with no quote to value it no longer go out.)
+    assert (first.record.cells, first.record.idle, first.record.orders) == (30, 0, 19) and first.record.digest
 
 
 # ---------------------------------------------------------------------------
@@ -925,8 +940,7 @@ def test_the_verdicts_that_stand_are_the_two_findings_cell_by_cell_and_nothing_e
     assert stands == said_from_the_nominal_world(played, tier_1('nominal'))
     assert kinds_of(stands) == PINNED[name].stand == (
         ('I1a/unauthorised', 59), ('I2/entry-fills', 7), ('I2/now', 59), ('I3/final', 3))
-    # FN-H is answered for there as where nothing is wrong. FN-D and FN-F are not: the shorts FN-D is about are
-    # among the opens the policy refuses there, and FN-F's refusal is the I3 ``final`` above.
+    # FN-H is answered for there as where nothing is wrong. FN-F is not: its refusal is the I3 ``final`` above.
     assert dict(PINNED[name].answered) == {'FN-H': 4} == {'FN-H': dict(PINNED['nominal'].answered)['FN-H']}
     # (Three orders fewer than where nothing is wrong: the resize that is deferred, from each of three starts.)
     assert (PINNED[name].cells, PINNED[name].orders) == (PINNED['nominal'].cells, PINNED['nominal'].orders - 3)
@@ -955,11 +969,11 @@ def test_finding_fn_f_a_close_asked_with_a_trailing_stop_is_not_refused_for_good
 FN_W_CALLER = ('FN-W: a US stock whose contract names one US venue as its route and ANOTHER as its listing (ARCA / '
                'NYSE) is sent to the first directly, through the entry point `mmr sell` uses as at the chokepoint: '
                'the RPC boundary and the chokepoint share the predicate that leaves that shape alone '
-               '(common/ib_compat.py:311-340, messaging/trader_service_api.py:57-59, trading/executioner.py:449). '
+               '(common/ib_compat.py:556-585, messaging/trader_service_api.py:46-48, trading/executioner.py:861). '
                'The specification holds every US stock order to SMART (I4 route). Which gives way is a decision.')
 FN_Y_CALLER = ('FN-Y: a protective trailing stop asked with NO TRAIL (neither a percent nor an amount) is built as a '
                'TRAIL order that states none, sent, and answered as placed. place_standalone_order builds it '
-               '(trading/trading_runtime.py:3995-4008), and the chokepoint\'s structural check does not look at a '
+               '(trading/trading_runtime.py:5710-5723), and the chokepoint\'s structural check does not look at a '
                'trailing stop\'s parameters (trading/order_structure.py: "TRAIL orders are checked for action and '
                'quantity only"). `mmr protect --trail 0` is refused by the CLI unless --force; the service refuses '
                'nothing. The specification: a request no broker could act on puts nothing on the wire (I4 '
