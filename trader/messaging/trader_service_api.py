@@ -689,7 +689,17 @@ class TraderServiceApi(RPCHandler):
                         # A proposal's prices and sizing describe the moment it
                         # was written; past proposal_ttl_hours it may not OPEN.
                         from trader.data.proposal_expiry import describe_ttl, is_expired
-                        ttl = getattr(self.trader, 'proposal_ttl', None)
+                        # Read by plain attribute access, inside this block:
+                        # an age limit that cannot be read authorises nothing.
+                        # With a fallback of None here, a trader object with
+                        # no such attribute read as "proposals never expire",
+                        # and an approved proposal of any age opened (BUG-350;
+                        # the constructor always sets it, so no running trader
+                        # is such an object). Now it lands in the arm below:
+                        # the authority to open is withheld and a reduction is
+                        # still forwarded. An explicit "off" - 0 hours, held
+                        # as None - keeps its meaning.
+                        ttl = self.trader.proposal_ttl
                         if not authorization.proposal_authorizes(
                                 compared.agreement, sized,
                                 expired=is_expired(proposal.created_at, dt.datetime.now(), ttl)):

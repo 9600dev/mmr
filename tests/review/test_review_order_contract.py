@@ -72,6 +72,13 @@ def _trader(held=0, gate_enabled=True, portfolio_value=100_000):
     contract = _stock()
     trader.ib_account = 'DU_REVIEW_FAKE'
     trader.require_proposal_approval = False
+    # The age limit of an approved proposal, stated: this Trader is built without the
+    # constructor, which is what always sets one. None is the constructor's value for
+    # "expiry off" (0 hours) - what every test on this harness ran under while the request
+    # handler read a missing limit as that. It reads the attribute plainly now (BUG-350):
+    # a trader with no limit at all authorises no opening. A test that wants an age judged
+    # sets its own.
+    trader.proposal_ttl = None
     trader.approver_required_above_usd = 0
     trader.get_positions = lambda: (
         [Position(trader.ib_account, contract, held, 10)] if held else [])
