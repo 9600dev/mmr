@@ -479,6 +479,10 @@ TARGETS = [
     # client id AND a successful open-order read; no session Trade or working
     # order - and "with no journal-only row, the rule as it stood".
     "trader.trading.reservation_release.operator_settlement_refusal",
+    # Fix unit C22 (BUG-426): the figure the position cap is asked about for
+    # the opening part of a position-crossing order - the one counted, and
+    # never less than the part itself. Three floats, no text.
+    "trader.trading.gate_valuation.opening_part_exposure",
 ]
 
 
