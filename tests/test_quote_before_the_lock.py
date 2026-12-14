@@ -16,6 +16,14 @@ that answers after a stated wait):
 2. An order with an opening part at the look taken before the lock, and an
    order sized from an amount, has its quote requested before the lock and
    handed on: one request, the lock held for none of it.
+2a. NOT an order through zero on the approve path. There the reducing part
+   has always gone to the broker the moment the order had the lock, before
+   anything was read for the opening part; a read before the lock would hold
+   it back for as long as market data takes. It is placed at 0 s, as before,
+   and the opening part reads its quote under the lock after it, as before.
+   (On the direct path the quote was always read before the reducing part
+   was placed; there it is read before the lock.) Nor an order that carries
+   no authority to open: no part of it is opened, so nothing is read for it.
 3. An opening part that exists only under the lock (the position moved while
    the order queued) reads its quote THERE, after its reducing part has been
    placed - a whole order as much as the remainder of a crossing one.
@@ -23,8 +31,8 @@ that answers after a stated wait):
    ``PRELOCK_QUOTE_MAX_AGE_S`` (60 s) since the read. Older, it values
    nothing: the opening part is refused, it is NOT read again under the lock,
    and a reducing part is unaffected.
-4a. The read is made by the outermost call only: an order through zero makes
-   one request in all.
+4a. The read is made by the outermost call only: a direct order through zero
+   makes one request in all.
 5. A read that fails is remembered as "no quote", never raised where it was
    made; a quote read for one instrument is never another instrument's.
 
@@ -142,18 +150,65 @@ def test_a_close_that_may_only_reduce_requests_no_quote_even_when_it_is_larger_t
     run_on_virtual_clock(main)
 
 
+@pytest.mark.parametrize('kind', MARKET_DATA)
+def test_an_approved_close_that_may_not_open_requests_no_quote_even_when_it_is_larger_than_the_position(kind):
+    """The emergency close, an executor's and a strategy's close: ``allow_open=False``. 130
+    asked for against 100 held: the 100 go out at once, the 30 are not sent, nothing is asked -
+    whatever market data is doing."""
+    async def main(loop):
+        trader = book_trader(BOOK, quotes=_quotes(kind, LONG))
+        try:
+            await named('close', _approve(trader, LONG, 'SELL', 130, allow_open=False))
+            assert trader.quotes.asked == [], f'a close that may not open asked market data: {trader.quotes.asked}'
+            assert trader.sent == [('SELL', 100.0, LONG.conId, 0.0)]
+            assert trader.lock.held_for('close') == 0.0 and loop.time() == 0.0
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('kind', MARKET_DATA)
+def test_an_order_that_may_not_open_is_never_given_a_read_before_the_lock_whatever_the_look_says(kind):
+    """``allow_open=False`` and the look before the lock finds NO position: by the split the
+    whole order would open. Nothing is read for it all the same - it may not open, so it is
+    not valued. Two things hang on that:
+
+    * an order that is refused for want of authority is refused at once, not after the read;
+    * a close of a holding the server lists only while the order waits for the lock is placed
+      at its turn (5.0 s), not when a read made for "an opening" is over (6.1 s and more).
+    """
+    async def main(loop):
+        book = dict(BOOK)
+        book[LONG] = 0                              # not listed yet when the close is asked for
+        trader = book_trader(book, quotes=_quotes(kind, LONG, UNHELD))
+        try:
+            refused = await named('open', _approve(trader, UNHELD, 'BUY', 40, allow_open=False))
+            assert not refused.is_success() and loop.time() == 0.0
+            ahead = named('ahead', _another_order_holds_the_lock(
+                trader, 5.0, then=lambda: trader.book_positions.__setitem__(LONG, 100)))
+            await asyncio.sleep(0.1)
+            await asyncio.gather(ahead, named('close', _approve(trader, LONG, 'SELL', 100, allow_open=False)))
+            assert trader.quotes.asked == [], f'an order that may not open asked market data: {trader.quotes.asked}'
+            assert trader.sent == [('SELL', 100.0, LONG.conId, 5.0)]
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
 # --------------------------------------------------------------------------- 2 / 4a. read before the lock, once
 
-@_PATHS
-def test_an_order_through_zero_makes_one_request_before_the_lock_and_holds_the_lock_for_none_of_it(place):
-    """SELL 130 against 100 long, on a quote that takes 6.1 s: ONE request, made when the
-    order is asked for. Both halves go out when it is over - the reduction first - and the
-    lock is held for 0 s. Neither half asks again (the approve path places each half through
-    the wrapper that made the read)."""
+def test_a_direct_order_through_zero_makes_one_request_before_the_lock_and_holds_the_lock_for_none_of_it():
+    """`mmr sell --quantity 130` against 100 long, on a quote that takes 6.1 s: ONE request,
+    made when the order is asked for. Both halves go out when it is over - the reduction
+    first - and the lock is held for 0 s. Neither half asks again. (Before the unit this
+    path read the same quote under the lock, before the reduction was placed: the reduction
+    goes out when it did, 6.1 s after the order was asked for.)"""
     async def main(loop):
         trader = book_trader(BOOK, quotes=_quotes('book_and_no_last', LONG))
         try:
-            await named('order', place(trader, LONG, 'SELL', 130))
+            await named('order', _direct(trader, LONG, 'SELL', 130))
             assert trader.quotes.asked == [(LONG.conId, 0.0)], trader.quotes.asked
             assert trader.sent == [('SELL', 100.0, LONG.conId, SLOW_S), ('SELL', 30.0, LONG.conId, SLOW_S)]
             assert trader.lock.held_for('order') == 0.0
@@ -163,17 +218,89 @@ def test_an_order_through_zero_makes_one_request_before_the_lock_and_holds_the_l
     run_on_virtual_clock(main)
 
 
-@_PATHS
-def test_an_exit_queued_behind_an_order_through_zero_does_not_wait_for_its_quote(place):
+#: (market data, how long one request takes, is the opening part valued from what comes?)
+#: the approve path values a market order at the side it trades against, else the last trade,
+#: else the previous close
+WAITS = [
+    pytest.param('last_and_no_book', Quotes.LAST_AND_NO_BOOK_S, True, id='a last trade and no book: 4.1 s'),
+    pytest.param('book_and_no_last', Quotes.BOOK_AND_NO_LAST_S, True, id='a book and no last trade: 6.1 s'),
+    pytest.param('silent', Quotes.SILENT_S, False, id='silent: 15 s'),
+    pytest.param('late_first_tick', Quotes.LATE_FIRST_TICK_S, True, id='a late first tick: 17 s'),
+]
+
+#: (contract, action, quantity, specification, approver tier on, reducing part, opening part)
+APPROVED_THROUGH_ZERO = [
+    pytest.param(LONG, 'SELL', 130, {'order_type': 'MARKET'}, False, 100.0, 30.0,
+                 id='SELL 130 at the market against +100'),
+    pytest.param(SHORT, 'BUY', 60, {'order_type': 'MARKET'}, False, 40.0, 20.0,
+                 id='BUY 60 at the market against -40'),
+    # a SELL that opens a short is valued off the live price, whatever limit it carries
+    pytest.param(LONG, 'SELL', 130, {'order_type': 'LIMIT', 'limit_price': 9.5}, False, 100.0, 30.0,
+                 id='SELL 130 at a limit against +100'),
+    # a BUY limit that opens asks for a quote only because the approver tier values it
+    pytest.param(SHORT, 'BUY', 60, {'order_type': 'LIMIT', 'limit_price': 12.6}, True, 40.0, 20.0,
+                 id='BUY 60 at a limit against -40, approver tier on'),
+]
+
+
+@pytest.mark.parametrize('kind, wait, valued', WAITS)
+@pytest.mark.parametrize('contract, action, quantity, spec, tier, reduces, opens', APPROVED_THROUGH_ZERO)
+def test_the_reducing_part_of_an_approved_order_through_zero_is_placed_at_once_and_waits_for_no_quote(
+        contract, action, quantity, spec, tier, reduces, opens, kind, wait, valued):
+    """On the approve path the reducing part of an order through zero goes to the broker the
+    moment the order has the lock: at 0 s, whatever market data is doing. The quote its
+    opening part is valued from is asked for AFTER it - under the lock, where it always was
+    read - and the opening part follows when that is over, or is refused when nothing comes.
+
+    Measured before this was stated, with the read made before the lock for the whole
+    order: the reducing part went out at 4.1 / 6.1 / 15.0 / 17.0 s instead of 0 s."""
+    async def main(loop):
+        trader = book_trader(BOOK, quotes=_quotes(kind, contract))
+        if tier:
+            trader.approver_required_above_usd = 1_000_000.0     # on, and far above this order: no key is needed
+        try:
+            await named('order', trader.place_expressive_order(contract, action, quantity, dict(spec)))
+            assert trader.sent[0] == (action, reduces, contract.conId, 0.0), (
+                f'the reducing part waited for a quote: {trader.sent}')
+            asked = trader.quotes.asked
+            assert asked and asked[0] == (contract.conId, 0.0), asked
+            # every read was made under the lock, after the reduction was placed
+            assert trader.lock.held_for('order') == pytest.approx(wait * len(asked)) == pytest.approx(loop.time())
+            assert trader.sent[1:] == ([(action, opens, contract.conId, loop.time())] if valued else [])
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+def test_an_exit_queued_behind_a_direct_order_through_zero_does_not_wait_for_its_quote():
     async def main(loop):
         trader = book_trader(BOOK, quotes=_quotes('silent', LONG))
         try:
-            crossing = named('order', place(trader, LONG, 'SELL', 130))
+            crossing = named('order', _direct(trader, LONG, 'SELL', 130))
             await asyncio.sleep(0.2)
             cover = named('exit', _direct(trader, SHORT, 'BUY', 40))
             await asyncio.gather(crossing, cover)
             assert ('BUY', 40.0, SHORT.conId, 0.2) in trader.sent
             assert trader.lock.waited_for('exit') == 0.0
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+def test_an_exit_queued_behind_an_approved_order_through_zero_waits_for_its_remainders_quote_as_before():
+    """The other side of placing that reduction at once: the opening part's quote is read
+    under the lock, so an exit queued behind THAT ONE order waits for it - as it did before
+    the unit, no longer and no shorter (15 s on a silent stream)."""
+    async def main(loop):
+        trader = book_trader(BOOK, quotes=_quotes('silent', LONG))
+        try:
+            crossing = named('order', _approve(trader, LONG, 'SELL', 130))
+            await asyncio.sleep(0.2)
+            cover = named('exit', _direct(trader, SHORT, 'BUY', 40))
+            await asyncio.gather(crossing, cover)
+            assert trader.sent == [('SELL', 100.0, LONG.conId, 0.0), ('BUY', 40.0, SHORT.conId, Quotes.SILENT_S)]
         finally:
             close_trader(trader)
 
@@ -309,14 +436,24 @@ def test_an_opening_whose_quote_aged_in_the_queue_is_refused_and_its_quote_is_no
     assert seen['reply'].is_success() is placed
 
 
-@_PATHS
-def test_the_reducing_part_of_an_order_through_zero_is_placed_however_old_the_quote(monkeypatch, place):
+def test_the_reducing_part_of_a_direct_order_through_zero_is_placed_however_old_the_quote(monkeypatch):
     """SELL 130 against 100 long, queued 61 s: the 100 that reduce are placed; the 30 that
     open are refused for want of a usable quote; nothing is asked again."""
-    seen = _queued_for(monkeypatch, 61.0, lambda trader: place(trader, LONG, 'SELL', 130))
+    seen = _queued_for(monkeypatch, 61.0, lambda trader: _direct(trader, LONG, 'SELL', 130))
     assert seen['asked'] == [(LONG.conId, 0.1)]
     assert seen['sent'] == [('SELL', 100.0, LONG.conId)]
     assert seen['when'] == [61.1]
+
+
+def test_an_approved_order_through_zero_that_queued_reads_its_openings_quote_at_its_turn_as_before(monkeypatch):
+    """The same order on the approve path: nothing was read for it before the lock, so no
+    quote aged in the queue. At its turn the 100 that reduce are placed, the quote is read
+    there, and the 30 that open are valued from it and placed - what happened before the
+    unit."""
+    seen = _queued_for(monkeypatch, 61.0, lambda trader: _approve(trader, LONG, 'SELL', 130))
+    assert seen['asked'] == [(LONG.conId, 61.1)]
+    assert seen['sent'] == [('SELL', 100.0, LONG.conId), ('SELL', 30.0, LONG.conId)]
+    assert seen['when'] == [61.1, 61.1]
 
 
 @pytest.mark.parametrize('contract, action, amount, sent', [
