@@ -225,6 +225,21 @@ def cancel_not_tracked_reason(order_id: int) -> str:
             f'broker reports')
 
 
+def cancel_not_connected_reason(order_id: int) -> str:
+    """The text of the ``ConnectionError`` for a cancel that could not be
+    written because trader_service has no IB socket (BUG-431, the words)."""
+    return f'order {order_id} was NOT cancelled: trader_service is not connected to IB; nothing was sent'
+
+
+def _client_reports_not_connected(ib: object) -> bool:
+    """Does the ib_async client say, in so many words, that it is not
+    connected? Whatever cannot be read is no proof: False."""
+    try:
+        return getattr(ib, 'client').isConnected() is False
+    except Exception:
+        return False
+
+
 # What an operator does about an unconfirmed earlier send. Named in the
 # DEFERRED reason so the log line that describes the stuck state also names
 # the way out of it (the tooling is `mmr reservations`, wired to the
@@ -1114,7 +1129,19 @@ class TradeExecutioner():
         order = self.trader.book.get_order(order_id)
         if order and not cancel_not_made_reason(order_id, order, self.trader.trading_runtime_ib_client_id):
             logging.info('cancelling order {}'.format(order))
-            trade = self.trader.client.ib.cancelOrder(order)
+            try:
+                trade = self.trader.client.ib.cancelOrder(order)
+            except ConnectionError as ex:
+                # Words only (BUG-431): ib_async's own "Not connected" names
+                # neither the order nor whether anything was written. The same
+                # kind of error is raised, so every caller that catches it
+                # behaves as before. Said only where it is proved - the plain
+                # type ib_async raises BEFORE it queues the frame, with the
+                # client reporting not connected; anything else leaves as it
+                # was raised.
+                if type(ex) is ConnectionError and _client_reports_not_connected(self.trader.client.ib):
+                    raise ConnectionError(cancel_not_connected_reason(order_id)) from ex
+                raise
             return trade
         else:
             logging.error('either order does not exist, or originating client_id is different: {} {}'

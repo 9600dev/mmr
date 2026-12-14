@@ -211,3 +211,69 @@ def test_to_market_repeats_the_reason_of_the_cancel_it_could_not_make():
 
     assert not result.is_success()
     assert 'cancel not confirmed (the cancel for order 11 was written' in result.error, result.error
+
+
+# ---------------------------------------------------------------------------
+# BUG-431 (the words): a cancel asked while trader_service has no IB socket
+# ---------------------------------------------------------------------------
+
+def test_a_cancel_with_no_ib_socket_writes_nothing_and_its_error_names_the_order():
+    """The real ib_async client, never connected. It raises ``ConnectionError``
+    before it queues a frame; that is still what leaves the handler - the
+    same type, so whoever catches it does what it did - and it now says which
+    order was not cancelled and that nothing was sent (it said "Not
+    connected")."""
+    desk = Desk(connected=False)
+    trade = desk.rest(11)
+
+    with pytest.raises(ConnectionError) as raised:
+        desk.api.cancel_order(11)
+
+    assert type(raised.value) is ConnectionError
+    assert str(raised.value) == ('order 11 was NOT cancelled: trader_service is not connected to IB; '
+                                 'nothing was sent')
+    assert desk.written == [], 'a frame was queued on a socket that is not connected'
+    assert trade.orderStatus.status == 'Submitted', 'the order was marked as being cancelled'
+    assert str(raised.value.__cause__) == 'Not connected'       # ib_async's own error is kept beside it
+
+
+@pytest.mark.parametrize('raised_by_the_send', [
+    ConnectionResetError('Connection reset by peer'),           # a subclass: raised by a write, not before it
+    BrokenPipeError('Broken pipe'),
+    RuntimeError('event loop is closed'),
+], ids=lambda error: type(error).__name__)
+def test_any_other_failure_of_the_send_leaves_as_it_was_raised(raised_by_the_send):
+    """Only the refusal ib_async makes BEFORE it queues the frame proves that
+    nothing was sent. Anything else says nothing about the wire and is not
+    reworded."""
+    desk = Desk()
+    desk.rest(11)
+
+    def send(order_id, *a, **k):
+        raise raised_by_the_send
+
+    desk.ib.client.cancelOrder = send
+
+    with pytest.raises(type(raised_by_the_send)) as raised:
+        desk.api.cancel_order(11)
+
+    assert raised.value is raised_by_the_send
+
+
+def test_a_connection_error_while_the_client_says_it_is_connected_is_not_reworded():
+    """The same plain type, raised while the client reports a connection: no
+    proof that nothing left, so no sentence that says so."""
+    desk = Desk()
+    desk.rest(11)
+    error = ConnectionError('Not connected')
+
+    def send(order_id, *a, **k):
+        raise error
+
+    desk.ib.client.cancelOrder = send
+    desk.ib.client.isConnected = lambda: True
+
+    with pytest.raises(ConnectionError) as raised:
+        desk.api.cancel_order(11)
+
+    assert raised.value is error
