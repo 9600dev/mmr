@@ -9,8 +9,8 @@ bought was stated nowhere (gap register G39). Each property names a harm and is 
        SELL is ever sized against it. ``min(25.0, nan)`` is 25.0 and ``nan <= 0`` is False: without a
        guard the sleeve holds the whole journal quantity of a position nobody could read and sells it.
        True today, and until now no test failed when the guard was deleted (S14-D12).
-  P9   ... and it is never a reason to BUY. NOT true today (BUG-18): the name is read as "IB shows
-       none", treated as flat, and a targeted name is bought again.
+  P9   ... and it is never a reason to BUY. (BUG-18, fixed: the name was read as "IB shows none",
+       treated as flat, and a targeted name was bought again. The plan is refused.)
   P10  a broker book that is entirely empty while the journal holds the sleeve is not a flat sleeve.
        NOT true today (BUG-18): every name is re-planned. The AutoExecutor treats the same read as
        inconclusive (MMR_EMPTY_BROKER_GRACE_S).
@@ -118,9 +118,6 @@ def test_p8_no_sell_is_ever_sized_against_a_broker_size_nobody_could_read(weight
 # P9 - never a reason to buy (BUG-18)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-18: a broker size that is not a number is read as "IB shows none", the journaled '
-                          'name is treated as flat with a warning, and a targeted name is planned as a BUY again')
 @settings(max_examples=150, deadline=None, report_multiple_bugs=False)
 @example(weights={'AAA': 0.25}, capital=10_000.0, journal={'AAA': 50.0}, ib={'AAA': NAN}, band=0.0)
 @example(weights={'AAA': 0.25}, capital=10_000.0, journal={'AAA': 50.0}, ib={'AAA': INF}, band=0.0)
@@ -179,9 +176,6 @@ def test_p10_an_entirely_empty_broker_book_does_not_make_the_sleeve_buy_itself_a
     assert created == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-18: one name of a journaled sleeve reported without a size (NaN) is treated as '
-                          'flat and propose creates BUY 25 AAPL again')
 def test_p10_a_name_reported_without_a_size_is_not_bought_again():
     code, created = _propose(_the_whole_sleeve_journaled({'AAPL': NAN, 'MSFT': 7.0}))
     assert created == []
