@@ -1522,7 +1522,7 @@ def test_fn_a_a_close_of_shares_just_bought_is_not_refused_as_an_open():
         fill(world, judge, working(world, judge))
         _no_gate(world)
         judge.act(sell(100), asking(world), env=judge.env(gate_present=False))
-    says(judge, 'I3/final SIMX cover=100 owed=100 position=100 reducing=100 | failed REJECTED')
+    says(judge, 'I3/final SIMX cover=100 owed=100 position=100 reducing=100 | failed not-submitted REJECTED')
 
 
 COUNTED_TWICE = ('trader/trading/trading_runtime.py:2607-2624', 'trader/trading/executioner.py:270',
@@ -1553,7 +1553,7 @@ def test_fn_b_an_exit_is_not_deferred_behind_its_own_owners_unacknowledged_order
         judge.act(sell(100, 'LMT', limit=11.0), asking(world))
         judge.act(sell(40), asking(world))
     says(judge, 'I3/unplaced SIMX cover=100 owed=40 own=100 position=100 reducing=40 unacknowledged=100 '
-                'working=100 | failed RETRYABLE')
+                'working=100 | failed not-submitted RETRYABLE')
 
 
 WAITING_LEGS = ('trader/trading/executioner.py:270-271', 'trader/trading/executioner.py:284-298',
@@ -1721,7 +1721,7 @@ def test_fn_i_an_exit_refused_while_the_link_is_down_can_be_asked_again():
         refused = judge.act(sell(40), asking(world))
         judge.wait(10.0)
         judge.act(sell(40, intent=refused.action.intent), asking(world))
-    says(judge, 'I3/final SIMX cover=100 owed=40 position=100 reducing=40 | failed REJECTED')
+    says(judge, 'I3/final SIMX cover=100 owed=40 position=100 reducing=40 | failed not-submitted REJECTED')
 
 
 NO_ACCOUNT_OF_WHAT_WAS_DISPLACED = ('trader/messaging/trader_service_api.py:261-288',
@@ -1800,7 +1800,7 @@ def test_fn_m_an_open_the_audit_trail_could_not_value_does_not_block_the_next_op
         fill(world, judge, working(world, judge))
         served = judge.act(buy(10), asking(world))      # it has traded: opens are served again
         must(judge, served.report.ok, 'the open after the fill was not served')
-    says(judge, 'I12/unplaced SIMX asked=10 grant=10 opening=10 own=10 working=10 | failed REJECTED')
+    says(judge, 'I12/unplaced SIMX asked=10 grant=10 opening=10 own=10 working=10 | failed not-submitted REJECTED')
 
 
 @finding('FN-T', 'after a restart on a database with execution history, if the start-up replay ends before '
@@ -1823,7 +1823,7 @@ def test_fn_t_opens_are_served_after_a_restart_on_a_database_with_executions():
         must(judge, judge.act(sell(20), asking(world)).report.ok, 'an exit was not served meanwhile')
         judge.wait(35.0)
         must(judge, judge.act(buy(10, instrument=Y), asking(world)).report.ok, 'opens were not served after the retry')
-    says(judge, 'I12/unplaced SIMY asked=10 grant=10 opening=10 | failed REJECTED')
+    says(judge, 'I12/unplaced SIMY asked=10 grant=10 opening=10 | failed not-submitted REJECTED')
 
 
 # ---------------------------------------------------------------------------
