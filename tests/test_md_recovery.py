@@ -132,15 +132,18 @@ class TestRecoveredAnnouncementCountsLiveTickers:
     def test_clear_branch_counts_tickers_not_the_cache(self, caplog):
         """The first live RECOVERED line said '0 subscriptions live again'
         while 12 streamed — it counted the same empty cache the resubscribe
-        bug read. One loop tick, state arranged as post-recovery."""
+        bug read. One loop tick, state arranged as post-recovery: the streams
+        the line speaks of are the IB library's tickers (BUG-297: and of
+        those, the ones that have ticked since the loss are counted and the
+        others named)."""
         import logging as _logging
         from types import SimpleNamespace
         rx = _rx()
         rx._md_retry_interval = 0.01
         rx._md_lost_at = time.time() - 10
-        rx._md_last_tick_at = time.time()          # ticks flowed after the loss
-        rx.ib.tickers = lambda: [SimpleNamespace(contract=Contract(conId=i))
-                                 for i in (1, 2, 3)]
+        streams = [SimpleNamespace(contract=Contract(conId=i)) for i in (1, 2, 3)]
+        rx._note_market_data(streams[:2])          # ticks flowed after the loss, on two of the three
+        rx.ib.tickers = lambda: streams
         rx._shutdown = False
 
         async def one_tick():
@@ -153,8 +156,65 @@ class TestRecoveredAnnouncementCountsLiveTickers:
             asyncio.new_event_loop().run_until_complete(one_tick())
         recovered = [r.message for r in caplog.records if 'RECOVERED' in r.message]
         assert recovered, 'the clear branch never announced'
-        assert '3 subscriptions' in recovered[0]
+        assert recovered[0].endswith('2 of 3 streams have ticked since the loss; not yet: ? (conId 3)')
         assert rx._md_lost_at is None
+
+    def _announced(self, rx, caplog):
+        import logging as _logging
+        rx._md_retry_interval = 0.01
+        rx._shutdown = False
+
+        async def one_tick():
+            task = asyncio.ensure_future(rx._market_data_retry_loop())
+            await asyncio.sleep(0.05)
+            rx._shutdown = True
+            task.cancel()
+
+        with caplog.at_level(_logging.WARNING):
+            asyncio.new_event_loop().run_until_complete(one_tick())
+        return [r.getMessage() for r in caplog.records if 'RECOVERED' in r.getMessage()]
+
+    def test_the_streams_that_have_not_ticked_are_named_up_to_a_limit(self, caplog):
+        """BUG-297: a capped list. Thirteen streams, one of which has ticked:
+        ten are named and the other two are counted."""
+        rx = _rx()
+        rx._md_lost_at = time.time() - 10
+        streams = [SimpleNamespace(contract=Contract(conId=i, symbol=f'S{i}')) for i in range(1, 14)]
+        rx._note_market_data(streams[:1])
+        rx.ib.tickers = lambda: streams
+        said, = self._announced(rx, caplog)
+        assert said == (
+            'market data RECOVERED after competing-session loss (10197) - 1 of 13 streams have ticked since the '
+            'loss; not yet: ' + ', '.join(f'S{i} (conId {i})' for i in range(2, 12)) + ' and 2 more')
+        assert rx._md_lost_at is None
+
+    def test_a_stream_that_cannot_be_identified_is_named_as_not_ticking_and_the_outage_is_still_closed(self, caplog):
+        """The line is a report made on the way out of an outage: whatever
+        the streams look like, the outage is closed and the loop lives."""
+        rx = _rx()
+        rx._md_lost_at = time.time() - 10
+        streams = [SimpleNamespace(contract=Contract(symbol='UNQ')),            # no conId: not hashable
+                   SimpleNamespace(contract=None),
+                   SimpleNamespace(contract=Contract(conId=7, symbol='SEVEN'))]
+        rx._note_market_data(streams)
+        rx.ib.tickers = lambda: streams
+        said, = self._announced(rx, caplog)
+        assert said.endswith('1 of 3 streams have ticked since the loss; not yet: UNQ (conId 0), ? (conId ?)')
+        assert rx._md_lost_at is None and rx._md_retry_action() == 'idle'
+
+    def test_when_the_tickers_cannot_be_read_the_streams_are_the_cached_contracts(self, caplog):
+        rx = _rx()
+        rx._md_lost_at = time.time() - 10
+        rx._note_market_data([SimpleNamespace(contract=Contract(conId=3, symbol='CCC'))])
+
+        def unreadable():
+            raise RuntimeError('ticker registry moved')
+
+        rx.ib.tickers = unreadable
+        rx.contracts_cache[Contract(conId=3, symbol='CCC')] = object()
+        rx.contracts_cache[Contract(conId=4, symbol='DDD')] = object()
+        said, = self._announced(rx, caplog)
+        assert said.endswith('1 of 2 streams have ticked since the loss; not yet: DDD (conId 4)')
 
 
 class TestOnlyStreamsAreResubscribed:

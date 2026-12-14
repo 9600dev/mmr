@@ -355,6 +355,10 @@ class IBAIORx():
         # message, which error_subject deliberately does not carry.
         self.farm_ok_listeners: List[Callable[[int, str], None]] = []
         self._md_last_tick_at: float = 0.0
+        # When each instrument last ticked, by hash(contract) - kept ONLY
+        # while a loss is on record (see _note_market_data), read once by the
+        # RECOVERED line and dropped with the loss. It decides nothing.
+        self._md_ticked_at: Dict[int, float] = {}
         self._md_retry_task: Optional[asyncio.Task] = None
         self._md_retry_interval: float = 60.0
         # Registered on the initial IB() here and preserved across the IB()
@@ -372,8 +376,70 @@ class IBAIORx():
 
     def _note_market_data(self, tickers) -> None:
         """Liveness timestamp for the 10197 retry loop. Runs on every pending-
-        tickers batch — keep it to one attribute write."""
-        self._md_last_tick_at = time.time()
+        tickers batch — with no loss on record keep it to one attribute write.
+
+        While a loss IS on record it also notes which instruments the batch
+        is for, so that the RECOVERED line can say which streams have ticked
+        since the loss (it used to count every registered stream as live
+        without having looked). That record is a report's input only: when
+        the outage ends is still decided by the one timestamp above."""
+        now = self._md_last_tick_at = time.time()
+        if self._md_lost_at is None:
+            return
+        try:
+            for ticker in tickers:
+                try:
+                    self._md_ticked_at[hash(ticker.contract)] = now
+                except Exception:
+                    continue        # not identifiable (no conId): it cannot be matched to a stream either
+        except Exception:
+            pass                    # never let the note fail the tick path
+
+    #: how many streams that have not ticked the RECOVERED line names
+    MD_RECOVERED_NAMES_AT_MOST = 10
+
+    def _md_streams_ticked_since_loss(self) -> str:
+        """``'K of N streams have ticked since the loss'``, and when K < N the
+        ones that have not, by symbol and conId (the first
+        ``MD_RECOVERED_NAMES_AT_MOST``; two listings can share a symbol).
+
+        The streams are the ones the line has always counted: the IB
+        library's live tickers, or the cached contracts when those cannot be
+        read. "Since the loss" is later than the loss mark, which every 10197
+        moves: a tick between two 10197s of one burst is not one. Never
+        raises - it is said on the way out of an outage, and the loop that
+        says it must go on."""
+        try:
+            contracts = [getattr(ticker, 'contract', None) for ticker in self.ib.tickers()]
+        except Exception:
+            contracts = list(self.contracts_cache)
+        lost_at = self._md_lost_at
+        seen: Set[int] = set()
+        total = ticked = 0
+        silent: List[str] = []
+        for contract in contracts:
+            try:
+                key: Optional[int] = hash(contract) if contract is not None else None
+            except Exception:
+                key = None          # an unqualified contract: never noted as ticking, see _note_market_data
+            if key is not None:
+                if key in seen:
+                    continue        # one instrument, one stream
+                seen.add(key)
+            total += 1
+            at = self._md_ticked_at.get(key) if key is not None else None
+            if at is not None and lost_at is not None and at > lost_at:
+                ticked += 1
+            else:
+                silent.append('%s (conId %s)' % (getattr(contract, 'symbol', '') or '?',
+                                                 getattr(contract, 'conId', '?')))
+        said = '%d of %d streams have ticked since the loss' % (ticked, total)
+        if silent:
+            named = silent[:self.MD_RECOVERED_NAMES_AT_MOST]
+            said += '; not yet: ' + ', '.join(named)
+            if len(silent) > len(named):
+                said += ' and %d more' % (len(silent) - len(named))
+        return said
 
     def _md_retry_action(self) -> str:
         """'idle' (no loss recorded) | 'clear' (ticks flowed after the loss —
@@ -472,14 +538,15 @@ class IBAIORx():
             await asyncio.sleep(self._md_retry_interval)
             action = self._md_retry_action()
             if action == 'clear':
-                try:
-                    live = len(self.ib.tickers())
-                except Exception:
-                    live = len(self.contracts_cache)
+                # "RECOVERED" is what ended the outage (a tick of anything
+                # after the loss), not a statement about every stream: the
+                # line says how many have ticked since and names the rest.
+                # The words 'market data RECOVERED' are what monitors match.
                 logging.warning(
-                    'market data RECOVERED after competing-session loss (10197) — '
-                    '%d subscriptions live again', live)
+                    'market data RECOVERED after competing-session loss (10197) - %s',
+                    self._md_streams_ticked_since_loss())
                 self._md_lost_at = None
+                self._md_ticked_at.clear()
             elif action == 'resubscribe':
                 n = self._resubscribe_market_data()
                 logging.warning(

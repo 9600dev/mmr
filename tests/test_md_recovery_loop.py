@@ -60,6 +60,13 @@ def _stream_requests(session):
     return [detail['conId'] for detail in session.asked('mktData') if not detail['snapshot']]
 
 
+RECOVERED = 'market data RECOVERED after competing-session loss (10197) - '
+
+
+def _recovered(caplog):
+    return [r.getMessage() for r in caplog.records if 'RECOVERED' in r.getMessage()]
+
+
 # ----------------------------------------------------------------------------- still dark: ask again
 
 @pytest.mark.parametrize('minutes', [1, 2, 3, 5])
@@ -127,13 +134,111 @@ def test_once_a_tick_arrives_it_says_recovered_once_and_stops_asking(wire, caplo
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         wire.advance(60)
-        said = [r.getMessage() for r in caplog.records if 'RECOVERED' in r.getMessage()]
-        assert said == ['market data RECOVERED after competing-session loss (10197) — 2 subscriptions live again']
+        said = _recovered(caplog)
+        assert said == [RECOVERED + '1 of 2 streams have ticked since the loss; not yet: BHP (conId 4036818)']
         assert client._md_lost_at is None and client._md_retry_action() == 'idle'
         wire.advance(300)                                       # five more minutes: nothing is said or sent
-    assert [r.getMessage() for r in caplog.records if 'RECOVERED' in r.getMessage()] == said
+    assert _recovered(caplog) == said
     assert not [r for r in caplog.records if 'still dark' in r.getMessage()]
     assert len(session.asked('cancelMktData')) == 2 and len(_stream_requests(session)) == 4
+
+
+# --------------------------------------------------- what the RECOVERED line says of each stream
+#
+# BUG-297. The line used to end "N subscriptions live again", where N was the
+# number of streams registered with the IB library: nothing had looked at
+# whether any of them had ticked, and a stream that was still dark was counted
+# as live in the one line the operator's guide says to wait for. It now says
+# how many of the streams have ticked since the loss and names the others.
+# (When the loop may stop asking is not decided here: it still stops at the
+# first tick of anything, and asks for nothing again.)
+
+def test_the_recovered_line_names_the_stream_that_has_not_ticked_since_the_loss(wire, caplog):
+    client, session = _streaming(wire)
+    _lose_the_feed(wire, session)
+    wire.advance(10)
+    assert wire.gateway.tick(AAPL.conId, bid=150.10, ask=150.14, last=150.12) == 1
+    wire.settle()
+    with caplog.at_level(logging.WARNING):
+        wire.advance(60)
+    assert _recovered(caplog) == [
+        RECOVERED + '1 of 2 streams have ticked since the loss; not yet: BHP (conId 4036818)']
+    assert [r.levelno for r in caplog.records if 'RECOVERED' in r.getMessage()] == [logging.WARNING]
+    assert session.asked('cancelMktData') == [], 'the line is a report: nothing is asked for again because of it'
+
+
+def test_when_every_stream_has_ticked_the_recovered_line_names_none(wire, caplog):
+    client, session = _streaming(wire)
+    _lose_the_feed(wire, session)
+    wire.advance(10)
+    wire.gateway.tick(AAPL.conId, bid=150.10, ask=150.14, last=150.12)
+    wire.advance(5)
+    wire.gateway.tick(BHP.conId, bid=45.10, ask=45.30, last=45.20)
+    wire.settle()
+    with caplog.at_level(logging.WARNING):
+        wire.advance(60)
+    assert _recovered(caplog) == [RECOVERED + '2 of 2 streams have ticked since the loss']
+
+
+def test_a_quote_of_an_instrument_that_has_no_stream_is_not_counted_as_a_stream_that_ticked(wire, caplog):
+    """The outage is ended by the snapshot of a third instrument (the rule of
+    today, pinned below). The line must not let that read as one of the two
+    streams having come back: neither has."""
+    client, session = _streaming(wire)
+    wire.gateway.quotes[NVDA.conId] = dict(bid=131.10, ask=131.14, last=131.12)
+    _lose_the_feed(wire, session)
+    wire.advance(10)
+    wire.run(client.get_snapshot(NVDA))
+    with caplog.at_level(logging.WARNING):
+        wire.advance(60)
+    assert _recovered(caplog) == [
+        RECOVERED + '0 of 2 streams have ticked since the loss; not yet: AAPL (conId 265598), BHP (conId 4036818)']
+
+
+def test_a_stream_whose_last_tick_was_before_the_last_10197_has_not_ticked_since_the_loss(wire, caplog):
+    """IB cuts the streams one after another. BHP ticks after AAPL's 10197 -
+    a loss is on record by then - and is cut a moment later: that tick is not
+    "since the loss", which is as late as its last 10197."""
+    client, session = _streaming(wire)
+    first_cut, cut_last = list(session.market_data)             # AAPL's request, then BHP's
+    wire.gateway.error(10197, COMPETING, req_id=first_cut)
+    wire.advance(0.01)
+    assert wire.gateway.tick(BHP.conId, bid=45.10, ask=45.30, last=45.20) == 1
+    wire.advance(0.01)
+    wire.gateway.error(10197, COMPETING, req_id=cut_last)
+    wire.advance(10)
+    assert wire.gateway.tick(AAPL.conId, bid=150.10, ask=150.14, last=150.12) == 1
+    wire.settle()
+    with caplog.at_level(logging.WARNING):
+        wire.advance(60)
+    assert _recovered(caplog) == [
+        RECOVERED + '1 of 2 streams have ticked since the loss; not yet: BHP (conId 4036818)']
+
+
+def test_which_instrument_ticked_is_kept_only_while_a_loss_is_on_record(wire, caplog):
+    """The note is on the path of every tick. With no outage it writes one
+    timestamp and keeps nothing per instrument; what an outage made it keep
+    is dropped when the outage is closed."""
+    client, session = _streaming(wire)
+    wire.gateway.tick(AAPL.conId, bid=150.10, ask=150.14, last=150.12)
+    wire.gateway.tick(BHP.conId, bid=45.10, ask=45.30, last=45.20)
+    wire.settle()
+    assert client._md_ticked_at == {} and client._md_last_tick_at > 0
+
+    wire.advance(5)
+    _lose_the_feed(wire, session)
+    wire.advance(10)
+    wire.gateway.tick(BHP.conId, bid=45.12, ask=45.32, last=45.22)
+    wire.settle()
+    assert list(client._md_ticked_at) == [hash(BHP)]
+    with caplog.at_level(logging.WARNING):
+        wire.advance(60)
+    assert len(_recovered(caplog)) == 1 and client._md_retry_action() == 'idle'
+    assert client._md_ticked_at == {}
+
+    wire.gateway.tick(AAPL.conId, bid=150.20, ask=150.24, last=150.22)
+    wire.settle()
+    assert client._md_ticked_at == {}
 
 
 def test_a_tick_that_arrived_before_the_loss_is_not_recovery(wire):
@@ -475,8 +580,10 @@ def test_through_the_trader_both_listings_of_a_ticker_come_back_from_a_reconnect
             (WDS.conId, 24.61, 24.63, 24.62)]
         with caplog.at_level(logging.WARNING):
             world.advance(60)
-        assert [r.getMessage() for r in caplog.records if 'RECOVERED' in r.getMessage()] == [
-            'market data RECOVERED after competing-session loss (10197) — 5 subscriptions live again']
+        # ... and of the two listings of WDS it is the one in New York that has not ticked
+        assert _recovered(caplog) == [
+            RECOVERED + '1 of 5 streams have ticked since the loss; not yet: NVDA (conId 4815747), '
+            'WDS (conId 571234567), TWN (conId 12442771), TWN (conId 29612193)']
         assert len(fresh.asked('cancelMktData')) == 5
     finally:
         world.close()
