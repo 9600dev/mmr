@@ -423,7 +423,8 @@ def test_the_scenario_a_batch_approved_after_the_close_is_executed_working_and_u
 
 @pytest.mark.parametrize('partly_filled', [False, True], ids=['nothing filled', '80 of 100 filled and journaled'])
 def test_a_second_propose_while_the_first_batch_is_working_asks_for_no_share_twice(partly_filled):
-    """Either answer is right: create nothing, or size net of what is still working."""
+    """Either answer was right for the marker: create nothing, or size net of what is still working.
+    The fix that landed refuses, and P15 of the spec does not leave the second answer open."""
     sleeve = _second_propose_while_working(partly_filled)
     try:
         assert sleeve.asked_twice() == {}
