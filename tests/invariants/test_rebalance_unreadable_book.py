@@ -11,15 +11,19 @@ bought was stated nowhere (gap register G39). Each property names a harm and is 
        True today, and until now no test failed when the guard was deleted (S14-D12).
   P9   ... and it is never a reason to BUY. (BUG-18, fixed: the name was read as "IB shows none",
        treated as flat, and a targeted name was bought again. The plan is refused.)
-  P10  a broker book that is entirely empty while the journal holds the sleeve is not a flat sleeve.
-       NOT true today (BUG-18): every name is re-planned. The AutoExecutor treats the same read as
-       inconclusive (MMR_EMPTY_BROKER_GRACE_S).
+  P10  a position read that was NOT COMPLETE is not a flat sleeve, however empty it came back: with
+       the sleeve journaled, nothing is bought again on it - nor on a name reported without a size.
+       (BUG-18, fixed: the production adapter read a failed read as an empty book and every name was
+       re-planned. The AutoExecutor treats the same read as inconclusive, MMR_EMPTY_BROKER_GRACE_S.)
+       A COMPLETE broker book that lists none of the journal's names IS planned as a flat sleeve,
+       name by name with a warning (the owner's decision 44): no port of the package can make the
+       journal agree with an account that was closed out by hand, so a refusal there has no release.
   P11  a forward split is not outside shares: a sleeve that holds a name does not buy it again
        because the broker now shows twice the journal. NOT true today (BUG-19).
 
-P9-P11 are strict xfails: they state the behaviour the sleeve must have and expire loudly when it does.
-A refusal of the whole plan satisfies every one of them; P10 and P11 as a refusal need the owner's
-revision of the P3 / P4 helpers above, which allow no refusal but GROSS_EXPOSURE_EXCEEDS_CAPITAL.
+P11 is a strict xfail: it states the behaviour the sleeve must have and expires loudly when it does.
+A refusal of the whole plan satisfies P9, P10 and P11; P11 as a refusal needs the owner's revision of
+the P3 / P4 helpers above, which allow no refusal but GROSS_EXPOSURE_EXCEEDS_CAPITAL.
 """
 from __future__ import annotations
 
@@ -28,12 +32,16 @@ import math
 import tempfile
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from hypothesis import event, example, given, settings, strategies as st
 
 from rebalance_fakes import TODAY, FakeGateway, evidence, executed, filled_order, make_doc, write_targets
+from test_rebalance_gateway import FakeMMR, _row, order_row, receipt_row, snapshot_reply
 from trader.rebalance.__main__ import main
+from trader.rebalance.fills import reconcile_sleeve
 from trader.rebalance.plan import PositionLimits, Refusal, make_plan, reconcile_holdings
+from trader.rebalance.sdk_gateway import SdkGateway
 from trader.rebalance.targets import validate_targets
 
 NAN, INF = float('nan'), float('inf')
@@ -141,7 +149,7 @@ def test_p9_control_the_same_name_with_a_readable_size_is_on_target_and_nothing_
 
 
 # ---------------------------------------------------------------------------
-# P10 - an empty book is not a flat sleeve (BUG-18)
+# P10 - a position read that was not complete is not a flat sleeve (BUG-18)
 # ---------------------------------------------------------------------------
 
 def _propose(gateway, doc=None) -> tuple[int, list]:
@@ -167,13 +175,88 @@ def test_p10_control_with_the_broker_showing_the_sleeve_there_is_nothing_to_prop
     assert (code, created) == (1, [])                        # NOTHING_TO_DO
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-18: an entirely empty IB positions read (trader_service before its first '
-                          'positions sync answers [] rather than raising) is a flat book: both journaled '
-                          'names are treated as flat and propose creates BUY 25 AAPL and BUY 7 MSFT again')
-def test_p10_an_entirely_empty_broker_book_does_not_make_the_sleeve_buy_itself_again():
-    code, created = _propose(_the_whole_sleeve_journaled({}))
+class _TraderWhoseReadCameBackEmpty(FakeMMR):
+    """trader.sdk.MMR as the production adapter sees it, in the state of BUG-18: the trader's position
+    read came back with no row. ``positions()`` answers the empty frame such a read gave the adapter
+    before the fix and ``execution_snapshot()`` the reply the runtime gives for it - with what it says
+    of whether that read was COMPLETE - so that one test states the property for both adapters."""
+
+    def __init__(self, duckdb_path):
+        rows = [_row(1, 'AAPL', 'BUY', 25, 'EXECUTED', meta={'submission_quantity': 25.0}, order_ids=[901]),
+                _row(2, 'MSFT', 'BUY', 7, 'EXECUTED', meta={'submission_quantity': 7.0}, order_ids=[902])]
+        reply = snapshot_reply(orders=[order_row(901, 'AAPL', 'BUY', filled=25.0), order_row(902, 'MSFT', 'BUY', filled=7.0)],
+                               executions=[receipt_row('x1', 901, 25.0, 200.0), receipt_row('x2', 902, 7.0, 400.0)],
+                               positions=[], positions_complete=True)
+        super().__init__(rows, pd.DataFrame(), {'AAPL': {'last': 200.0}, 'MSFT': {'last': 400.0}},
+                         duckdb_path=duckdb_path, exec_snapshot=reply)
+        self.created: list[tuple] = []
+
+    def says_of_its_position_read(self, complete) -> None:
+        if complete is _NOT_SAID:
+            del self._exec_snapshot['positions_complete']
+        else:
+            self._exec_snapshot['positions_complete'] = complete
+
+    def positions(self):
+        return pd.DataFrame()
+
+    def execution_snapshot(self, intent_id='', order_ids=None, client_intent_id=''):
+        return dict(self._exec_snapshot)
+
+    def propose(self, **kw):
+        self.created.append((kw['action'], kw['quantity'], kw['symbol']))
+        return (100 + len(self.created), None, None)
+
+
+_NOT_SAID = object()
+
+
+def _propose_through_the_production_adapter(tmp_path, capsys, complete) -> tuple[list, str]:
+    """Last month's batch (25 AAPL, 7 MSFT) filled and is journaled in a real database; the targets have
+    not changed; the trader's position read comes back empty and says ``complete`` of itself. What
+    `propose` creates through trader.rebalance.sdk_gateway.SdkGateway, and what it says on stderr."""
+    sdk = _TraderWhoseReadCameBackEmpty(str(tmp_path / 'main.duckdb'))
+    gateway = SdkGateway(sdk)
+    assert reconcile_sleeve('s2p', gateway).inserted == 2                 # the journal, from the receipts
+    assert gateway.sleeve_holdings('s2p') == {'AAPL': 25.0, 'MSFT': 7.0}
+    sdk.says_of_its_position_read(complete)
+    path = write_targets(tmp_path, make_doc())
+    capsys.readouterr()
+    main(['propose', str(path), '--today', '2026-09-29'], gateway_factory=lambda: gateway,
+         limits=PositionLimits(), out=io.StringIO())
+    return sorted(sdk.created), capsys.readouterr().err
+
+
+@pytest.mark.parametrize('complete', [False, None, _NOT_SAID],
+                         ids=['the reply says the read was not complete', 'it says nothing', 'the key is missing'])
+def test_p10_a_position_read_that_was_not_complete_does_not_make_the_sleeve_buy_itself_again(
+        tmp_path, capsys, complete):
+    """IB disconnected, the trading account not confirmed, the positions request failed or timed out:
+    the runtime answers `positions_complete: False` and no rows. Before the fix the adapter read the
+    empty frame of such a read as a flat book, and BUY 25 AAPL and BUY 7 MSFT were created again."""
+    created, refusal = _propose_through_the_production_adapter(tmp_path, capsys, complete)
     assert created == []
+    assert 'IB_UNREADABLE' in refusal
+
+
+def test_p10_a_port_that_cannot_read_the_book_does_not_make_the_sleeve_buy_itself_again():
+    gateway = _the_whole_sleeve_journaled({})
+    gateway.fail_positions = True
+    assert _propose(gateway) == (1, [])
+
+
+def test_p10_a_complete_book_that_lists_none_of_the_sleeve_is_planned_as_flat_name_by_name_and_says_so(
+        tmp_path, capsys):
+    """The owner's decision 44: "a COMPLETE empty book keeps the pinned single-name rule". An account
+    that was closed out by hand is planned again - as PENDING proposals, each name with its warning."""
+    created, _ = _propose_through_the_production_adapter(tmp_path, capsys, True)
+    assert created == [('BUY', 7.0, 'MSFT'), ('BUY', 25.0, 'AAPL')]
+    targets = validate_targets(make_doc(), path='/targets/s2p/2026-09-28.json')
+    plan = make_plan(targets, FakeGateway(fills={'s2p': {'AAPL': 25.0, 'MSFT': 7.0}}, positions={},
+                                          prices={'AAPL': 200.0, 'MSFT': 400.0}), today=TODAY)
+    assert [(o.action, o.quantity, o.symbol) for o in plan.buys] == [('BUY', 25, 'AAPL'), ('BUY', 7, 'MSFT')]
+    assert list(plan.warnings) == ['AAPL: journal holds 25 but IB shows none — treated as flat',
+                                   'MSFT: journal holds 7 but IB shows none — treated as flat']
 
 
 def test_p10_a_name_reported_without_a_size_is_not_bought_again():
