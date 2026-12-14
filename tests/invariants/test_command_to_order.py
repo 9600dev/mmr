@@ -44,8 +44,11 @@ WHAT IS PINNED
          positions and whichever read lists them. A number the table does
          not have sends nothing.           (NEW-WP-10-1, -2 and -3)
 
-    3 and the second half of 4 do not hold today. They are stated as they
-    must be and marked ``xfail(strict)``; the fix makes the marker fail.
+    The second half of 4 does not hold today. It is stated as it must be and
+    marked ``xfail(strict)``; the fix makes the marker fail. (3 did not hold
+    either, and was marked so, until BUG-24 was repaired: close decided the
+    side with `pos_size > 0` and guarded only `pos_size == 0`, so a position
+    whose size is not a number was sized and sent - NaN: as a BUY.)
     Nor does 5, in three situations: a position of the book is flat (the
     `portfolio` table leaves the row out and the row map counts it:
     NEW-WP-10-1); something that reads the book was typed between the
@@ -119,8 +122,6 @@ from command_harness import Listing
 
 _SETTINGS = settings(max_examples=200, deadline=None)
 
-BUG_24 = ('BUG-24: close decides the side with `pos_size > 0` and guards only `pos_size == 0`, so a '
-          'position whose size is not a number is sized and sent (NaN: as a BUY)')
 BUG_33 = ('BUG-33: protect, buy and sell take the symbol-keyed contract cache (or the first matching '
           'row) without an ambiguity check, so they act on one of two listings that share a ticker')
 NEW_WP_10_1 = ('NEW-WP-10-1: the `portfolio` table leaves a flat row out and numbers the rows it shows, while '
@@ -517,14 +518,12 @@ class TestAPositionWhoseSizeIsNotANumberIsNotClosed:
     """NaN is what the server reports for a position IB has not sized yet. No
     side reduces a position of unknown size, and no quantity is "at most" it."""
 
-    @pytest.mark.xfail(strict=True, reason=BUG_24)
     @_SETTINGS
     @given(requested=_requested, listing=st.sampled_from(LISTINGS))
     def test_nan(self, requested, listing):
         sent = _close_every_way(listing, float('nan'), requested)
         assert all(orders == [] for orders in sent.values()), sent
 
-    @pytest.mark.xfail(strict=True, reason=BUG_24)
     @_SETTINGS
     @given(requested=_requested, listing=st.sampled_from(LISTINGS), size=st.sampled_from([math.inf, -math.inf]))
     def test_infinity(self, requested, listing, size):
