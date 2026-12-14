@@ -299,6 +299,30 @@ def test_p11_a_broker_position_of_twice_the_journal_is_at_least_reported():
     assert plan is None or any('AAPL' in warning for warning in plan.warnings)
 
 
+@pytest.mark.parametrize('journal, split_to, split_from, shares', [
+    (45, 7, 5, 63),            # 45 x (7 / 5) in doubles is 62.99999999999999: 62 held, the 63rd bought again
+    (5, 7, 5, 7), (25, 14, 5, 70), (100, 23, 20, 115),
+    (100, 1.15, 1, 115),       # a 15% stock dividend as some vendors state it: 114.99999999999999
+    (25, 2, 1, 50), (30, 3, 2, 45),
+])
+def test_p11_a_recorded_forward_split_never_buys_the_name_again_whatever_its_ratio(
+        journal, split_to, split_from, shares):
+    """P11 for every ratio, not the ones a double holds exactly. The sleeve bought ``journal`` shares;
+    the recorded split makes them ``shares`` - a whole number - and IB shows exactly that, on target.
+    Counted one ulp under ``shares`` and floored, the sleeve held one fewer and planned BUY 1."""
+    targets = validate_targets(make_doc(weights={'AAPL': 0.5}, capital_usd=shares * 200.0),
+                               path='/targets/s2p/2026-09-28.json')
+    gateway = FakeGateway(rows=[journaled('x1', 'AAPL', float(journal))], positions={'AAPL': float(shares)},
+                          splits={'AAPL': [split('AAPL', dt.date(2026, 9, 15), split_to, split_from)]},
+                          prices={'AAPL': 100.0})
+    try:
+        plan = make_plan(targets, gateway, today=TODAY)
+    except Refusal:
+        return
+    assert [(o.action, o.quantity, o.symbol) for o in plan.buys] == []
+    assert plan.holdings == {'AAPL': shares}
+
+
 def test_p11_twice_the_journal_with_no_split_recorded_is_outside_shares():
     """Never a refusal, and never "do not buy", on the bare numbers: that would stop a sleeve beside
     any outside holding of twice its size."""
