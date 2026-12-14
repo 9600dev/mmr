@@ -12,6 +12,19 @@ stays working. This file is the measurement behind that: every exit is driven tw
 the bookkeeping, and with it switched off, which is the executor as it was before - and
 the two runs are compared.
 
+ONE ORDER IS REFUSED THAT THE SERVER CAN CLASSIFY AS AN EXIT, and it is the order the
+withdrawal exists to refuse: a later approval of the abandoned opening's OWN proposal. It
+was created as an opening and is refused whatever the position is by then. If the account
+has gone short by then - outside the strategy, which is long-only - that BUY would reduce
+the short, and before the withdrawal it went out (the review of this unit measured it:
+BUY 4 stamped exit-class against a short of ten; BUY 2 exit-class and BUY 2 opening against
+a short of two). It cannot be separated from the withdrawal - a proposal is withdrawn or it
+is not, and what the account holds when somebody approves it later is not known when the
+opening is refused - so it is stated here and tested as it is
+(``test_the_abandoned_openings_own_approval_is_refused_also_when_the_account_is_short_by_then``):
+the leftover's approval places nothing; a cover the operator asks for as one is approved
+and goes out. Whether that refusal may stand is the owner's to say.
+
 OVER THE MODEL BROKER (a real AutoExecutor, tests/executor_model_broker.py), with the
 proposals ALSO written to a real ``ProposalStore`` in the executor's database, so that the
 withdrawal has rows to withdraw and the identity check has rows to read. Each exit comes
@@ -66,9 +79,11 @@ from test_executor_unpriceable_stop_exits import (
     _close_clamped_to_what_the_account_still_holds, _close_deferred_behind_somebody_elses_order, _emergency_exit,
     _everything, _one_strategy_sells_and_the_other_keeps_its_shares, _operator_close, _part_filled_close,
     _record_calls, _sell_signal, _sold_between_two_holdings, _time_exit, comparable)
+from trader.data.event_store import EventType
 from trader.data.proposal_store import ProposalStore
 from trader.objects import Action
 from trader.strategy.auto_executor import AutoExecutor, BarWork
+from trader.trading.order_split import SplitPlan
 from trader.trading.proposal import ExecutionSpec, TradeProposal
 
 GENERATION = 'generation-1'
@@ -595,6 +610,88 @@ def test_exits_still_go_out_beside_an_opening_whose_proposal_was_withdrawn(
 
 
 # ---------------------------------------------------------------------------
+# The one order the withdrawal refuses that the server can call an exit.
+# ---------------------------------------------------------------------------
+
+def _submitted(ctx, trade):
+    """What the trader recorded when it sent ``trade``: (action, quantity, stamped exit-class)."""
+    return [(event.action, event.quantity, bool((event.metadata or {}).get('exit_class')))
+            for event in ctx.server.event_store.query_by_order_ids([trade.order.orderId])
+            if event.event_type == EventType.ORDER_SUBMITTED]
+
+
+@pytest.mark.parametrize('short,reduces,opens', [(10, 4.0, 0.0), (2, 2.0, 2.0)],
+                         ids=['short ten - the BUY would only reduce', 'short two - the BUY would cross'])
+def test_the_abandoned_openings_own_approval_is_refused_also_when_the_account_is_short_by_then(
+        native_submit_owner, monkeypatch, short, reduces, opens):  # noqa: F811
+    """THE EXCEPTION, as built. The approval the withdrawal refuses is the approval of the
+    abandoned opening's own proposal - whatever the position is by then. If the account is
+    SHORT by then (the executor is long-only: a short comes from outside the strategy), that
+    BUY is an order the server classifies as an exit: the whole of it against a short of ten,
+    its first two shares against a short of two. Before the withdrawal it went out, under the
+    REJECTED intent's id: BUY 4 stamped exit-class against the ten; BUY 2 exit-class and
+    BUY 2 opening against the two, which left the account long 2 with no holding and no
+    stop. With the withdrawal it is refused at once, in so many words, and nothing is placed.
+    What is not refused is a cover somebody asks for as one: the operator's own proposal for
+    the short is approved, goes out stamped exit-class, and the account is flat.
+
+    Real ``MMR.propose`` / ``MMR.approve``, the real proposal store and the coordinated
+    Trader with ``require_proposal_approval`` on; only the broker transport is a fake."""
+    ctx = native_submit_owner
+    conid = ctx.contract.conId
+
+    def at(bar_ts):
+        monkeypatch.setattr(ctx.manager, '_now_utc',
+                            lambda: (bar_ts.tz_localize('UTC') + pd.Timedelta(seconds=10)).to_pydatetime())
+        return bar_ts
+
+    # The strategy buys 4; its pyramid add is refused between propose and approve; it sells its 4.
+    ctx.manager._process_signal(ctx.work(quantity=4, pyramid_max_adds=1, bar_ts=at(TS)))
+    opening, = ctx.server.placed
+    ctx.fill(opening)
+    ctx.manager.manage_positions()
+    answers = iter([True, False])
+    ctx.manager.authority_check = lambda strategy, generation: next(answers, False)
+    ctx.manager._process_signal(ctx.work(quantity=4, pyramid_max_adds=1, deployment_generation=GENERATION,
+                                         bar_ts=at(TS + pd.Timedelta(minutes=1))))
+    add = next(intent for intent in ctx.manager.intents.all(kind='OPEN') if intent['status'] == 'REJECTED')
+    abandoned = add['payload']['proposal_id']
+    assert add['payload']['error'] == REFUSAL and ctx.proposals.get(abandoned).status == 'REJECTED'
+    ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=at(TS + pd.Timedelta(minutes=2))))
+    _buy, closing = ctx.server.placed
+    ctx.fill(closing)
+    ctx.manager.manage_positions()
+    assert ctx.manager.state.open_position(ctx.owner, conid) is None and ctx.server.inventory == 100
+
+    # Outside the strategy the account goes short. The server would now call the add's BUY 4 a reduction.
+    ctx.server.inventory = -short
+    assert ctx.server.order_reduces_exposure(ctx.contract, 'BUY', 4.0) is True
+    assert ctx.server.split_for_order(ctx.contract, 'BUY', 4.0) == SplitPlan(reduces, opens)
+
+    # Refused all the same: the proposal was withdrawn with the opening it was created for.
+    refused = ctx.sdk.approve(abandoned)
+    assert not refused.is_success() and refused.error == f'Proposal #{abandoned} is REJECTED, not PENDING'
+    assert len(ctx.server.placed) == 2 and ctx.server.inventory == -short
+    assert ctx.proposals.get(abandoned).order_ids == []
+
+    # Not refused: the cover the operator asks for. It is an exit, and it is sent as one.
+    cover, _leverage, _snapshot = ctx.sdk.propose(
+        symbol=ctx.contract.symbol, action='BUY', quantity=short,
+        execution=ExecutionSpec(order_type='MARKET', exit_type='NONE'),
+        sec_type=ctx.contract.secType, exchange=ctx.contract.exchange, currency=ctx.contract.currency,
+        source='manual', reasoning='cover the short', metadata={'con_id': conid})
+    assert ctx.sdk.approve(cover).is_success()
+    _buy, _sell, covering = ctx.server.placed
+    assert (covering.order.action, covering.order.orderType, float(covering.order.totalQuantity),
+            covering.order.orderRef) == ('BUY', 'MKT', float(short), f'proposal|mmr:proposal:{cover}')
+    assert _submitted(ctx, covering) == [('BUY', float(short), True)]
+    ctx.fill(covering)
+    assert ctx.server.inventory == 0
+    assert ctx.manager.state.open_position(ctx.owner, conid) is None
+    assert [intent['status'] for intent in ctx.manager.intents.all(kind='OPEN')] == ['FILLED', 'REJECTED']
+
+
+# ---------------------------------------------------------------------------
 # The one scenario that differs, and is meant to.
 # ---------------------------------------------------------------------------
 
@@ -733,3 +830,4 @@ def test_a_retried_close_leaves_the_other_proposal_alone_and_sells_its_own_holdi
     # The number is dropped, on the record, and said once.
     assert recorded['foreign_proposal_ids'] == [other] and recorded['proposal_id'] != other
     assert warnings == [warning_line(close, other, status, metadata.get('client_intent_id'))]
+
