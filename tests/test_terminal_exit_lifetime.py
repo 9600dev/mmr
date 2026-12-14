@@ -102,7 +102,7 @@ def test_terminal_close_desire_survives_flat_ownership_while_open_fill_is_unknow
         # broker reference and retain the same late-fill reduction request.
         for order_id in list(sdk.active_stops):
             sdk.cancel(order_id)
-        created_ms = int(work.bar_ts.tz_localize('UTC').timestamp() * 1000)
+        created_ms = int(work.bar_ts.timestamp() * 1000)
         epoch = executor.state.open_position('orb_test', 1111)['ownership_epoch']
         emergency_id = f'emergency-{created_ms:x}-terminal-lifetime-epoch-{epoch}'
         sdk.accepted.append(dict(

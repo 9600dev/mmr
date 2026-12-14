@@ -26,14 +26,44 @@ from ib_async import Ticker, Contract
 from trading_identity_support import paper_identity
 
 
+# ONE ZONE (decision 45). The executor reads a bar WITHOUT a zone two ways: the
+# freshness gate and every store read it as UTC, the regular-session rule as
+# the listing venue's own wall clock. Production never hands it one, and these
+# fixtures used to: 10:39 naive beside a clock showing the same digits in UTC,
+# on an ASX listing - a bar "inside the session" judged at 20:40 in Sydney.
+# Now the bar the executor is handed is an AWARE instant, the clock is that
+# instant plus 70 s, and both are inside the regular session of the fixture
+# instrument's listing venue (the LSE: 07:00-15:30 UTC on this date), so a rule
+# that judges the bar's end and one that judges the instant the order is sent
+# agree about these tests.
+#
+# ``TS`` stays the bare digits: stored bar times are naive UTC, so the literals
+# that compare stored values (and the files that localize it themselves) do not
+# move. ``AWARE_TS`` is the same instant with its zone; ``FIXTURE_NOW`` is the
+# clock every shared fixture pins.
 TS = pd.Timestamp('2026-07-06 10:39:00')
+AWARE_TS = TS.tz_localize('UTC')
+FIXTURE_NOW = AWARE_TS + pd.Timedelta(seconds=70)
+
+
+def aware_bar(bar_ts):
+    """``bar_ts`` as the executor is handed it in production: an aware instant.
+
+    A timestamp given without a zone is stated in UTC - the reading the
+    freshness gate, the stores and the pinned clock already give it. Anything
+    that is not a timestamp (None, a string a test is refusing) is left alone.
+    """
+    if isinstance(bar_ts, (pd.Timestamp, dt.datetime)) and not pd.isna(bar_ts) and bar_ts.tzinfo is None:
+        return pd.Timestamp(bar_ts).tz_localize('UTC')
+    return bar_ts
 
 
 def make_work(**kwargs):
     fields = dict(strategy_name='orb_test', conid=1111, action=Action.BUY,
-                  bar_ts=TS, bar_size_seconds=60.0, probability=.6, risk=.4,
+                  bar_ts=AWARE_TS, bar_size_seconds=60.0, probability=.6, risk=.4,
                   auto_execute=True, state_running=True)
     fields.update(kwargs)
+    fields['bar_ts'] = aware_bar(fields['bar_ts'])
     return SignalWork(**fields)
 
 
@@ -50,8 +80,10 @@ class FakeResult:
 class LifecycleSDK:
     """Acceptance, partial fills and cancellation have independent outcomes."""
     def __init__(self):
-        self.secdef = SimpleNamespace(symbol='WDS', exchange='ASX', primaryExchange='ASX',
-                                      currency='AUD', secType='STK', conId=1111)
+        # Listed where the fixture bar and clock (10:39-10:41 UTC) are inside
+        # the regular session: see the note on TS above.
+        self.secdef = SimpleNamespace(symbol='WDS', exchange='LSE', primaryExchange='LSE',
+                                      currency='GBP', secType='STK', conId=1111)
         self.proposals = {}
         self.next_id = 100
         self.broker = {}
@@ -147,7 +179,7 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setenv('MMR_PROTECTIVE_STOP_PCT', '8')
     monkeypatch.setenv('MMR_STALE_BAR_MULTIPLE', '3')
     monkeypatch.setenv('MMR_EMPTY_BROKER_GRACE_S', '120')
-    monkeypatch.setattr(AutoExecutor, '_now_utc', lambda self: (TS.tz_localize('UTC') + pd.Timedelta(seconds=70)).to_pydatetime())
+    monkeypatch.setattr(AutoExecutor, '_now_utc', lambda self: FIXTURE_NOW.to_pydatetime())
     sdk = LifecycleSDK()
     ex = AutoExecutor(str(tmp_path / 'state.duckdb'), paper_trading=True,
                       cooldown_seconds=300, sdk_factory=lambda: sdk)

@@ -14,7 +14,8 @@ import time as _time
 import pandas as pd
 import pytest
 
-from review.test_review_strategy_contract import FakeResult, LifecycleSDK, TS, make_work  # noqa: F401
+from review.test_review_strategy_contract import (  # noqa: F401
+    AWARE_TS, FIXTURE_NOW, FakeResult, LifecycleSDK, TS, aware_bar, make_work)
 from trader.strategy import auto_executor as auto_executor_module
 from trader.strategy.auto_executor import AutoExecutor
 
@@ -67,8 +68,9 @@ def clock(monkeypatch):
 def build_executor(tmp_path, sdk, monkeypatch, *, name='executor', protective_pct='8'):
     monkeypatch.delenv('MMR_AUTO_EXECUTE_DISABLED', raising=False)
     monkeypatch.setenv('MMR_PROTECTIVE_STOP_PCT', protective_pct)
-    monkeypatch.setattr(AutoExecutor, '_now_utc',
-                        lambda self: (TS.tz_localize('UTC') + pd.Timedelta(seconds=70)).to_pydatetime())
+    # The fixture bar plus 70 s, in the bar's own zone and inside the listing
+    # venue's regular session (review.test_review_strategy_contract, "ONE ZONE").
+    monkeypatch.setattr(AutoExecutor, '_now_utc', lambda self: FIXTURE_NOW.to_pydatetime())
     path = str(tmp_path / f'{name}.duckdb')
     return AutoExecutor(path, paper_trading=True, sdk_factory=lambda: sdk), path
 

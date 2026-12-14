@@ -239,7 +239,7 @@ def _admission_audit(ctx, work):
     return ctx.manager.state.db.execute(
         'SELECT strategy, conid, bar_ts, action, decision, reason '
         'FROM auto_exec_bar_log WHERE strategy=? AND conid=? AND bar_ts=?',
-        [work.strategy_name, work.conid, work.bar_ts.to_pydatetime()], fetch='all')
+        [work.strategy_name, work.conid, execution._naive(work.bar_ts)], fetch='all')
 
 
 @pytest.mark.parametrize('authorized', [True, False], ids=['current-generation', 'revoked-generation'])
@@ -273,7 +273,7 @@ def test_native_deployment_authority_precedes_proposal_creation(
     else:
         assert ctx.manager.intents.all(strategy='review', kind='OPEN') == []
         row, = _admission_audit(ctx, work)
-        assert row[:5] == ('review', 1111, work.bar_ts.to_pydatetime(), 'BUY', 'refused')
+        assert row[:5] == ('review', 1111, execution._naive(work.bar_ts), 'BUY', 'refused')
         assert isinstance(row[5], str)
         assert all(fact in row[5].casefold() for fact in ('deployment', 'authority', 'revoked'))
 
@@ -360,7 +360,7 @@ def test_working_close_blocks_a_pyramid_and_explains_the_reservation(signal_admi
     assert ctx.sdk.broker[1111] == 140
     assert ctx.manager.state.open_position('orb_test', 1111)['quantity'] == 40
     row, = _admission_audit(ctx, work)
-    assert row[:5] == ('orb_test', 1111, work.bar_ts.to_pydatetime(), 'BUY', 'skip')
+    assert row[:5] == ('orb_test', 1111, execution._naive(work.bar_ts), 'BUY', 'skip')
     assert isinstance(row[5], str)
     assert all(fact in row[5].casefold() for fact in ('unresolved', 'intent', 'reserves', 'exposure'))
 
@@ -428,7 +428,7 @@ def test_nonfinite_freshness_configuration_cannot_admit_a_stale_worker_open(
     assert ctx.sdk.approve_calls == []
     assert ctx.manager.intents.all(kind='OPEN') == []
     row, = _admission_audit(ctx, work)
-    assert row[:5] == ('orb_test', 1111, work.bar_ts.to_pydatetime(), 'BUY', 'skip')
+    assert row[:5] == ('orb_test', 1111, execution._naive(work.bar_ts), 'BUY', 'skip')
     assert 'stale_bar' in row[5]
 
 

@@ -114,7 +114,7 @@ def test_residual_request_keeps_actual_reason_resolved_contract_and_unique_ident
     assert payload['reason'] == 'max_hold_bars=3'
     assert isinstance(payload['exit_request_id'], str) and payload['exit_request_id']
     assert payload['exit_request_id'] != parent['payload'].get('exit_request_id')
-    assert payload['ident'] == dict(symbol='WDS', exchange='ASX', currency='AUD', sec_type='STK')
+    assert payload['ident'] == dict(symbol='WDS', exchange='LSE', currency='GBP', sec_type='STK')
     assert payload['policy_entry_bar_ts'] == timestamp_text(TS)
     assert executor._unsubmitted_close(child)
     # Request completion must not rewrite broker status, scoped IDs or epoch.

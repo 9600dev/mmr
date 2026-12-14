@@ -4,7 +4,7 @@ import datetime as dt
 import pandas as pd
 import pytest
 
-from review.test_review_strategy_contract import LifecycleSDK, FakeResult, TS, make_work
+from review.test_review_strategy_contract import FIXTURE_NOW, LifecycleSDK, FakeResult, TS, make_work
 from trader.objects import Action
 from trader.strategy.auto_executor import AutoExecutor, BarWork
 from trader.strategy.execution_queue import ExecutionWorkQueue
@@ -14,8 +14,7 @@ from trader.strategy.execution_queue import ExecutionWorkQueue
 def recovery(tmp_path, monkeypatch):
     monkeypatch.delenv('MMR_AUTO_EXECUTE_DISABLED', raising=False)
     monkeypatch.setenv('MMR_PROTECTIVE_STOP_PCT', '8')
-    monkeypatch.setattr(AutoExecutor, '_now_utc', lambda self:
-                        (TS.tz_localize('UTC') + pd.Timedelta(seconds=70)).to_pydatetime())
+    monkeypatch.setattr(AutoExecutor, '_now_utc', lambda self: FIXTURE_NOW.to_pydatetime())
     sdk = LifecycleSDK()
     path = str(tmp_path / 'execution.duckdb')
     executor = AutoExecutor(path, paper_trading=True, sdk_factory=lambda: sdk)
