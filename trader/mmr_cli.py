@@ -3005,6 +3005,21 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 import logging as _logging
                 _logging.disable(_logging.CRITICAL)
             result = mmr.status()
+            # The execution journal's health, as trader_service states it (its
+            # raw status, in one bounded request; `mmr verify` reads the same
+            # block). Not healthy = every opening is refused, and `error` is
+            # why. A service that states none, or cannot be asked: no line.
+            _journal_block = None
+            if isinstance(result, dict) and result.get('connected'):
+                try:
+                    _raw_status = mmr.link_status()
+                    _journal_block = _raw_status.get('execution_journal') if isinstance(_raw_status, dict) else None
+                except Exception:       # noqa: BLE001 - one more thing status could not read
+                    _journal_block = None
+                if isinstance(_journal_block, dict):
+                    result['execution_journal'] = _journal_block
+                else:
+                    _journal_block = None
             if _json_mode:
                 import logging as _logging
                 _logging.disable(_logging.NOTSET)
@@ -3034,7 +3049,12 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 for k in ('open_orders', 'streaming', 'pending_proposals'):
                     if k in result:
                         display[k] = result[k]
+                if _journal_block is not None:
+                    display['execution_journal'] = ('healthy' if _journal_block.get('healthy') is True
+                                                    else 'NOT healthy (see below)')
                 print_dict(display, title='Status')
+                for line in execution_journal_status_lines(_journal_block):
+                    console.print(line)
 
             if not _json_mode and result.get('ib_answering') is False:
                 console.print(
@@ -7450,6 +7470,46 @@ def gateway_recovery_row(block: Any) -> Tuple[str, str]:
     return ('WARN', f"the gateway watchdog's IBKR-session recovery is {policy} ({reason})")
 
 
+def execution_journal_row(block: Any) -> Optional[Tuple[str, str]]:
+    """``('PASS' | 'WARN' | 'FAIL', text)`` for the ``execution_journal`` block
+    of the trader_service status, or None when the service states none (an
+    older trader_service). Pure.
+
+    While the journal is not healthy trader_service refuses every opening and
+    serves exits. FAIL when it says why (``error``): a restart on a journal
+    that holds one order as two rows refuses openings for good, and until this
+    row the only sign was replay_required=True in the pulse. WARN while only a
+    replay of the broker's executions is owed - the ordinary state for the
+    first seconds after a connect - or submissions wait to be recorded."""
+    if not isinstance(block, dict):
+        return None
+    if block.get('healthy') is True:
+        return ('PASS', 'healthy')
+    served = 'the stack cannot open a position (exits and cancels are served)'
+    error = block.get('error')
+    if isinstance(error, str) and error:
+        if block.get('replay_cannot_clear') is True:
+            return ('FAIL', f'not healthy: {error} - {served}; a replay of the broker\'s executions cannot '
+                            'clear this, the stored rows have to be reconciled')
+        return ('FAIL', f'not healthy: {error} - {served}')
+    if block.get('replay_required') is True:
+        return ('WARN', "the replay of the broker's executions is not confirmed yet: openings are refused "
+                        'until it is (trader_service retries it every 30 s; exits and cancels are served)')
+    return ('WARN', 'not healthy: order submissions are waiting to be recorded; openings are refused until '
+                    'they are (exits and cancels are served)')
+
+
+def execution_journal_status_lines(block: Any) -> list:
+    """What `mmr status` prints under its table when the trader_service's
+    execution journal is not healthy. Nothing for a healthy one or a service
+    that states none."""
+    row = execution_journal_row(block)
+    if row is None or row[0] == 'PASS':
+        return []
+    colour = 'red' if row[0] == 'FAIL' else 'yellow'
+    return [f'\n[bold {colour}]Execution journal:[/bold {colour}] {escape(row[1])}']
+
+
 def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                           expect_running: Optional[int] = None) -> list:
     """The stack trade-readiness checks shared by `mmr verify` (full table,
@@ -7522,6 +7582,12 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                    f'trader.yaml is not understood ({len(_said)} finding(s): ' + '; '.join(_said)
                    + '): the stack cannot open a position (exits are served) until trader_service '
                      'is restarted on a corrected file')
+        # The execution journal as trader_service's order tracker sees it:
+        # while it is not healthy every opening is refused, and this is where
+        # it says why. No row for a service that does not state it.
+        _journal_row = execution_journal_row(service_status.get('execution_journal'))
+        if _journal_row is not None:
+            record('execution_journal', *_journal_row)
         if not service_status.get('storage_connected', True):
             record('storage', 'FAIL', 'DuckDB storage not connected')
     else:

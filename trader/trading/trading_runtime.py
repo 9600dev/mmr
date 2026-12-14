@@ -1980,6 +1980,64 @@ class Trader():
             return
         self._journal_recovered()
 
+    # Words by which a reply is filed somewhere (the strategy executor's
+    # submission_outcome vocabularies, the verdict prefixes, the gate names a
+    # client looks for). What is ADDED to the execution-journal refusal below
+    # carries none of them, so the refusal is filed exactly as it was.
+    _REPLY_FILING_WORDS = ('unknown', 'deferred:', 'partial:', 'timeout', 'timed out', 'connection',
+                           'reject', 'refus', 'risk gate', 'margin', 'leverage')
+    _EXECUTION_JOURNAL_REFUSAL = 'execution journal degraded; new exposure is disabled'
+
+    def _execution_journal_refusal(self, health) -> str:
+        """The words an opening is refused with while the execution journal is
+        not healthy: the ones it always had and, in brackets, why - the order
+        tracker's own error text, or that the replay of the broker's executions
+        is not confirmed yet. Report only: WHAT is refused is decided by the
+        caller, on the same health it hands in.
+
+        A reason that holds a word replies are filed by (a storage error can
+        say 'connection') is left out: the refusal then reads as it always
+        did, and `status()` / the log carry the reason."""
+        refusal = self._EXECUTION_JOURNAL_REFUSAL
+        if not isinstance(health, dict):
+            return refusal
+        why = health.get('error')
+        if not why and health.get('replay_required') is True:
+            why = ("the replay of the broker's execution history is not confirmed yet; it is retried "
+                   f'within {self._EXECUTION_REPLAY_RETRY_S} s')
+        if not isinstance(why, str) or not why:
+            return refusal
+        if any(word in why.lower() for word in self._REPLY_FILING_WORDS):
+            return refusal
+        return f'{refusal} ({why})'
+
+    def _execution_journal_status(self) -> Optional[dict]:
+        """The execution journal's health for ``status()``: what the order
+        tracker says of itself (no I/O). ``replay_cannot_clear`` is True in the
+        one state no replay ends - an order stored as more than one row when
+        the service started. None when there is no tracker to ask."""
+        tracker = getattr(self, 'order_tracker', None)
+        health = getattr(tracker, 'health', None)
+        if not isinstance(health, dict):
+            return None
+        return {'healthy': health.get('healthy') is True,
+                'replay_required': health.get('replay_required') is True,
+                'replay_cannot_clear': bool(self._replay_cannot_clear(tracker)),
+                'error': str(health.get('error') or '')}
+
+    @staticmethod
+    def _replay_cannot_clear(tracker) -> str:
+        """The tracker's reason why no replay will be acknowledged ('' when a
+        replay can clear what is in the way, or the tracker cannot say)."""
+        standing = getattr(tracker, 'replay_cannot_clear', None)
+        if not callable(standing):
+            return ''
+        try:
+            said = standing()
+        except Exception:
+            return ''
+        return said if isinstance(said, str) else ''
+
     async def margin_checks(self, contract: Contract, order: Order) -> RiskGateResult:
         """Shared opening-order margin policy for every execution path."""
         restored = self.opening_restore_error()
@@ -1996,8 +2054,9 @@ class Trader():
                                   checks={'broker_setup': 'unevaluable:setup-incomplete'})
         tracker = getattr(self, 'order_tracker', None)
         await self._probe_journal_if_degraded()
-        if getattr(self, '_journal_degraded', '') or (tracker is not None and not tracker.health['healthy']):
-            return RiskGateResult(False, reason='execution journal degraded; new exposure is disabled',
+        health = tracker.health if tracker is not None else None
+        if getattr(self, '_journal_degraded', '') or (health is not None and not health['healthy']):
+            return RiskGateResult(False, reason=self._execution_journal_refusal(health),
                                   checks={'execution_journal': 'unevaluable:durable-storage'})
         if (contract.secType or '').upper() == 'CASH':
             return RiskGateResult(True, checks={
@@ -4578,7 +4637,12 @@ class Trader():
         else:
             refused = 0     # acknowledged, or something else is in the way as well
         self._execution_replay_refused = (ib, refused)
+        # One order stored as more than one row when the service started: no
+        # replay is acknowledged again, whatever it reads ('' otherwise).
+        standing = self._replay_cannot_clear(tracker) if acknowledged is False else ''
         if not what:
+            if acknowledged is False:
+                self._say_replay_unacknowledged(ib, tracker, standing)
             return
         reported_ib, reported = getattr(self, '_execution_replay_refusals_reported', (None, frozenset()))
         if reported_ib is not ib:
@@ -4590,7 +4654,35 @@ class Trader():
         logging.error('broker execution replay is NOT complete: the order tracker could not read %s. '
                       'New exposure stays disabled, and no reservation is released because the broker does '
                       'not report its order, until a replay has read every order the broker lists '
-                      '(retried every %ss)', what, self._EXECUTION_REPLAY_RETRY_S)
+                      '(retried every %ss)%s', what, self._EXECUTION_REPLAY_RETRY_S,
+                      f'. That will not be enough here, and a replay cannot clear the rest: {standing}'
+                      if standing else '')
+
+    def _say_replay_unacknowledged(self, ib, tracker, standing: str) -> None:
+        """A replay read IB's whole answer and the tracker read every order in
+        it - and still did not acknowledge it. Say why, once per connection for
+        each reason (repeats at DEBUG): until now nothing did, and every
+        opening is refused meanwhile."""
+        health = getattr(tracker, 'health', None)
+        health = health if isinstance(health, dict) else {}
+        pending = health.get('pending')
+        why = standing or str(health.get('error') or '') or (
+            f'{pending} observation(s) of it were still waiting to be journaled'
+            if isinstance(pending, int) and not isinstance(pending, bool) and pending > 0
+            else 'the tracker gave no reason')
+        reported_ib, reported = getattr(self, '_execution_replay_unacknowledged_reported', (None, frozenset()))
+        if reported_ib is not ib:
+            reported = frozenset()
+        if why in reported:
+            logging.debug('broker execution replay still not acknowledged by the order tracker: %s', why)
+            return
+        self._execution_replay_unacknowledged_reported = (ib, reported | {why})
+        logging.warning(
+            'broker execution replay was read in full but the order tracker did NOT acknowledge it: %s. '
+            'New exposure stays disabled until a replay is acknowledged (retried every %ss)%s',
+            why, self._EXECUTION_REPLAY_RETRY_S,
+            '. A replay cannot clear this: one order is stored as more than one row in the execution '
+            'journal, and the stored rows have to be reconciled' if standing else '')
 
     def _replay_left_to_the_retry(self) -> bool:
         """Should execution_snapshot leave the replay the tracker owes to the
@@ -4653,7 +4745,15 @@ class Trader():
                 pass
             if loop is None or not loop.is_running():
                 return None
-            logging.info('broker execution replay still required; retrying')
+            standing = self._replay_cannot_clear(tracker)
+            if standing:
+                # The replay still runs (it is what brings the broker's fills
+                # in); the line no longer reads as if it could end this.
+                logging.info('broker execution replay still required; retrying - but a replay cannot clear '
+                             'this state: %s. New exposure stays disabled until the stored rows are '
+                             'reconciled; exits and cancels are served', standing)
+            else:
+                logging.info('broker execution replay still required; retrying')
             return loop.create_task(self._replay_broker_executions())
         except Exception as ex:
             logging.warning('execution replay retry tick failed: %s', ex)
@@ -7069,6 +7169,12 @@ class Trader():
         _findings = tuple(getattr(self, '_config_findings', ()) or ())
         if _findings:
             status['config_findings'] = [finding.sentence for finding in _findings]
+        # The execution journal as the order tracker sees it. While it is not
+        # healthy every opening is refused (margin_checks, `execution_journal`)
+        # and exits are served; `error` is why, in the tracker's own words.
+        _journal = self._execution_journal_status()
+        if _journal is not None:
+            status['execution_journal'] = _journal
         self._status_cache = status
         self._status_cache_ts = now
         return status

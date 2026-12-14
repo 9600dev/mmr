@@ -181,8 +181,19 @@ class OrderLifecycleTracker:
                     for identity in identities}
                 if self._identity_conflicts:
                     # An old duplicate audit fill cannot be undone by replay.
-                    self._identity_error = 'ambiguous persisted broker identities; reconciliation required'
+                    stored_twice, stored_rows = self._stored_twice()
+                    self._identity_error = (f'ambiguous persisted broker identities: {stored_twice}; '
+                                            'reconciliation required')
                     self._replay_required = True
+                    # Said once, here: nothing else names this state where an
+                    # operator reads (the pulse shows replay_required=True and
+                    # the monitoring guide then points at the gateway).
+                    logging.error(
+                        'execution journal: %s. The stored rows: %s. A restarted order tracker cannot tell '
+                        'which row is the order, so every opening is refused from this start on (exits and '
+                        'cancels are served) and no replay of the broker\'s executions is acknowledged: a '
+                        'replay cannot clear this - the stored rows have to be reconciled',
+                        stored_twice, stored_rows)
                 buffered_count = self._queue.qsize()
                 # Journaled first: durable truth before what was heard since.
                 self._queue_remainders(short)
@@ -517,6 +528,47 @@ class OrderLifecycleTracker:
             return '', False
         alone = not (self._queue.unfinished_tasks or self._persist_error or self._identity_error)
         return self._unread or reason, alone
+
+    def replay_cannot_clear(self) -> str:
+        """Why NO replay will be acknowledged, however complete the broker's
+        answer: one order stored as more than one row when this tracker
+        started (``_start_worker``). ``''`` when a replay can clear whatever
+        is in the way."""
+        return self._identity_error
+
+    def _stored_twice(self) -> tuple[str, str]:
+        """Name the orders the journal holds as more than one row: (the words
+        the tracker's error carries, the rows in full for the log).
+
+        The first is made of numbers only - client, order number, permanent
+        ids, filled quantities - because it travels in the refusal of an
+        opening, and replies are filed by their wording: a row's status
+        ('Unknown'), its symbol or its reference could put a filing word
+        there. The second is for the log and names everything."""
+        def quantity(value) -> str:
+            try:
+                return format(float(value), 'g')
+            except (TypeError, ValueError):
+                return '?'
+
+        said, logged = [], []
+        for scope in sorted(self._scoped_identities, key=repr):
+            identities = self._scoped_identities[scope]
+            if not identities & self._identity_conflicts:
+                continue
+            rows = sorted((self._snapshots[identity] for identity in identities),
+                          key=lambda row: (not row['permId'], row['permId'], row['identity']))
+            times = 'twice' if len(rows) == 2 else f'{len(rows)} times'
+            said.append(
+                f"order {rows[0]['orderId']} of client {rows[0]['clientId']} is stored {times} ("
+                + ', '.join((f"one row with permanent id {row['permId']}" if row['permId']
+                             else 'one row with no permanent id') + f" and {quantity(row['filled'])} filled"
+                            for row in rows) + ')')
+            logged.extend(f"{self._name_row(row)} of account {row.get('account', '')}, filled "
+                          f"{quantity(row['filled'])}, stored as {row['identity']!r}" for row in rows)
+        more = len(said) - 3
+        return ('; '.join(said[:3]) + (f'; and {more} more order(s)' if more > 0 else ''),
+                '; '.join(logged))
 
     @staticmethod
     def _name_row(row) -> str:
