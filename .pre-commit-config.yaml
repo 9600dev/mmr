@@ -77,7 +77,14 @@ repos:
         # NEW module there triggers the gate and the wiring test that demands it
         # be assigned a scope. Over-triggering is free — the gate decides what
         # it actually checks; under-triggering is how coverage rots.
-        files: ^(trader/(trading|data|simulation|strategy)/.*\.py|trader/sdk\.py|scripts/ty_gate\.py|scripts/ty_baseline.*\.json)$
+        # It rotted again (BUG-450): the list above was kept by hand beside the
+        # gate's scopes, and seventeen files the gate checks were outside it —
+        # trader/rebalance/ (11) and trader/lowfreq_live/ (4), both held at
+        # zero, and trader/config.py and trader/container.py. The trigger is now
+        # EVERY Python file under trader/: nothing is left to keep in step, and
+        # a changed signature in an unchecked module can add a diagnostic in a
+        # checked one. tests/test_verification_wiring.py holds it to the scopes.
+        files: ^(trader/.*\.py|scripts/ty_gate\.py|scripts/ty_baseline.*\.json)$
 
       # CrossHair symbolic-execution over the deal-contracted pure kernel.
       # MANUAL stage only: CrossHair spends tens of seconds per function via z3,

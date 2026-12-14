@@ -494,3 +494,109 @@ class TestPaperSleeveOrderPathIsMutationTested:
     def test_their_tests_are_in_the_oracle(self):
         missing = self.ORACLE - _mutation_oracle()
         assert not missing, f'paper-sleeve test files outside the mutmut oracle: {sorted(missing)}'
+
+
+# --- the commit hooks run for what they guard (C93: BUG-450, BUG-451) -------
+#
+# .pre-commit-config.yaml is the repository's only enforcement point (there is
+# no CI), and a hook that is not TRIGGERED is a gate that passes because it did
+# not run. Nothing above reads that file: the tests of the type gate compare its
+# scopes with the tree, never with the hook that decides when the gate runs.
+
+_PRE_COMMIT_CONFIG = REPO / '.pre-commit-config.yaml'
+
+
+def _pre_commit_hooks() -> dict[str, dict]:
+    """Every hook of .pre-commit-config.yaml by id, as written."""
+    import yaml
+    config = yaml.safe_load(_PRE_COMMIT_CONFIG.read_text())
+    hooks = {hook['id']: hook
+             for repo in config['repos'] for hook in repo['hooks']}
+    assert hooks, 'no hook found in .pre-commit-config.yaml'
+    return hooks
+
+
+def _hook_is_triggered_by(hook: dict, rel_path: str) -> bool:
+    """pre-commit's own rule for `files` / `exclude`: a SEARCH of each pattern
+    in the path relative to the repository (pre_commit.commands.run.Classifier:
+    `include_re.search(name) and not exclude_re.search(name)`; the defaults are
+    '' - everything - and '^$' - nothing)."""
+    return (re.search(hook.get('files', ''), rel_path) is not None
+            and re.search(hook.get('exclude', '^$'), rel_path) is None)
+
+
+def _ty_gate_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'ty_gate_for_hook_wiring', REPO / 'scripts' / 'ty_gate.py')
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _paths_the_type_gate_checks() -> dict[str, list[str]]:
+    """Per scope of the gate: each file it names, every Python file under each
+    directory it names, and - a file that does not exist yet is the one the
+    trigger is for - a new module directly in, and one level below, each
+    directory."""
+    out: dict[str, list[str]] = {}
+    for name, scope in _ty_gate_module().SCOPES.items():
+        paths: list[str] = []
+        for entry in scope['dirs']:
+            if entry.endswith('.py'):
+                assert (REPO / entry).is_file(), f'{entry}: a ty scope names a file that is not there'
+                paths.append(entry)
+                continue
+            root = REPO / entry
+            assert root.is_dir(), f'{entry}: a ty scope names a directory that is not there'
+            found = sorted(str(p.relative_to(REPO)) for p in root.rglob('*.py'))
+            assert found, f'{entry}: a ty scope names a directory with no Python file'
+            paths += found
+            paths += [entry.rstrip('/') + '/a_module_added_tomorrow.py',
+                      entry.rstrip('/') + '/a_package_added_tomorrow/module.py']
+        out[name] = paths
+    return out
+
+
+class TestTypeGateHookRunsForEveryPathTheGateChecks:
+    """BUG-450. The type gate checks two scopes; the commit hook that runs it
+    had a hand-written trigger of its own (trading, data, simulation, strategy,
+    sdk.py), and seventeen files the gate holds to its rules were outside it:
+    the rebalancer (11) and the paper-sleeve code (4), both held at ZERO
+    diagnostics, and trader/config.py and trader/container.py, which decide
+    which account and mode a process acts on. A commit touching only those
+    skipped the hook and a new type error was committed unchecked."""
+
+    def test_every_path_in_a_scope_of_the_gate_triggers_the_hook(self):
+        hook = _pre_commit_hooks()['ty-gate']
+        missed = {
+            scope: [p for p in paths if not _hook_is_triggered_by(hook, p)]
+            for scope, paths in _paths_the_type_gate_checks().items()
+        }
+        missed = {scope: paths for scope, paths in missed.items() if paths}
+        assert not missed, (
+            'the type gate checks these paths and a commit that touches only '
+            'them does not run it - widen `files` of the ty-gate hook in '
+            f'.pre-commit-config.yaml: {missed}')
+
+    def test_the_gate_itself_and_its_baselines_trigger_the_hook(self):
+        """An edit to the gate's script or to a baseline is the edit most able
+        to loosen the gate; it is re-validated by the gate it changes."""
+        hook = _pre_commit_hooks()['ty-gate']
+        gate = _ty_gate_module()
+        own = ['scripts/ty_gate.py'] + sorted(
+            str(pathlib.Path(scope['baseline']).relative_to(gate.REPO))
+            for scope in gate.SCOPES.values())
+        missed = [p for p in own if not _hook_is_triggered_by(hook, p)]
+        assert not missed, f'the ty-gate hook is not triggered by {missed}'
+
+    def test_the_hook_still_runs_the_gate_at_commit(self):
+        """What the trigger is for is as it was: the entry, the stage, and that
+        the gate is handed no file names (it decides what it checks)."""
+        hook = _pre_commit_hooks()['ty-gate']
+        assert hook['entry'] == 'uv run python scripts/ty_gate.py'
+        assert hook['stages'] == ['pre-commit']
+        assert hook['pass_filenames'] is False
+        assert 'exclude' not in hook
+        assert 'always_run' not in hook
