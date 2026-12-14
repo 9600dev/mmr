@@ -29,7 +29,8 @@ snapshot-bearing fake SDK):
 The pin of the defect is tests/test_proposal_number_identity.py. The same through both
 real services - for every status the other proposal can be in: it is unchanged, no order
 goes out under its intent id, the strategy's own SELL does - is in
-tests/test_executor_proposal_bookkeeping_exits.py, with the comparison of every other exit.
+tests/test_executor_proposal_bookkeeping_exits.py, with the comparison of the exits that
+pass through the check (a resumed close) with it and without it.
 The other place a number is acted on - a stuck OPEN, on restart - is not changed: the
 owner's decision 13a.
 """

@@ -2038,9 +2038,9 @@ class AutoExecutor:
         ident = payload['ident']
         self.intents.update(intent, status='SUBMITTING', submitted_at=time.time())
         approve_started = False
-        # The proposal this attempt has in hand, if any: what the handler below
-        # reads to tell a failure that left a proposal behind from one that
-        # never created any.
+        # The proposal this attempt has in hand, if any: None until one is read
+        # from the intent or created. Bound here, before the `try`, so that the
+        # name is defined for its handler whatever raised first.
         proposal_id = None
         try:
             proposal_id = payload.get('proposal_id')
@@ -2074,13 +2074,6 @@ class AutoExecutor:
                 authority = not generation or (self.authority_check is not None and
                                                self.authority_check(intent['strategy'], generation))
                 if not authority or self.kill_switch or (not self.paper_trading and not self.live_armed):
-                    # The proposal first, the intent second. Left PENDING, the
-                    # proposal just created stays approvable for its lifetime,
-                    # and whoever approves it places a BUY under this intent's
-                    # id that no holding will ever own (BUG-13). A process
-                    # that stops between the two writes leaves a SUBMITTING
-                    # intent whose proposal is REJECTED: a restart resolves it.
-                    self._withdraw_unapproved_proposals(intent, 'opening authority revoked before approval')
                     self.intents.update(intent, status='REJECTED', error='opening authority revoked before approval')
                     return
             approve_started = True
@@ -2098,16 +2091,6 @@ class AutoExecutor:
                 # DEFERRED names the foreign orders and changes nothing).
                 self._defer_close(intent, deferral)
                 return
-            if action == 'BUY' and not approve_started and proposal_id is not None:
-                # An opening that failed with its proposal already created
-                # (the write of its number raised, or the authority check
-                # did) is filed REJECTED below like one that was refused, and
-                # leaves the same approvable proposal behind: withdraw it
-                # first. Only with a proposal in hand: when propose itself
-                # raised there is nothing to withdraw, and a store that could
-                # not be written is not asked again ahead of the exits queued
-                # behind this opening.
-                self._withdraw_unapproved_proposals(intent, f'opening failed before approval: {error}')
             # Even a connection error may occur after server receipt. The
             # absence of a reply is never proof that the broker did nothing:
             # UNKNOWN once approval began, REJECTED before it.
@@ -2197,79 +2180,6 @@ class AutoExecutor:
                      ', '.join(str(int(oid)) for oid in order_ids) or 'none reported')
         self._last_exec[(intent['strategy'], intent['conid'])] = time.time()
         self._reconcile_intent(intent)
-
-    def _withdraw_unapproved_proposals(self, intent: dict, reason: str) -> list[tuple[Optional[int], str]]:
-        """Withdraw every proposal of ``intent`` that could still be approved.
-
-        An opening that is refused after ``propose`` and before ``approve``
-        leaves the proposal it created PENDING for its whole lifetime (24 h).
-        Approved later by anyone - an operator, the dashboard, a loop reading
-        `mmr proposals` - it becomes an order under this intent's id. The
-        intent is REJECTED by then and reconciliation skips it, so the fill is
-        never attributed: shares at the broker with no holding and no stop.
-
-        Every PENDING proposal that carries this intent's ``client_intent_id``
-        is moved PENDING -> REJECTED by compare-and-swap, with ``reason``. The
-        rows are selected by IDENTITY, never by number: a number is not an
-        identity, a proposal whose number was never recorded is found too, and
-        no other intent's proposal - a close of the same strategy, an
-        operator's - can match. ``MMR.reject`` is deliberately not used: on a
-        row that has meanwhile become APPROVED it takes the stale-approval
-        branch, beside an order that may be in flight.
-
-        Returns what is LEFT, as ``(proposal number, status)`` pairs; empty
-        when no proposal of this intent can still become an order:
-
-        * ``(number, status)`` with the status the store holds - a proposal
-          of this intent that was not withdrawn and is neither REJECTED nor
-          EXPIRED. It had reached approval when it was read (APPROVED,
-          EXECUTED, FAILED), or the swap was lost and this is what it reads
-          now;
-        * ``(number, 'missing')`` - the number the intent recorded is carried
-          by no proposal of this intent, or the row went away under the swap;
-        * ``(recorded number or None, 'unreadable')`` - the store could not
-          be read or written.
-
-        A swap lost to REJECTED or EXPIRED leaves nothing. Anything left is
-        said once, at ERROR. Nothing is raised and the intent is not touched:
-        the caller files it exactly as it would have without this call.
-        """
-        intent_id = intent['intent_id']
-        recorded = intent['payload'].get('proposal_id')
-        left: list[tuple[Optional[int], str]] = []
-        failure = ''
-        try:
-            store = self._approval_proposal_store()
-            if store is None:
-                raise LookupError('the proposal store is unavailable to this executor')
-            found = [(int(row[0]), row[1]) for row in store.db.execute(
-                "SELECT id, status FROM trade_proposals "
-                "WHERE json_extract_string(metadata, '$.client_intent_id') = ? ORDER BY id",
-                [intent_id], fetch='all') or []]
-            for number, status in found:
-                if status == 'PENDING':
-                    if store.try_transition(number, 'PENDING', 'REJECTED', rejection_reason=reason):
-                        continue
-                    # The swap was lost: somebody moved the row first. What it
-                    # became decides whether it can still turn into an order.
-                    row = store.get(number)
-                    status = 'missing' if row is None else row.status
-                if status not in ('REJECTED', 'EXPIRED'):
-                    left.append((number, status))
-            if recorded is not None and all(int(recorded) != number for number, _status in found):
-                left.append((int(recorded), 'missing'))
-        except Exception as exc:
-            failure = f' ({type(exc).__name__}: {exc})'
-            left.append((recorded, 'unreadable'))
-        if left:
-            logging.error(
-                'auto-executor: OPEN intent %s for %s conId %s was abandoned before approval (%s), but not every '
-                'proposal created for it could be withdrawn: %s%s. Inspect with `mmr proposals show N`; reject only '
-                'if still PENDING; if APPROVED an order may go out under this intent\'s id and will not be attributed',
-                intent_id, intent['strategy'], intent['conid'], reason,
-                ', '.join(f'#{number} {status}' if number is not None else f'number not recorded, {status}'
-                          for number, status in left), failure)
-        return left
 
     def _recorded_proposal_is_foreign(self, intent: dict, proposal_id) -> bool:
         """Does the proposal that carries this NUMBER belong to somebody else?
@@ -3640,7 +3550,7 @@ class AutoExecutor:
         are the one DuckDB file. Where an SDK was handed another file, its
         store is the one ``approve`` reads, so that is the one asked. What an
         SDK exposes can also be a stand-in that only answers ``get``: that is
-        no store to withdraw from, and the executor's own is used.
+        not the proposal store, and the executor's own is used.
         """
         accessor = getattr(self._get_sdk(), '_proposal_store', None)
         try:

@@ -1,17 +1,20 @@
 """The proposal an attempt has in hand is a LOCAL of ``AutoExecutor._submit_intent``, and None until there is one.
 
-``_submit_intent`` binds ``proposal_id = None`` before its ``try``. The handler of that
-``try`` reads the local - not the intent's payload - to tell a failure that left a
-proposal behind from one that never created any:
+``_submit_intent`` binds ``proposal_id = None`` before its ``try``, so that the handler
+of that ``try`` can read the local - not the intent's payload - to tell a failure that
+left a proposal behind from one that never created any:
 
-* an opening that fails before approval withdraws its proposal only with one in hand
-  (BUG-13; tests/test_executor_refused_opening_proposal.py holds the handler's guard);
 * the unit that hands a close whose proposal cannot be created to the emergency close
-  (the owner's decision 47) keys on the same name: no proposal id in hand.
+  (the owner's decision 47) keys on that name: no proposal id in hand;
+* the repair of BUG-13 that was built with this line - an opening that fails before
+  approval withdraws its proposal, only with one in hand - read it there. That repair is
+  handed back to the owner (tests/test_executor_refused_opening_proposal.py says why), so
+  NOTHING in the handler reads the local today; the line is kept, under exactly this
+  name, for the two units that will.
 
-Nothing that RUNS can hold the line today. The first statement inside the ``try`` binds
-the name again, from a lookup in the intent's payload that cannot raise, so no handler
-ever sees the first binding. With the line removed, every test that drives the executor
+Nothing that RUNS can hold the line. The first statement inside the ``try`` binds the
+name again, from a lookup in the intent's payload that cannot raise, so no handler ever
+sees the first binding. With the line removed, every test that drives the executor
 passed when the unit that added it was reviewed (2,186 tests in 23 files), and mutmut's
 own mutant of it - ``''`` for None - is one that no test of the mutation oracle can kill.
 It is therefore held where it is written: in the source of the function that runs.
@@ -78,7 +81,8 @@ def test_the_proposal_in_hand_is_a_local_named_proposal_id_and_none_when_the_try
     assert function.name == '_submit_intent'
     assert _is_none_when_the_try_begins(function, NAME), (
         f'AutoExecutor._submit_intent must bind `{NAME} = None`, once, as a statement of its own body before its '
-        f'`try`: the handler of that `try` reads the local to know whether this attempt has a proposal in hand. '
+        f'`try`: it is what the handler of that `try` is to read to know whether this attempt has a proposal in '
+        f'hand. '
         f'Bound before the `try` by: '
         f'{[ast.unparse(statement) for statement in _bound_before_the_try(function, NAME)] or "nothing"}')
 

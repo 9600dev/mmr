@@ -4,13 +4,16 @@ Two situations, one question - may this opening still become an order?
 
 1. THE OPENING WAS REFUSED JUST BEFORE APPROVAL (authority revoked, kill switch
    set, live arm dropped while the proposal was being created). The intent is
-   filed REJECTED and nothing is approved. BUG-13, pinned below as strict
-   xfails until it was fixed: the proposal it created stayed PENDING and
-   approvable for its 24 h lifetime; a later approval placed an order that
-   carried the REJECTED intent's id, whose fill was never attributed - shares
-   at the broker with no holding, no stop. The proposal is now withdrawn with
-   the refusal (tests/test_executor_refused_opening_proposal.py) and the two
-   tests are ordinary tests.
+   filed REJECTED and nothing is approved. BUG-13 (strict xfails below): the
+   proposal it created stays PENDING and approvable for its 24 h lifetime; a
+   later approval places an order that carries the REJECTED intent's id, whose
+   fill is never attributed - shares at the broker with no holding, no stop.
+   A repair was built - the executor withdrew the proposal with the refusal -
+   and handed back: with the account SHORT by the time somebody approves the
+   leftover, that order is one the server classifies as an exit, it goes out
+   today, and the repair refused it. Whether it may is the owner's decision;
+   tests/test_executor_proposal_bookkeeping_exits.py states that order as it
+   goes out today.
 
 2. THE PROCESS DIED MID-SUBMISSION and a later process finds an OPEN intent with
    no broker order. It is retired ("never submitted") only on proof, in order:
@@ -87,8 +90,7 @@ def _revoked_opening(tmp_path, monkeypatch, cause):
 
 @pytest.mark.parametrize('cause', ['authority', 'kill-switch', 'live-arm'])
 def test_the_refusal_itself_holds_nothing_is_approved(tmp_path, monkeypatch, cause):
-    """The half that always worked, as the control for the two tests below
-    (strict xfails until BUG-13 was fixed)."""
+    """The half that works today, as the control for the two xfails."""
     executor, sdk, store, opening = _revoked_opening(tmp_path, monkeypatch, cause)
     try:
         assert opening['status'] == 'REJECTED'
@@ -101,6 +103,16 @@ def test_the_refusal_itself_holds_nothing_is_approved(tmp_path, monkeypatch, cau
         executor.intents.journal.close()
 
 
+# The two pins of BUG-13. Its repair - the refused opening withdraws its own proposal - was
+# built, and handed back by the review of fix unit U29 (2026-12-14): the module docstring.
+_BUG_13 = ('decision needed: new (BUG-13, review of fix unit U29) - {what}. The repair as built withdraws the '
+           'proposal with the refusal, and is handed back: approved later with the account SHORT by then, the '
+           'leftover is an order the server classifies as an exit, which goes out today and which the repair '
+           'refuses. Whether an abandoned opening\'s proposal may be withdrawn all the same is the owner\'s to say')
+
+
+@pytest.mark.xfail(strict=True, reason=_BUG_13.format(
+    what='an opening refused just before approval leaves its proposal PENDING and approvable'))
 @pytest.mark.parametrize('cause', ['authority', 'kill-switch', 'live-arm'])
 def test_a_refused_opening_leaves_no_approvable_proposal(tmp_path, monkeypatch, cause):
     executor, _sdk, store, opening = _revoked_opening(tmp_path, monkeypatch, cause)
@@ -112,6 +124,9 @@ def test_a_refused_opening_leaves_no_approvable_proposal(tmp_path, monkeypatch, 
         executor.intents.journal.close()
 
 
+@pytest.mark.xfail(strict=True, reason=_BUG_13.format(
+    what='the PENDING proposal a refused opening leaves behind is approved into an order whose fill no holding '
+         'ever owns'))
 def test_the_leftover_of_a_refused_opening_cannot_be_approved_into_an_order(native_submit_owner):  # noqa: F811
     """Real ``MMR.approve``, real proposal store, the coordinated Trader. A
     second actor - an operator, the dashboard, a loop reading `mmr proposals` -
