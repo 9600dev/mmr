@@ -192,8 +192,6 @@ def test_a_cost_stated_per_unit_at_adoption_puts_the_stop_below_the_instrument_s
     assert 0 < plan.stop_price < price
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-110: adopting an option or futures holding without a stated cost '
-                                       'prices its stop from the broker\'s per-contract average cost')
 @pytest.mark.parametrize('price, multiplier', [(5.00, 100), (5001.25, 50)])
 def test_a_holding_with_a_multiplier_adopted_without_a_cost_gets_a_stop_below_its_price_or_is_refused(
         tmp_path, monkeypatch, price, multiplier):
