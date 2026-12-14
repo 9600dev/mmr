@@ -250,6 +250,13 @@ class World:
 
         # `data migrate-symbols` and `strategies deploy` open a short-lived SDK of their own
         # (``trader.sdk.MMR(rpc_address=..., ...)`` then ``connect()``): it reaches this service.
+        # The CLI module is imported BEFORE the name is replaced: it binds the real class at its
+        # own top (`from trader.sdk import MMR`) and reads class attributes of it - `mmr cancel`
+        # asks `MMR._ENDED_ORDER_STATUSES` (BUG-235). Imported for the first time after the
+        # replacement it bound the stand-in function below instead, and `cancel` of a strategy's
+        # stop answered "AttributeError: 'function' object has no attribute ..." - in every run
+        # where no earlier test file had happened to import the CLI (integration of batch 9).
+        import trader.mmr_cli  # noqa: F401
         import trader.sdk
 
         def connected(*args, **kwargs):
