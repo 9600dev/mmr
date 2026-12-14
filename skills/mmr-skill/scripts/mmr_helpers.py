@@ -1715,18 +1715,25 @@ class MMRHelpers:
         return await _run_cli(*args, timeout=120)
 
     @staticmethod
-    async def universe_remove(name: str, symbol: str) -> str:
+    async def universe_remove(name: str, symbol: str, conid: Optional[int] = None) -> str:
         """
         Remove a symbol from a universe.
         Does NOT require trader_service.
 
         :param name: Universe name
-        :param symbol: Symbol to remove (e.g. "MSFT" or conId as string)
+        :param symbol: Symbol to remove (e.g. "MSFT"; a ticker, never a conId)
+        :param conid: The listing to remove, by conId. Required when the ticker
+            has two listings in that universe: without it the command removes
+            nothing and lists them.
 
         Example:
         result = await MMRHelpers.universe_remove("tech_stocks", "INTC")
+        result = await MMRHelpers.universe_remove("watch", "BHP", conid=4036812)
         """
-        return await _run_cli("universe", "remove", name, symbol)
+        args = ["universe", "remove", name, symbol]
+        if conid is not None:
+            args.extend(["--conid", str(conid)])
+        return await _run_cli(*args)
 
     @staticmethod
     async def universe_import(name: str, csv_file: str) -> str:

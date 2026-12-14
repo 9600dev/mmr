@@ -1801,6 +1801,9 @@ def build_parser() -> argparse.ArgumentParser:
     uni_remove_p = uni_sub.add_parser('remove', help='Remove a symbol from a universe')
     uni_remove_p.add_argument('name', help='Universe name')
     uni_remove_p.add_argument('symbol', help='Symbol to remove')
+    uni_remove_p.add_argument('--conid', type=int, default=None,
+                              help='The listing to remove, by conId: needed when the symbol has '
+                                   'two listings in that universe')
     uni_import_p = uni_sub.add_parser('import', help='Bulk import from CSV file')
     uni_import_p.add_argument('name', help='Universe name')
     uni_import_p.add_argument('csv_file', help='Path to CSV file')
@@ -15232,6 +15235,43 @@ def _handle_stream(args: argparse.Namespace):
         console.print('[dim]Stream stopped.[/dim]')
 
 
+def _rows_to_remove(definitions, symbol: str, conid: Optional[int] = None):
+    """What `universe remove NAME SYMBOL [--conid N]` takes out of one universe.
+
+    Returns ``(rows, listings)``. ``listings`` is one stored row per distinct
+    conId among the rows whose ticker equals ``symbol`` as written, in stored
+    order: what the ticker names in this universe. ``rows`` is what goes (the
+    objects of ``definitions`` themselves):
+
+    * no ``conid``, one listing: every row of that conId (one instrument
+      stored with two routes goes whole);
+    * no ``conid``, several listings: nothing - the caller names them and
+      asks for ``--conid`` (it used to remove the first, unnamed);
+    * ``conid``: the rows whose ticker equals ``symbol`` AND whose conId is
+      that number or its decimal text (a row `universe import` stored).
+
+    The SYMBOL is never read as a conId, and ``conid`` never selects a row of
+    another ticker. Pure: nothing is read or written.
+    """
+    named = [d for d in definitions if d.symbol == symbol]
+    listings = []
+    for d in named:
+        if not any(d.conId == seen.conId for seen in listings):
+            listings.append(d)
+    if conid is not None:
+        return [d for d in named if d.conId == conid or d.conId == str(conid)], listings
+    if len(listings) != 1:
+        return [], listings
+    return [d for d in definitions if d.conId == listings[0].conId], listings
+
+
+def _listing_words(definition) -> str:
+    """One stored listing as an operator tells it from another: conId, listing
+    venue, currency, security type."""
+    return (f'conId {definition.conId} ({definition.primaryExchange or definition.exchange}, '
+            f'{definition.currency}, {definition.secType})')
+
+
 def _handle_universe(mmr: MMR, args: argparse.Namespace):
     """Manage universes (CRUD operations)."""
     import pandas as pd
@@ -15322,15 +15362,36 @@ def _handle_universe(mmr: MMR, args: argparse.Namespace):
         if not universe.security_definitions:
             console.print(f'[yellow]Universe "{args.name}" is empty[/yellow]')
             return
-        match = universe.find_symbol(args.symbol)
-        if not match:
+        conid = getattr(args, 'conid', None)
+        rows, listings = _rows_to_remove(universe.security_definitions, args.symbol, conid)
+        if conid is None and not listings:
             console.print(f'[yellow]Symbol "{args.symbol}" not found in {args.name}[/yellow]')
             return
+        if not rows:
+            # Nothing is written: either the ticker names several listings
+            # in this universe and none was chosen, or --conid named no row
+            # of that ticker.
+            named = '; '.join(_listing_words(d) for d in listings)
+            if conid is None:
+                print_status(
+                    f'"{args.symbol}" names {len(listings)} listings in {args.name}: {named}. '
+                    f'Nothing removed: repeat the command with --conid N for the one to remove',
+                    success=False)
+            else:
+                print_status(
+                    f'No row of "{args.symbol}" with conId {conid} in {args.name}; nothing removed'
+                    + (f'. "{args.symbol}" is stored there as: {named}' if listings else ''),
+                    success=False)
+            return
+        going = {id(d) for d in rows}
         universe.security_definitions = [
-            d for d in universe.security_definitions if d.conId != match.conId
+            d for d in universe.security_definitions if id(d) not in going
         ]
         accessor.update(universe)
-        console.print(f'[green]Removed {match.symbol} from {args.name}[/green]')
+        if conid is None:
+            console.print(f'[green]Removed {args.symbol} from {args.name}[/green]')
+        else:
+            console.print(f'[green]Removed {args.symbol} (conId {conid}) from {args.name}[/green]')
 
     elif action == 'import':
         csv_path = Path(args.csv_file).expanduser()

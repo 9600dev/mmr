@@ -1203,8 +1203,6 @@ def test_remove_with_two_listings_under_one_ticker_takes_out_at_most_one_instrum
     assert stored(db, 'other') == [asx, adr]
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-97: `universe remove` with two listings under one ticker removes '
-                                       'the first and says "Removed BHP" without saying which (owner decision 23)')
 @pytest.mark.parametrize('first', ['adr', 'asx'])
 def test_remove_with_two_listings_under_one_ticker_never_drops_one_unnamed(db, capsys, first):
     """Whatever is removed is named by conId in what the operator is told (or nothing is)."""

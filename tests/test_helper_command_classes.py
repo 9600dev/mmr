@@ -426,6 +426,20 @@ def test_a_helper_that_changes_something_answers_an_expiry_unknown(name, call, c
     assert answer.startswith(f'UNKNOWN: `{command}` timed out after ') and 'unresponsive' not in answer
 
 
+def test_universe_remove_states_a_conid_only_when_it_is_given_one():
+    """`universe_remove(name, symbol)` types what it always typed; with `conid=` it adds
+    `--conid N`, which the command needs when the ticker has two listings in that universe
+    (BUG-97, decision 9). The option is the parser's, and still a state-changing command."""
+    _, run = _expired(lambda h: h.universe_remove('mining', 'BHP'))
+    assert run.cli_argv == ['universe', 'remove', 'mining', 'BHP']
+    answer, run = _expired(lambda h: h.universe_remove('mining', 'BHP', conid=4036812))
+    assert run.cli_argv == ['universe', 'remove', 'mining', 'BHP', '--conid', '4036812']
+    assert answer.startswith('UNKNOWN: `universe remove` timed out after ')
+    assert PARSER.parse_args(run.cli_argv).conid == 4036812
+    _, run = _expired(lambda h: h.universe_remove('mining', 'BHP', conid=0))
+    assert run.cli_argv == ['universe', 'remove', 'mining', 'BHP', '--conid', '0']
+
+
 def test_a_document_helper_that_changes_something_keeps_its_three_fields_and_gains_the_verdict():
     """`data download`, through the helper that hands back the JSON text."""
     import json
