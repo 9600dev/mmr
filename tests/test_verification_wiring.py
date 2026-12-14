@@ -308,18 +308,6 @@ _CROSSHAIR_EXCLUSIONS = {
     # Moving it to a module the checker can import (as WP-11 did for the
     # executor's other pure decisions) makes it a target and ends this entry.
     'trader.strategy.auto_executor.kept_close_by_time',
-    # D16 (BUG-45, decision 50). The body of events_for_proposal over lists:
-    # its rows are journal events of any shape (TradingEvent from the store,
-    # stand-ins in tests), annotated List[Any], and through such a parameter
-    # CrossHair explores nothing and confirms everything. The decision it
-    # makes for each order id is submission_span - precisely annotated, a
-    # TARGET, and a wrong body of it is reported with a counterexample. This
-    # function's own contract (a subsequence of the events given, nothing
-    # below the lower bound, one submission per order id, everything where a
-    # number was never re-used) is evaluated at run time on every call:
-    # tests/test_proposal_event_span.py runs it over generated journals and
-    # shows it refusing two wrong selections.
-    'trader.trading.proposal_outcome._selected_events',
 }
 
 
