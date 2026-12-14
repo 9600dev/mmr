@@ -239,6 +239,7 @@ def test_the_parent_says_a_note_once_per_instrument_level_and_value(tmp_path, mo
         worker._say_note(123, None)
         for not_a_note in NOT_A_NOTE:                                    # dropped, and never raised on
             worker._say_note(123, not_a_note)
+        worker._say_note([123], dict(note))                              # an instrument that cannot be a key
     tail = " (said by the strategy's process, where the value was whole; once for this value)"
     assert said_by(caplog, 'strategy_runtime') == [
         ('ERROR', f'strategy orb conId 123: {the_line_for(repr(""))}{tail}'),

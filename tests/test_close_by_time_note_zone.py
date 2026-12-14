@@ -117,6 +117,21 @@ def test_a_zone_that_cannot_place_the_time_on_that_day_is_an_error_not_an_except
     assert note['level'] == 'ERROR' and note['text'].endswith('could not be established')
 
 
+def test_a_session_clock_that_gives_no_offset_for_that_day_is_an_error_not_a_guess():
+    class NoOffset(dt.tzinfo):
+        def utcoffset(self, moment):
+            return None
+
+        def __str__(self):
+            return 'No/Offset'
+    bar = dt.datetime(2026, 7, 6, 20, 39, tzinfo=NoOffset())
+    note = close_by_time_note(NEW_YORK_1545, bar)
+    assert note['level'] == 'ERROR'
+    assert note['text'] == ('close_by_time=15:45:00 carried the time zone America/New_York, which is dropped: the '
+                            'time exit is read on the session clock (No/Offset); whether that is the instant the '
+                            'strategy named could not be established')
+
+
 @pytest.mark.parametrize('value', [dt.time(15, 45, tzinfo=dt.timezone.utc),
                                    dt.time(15, 45, tzinfo=dt.timezone(dt.timedelta(hours=-5)))],
                          ids=['UTC', 'a fixed offset'])
