@@ -146,15 +146,16 @@ cancel-all in step 2 has no isolation either. One that does not answer ends the
 command before any close is sent, although the handler carries on after a
 cancel-all that is REFUSED.
 
-Found while writing statement 5, and xfail(strict) under its own marker
-(NEW-WP-29-1): statement 3 is false for a refusal whose WORDS the console reads
-as markup. The report lines put the server's words between console tags without
+Found while writing statement 5 (NEW-WP-29-1, registered as BUG-126), and
+repaired since - its tests were xfail(strict) under a marker of their own until
+then: statement 3 was false for a refusal whose WORDS the console reads as
+markup. The report lines put the server's words between console tags without
 escaping them. Words that contain a closing tag - "[/stop 1090]", a path in
-brackets - raise inside the loop and end the liquidation there, with the
+brackets - raised inside the loop and ended the liquidation there, with the
 positions after it never attempted (the outcome of BUG-76, reached by a close
-that WAS answered); in the cancel-all's refusal they end it before any close.
-And words in [lower-case brackets] are dropped from the reason the caller
-reads. The properties of statements 4 and 5 draw their words without "[" for
+that WAS answered); in the cancel-all's refusal they ended it before any close.
+And words in [lower-case brackets] were dropped from the reason the caller
+read. The properties of statements 4 and 5 draw their words without "[" for
 that reason, and say so where they do.
 
 Found while writing statement 4 for a call that comes back with no answer, and
@@ -201,13 +202,6 @@ BUG_76 = pytest.mark.xfail(strict=True, reason=(
 CANCEL_UNANSWERED = pytest.mark.xfail(strict=True, reason=(
     'WP-29 finding (the BUG-76 family, no BUG id): a cancel-all that does not answer ends close-all-positions '
     'before any close is sent - the handler carries on after a REFUSED cancel but not after one that raises'))
-
-MARKUP_IN_THE_WORDS = pytest.mark.xfail(strict=True, reason=(
-    "NEW-WP-29-1: the report lines of close-all-positions put the server's words into console markup unescaped, so "
-    "words that contain a closing tag ('[/stop 1090]', a path in brackets) raise MarkupError inside the loop - the "
-    "positions after that close are never attempted although their stops were cancelled, and no close is sent at "
-    "all when they are the words of the cancel-all's refusal - and words in [lower-case brackets] are dropped from "
-    "the reason the caller reads"))
 
 NO_ANSWER_OBJECT = pytest.mark.xfail(strict=True, reason=(
     "NEW-WP-29-3: close-all-positions takes whatever the RPC client hands back for an answer - a close that comes "
@@ -360,7 +354,6 @@ class TestOneFailureNeverStrandsTheRest:
         assert Counter(rpc.orders) == _closes(book)
         assert result.returncode == 1
 
-    @MARKUP_IN_THE_WORDS
     @pytest.mark.parametrize('words', _READ_AS_A_CLOSING_TAG.values(), ids=list(_READ_AS_A_CLOSING_TAG))
     def test_a_refused_close_stops_nothing_whatever_its_words_look_like_to_the_console(self, words):
         """"Whatever happens to one close" includes what the server SAYS about it. The
@@ -375,7 +368,6 @@ class TestOneFailureNeverStrandsTheRest:
         assert Counter(rpc.orders) == _closes(book), f'attempted {[order.symbol for order in rpc.orders]}'
         assert words in result.flat and result.returncode == 1
 
-    @MARKUP_IN_THE_WORDS
     @pytest.mark.parametrize('words', _READ_AS_A_CLOSING_TAG.values(), ids=list(_READ_AS_A_CLOSING_TAG))
     def test_a_refused_cancel_stops_nothing_whatever_its_words_look_like_to_the_console(self, words):
         """The cancel-all is refused in such words (the property at the top has it
@@ -387,7 +379,6 @@ class TestOneFailureNeverStrandsTheRest:
         assert Counter(rpc.orders) == _closes(book), f'attempted {[order.symbol for order in rpc.orders]}'
         assert words in result.flat and result.returncode == 0
 
-    @MARKUP_IN_THE_WORDS
     def test_the_reason_for_a_refusal_reaches_the_caller_whole_brackets_and_all(self):
         """Statement 3: "for a refusal the server's own reason". Words in lower-case
         brackets raise nothing - both positions are attempted - but the console
