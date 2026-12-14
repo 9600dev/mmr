@@ -343,11 +343,12 @@ def run_exit(name, *, bookkeeping=True):
 
 
 @pytest.mark.parametrize('name', sorted(EXITS))
-def test_an_exit_goes_out_in_full_after_an_opening_that_was_abandoned(name):
+def test_every_exit_of_the_table_goes_out_in_full(name):
     """What happens today, and what any repair of BUG-13 has to keep: beside the proposal an
-    abandoned opening left behind, the exit goes out in full and nothing harmful is asked
-    for. (With the repair as built - that proposal withdrawn - each of these was driven
-    twice, with the withdrawal and without it: nothing but that proposal's own row differed.)"""
+    abandoned opening left behind - every entry of the table has one but the plain 'resumed
+    close' - the exit goes out in full and nothing harmful is asked for. (With the repair
+    as built - that proposal withdrawn - each of these was driven twice, with the withdrawal
+    and without it: nothing but that proposal's own row differed.)"""
     _scenario, sells = EXITS[name]
 
     done, heard = run_exit(name)
