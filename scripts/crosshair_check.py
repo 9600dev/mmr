@@ -568,6 +568,12 @@ TARGETS = [
     # other text-taking targets (the nine statuses, pair by pair, are a table
     # in tests/test_execution_intents_rules.py).
     ("trader.strategy.execution_intents.next_status", 10),
+    # D64 (BUG-23 / BUG-24, owner decision 11): which read `close` believes -
+    # the portfolio row's size when it is a finite number other than zero,
+    # otherwise the positions read's when that is one, otherwise none. Two
+    # optional floats in, so the postconditions are checked over NaN, the
+    # infinities, both zeros and None on either side.
+    "trader.trading.close_order.close_source",
 ]
 
 
