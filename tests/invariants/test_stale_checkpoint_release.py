@@ -17,17 +17,24 @@ Properties of record:
 
 * An exit is never stranded behind an order that ended while the service was
   down: it is placed, or a documented release succeeds and then it is placed.
-* What a COMPLETE execution snapshot reports as working is a subset of what
-  the broker of this session has working (the executor decides "protected"
-  and "must cancel first" from exactly that).
+* A COMPLETE execution snapshot never presents as observed on this connection
+  an order the broker did not report on it: every row it reports with a
+  working status either is in the broker's open-order answer of this
+  connection or says ``observedSinceReplay`` False, and no row that says True
+  is absent from that answer. (Owner decision 1, 2026-12-13: nothing
+  automatic - a row known only from the journal is reported, marked, until
+  the operator releases it; the executor decides "protected" and "must cancel
+  first" from these rows and the mark.)
 * The same order, when it IS still working at the broker, defers a foreign
   exit behind itself only - one reservation: its journal row adds nothing to
   what the live order holds - and ends when the broker says it ended.
 
-BUG-62 (gap G92) is pinned here as strict xfails. They fail at a46ee8a; the
-first XPASSes when a hydrated, never re-observed working row stops counting as
-evidence for reservations, the second when it stops being reported. What may
-count as an observation "in this session" is the owner's decision 17.
+BUG-62 (gap G92) was pinned here as strict xfails (they fail at a46ee8a). The
+owner's decision 1 (question 17i) settled what counts as an observation "in
+this session": a hydrated, never re-observed row goes on reserving - nothing
+is automatic - but it is marked, and the operator's settlement (`mmr
+reservations settle ... --attest`) releases it once this connection has
+replayed and re-read its open orders and nothing matches.
 
 Real stack throughout: the review harness's coordinated Trader, the real
 server journal, lifecycle tracker (journaled beside the database as in
@@ -167,12 +174,13 @@ def test_an_exit_is_not_stranded_behind_an_order_that_ended_while_the_service_wa
         f'the exit was never placed: first={first.error!r} second={getattr(second, "error", None)!r}')
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-62: a complete execution snapshot reports a hydrated row as a working order although '
-    "the broker's complete open-order answer of this session did not contain it"))
 @pytest.mark.parametrize('journaled_status', WORKING)
 def test_a_complete_snapshot_reports_no_working_order_the_broker_does_not_have(
         tmp_path, journaled_status):
+    """As restated for decision 1: the snapshot may LIST a working-status row
+    for an order the broker no longer has, provided the row says it was not
+    observed on this connection. What it may never do is present such an
+    order as observed."""
     async def scenario():
         server, _stop = await _restart_after_the_order_ended(tmp_path, LONG, journaled_status)
         try:
@@ -185,10 +193,12 @@ def test_a_complete_snapshot_reports_no_working_order_the_broker_does_not_have(
 
     snapshot, at_broker = asyncio.run(scenario())
     assert snapshot['complete'] and snapshot['orders_complete'] and snapshot['executions_complete']
-    reported = {(row.get('clientId', 0), row['orderId']) for row in snapshot['orders']
-                if row['status'] in WORKING}
-    assert reported <= at_broker, (
-        f'reported as working: {sorted(reported)}; working at the broker: {sorted(at_broker)}')
+    working = [row for row in snapshot['orders'] if row['status'] in WORKING]
+    assert working, 'the scenario: the journal row is reported'
+    assert all(isinstance(row.get('observedSinceReplay'), bool) for row in working), working
+    observed = {(row.get('clientId', 0), row['orderId']) for row in working if row['observedSinceReplay']}
+    assert observed <= at_broker, (
+        f'reported as observed: {sorted(observed)}; at the broker: {sorted(at_broker)}')
 
 
 async def _restart_after_an_end_with_no_fill_quantity(tmp_path):
