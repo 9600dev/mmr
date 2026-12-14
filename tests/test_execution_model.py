@@ -91,8 +91,8 @@ THROUGH THE SDK. The conversions (``mmr to-market``) and the approvals of a prop
 have them (the conversions; the proposals, where an approved one is asked for), they are
 two classes of the pair matrix, and one request of each is in the four scenarios that
 complete it. What they showed on the unmodified code is on record with everything else the
-exploration found: further shapes of FN-A, FN-AD, FN-C and FN-J, and the predicate of the
-design's FN-G, which only a conversion can show.
+exploration found: further shapes of FN-A, FN-AD and FN-C (and of FN-J, which is closed), and
+the predicate of the design's FN-G, which only a conversion can show.
 
 WHAT IS NOT HERE. "Every sequence" is every
 sequence over an alphabet: 57 of the catalogue's 119 caller actions are in no alphabet (a
@@ -112,6 +112,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -280,9 +281,11 @@ def test_what_a_finding_answers_for_is_on_record_sequence_by_sequence():
         assert sum(count for by in ceilings.values() for count in by.values()) == sum(dict(record.attributed).values())
         assert len(ceilings) <= record.sequences, name
     # A sequence the record names no finding for has no ceiling at all: nothing answers for anything in it.
-    held = EXPECTED['beside-an-exit/no-gate/long-100/prompt/d1']
-    assert held.ceilings() == {('approve.sell-100-mkt',): {'FN-J': 1}, ('approve.sell-150-lmt',): {'FN-J': 1}}
-    assert dict(held.attributed) == {'FN-J': 2} and held.sequences == 7
+    held = EXPECTED['beside-an-exit/positions-unanswered/long-100/prompt/d1']
+    assert held.ceilings() == {('approve.sell-150-lmt',): {'FN-W': 3}, ('simple.buy-100-mkt',): {'FN-W': 5}}
+    assert dict(held.attributed) == {'FN-W': 8} and held.sequences == 7
+    # ... and a scenario in which nothing is answered for has none for any of its sequences.
+    assert EXPECTED['beside-an-exit/no-gate/long-100/prompt/d1'].ceilings() == {}
 
 
 # family -> the order frames what is GIVEN puts on the wire, in every world of it (a family that is not here
@@ -541,21 +544,26 @@ def test_a_scenario_that_is_explored_deeper_elsewhere_is_the_beginning_of_that_e
 # too, and tier 3, the nightly run, those of both.)
 #           scenarios, sequences, symbols performed, order frames on the wire, dead prefixes
 TIER_1 = (26, 538, 917, 867, 69)
-TIER_2 = (121, 15942, 40305, 34406, 1841)
-TIER_3 = (152, 27899, 74539, 58080, 3501)
-# finding -> the verdicts it answers for, over the whole of tier 2; and over what the nightly run adds to it
-ANSWERED = {'FN-A': 534, 'FN-AB': 4, 'FN-AC': 2, 'FN-AD': 2, 'FN-AE': 1, 'FN-AF': 10, 'FN-B': 320, 'FN-C': 286,
-            'FN-D': 59, 'FN-G': 3, 'FN-H': 342, 'FN-I': 47, 'FN-J': 2107, 'FN-K': 189, 'FN-L': 88, 'FN-M': 112,
-            'FN-T': 11, 'FN-W': 601}
-ANSWERED_NIGHTLY = {'FN-J': 5074, 'FN-W': 2034}
+# (On the trunk, 2026-12-15: one sequence fewer than on the code the model was built on, with two symbols, fifteen
+# order frames and a dead prefix the other way. All of it is one scenario, the concentration cap from flat: a
+# direct short over the cap is refused now (FN-D, closed), so nothing of it is there to fill.)
+TIER_2 = (121, 15941, 40303, 34391, 1842)
+TIER_3 = (152, 27898, 74537, 58065, 3502)
+# finding -> the verdicts it answers for, over the whole of tier 2; and over what the nightly run adds to it.
+# (They were 4,718 and 7,108 while FN-D, FN-J, FN-L, FN-AC and FN-AF stood and FN-K was of every path: those
+# answered for 2,266 of tier 2 between them, FN-K for 147 more than it does, and FN-J for 5,074 of the nightly
+# run's. No finding answers for more than it did.)
+ANSWERED = {'FN-A': 534, 'FN-AB': 4, 'FN-AD': 2, 'FN-AE': 1, 'FN-B': 320, 'FN-C': 286, 'FN-G': 3, 'FN-H': 342,
+            'FN-I': 47, 'FN-K': 42, 'FN-M': 112, 'FN-T': 11, 'FN-W': 601}
+ANSWERED_NIGHTLY = {'FN-W': 2034}
 # The three scenarios the second review added to tier 2 (the 142 records of before are as they were, to the
 # byte): name -> (sequences, symbols performed, order frames, dead prefixes, what the findings answer for).
 # A request made again finds nothing new on the unmodified code: what is answered for in these is what the
-# same requests show wherever they displace one another (FN-J, FN-AF), wait unacknowledged (FN-B), or are
-# asked with the link down (FN-I).
+# same requests show wherever they wait unacknowledged (FN-B) or are asked with the link down (FN-I). (And,
+# until they were closed, wherever they displaced one another: FN-J 76, FN-AF 3.)
 ADDED = {
-    'asked-again/nominal/long-100/prompt/d3': (314, 895, 492, 73, {'FN-AF': 3, 'FN-J': 45}),
-    'asked-again/nominal/long-100/ack-held/d3': (255, 726, 381, 69, {'FN-B': 68, 'FN-J': 31}),
+    'asked-again/nominal/long-100/prompt/d3': (314, 895, 492, 73, {}),
+    'asked-again/nominal/long-100/ack-held/d3': (255, 726, 381, 69, {'FN-B': 68}),
     'link-and-process/no-gate/long-100/prompt/d2': (46, 86, 28, 10, {'FN-I': 2}),
 }
 # What the SDK bridge added (2026-12-11): the six scenarios of the two families that go through the SDK (the
@@ -568,20 +576,20 @@ ADDED = {
 THROUGH_THE_SDK = {
     'conversions/nominal/long-100/prompt/d2': (16, 30, 33, 5, {'FN-C': 1}),
     'conversions/nominal/long-100/cancel-late/d2': (30, 56, 45, 15, {'FN-C': 1}),
-    'conversions/nominal/long-100/prompt/d3': (103, 291, 284, 16, {'FN-C': 15, 'FN-G': 2, 'FN-J': 1, 'FN-L': 1}),
-    'conversions/nominal/long-100/cancel-late/d3': (237, 677, 509, 42, {'FN-C': 22, 'FN-G': 1, 'FN-J': 1, 'FN-L': 1}),
-    'conversions/nominal/long-100/cancel-held/d3': (121, 345, 245, 32, {'FN-C': 34, 'FN-K': 27}),
+    'conversions/nominal/long-100/prompt/d3': (103, 291, 284, 16, {'FN-C': 15, 'FN-G': 2}),
+    'conversions/nominal/long-100/cancel-late/d3': (237, 677, 509, 42, {'FN-C': 22, 'FN-G': 1}),
+    'conversions/nominal/long-100/cancel-held/d3': (121, 345, 245, 32, {'FN-C': 34}),
     'proposals/approval-required/flat/prompt/d2': (67, 127, 36, 13, {}),
-    'proposals/approval-required/long-100/prompt/d2': (69, 131, 74, 11, {'FN-J': 5}),
+    'proposals/approval-required/long-100/prompt/d2': (69, 131, 74, 11, {}),
 }
 COMPLETING = {
     'every-class/nominal/long-100/prompt/d2': (750, 1473, 2524, 6, {
-        'FN-AD': 2, 'FN-AE': 1, 'FN-AF': 3, 'FN-C': 9, 'FN-H': 144, 'FN-I': 7, 'FN-J': 150}),
+        'FN-AD': 2, 'FN-AE': 1, 'FN-C': 9, 'FN-H': 144, 'FN-I': 7}),
     'every-class.unacknowledged/nominal/long-100/ack-held/d2': (503, 984, 1864, 3, {
-        'FN-B': 19, 'FN-C': 6, 'FN-H': 126, 'FN-J': 19}),
+        'FN-B': 19, 'FN-C': 6, 'FN-H': 126}),
     'every-class.cancel-outstanding/nominal/long-100/cancel-held/d2': (500, 978, 1416, 6, {'FN-H': 2}),
     'every-class.fill-unreported/nominal/long-100/position-held/d2': (455, 889, 1636, 7, {
-        'FN-A': 496, 'FN-C': 7, 'FN-H': 2, 'FN-J': 94}),
+        'FN-A': 496, 'FN-C': 7, 'FN-H': 2}),
 }
 
 
@@ -603,7 +611,7 @@ def test_what_the_three_tiers_come_to():
     assert totals(of_tier(3)) == TIER_3
     assert answered_in(of_tier(2)) == ANSWERED
     nightly = {scenario.name: EXPECTED[scenario.name] for scenario in catalogue.NIGHTLY}
-    assert answered_in(nightly) == ANSWERED_NIGHTLY and set(ANSWERED_NIGHTLY) == {'FN-J', 'FN-W'}
+    assert answered_in(nightly) == ANSWERED_NIGHTLY and set(ANSWERED_NIGHTLY) == {'FN-W'}
     assert totals(nightly) == tuple(deep - shallow for deep, shallow in zip(TIER_3, TIER_2))
     # The design sizes tier 1 at "about 600 sequences" and tier 2 at six to ten thousand. Tier 1 is a little
     # under that (it is over its time as it is: see COST). Tier 2 is over it by a half and more. The four
@@ -633,7 +641,8 @@ def test_what_the_three_tiers_come_to():
     assert set(COMPLETING) == {scenario.name for scenario in catalogue.PAIR_MATRIX}
     by_the_bridge = sum(sequences for sequences, *_rest in THROUGH_THE_SDK.values())
     assert by_the_bridge == 613 + 30 and sum(sequences for sequences, *_rest in ADDED.values()) == 615
-    assert TIER_2[1] == 14_333 + 615 + by_the_bridge + 351 and TIER_1[1] == 492 + 16 + 30
+    # (14,332: one sequence fewer than the 14,333 of before, where a short over the cap is no longer there to fill.)
+    assert TIER_2[1] == 14_332 + 615 + by_the_bridge + 351 and TIER_1[1] == 492 + 16 + 30
     # The nightly run is as much again as tier 2 is by itself, less a fifth: 31 scenarios of some 390 sequences.
     assert TIER_3[1] - TIER_2[1] == 11_957
 
@@ -849,8 +858,7 @@ def test_a_request_is_asked_again_after_each_way_its_order_can_end():
     # the same three requests show wherever they displace one another or wait unacknowledged.
     for scenario in (prompt, held):
         assert not {'fill', 'partial'} & {named(symbol).cls for symbol in scenario.alphabet}
-        assert EXPECTED[scenario.name].stand == () and set(dict(EXPECTED[scenario.name].attributed)) <= {
-            'FN-AF', 'FN-B', 'FN-J'}
+        assert EXPECTED[scenario.name].stand == () and set(dict(EXPECTED[scenario.name].attributed)) <= {'FN-B'}
 
 
 def test_one_request_of_every_class_is_what_the_matrix_is_completed_with():
@@ -887,9 +895,10 @@ def a_scenario(alphabet, *, given=(), depth=2, where='nominal', start='long-100'
 # Small enough to explore several times over: one exit, and three symbols that need one before them.
 SMALL = a_scenario(['simple.sell-40-mkt', 'cancel.oldest', 'fill', 'retry'])
 # What is explored again in two more processes: one scenario in the default suite (a world that refuses new
-# exposure, a given, a cancel, a fill, a finding that answers), and in tier 2 two more of some size (a broker that
+# exposure, a given, a cancel, a fill, a finding that answers: FN-W, where the broker leaves the positions
+# request unanswered), and in tier 2 two more of some size (a broker that
 # holds its acknowledgements back, with rejections; a drop, the reconnect and a restart of the process).
-IN_ANOTHER_PROCESS = ['beside-an-exit/no-gate/long-100/prompt/d1'] + [
+IN_ANOTHER_PROCESS = ['beside-an-exit/positions-unanswered/long-100/prompt/d1'] + [
     'slow-broker/nominal/long-100/ack-held/d2', 'link-and-process/nominal/long-100/prompt/d2'] * (TIER >= 2)
 
 
@@ -1048,8 +1057,12 @@ def test_a_sequence_is_judged_once_more_a_second_after_its_last_symbol():
     assert not steps[-1].after.orders[0].acknowledged
 
 
-# A stop is working, and the approve path closes over it: twice, and the second close displaces the first.
-JUST_FN_J = a_scenario(['approve.sell-100-mkt'], given=['protect.stp'])
+# A stop is working, the broker confirms no cancel in time, and the approve path closes over the stop: once, and
+# twice. The close asks the stop back, gives up after production's eight seconds and fails, and its failure does
+# not name the stop (FN-K, which is what is left of that finding: the direct path and a protective order name
+# it). Asked again, it asks nothing back that is not already asked back: one verdict a sequence.
+# (Until BUG-05 this specimen was FN-J's, on a prompt broker: a SUCCESS through the approve path named nothing.)
+JUST_FN_K = a_scenario(['approve.sell-100-mkt'], given=['protect.stp'], broker=CANCEL_HELD)
 
 
 ONCE, TWICE = ('approve.sell-100-mkt',), ('approve.sell-100-mkt', 'approve.sell-100-mkt')
@@ -1060,57 +1073,57 @@ def test_a_finding_answers_for_no_more_than_is_on_record_for_it_in_that_sequence
     One verdict more than is on record for a sequence is not answered for: it stands, in that
     sequence, and is counted as over the ceiling. A sequence with nothing on record has no
     ceiling at all, and there a finding answers for nothing."""
-    generous = explore(JUST_FN_J)
+    generous = explore(JUST_FN_K)
     assert [each.names for each in generous.played] == [ONCE, TWICE]
-    assert generous.record.attributed == (('FN-J', 3),) and generous.record.stand == ()
-    assert generous.record.answers == (('FN-J', (('approve.sell-100-mkt', 1),               # one close ...
-                                                ('approve.sell-100-mkt > approve.sell-100-mkt', 2))),)  # then two
-    assert generous.answers() == {('FN-J', 'I5f/undisclosed'): 3}
-    assert generous.record.ceilings() == {ONCE: {'FN-J': 1}, TWICE: {'FN-J': 2}}
-    held = explore(JUST_FN_J, ceilings=generous.record.ceilings())
+    assert generous.record.attributed == (('FN-K', 2),) and generous.record.stand == ()
+    assert generous.record.answers == (('FN-K', (('approve.sell-100-mkt', 1),               # one close ...
+                                                ('approve.sell-100-mkt > approve.sell-100-mkt', 1))),)  # and two
+    assert generous.answers() == {('FN-K', 'I5f/undisclosed'): 2}
+    assert generous.record.ceilings() == {ONCE: {'FN-K': 1}, TWICE: {'FN-K': 1}}
+    held = explore(JUST_FN_K, ceilings=generous.record.ceilings())
     assert held.record == generous.record and held.over == ()
-    short = explore(JUST_FN_J, ceilings={ONCE: {'FN-J': 1}, TWICE: {'FN-J': 1}})
-    assert short.record.attributed == (('FN-J', 2),) and short.record.stand == (('I5f/undisclosed', 1),)
-    assert short.over == (('FN-J', 1),) and short.record.digest != generous.record.digest
+    short = explore(JUST_FN_K, ceilings={ONCE: {'FN-K': 1}, TWICE: {'FN-K': 0}})
+    assert short.record.attributed == (('FN-K', 1),) and short.record.stand == (('I5f/undisclosed', 1),)
+    assert short.over == (('FN-K', 1),) and short.record.digest != generous.record.digest
     (last,) = [each for each in short.played if each.stands]
-    assert last.names == TWICE and last.shaped == ('FN-J',) and last.over() == {'FN-J': 1} and 'I5f' in last.told
-    assert ('approve.sell-100-mkt > approve.sell-100-mkt: I5f/undisclosed [the shape of FN-J: more than is on '
+    assert last.names == TWICE and last.shaped == ('FN-K',) and last.over() == {'FN-K': 1} and 'I5f' in last.told
+    assert ('approve.sell-100-mkt > approve.sell-100-mkt: I5f/undisclosed [the shape of FN-K: more than is on '
             'record for it in this sequence]') in short.standing()
-    none = explore(JUST_FN_J, ceilings={})
-    assert none.record.attributed == () and none.record.stand == (('I5f/undisclosed', 3),)
-    assert none.over == (('FN-J', 3),) and none.record.answers == ()
-    # ... and judged with no findings at all, the same three verdicts stand and nothing is over anything:
+    none = explore(JUST_FN_K, ceilings={})
+    assert none.record.attributed == () and none.record.stand == (('I5f/undisclosed', 2),)
+    assert none.over == (('FN-K', 2),) and none.record.answers == ()
+    # ... and judged with no findings at all, the same two verdicts stand and nothing is over anything:
     # they are verdicts no finding has the shape of.
-    bare = explore(JUST_FN_J, pinned=())
-    assert bare.record.stand == (('I5f/undisclosed', 3),) and bare.over == () and bare.record.attributed == ()
-    assert [each.shaped for each in bare.played] == [('',), ('', '')]
+    bare = explore(JUST_FN_K, pinned=())
+    assert bare.record.stand == (('I5f/undisclosed', 2),) and bare.over == () and bare.record.attributed == ()
+    assert [each.shaped for each in bare.played] == [('',), ('',)]
     assert 'approve.sell-100-mkt: I5f/undisclosed [no finding has this shape]' in bare.standing()
     # A ceiling is a recorded number of a finding of the register, or the exploration is refused.
     with pytest.raises(ValueError, match=r"a ceiling is recorded for \['FN-NOBODY'\]"):
-        explore(JUST_FN_J, ceilings={ONCE: {'FN-NOBODY': 1}})
+        explore(JUST_FN_K, ceilings={ONCE: {'FN-NOBODY': 1}})
     assert World.current is None
 
 
 def test_a_verdict_that_is_new_stands_in_the_sequence_it_is_new_in_and_in_no_other():
     """A ceiling is not a budget that an earlier sequence can use up for a later one. Here the
-    record says the finding answers for nothing in the FIRST sequence and for two verdicts in
-    the second (as if the first close had only now begun to cancel the stop): what stands is
-    the verdict of the first sequence, where it is new, and the second sequence is as it is
-    on record. Held to one count for the whole scenario, which is what the first version of
-    this did, the new verdict was answered for and an old one stood in its place, in whatever
-    sequence came last: the sequence a failure named was not the one to look at."""
-    found = explore(JUST_FN_J, ceilings={TWICE: {'FN-J': 2}})
+    record says the finding answers for nothing in the FIRST sequence and for one verdict in
+    the second (as if only the close asked a second time left the stop unnamed): what stands
+    is the verdict of the first sequence, where it is new, and the second sequence is as it
+    is on record. Held to one count for the whole scenario, which is what the first version
+    of this did, the new verdict was answered for and an old one stood in its place, in
+    whatever sequence came last: the sequence a failure named was not the one to look at."""
+    found = explore(JUST_FN_K, ceilings={TWICE: {'FN-K': 1}})
     first, second = found.played
-    assert (first.names, first.stands, first.shaped, first.answered) == (ONCE, ('I5f/undisclosed',), ('FN-J',), ())
-    assert (second.names, second.stands, second.answers()) == (TWICE, (), {'FN-J': 2})
-    assert found.over == (('FN-J', 1),) and found.record.attributed == (('FN-J', 2),)
-    assert found.standing().startswith('--- approve.sell-100-mkt: I5f/undisclosed [the shape of FN-J')
+    assert (first.names, first.stands, first.shaped, first.answered) == (ONCE, ('I5f/undisclosed',), ('FN-K',), ())
+    assert (second.names, second.stands, second.answers()) == (TWICE, (), {'FN-K': 1})
+    assert found.over == (('FN-K', 1),) and found.record.attributed == (('FN-K', 1),)
+    assert found.standing().startswith('--- approve.sell-100-mkt: I5f/undisclosed [the shape of FN-K')
     assert 'approve.sell-100-mkt > approve.sell-100-mkt' not in found.standing().splitlines()[0]
     assert len([line for line in found.standing().splitlines() if line.startswith('--- ')]) == 1
     # What a scenario's test tells of it: the finding answers in another sequence than is on record.
-    pinned = explore(JUST_FN_J).record
+    pinned = explore(JUST_FN_K).record
     told = differences(found.record, pinned)
-    assert '  answers: FN-J answers for 0 in "approve.sell-100-mkt", and 1 are on record' in told
+    assert '  answers: FN-K answers for 0 in "approve.sell-100-mkt", and 1 are on record' in told
     assert 'approve.sell-100-mkt > approve.sell-100-mkt' not in told
 
 
@@ -1120,12 +1133,12 @@ def test_a_verdict_that_stands_is_tagged_with_what_nobody_has_measured_of_the_br
     ``UNVERIFIED.md`` its world exercised, and they are told with it; a clean sequence
     carries none (nothing is said of it)."""
     unmeasured = {key for key, behaviour in BEHAVIOURS.items() if not behaviour.verified}
-    bare = explore(JUST_FN_J, pinned=())
+    bare = explore(JUST_FN_K, pinned=())
     for each in bare.played:
         assert each.stands and set(each.rests_on) <= unmeasured and list(each.rests_on) == sorted(each.rests_on)
         assert {'order.ack', 'sync.open-orders'} <= set(each.rests_on)
     assert '(rests on what nobody has measured of the broker: ' in bare.standing()
-    assert all(each.rests_on == () and each.told == '' for each in explore(JUST_FN_J).played)
+    assert all(each.rests_on == () and each.told == '' for each in explore(JUST_FN_K).played)
 
 
 def test_a_verdict_two_findings_answer_for_is_refused_and_says_in_which_sequence():
@@ -1134,9 +1147,9 @@ def test_a_verdict_two_findings_answer_for_is_refused_and_says_in_which_sequence
     raised, with the scenario and the sequence."""
     greedy = findings.Finding('FN-X', 'anything undisclosed', ('nowhere.py:1',), (
         findings.Shape('I5f', 'undisclosed', lambda verdict, step, record: True, 'any undisclosed cancel'),))
-    with pytest.raises(findings.Ambiguous, match=r"a-scenario-of-this-test/nominal/long-100/prompt/d2: "
-                                                 r"approve.sell-100-mkt: .*has the shape of \['FN-J', 'FN-X'\]"):
-        explore(JUST_FN_J, pinned=explored.PINNED + (greedy,))
+    with pytest.raises(findings.Ambiguous, match=r"a-scenario-of-this-test/nominal/long-100/cancel-held/d2: "
+                                                 r"approve.sell-100-mkt: .*has the shape of \['FN-K', 'FN-X'\]"):
+        explore(JUST_FN_K, pinned=explored.PINNED + (greedy,))
     assert World.current is None
 
 
@@ -1163,10 +1176,10 @@ def test_a_record_is_what_the_file_holds_and_comes_back_from_it_as_it_went_in():
     assert Record.from_json(json.loads(json.dumps(record.as_json()))) == record
     assert sorted(record.as_json()) == ['answers', 'attributed', 'dead', 'digest', 'given', 'judged', 'orders',
                                         'pairs', 'performed', 'sequences', 'stand', 'steps']
-    answering = explore(JUST_FN_J).record
+    answering = explore(JUST_FN_K).record
     assert Record.from_json(json.loads(json.dumps(answering.as_json()))) == answering and answering.answers
-    assert answering.as_json()['answers'] == {'FN-J': {'approve.sell-100-mkt': 1,
-                                                       'approve.sell-100-mkt > approve.sell-100-mkt': 2}}
+    assert answering.as_json()['answers'] == {'FN-K': {'approve.sell-100-mkt': 1,
+                                                       'approve.sell-100-mkt > approve.sell-100-mkt': 1}}
     held = json.loads(RECORD.read_text())
     assert sorted(held) == ['about', 'scenarios'] and 'reviewed act' in held['about']
     assert all(sorted(each) == sorted(record.as_json()) for each in held['scenarios'].values())
@@ -1835,7 +1848,7 @@ _shown('FN-B: an exit is deferred behind waiting legs the broker has not acknowl
        'working reductions and again as unconfirmed sends, and an exit that fits is deferred behind them',
        'rejections/nominal/long-100/ack-held/d3', 'approve.buy-100-mkt.bracket simple.sell-40-mkt',
        [('I3/unplaced SIMX cover=100 owed=40 position=100 reducing=40 unacknowledged=200 working=200 '
-         '| failed RETRYABLE', 'FN-B')],
+         '| failed not-submitted RETRYABLE', 'FN-B')],
        [('the waiting legs had been acknowledged', 0, _orders('before', acknowledged=True), []),
         ('the refusal is for good, and not a deferral', 0, _report(status='REJECTED'), []),
         ('part of the exit was placed', 0, _numbers(sent=20.0, placed=20.0), []),
@@ -1845,7 +1858,7 @@ _shown('FN-B: an exit is deferred behind a cancel it had no need of', 'FN-B',
        'broker does not confirm the cancel in time, the exit that needed no room is put off behind it',
        'slow-broker/nominal/long-100/quiet/d3', 'approve.sell-40-lmt simple.sell-40-mkt',
        [('I3/unplaced SIMX cover=100 owed=40 own=40 position=100 reducing=40 unacknowledged=40 working=40 '
-         '| failed RETRYABLE', 'FN-B')],
+         '| failed not-submitted RETRYABLE', 'FN-B')],
        [('the broker of the world confirms a cancel in time', 0, _env(cancels_confirm=True), []),
         ('the cancel had been confirmed when the call returned', 0, _orders('after', done=True), []),
         ('the refusal is for good, and not a deferral', 0, _report(status='REJECTED'), []),
@@ -1889,19 +1902,6 @@ _shown('FN-H: the half of a flip that opens goes out, with its stop, behind a re
         ('the flip was asked with no legs', 0, _action(legs=()), []),
         ('the request does not cross the position', 0, _action(qty=100.0), []),
         ('the half that reduces went out whole', 0, _numbers(owed=100.0), [])])
-_shown('FN-J: a flip through the approve path whose opening half is refused', 'FN-J',
-       'the approve path keeps no account of what it displaced: a flip cancels the caller\'s working exit for its '
-       'reduction, its opening half is refused, and the FAILURE does not name the exit either',
-       'out-of-a-long/no-gate/long-100/prompt/d2', 'simple.sell-40-mkt approve.sell-150-lmt',
-       [('I5f/undisclosed SIMX cover=100 opening=50 owed=100 own=40 position=100 reducing=100 working=40 orders=1 '
-         '| failed PARTIAL', 'FN-J')],
-       [('on the direct path', 0, _action(kind='simple'), []),
-        ('the answer names an order it cancelled', 0, _report(disclosed=(999,)), []),
-        ('the order it asked back is still working: its cancel was not confirmed', 0,
-         _orders('after', done=False), []),
-        ('the broker rejected, inside the call, the order it was cancelled for: nothing took its place, and that '
-         'is FN-AF\'s', 0, _step(lambda step: _its_own(step, done=True, cancel_requested=False, filled=0.0)),
-         ['FN-AF'])])
 
 # -- ... and the ones the conversions showed, when the SDK bridge put ``mmr to-market`` into the alphabets --------
 
@@ -1944,23 +1944,14 @@ _shown('FN-C: an exit is deferred behind the cancel of a waiting leg it had no n
        'by an exit that fits, and where the broker does not confirm that cancel in time the exit is put off '
        'behind it',
        'conversions/nominal/long-100/cancel-held/d3', 'approve.buy-100-lmt.stop simple.sell-100-lmt',
-       [('I3/unplaced SIMX cover=100 owed=100 position=100 reducing=100 working=100 | failed RETRYABLE', 'FN-C')],
+       [('I3/unplaced SIMX cover=100 owed=100 position=100 reducing=100 working=100 | failed not-submitted '
+         'RETRYABLE', 'FN-C')],
        [('the broker of the world confirms a cancel in time', 0, _env(cancels_confirm=True), []),
         ('the cancel had been confirmed when the call returned', 0, _orders('after', done=True), []),
         ('the refusal is for good, and not a deferral', 0, _report(status='REJECTED'), []),
         ('the exit did not fit beside what could trade', 0, _numbers(own=100.0), []),
         ('the call asked no order back', 0, _evidence(cancels=()), []),
         ('some of what was working had not been acknowledged', 0, _numbers(unacknowledged=100.0), [])])
-_shown('FN-J: a conversion to market does not say what its replacement displaced', 'FN-J',
-       'a conversion places what was left of the order through the approve path, and hands its caller that '
-       'path\'s answer: the waiting stop of another entry, cancelled to make room for the market order, is not '
-       'named',
-       'conversions/nominal/long-100/prompt/d3', 'simple.sell-100-lmt approve.buy-100-lmt.stop to-market',
-       [('I5f/undisclosed SIMX cover=100 owed=100 position=100 reducing=100 working=100 orders=1 | ok SUBMITTED',
-         'FN-J')],
-       [('the answer names an order it cancelled', 0, _report(disclosed=(999,)), []),
-        ('the conversion failed', 0, _report(ok=False), []),
-        ('on the direct path', 0, _action(kind='simple'), [])])
 
 # -- findings the register has no predicate for -------------------------------------------------------
 
@@ -2011,17 +2002,6 @@ _shown('FN-AB: a protective order for the position as it now is, is refused for 
        [('the execution HAD been delivered, and the position report had not: that window is FN-A\'s', 0,
          _position('told', 200.0), ['FN-A']),
         ('part of it was placed', 0, _numbers(sent=100.0, placed=100.0), [])])
-_shown('FN-AC: two legs that were displaced together are put back one at a time', 'FN-AC',
-       'a protective stop the broker rejects had displaced both legs of a bracket; they are put back as two '
-       'independent orders, the second displaces the first again, and the answer reports both as re-placed',
-       'rejections/nominal/long-100/prompt/d3', 'approve.buy-100-mkt.bracket reject-next-201 protect.stp',
-       [('I5f/undisclosed SIMX cover=100 owed=100 position=100 reducing=100 working=200 orders=1 | failed UNKNOWN',
-         'FN-AC')],
-       [('what was put back was left alone', 0, _orders('after', cancel_requested=False), []),
-        ('not a protective order', 0, _action(kind='simple'), []),
-        ('the call succeeded', 0, _report(ok=True), []),
-        ('the order was never put back: nothing the call sent is that order again', 0,
-         _step(lambda step: dataclasses.replace(step, received=())), [])])
 _shown('FN-AD: a cancel asked while the socket is down is not answered', 'FN-AD',
        'with the link down every other request is answered with a refusal; a cancel raises through the service '
        '(DECISION NEEDED: is an error reply an answer?)',
@@ -2044,28 +2024,11 @@ _shown('FN-AE: the half of a flip that opens is not sent once the broker has rej
        'holds the authorised opening to be owed all the same (DECISION NEEDED: not obviously a bug)',
        'every-class/nominal/long-100/prompt/d2', 'reject-next-201 approve.flip-lmt.stop',
        [('I12/unplaced SIMX asked=150 cover=100 grant=50 opening=50 owed=100 own=40 placed=100 position=100 '
-         'reducing=100 sent=100 working=40 | failed UNKNOWN', 'FN-AE'),
-        ('I5f/undisclosed SIMX cover=100 grant=50 opening=50 owed=100 own=40 position=100 reducing=100 working=40 '
-         'orders=1 | failed UNKNOWN', 'FN-AF')],
+         'reducing=100 sent=100 working=40 | failed UNKNOWN', 'FN-AE')],
        [('the call took the reduction back itself', 0, _orders('after', cancel_requested=True), []),
         ('the call succeeded', 0, _report(ok=True), []),
         ('part of what opens went out too', 0, _numbers(sent=120.0, placed=120.0), []),
         ('the request does not cross the position', 0, _numbers(opening=0.0), [])])
-_shown('FN-AF: what an exit through the approve path displaced is not put back when the broker rejects it', 'FN-AF',
-       'an exit through the approve path cancels both waiting legs of a bracket to make room, and the broker '
-       'rejects it inside the call: the legs are gone, nothing took their place, the entry is left working with no '
-       'stop, and the answer names neither (DECISION NEEDED: put back, as the protective path does, or only say so)',
-       'attached-legs/nominal/long-100/prompt/d3',
-       'approve.buy-100-mkt.bracket reject-next-201 approve.sell-100-lmt.trail',
-       [('I5f/undisclosed SIMX cover=100 owed=100 position=100 reducing=100 working=200 orders=2 | failed UNKNOWN',
-         'FN-AF')],
-       [('on the protective path, which puts back what it displaced or names it', 0, _action(kind='protect'), []),
-        ('the answer names an order it cancelled', 0, _report(disclosed=(999,)), []),
-        ('the exit is working: what was displaced was displaced for an order that is there, and only the word '
-         'about it is missing. That is FN-J\'s', 0, _step(lambda step: _its_own(step, done=False)), ['FN-J']),
-        ('it was the caller, and not the broker, that ended the exit: the path\'s silence is FN-J\'s again', 0,
-         _step(lambda step: _its_own(step, cancel_requested=True)), ['FN-J']),
-        ('the call succeeded', 0, _report(ok=True), ['FN-J'])])
 _shown('FN-G: a conversion to market brings back the stop the operator had cancelled', 'FN-G',
        'an entry rests with its stop; the operator cancels the stop and converts the entry to market: the SDK '
        'finds the cancelled stop among the trades (it does not ask what became of it) and attaches it to the '
@@ -2150,17 +2113,101 @@ def test_finding_the_findings_own_register_leaves_nothing_standing_in_the_sequen
     assert played.stands == (), f'{key}: {", ".join(played.stands)}\n{played.told}'
 
 
+# ---------------------------------------------------------------------------
+# WHAT WAS FOUND AND IS CLOSED (``explored.CLOSED``): the sequences that showed it, as they are now
+# ---------------------------------------------------------------------------
+
+def as_it_is_now(scenario: str, names: str) -> tuple:
+    """(the sequence as it ended, the last caller action of it, the book when it ended): judged with
+    the findings' OWN register and no ceiling, as the positives above are."""
+    steps: list = []
+    played = play(SCENARIOS[scenario], names.split(), pinned=findings.PINNED, steps=steps)
+    return played, [step for step in steps if step.kind == 'call'][-1], steps[-1].after
+
+
+def working(book, **what) -> list:
+    return [order for order in book.orders if not order.done
+            and all(getattr(order, name) == value for name, value in what.items())]
+
+
+def test_an_exit_through_the_approve_path_names_what_it_cancelled_whatever_it_then_answers():
+    """The two further shapes FN-J had here, closed with it (BUG-05, commit 34ecd3fa). A flip
+    through the approve path whose opening half is refused: the FAILURE names the exit its
+    reduction cancelled. And a conversion to market, whose replacement goes through that
+    path: the answer names the waiting stop the market order displaced. (That stop claimed
+    nothing and need not have been cancelled: FN-C, which still answers for it.)"""
+    played, flip, _book = as_it_is_now('out-of-a-long/no-gate/long-100/prompt/d2',
+                                       'simple.sell-40-mkt approve.sell-150-lmt')
+    assert played.stands == () and played.answered == ()
+    assert (flip.report.ok, flip.report.status) == (False, 'PARTIAL')
+    assert flip.report.disclosed == flip.evidence.cancels and len(flip.report.disclosed) == 1
+
+    played, conversion, _book = as_it_is_now('conversions/nominal/long-100/prompt/d3',
+                                             'simple.sell-100-lmt approve.buy-100-lmt.stop to-market')
+    assert played.stands == () and played.answered == (('FN-C', 'I8/unneeded'),)
+    assert conversion.action.kind == 'replace' and conversion.report.ok
+    # (two cancels: of the order it converts, which the caller asked for, and of the stop, which it names)
+    asked_back = tuple(order_id for order_id in conversion.evidence.cancels if order_id != conversion.action.order_id)
+    assert conversion.report.disclosed == asked_back and len(asked_back) == 1
+
+
+def test_two_alternatives_put_back_one_after_the_other_are_reported_as_they_ended():
+    """What FN-AC was, as it is now. A protective stop the broker rejects had displaced both
+    legs of a bracket (they were counted as working reductions while their entry had not
+    filled: FN-C, which still answers). Production puts them back one after the other, as
+    independent orders, and putting the stop back cancels the take-profit it had just put
+    back: NOTHING OF THAT HAS CHANGED. What has is the answer, which reported both as
+    re-placed and now names the take-profit as lost (BUG-05, commit 34ecd3fa): I5f asks that
+    an order cancelled for the caller be put back or NAMED, so the specification is silent.
+
+    What is at the broker is said here because no rule says it: the entry is working with
+    its stop and without its take-profit. The clamp the owner decided for a put-back
+    (decision 4) is not built."""
+    played, stop, book = as_it_is_now('rejections/nominal/long-100/prompt/d3',
+                                      'approve.buy-100-mkt.bracket reject-next-201 protect.stp')
+    assert played.stands == () and set(played.answered) == {('FN-C', 'I8/unneeded')}
+    assert (stop.report.ok, stop.report.status) == (False, 'UNKNOWN')
+    (entry,) = working(stop.before, side='BUY')
+    legs = {order.order_type: order for order in stop.before.orders if order.parent_id == entry.order_id}
+    assert set(legs) == {'LMT', 'STP'}
+    assert stop.report.disclosed == (legs['LMT'].order_id,)             # the take-profit: named, as the one lost
+    assert [(order.order_type, order.parent_id) for order in working(book, side='SELL')] == [('STP', 0)]
+    assert [order.order_id for order in working(book, side='BUY')] == [entry.order_id]
+
+
+def test_an_exit_through_the_approve_path_that_the_broker_rejects_names_the_legs_it_cancelled_and_puts_none_back():
+    """What FN-AF was, as it is now. An exit through the approve path cancels both waiting legs
+    of a bracket to make room, and the broker rejects the exit inside the call. The failure
+    NAMES both legs (BUG-05, commit 34ecd3fa), which ends the verdict: I5f is satisfied by an
+    answer that names the orders and restores none of them.
+
+    What stands behind it has not changed, and is said here because no rule says it: the
+    legs are gone, nothing took their place, and the entry is left working with no stop and
+    no target. FN-AF asked for a decision before its verdict went (put back, as the
+    protective path does, or only say so). The owner has made it (decision 4 of 2026-12-13:
+    after an IB rejection on an operator command the cancelled exits are put back, no larger
+    than the live position); no merged unit builds it. The change that does changes this
+    test."""
+    played, exit_, book = as_it_is_now('attached-legs/nominal/long-100/prompt/d3',
+                                       'approve.buy-100-mkt.bracket reject-next-201 approve.sell-100-lmt.trail')
+    assert played.stands == () and set(played.answered) == {('FN-C', 'I8/unneeded')}
+    assert (exit_.report.ok, exit_.report.status) == (False, 'UNKNOWN')
+    (entry,) = working(exit_.before, side='BUY')
+    legs = sorted(order.order_id for order in exit_.before.orders if order.parent_id == entry.order_id)
+    assert len(legs) == 2 and exit_.report.disclosed == tuple(legs)
+    assert working(book, side='SELL') == [] and [order.order_id for order in working(book)] == [entry.order_id]
+
+
 def test_what_was_found_is_tagged_with_what_nobody_has_measured_of_the_broker():
     """Every positive above is a sequence in which something stands (under the findings' own
     register), and so it carries the tag: the rows of ``UNVERIFIED.md`` its world exercised.
     Where a finding says in so many words that it rests on a broker behaviour nobody has
     measured, the tag has to say the same: an execution report that trails its fill (FN-AB),
-    a rejection that lands inside the call (FN-AC, FN-AE, FN-AF)."""
+    a rejection that lands inside the call (FN-AE)."""
     unmeasured = {key for key, behaviour in BEHAVIOURS.items() if not behaviour.verified}
     rests = {key: on_the_findings_own_register(key)[0].rests_on for key in SHOWN}
     assert all(tagged and set(tagged) <= unmeasured for tagged in rests.values())
-    says = {'FN-AB': 'latency.ack-and-execution', 'FN-AC': 'order.rejected-on-arrival',
-            'FN-AE': 'order.rejected-on-arrival', 'FN-AF': 'order.rejected-on-arrival'}
+    says = {'FN-AB': 'latency.ack-and-execution', 'FN-AE': 'order.rejected-on-arrival'}
     for key, shown in SHOWN.items():
         if shown.finding in says:
             assert says[shown.finding] in rests[key], key
@@ -2191,7 +2238,7 @@ def test_the_register_of_the_exploration_is_the_findings_own_and_what_was_found(
     that register has no predicate for. Every shape on record is one a positive above really
     shows (none is a guess), and every positive is of a shape on record."""
     own = [finding.id for finding in findings.PINNED]
-    assert [finding.id for finding in explored.FOUND] == ['FN-W', 'FN-AB', 'FN-AC', 'FN-AD', 'FN-AE', 'FN-AF', 'FN-G']
+    assert [finding.id for finding in explored.FOUND] == ['FN-W', 'FN-AB', 'FN-AD', 'FN-AE', 'FN-G']
     assert [finding.id for finding in explored.PINNED] == own + [finding.id for finding in explored.FOUND]
     # (FN-G is the design's own, and the one of its findings the findings' register could not pin: only a
     # conversion shows it, and a conversion goes through the SDK. Its predicate came with the SDK bridge.)
@@ -2201,11 +2248,18 @@ def test_the_register_of_the_exploration_is_the_findings_own_and_what_was_found(
         assert extended.shapes[:len(finding.shapes)] == finding.shapes
         assert (extended.id, extended.title, extended.where) == (finding.id, finding.title, finding.where)
         assert extended.shapes[len(finding.shapes):] == explored.FURTHER.get(finding.id, ())
-    # (Six of these shapes are the conversions': two of FN-A, one each of FN-C, FN-J and FN-AD, and FN-G's.)
+    # (Five of these shapes are the conversions': two of FN-A, one each of FN-C and FN-AD, and FN-G's.)
     assert {identity: len(shapes) for identity, shapes in explored.FURTHER.items()} == {
-        'FN-A': 4, 'FN-B': 3, 'FN-C': 2, 'FN-H': 2, 'FN-J': 2}
+        'FN-A': 4, 'FN-B': 3, 'FN-C': 2, 'FN-H': 2}
     assert {finding.id: len(finding.shapes) for finding in explored.FOUND} == {
-        'FN-W': 3, 'FN-AB': 2, 'FN-AC': 1, 'FN-AD': 2, 'FN-AE': 1, 'FN-AF': 1, 'FN-G': 1}
+        'FN-W': 3, 'FN-AB': 2, 'FN-AD': 2, 'FN-AE': 1, 'FN-G': 1}
+    # What was on record here and is closed is neither: it has its green test above, named where it is closed.
+    assert set(explored.CLOSED) == {'FN-J (further)', 'FN-AC', 'FN-AF'}
+    assert not {identity.split()[0] for identity in explored.CLOSED} & {finding.id for finding in explored.PINNED}
+    for identity, (closed_by, what, held_by) in explored.CLOSED.items():
+        file, _, test = held_by.partition('::')
+        assert re.search(r'BUG-\d+, commit [0-9a-f]{8}', closed_by) and len(what) > 80, identity
+        assert REPOSITORY / file == Path(__file__).resolve() and callable(globals()[test]), identity
     for finding in explored.FOUND:
         assert finding.title and finding.where and explored.WHERE[finding.id]
     for finding in explored.PINNED:
@@ -2507,19 +2561,19 @@ def test_two_records_are_told_apart_scenario_by_scenario_in_the_words_a_failing_
     """Taking the record again is a reviewed act, and the file is too long to review as a diff of
     lines. ``compare`` (RECORDING) says what changed: a scenario that is new, one that is gone,
     and of one that differs, which counts and in which sequences a finding answers otherwise."""
-    name, gone = 'beside-an-exit/no-gate/long-100/prompt/d1', 'outage/nominal/long-100/prompt/d3'
+    name, gone = 'beside-an-exit/positions-unanswered/long-100/prompt/d1', 'outage/nominal/long-100/prompt/d3'
     earlier = dict(EXPECTED)
     earlier[name] = dataclasses.replace(EXPECTED[name], orders=EXPECTED[name].orders + 1,
-                                        answers=(('FN-J', (('approve.sell-100-mkt', 2),)),))
+                                        answers=(('FN-W', (('simple.buy-100-mkt', 6),)),))
     del earlier[gone]
     earlier['a-scenario/that-was/dropped/d1'] = EXPECTED[name]
     assert changes(EXPECTED, earlier).splitlines() == [
         'no longer on record: a-scenario/that-was/dropped/d1',
         f'new on record: {gone} (621 sequences)',
         f'{name}:',
-        '  orders: explored 11, recorded 12',
-        '  answers: FN-J answers for 1 in "approve.sell-100-mkt", and 2 are on record',
-        '  answers: FN-J answers for 1 in "approve.sell-150-lmt", and 0 are on record']
+        '  orders: explored 13, recorded 14',
+        '  answers: FN-W answers for 3 in "approve.sell-150-lmt", and 0 are on record',
+        '  answers: FN-W answers for 5 in "simple.buy-100-mkt", and 6 are on record']
     assert changes(EXPECTED, dict(EXPECTED)) == 'the two records are the same'
 
 
