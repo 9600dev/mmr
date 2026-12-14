@@ -36,8 +36,9 @@ HOW
     into the file, follows, with the route by which it wrote a mode that resolves live
     (BUG-87: `~` or `null` typed at its prompt; that part is fixed too, and its test is an
     ordinary one), and a third failing statement found while putting it on the real file:
-    on a first run the stack is started in the launcher's own mode, not the one the wizard
-    has just written and reported (NEW-WP-20-1).
+    on a first run the stack was started in the launcher's own mode, not the one the wizard
+    had just written and reported (NEW-WP-20-1 / BUG-122). Decision 68 refuses that
+    disagreement - nothing is started - and the statement is an ordinary test now.
 
     The shipped template is still ONE place for the mode line: line 19. So the wizard - its
     read and its rewrite - and the launcher inside the container are run once more on that
@@ -47,7 +48,8 @@ HOW
     lines above and below.
 
     A fourth failing statement was found there: Enter at the mode prompt of a file that
-    states the mode twice ends the wizard (NEW-WP-20-2).
+    states the mode twice ends the wizard (NEW-WP-20-2 / BUG-148; still a strict xfail: the
+    owner has been asked which of two repairs decision 68 meant for it).
 
     Last: what keeps the sandbox itself closed, and what it reports of a script it tore down.
 """
@@ -656,9 +658,13 @@ def wizard_on_the_shipped_template(box, typed_mode, current) -> str:
     return line
 
 
-FIRST_RUNS = [
+FIRST_RUNS = [      # the wizard's answer is not the mode the launcher would start (its flag, or paper)
     pytest.param(('--live',), 'paper', id='--live, and `paper` typed at the wizard'),
     pytest.param((), 'live', id='no flag, and `live` typed at the wizard'),
+]
+FIRST_RUNS_THAT_AGREE = [
+    pytest.param(('--live',), 'live', id='--live, and `live` typed at the wizard'),
+    pytest.param((), 'paper', id='no flag, and `paper` typed at the wizard'),
 ]
 
 
@@ -744,43 +750,68 @@ class TestTheSetupWizardOnTheFileADeploymentHas:
         assert identity_resolved_without_a_variable(box.trader_yaml, box.home) == ('live', 'U555', 14003, False)
 
     def test_on_a_first_run_the_wizard_edits_the_template_the_launcher_has_just_installed(self, box):
-        """No ~/.config/mmr at all: the launcher copies the shipped defaults there, runs the
-        wizard on them and asks whether to start. With `n` it ends, and the file is the
-        template with the typed mode on its mode line."""
+        """No ~/.config/mmr at all: the launcher copies the shipped defaults there and runs
+        the wizard on them: the file is the template with the typed mode on its mode line.
+
+        (Restated for decision 68. This run has no flag and `live` typed: the wizard's mode is
+        not the one the launcher would start. Until then the launcher went on to ask whether
+        to start and, with `n`, ended with status 0. The disagreement is refused now, before
+        that question: status 1, both modes stated, nothing started, and the file keeps what
+        the wizard wrote.)"""
         shutil.rmtree(box.config_dir)
         box.install_config_defaults()
         run = ended(box, stdin='live\n' + '\n' * 7 + 'n\n')
-        assert run.returncode == 0 and 'First run detected' in run.output and 'Setup complete' in run.output, run.output
+        assert 'First run detected' in run.output and 'Setup complete' in run.output, run.output
+        assert run.returncode == 1, run.output
+        refusal = run.output.split('Setup complete', 1)[1]
+        assert 'wrote trading_mode: live' in refusal and 'in paper mode' in refusal, run.output
+        assert './start_mmr.sh --live' in refusal and './start_mmr.sh --paper' in refusal, run.output
         assert run.launches() == {} and run.probes() == []
         assert box.trader_yaml.read_text() == shipped_template('trading_mode: live')
 
-    @pytest.mark.parametrize('flags, typed', FIRST_RUNS)
+    @pytest.mark.parametrize('flags, typed', FIRST_RUNS_THAT_AGREE)
     def test_on_a_first_run_answered_y_the_file_states_the_one_mode_the_services_were_given(self, first_run, flags, typed):
-        """The same first run with `y`: the wizard writes the answer, reports it under
-        "Setup complete", and the stack is started. What holds, whichever mode that is: every
-        service is given ONE mode, and the file a later process reads states that mode."""
+        """The same first run with `y`, the wizard's answer being the mode the launcher would
+        start: the wizard writes the answer, reports it under "Setup complete", and the stack
+        is started. Every service is given that ONE mode, and the file a later process reads
+        states it.
+
+        (Restated for decision 68: until then this was stated for the two FIRST_RUNS, whose
+        answer is NOT the launcher's mode, and required the stack to start for them - in
+        whichever mode. They are the next test now.)"""
         box, run, reported, started = first_run(flags, typed)
         assert 'First run detected' in run.output and 'Setup complete' in run.output, run.output
         assert reported[:1] == [typed]                                  # the wizard's summary names the answer
         assert set(run.services()) == set(SERVICES) and len(started) == 1, run.output
         [mode] = started
+        assert mode == typed
         assert mode_lines(box.trader_yaml) == [f'trading_mode: {mode}']
         assert resolved_without_a_variable(box) == mode
 
     @pytest.mark.parametrize('flags, typed', FIRST_RUNS)
-    @pytest.mark.xfail(strict=True, reason='NEW-WP-20-1: on a first run start_mmr.sh rewrites trading_mode to its own flag or '
-                                           'default right after the setup wizard has written and reported the operator\'s '
-                                           'answer, so `--live` with `paper` typed at the wizard starts the stack LIVE '
-                                           '(and no flag with `live` typed starts it paper)')
+    def test_on_a_first_run_answered_y_nothing_is_started_when_the_answer_is_not_the_launchers_mode(
+            self, first_run, flags, typed):
+        """The two disagreeing first runs with `y`: the wizard writes the answer and reports
+        it under "Setup complete" - and nothing starts. The launcher ends with status 1, and
+        the file a later process reads still states what the wizard wrote."""
+        box, run, reported, started = first_run(flags, typed)
+        assert 'First run detected' in run.output and 'Setup complete' in run.output, run.output
+        assert reported == [typed]                  # the wizard's summary names the answer; no launcher banner follows
+        assert run.returncode == 1 and run.services() == {} and run.launches() == {} and run.probes() == [], run.output
+        assert mode_lines(box.trader_yaml) == [f'trading_mode: {typed}']
+        assert resolved_without_a_variable(box) == typed
+
+    @pytest.mark.parametrize('flags, typed', FIRST_RUNS)
     def test_on_a_first_run_the_stack_is_started_in_the_mode_the_wizard_has_just_reported(self, first_run, flags, typed):
         """They are started in the mode that was reported - `Trading mode: paper`, a moment
         earlier, under "Setup complete" - or not at all.
 
-        Today the launcher's own mode - its flag, or paper - is written over the answer and
-        is what the services get: the operator who typed `paper` and read `Trading mode: paper`
-        has a live stack. Whichever of the two is made to win, or the contradiction refused,
-        this holds afterwards. (What it rests on - the summary names the answer, the stack
-        starts - is the passing test above, so this cannot fail for another reason unseen.)"""
+        (NEW-WP-20-1 / BUG-122, a strict xfail until decision 68 was built: the launcher's own
+        mode - its flag, or paper - was written over the answer and was what the services
+        got, so the operator who typed `paper` and read `Trading mode: paper` had a live
+        stack. The contradiction is refused now: nothing is started. What this rests on -
+        the summary names the answer, the launcher ends by itself - is the passing test
+        above; tests/test_launcher_first_run_mode.py has the table around these two cases.)"""
         box, run, reported, started = first_run(flags, typed)
         assert started <= {typed}, (
             f'the wizard reported "Trading mode: {reported[0]}"; the services were started {sorted(started)} '
@@ -988,7 +1019,8 @@ class TestTheSetupWizardWhereverTheModeLineIs:
         assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
 
     @pytest.mark.parametrize('line_19, last_line', [('paper', 'live'), ('live', 'paper')])
-    @pytest.mark.xfail(strict=True, reason='NEW-WP-20-2: on a trader.yaml that states trading_mode twice, Enter at the '
+    @pytest.mark.xfail(strict=True, reason='decision needed: 68 (BUG-148 half). '
+                                           'NEW-WP-20-2: on a trader.yaml that states trading_mode twice, Enter at the '
                                            'setup wizard\'s mode prompt makes its "current mode" two words with a newline '
                                            'between them; sed refuses the replacement and, under set -e, the wizard ends '
                                            'with status 1 at its first prompt - no other prompt is reached')

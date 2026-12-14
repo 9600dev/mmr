@@ -11,6 +11,10 @@ set -e
 MMR_DIR="$(cd "$(dirname "$0")"; pwd)"
 TRADER_CONFIG="${TRADER_CONFIG:-$HOME/.config/mmr/trader.yaml}"
 TRADING_MODE=""
+# Whether --paper or --live was given on THIS command line (never inherited:
+# set here, and by the two flags only). On a first run it decides what the
+# setup wizard's mode prompt offers.
+MODE_FLAG_GIVEN=false
 CLI_MODE=false
 SETUP_MODE=false
 RESTART_ALL=false
@@ -195,10 +199,12 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --paper)
         TRADING_MODE="paper"
+        MODE_FLAG_GIVEN=true
         shift
         ;;
     --live)
         TRADING_MODE="live"
+        MODE_FLAG_GIVEN=true
         shift
         ;;
     --config)
@@ -281,6 +287,13 @@ Add-ons (combine with any mode above):
 Trading mode (host services only):
   --paper              Paper trading (default)
   --live               Live trading
+                       On a first run (no ~/.config/mmr yet) the setup
+                       wizard offers the flag's mode at its mode prompt,
+                       and the stack is started only in the mode the
+                       wizard has just written: `--live` with paper
+                       answered (or no flag / `--paper` with live
+                       answered) starts nothing, exits 1 and names both
+                       modes and the command for each.
   --config <path>      Override trader.yaml location, for this script and
                        for every process it launches
                        (default: $HOME/.config/mmr/trader.yaml)
@@ -411,7 +424,17 @@ fi
 
 # ─── Setup Wizard ─────────────────────────────────────────────────────────────
 
+# $1 (optional, given by the first-run block only): the mode this launcher was
+# told to start with --paper / --live. The mode prompt then offers THAT mode as
+# its default in place of the file's, so Enter on a first `./start_mmr.sh --live`
+# writes and reports live, the mode the stack is about to be started in. Without
+# it - `--setup`, and a first run with no mode flag - the prompt offers the
+# file's, as it always did.
+#
+# WIZARD_MODE is left holding the mode the wizard wrote and reports under
+# "Setup complete".
 run_setup() {
+    local flag_mode="${1:-}"
     hdr "MMR Setup Wizard"
     kv "Config file:" "$TRADER_CONFIG"
     echo ""
@@ -419,24 +442,27 @@ run_setup() {
     # ── Trading Mode ──
     local current_mode
     current_mode=$(grep '^trading_mode:' "$TRADER_CONFIG" | awk '{print $2}')
+    local offered_mode="${flag_mode:-$current_mode}"
     echo "Trading mode determines which IB account and port are used."
     # The wizard accepts `paper` or `live` here and nothing else. The answer
     # is read whole (no backslash is taken out of it), the blanks around it
     # are dropped, and it is lowered: `paper` and `live` in any casing are
     # written, lower-case. Any other word - one that only begins like a mode,
     # `~` or `null` (how YAML writes "no value"), a typing error - is never
-    # written: the wizard says so and asks again. Enter stands for what the
-    # file's own line holds: kept (lower-case) when that is paper or live,
-    # `paper` when the line holds nothing, and no answer at all when it holds
-    # anything else. Nothing is written before the answer has been accepted,
+    # written: the wizard says so and asks again. Enter stands for the mode
+    # offered: the launcher's flag on a first run that was given one (above),
+    # and otherwise what the file's own line holds - kept (lower-case) when
+    # that is paper or live, `paper` when the line holds nothing, and no answer
+    # at all when it holds anything else. Nothing is written before the answer
+    # has been accepted,
     # and when the input ends with the question still open the wizard ends
     # here, status 1, with the file as it was.
     local blank=$' \t\r\n\v\f' answer
     while true; do
-        IFS= read -r -p "Trading mode (paper/live) [${current_mode:-paper}]: " answer || exit 1
+        IFS= read -r -p "Trading mode (paper/live) [${offered_mode:-paper}]: " answer || exit 1
         answer="${answer#"${answer%%[!$blank]*}"}"
         answer="${answer%"${answer##*[!$blank]}"}"
-        mode="${answer:-${current_mode:-paper}}"
+        mode="${answer:-${offered_mode:-paper}}"
         mode="${mode#"${mode%%[!$blank]*}"}"
         mode="${mode%"${mode##*[!$blank]}"}"
         mode=$(printf '%s' "$mode" | LC_ALL=C tr '[:upper:]' '[:lower:]')
@@ -452,6 +478,7 @@ run_setup() {
         fi
     done
     sed -i.bak "s/^trading_mode:.*/trading_mode: ${mode}/" "$TRADER_CONFIG"
+    WIZARD_MODE="$mode"
 
     # ── IB Gateway Connection ──
     echo ""
@@ -563,7 +590,37 @@ if [ "$FIRST_RUN" = true ] && [ ! -f "$HOME/.mmr_env" ]; then
     echo ""
     echo "First run detected. Running setup wizard..."
     echo "(You can re-run this later with: ./start_mmr.sh --setup)"
-    run_setup
+    if [ "$MODE_FLAG_GIVEN" = true ]; then
+        run_setup "$TRADING_MODE"
+    else
+        run_setup
+    fi
+    # The stack is started in the mode the wizard has just written and reported,
+    # or not at all. Everything below starts it in THIS launcher's mode - its
+    # flag, or paper when it has none - and writes that mode over the wizard's
+    # line: `--live` with paper answered used to start every service live under
+    # a summary that said paper (and no flag with live answered, paper). When
+    # the two differ nothing is started and the file keeps the wizard's answer.
+    # The configuration directory exists by now, so either command named below
+    # is an ordinary start, not another first run.
+    if [ "$WIZARD_MODE" != "$TRADING_MODE" ]; then
+        if [ "$MODE_FLAG_GIVEN" = true ]; then
+            launcher_mode_from="its --${TRADING_MODE} flag"
+        else
+            launcher_mode_from="no --paper or --live flag was given, and paper is the default"
+        fi
+        config_flag=""
+        if [ "$TRADER_CONFIG" != "$HOME/.config/mmr/trader.yaml" ]; then
+            config_flag=" --config $(printf '%q' "$TRADER_CONFIG")"
+        fi
+        fail "The setup wizard wrote trading_mode: ${WIZARD_MODE}, and this launcher would start the stack in ${TRADING_MODE} mode (${launcher_mode_from}). Nothing was started."
+        {
+            echo "    $TRADER_CONFIG keeps what the wizard wrote (trading_mode: ${WIZARD_MODE})."
+            echo "    To start in ${WIZARD_MODE} mode:  ./start_mmr.sh --${WIZARD_MODE}${config_flag}"
+            echo "    To start in ${TRADING_MODE} mode:  ./start_mmr.sh --${TRADING_MODE}${config_flag}"
+        } >&2
+        exit 1
+    fi
     read -p "Start services now? [Y/n]: " start_now
     case "${start_now:-y}" in
         n|N|no) echo "Exiting. Start services later with: ./start_mmr.sh"; exit 0 ;;
