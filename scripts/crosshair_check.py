@@ -561,6 +561,13 @@ TARGETS = [
     # converse - so each input admits exactly one of accepted and refused. A
     # tuple of optional booleans and two floats: capped.
     ("trader.trading.submission_outcome.stop_release_refusal", 10),
+    # D15 (BUG-117 / BUG-118, owner decision 64): where an executor intent's
+    # status may go. A status that has ended is never replaced by one that has
+    # not; the answer is always the stored or the requested status; no status
+    # asked for keeps the stored one. Two strings in, one out: capped like the
+    # other text-taking targets (the nine statuses, pair by pair, are a table
+    # in tests/test_execution_intents_rules.py).
+    ("trader.strategy.execution_intents.next_status", 10),
 ]
 
 
