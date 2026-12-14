@@ -45,6 +45,7 @@ from trader.objects import Action, ContractOrderPair, ExecutorCondition
 from trader.trading.book import BookSubject
 from trader.trading.executioner import (
     OrderNotSentRefusal, TradeExecutioner, WorkingOrdersUnreadableError, _working_reduction_quantity,
+    position_for_the_log,
 )
 from trader.trading.portfolio import Portfolio
 from trader.trading.strategy import Strategy, StrategyConfig, StrategyState
@@ -5319,6 +5320,19 @@ class Trader():
             # 0 / '' sent with an amount, sized above). And the requirement is
             # not the only caller that withholds it: the journal-outage
             # override in `_run_order_intent` does too.
+            #
+            # Said here, once, at WARNING: until 2026-12 this refusal left no
+            # line in the trader's log - the reply and a REJECTED row in the
+            # intent journal were its only traces (BUG-349), while the same
+            # refusal on the approve path, and every refusal by a gate, is
+            # logged. A log line and nothing else: no audit event is written
+            # here (which refusals leave one, and where it may be written, is
+            # the owner's - decision 104).
+            logging.warning(
+                'direct order not sent: %s %s %s (conId %s) carries no authority to open and no '
+                'share of it reduces the position held now (read again for this line: %s)',
+                action, final_qty, getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'),
+                position_for_the_log(self, contract))
             return rx.throw(ValueError(
                 'Opening exposure requires an approved proposal '
                 '(this request carries no authority to open): '

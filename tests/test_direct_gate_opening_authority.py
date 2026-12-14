@@ -518,6 +518,48 @@ async def test_the_refusal_is_filed_as_a_refusal_by_every_caller_that_reads_it(s
     assert server.placed == [] and _claim(server, 'the-close') == ('REJECTED', 0)
 
 
+# (the gate's read and then the server's - the last is also what the line reads again)
+_REFUSED_AT_THE_SERVERS_LOOK = {
+    'the long was closed meanwhile': ((100.0, 0.0), 'position 0.0'),
+    'the long has already flipped short': ((100.0, -100.0), 'position -100.0'),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', sorted(_REFUSED_AT_THE_SERVERS_LOOK))
+async def test_the_servers_refusal_is_said_once_in_its_log_with_the_order_and_the_position(servers, caplog, state):
+    """BUG-349 (the trader's half). The refusal used to leave no line in the trader's log:
+    the reply and a REJECTED row in the intent journal were all there was. One WARNING now -
+    the action, the quantity, the instrument, the position - and nothing else changes: the
+    reply is the one it was, nothing is sent, and no audit event is written for it (which
+    refusals leave one is the owner's, decision 104)."""
+    reads, position = _REFUSED_AT_THE_SERVERS_LOOK[state]
+    server = servers(*reads)
+    with caplog.at_level(logging.WARNING):
+        result = await _direct(server, 'SELL', 100.0, client_intent_id='the-close')
+
+    said = [record for record in caplog.records if 'carries no authority to open' in record.getMessage()]
+    assert [record.levelno for record in said] == [logging.WARNING]
+    line = said[0].getMessage()
+    assert line.startswith('direct order not sent: ')
+    assert all(part in line for part in ('SELL', '100.0', 'AUDIT', 'conId 100', position)), line
+    assert result.error == f'REJECTED: intent the-close: {OPENING_AUTHORITY_WITHHELD}'
+    assert server.placed == [] and server.event_store.events == []
+    assert _claim(server, 'the-close') == ('REJECTED', 0)
+
+
+@pytest.mark.asyncio
+async def test_an_exit_that_is_placed_and_a_part_that_is_not_opened_say_no_such_line(servers, caplog):
+    """The control: the line belongs to the order no share of which reduces. A close that
+    goes out, and a crossing order whose reduction goes out, do not say it."""
+    with caplog.at_level(logging.WARNING):
+        assert (await _direct(servers(100.0), 'SELL', 100.0)).is_success()
+        crossing = servers(100.0, 40.0)
+        await _direct(crossing, 'SELL', 100.0)
+    assert [float(trade.order.totalQuantity) for trade in crossing.placed] == [40.0]
+    assert not [record for record in caplog.records if 'carries no authority to open' in record.getMessage()]
+
+
 # --------------------------------------------------------------------------- 5. the executioner's own look
 
 async def _handed_to_the_executioner(server, action, quantity, limit=None, **authority):
