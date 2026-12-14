@@ -26,6 +26,12 @@ snapshot-bearing fake SDK):
 * every "unknown" - the resume is made as before;
 * the question itself, and which store it is put to.
 
+The drop and the question are held for each of the SIX STATUSES the other proposal can be
+in. Whose a proposal is does not depend on what has become of it: a row that is REJECTED,
+EXPIRED, EXECUTED or FAILED is as foreign as a PENDING one, and so is one its owner has
+APPROVED (resumed by number, that one would be sent by the executor's hand); and the
+intent's own row is its own in every status.
+
 The pin of the defect is tests/test_proposal_number_identity.py. The same through both
 real services - for every status the other proposal can be in: it is unchanged, no order
 goes out under its intent id, the strategy's own SELL does - is in
@@ -58,6 +64,11 @@ def warning_line(intent, number, status, owner):
             f"({status}, client_intent_id {owner!r}) was not created for it - as when the proposal store is older "
             f"than the intent journal. It is neither approved nor rejected; the number is dropped and a proposal "
             f"is created for this intent")
+
+
+# Every status a proposal can be in -> the reason ``_drive`` leaves on a row it took there.
+STATUSES = {'PENDING': '', 'APPROVED': '', 'REJECTED': 'the operator said no', 'EXPIRED': 'the operator said no',
+            'EXECUTED': '', 'FAILED': 'refused by the gate'}
 
 
 def _drive(store, number, status):
@@ -169,13 +180,24 @@ def test_its_own_proposal_is_resumed_with_the_same_number_and_nothing_but_resume
         executor.intents.journal.close()
 
 
+@pytest.mark.parametrize('status', sorted(STATUSES))
 @pytest.mark.parametrize('whose', sorted(OTHERS))
 def test_a_number_that_names_another_proposal_is_dropped_and_the_close_proposes_afresh(
-        tmp_path, monkeypatch, caplog, whose):
+        tmp_path, monkeypatch, caplog, whose, status):
+    """Whoever the other proposal belongs to, and whatever has become of it: a row that has
+    ended (REJECTED, EXPIRED, EXECUTED, FAILED) is dropped like a PENDING one, and so is one
+    its owner has APPROVED - which, resumed, the executor would send.
+
+    On 4e44d43, the unit's base, where there is no check (measured in a tree of it, for
+    these 24 rows): in every one the executor asks the SDK to approve the OTHER proposal's
+    number, as a resume, and proposes nothing of its own - the strategy's 40 stay held. What
+    that approval then does at the broker depends on the row's status; it is stated, through
+    the real SDK and trader, in tests/test_executor_proposal_bookkeeping_exits.py."""
     executor, sdk, store, close = _a_close_waiting_to_be_resumed(tmp_path, monkeypatch)
     own = close['payload']['proposal_id']
     owner = OTHERS[whose]['owner']
     other = _someone_elses_proposal(store, **OTHERS[whose])
+    _drive(store, other, status)
     before = _row(store, other)
     executor.intents.update(close, proposal_id=other)       # the store is older than the journal
     try:
@@ -183,9 +205,9 @@ def test_a_number_that_names_another_proposal_is_dropped_and_the_close_proposes_
             executor.manage_positions()
         fresh = executor.intents.get(close['intent_id'])['payload']['proposal_id']
         assert fresh not in (own, other) and store.get(fresh).metadata['client_intent_id'] == close['intent_id']
-        # The other proposal: not approved, not rejected, not touched.
+        # The other proposal: not approved, not rejected, not touched - in the status it was in.
         assert all(number != other for number, _keywords in sdk.approvals)
-        assert (store.get(other).status, store.get(other).rejection_reason) == ('PENDING', '')
+        assert (store.get(other).status, store.get(other).rejection_reason) == (status, STATUSES[status])
         assert _row(store, other) == before
         # The fresh one: proposed in the same pass, approved as a first approval - no resume.
         assert sdk.approvals[-1] == (fresh, {})
@@ -195,7 +217,7 @@ def test_a_number_that_names_another_proposal_is_dropped_and_the_close_proposes_
         assert sdk.broker[CONID] == 100 and executor.state.open_position(OWNER, CONID) is None
         payload = executor.intents.get(close['intent_id'])['payload']
         assert payload['foreign_proposal_ids'] == [other] and payload['resume_approval'] is False
-        assert _foreign_warnings(caplog) == [warning_line(close, other, 'PENDING', owner)]
+        assert _foreign_warnings(caplog) == [warning_line(close, other, status, owner)]
     finally:
         executor.intents.journal.close()
 
@@ -302,8 +324,15 @@ def test_the_number_is_dropped_even_when_no_proposal_can_be_created_in_its_place
     ('no intent id, of the same strategy', True),
     ("its own id, under another strategy's name", False),
 ])
+@pytest.mark.parametrize('status', sorted(STATUSES))
 def test_a_row_is_foreign_only_when_it_positively_carries_another_owner(tmp_path, monkeypatch, caplog, carried,
-                                                                        foreign):
+                                                                        foreign, status):
+    """By the intent id the row carries and by nothing else - not by what has become of the
+    row. Somebody else's proposal is somebody else's when it has ended, and when its owner
+    has approved it; the intent's own is its own in every status.
+
+    On 4e44d43, the unit's base, the question is not asked: AutoExecutor has no such method
+    (checked in a tree of it), and a recorded number is approved whatever row carries it."""
     executor, _sdk, store = _world(tmp_path, monkeypatch, 'same file')
     intent = executor.intents.create(OWNER, CONID, 'CLOSE', dict(bar_ts='2026-07-06T10:39:00', quantity=4))
     metadata = {'its own id': {'client_intent_id': intent['intent_id']},
@@ -319,13 +348,15 @@ def test_a_row_is_foreign_only_when_it_positively_carries_another_owner(tmp_path
                                                                'strategy': 'beta'}}[carried]
     number = store.add(TradeProposal(symbol='WDS', action='SELL', quantity=4, source='manual', metadata=metadata))
     try:
+        _drive(store, number, status)
+        before = _row(store, number)
         with caplog.at_level(logging.WARNING):
             assert executor._recorded_proposal_is_foreign(intent, number) is foreign
             assert executor._recorded_proposal_is_foreign(intent, str(number)) is foreign, 'a number as text'
         assert _foreign_warnings(caplog) == (
-            [warning_line(intent, number, 'PENDING', metadata.get('client_intent_id')),
-             warning_line(intent, str(number), 'PENDING', metadata.get('client_intent_id'))] if foreign else [])
-        assert store.get(number).status == 'PENDING', 'asking changes nothing'
+            [warning_line(intent, number, status, metadata.get('client_intent_id')),
+             warning_line(intent, str(number), status, metadata.get('client_intent_id'))] if foreign else [])
+        assert store.get(number).status == status and _row(store, number) == before, 'asking changes nothing'
     finally:
         executor.intents.journal.close()
 
