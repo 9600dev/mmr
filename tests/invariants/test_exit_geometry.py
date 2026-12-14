@@ -2221,3 +2221,101 @@ async def test_the_server_judges_a_market_entry_against_its_own_quote(tmp_path, 
         assert stack.broker.sent == []
     finally:
         stack.close()
+
+
+# ===========================================================================
+# BUG-247: a position that was not read is not judged against the quote
+# ===========================================================================
+#
+# The judgement of a MARKET entry against the quote is for an entry the server has READ as
+# opening. One that is "opening" only because its position could not be read may be a close,
+# and the server said it would leave such an order as it was before it had that judgement.
+# "Read" means the read returned a finite number. The design sketched it as "the read did
+# not answer None" - and the reader answers None only when the read RAISES: a position row
+# whose size is not a number makes the sum not-a-number, which is not None, so that order
+# would have been judged and refused. Four cells, a MARKET entry with a stop the market is
+# through: the row is not a number / the read raises, for a currency pair / for a stock. Each
+# is handled as it was before the server judged a MARKET entry at all. (The LIMIT rule and
+# the inverted bracket, which need no quote, do judge such an entry: further up.)
+
+_NOT_READ = ['the-position-is-not-a-number', 'the-read-fails']
+_MARKET_ENTRY_WITH_A_STOP = {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side, stop', [('BUY', 1.4975), ('SELL', 1.0525)], ids=['buy', 'sell'])
+@pytest.mark.parametrize('how', _NOT_READ)
+async def test_a_market_entry_on_a_pair_whose_position_was_not_read_goes_out_with_its_stop(
+        tmp_path, how, side, stop):
+    """20,000 EURUSD at market against 50,000 held on the other side - a close, if the server
+    could know. EURUSD is quoted 1.0998 / 1.1002, last 1.1001, and the stop is through all of
+    it. A pair has no size cap: the entry and its stop are sent, as before the judgement
+    against the quote existed. Refused here, an order that may be a close would be refused."""
+    sign = 1 if side == 'BUY' else -1
+    stack = staged_stack(tmp_path, gate=True)
+    broker = stack.broker
+    try:
+        pair = _eurusd()
+        broker.quote(pair, bid=1.0998, ask=1.1002, last=1.1001)
+        _the_server_cannot_read_the_position_of(stack, pair, how, really_held=-sign * 50_000, cost=1.08)
+        result = await stack.api.place_expressive_order(
+            pair, side, 20_000, {**_MARKET_ENTRY_WITH_A_STOP, 'stop_loss_price': stop},
+            algo_name=OWNER, client_intent_id='not-read')
+        assert result.is_success(), result.error
+        entry, leg = broker.sent
+        assert (entry.con_id, entry.order_type, entry.action, entry.quantity, entry.parent_id) == (
+            pair.conId, 'MKT', side, 20_000.0, 0)
+        assert (leg.con_id, leg.order_type, leg.action, leg.quantity, leg.aux_price, leg.parent_id) == (
+            pair.conId, 'STP', 'SELL' if side == 'BUY' else 'BUY', 20_000.0, stop, entry.order_id)
+        assert broker.cancels == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side, stop', [('BUY', 1.4975), ('SELL', 1.0525)], ids=['buy', 'sell'])
+async def test_the_same_market_entry_on_a_pair_whose_position_was_read_is_refused_for_its_stop(
+        tmp_path, side, stop):
+    """The control of the cells above: nothing held and the read answers. The entry opens,
+    the server knows it, and the stop the market is through is what it is refused for."""
+    stack = staged_stack(tmp_path, gate=True)
+    broker = stack.broker
+    try:
+        pair = _eurusd()
+        broker.quote(pair, bid=1.0998, ask=1.1002, last=1.1001)
+        result = await stack.api.place_expressive_order(
+            pair, side, 20_000, {**_MARKET_ENTRY_WITH_A_STOP, 'stop_loss_price': stop},
+            algo_name=OWNER, client_intent_id='read')
+        assert not result.is_success() and str(result.error).startswith('Invalid execution spec: ')
+        assert broker.sent == [] and broker.cancels == []
+        row = stack.journal('read')
+        assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side, stop', [('BUY', 50.0), ('SELL', 5.0)], ids=['buy', 'sell'])
+@pytest.mark.parametrize('how', _NOT_READ)
+async def test_a_market_entry_on_a_stock_whose_position_was_not_read_is_refused_in_the_gates_words(
+        tmp_path, how, side, stop):
+    """37 AUDIT at market against 100 held on the other side, quoted 9.98 / 10.02, last 10.00.
+    The size cap cannot be evaluated on a position that was not read, and the gate refuses the
+    open for that, in its own words, as it did before. Not as an invalid spec: the stop was
+    not judged, and an operator is not told that the stop is what is wrong with a close."""
+    sign = 1 if side == 'BUY' else -1
+    stack = staged_stack(tmp_path, held=-sign * 100, gate=True)
+    broker = stack.broker
+    try:
+        _the_server_cannot_read_the_position_of(stack, audit(), how, really_held=-sign * 100, cost=10.0)
+        result = await stack.api.place_expressive_order(
+            audit(), side, 37, {**_MARKET_ENTRY_WITH_A_STOP, 'stop_loss_price': stop},
+            algo_name=OWNER, client_intent_id='not-read')
+        assert not result.is_success()
+        assert 'Invalid execution spec' not in str(result.error)
+        assert str(result.error).startswith('Risk gate:'), result.error
+        assert broker.sent == [] and broker.cancels == []
+        row = stack.journal('not-read')
+        assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+    finally:
+        stack.close()
