@@ -19,9 +19,10 @@ snapshot-bearing fake SDK):
 
 * the control - its OWN proposal is resumed: the same number, the keyword ``resume=True``
   and nothing else, one SELL;
-* the drop - the other proposal is not approved, not rejected, not touched; the fresh one
-  is proposed in the same pass and approved without ``resume``; the intent records what
-  it dropped;
+* the drop - the other proposal (an operator's, another strategy's, or the SAME strategy's
+  own for another of its intents: the owner of a proposal is the intent, not the strategy)
+  is not approved, not rejected, not touched; the fresh one is proposed in the same pass
+  and approved without ``resume``; the intent records what it dropped;
 * every "unknown" - the resume is made as before;
 * the question itself, and which store it is put to.
 
@@ -122,11 +123,27 @@ def _a_close_waiting_to_be_resumed(tmp_path, monkeypatch):
     return executor, sdk, store, close
 
 
-def _someone_elses_proposal(store, owner):
-    metadata = {'con_id': CONID}
+def _someone_elses_proposal(store, owner, *, strategy=None, action='BUY', quantity=9, symbol='WDS', con_id=CONID):
+    """A proposal that is not the close's: an operator's by default; with ``strategy``, one a
+    strategy's executor created (its source and its metadata say so, as the executor writes them)."""
+    metadata = {'con_id': con_id}
     if owner is not None:
         metadata['client_intent_id'] = owner
-    return store.add(TradeProposal(symbol='WDS', action='BUY', quantity=9, source='manual', metadata=metadata))
+    if strategy is not None:
+        metadata.update(strategy=strategy, auto_executed=True, conid=con_id)
+    return store.add(TradeProposal(symbol=symbol, action=action, quantity=quantity,
+                                   source=f'strategy:{strategy}' if strategy else 'manual', metadata=metadata))
+
+
+# Whose proposal the recorded number names now.
+OTHERS = {
+    'no intent id': dict(owner=None),
+    "another intent's id": dict(owner='auto-an-opening-of-beta'),
+    # The likeliest other proposal after a rewind is the SAME strategy's own: here its close of a
+    # holding in another instrument. The same strategy, the same source - and not this intent's.
+    "another intent of the same strategy": dict(owner='auto-the-close-of-its-other-holding', strategy=OWNER,
+                                                action='SELL', quantity=6, symbol='OTHER', con_id=CONID + 1),
+}
 
 
 def test_its_own_proposal_is_resumed_with_the_same_number_and_nothing_but_resume(tmp_path, monkeypatch, caplog):
@@ -146,12 +163,14 @@ def test_its_own_proposal_is_resumed_with_the_same_number_and_nothing_but_resume
         executor.intents.journal.close()
 
 
-@pytest.mark.parametrize('owner', [None, 'auto-an-opening-of-beta'], ids=['no intent id', "another intent's id"])
+@pytest.mark.parametrize('whose', sorted(OTHERS))
 def test_a_number_that_names_another_proposal_is_dropped_and_the_close_proposes_afresh(
-        tmp_path, monkeypatch, caplog, owner):
+        tmp_path, monkeypatch, caplog, whose):
     executor, sdk, store, close = _a_close_waiting_to_be_resumed(tmp_path, monkeypatch)
     own = close['payload']['proposal_id']
-    other = _someone_elses_proposal(store, owner)
+    owner = OTHERS[whose]['owner']
+    other = _someone_elses_proposal(store, **OTHERS[whose])
+    before = _row(store, other)
     executor.intents.update(close, proposal_id=other)       # the store is older than the journal
     try:
         with caplog.at_level(logging.WARNING):
@@ -161,6 +180,7 @@ def test_a_number_that_names_another_proposal_is_dropped_and_the_close_proposes_
         # The other proposal: not approved, not rejected, not touched.
         assert all(number != other for number, _keywords in sdk.approvals)
         assert (store.get(other).status, store.get(other).rejection_reason) == ('PENDING', '')
+        assert _row(store, other) == before
         # The fresh one: proposed in the same pass, approved as a first approval - no resume.
         assert sdk.approvals[-1] == (fresh, {})
         assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL', 'SELL']
@@ -268,6 +288,12 @@ def test_the_number_is_dropped_even_when_no_proposal_can_be_created_in_its_place
     ("another intent's id", True),
     ('no intent id', True),
     ('an empty intent id', True),
+    # The strategy is not the owner: the intent is. A row the same strategy's executor created
+    # for ANOTHER of its intents is as foreign as an operator's; its own row is its own whatever
+    # strategy the row names.
+    ("another intent's id, of the same strategy", True),
+    ('no intent id, of the same strategy', True),
+    ("its own id, under another strategy's name", False),
 ])
 def test_a_row_is_foreign_only_when_it_positively_carries_another_owner(tmp_path, monkeypatch, caplog, carried,
                                                                         foreign):
@@ -275,7 +301,12 @@ def test_a_row_is_foreign_only_when_it_positively_carries_another_owner(tmp_path
     intent = executor.intents.create(OWNER, CONID, 'CLOSE', dict(bar_ts='2026-07-06T10:39:00', quantity=4))
     metadata = {'its own id': {'client_intent_id': intent['intent_id']},
                 "another intent's id": {'client_intent_id': 'auto-of-beta'},
-                'no intent id': {}, 'an empty intent id': {'client_intent_id': ''}}[carried]
+                'no intent id': {}, 'an empty intent id': {'client_intent_id': ''},
+                "another intent's id, of the same strategy": {'client_intent_id': 'auto-another-close-of-its-own',
+                                                               'strategy': OWNER},
+                'no intent id, of the same strategy': {'strategy': OWNER},
+                "its own id, under another strategy's name": {'client_intent_id': intent['intent_id'],
+                                                               'strategy': 'beta'}}[carried]
     number = store.add(TradeProposal(symbol='WDS', action='SELL', quantity=4, source='manual', metadata=metadata))
     try:
         with caplog.at_level(logging.WARNING):
