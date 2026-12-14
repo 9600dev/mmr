@@ -48,6 +48,7 @@ Safety rails, in the order they are checked:
 """
 import datetime as dt
 import hashlib
+import json
 import os
 import math
 import numbers
@@ -516,6 +517,44 @@ def parse_stale_bar_multiple(raw: str) -> float:
     except ValueError:
         return 3.0
     return value if math.isfinite(value) and value > 0 else 3.0
+
+
+def _shown(value: Any) -> str:
+    """A value a strategy (or an exception) supplied, for a log line and the
+    decision log: escaped - no line break, no control or non-ASCII character
+    reaches the text - and cut to 200 characters."""
+    try:
+        text = ascii(value)
+    except Exception:
+        text = f'<{type(value).__name__}, which cannot be shown>'
+    return text[:200]
+
+
+def unrecorded_entry_reason(work: SignalWork, exc: BaseException) -> str:
+    """Why a BUY that an exception dropped before its record existed was not
+    sent: the exception and, where an exit rule value cannot be written into
+    an entry's record, the field and the value (BUG-318).
+
+    The two exit rule fields are asked exactly what ``_execute_open`` and the
+    intent journal ask of them (``isoformat()`` of a close-by time that is
+    set; JSON for the holding period), so a field is named when it could not
+    have been recorded, whichever exception came first.
+    """
+    at_fault = []
+    try:
+        if work.close_by_time:
+            work.close_by_time.isoformat()
+    except Exception:
+        at_fault.append(('close_by_time', work.close_by_time))
+    try:
+        json.dumps(work.max_hold_bars)
+    except Exception:
+        at_fault.append(('max_hold_bars', work.max_hold_bars))
+    reason = (f'entry failed before its record existed, no order was sent for it: '
+              f'{type(exc).__name__}: {_shown(str(exc))}')
+    for name, value in at_fault:
+        reason += f"; {name}={_shown(value)} cannot be written into an entry's record"
+    return reason
 
 
 # ---------------------------------------------------------------------------
@@ -2157,12 +2196,38 @@ class AutoExecutor:
             return self._process_signal_durable(work)
         except AutoExecutionError:
             raise
-        except Exception:
+        except Exception as exc:
             if work.action != Action.SELL:
+                self._say_entry_unrecorded(work, exc)
                 raise  # Opens require readable execution state.
             self._remember_emergency_exit(work.strategy_name, work.conid, work.bar_ts,
                                           'SELL signal (local state unavailable)')
             self._retry_emergency_exits()
+
+    def _say_entry_unrecorded(self, work: SignalWork, exc: Exception) -> None:
+        """One 'refused' decision row and one ERROR for a BUY that an
+        exception dropped BEFORE its record existed (BUG-318).
+
+        Nothing is decided here: the caller re-raises the same exception
+        whatever happens in this method, and it is reached for no SELL. An
+        entry whose intent exists gets no row - an order may be at the broker
+        and the intent says what became of it; 'refused' would be false. The
+        intent is known by the bar it carries. Any failure in here (the intent
+        journal cannot be read, the decision log cannot be written) leaves the
+        caller's traceback as the only record, as it was before.
+        """
+        try:
+            if work.action != Action.BUY:
+                return
+            bar = timestamp_text(work.bar_ts)
+            if any(intent['payload'].get('bar_ts') == bar for intent in self.intents.all(
+                    strategy=work.strategy_name, conid=work.conid, kind='OPEN')):
+                return
+            reason = unrecorded_entry_reason(work, exc)
+            logging.error('auto-executor: %s conId %s BUY %s', work.strategy_name, work.conid, reason)
+            self.state.log_decision(work.strategy_name, work.conid, work.bar_ts, 'BUY', 'refused', reason)
+        except Exception:
+            logging.debug('auto-executor: a dropped entry could not be recorded', exc_info=True)
 
     def _process_signal_durable(self, work: SignalWork):
         self._snapshot_cache = None

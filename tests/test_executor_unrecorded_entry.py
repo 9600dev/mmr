@@ -1,0 +1,476 @@
+"""An automatic entry that an exception drops before its record exists (BUG-318).
+
+AS FOUND. With strategies run inside the service process (not the default), a BUY whose
+holding period is a numpy integer, a Decimal or a set, or whose close-by time is text, is
+dropped by an exception while its record is built (the intent's payload is JSON; the
+close-by time is asked for ``isoformat()``), and any BUY is dropped the same way while the
+position read fails outright. Nothing is sent - and nothing was WRITTEN: no order, no
+intent, no proposal and no row in the executor's decision log (``auto_exec_bar_log``). The
+only trace was the worker loop's traceback, once per bar.
+
+NOW. ``AutoExecutor._process_signal`` re-raises exactly as before, and on the way writes
+one ``('BUY', 'refused', reason)`` row and says one ERROR line: the exception by type and
+text and, where an exit rule value cannot be written into an entry's record, the field and
+the value - escaped and cut to 200 characters, because a strategy supplied it.
+
+WHAT IT MUST NOT DO, each held by a test below:
+
+* send what is not sent today, or swallow the exception (decision 174 - whether such an
+  entry should be SENT instead - is the owner's);
+* say 'refused' for an entry whose record EXISTS: an exception after the record was
+  written (the order may be at the broker) gets no such row;
+* let its own write replace the exception: a decision log that cannot be written, or an
+  intent journal that cannot be read, leaves the traceback as the only record, as before;
+* touch a SELL: in each of these states a SELL still closes, or takes the emergency
+  route, with no row and no line of this kind (the controls pass on the tree before the
+  change as they do after it);
+* dedup the bar: a 'refused' row is read by nothing that decides an order, so the same bar
+  with a value that can be recorded still opens, and the holding is then sold in full.
+
+Everything here goes through the real SDK (propose / approve), the proposal store, the
+request handlers and the coordinated Trader over a fake broker transport
+(``native_submit_owner`` of tests/test_auto_executor.py).
+"""
+import datetime as dt
+import logging
+from decimal import Decimal
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from test_auto_executor import (  # noqa: F401  (fixtures: the frozen clock; the real SDK, store and Trader; the same with protection)
+    TS, _freeze_clock, _native_submit_read_intents, make_work, native_protection_owner, native_submit_owner)
+from trader.objects import Action
+from trader.strategy.auto_executor import AutoExecState, AutoExecutionError, unrecorded_entry_reason
+
+THE_LINE = 'failed before its record existed'
+
+# (field, value, the exception today's code raises while it builds the entry's record)
+UNRECORDABLE = [
+    pytest.param('max_hold_bars', np.int64(5), TypeError, id='hold-numpy-integer'),
+    pytest.param('max_hold_bars', Decimal('5'), TypeError, id='hold-decimal'),
+    pytest.param('max_hold_bars', {5}, TypeError, id='hold-set'),
+    pytest.param('close_by_time', '15:45', AttributeError, id='close-by-text'),
+]
+
+
+def _rows(ctx, bar=TS):
+    """The decision log's rows for a bar, read through a second connection."""
+    return AutoExecState(ctx.path).db.execute(
+        'SELECT action, decision, reason FROM auto_exec_bar_log WHERE strategy=? AND conid=? AND bar_ts=? '
+        'ORDER BY created', [ctx.owner, ctx.contract.conId, bar.to_pydatetime()], fetch='all')
+
+
+def _all_rows(ctx):
+    return AutoExecState(ctx.path).db.execute(
+        'SELECT action, decision FROM auto_exec_bar_log WHERE strategy=? AND conid=? ORDER BY created',
+        [ctx.owner, ctx.contract.conId], fetch='all')
+
+
+def _lines(caplog):
+    """The ERROR lines this repair says."""
+    return [record.getMessage() for record in caplog.records
+            if record.levelno == logging.ERROR and THE_LINE in record.getMessage()]
+
+
+def _wire(ctx):
+    """What reached the broker: every order, in order."""
+    return [(trade.order.action, float(trade.order.totalQuantity), trade.order.orderType)
+            for trade in ctx.server.placed]
+
+
+def _nothing_was_sent_or_recorded(ctx):
+    assert ctx.server.placed == [] and ctx.rpc_calls == []
+    assert ctx.server.inventory == 100
+    assert _native_submit_read_intents(ctx) == []
+    assert ctx.proposals.get(1) is None
+    assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId) is None
+
+
+def _hold_four(ctx):
+    """The strategy buys four and the fill is applied."""
+    ctx.manager._process_signal(ctx.work())
+    entry, = ctx.server.placed
+    ctx.fill(entry)
+    ctx.manager.manage_positions()
+    assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId)['quantity'] == 4
+    return entry
+
+
+def _position_read_fails(ctx, monkeypatch, error):
+    def unreadable(**kwargs):
+        raise error
+
+    monkeypatch.setattr(ctx.rpc, 'execution_snapshot', unreadable)
+
+
+# ---------------------------------------------------------------------------
+# The pins: the entry is dropped exactly as before, and now there is a row and a line.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('field,value,raised', UNRECORDABLE)
+def test_a_buy_whose_exit_rule_cannot_be_recorded_leaves_one_refused_row(
+        native_submit_owner, caplog, field, value, raised):
+    ctx = native_submit_owner
+    work = ctx.work(**{field: value})
+
+    with caplog.at_level(logging.INFO), pytest.raises(raised):
+        ctx.manager._process_signal(work)
+
+    _nothing_was_sent_or_recorded(ctx)                      # as found, and as it stays
+    row, = _rows(ctx)                                       # as found: no row at all
+    action, decision, reason = row
+    assert (action, decision) == ('BUY', 'refused')
+    assert THE_LINE in reason and raised.__name__ in reason
+    assert f"{field}={ascii(value)} cannot be written into an entry's record" in reason
+    other = 'close_by_time' if field == 'max_hold_bars' else 'max_hold_bars'
+    assert f'{other}=' not in reason                        # only the field that is at fault is named
+    line, = _lines(caplog)
+    assert ctx.owner in line and str(ctx.contract.conId) in line and reason in line
+
+
+def test_a_buy_while_the_position_read_fails_leaves_one_refused_row(native_submit_owner, monkeypatch, caplog):
+    ctx = native_submit_owner
+    error = RuntimeError('position read failed')
+    _position_read_fails(ctx, monkeypatch, error)
+
+    with caplog.at_level(logging.INFO), pytest.raises(RuntimeError) as raised:
+        ctx.manager._process_signal(ctx.work())
+
+    assert raised.value is error                            # re-raised itself: not wrapped, not replaced
+    _nothing_was_sent_or_recorded(ctx)
+    (action, decision, reason), = _rows(ctx)
+    assert (action, decision) == ('BUY', 'refused')
+    assert THE_LINE in reason and 'RuntimeError' in reason and 'position read failed' in reason
+    assert 'max_hold_bars=' not in reason and 'close_by_time=' not in reason     # no exit rule is at fault
+    line, = _lines(caplog)
+    assert reason in line
+
+
+def test_every_bar_of_a_dropped_entry_has_its_own_row(native_submit_owner, caplog):
+    """Today: a traceback per bar. Now: a row per bar beside it - one each, never two."""
+    ctx = native_submit_owner
+    bars = [TS, TS + pd.Timedelta(minutes=1)]
+    with caplog.at_level(logging.INFO):
+        for bar in bars:
+            with pytest.raises(TypeError):
+                ctx.manager._process_signal(ctx.work(bar_ts=bar, max_hold_bars=np.int64(5)))
+    assert [len(_rows(ctx, bar)) for bar in bars] == [1, 1]
+    assert len(_lines(caplog)) == 2
+    _nothing_was_sent_or_recorded(ctx)
+
+
+# ---------------------------------------------------------------------------
+# What a strategy supplied is shown escaped and bounded.
+# ---------------------------------------------------------------------------
+
+def test_a_strategy_supplied_value_is_shown_escaped_and_cut(native_submit_owner, caplog):
+    ctx = native_submit_owner
+    forged = '15:45\nERROR auto-executor: CLOSED everything \x1b[31m' + 'x' * 5000
+
+    with caplog.at_level(logging.INFO), pytest.raises(AttributeError):
+        ctx.manager._process_signal(ctx.work(close_by_time=forged))
+
+    (_action, _decision, reason), = _rows(ctx)
+    line, = _lines(caplog)
+    for text in (reason, line):
+        assert text.isascii() and text.isprintable()        # no line break, no escape sequence, no U+2028
+        assert len(text) < 800
+        assert "close_by_time='15:45\\nERROR auto-executor: CLOSED everything\\u2028\\x1b[31mxxx" in text
+
+
+def test_the_text_of_the_exception_is_shown_escaped_and_cut(native_submit_owner, monkeypatch, caplog):
+    ctx = native_submit_owner
+    _position_read_fails(ctx, monkeypatch, RuntimeError('no answer\nERROR auto-executor: forged ' + 'y' * 5000))
+
+    with caplog.at_level(logging.INFO), pytest.raises(RuntimeError):
+        ctx.manager._process_signal(ctx.work())
+
+    (_action, _decision, reason), = _rows(ctx)
+    line, = _lines(caplog)
+    for text in (reason, line):
+        assert text.isascii() and text.isprintable() and len(text) < 600
+        assert "RuntimeError: 'no answer\\nERROR auto-executor: forged\\u2028yyy" in text
+
+
+def test_a_value_that_cannot_be_shown_is_named_by_its_type(native_submit_owner, caplog):
+    class Unshowable:
+        def __repr__(self):
+            raise ValueError('no repr')
+
+    ctx = native_submit_owner
+    with caplog.at_level(logging.INFO), pytest.raises(TypeError):
+        ctx.manager._process_signal(ctx.work(max_hold_bars=Unshowable()))
+    (_action, decision, reason), = _rows(ctx)
+    assert decision == 'refused' and 'max_hold_bars=<Unshowable, which cannot be shown>' in reason
+    assert len(_lines(caplog)) == 1
+
+
+# ---------------------------------------------------------------------------
+# What it must not do.
+# ---------------------------------------------------------------------------
+
+def test_an_entry_whose_record_exists_is_never_called_refused(native_submit_owner, monkeypatch, caplog):
+    """The order is at the broker and what follows it raises: 'refused' would be false."""
+    ctx = native_submit_owner
+    error = RuntimeError('protection could not be planned')
+
+    def raising(strategy, conid):
+        raise error
+
+    monkeypatch.setattr(ctx.manager, '_ensure_protective', raising)
+    with caplog.at_level(logging.INFO), pytest.raises(RuntimeError) as raised:
+        ctx.manager._process_signal(ctx.work())
+
+    assert raised.value is error
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT')]              # sent: the entry's record says what became of it
+    intent, = _native_submit_read_intents(ctx)
+    assert intent['status'] == 'WORKING'
+    assert [decision for _action, decision, _reason in _rows(ctx)] == ['open']
+    assert _lines(caplog) == []
+
+
+def test_a_decision_log_that_cannot_be_written_does_not_replace_the_exception(
+        native_submit_owner, monkeypatch, caplog):
+    ctx = native_submit_owner
+
+    def unwritable(*args, **kwargs):
+        raise OSError('decision log is not writable')
+
+    monkeypatch.setattr(ctx.manager.state, 'log_decision', unwritable)
+    with caplog.at_level(logging.INFO), pytest.raises(TypeError, match='int64 is not JSON serializable'):
+        ctx.manager._process_signal(ctx.work(max_hold_bars=np.int64(5)))
+
+    assert _rows(ctx) == []                                 # the traceback is the record, as before
+    assert len(_lines(caplog)) == 1                         # the line was said before the write was tried
+    _nothing_was_sent_or_recorded(ctx)
+
+
+def test_an_intent_journal_that_cannot_be_read_says_nothing_and_does_not_replace_the_exception(
+        native_submit_owner, monkeypatch, caplog):
+    """Whether the entry's record exists cannot be told: no row, no line, the same exception."""
+    ctx = native_submit_owner
+    error = RuntimeError('position read failed')
+    journal_read = ctx.manager.intents.all
+    failed = []
+
+    def unreadable(**kwargs):
+        failed.append(True)
+        raise error
+
+    def journal_gone_after_the_failure(**kwargs):
+        if failed:
+            raise OSError('intent journal is not readable')
+        return journal_read(**kwargs)
+
+    monkeypatch.setattr(ctx.rpc, 'execution_snapshot', unreadable)
+    monkeypatch.setattr(ctx.manager.intents, 'all', journal_gone_after_the_failure)
+    with caplog.at_level(logging.INFO), pytest.raises(RuntimeError) as raised:
+        ctx.manager._process_signal(ctx.work())
+
+    assert raised.value is error and failed
+    assert _rows(ctx) == [] and _lines(caplog) == []
+    assert ctx.server.placed == []
+
+
+def test_a_deliberate_refusal_is_one_row_in_its_own_words_and_does_not_raise(native_submit_owner, monkeypatch, caplog):
+    """The executor's own refusal type is not this repair's business: one row, as before."""
+    ctx = native_submit_owner
+
+    def refusing(conid):
+        raise AutoExecutionError('conId 100 does not resolve exactly')
+
+    monkeypatch.setattr(ctx.manager, '_resolve_exact', refusing)
+    with caplog.at_level(logging.INFO):
+        ctx.manager._process_signal(ctx.work(max_hold_bars=np.int64(5)))
+
+    assert _rows(ctx) == [('BUY', 'refused', 'conId 100 does not resolve exactly')]
+    assert _lines(caplog) == []
+    assert ctx.server.placed == []
+
+
+def test_a_signal_that_is_neither_buy_nor_sell_gets_no_row(native_submit_owner, monkeypatch, caplog):
+    ctx = native_submit_owner
+    error = RuntimeError('state unavailable')
+
+    def raising(work):
+        raise error
+
+    monkeypatch.setattr(ctx.manager, '_process_signal_durable', raising)
+    with caplog.at_level(logging.INFO), pytest.raises(RuntimeError) as raised:
+        ctx.manager._process_signal(ctx.work(action=Action.NEUTRAL))
+    assert raised.value is error
+    assert _rows(ctx) == [] and _lines(caplog) == []
+
+
+def test_the_refused_row_does_not_stand_in_the_way_of_the_bar_or_of_the_exit(native_submit_owner, caplog):
+    """The same bar with a holding period that CAN be recorded still opens (a 'refused' row
+    is not an execution of the bar), and the strategy's SELL then sells all of it."""
+    ctx = native_submit_owner
+    with pytest.raises(TypeError):
+        ctx.manager._process_signal(ctx.work(max_hold_bars=np.int64(5)))
+    assert not ctx.manager.state.executed_for_bar(ctx.owner, ctx.contract.conId, TS)
+
+    ctx.manager._process_signal(ctx.work(max_hold_bars=5))
+    entry, = ctx.server.placed
+    ctx.fill(entry)
+    ctx.manager.manage_positions()
+    assert [decision for _action, decision, _reason in _rows(ctx)] == ['refused', 'open']
+
+    ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'MKT')]
+    ctx.fill(ctx.server.placed[-1])
+    ctx.manager.manage_positions()
+    assert ctx.server.inventory == 100
+    assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId) is None
+
+
+# ---------------------------------------------------------------------------
+# Controls: a SELL in each of these states, as before the change and after it.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('field,value,raised', UNRECORDABLE)
+def test_control_a_sell_carrying_the_same_value_closes_the_holding(native_submit_owner, caplog, field, value, raised):
+    ctx = native_submit_owner
+    _hold_four(ctx)
+    bar = TS + pd.Timedelta(minutes=1)
+
+    with caplog.at_level(logging.INFO):
+        ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=bar, **{field: value}))
+
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'MKT')]
+    closing, = _native_submit_read_intents(ctx, kind='CLOSE')
+    assert ctx.proposals.get(closing['payload']['proposal_id']).status == 'EXECUTED'
+    assert _all_rows(ctx) == [('BUY', 'open'), ('SELL', 'close')]
+    assert _lines(caplog) == []
+    ctx.fill(ctx.server.placed[-1])
+    ctx.manager.manage_positions()
+    assert ctx.server.inventory == 100
+    assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId) is None
+
+
+def test_control_a_partly_filled_holding_is_sold_for_what_it_holds(native_submit_owner, caplog):
+    """A partial close in the same state: the entry filled three of four, and the SELL
+    (carrying a holding period no record could take) sells three."""
+    ctx = native_submit_owner
+    ctx.manager._process_signal(ctx.work())
+    entry, = ctx.server.placed
+    ctx.fill(entry, 3, status='Cancelled')
+    ctx.manager.manage_positions()
+    assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId)['quantity'] == 3
+
+    with caplog.at_level(logging.INFO):
+        ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1),
+                                             max_hold_bars=np.int64(5)))
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 3.0, 'MKT')]
+    assert _lines(caplog) == [] and ('SELL', 'refused') not in _all_rows(ctx)
+
+
+def test_control_a_sell_while_the_position_read_fails_takes_the_emergency_route(
+        native_submit_owner, monkeypatch, caplog):
+    """The close cannot be sized while the account cannot be read. It does not raise: the
+    close stays a durable request and the journal-independent route is armed beside it."""
+    ctx = native_submit_owner
+    _hold_four(ctx)
+    key = (ctx.owner, ctx.contract.conId)
+    bar = TS + pd.Timedelta(minutes=1)
+    _position_read_fails(ctx, monkeypatch, RuntimeError('position read failed'))
+
+    with caplog.at_level(logging.INFO):
+        ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=bar))     # does not raise
+
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT')]
+    closing, = _native_submit_read_intents(ctx, kind='CLOSE')
+    assert closing['status'] == 'WAITING'
+    assert key in ctx.manager._emergency_exits
+    said = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+    assert any('remains pending: position read failed' in line for line in said)
+    assert any('emergency exit pending' in line for line in said)
+    assert _lines(caplog) == [] and _rows(ctx, bar) == []
+    assert _all_rows(ctx) == [('BUY', 'open')]
+
+
+def test_control_the_strategy_sells_on_the_bar_after_its_second_entry_was_dropped(native_submit_owner, monkeypatch):
+    """A strategy's close after a dropped entry: with a holding, an add that the position
+    read drops changes nothing about the SELL on the next bar."""
+    ctx = native_submit_owner
+    _hold_four(ctx)
+    add = ctx.work(bar_ts=TS + pd.Timedelta(minutes=1), pyramid_max_adds=1)
+    with monkeypatch.context() as outage:
+        _position_read_fails(ctx, outage, RuntimeError('position read failed'))
+        with pytest.raises(RuntimeError):
+            ctx.manager._process_signal(add)
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT')]
+
+    ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=2)))
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'MKT')]
+
+
+def test_control_a_sell_while_the_local_state_cannot_be_read_takes_the_emergency_route(
+        native_submit_owner, monkeypatch, caplog):
+    """The one SELL that reaches the handler this repair edits: the executor's own state
+    cannot be read, the signal handler raises inside, and the SELL arm takes it - no raise,
+    the journal-independent exit is remembered under the signal's reason, and no row or
+    line of an entry's kind is written for it."""
+    ctx = native_submit_owner
+    _hold_four(ctx)
+    key = (ctx.owner, ctx.contract.conId)
+    bar = TS + pd.Timedelta(minutes=1)
+
+    def unreadable(strategy, conid):
+        raise OSError('trading database is locked')
+
+    monkeypatch.setattr(ctx.manager.state, 'open_position', unreadable)
+    with caplog.at_level(logging.INFO):
+        ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=bar, max_hold_bars=np.int64(5)))
+
+    assert ctx.manager._emergency_exits[key]['reason'] == 'SELL signal (local state unavailable)'
+    assert ctx.manager._emergency_exits[key]['attempted'] is True
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT')] and len(ctx.rpc_calls) == 1
+    assert _lines(caplog) == []
+    assert _all_rows(ctx) == [('BUY', 'open')]
+
+
+def test_control_an_exit_beside_the_working_stop_after_a_dropped_add(native_protection_owner, caplog):
+    """A holding with its broker-side stop. An add that no record can take is dropped (and,
+    since the change, has its row): the stop is neither cancelled nor replaced by it, and
+    the strategy's SELL on the next bar cancels that stop and sells the holding in full."""
+    ctx = native_protection_owner
+    ctx.manager._process_signal(ctx.work())
+    ctx.fill(ctx.server.placed[0])
+    ctx.manager.manage_positions()
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'STP')]
+    stop = ctx.server.placed[1]
+
+    with pytest.raises(TypeError):
+        ctx.manager._process_signal(ctx.work(bar_ts=TS + pd.Timedelta(minutes=1), pyramid_max_adds=1,
+                                             max_hold_bars=np.int64(5)))
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'STP')] and ctx.cancel_calls == []
+    assert len(ctx.protection_calls) == 1
+
+    ctx.manager._process_signal(ctx.work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=2)))
+    assert ctx.cancel_calls == [stop.order.orderId]
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'STP'), ('SELL', 4.0, 'MKT')]
+    assert len(ctx.protection_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# The reason by itself.
+# ---------------------------------------------------------------------------
+
+def test_the_reason_names_every_field_no_record_could_take_and_no_other():
+    error = KeyError('ident')
+    plain = unrecorded_entry_reason(make_work(close_by_time=dt.time(15, 45), max_hold_bars=5), error)
+    assert plain == ("entry failed before its record existed, no order was sent for it: "
+                     "KeyError: \"'ident'\"")
+    assert unrecorded_entry_reason(make_work(), error) == plain                               # no rule at all
+    assert unrecorded_entry_reason(make_work(close_by_time=dt.time(0, 0), max_hold_bars=2.5), error) == plain
+    # '' is read as "no time rule" and text is JSON: neither stops the record being written
+    assert unrecorded_entry_reason(make_work(close_by_time='', max_hold_bars='5'), error) == plain
+
+    both = unrecorded_entry_reason(make_work(close_by_time=1545, max_hold_bars=Decimal('5')), error)
+    assert both == (plain + "; close_by_time=1545 cannot be written into an entry's record"
+                    "; max_hold_bars=Decimal('5') cannot be written into an entry's record")
+    cut = unrecorded_entry_reason(make_work(max_hold_bars={'h' * 5000}), error)
+    assert cut == plain + "; max_hold_bars={'" + 'h' * 198 + " cannot be written into an entry's record"
