@@ -1024,6 +1024,14 @@ def test_for_all_positions_on_the_entrys_own_side_the_server_sends_nothing_whose
 # EURUSD LIMIT 1.10 with a stop at 1.50 was placed - entry and stop both working - with every
 # test of this file green (verification of 2026-12-13). This is the server's half of
 # `test_propose_treats_a_position_it_cannot_read_as_an_opening`, further down.
+#
+# Since the owner's answer of 2026-12-15 ("Refuse, as for stocks") a currency-pair order is
+# refused while the position read FAILS: 'the position could not be read'. In those three
+# states the entry with its legs the right way round is therefore no longer PLACED, and the
+# control that showed "it was the leg" is the two refusals read side by side: the entry whose
+# leg fires is refused for its LEG ('Invalid execution spec'), before the position is asked
+# for, and the same entry protected is refused for the POSITION. Where the read answers -
+# nothing, or something that is not a number - the control is the placed entry, as it was.
 
 def _eurusd():
     """A currency pair: its own conId, its own quote, and no size cap."""
@@ -1064,6 +1072,10 @@ _FIRES_AND_PROTECTS_A_CURRENCY_PAIR = {
 # comes back, or what comes back for the instrument is not a number.
 _NO_POSITION_TO_READ = ['the-broker-does-not-answer', 'the-request-times-out', 'the-read-fails',
                         'the-answer-is-not-a-list', 'the-position-is-not-a-number', 'the-position-is-infinite']
+# ... of which these are a read that FAILS: a currency-pair order is refused for it.
+_THE_READ_FAILS = ('the-broker-does-not-answer', 'the-request-times-out', 'the-read-fails')
+_REFUSED_FOR_THE_LEG = 'Invalid execution spec'
+_REFUSED_FOR_THE_POSITION = 'the position could not be read'
 
 
 def _the_server_cannot_read_the_position_of(stack, contract, how, really_held, cost):
@@ -1088,10 +1100,14 @@ def _the_server_cannot_read_the_position_of(stack, contract, how, really_held, c
 
 
 async def _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out_for(
-        stack, contract, side, quantity, fires, protects):
+        stack, contract, side, quantity, fires, protects, the_read_fails=False):
     """``_nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out`` for an
     instrument that is named - both halves on one book - and every order that does go out is
-    an order for that instrument."""
+    an order for that instrument.
+
+    ``the_read_fails``: the instrument is a currency pair and the read of its position FAILS.
+    Nothing goes out for the protected entry either (owner's answer of 2026-12-15); the two
+    entries are then told apart by what each was refused FOR."""
     broker = stack.broker
     wrong = await stack.api.place_expressive_order(
         contract, side, quantity, dict(fires), algo_name=OWNER, client_intent_id='fires')
@@ -1102,6 +1118,15 @@ async def _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out_
 
     right = await stack.api.place_expressive_order(
         contract, side, quantity, dict(protects), algo_name=OWNER, client_intent_id='protects')
+    if the_read_fails:
+        # The leg was judged, and judged first: its entry never got as far as the position.
+        assert _REFUSED_FOR_THE_LEG in str(wrong.error) and _REFUSED_FOR_THE_POSITION not in str(wrong.error)
+        assert not right.is_success()
+        assert _REFUSED_FOR_THE_POSITION in str(right.error) and _REFUSED_FOR_THE_LEG not in str(right.error)
+        assert broker.sent == [] and broker.cancels == []
+        row = stack.journal('protects')
+        assert row['status'] == 'REJECTED' and row['orders'] == [] and right.not_submitted is True
+        return
     assert right.is_success(), right.error
     entry, legs = broker.sent[0], broker.sent[1:]
     assert (entry.con_id, entry.action, entry.quantity, entry.parent_id) == (contract.conId, side, float(quantity), 0)
@@ -1130,9 +1155,11 @@ async def test_the_server_judges_the_legs_of_an_entry_whose_position_it_cannot_r
     or answers something that is not a number - so the entry opens, and for a currency pair
     the size cap that refuses such an open for a stock does not apply. Nothing is sent,
     cancelled or reserved for the entry whose leg fires on arrival, for every kind of leg, on
-    both sides; and it is the LEG that was refused: the same entry protected is placed, as the
-    entry and every leg of it. (AUDIT and OTHER hold positions this side would close: what
-    another instrument holds says nothing either.)"""
+    both sides; and it is the LEG that was refused. Where the read answers (nothing, or not a
+    number) the same entry protected is placed, as the entry and every leg of it; where the
+    read FAILS it is refused for the position, and the entry whose leg fires was refused for
+    its leg. (AUDIT and OTHER hold positions this side would close: what another instrument
+    holds says nothing either.)"""
     sign = 1 if side == 'BUY' else -1
     stack = staged_stack(tmp_path, held=-sign * 100, other_held=-sign * 50, gate=True)
     try:
@@ -1140,7 +1167,7 @@ async def test_the_server_judges_the_legs_of_an_entry_whose_position_it_cannot_r
         stack.broker.quote(pair, bid=1.0998, ask=1.1002, last=1.1001)
         _the_server_cannot_read_the_position_of(stack, pair, how, really_held=-sign * 50_000, cost=1.08)
         await _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out_for(
-            stack, pair, side, 20_000, fires, protects)
+            stack, pair, side, 20_000, fires, protects, the_read_fails=how in _THE_READ_FAILS)
     finally:
         stack.close()
 
@@ -1187,7 +1214,8 @@ def test_for_all_legs_that_fire_on_arrival_the_server_sends_nothing_for_a_pair_w
     MARKET entry whose bracket is inverted - for a second pair, quoted where AUDIT is (USDSEK,
     9.98 / 10.02, so that the control is on the right side of every price it is quoted at),
     with any size of order, any position really held on the other side, and each of the six
-    ways it cannot be read. Each example with its control: the same entry protected is placed."""
+    ways it cannot be read. Each example with its control: the same entry protected is placed
+    where the read answers, and refused for the position - not for a leg - where it fails."""
     sign = 1 if side == 'BUY' else -1
 
     # No shrinking, as for the positions drawn on the entry's own side: an example is a whole
@@ -1208,7 +1236,8 @@ def test_for_all_legs_that_fire_on_arrival_the_server_sends_nothing_for_a_pair_w
                 _the_server_cannot_read_the_position_of(
                     stack, pair, how, really_held=-sign * really_held, cost=9.75)
                 await _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out_for(
-                    stack, pair, side, quantity, fires, _the_same_entry_protected(side, fires))
+                    stack, pair, side, quantity, fires, _the_same_entry_protected(side, fires),
+                    the_read_fails=how in _THE_READ_FAILS)
             finally:
                 stack.close()
 
@@ -2255,8 +2284,16 @@ async def test_a_market_entry_on_a_pair_whose_position_was_not_read_goes_out_wit
         tmp_path, how, side, stop):
     """20,000 EURUSD at market against 50,000 held on the other side - a close, if the server
     could know. EURUSD is quoted 1.0998 / 1.1002, last 1.1001, and the stop is through all of
-    it. A pair has no size cap: the entry and its stop are sent, as before the judgement
-    against the quote existed. Refused here, an order that may be a close would be refused."""
+    it. A pair has no size cap: beside a position that is not a number the entry and its stop
+    are sent, as before the judgement against the quote existed. Refused FOR ITS STOP here, an
+    order that may be a close would be refused on a judgement the server said it would not
+    make.
+
+    Where the read FAILS the order is no longer sent: since the owner's answer of 2026-12-15
+    a currency-pair order is refused while its position cannot be read ("Refuse, as for
+    stocks ... a forex close typed as a plain sell is refused during a failed read"). What
+    this property holds there is the reason: it is refused for the POSITION, and its stop is
+    still not judged against the quote."""
     sign = 1 if side == 'BUY' else -1
     stack = staged_stack(tmp_path, gate=True)
     broker = stack.broker
@@ -2267,6 +2304,13 @@ async def test_a_market_entry_on_a_pair_whose_position_was_not_read_goes_out_wit
         result = await stack.api.place_expressive_order(
             pair, side, 20_000, {**_MARKET_ENTRY_WITH_A_STOP, 'stop_loss_price': stop},
             algo_name=OWNER, client_intent_id='not-read')
+        if how in _THE_READ_FAILS:
+            assert not result.is_success()
+            assert _REFUSED_FOR_THE_POSITION in str(result.error) and _REFUSED_FOR_THE_LEG not in str(result.error)
+            assert broker.sent == [] and broker.cancels == []
+            row = stack.journal('not-read')
+            assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+            return
         assert result.is_success(), result.error
         entry, leg = broker.sent
         assert (entry.con_id, entry.order_type, entry.action, entry.quantity, entry.parent_id) == (
