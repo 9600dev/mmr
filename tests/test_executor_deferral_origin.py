@@ -164,6 +164,28 @@ def test_the_origin_is_stated_at_every_deferral_not_remembered_from_the_last_one
     assert was.executor.intents.get(close['intent_id'])['payload']['deferred_predicted'] is True
 
 
+def test_a_deferral_leaves_one_unsent_request_and_resets_what_the_attempt_before_it_left_behind(
+        tmp_path, monkeypatch, clock):
+    """What a deferral writes besides its origin - unchanged, and now written down. The
+    proposal the attempt used is retired and the next attempt proposes afresh, without
+    ``resume``; a fresh SELL's request to skip the backoff is spent, so the new deferral's
+    backoff is waited out."""
+    was = _deferred(tmp_path, monkeypatch, 'predicted')
+    executor = was.executor
+    close = _close(executor)
+    executor.intents.update(close, proposal_id=4242, resume_approval=True, deferred_retry_requested=True)
+
+    executor._defer_close(close, VERDICT)
+
+    stored = executor.intents.get(close['intent_id'])
+    payload = stored['payload']
+    assert stored['status'] == 'WAITING'
+    assert (payload['proposal_id'], payload['resume_approval'], payload['deferred_retry_requested']) \
+        == (None, False, False)
+    assert payload['deferred_proposal_ids'] == [4242] and payload['deferred_count'] == 2
+    assert payload['deferred_reason'] == payload['error'] == VERDICT and payload['deferred_predicted'] is False
+
+
 # ---------------------------------------------------------------------------
 # Rules 2 to 4: the table.
 # ---------------------------------------------------------------------------
@@ -450,6 +472,75 @@ def test_nor_through_an_adapter_whose_position_or_order_read_fails(tmp_path, mon
     monkeypatch.setattr(sdk, 'positions' if unreadable == 'positions' else 'trades', fails)
 
     assert executor._deferral_still_holds(close) is True
+
+
+@pytest.mark.parametrize('examined', ['a deferral of the trader\'s', 'a predicted one with nothing left to sell'])
+def test_a_deferral_examined_by_the_order_it_named_waits_while_the_trader_does_not_answer(
+        tmp_path, monkeypatch, clock, examined):
+    """The old rule's own "cannot see the book": the order the deferral named has gone, and
+    nobody can tell - the read raises. Keep waiting rather than cancel the stop for nothing.
+    (No test held this line before; a deferral examined as it always was passes it too.)"""
+    was = _deferred(tmp_path, monkeypatch, 'trader' if examined.endswith('trader\'s') else 'predicted')
+    if examined.startswith('a predicted'):
+        was.executor.state.record_close(OWNER, CONID, 'CLOSED_EXTERNALLY', 'sold elsewhere while the close waited')
+    was.foreign['status'] = 'Cancelled'
+    assert _holds(was.executor) is False, 'premise: readable, it no longer holds'
+
+    def does_not_answer(**scope):
+        raise ConnectionError('trader service did not answer')
+
+    monkeypatch.setattr(was.sdk, 'execution_snapshot', does_not_answer)
+
+    assert _holds(was.executor) is True
+
+
+# ---------------------------------------------------------------------------
+# Rule 2, at the function: the order the trader named.
+# ---------------------------------------------------------------------------
+
+def test_a_deferral_of_the_traders_holds_only_while_the_order_it_named_is_a_working_sell_owned_elsewhere(
+        tmp_path, monkeypatch, clock):
+    """Unchanged, and now written down: the named order counts while it is THAT order, on
+    this instrument, a SELL, somebody else's, and working - whatever it covers (here 100 of
+    140, which a prediction made again would let through)."""
+    was = _deferred(tmp_path, monkeypatch, 'trader')
+    executor, order = was.executor, was.foreign
+    close = _close(executor)
+
+    assert _holds(executor, close) is True
+    for field, value in (('orderId', 556), ('conId', 2222), ('action', 'BUY'), ('orderRef', OWNER),
+                         ('orderRef', f'{OWNER}|mmr:auto-1'), ('status', 'Filled')):
+        before = order[field]
+        order[field] = value
+        assert _holds(executor, close) is False, f'{field}={value!r} still counted'
+        order[field] = before
+        assert _holds(executor, close) is True
+    order.update(status='Cancelled', brokerStatus='Submitted')          # either field says working
+    assert _holds(executor, close) is True
+
+
+@pytest.mark.parametrize('unnumbered', [dict(orderId=0), dict(orderId=None), dict()],
+                         ids=['order id 0', 'order id None', 'no order id'])
+def test_an_order_reported_without_a_number_is_never_the_order_a_deferral_named(
+        tmp_path, monkeypatch, clock, unnumbered):
+    """The trader named order 1 (order numbers start there), and that order has gone. Another
+    owner's working SELL on the instrument is reported without a number - IB gives order id 0
+    to an order placed by hand in TWS that no client has bound. It is not order 1."""
+    was = _deferred(tmp_path, monkeypatch, 'trader')
+    close = _close(was.executor)
+    was.executor.intents.update(close, deferred_reason=VERDICT.replace(f'[{FOREIGN} (owner', '[1 (owner'))
+    by_reference = dict(orderRef='global', conId=CONID, status='Submitted', action='SELL', orderType='LMT',
+                        totalQuantity=140.0, filled=0.0, **unnumbered)
+    snapshot = was.sdk.execution_snapshot
+
+    def with_an_unnumbered_order(**scope):
+        reply = dict(snapshot(**scope))
+        reply['orders'] = [row for row in reply['orders'] if row['orderId'] != FOREIGN] + [by_reference]
+        return reply
+
+    monkeypatch.setattr(was.sdk, 'execution_snapshot', with_an_unnumbered_order)
+
+    assert _holds(was.executor, close) is False
 
 
 # ---------------------------------------------------------------------------
