@@ -136,6 +136,28 @@ class TestTheExitFeedOfEveryAttributedHolding:
         runtime._reconcile_sync()
         assert rpc.published == [8] and runtime._published_conids == {8}
 
+    def test_a_list_of_holdings_that_cannot_be_read_costs_no_context_its_feed(self, reconciling, caplog):
+        """Nothing is taken away: the executor's list of holdings cannot be
+        read in this pass (its store is busy), and the holding a managed
+        context exists for is asked for all the same, as it was before the
+        list was read at all. Said once per cause, and the pass goes on."""
+        runtime, rpc = reconciling
+        rpc.rows[8] = [_nasdaq(8)]
+        _hold(runtime, 'gone', 8)
+        assert ('gone', 8) in runtime._managed_contexts
+
+        def unreadable():
+            raise RuntimeError('the intent store is locked')
+        runtime.auto_executor.managed_positions = unreadable
+        with caplog.at_level(logging.ERROR):
+            runtime._reconcile_sync()
+            runtime._reconcile_sync()
+
+        assert rpc.published == [8]
+        said = [record for record in caplog.records
+                if 'could not read the attributed holdings' in record.message]
+        assert len(said) == 1 and 'RuntimeError: the intent store is locked' in said[0].message, caplog.text
+
     def test_a_reload_that_fails_does_not_cost_a_holding_its_feed(self, reconciling):
         """Before: a pass whose configuration could not be reloaded returned
         before any feed was asked for, in every pass until the file was
