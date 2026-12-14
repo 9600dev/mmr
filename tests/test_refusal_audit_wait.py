@@ -190,13 +190,22 @@ def test_a_refusal_hands_one_job_to_a_worker_thread_and_it_is_the_row(refuse, re
 
     A list, like the census: a change that hands a refusal a second job on
     purpose (the gate's history read moved off the event loop - the fix of
-    BUG-68 - is one) states the new job's bound there and adds it here."""
+    BUG-68 - is one) states the new job's bound there and adds it here.
+
+    That fix is built (owner decision 16a, D43) and is listed: the approver
+    tier is asked after the gate APPROVED, and an approval has read the last
+    hour's submissions in the gate's worker thread - one read here, no
+    turnover cap being on. Its bound is the census row
+    ``gate.evaluate_off_loop()``. The three refusals the gate, the filter and
+    the concentration input make themselves come before any history read."""
     async def main(loop):
         trader = book_trader(BOOK)
         try:
             refuse(trader)
             await _written(_open(trader))
-            assert loop.thread_jobs == ['_MemoryEvents.append'], (
+            history_read = (['RiskGate._read_off_loop.<locals>.in_the_worker']
+                            if refuse is _tier_refuses else [])
+            assert loop.thread_jobs == history_read + ['_MemoryEvents.append'], (
                 f'the jobs a refusal hands to worker threads under the order lock are now {loop.thread_jobs}: '
                 'each is a wait every other order of the account queues behind. If the new one is meant, state '
                 'its bound in CENSUS (tests/test_placement_await_budget.py) and list it here')

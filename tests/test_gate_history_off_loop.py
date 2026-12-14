@@ -496,8 +496,8 @@ def test_an_exit_queued_behind_an_open_whose_history_is_held_is_at_the_broker_wh
     """Rule 4, and what the deadline buys an exit: asked for while an opening
     order holds the order lock waiting for its history, it is at the broker
     two seconds later - not when the database is let go of, an hour later.
-    (On the direct path the refusal of the open also writes its audit row
-    under the lock; this harness's store takes no time to write it.)"""
+    (What the refusal of the open on the direct path writes while the
+    database is held is the section at the end of this file.)"""
     async def main(loop):
         trader, _held = _held_trader(tmp_path, loop, 3600.0)
         try:
@@ -529,6 +529,152 @@ def test_an_exit_makes_no_history_read_and_starts_no_worker(tmp_path, path):
             assert loop.time() == 0.0
             assert held.reads == 0 and held.threads == set()
             assert trader.risk_gate._history_worker_free is None
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+# =========================================================================== the refusal's audit row, direct path
+#
+# The direct path (`mmr buy`) writes a RISK_GATE_REJECTED row for a refused opening before it answers:
+# DuckDB in a worker thread, awaited with no deadline, inside the account order lock. For a refusal
+# on an order history that could not be read it writes NONE. The read that was given up on is still
+# in the store's retry, inside the connection's one in-process lock (DuckDBConnection.execute_atomic
+# holds it around the whole retry): the row would wait for that read to be out of it and then retry
+# for a budget of its own, and an exit queued behind the opening would wait TWO retry budgets where,
+# before the reads had a deadline, it waited one (the read failed on the loop and its storage error
+# left place_order before the row). Measured on a real file held by a second process, budget scaled
+# to 1.2 s: the exit at the broker after 1.67 s before the unit, 3.00 s with the row, 0.43-0.64 s
+# without it.
+
+RETRY_BUDGET_S = 80.0          # the store retries for 55 to 110 s, then fails
+
+
+class _OneLock:
+    """The trading database held by another process for longer than the store
+    retries, as ``DuckDBConnection`` serves it: every call - a read of the
+    gate's, the append of a row - has the connection's one lock to itself,
+    retries inside it for the whole budget and fails; a call made meanwhile
+    waits for it first. While ``held`` is False every call answers at once."""
+
+    def __init__(self, inner, loop):
+        self.inner, self.loop = inner, loop
+        self.held = True
+        self.reads = 0
+        self.rows_asked = []            # the event type of every row handed over, written or not
+        self._free_at = 0.0
+        self._book = threading.Lock()
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def _call(self):
+        if not self.held:
+            return
+        with self._book:
+            now = self.loop.time()
+            out_at = max(now, self._free_at) + RETRY_BUDGET_S
+            self._free_at = out_at
+        self.loop.takes(out_at - now)
+        raise duckdb.IOException(
+            'IO Error: Could not set lock on file "mmr.duckdb": Conflicting lock is held in python (PID 1)')
+
+    def append(self, event):
+        self.rows_asked.append(event.event_type)
+        self._call()
+        self.inner.append(event)
+
+    def query_since(self, since, event_type=None):
+        self.reads += 1
+        self._call()
+        return self.inner.query_since(since, event_type)
+
+
+def _one_lock_trader(tmp_path, loop):
+    trader = book_trader(BOOK, journal_dir=tmp_path)
+    store = _OneLock(trader.event_store, loop)
+    trader.event_store = store                  # where the direct path writes a refusal's row ...
+    trader.risk_gate.event_store = store        # ... and where the gate reads: the same lock
+    return trader, store
+
+
+@pytest.mark.parametrize('exit_path', PATHS)
+def test_an_exit_behind_a_direct_open_is_at_the_broker_at_the_deadline_while_the_given_up_read_still_holds_the_store(
+        tmp_path, exit_path):
+    """`mmr buy` and, in the same instant, a cover of the short on either
+    path, with the database held past the store's retry budget. The open is
+    refused at 2.0 s and lets go of the order lock THEN: it does not go on to
+    write a row into the store its read is still stuck in. The exit is at the
+    broker at 2.0 s - with the row it was 160 s, twice what it was before the
+    reads had a deadline."""
+    async def main(loop):
+        trader, store = _one_lock_trader(tmp_path, loop)
+        try:
+            opening = named('open', _order(trader, 'direct path', UNHELD, 'BUY', 40))
+            await asyncio.sleep(0)                  # the open is first in the queue for the order lock
+            closed = await named('exit', _order(trader, exit_path, SHORT, 'BUY', 40))
+            assert closed.is_success(), closed.error
+            assert trader.sent == [('BUY', 40.0, SHORT.conId, 2.0)]
+            assert trader.lock.waited_for('exit') == 2.0
+            refused = await opening
+            assert not refused.is_success() and refused.not_submitted is True
+            assert 'could not be read' in refused.error, refused.error
+            assert trader.lock.held_for('open') == 2.0
+            assert EventType.RISK_GATE_REJECTED not in store.rows_asked, (
+                'the refusal went on to write its audit row into the store its history read is still stuck in')
+            assert store.reads == 1
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+def test_a_direct_open_refused_on_a_history_that_WAS_read_still_writes_its_row(tmp_path):
+    """Only the refusal for an unreadable history writes no row. An open the
+    gate refuses on what it read - here the order rate, at its limit - leaves
+    its RISK_GATE_REJECTED row as before."""
+    async def main(loop):
+        trader, store = _one_lock_trader(tmp_path, loop)
+        store.held = False
+        trader.risk_gate.limits.max_signals_per_hour = 1
+        try:
+            first = await named('first', _order(trader, 'direct path', UNHELD, 'BUY', 5))
+            assert first.is_success(), first.error
+            second = await named('second', _order(trader, 'direct path', UNHELD, 'BUY', 6))
+            assert not second.is_success()
+            assert 'could not be read' not in second.error, second.error
+            assert store.rows_asked.count(EventType.RISK_GATE_REJECTED) == 1
+            row, = [event for event in store.inner.events if event.event_type == EventType.RISK_GATE_REJECTED]
+            assert (row.conid, row.action, row.quantity) == (UNHELD.conId, 'BUY', 6.0)
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+def test_a_direct_open_whose_read_fails_at_once_is_refused_without_a_row_as_the_storage_error_left_without_one(
+        tmp_path):
+    """The database is not held; the gate's read fails at once (a store that
+    cannot be read for another reason). Refused, nothing sent, and no row -
+    which is what this state always wrote: the storage error used to leave
+    before the row."""
+    async def main(loop):
+        trader, store = _one_lock_trader(tmp_path, loop)
+        store.held = False
+
+        def fails(since, event_type=None):
+            store.reads += 1
+            raise duckdb.IOException('IO Error: the order history cannot be read')
+
+        store.query_since = fails
+        try:
+            refused = await named('open', _order(trader, 'direct path', UNHELD, 'BUY', 40))
+            assert not refused.is_success() and refused.not_submitted is True
+            assert 'could not be read' in refused.error, refused.error
+            assert loop.time() == 0.0
+            assert _opened(trader) == []
+            assert EventType.RISK_GATE_REJECTED not in store.rows_asked
         finally:
             close_trader(trader)
 

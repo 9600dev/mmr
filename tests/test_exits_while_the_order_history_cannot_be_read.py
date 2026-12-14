@@ -29,18 +29,40 @@ that run is the differential. What the two trees do NOT share is said in two
 places and nowhere else: the fate of the OPENING order (and of the opening
 half of the order through zero) is allowed to be either - before the unit an
 opening is placed an hour late in ``held``, with it the opening is refused -
-and no test here says WHEN an exit reaches the broker (before the unit it
-waits out the opening's hour on a stalled loop; the unit's own tests,
+and none of those tests says WHEN an exit reaches the broker (before the unit
+it waits out the opening's hour on a stalled loop; the unit's own tests,
 ``tests/test_gate_history_off_loop.py``, hold it to the deadline).
+
+The last section is a fourth state, and the one place this file reads the
+clock: ``held past the retry budget`` - another process holds the database
+for longer than the store retries (55-110 s), and every call into the store
+shares the connection's one in-process lock, as ``DuckDBConnection``'s do: the
+gate's history reads AND the append of an audit row. The exits above are sent
+after the opening was answered and on a store with no lock, so they cannot see
+what an exit QUEUED BEHIND the opening waits for. There the opening is asked
+for on the direct path (``mmr buy``), the path that writes a
+``RISK_GATE_REJECTED`` row for a refusal under the order lock, and the exit in
+the same instant. Before the unit the opening's read used up one retry budget
+on the event loop and failed, no row was written, and the exit was at the
+broker one budget after it was asked for. That is the bound: with the unit an
+exit is there NO LATER. (As first built it was later by a whole budget: the
+gate gave up at its deadline, and the refusal's row then waited behind the
+read that was still in its retry and retried for a budget of its own, with
+the order lock held. A refusal for an order history that could not be read
+writes no row, as the storage error it replaces never did.)
 """
 
 from __future__ import annotations
+
+import asyncio
+import threading
 
 import duckdb
 import pytest
 
 from gate_harness import PATHS, audit, gate_trader, kite, place, placed, shut_down
 from order_lock_harness import run_on_virtual_clock
+from trader.data.event_store import EventType
 
 STATES = ('readable', 'fails', 'held')
 READ_TAKES_S = 3600.0
@@ -240,3 +262,184 @@ def test_a_protective_stop_is_placed_and_stays_working(tmp_path, state):
     assert working.orderStatus.status not in ('Cancelled', 'ApiCancelled', 'PendingCancel', 'Inactive')
     assert reads == asked, 'a protective order asked for the order history'
     _the_opening_alone(trader)
+
+
+# =========================================================================== queued behind a direct opening,
+#                                                                             the database held past the retry budget
+
+RETRY_BUDGET_S = 80.0          # the store retries for 55 to 110 s, then fails
+
+
+class _HeldPastTheRetryBudget:
+    """The trading database while another process holds it for longer than the
+    store retries, as ``DuckDBConnection.execute_atomic`` serves it: EVERY call
+    - a history read of the gate's and the append of an audit row alike - takes
+    the connection's one in-process lock, retries inside it for the whole
+    budget and fails. One call at a time: a call made while another is in its
+    retry waits for that one to be out of it first, on whichever thread each
+    is made (a virtual clock; on the loop thread the loop stands still)."""
+
+    def __init__(self, inner, loop):
+        self.inner, self.loop = inner, loop
+        self.reads = 0
+        self.refusal_rows = 0
+        self._free_at = 0.0             # when the call that has the lock is out of it
+        self._book = threading.Lock()
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def _retries_and_fails(self):
+        with self._book:
+            now = self.loop.time()
+            out_at = max(now, self._free_at) + RETRY_BUDGET_S
+            self._free_at = out_at
+        self.loop.takes(out_at - now)
+        raise duckdb.IOException(
+            'IO Error: Could not set lock on file "mmr.duckdb": Conflicting lock is held in python (PID 1)')
+
+    def append(self, event):
+        if event.event_type == EventType.RISK_GATE_REJECTED:
+            self.refusal_rows += 1
+        self._retries_and_fails()
+
+    def query_since(self, since, event_type=None):
+        self.reads += 1
+        self._retries_and_fails()
+
+
+def _behind_a_direct_opening(held, send, *, durable=None, before=None):
+    """Hold ``held`` AUDIT. With the database held past the store's retry
+    budget, ask for an opening order on the DIRECT path and, in the same
+    instant, for ``send(trader)`` - the exit. Returns the trader, the answer
+    to the exit, and how long after it was asked for each order for AUDIT
+    reached the broker."""
+    async def main(loop):
+        trader, books = gate_trader(durable_dir=durable)
+        books.hold(audit(), held)
+        if before is not None:
+            await before(trader)
+        store = _HeldPastTheRetryBudget(trader.event_store, loop)
+        trader.event_store = store                  # where a refusal's row is written ...
+        trader.risk_gate.event_store = store        # ... and where the gate reads its history: one lock
+        arrivals = []                               # (conId, seconds since asked, history reads made by then)
+        received = trader.client.subscribe_place_order.side_effect
+        asked = loop.time()
+
+        async def at_the_broker(contract, order):
+            observable = await received(contract, order)
+            arrivals.append((int(contract.conId), loop.time() - asked, store.reads))
+            return observable
+
+        trader.client.subscribe_place_order.side_effect = at_the_broker
+        try:
+            opening = asyncio.ensure_future(_answer(place(trader, 'direct', kite(), 'BUY', 5, limit=300.0)))
+            await asyncio.sleep(0)                  # the opening is first in the queue for the order lock
+            reply = await _answer(send(trader))
+            await opening
+            return trader, reply, store, arrivals
+        finally:
+            shut_down(trader)
+
+    trader, reply, store, arrivals = run_on_virtual_clock(main)
+    of_audit = [(after, reads) for con_id, after, reads in arrivals if con_id == AUDIT]
+    assert of_audit, 'no order for the held instrument reached the broker'
+    # The state was in force: the opening had asked for its order history before the exit was sent ...
+    assert all(reads >= 1 for _after, reads in of_audit), (
+        'the exit was not queued behind the opening: nothing is shown')
+    # ... and it wrote no RISK_GATE_REJECTED row, on either tree: before the unit the storage error
+    # left before the row; with it, a refusal for an order history that could not be read writes none.
+    assert store.refusal_rows == 0, (
+        'the refusal of the opening went on to write its audit row into the held database, under the order lock')
+    # In this state no opening is placed, on either tree.
+    assert [row for row in placed(trader) if row[0] == OPENED] == []
+    return trader, reply, [after for after, _reads in of_audit]
+
+
+def _no_later_than_before_the_unit(arrived):
+    """One retry budget is when the tree before the unit sent the exit (the
+    opening's read stalled the loop for it and failed): exactly 80.0 there."""
+    assert arrived <= RETRY_BUDGET_S, (
+        f'the exit reached the broker {arrived:g} s after it was asked for: later than the '
+        f'{RETRY_BUDGET_S:g} s it waited before the gate\'s history reads had a deadline')
+
+
+@_both_paths
+def test_behind_a_direct_opening_a_plain_close_is_placed_whole_and_no_later_than_before(path):
+    trader, reply, (arrived,) = _behind_a_direct_opening(
+        100, lambda trader: place(trader, path, audit(), 'SELL', 100))
+    _placed_whole(reply)
+    assert _of_audit(trader) == [(AUDIT, 'SELL', 100.0, 'MKT', None)]
+    _no_later_than_before_the_unit(arrived)
+
+
+@_both_paths
+def test_behind_a_direct_opening_a_partial_close_is_placed_as_asked_and_no_later_than_before(path):
+    trader, reply, (arrived,) = _behind_a_direct_opening(
+        100, lambda trader: place(trader, path, audit(), 'SELL', 40, limit=10.02))
+    _placed_whole(reply)
+    assert _of_audit(trader) == [(AUDIT, 'SELL', 40.0, 'LMT', 10.02)]
+    _no_later_than_before_the_unit(arrived)
+
+
+@_both_paths
+def test_behind_a_direct_opening_the_cover_of_a_short_is_placed_whole_and_no_later_than_before(path):
+    trader, reply, (arrived,) = _behind_a_direct_opening(
+        -25, lambda trader: place(trader, path, audit(), 'BUY', 25, limit=9.98))
+    _placed_whole(reply)
+    assert _of_audit(trader) == [(AUDIT, 'BUY', 25.0, 'LMT', 9.98)]
+    _no_later_than_before_the_unit(arrived)
+
+
+@_both_paths
+def test_behind_a_direct_opening_the_reduction_half_of_an_order_through_zero_is_no_later_than_before(path):
+    """Held 10, SELL 15. The close of 10 is the first order out and the only
+    one: the 5 are an opening, and in this state no opening is placed on
+    either tree."""
+    trader, _reply, (arrived,) = _behind_a_direct_opening(
+        10, lambda trader: place(trader, path, audit(), 'SELL', 15, limit=10.02))
+    assert _of_audit(trader) == [(AUDIT, 'SELL', 10.0, 'LMT', 10.02)]
+    _no_later_than_before_the_unit(arrived)
+
+
+@_both_paths
+def test_behind_a_direct_opening_a_strategys_close_is_placed_whole_and_no_later_than_before(path):
+    trader, reply, (arrived,) = _behind_a_direct_opening(
+        100, lambda trader: place(trader, path, audit(), 'SELL', 100, algo_name='orb_audit'))
+    _placed_whole(reply)
+    assert _of_audit(trader) == [(AUDIT, 'SELL', 100.0, 'MKT', None)]
+    close, = [trade for trade in trader.placed if trade.contract.conId == AUDIT]
+    assert str(close.order.orderRef).split('|mmr:', 1)[0] == 'orb_audit'
+    _no_later_than_before_the_unit(arrived)
+
+
+@_both_paths
+def test_behind_a_direct_opening_a_close_beside_the_callers_own_stop_is_no_later_than_before(tmp_path, path):
+    """Under a durable intent: a stop for the whole holding is working (placed
+    before the database was taken), then the opening and the close together.
+    The stop is cancelled to make room and the close goes out for all 100."""
+    async def a_working_stop(trader):
+        stop = await trader.place_standalone_order(
+            audit(), 'SELL', 100, 'STP', aux_price=9.0, client_intent_id='the-stop')
+        assert stop.is_success(), stop.error
+
+    trader, reply, arrived = _behind_a_direct_opening(
+        100, lambda trader: place(trader, path, audit(), 'SELL', 100), durable=tmp_path, before=a_working_stop)
+    _placed_whole(reply)
+    assert [(row[1], row[2], row[3]) for row in _of_audit(trader)] == [
+        ('SELL', 100.0, 'STP'), ('SELL', 100.0, 'MKT')]
+    stop, close = [trade for trade in trader.placed if trade.contract.conId == AUDIT]
+    assert stop.orderStatus.status in ('Cancelled', 'ApiCancelled', 'PendingCancel'), stop.orderStatus.status
+    assert close.orderStatus.status not in ('Cancelled', 'ApiCancelled', 'Inactive')
+    _no_later_than_before_the_unit(arrived[-1])
+
+
+def test_behind_a_direct_opening_a_protective_stop_is_placed_and_no_later_than_before(tmp_path):
+    trader, stop, (arrived,) = _behind_a_direct_opening(
+        100, lambda trader: trader.place_standalone_order(
+            audit(), 'SELL', 100, 'STP', aux_price=9.0, client_intent_id='the-stop'), durable=tmp_path)
+    assert stop.is_success(), stop.error
+    assert [(row[1], row[2], row[3]) for row in _of_audit(trader)] == [('SELL', 100.0, 'STP')]
+    working, = [trade for trade in trader.placed if trade.contract.conId == AUDIT]
+    assert working.orderStatus.status not in ('Cancelled', 'ApiCancelled', 'PendingCancel', 'Inactive')
+    _no_later_than_before_the_unit(arrived)

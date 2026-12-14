@@ -32,6 +32,14 @@ until a timer lets go of it). Its control:
 with nothing ahead of it, an exit is at the broker while the file is still
 held - an exit does not wait for the database, only for its own submission
 audit to give up on it (five seconds by default).
+
+The last test is the same statement behind an open on the DIRECT path
+(``mmr buy``), which has one more thing to let go of: that path writes a
+RISK_GATE_REJECTED row for a refusal, into this file, with no deadline, inside
+the order lock - and the read the gate gave up on is still in the store's
+retry, holding the connection's in-process lock. A refusal for an order
+history that could not be read writes no row, so the exit is not kept behind
+one.
 """
 import asyncio
 import subprocess
@@ -315,6 +323,55 @@ async def test_an_exit_is_placed_while_another_process_still_holds_the_file(tmp_
         assert cover.is_success(), cover.error
         assert still_held == [True], (
             'the exit reached the broker only after the other process had let go of the database')
+    finally:
+        at_the_latest.cancel()
+        holder.release()
+        close_trader(trader)
+
+
+def _open_on_the_direct_path(trader):
+    """`mmr buy OPEN --quantity 40 --market`: the gate reads the order history,
+    and a refusal on this path is followed by its audit row."""
+    return TraderServiceApi(trader).place_order_simple(UNHELD, 'BUY', None, 40, None, market_order=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how', HOLDERS)
+@pytest.mark.parametrize('cover', [_cover_on_the_approve_path, _cover_on_the_direct_path],
+                         ids=['exit on the approve path', 'exit on the direct path'])
+async def test_an_exit_behind_a_direct_open_is_placed_while_another_process_still_holds_the_file(
+        tmp_path, cover, how):
+    """As the test above, with the open ahead of the exit on the direct path -
+    on the real store, whose every call takes the connection's one in-process
+    lock for its whole retry (``DuckDBConnection.execute_atomic``).
+
+    The open gives up on its history at the gate's deadline. Its read is
+    still in the store, retrying, with that lock. Were the refusal then to
+    write its RISK_GATE_REJECTED row - as every other refusal of this path
+    does, with no deadline, inside the order lock - the row would wait for
+    that read, and the exit behind the open for the row: until the other
+    process lets go, or for two retry budgets (up to 220 s) when it does not,
+    where the exit waited one before the history reads had a deadline. A
+    refusal for an order history that could not be read writes no row."""
+    trader = storage_trader(tmp_path, BOOK)
+    trader.executioner._audit_timeout = 0.25
+    trader.risk_gate.HISTORY_READ_DEADLINE_S = 0.25
+    holder = _Holder(trader.duckdb_path, how)
+    at_the_latest = threading.Timer(HOLD_S, holder.let_go)
+    still_held = _watch_the_exit(trader)
+    try:
+        await asyncio.to_thread(holder.wait_until_held)
+        at_the_latest.start()
+        opening = asyncio.ensure_future(_open_on_the_direct_path(trader))
+        await asyncio.sleep(0)             # the open is first in the queue for the order lock
+        covered = await cover(trader)
+        holder.let_go()
+        refused = await opening
+        assert covered.is_success(), covered.error
+        assert still_held == [True], (
+            'the exit reached the broker only after the other process had let go of the database')
+        assert not refused.is_success()
+        assert 'could not be read' in refused.error, refused.error
     finally:
         at_the_latest.cancel()
         holder.release()

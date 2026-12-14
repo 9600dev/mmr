@@ -20,6 +20,7 @@ from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.universe import Universe, UniverseAccessor
 from trader.objects import Action, Basket, ContractOrderPair, ExecutorCondition
 from trader.trading.approved_order import ApprovedOrder, ExitReason, mint_approved_order
+from trader.trading.gate_decision import ORDER_HISTORY_UNREADABLE
 from trader.trading.gate_evidence import record_refusal
 from trader.trading.order_math import order_notional, whole_shares_for_notional
 from trader.trading.order_structure import rejection_for_order
@@ -1320,10 +1321,25 @@ class TradeExecutioner():
                 )
             if not result.approved:
                 unrecorded = ''
-                try:
-                    await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
-                except Exception as ex:
-                    unrecorded = _refusal_not_recorded(self.trader, ex, contract, order)
+                # A refusal for an order history that could not be read writes
+                # NO audit row. The row is a write to the database whose read
+                # has just failed or been given up on, awaited here with no
+                # deadline, inside the account order lock - and the read that
+                # was given up on is still in the store's retry, holding the
+                # connection's in-process lock. The row would first wait for
+                # that read to be out of its retry and then retry for a budget
+                # of its own: an exit queued behind this opening would wait
+                # two retry budgets (up to 220 s) where it waited one before
+                # the reads had a deadline. Nothing recorded is lost by this:
+                # when the read failed on this thread its storage error left
+                # this method before this line, so that state never wrote a
+                # row. The refusal is in the reply, in the WARNING below and
+                # in the gate's own WARNING for the read.
+                if ORDER_HISTORY_UNREADABLE not in (getattr(result, 'checks', None) or {}).values():
+                    try:
+                        await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
+                    except Exception as ex:
+                        unrecorded = _refusal_not_recorded(self.trader, ex, contract, order)
                 logging.warning(f'risk gate rejected order: {result.reason}')
                 return rx.throw(
                     trader_exception(
