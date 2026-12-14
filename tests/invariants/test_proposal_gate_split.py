@@ -48,6 +48,8 @@ from hypothesis import given, settings, strategies as st
 
 import pytest
 
+from quote_support import live_at_each_read
+
 import reactivex as rx
 
 
@@ -81,8 +83,8 @@ def _api(held, require_approval=True):
     t.get_positions = MagicMock(return_value=[position] if held else [])
 
     t.client = MagicMock()
-    t.client.get_snapshot = AsyncMock(
-        return_value=MagicMock(ask=20.0, bid=19.0, last=19.5, close=19.5))
+    t.client.get_snapshot = live_at_each_read(AsyncMock(
+        return_value=MagicMock(ask=20.0, bid=19.0, last=19.5, close=19.5)))
 
     placed = []
 

@@ -160,6 +160,7 @@ from ib_async import Forex
 
 import trader as trader_package
 from order_lock_harness import LaterClocks
+from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader
 from trader.data import event_store as event_store_module
 from trader.data.event_store import EventType, TradingEvent
@@ -426,7 +427,7 @@ def _trader(tmp_path, unreadable):
 
     async def snapshot(contract, *args, **kwargs):
         bid, ask, last = quotes[contract.conId]
-        return SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last, close=last)
+        return live_now(SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last, close=last))
 
     trader.client.get_snapshot = snapshot
     # 'rate': the order-rate read (the gate's first) and everything after it.
@@ -1315,7 +1316,8 @@ def _trader_that_quotes_the_pair(tmp_path, unreadable):
 
     async def snapshot(contract, *args, **kwargs):
         if contract.conId == _EURUSD.conId:
-            return SimpleNamespace(contract=contract, bid=1.0841, ask=1.0843, last=1.0842, close=1.0838)
+            return live_now(
+                SimpleNamespace(contract=contract, bid=1.0841, ask=1.0843, last=1.0842, close=1.0838))
         return await quoted(contract, *args, **kwargs)
 
     trader.client.get_snapshot = snapshot

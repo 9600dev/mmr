@@ -73,6 +73,7 @@ import duckdb
 import pytest
 from ib_async import Option, Position, Stock
 
+from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.risk_gate import RiskGate, RiskLimits
@@ -191,7 +192,7 @@ def _trader(directory, state):
 
     async def snapshot(contract, *args, **kwargs):
         bid, ask, last = _QUOTES[contract.conId]
-        return SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last, close=last)
+        return live_now(SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last, close=last))
 
     trader.client.get_snapshot = snapshot
     trader.risk_gate = RiskGate(RiskLimits(), trader.event_store)
