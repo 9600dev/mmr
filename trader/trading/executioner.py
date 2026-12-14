@@ -268,12 +268,26 @@ class TradeExecutioner():
 
     @staticmethod
     def _multiplier(contract: Contract) -> float:
+        """What one unit of the contract controls, as the contract states it.
+
+        A BLANK multiplier is 1 for anything but a derivative, whose size is
+        then not known (NaN). A STATED one counts only when it is a positive
+        finite number: 0, a negative figure, an infinity, NaN and text that is
+        not a number are NaN - "not known" - never the number they spell. A
+        stock contract sent with multiplier '0' was valued at nothing
+        (concentration ``skipped:zero-notional``) and an opening of half the
+        account was placed under a 10% cap (BUG-27); as NaN the same opening
+        is not evaluable and the gate refuses it. Only an opening is valued
+        for a gate; an exit's audit row already recorded "not evaluable" for
+        such a multiplier (``order_notional`` refuses it).
+        """
         try:
             if not contract.multiplier:
                 return float('nan') if getattr(contract, 'secType', '') in {'OPT', 'FUT', 'FOP'} else 1.0
-            return float(contract.multiplier)
+            value = float(contract.multiplier)
         except (TypeError, ValueError):
             return float('nan')
+        return value if math.isfinite(value) and value > 0 else float('nan')
 
     def _cached_prices(self, contract: Contract) -> tuple:
         """Live prices for ``contract`` from ib_async's ticker cache, best

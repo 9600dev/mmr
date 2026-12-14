@@ -686,13 +686,18 @@ async def test_half_the_account_in_one_stock_is_refused_by_the_concentration_cap
     assert '49.98%' in result.error
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG-27: every server-side valuation is scaled by the client's Contract.multiplier — a stock "
-    "contract sent with multiplier '0.001' is valued at a thousandth of its size (and '0' at "
-    'nothing: concentration skipped:zero-notional), so a 50%-of-NAV open passes the 10% cap'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
-@pytest.mark.parametrize('multiplier', ['0.001', '0'])
+@pytest.mark.parametrize('multiplier', [
+    pytest.param('0.001', marks=pytest.mark.xfail(strict=True, reason=(
+        "BUG-27: every server-side valuation is scaled by the client's Contract.multiplier — a stock "
+        "contract sent with multiplier '0.001' is valued at a thousandth of its size, so a 50%-of-NAV "
+        'open passes the 10% cap (decision 26: closed when the server judges an opening by the '
+        'instrument its conId names, D85)'))),
+    # '0' was valued at nothing (concentration skipped:zero-notional) until D84: a stated multiplier
+    # that is not a positive finite number is now "not known", and the opening is not evaluable.
+    '0',
+])
 async def test_a_stock_is_valued_as_a_stock_whatever_multiplier_the_caller_wrote(path, multiplier):
     """The same order, the same conId; only a field the RPC client controls has
     changed. What the gates read about an instrument must be the instrument's,
