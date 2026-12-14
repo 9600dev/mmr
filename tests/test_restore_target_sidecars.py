@@ -30,11 +30,6 @@ by NAME, and it is stated in the second half of this file from outside - which
 companions, in which shapes, what is still accepted and why that is safe -
 together with the property the fix exists for: restore refuses, or the first
 open of every restored file reads exactly the snapshot's rows.
-
-What is still a strict expected failure is the WIDER rule the first pin also
-asked for - any sidecar of any database, a `-shm` included - which is the
-owner's to decide (decision 23(f)): each of those states was measured to
-leave the first open equal to the snapshot.
 """
 import datetime as dt
 import json
@@ -54,11 +49,6 @@ from hypothesis import HealthCheck, example, given, settings, strategies as st
 from trader.data.db_backup import (ACKNOWLEDGED_MARKER_PREFIX, MANIFEST, RESTORE_MARKER, restore_snapshot,
                                    run_backup)
 from trader.data.execution_journal import ExecutionJournal
-
-DECISION_23F = ('decision needed: 23(f) - the wider by-suffix rule. restore_snapshot refuses the log companions of '
-                'the databases it is about to publish (BUG-84, fixed: <name>-wal, <name>-journal, <name>.wal); a '
-                '-shm, and the sidecars of a database the snapshot does not hold, are still accepted - each was '
-                'measured to leave the first open of every restored file equal to the snapshot')
 
 
 def _positions(path) -> list:
@@ -221,18 +211,16 @@ def test_a_database_restored_beside_the_lost_databases_log_is_still_the_snapshot
     assert read == lost.snapshot_positions
 
 
-_WIDER_RULE = pytest.mark.xfail(strict=True, raises=AssertionError, reason=DECISION_23F)
-
-
-# The marker that was on the whole test is now on the three sidecars the fix
-# does not refuse: a -shm, and two logs of databases this snapshot does not
-# hold (`lost` has no mmr_history.duckdb). Values and assertion are unchanged.
+# The log of each database this snapshot holds. The test first asked for the
+# wider by-suffix rule as well - a -shm, and the logs of databases the snapshot
+# does not hold (`mmr.duckdb.execution.sqlite3-shm`, `mmr_history.duckdb.wal`,
+# `other.sqlite3-wal`; `lost` has no mmr_history.duckdb). The owner did not take
+# that rule (decision 52 (f): keep the by-name list), so those three parameters
+# are gone: each state is accepted, and is pinned as accepted below. The
+# assertion is unchanged.
 @pytest.mark.parametrize('sidecar', [
     'mmr.duckdb.execution.sqlite3-wal',
-    pytest.param('mmr.duckdb.execution.sqlite3-shm', marks=_WIDER_RULE),
     'mmr.duckdb.wal',
-    pytest.param('mmr_history.duckdb.wal', marks=_WIDER_RULE),
-    pytest.param('other.sqlite3-wal', marks=_WIDER_RULE),
 ])
 def test_a_target_holding_a_database_sidecar_is_not_empty(lost, tmp_path, sidecar):
     """The refusal itself, for each kind of sidecar: a log with no database
@@ -247,6 +235,26 @@ def test_a_target_holding_a_database_sidecar_is_not_empty(lost, tmp_path, sideca
     except FileExistsError:
         refused = True
     assert refused, f'a target holding {sidecar} was treated as empty and restored into'
+
+
+def test_the_log_of_a_stack_database_this_snapshot_does_not_hold_is_left_alone(lost, tmp_path):
+    """The rule is about the databases THIS restore publishes, not about the
+    names a stack uses: `lost` has no mmr_history.duckdb, so the log beside the
+    place one would be is not in the way of anything restored here. (It was a
+    parameter of the test above, expected to fail, until the owner kept the
+    by-name list; the table of accepted leftovers further down holds a history
+    database, so this state is in none of its rows.)"""
+    target = tmp_path / 'volume'
+    target.mkdir()
+    (target / 'mmr_history.duckdb.wal').write_bytes(b'left by an unclean stop')
+
+    restore_snapshot(lost.snapshot, target)
+
+    assert sorted(path.name for path in target.iterdir()) == sorted([
+        RESTORE_MARKER, 'mmr.duckdb', 'mmr.duckdb.execution.sqlite3', 'mmr_history.duckdb.wal'])
+    assert (target / 'mmr_history.duckdb.wal').read_bytes() == b'left by an unclean stop'
+    assert _positions(target / 'mmr.duckdb') == lost.snapshot_positions
+    assert _intents(target / 'mmr.duckdb') == lost.snapshot_intents
 
 
 # ── the rule since the fix: by NAME, for the databases this snapshot publishes ─
@@ -904,12 +912,13 @@ def test_for_every_target_the_refusal_is_about_exactly_the_companions_that_are_t
         assert named == in_the_way, said
 
 
-# ── what the by-name rule leaves: for the owner (decision 23(f)) ─────────────
+# ── what the by-name rule leaves: an open question for the owner ─────────────
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'decision needed: 23(f) - new finding of the BUG-84 fix, no BUG id: the by-name rule accepts a -shm, which is '
-    'harmless as a FILE of any content; a dangling symlink or a directory under that name is accepted too, and the '
-    'restored journal then cannot be opened (loud, not silent). The wider by-suffix rule would refuse it'))
+    'decision needed: 52 (f), the state the answer does not cover (found by the BUG-84 fix after the question was '
+    'put, no BUG id): the by-name rule accepts a -shm, which is harmless as a FILE of any content; a dangling '
+    'symlink or a directory under that name is accepted too, and the restored journal then cannot be opened (loud, '
+    'not silent). "Keep the by-name list" keeps it accepted; refusing it would add one name to the list'))
 @pytest.mark.parametrize('shape', ['dangling symlink', 'directory'])
 def test_a_shm_that_is_not_a_file_does_not_leave_a_restored_journal_that_cannot_be_opened(recovery, tmp_path, shape):
     target = _volume(tmp_path)
