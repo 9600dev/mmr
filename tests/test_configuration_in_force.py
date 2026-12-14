@@ -22,16 +22,22 @@ from unittest.mock import Mock
 
 import pytest
 
+import staged_broker
 import trader.container as container_module
 import trader.data_service as data_service
 import trader.strategy_service as strategy_service
 import trader.trader_service as trader_service
+from gate_harness import PATHS
+from staged_broker import staged_stack
 from test_gateway_recovery_cli import _checks
 from test_service_entrypoints import Generations
 from trader import mmr_cli
 from trader.messaging.trader_service_api import TraderServiceApi
-from trader.trading.risk_gate import RiskGate, RiskLimits, gate_status
-from trader_connect_harness import MAX_DAILY_LOSS, MAX_OPEN_ORDERS, OTHER_PAPER_ACCOUNT, Stage
+from trader.trading.risk_gate import RiskGate, RiskLimits, gate_status, note_opening_without_filter
+from trader.trading.trading_filter import TradingFilter
+from trader_connect_harness import (
+    DENIED_SYMBOL, MAX_DAILY_LOSS, MAX_OPEN_ORDERS, OTHER_PAPER_ACCOUNT, Stage,
+)
 
 
 @pytest.fixture
@@ -215,7 +221,7 @@ class TestALimitChangedOnTheRunningService:
     def test_a_stand_in_gate_states_nothing_and_breaks_nothing(self):
         assert gate_status(None) == {} and gate_status(Mock()) == {}
         gate = RiskGate(Mock(), Mock())                     # limits that are not the dataclass
-        assert gate.configured_limits is None and gate_status(gate) == {}
+        assert gate.configured_limits is None and 'risk_limits_changed' not in gate_status(gate)
 
     def test_mmr_status_prints_the_change(self, stage, monkeypatch, capsys):
         trader = _started(stage)
@@ -403,3 +409,155 @@ class TestThePolicyFilesInForce:
 
     def test_mmr_status_prints_no_such_line_for_a_service_that_states_none(self, monkeypatch, capsys):
         assert 'Policy files' not in _mmr_status(monkeypatch, capsys, dict(HEALTHY))
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 4. A gate that judges an opening with no trading-filter object (BUG-428)
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+NO_FILTER = 'the risk gate has NO trading filter attached'
+
+
+async def _order(stack, path, contract, action, quantity, *, limit, intent):
+    """One order through ``path`` at the RPC handler. ``limit=None`` is a market order."""
+    if path == 'expressive':
+        spec = {'order_type': 'MARKET'} if limit is None else {'order_type': 'LIMIT', 'limit_price': limit}
+        return await stack.api.place_expressive_order(
+            contract, action, quantity, spec, algo_name='manual', client_intent_id=intent)
+    return await stack.api.place_order_simple(
+        contract, action, equity_amount=None, quantity=quantity, limit_price=limit,
+        market_order=limit is None, algo_name='manual', client_intent_id=intent)
+
+
+def _sent(stack):
+    return [(sent.action, sent.quantity, sent.order_type, sent.limit_price) for sent in stack.broker.sent]
+
+
+class TestAGateThatHasNoTradingFilter:
+    """The staged stack's gate is the real RiskGate with no filter object: what a connect()
+    that lost the attach would leave."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', PATHS)
+    async def test_an_opening_is_judged_exactly_as_before_and_it_is_counted(self, tmp_path, path, caplog):
+        stack = staged_stack(tmp_path, held=0, other_held=0, gate=True)
+        try:
+            gate = stack.trader.risk_gate
+            assert gate.trading_filter is None and gate_status(gate)['trading_filter'] == {
+                'attached': False, 'openings_judged_without': 0}
+            with caplog.at_level(logging.INFO):
+                first = await _order(stack, path, staged_broker.other(), 'BUY', 1, limit=20.0, intent='open-0')
+                second = await _order(stack, path, staged_broker.audit(), 'BUY', 2, limit=10.0, intent='open-1')
+            assert first.is_success() and second.is_success(), (first.error, second.error)
+            assert _sent(stack) == [('BUY', 1.0, 'LMT', 20.0), ('BUY', 2.0, 'LMT', 10.0)]      # as before
+            assert gate_status(gate)['trading_filter'] == {'attached': False, 'openings_judged_without': 2}
+            assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+        finally:
+            stack.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', PATHS)
+    @pytest.mark.xfail(strict=True, reason=(
+        'handed back by fix unit C97 (BUG-428, go-ahead part of decision 195): the first opening a gate with no '
+        'trading filter judges is not said at ERROR. Landed tests of opening flows run on such a gate and require '
+        'that no ERROR is logged (tests/test_auto_executor.py::'
+        'test_native_full_stop_fill_clarification_finishes_without_replacement), and the brief names none of them'))
+    async def test_the_first_such_opening_of_a_start_is_said_at_error_once(self, tmp_path, path, caplog):
+        stack = staged_stack(tmp_path, held=0, other_held=0, gate=True)
+        try:
+            with caplog.at_level(logging.INFO):
+                await _order(stack, path, staged_broker.other(), 'BUY', 1, limit=20.0, intent='open-0')
+                await _order(stack, path, staged_broker.audit(), 'BUY', 2, limit=10.0, intent='open-1')
+            said, = [record for record in caplog.records
+                     if record.levelno == logging.ERROR and 'trading filter' in record.getMessage()]
+            assert 'deny / allow lists' in said.getMessage()
+        finally:
+            stack.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', PATHS)
+    async def test_an_exit_is_no_opening_and_is_not_counted(self, tmp_path, path):
+        stack = staged_stack(tmp_path, held=1500, other_held=0, gate=True)
+        try:
+            close = await _order(stack, path, staged_broker.audit(), 'SELL', 1500, limit=None, intent='close')
+            assert close.is_success(), close.error
+            assert _sent(stack) == [('SELL', 1500.0, 'MKT', None)]
+            assert stack.trader.risk_gate.openings_without_filter == 0
+        finally:
+            stack.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', PATHS)
+    async def test_a_gate_with_its_filter_counts_nothing_and_the_filter_decides_as_before(self, tmp_path, path):
+        stack = staged_stack(tmp_path, held=0, other_held=0, gate=True)
+        try:
+            gate = stack.trader.risk_gate
+            gate.trading_filter = TradingFilter(denylist=['OTHER'])
+            denied = await _order(stack, path, staged_broker.other(), 'BUY', 1, limit=20.0, intent='open-0')
+            allowed = await _order(stack, path, staged_broker.audit(), 'BUY', 2, limit=10.0, intent='open-1')
+            assert not denied.is_success() and allowed.is_success(), (denied.error, allowed.error)
+            assert _sent(stack) == [('BUY', 2.0, 'LMT', 10.0)]
+            assert gate.openings_without_filter == 0 and gate_status(gate) == {}
+        finally:
+            stack.close()
+
+    def test_the_count_is_the_gates_own_which_is_one_starts(self):
+        first, second = RiskGate(RiskLimits(), Mock()), RiskGate(RiskLimits(), Mock())
+        for gate in (first, first, first, second):
+            note_opening_without_filter(gate)
+        assert (first.openings_without_filter, second.openings_without_filter) == (3, 1)
+
+    def test_a_filter_attached_again_is_stated_with_what_was_judged_without_it(self):
+        gate = RiskGate(RiskLimits(), Mock())
+        note_opening_without_filter(gate)
+        gate.trading_filter = TradingFilter()
+        note_opening_without_filter(gate)                              # judged with a filter: not counted
+        assert gate_status(gate)['trading_filter'] == {'attached': True, 'openings_judged_without': 1}
+
+    def test_a_stand_in_gate_is_left_alone(self):
+        stand_in = Mock()
+        stand_in.trading_filter = None
+        note_opening_without_filter(None)
+        note_opening_without_filter(stand_in)
+        assert stand_in.mock_calls == []
+
+    def test_the_service_states_it_from_the_moment_the_gate_has_no_filter(self, stage):
+        trader = _started(stage)
+        assert 'trading_filter' not in trader.status()                 # the attach of a real start
+        trader.risk_gate.trading_filter = None                         # what a connect() without the attach leaves
+        assert trader.status()['trading_filter'] == {'attached': False, 'openings_judged_without': 0}
+        assert trader.risk_gate.check_instrument(DENIED_SYMBOL, 'SMART', 'STK').approved is True   # as before
+
+    def test_mmr_verify_has_a_failing_row_for_it(self, stage, monkeypatch, tmp_path):
+        trader = _started(stage)
+        assert 'trading_filter' not in _verify_rows(monkeypatch, tmp_path, trader.status())
+        trader.risk_gate.trading_filter = None
+        note_opening_without_filter(trader.risk_gate)
+        row = _verify_rows(monkeypatch, tmp_path, trader.status())['trading_filter']
+        assert row['status'] == 'FAIL' and NO_FILTER.replace('the risk gate has ', '') in row['detail']
+        assert 'deny / allow lists are not being applied' in row['detail'] and '1 opening(s)' in row['detail']
+
+    @pytest.mark.parametrize('block, row', [
+        ({'attached': False, 'openings_judged_without': 0}, 'FAIL'),
+        ({'attached': False, 'openings_judged_without': 4}, 'FAIL'),
+        ({'attached': False}, 'FAIL'),
+        ({'attached': True, 'openings_judged_without': 4}, 'WARN'),
+        ({'attached': True, 'openings_judged_without': 0}, None),
+        ({'attached': True, 'openings_judged_without': True}, None),
+        ({}, None), (None, None), ('not attached', None),
+    ])
+    def test_the_row_is_a_fail_without_a_filter_and_a_warning_once_one_is_back(self, block, row):
+        answered = mmr_cli.trading_filter_row(block)
+        assert (answered[0] if answered else None) == row
+        if row == 'WARN':
+            assert '4 opening(s) were judged' in answered[1] and 'one is attached now' in answered[1]
+
+    def test_mmr_status_prints_it_and_json_carries_it(self, stage, monkeypatch, capsys):
+        trader = _started(stage)
+        assert 'Trading filter:' not in _mmr_status(monkeypatch, capsys, trader.status())
+        trader.risk_gate.trading_filter = None
+        stated = trader.status()
+        out = _mmr_status(monkeypatch, capsys, stated)
+        assert 'Trading filter:' in out and 'NO trading filter attached' in out
+        assert _mmr_status_json(monkeypatch, capsys, stated)['trading_filter'] == {
+            'attached': False, 'openings_judged_without': 0}

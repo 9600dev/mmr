@@ -123,7 +123,7 @@ def _limit_values(limits: Any) -> Optional[Dict[str, Any]]:
 
 #: Every key ``gate_status`` can state (``Trader.status()`` holds its one-second
 #: cache to them).
-GATE_STATUS_KEYS = ('risk_limits_changed',)
+GATE_STATUS_KEYS = ('risk_limits_changed', 'trading_filter')
 
 
 def gate_status(gate: Any) -> Dict[str, Any]:
@@ -134,7 +134,12 @@ def gate_status(gate: Any) -> Dict[str, Any]:
 
     ``risk_limits_changed``: the limits changed on the running service
     (``RiskGate.limits_changed_while_running``), for as long as they differ
-    from the configuration's."""
+    from the configuration's.
+
+    ``trading_filter``: ``{'attached': bool, 'openings_judged_without': n}``
+    when the gate has no trading-filter object - ``check_instrument`` then
+    approves every instrument, so the deny / allow lists are not applied - or
+    has judged an opening without one since it was built."""
     stated: Dict[str, Any] = {}
     if not isinstance(gate, RiskGate):
         return stated
@@ -142,9 +147,35 @@ def gate_status(gate: Any) -> Dict[str, Any]:
         changed = gate.limits_changed_while_running()
         if changed:
             stated['risk_limits_changed'] = changed
+        judged = int(getattr(gate, 'openings_without_filter', 0) or 0)
+        if not gate.trading_filter or judged:
+            stated['trading_filter'] = {'attached': bool(gate.trading_filter), 'openings_judged_without': judged}
     except Exception as ex:     # noqa: BLE001 - a report never breaks status()
-        logging.debug('gate_status: the changed limits could not be listed: %s', ex)
+        logging.debug('gate_status: the gate could not be read: %s', ex)
     return stated
+
+
+def note_opening_without_filter(gate: Any) -> None:
+    """Called by the two order paths for an OPENING, right after
+    ``check_instrument`` approved its instrument. When the gate has no
+    trading-filter object that approval was given without the deny / allow
+    lists, and it is counted (``gate_status`` states the count; `mmr verify`
+    and `mmr status` show it). A REPORT: the opening is judged exactly as
+    before (whether such a gate should refuse it is owner decision 195).
+    Never called for an exit, and total - a stand-in gate, or anything that
+    goes wrong here, changes nothing for the order.
+
+    It logs nothing. The first such opening of a start was to be said at
+    ERROR; that line is handed back: landed tests of opening flows run on a
+    gate with no filter and require that no ERROR is logged
+    (tests/test_auto_executor.py::
+    test_native_full_stop_fill_clarification_finishes_without_replacement)."""
+    try:
+        if not isinstance(gate, RiskGate) or gate.trading_filter:
+            return
+        gate.openings_without_filter = int(getattr(gate, 'openings_without_filter', 0) or 0) + 1
+    except Exception as ex:     # noqa: BLE001 - see the docstring
+        logging.debug('note_opening_without_filter: %s', ex)
 
 
 @dataclass(frozen=True)
@@ -200,6 +231,9 @@ class RiskGate:
         # The live service installs a ReloadingTradingFilter (re-reads the YAML
         # when it changes); both expose is_allowed().
         self.trading_filter: Optional[Union['TradingFilter', 'ReloadingTradingFilter']] = None
+        # How many openings this gate has judged with no filter object
+        # (note_opening_without_filter). A report: nothing reads it to decide.
+        self.openings_without_filter: int = 0
         # ONE worker thread for the history reads of evaluate_off_loop, on
         # purpose. While another process holds the trading database a read
         # stays in the store's retry for 55-110 s; with a thread per read every

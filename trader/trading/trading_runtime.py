@@ -45,7 +45,9 @@ from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
 from trader.trading import resize_plan as resize_rule
-from trader.trading.risk_gate import GATE_STATUS_KEYS, RiskGate, RiskGateResult, RiskInputs, RiskLimits, gate_status
+from trader.trading.risk_gate import (
+    GATE_STATUS_KEYS, RiskGate, RiskGateResult, RiskInputs, RiskLimits, gate_status, note_opening_without_filter,
+)
 from trader.trading.submission_outcome import claim_never_sent
 from trader.listeners.ibreactive import IBAIORx, IBAIORxError, single_flight
 from trader.messaging.clientserver import MessageBusServer, MultithreadedTopicPubSub, RPCClient, RPCServer
@@ -5812,6 +5814,9 @@ class Trader():
             )
             if not instrument_result.approved:
                 return SuccessFail.fail(error=instrument_result.reason)
+            # A report, never a decision: a gate with no filter object
+            # approved that without the deny / allow lists (it is counted).
+            note_opening_without_filter(self.risk_gate)
 
             # Build a temporary entry order for margin simulation
             probe_order = _build_entry(**common)
@@ -7813,8 +7818,9 @@ class Trader():
         setup_complete = not self._ib_setup_pending()
         # Where the policy the gate has in force is not what its configuration
         # states (risk_gate.gate_status): limits changed on the running
-        # service. Read on every call, like the flags above - a change made a
-        # moment ago is not served from the cache as "none".
+        # service, a gate with no trading-filter object. Read on every call,
+        # like the flags above - a change made a moment ago is not served
+        # from the cache as "none".
         gate_stated = gate_status(getattr(self, 'risk_gate', None))
         now = time.monotonic()
         cached_ts = getattr(self, '_status_cache_ts', 0.0)
@@ -7888,7 +7894,8 @@ class Trader():
         if _findings:
             status['config_findings'] = [finding.sentence for finding in _findings]
         # The limits changed on the running service, for as long as they are
-        # not the configuration's. Absent when there is none.
+        # not the configuration's; a gate with no trading-filter object (the
+        # deny / allow lists are not applied). Each absent when there is none.
         status.update(gate_stated)
         # The policy files in force, in full, and whether they are in one
         # directory (the filter and the sizing rules are read from the

@@ -27,7 +27,7 @@ from trader.trading.order_structure import rejection_for_order
 from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_validator import OrderValidator
 from trader.trading.reduction_capacity import reserved_capacity, working_quantity
-from trader.trading.risk_gate import RiskGate, RiskGateResult
+from trader.trading.risk_gate import RiskGate, RiskGateResult, note_opening_without_filter
 from typing import cast, List, Optional, TYPE_CHECKING
 
 import datetime as dt
@@ -1396,6 +1396,9 @@ class TradeExecutioner():
                         message=f'trading filter rejected: {instrument_result.reason}{unrecorded}'
                     )
                 )
+            # A report, never a decision: a gate with no filter object
+            # approved that without the deny / allow lists (it is counted).
+            note_opening_without_filter(gate)
 
             structural_reason = rejection_for_order(order)
             if structural_reason is not None:

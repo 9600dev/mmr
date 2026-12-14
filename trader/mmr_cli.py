@@ -7926,6 +7926,31 @@ def execution_journal_status_lines(block: Any) -> list:
     return [f'\n[bold {colour}]Execution journal:[/bold {colour}] {escape(row[1])}']
 
 
+def trading_filter_row(block: Any) -> Optional[Tuple[str, str]]:
+    """``('FAIL' | 'WARN', text)`` for the ``trading_filter`` block of the
+    trader_service status, or None when the service states none - which is
+    what a gate with its filter attached, that never judged an opening without
+    one, states. Pure.
+
+    A risk gate with no trading-filter object approves every instrument: the
+    deny / allow lists are not applied. Nothing is refused for it (whether it
+    should be is owner decision 195); this row is where it shows. FAIL while
+    no filter is attached, WARN when one is attached again and openings were
+    judged without it before."""
+    if not isinstance(block, dict):
+        return None
+    counted = block.get('openings_judged_without')
+    judged = counted if isinstance(counted, int) and not isinstance(counted, bool) and counted > 0 else 0
+    if block.get('attached') is False:
+        return ('FAIL', 'the risk gate has NO trading filter attached: the deny / allow lists are not being applied '
+                        f'to any order ({judged} opening(s) judged without them since this start). Restart '
+                        'trader_service')
+    if judged:
+        return ('WARN', f'{judged} opening(s) were judged while the risk gate had no trading filter attached '
+                        '(one is attached now): the deny / allow lists were not applied to them')
+    return None
+
+
 def configuration_in_force(raw: Any) -> dict:
     """The blocks of the trader_service status that state the configuration in
     force, each as `mmr status` shows it (the JSON view carries them under the
@@ -7945,7 +7970,10 @@ def configuration_in_force(raw: Any) -> dict:
     filter and the position-sizing file the service has in force, and
     ``one_directory`` - False when they are not in one directory (a service
     started with ``--config``: its filter and its sizing rules still come
-    from the configuration directory)."""
+    from the configuration directory).
+
+    ``trading_filter``: stated only when the risk gate has no trading-filter
+    object, or judged an opening without one (``trading_filter_row``)."""
     if not isinstance(raw, dict):
         return {}
     stated: dict = {}
@@ -7959,6 +7987,9 @@ def configuration_in_force(raw: Any) -> dict:
     files = raw.get('policy_files')
     if isinstance(files, dict) and files:
         stated['policy_files'] = dict(files)
+    gate_filter = raw.get('trading_filter')
+    if trading_filter_row(gate_filter) is not None:
+        stated['trading_filter'] = dict(gate_filter)
     return stated
 
 
@@ -7994,6 +8025,10 @@ def configuration_status_lines(stated: Any) -> list:
                 'they are not in one directory. The trading filter and the sizing rules are read from the '
                 'configuration directory whatever trader.yaml the service was started with: a '
                 'trading_filters.yaml or position_sizing.yaml beside that trader.yaml is NOT in force'))
+    filter_row = trading_filter_row(stated.get('trading_filter'))
+    if filter_row is not None:
+        colour = 'red' if filter_row[0] == 'FAIL' else 'yellow'
+        lines.append(f'\n[bold {colour}]Trading filter:[/bold {colour}] {escape(filter_row[1])}')
     return lines
 
 
@@ -8069,6 +8104,11 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                    f'trader.yaml is not understood ({len(_said)} finding(s): ' + '; '.join(_said)
                    + '): the stack cannot open a position (exits are served) until trader_service '
                      'is restarted on a corrected file')
+        # A risk gate with no trading-filter object: the deny / allow lists
+        # are not being applied. No row for a service that does not state it.
+        _filter_row = trading_filter_row(service_status.get('trading_filter'))
+        if _filter_row is not None:
+            record('trading_filter', *_filter_row)
         # The execution journal as trader_service's order tracker sees it:
         # while it is not healthy every opening is refused, and this is where
         # it says why. No row for a service that does not state it.
