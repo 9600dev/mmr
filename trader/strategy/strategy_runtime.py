@@ -2549,33 +2549,75 @@ class StrategyRuntime():
         strategy declares, when the answer is not the instrument that was
         declared. REPORT ONLY: it decides nothing, changes no subscription and
         no backfill, and never raises - it is called inside the pass that
-        maintains every feed, the exit feeds of the holdings included.
+        maintains every feed, the exit feeds of the holdings included. Called
+        by the three places that resolve a configured conId: the reconcile
+        pass (``reconciling``), the service's start and the history backfill.
 
-        In a reconcile pass (``reconciling``) a declared conId that NOTHING
-        answers is said at ERROR once per (strategy, declared value), and at
-        WARNING once when a row answers again (a row lost after that is a new
-        finding). The pass used to skip it without a word: the strategy keeps
-        running on its other instruments and never receives a bar for that one,
-        and the only trace was a WARNING in trader_service's log, in another
-        file and without the strategy's name. The service's start and the
-        history backfill have always said theirs."""
+        NOTHING ANSWERS. In a reconcile pass, ERROR once per (strategy,
+        declared value), and WARNING once when a row answers again (a row lost
+        after that is a new finding). The pass used to skip it without a word:
+        the strategy keeps running on its other instruments and never receives
+        a bar for that one, and the only trace was a WARNING in
+        trader_service's log, in another file and without the strategy's name.
+        The start and the backfill have always said theirs; they add one line
+        when the value is not an integer, which theirs cannot show.
+
+        ANOTHER INSTRUMENT ANSWERS, or the value is not an integer. The
+        resolver decides what a value means by its type - a quoted conId is
+        looked up as a TICKER - and all three places take the first row of the
+        answer without comparing its conId with the one asked. ERROR once per
+        (strategy, declared value, conId that answered) per process, whichever
+        place sees it first. The row is still subscribed and backfilled
+        exactly as before: time exits depend on that feed today
+        (tests/test_runtime_conid_exits.py). An interim, until the strict
+        loader of the owner's decision 58 refuses such an entry.
+
+        The spellings that read as "no conIds at all" (0, false, an empty text,
+        an empty mapping) never get here: nothing is asked for them."""
         try:
             name = getattr(strategy, 'name', None) or 'unknown'
+            integer = type(declared) is int              # a bool is not a conId
+            if integer:
+                written = repr(declared)
+            elif isinstance(declared, str):
+                written = '"{}" (a text, not an integer: a text is looked up as a ticker)'.format(declared)
+            else:
+                written = '{!r} (a {}, not an integer)'.format(declared, type(declared).__name__)
             key = (name, repr(declared))
             unanswered = self.__dict__.setdefault('_declared_conids_unanswered', set())
+            misanswered = self.__dict__.setdefault('_declared_conids_misanswered', set())
             if not definitions:
-                if reconciling and key not in unanswered:
-                    unanswered.add(key)
-                    logging.error(
-                        'strategy %s declares conId %r and the local catalogue has no row for it: it receives '
-                        'no bars for it, and keeps running on its other instruments (said once; a row that '
-                        'answers later is said too)', name, declared)
+                if reconciling:
+                    if key not in unanswered:
+                        unanswered.add(key)
+                        logging.error(
+                            'strategy %s declares conId %s and the local catalogue has no row for it: it receives '
+                            'no bars for it, and keeps running on its other instruments (said once; a row that '
+                            'answers later is said too)', name, written)
+                elif not integer and key + (None,) not in misanswered:
+                    misanswered.add(key + (None,))
+                    logging.error('strategy %s declares conId %s and the resolver answered with nothing '
+                                  '(said once)', name, written)
                 return
             if key in unanswered:
                 unanswered.discard(key)
                 logging.warning(
-                    'strategy %s declares conId %r and the local catalogue answers for it again: it is '
-                    'subscribed from this pass on', name, declared)
+                    'strategy %s declares conId %s and the local catalogue answers for it again: it is '
+                    'subscribed from this pass on', name, written)
+            row = definitions[0]
+            answered = getattr(row, 'conId', None)
+            if integer and answered == declared:
+                return
+            if key + (repr(answered),) in misanswered:
+                return
+            misanswered.add(key + (repr(answered),))
+            same_number = isinstance(declared, float) and answered == declared
+            logging.error(
+                'strategy %s declares conId %s and the resolver answered with (conId %s, %s, %s): %s. This line '
+                'changes nothing: that row is subscribed and its history backfilled as before (said once)',
+                name, written, answered, getattr(row, 'symbol', '?'),
+                getattr(row, 'primaryExchange', '') or getattr(row, 'exchange', '') or '?',
+                'the same number, but a conId is written as an integer' if same_number else 'not that instrument')
         except Exception:
             logging.exception('could not say what a declared conId was answered with (nothing else is affected)')
 
@@ -3028,6 +3070,7 @@ class StrategyRuntime():
             try:
                 if security is None:
                     security_definitions = self.trader_client.rpc().resolve_symbol(conId)
+                    self._say_declared_conid(strategy, conId, security_definitions)
                     if not security_definitions:
                         logging.error('could not find security definition for conId {} for strategy {}'
                                       .format(conId, strategy))
@@ -3239,6 +3282,7 @@ class StrategyRuntime():
             if strategy.conids:
                 for conId in strategy.conids:
                     security_definitions = self.trader_client.rpc().resolve_symbol(conId)
+                    self._say_declared_conid(strategy, conId, security_definitions)
                     if security_definitions:
                         self.subscribe(strategy, SecurityDefinition.to_contract(security_definitions[0]))
                     else:
