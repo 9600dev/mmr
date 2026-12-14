@@ -5604,7 +5604,10 @@ class Trader():
             # side of a limit entry, or an inverted bracket, fires the moment
             # the entry fills. Deliberately after classification — a closing
             # entry has its legs dropped just below and must never be refused
-            # for them.
+            # for them. The same call refuses a leg value that is not a
+            # usable number (IBKR's "no value" number as a stop, a target or
+            # a trailing distance, BUG-246) - here, before the margin preview
+            # and before anything is staged.
             geometry_errors = spec.validate(action=str(action).upper())
             if geometry_errors:
                 return SuccessFail.fail(
