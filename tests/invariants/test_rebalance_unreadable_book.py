@@ -245,10 +245,6 @@ def test_the_paper_ledger_refuses_a_journal_that_holds_more_than_ib_shows():
     assert not _ledger_accepts({'AAA': 499.0}) and not _ledger_accepts({}) and not _ledger_accepts({'AAA': -INF})
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='WP16-F4 (G39 / S14 extra 3; the register gives this defect no BUG id): the paper '
-                          "ledger's D13 check accepts a broker size of NaN or +inf - `nan + 1e-9 < q` is False - "
-                          'so a journal of 500 shares passes against a position nobody could read')
 @pytest.mark.parametrize('size', [NAN, INF])
 def test_the_paper_ledger_does_not_take_an_unreadable_broker_size_as_enough(size):
     assert not _ledger_accepts({'AAA': size})
