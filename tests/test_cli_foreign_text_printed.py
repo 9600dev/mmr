@@ -157,6 +157,24 @@ def test_status_still_shows_its_pnl_rows_coloured_and_not_as_tags():
     assert '[green]' not in result.text and '[/red]' not in result.text
 
 
+@pytest.mark.parametrize('said', WORDS)
+def test_status_prints_the_lines_composed_for_it_with_the_services_words_whole(said):
+    """The two lines `mmr status` prints as they were composed for it (the scan
+    lists their composers as writing MMR's own markup): why the execution
+    journal is not healthy, and what stands in the way of the gateway recovery.
+    Both carry trader_service's words under a coloured heading."""
+    status = {'connected': True, 'account': 'DU1234567', 'positions': 2,
+              'gateway_recovery': {'statement': f'refused: {WORDS[said]}'}}
+    journal = {'healthy': False, 'error': f'one order is stored as two rows: {WORDS[said]}'}
+    result = run_mmr(['status'], RecordingSdk(status=lambda: status,
+                                               link_status=lambda: {'execution_journal': journal}))
+    assert f'Execution journal: not healthy: one order is stored as two rows: {WORDS[said]}' in result.flat
+    assert (f'Gateway recovery: the statement for the gateway watchdog is not being written '
+            f'(refused: {WORDS[said]})') in result.flat
+    assert 'MarkupError' not in result.text and '[bold red]' not in result.text
+    assert result.returncode == 1       # a red line is a failure the command reports, as it was
+
+
 # --------------------------------------------------------------------------- the dispatcher
 
 @pytest.mark.parametrize('said', WORDS)

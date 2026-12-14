@@ -55,6 +55,10 @@ OWN_WORDS_CALLS = frozenset({
     # Composes the recovery lines of `mmr status` as markup and escapes what it
     # is given (its own tagged strings are held by rule A).
     'gateway_recovery_status_lines',
+    # The same, for the execution journal's line of `mmr status`: it colours
+    # its own heading and escapes the service's words (the journal's `error`).
+    # Held where it runs by tests/test_cli_foreign_text_printed.py.
+    'execution_journal_status_lines',
 })
 #: Methods whose result is a number or a date text whatever the receiver.
 _NUMBER_METHODS = frozenset({'strftime', 'isoformat', 'total_seconds', 'count', 'timestamp'})
