@@ -1448,6 +1448,20 @@ def test_with_a_wrong_basis_exit_price_or_amount_the_ledger_refuses_to_answer(mo
         pair_fills_long_only(BOOK)
 
 
+def test_the_defects_are_twenty_that_every_run_found_and_seventeen_that_some_did_not():
+    """By what CrossHair has to see each one through. The comment of
+    scripts/crosshair_check.py draws its conclusions from these two numbers;
+    it is held to them, and to this table, in
+    tests/test_fill_pairing_crosshair_registry.py - a file of its own,
+    because this one is in the mutation oracle and a mutation run copies
+    tests/ and trader/ but not scripts/."""
+    kinds = [seen_through for _name, _defect, seen_through, *_rest in SEEDED_DEFECTS]
+    assert {kind: kinds.count(kind) for kind in set(kinds)} == {
+        'reader': 10, 'shares': 6, 'unknown price': 3, 'sign': 1, 'arithmetic': 11, 'amount': 6}
+    found_every_time = sum(1 for kind in kinds if kind in ('reader', 'shares', 'unknown price', 'sign'))
+    assert (found_every_time, len(_ARITHMETIC_AND_AMOUNT)) == (20, 17)
+
+
 def test_two_counterexamples_crosshair_itself_produced_are_refused_when_the_contract_runs():
     """Pinned. Both are answers CrossHair printed when it found a seeded
     defect through the statement about MONEY - in runs of the same command on
