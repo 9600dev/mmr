@@ -24,7 +24,9 @@ suite is that run.
 import asyncio
 import contextlib
 import datetime as dt
+import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -33,6 +35,14 @@ from ib_async import Ticker
 from test_quote_support import why_not_usable
 
 PRICES = dict(bid=9.98, ask=10.02, last=10.01, close=9.90)
+
+# The spec's own worlds live beside the spec files, which pytest imports by
+# their bare names from that directory. The same names are used here, so that
+# what is read is the module the properties run on.
+_SPEC = str(Path(__file__).parent / 'invariants')
+if _SPEC not in sys.path:
+    sys.path.insert(0, _SPEC)
+
 
 def _reader(trader, *contracts):
     """``await trader.client.get_snapshot(contract)``, as the order paths do."""
@@ -164,6 +174,37 @@ def the_real_ib_boundary_harness(tmp_path):
         close_trader(trader)
 
 
+@contextlib.contextmanager
+def the_spec_s_order_paths_world(tmp_path):
+    from order_paths_world import option, server, stock
+    with server([0.0]) as trader:
+        yield _reader(trader, stock(), option())
+
+
+@contextlib.contextmanager
+def the_spec_s_world_of_quotes_that_hold_no_price(tmp_path):
+    """tests/invariants/test_no_quote_is_not_a_price.py: a quote whose every
+    price is one of IBKR's ways of saying "none" is still a quote that
+    arrived just now. That file is about the PRICE fields."""
+    import test_no_quote_is_not_a_price as spec
+    kinds = dict(bid='NaN', ask='-1', last='None', close='0')
+    trader, contract, _quantity, _unit, _fields = spec._world('a stock', kinds, nav=1_000_000.0)
+    try:
+        yield _reader(trader, contract)
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+@contextlib.contextmanager
+def the_spec_s_gate_state_no_usable_quote(tmp_path):
+    """tests/invariants/test_gates_both_paths.py."""
+    import test_gates_both_paths as spec
+    from order_paths_world import server, stock
+    with server([0.0]) as trader:
+        asyncio.run(spec._no_usable_quote(trader, stock()))
+        yield _reader(trader, stock())
+
+
 # --------------------------------------------------------------------------- the client's side: what approve sizes on
 @contextlib.contextmanager
 def the_approve_pipeline_s_rpc(tmp_path):
@@ -177,7 +218,8 @@ FIXTURES = [
     the_review_harness, the_review_harness_given_a_tests_own_quote, the_review_harness_with_its_journal,
     the_gate_harness, the_gate_money_fixtures, the_in_memory_journal_world, the_non_stock_harness_alone,
     the_non_stock_harness_beside_another_holding, the_order_lock_harness, the_staged_broker,
-    the_real_ib_boundary_harness, the_approve_pipeline_s_rpc,
+    the_real_ib_boundary_harness, the_spec_s_order_paths_world, the_spec_s_world_of_quotes_that_hold_no_price,
+    the_spec_s_gate_state_no_usable_quote, the_approve_pipeline_s_rpc,
 ]
 each_fixture = pytest.mark.parametrize('fixture', FIXTURES, ids=lambda fixture: fixture.__name__)
 
