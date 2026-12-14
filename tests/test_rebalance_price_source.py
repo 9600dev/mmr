@@ -440,20 +440,21 @@ def _book(lines, duckdb_path='') -> SdkGateway:
 
 
 def test_a_positions_read_that_returns_nothing_raises_it_is_never_a_flat_book():
-    """ports.Broker: "Must raise (not return empty) when the read fails"."""
+    """ports.Broker: "Must raise (not return empty, not return what a cache holds) when the read fails or
+    was not complete". The fake with no frame is a trader whose position read did not complete."""
     mmr = FakeMMR([], None, {})
     with pytest.raises(ConnectionError) as failure:
         SdkGateway(mmr).stock_positions()
-    assert str(failure.value) == 'positions() returned nothing' and mmr.calls == ['positions']
+    assert 'the IB position read is not complete' in str(failure.value)
+    assert mmr.calls == [('execution_snapshot', '', [])]
 
 
 def test_an_unreadable_book_refuses_the_plan_through_the_adapter(tmp_duckdb_path):
     gateway = SdkGateway(FakeMMR([], None, {'AAPL': {'last': 200.0}}, duckdb_path=tmp_duckdb_path))
     with pytest.raises(Refusal) as refusal:
         make_plan(validate_targets(make_doc(weights={'AAPL': 0.5})), gateway, today=TODAY)
-    assert refusal.value.code == 'IB_UNREADABLE' and 'returned nothing' in refusal.value.message
-    assert 'snapshot' not in gateway._mmr.calls and not any(
-        isinstance(call, tuple) and call[0] == 'snapshots_by_symbol' for call in gateway._mmr.calls)
+    assert refusal.value.code == 'IB_UNREADABLE' and 'is not complete' in refusal.value.message
+    assert gateway._mmr.calls == ['_proposal_store', ('execution_snapshot', '', [])]     # nothing priced
 
 
 def test_only_stock_lines_are_the_book_summed_per_upper_cased_symbol():
@@ -464,15 +465,21 @@ def test_only_stock_lines_are_the_book_summed_per_upper_cased_symbol():
 
 @pytest.mark.parametrize('size', [NAN, INF, -INF, None])
 def test_a_size_ib_did_not_report_as_a_number_never_arrives_as_one(size):
-    """MMR.positions() stores NaN for a position ib_async reports without a size (ib_compat.num(None)).
-    Reading it as 0 would say "IB shows none"; reading it as anything finite would be inventing a size."""
-    book = _book([('AAPL', 'STK', size), ('MSFT', 'STK', 7.0)]).stock_positions()
-    assert not math.isfinite(book['AAPL']) and book['MSFT'] == 7.0
+    """The runtime's snapshot carries NaN for a position ib_async reports without a size
+    (ib_compat.num(None)). Reading it as 0 would say "IB shows none"; reading it as anything finite would
+    be inventing a size; handing the NaN on left it to every reader to notice (BUG-18: the planner read
+    it as "IB shows none" and bought the name again). The adapter raises, naming the symbol."""
+    with pytest.raises(ValueError) as failure:
+        _book([('AAPL', 'STK', size), ('MSFT', 'STK', 7.0)]).stock_positions()
+    said = 'nan' if size is None else repr(size)             # the frame the fake is built from holds None as NaN
+    assert str(failure.value).startswith(f'AAPL: IB reports a position size of {said}, which is not a finite number')
 
 
 def test_one_unreadable_line_makes_the_whole_name_unreadable_not_the_sum_of_the_rest():
-    book = _book([('AAPL', 'STK', 25.0), ('AAPL', 'STK', NAN), ('MSFT', 'STK', 7.0)]).stock_positions()
-    assert math.isnan(book['AAPL']) and book['MSFT'] == 7.0
+    with pytest.raises(ValueError, match='^AAPL: IB reports a position size of nan'):
+        _book([('AAPL', 'STK', 25.0), ('AAPL', 'STK', NAN), ('MSFT', 'STK', 7.0)]).stock_positions()
+    # ... and a size that is not a stock's is not read at all: a cash line without one spoils nothing
+    assert _book([('AAPL', 'STK', 25.0), ('EUR', 'CASH', NAN)]).stock_positions() == {'AAPL': 25.0}
 
 
 def test_a_name_with_an_unreadable_line_is_neither_held_nor_sold(tmp_duckdb_path):

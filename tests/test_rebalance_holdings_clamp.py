@@ -1,7 +1,9 @@
 """The sleeve's holdings clamp (trader/rebalance/plan.reconcile_holdings).
 
-A sleeve holds ``floor(min(journal, IB))`` shares of a name, and a broker size that is not a finite
-number above zero is "IB shows none". The second half is one conjunct in one ``if``:
+A sleeve holds ``floor(min(journal, IB))`` shares of a name; a broker size of zero or less, and a name
+the book does not list, is "IB shows none"; a size that is PRESENT and not a finite number is refused
+(``BrokerSizeUnreadable`` - BUG-18, decision 44). Before that refusal the clamp alone stood between such
+a size and the sleeve's inventory, as one conjunct in one ``if``:
 
     if not math.isfinite(broker_qty) or broker_qty <= 0:
 
@@ -22,7 +24,7 @@ import pytest
 from hypothesis import example, given, settings, strategies as st
 
 from rebalance_fakes import TODAY, FakeGateway, held, make_doc
-from trader.rebalance.plan import Refusal, make_plan, reconcile_holdings
+from trader.rebalance.plan import BrokerSizeUnreadable, Refusal, make_plan, reconcile_holdings
 from trader.rebalance.targets import validate_targets
 from trader.trading.order_math import reducible_quantity
 
@@ -40,23 +42,36 @@ def _reconcile(journal, ib):
 # Exact outcomes, one name
 # ---------------------------------------------------------------------------
 #
-# What the next test and the rule restated further down are NOT: a statement that "treated as flat" is
-# the right answer for a size nobody could read, or for a name IB does not list. That is BUG-18 - the
-# sleeve then buys the name again - pinned as strict xfails in
-# tests/invariants/test_rebalance_unreadable_book.py. These outcomes are pinned exactly because the
-# clamp was handed to the contracted kernel under them and had to come out the same. A fix of BUG-18
-# that refuses such a book (reconcile_holdings raising for a NaN / +-inf size, or for an empty book
-# beside a journal) is EXPECTED to fail the NaN / +-inf / absent rows here and `_rule` below: change
-# them with the fix. They are a characterization of today, not spec - and are NAMED "today" for that
-# reason: a red test of that name after a fix of BUG-18 is the fix showing, not a regression. The same
-# goes for the two "IB shows more: the sleeve's 25" rows of the next table if IB at a multiple of the
-# journal is ever made a refusal (BUG-19; the owner's decision, because the spec's P4 pins "outside
-# shares" today).
+# Until the fix of BUG-18 (decision 44) the first test below said "treated as flat" of a size nobody
+# could read as well - NaN, +inf, -inf - and the sleeve then bought the name again. Those three rows now
+# raise; zero, a negative size and a name the book does not list stay "IB shows none" (the owner's
+# answer keeps the single-name rule for a book that was read completely). The two "IB shows more: the
+# sleeve's 25" rows of the next table change if IB at a multiple of the journal is ever made a refusal
+# (BUG-19; the owner's decision, because the spec's P4 pins "outside shares" today).
 
-@pytest.mark.parametrize('ib', [NAN, INF, -INF, 0.0, -0.0, -3.0, ABSENT])
-def test_today_a_broker_size_that_is_not_a_positive_finite_number_is_ib_shows_none(ib):
-    """NaN is what MMR.positions() holds for a position reported without a size; +inf is no size either."""
+@pytest.mark.parametrize('ib', [0.0, -0.0, -3.0, ABSENT])
+def test_a_broker_size_that_is_not_a_positive_finite_number_is_ib_shows_none(ib):
     assert _reconcile(25.0, ib) == ({}, [f'AAPL: {FLAT}'])
+
+
+@pytest.mark.parametrize('ib', [NAN, INF, -INF, None, 'n/a', ''])
+def test_a_broker_size_that_is_not_a_number_is_refused_and_names_the_name(ib):
+    """NaN is what the runtime's snapshot holds for a position reported without a size; +inf is no size
+    either; None and text cannot be converted at all (they used to end as a TypeError, or as a refusal
+    that blamed the JOURNAL)."""
+    with pytest.raises(BrokerSizeUnreadable) as refused:
+        _reconcile(25.0, ib)
+    assert str(refused.value) == (f'AAPL: the journal holds 25 and IB reports a position size of {ib!r}, '
+                                  f'which is not a finite number')
+    assert isinstance(refused.value, ValueError)             # the spec's P8 reads a ValueError as "refused"
+
+
+@pytest.mark.parametrize('ib', [NAN, INF, -INF, None, 'n/a'])
+def test_an_unreadable_size_for_a_name_the_journal_does_not_hold_is_not_this_sleeves(ib):
+    """Outside shares, a journal that is flat or net short in the name: the size is never read."""
+    assert reconcile_holdings({'AAPL': 25.0}, {'AAPL': 30.0, 'MSFT': ib}) == ({'AAPL': 25}, [])
+    assert reconcile_holdings({'AAPL': 25.0, 'MSFT': 0.0}, {'AAPL': 30.0, 'MSFT': ib}) == ({'AAPL': 25}, [])
+    assert reconcile_holdings({'MSFT': -5.0}, {'MSFT': ib})[0] == {}
 
 
 @pytest.mark.parametrize('journal, ib, holding, warnings', [
@@ -89,14 +104,20 @@ def test_a_journal_that_holds_nothing_never_reaches_the_clamp(journal):
 # ---------------------------------------------------------------------------
 
 def _rule(journal: float, ib) -> int:
-    """Whole shares the sleeve holds of one name: 0 unless both sides are finite and above zero.
-    (Today's rule. "0, and carry on" for an unreadable or absent broker size is what BUG-18's fix is
-    expected to change - see the note above.)"""
+    """Whole shares the sleeve holds of one name: 0 unless both sides are above zero - and no answer at
+    all (REFUSED) when the journal holds the name and the book's size for it is not a finite number."""
     if not (journal > 0):
         return 0
-    if ib is ABSENT or not math.isfinite(ib) or not (ib > 0):
+    if ib is ABSENT:
+        return 0
+    if not math.isfinite(ib):
+        return REFUSED
+    if not (ib > 0):
         return 0
     return math.floor(min(journal, ib))
+
+
+REFUSED = -1
 
 
 NAMES = ['AAA', 'BBB', 'CCC']
@@ -113,15 +134,21 @@ _ib_qty = st.one_of(st.floats(-20.0, 800.0, allow_nan=False, allow_infinity=Fals
 @example(journal={'AAA': 25.0, 'BBB': 7.0}, ib={})
 @given(journal=st.dictionaries(st.sampled_from(NAMES), _journal_qty, max_size=3),
        ib=st.dictionaries(st.sampled_from(NAMES), _ib_qty, max_size=3))
-def test_today_holdings_follow_the_rule_for_every_journal_and_every_broker_book(journal, ib):
-    holdings, warnings = reconcile_holdings(journal, ib)
+def test_holdings_follow_the_rule_for_every_journal_and_every_broker_book(journal, ib):
     expected = {name: _rule(journal[name], ib.get(name, ABSENT)) for name in journal}
+    if REFUSED in expected.values():
+        with pytest.raises(BrokerSizeUnreadable) as refused:
+            reconcile_holdings(journal, ib)
+        (name, _) = str(refused.value).split(':', 1)
+        assert expected[name] == REFUSED, (journal, ib)
+        return
+    holdings, warnings = reconcile_holdings(journal, ib)
     assert holdings == {name: shares for name, shares in expected.items() if shares > 0}
     assert all(isinstance(shares, int) and shares > 0 for shares in holdings.values())
     for name, quantity in journal.items():
-        unreadable = name not in ib or not math.isfinite(ib[name]) or not ib[name] > 0
+        shows_none = name not in ib or not ib[name] > 0
         said_flat = [w for w in warnings if w.startswith(f'{name}: ') and 'IB shows none' in w]
-        assert len(said_flat) == (1 if quantity > 0 and unreadable else 0), (name, quantity, ib.get(name), warnings)
+        assert len(said_flat) == (1 if quantity > 0 and shows_none else 0), (name, quantity, ib.get(name), warnings)
 
 
 @settings(max_examples=400, deadline=None)

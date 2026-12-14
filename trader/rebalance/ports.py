@@ -128,10 +128,13 @@ class ProposalReader(Protocol):
 
 class Broker(Protocol):
     def stock_positions(self) -> Mapping[str, float]:
-        """Live IB positions, symbol -> signed quantity, stocks only.
+        """The account's COMPLETE IB book, symbol -> signed quantity, stocks only - or raise.
 
-        Must raise (not return empty) when the read fails: an unreadable book
-        cannot be reconciled and the plan must refuse.
+        Must raise (not return empty, not return what a cache holds) when the
+        read fails or was not complete, and when a stock position is reported
+        without a size that is a finite number: a book that cannot be believed
+        cannot be reconciled and the plan must refuse. An empty mapping says
+        the account holds no stock.
         """
         ...
 

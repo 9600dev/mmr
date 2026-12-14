@@ -22,7 +22,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 from dataclasses import dataclass, field
-from typing import Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from trader.rebalance.ports import Gateway, Pricer, ProposalRecord
 from trader.rebalance.targets import Targets
@@ -41,6 +41,14 @@ class Refusal(Exception):
         super().__init__(f'{code}: {message}')
         self.code = code
         self.message = message
+
+
+class BrokerSizeUnreadable(ValueError):
+    """The broker book carries, for a name the sleeve needs, a size that is not a finite number.
+
+    Not "IB shows none": a size nobody could read is neither inventory nor a
+    reason to buy the name again. The planner refuses ``IB_UNREADABLE``.
+    """
 
 
 @dataclass(frozen=True)
@@ -183,8 +191,15 @@ def reconcile_holdings(journal: Mapping[str, float],
     IB positions the journal does not know about are outside the sleeve and are
     left alone. A journal quantity IB does not (fully) show is clamped to what IB
     shows and reported — the sleeve may never assume shares IB does not have.
+
+    A name the journal holds whose size in the book is PRESENT and not a finite
+    number (None, NaN, an infinity, text) raises :class:`BrokerSizeUnreadable`:
+    read as "IB shows none" it was treated as flat and a targeted name was
+    bought again (journal 50, IB NaN, target 50: BUY 50). A name the book does
+    not list at all is still "IB shows none"; an unreadable size for a name the
+    journal does not hold is not this sleeve's and is ignored.
     """
-    ib = {str(k).upper(): float(v) for k, v in ib_positions.items()}
+    ib = {str(k).upper(): v for k, v in ib_positions.items()}
     holdings: dict[str, int] = {}
     warnings: list[str] = []
     for sym_raw, journal_qty in sorted(journal.items()):
@@ -199,7 +214,10 @@ def reconcile_holdings(journal: Mapping[str, float],
             if journal_qty < 0:
                 warnings.append(f'{sym}: journal is net short {journal_qty:g} — treated as flat')
             continue
-        broker_qty = ib.get(sym, 0.0)
+        broker_qty = _broker_size(ib.get(sym, 0.0))
+        if not math.isfinite(broker_qty):
+            raise BrokerSizeUnreadable(f'{sym}: the journal holds {journal_qty:g} and IB reports a position size '
+                                       f'of {ib[sym]!r}, which is not a finite number')
         # The never-oversell clamp is the contracted kernel's (the one the executor's close and the
         # protective stop use), not an inline min(): `min(25.0, nan)` is 25.0 and `nan <= 0` is False,
         # so a size IB could not report would be held in full - and sold. 0.0 = none, or not knowable.
@@ -213,6 +231,14 @@ def reconcile_holdings(journal: Mapping[str, float],
         if held > 0:
             holdings[sym] = held
     return holdings, warnings
+
+
+def _broker_size(value: Any) -> float:
+    """A size out of the broker book as a float - NaN when it does not read as a number at all."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float('nan')
 
 
 def open_proposals(records: Iterable[ProposalRecord]) -> list[ProposalRecord]:
@@ -387,6 +413,8 @@ def sleeve_state(sleeve: str, gateway: Gateway) -> SleeveState:
         raise Refusal('IB_UNREADABLE', f'cannot read IB positions to reconcile the sleeve: {exc}') from exc
     try:
         holdings, warnings = reconcile_holdings(journal, ib_positions)
+    except BrokerSizeUnreadable as exc:
+        raise Refusal('IB_UNREADABLE', f'cannot reconcile the sleeve with IB positions: {exc}') from exc
     except ValueError as exc:
         raise Refusal('JOURNAL_UNREADABLE', f'the sleeve_fills journal cannot be reconciled: {exc}') from exc
     return SleeveState(holdings=holdings, warnings=tuple(warnings), open_proposals=tuple(open_proposals(records)),
@@ -399,10 +427,21 @@ def make_plan(targets: Targets, gateway: Gateway, *, today: dt.date | None = Non
     """The dry run: freshness, holdings, prices, sizing. Read-only against the ports."""
     check_freshness(targets, today or dt.date.today())
     state = sleeve_state(targets.sleeve, gateway)
+    # A TARGET name whose size in the book is not a finite number: `max(nan - held, 0.0)` is NaN, every
+    # comparison with it is False, and the position-limit flag of its BUY was silently dropped. Refused
+    # like a held name's (sleeve_state). A size that cannot be read for a name the sleeve neither holds
+    # nor targets is not this plan's: it is left out of the book the sizing reads.
+    reported = {str(name).upper(): size for name, size in state.ib_positions.items()}
+    book = {name: _broker_size(size) for name, size in reported.items()}
+    unreadable = sorted(name for name in targets.weights if not math.isfinite(book.get(name, 0.0)))
+    if unreadable:
+        raise Refusal('IB_UNREADABLE', 'IB reports a position size that is not a finite number for '
+                                       + ', '.join(f'{name} ({reported[name]!r})' for name in unreadable)
+                                       + ' — nothing sized')
     prices = fetch_prices(gateway, set(targets.weights) | set(state.holdings))
     return size_orders(targets, state.holdings, prices, band_pct=band_pct, limits=limits,
                        sells_only=sells_only, warnings=state.warnings, open_proposals=state.open_proposals,
-                       ib_positions=state.ib_positions)
+                       ib_positions={name: size for name, size in book.items() if math.isfinite(size)})
 
 
 def _log():

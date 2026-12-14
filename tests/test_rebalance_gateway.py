@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import duckdb
 import pandas as pd
 import pytest
+from ib_async import Contract
 
 from trader.rebalance.fills import SleeveFillsStore, reconcile_sleeve
 from trader.rebalance.plan import Refusal
@@ -66,8 +67,12 @@ class FakeMMR:
         evaluable, value = self._net_liq
         return SimpleNamespace(net_liquidation=value, net_liquidation_evaluable=evaluable)
 
-    def positions(self):
-        self.calls.append('positions'); return self._positions_df
+    def _book(self):
+        """The frame the fake is built with, as the rows the runtime's snapshot carries: one per position
+        line of the account, its size beside the ib_async contract that says what it is."""
+        return [{'conId': 0, 'position': line['position'], 'avgCost': 0.0, 'account': ACCOUNT,
+                 'contract': Contract(symbol=str(line['symbol']), secType=str(line.get('secType', '')))}
+                for line in self._positions_df.to_dict('records')]
 
     def snapshot(self, symbol, **kw):
         self.calls.append('snapshot'); self.last_snapshot_kw = kw; return self._snapshots[symbol]
@@ -81,8 +86,15 @@ class FakeMMR:
     batch_failure = None
 
     def execution_snapshot(self, intent_id='', order_ids=None, client_intent_id=''):
+        """The reply the fake was given. A reply that carries no position rows of its own is given the
+        fake's frame as its book; with no frame at all (None) the position read did not complete."""
         self.calls.append(('execution_snapshot', intent_id, list(order_ids or [])))
-        return self._exec_snapshot
+        reply = self._exec_snapshot
+        if not isinstance(reply, dict) or reply.get('positions'):
+            return reply
+        if self._positions_df is None:
+            return dict(reply, positions_complete=False)
+        return dict(reply, positions=self._book())
 
     def propose(self, **kw):
         self.calls.append('propose'); self.last_propose = kw; return (77, None, None)
@@ -91,8 +103,10 @@ class FakeMMR:
         self.closed = True
 
     def __getattr__(self, name):
+        # `positions`: the book is read from the execution snapshot, which says whether its position
+        # read was complete - MMR.positions() answers a failed read from the trader's cache, or empty.
         if name in ('approve', 'reject', 'buy', 'sell', 'cancel', 'cancel_all', 'close_position',
-                    'place_protective_order', 'emergency_close_position', '_rpc'):
+                    'place_protective_order', 'emergency_close_position', '_rpc', 'positions'):
             raise AssertionError(f'gateway touched MMR.{name}')
         raise AttributeError(name)
 
@@ -166,13 +180,27 @@ def test_proposals_in_group_filters_by_group_and_carries_order_ids():
 
 
 def test_stock_positions_aggregates_stock_lines_and_drops_cash():
-    gw = SdkGateway(_mmr())
+    m = _mmr(); gw = SdkGateway(m)
     assert gw.stock_positions() == {'AAPL': 30.0, 'MSFT': 7.0}
+    assert m.calls == [('execution_snapshot', '', [])]              # the snapshot, asked about no order
 
 
-def test_stock_positions_empty_frame_is_an_empty_book_not_an_error():
+def test_stock_positions_a_complete_read_with_no_stock_row_is_an_empty_book_not_an_error():
     m = _mmr(); m._positions_df = pd.DataFrame()
     assert SdkGateway(m).stock_positions() == {}
+
+
+def test_stock_positions_the_same_read_that_does_not_say_it_is_complete_raises():
+    """BUG-18 / decision 44 (b). The same snapshot without `positions_complete: True` is not an empty
+    book: read as one, every journaled name is "IB shows none" and the whole sleeve is planned again."""
+    for said in ({'positions_complete': False}, {'positions_complete': None}, {'positions_complete': 'true'}):
+        m = _mmr(exec_snapshot=snapshot_reply(**said)); m._positions_df = pd.DataFrame()
+        with pytest.raises(ConnectionError, match='not complete'):
+            SdkGateway(m).stock_positions()
+    reply = snapshot_reply(); del reply['positions_complete']
+    m = _mmr(exec_snapshot=reply); m._positions_df = pd.DataFrame()
+    with pytest.raises(ConnectionError, match='not complete'):
+        SdkGateway(m).stock_positions()
 
 
 def test_account_net_liquidation_is_read_only_and_never_guessed():
@@ -321,7 +349,7 @@ def test_propose_forwards_exactly_and_ensure_group_creates_once():
     assert m.last_propose == {'symbol': 'AAPL', 'action': 'BUY', 'quantity': 25.0, 'execution': spec,
                               'reasoning': 'why', 'source': 'rebalance:s2p:2026-09-28', 'group': 'sleeve_s2p',
                               'metadata': {'rebalance': {'x': 1}}, 'exchange': 'SMART', 'currency': 'USD'}
-    assert set(m.calls) <= {'_proposal_store', '_group_store', '_get_portfolio_state', 'positions', 'snapshot', 'propose'}
+    assert set(m.calls) <= {'_proposal_store', '_group_store', '_get_portfolio_state', 'snapshot', 'propose'}
 
 
 def test_regression_ambiguous_symbols_are_priced_and_proposed_as_the_us_listing():

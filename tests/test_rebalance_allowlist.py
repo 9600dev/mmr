@@ -477,8 +477,10 @@ def _trading_surface() -> frozenset[str]:
     return frozenset(surface)
 
 
-# The eleven members of trader.sdk.MMR the adapter uses, the three store methods, and the container read.
-SDK_MEMBERS = {'connect', 'close', '_container', '_proposal_store', 'positions', '_get_portfolio_state',
+# The ten members of trader.sdk.MMR the adapter uses, the three store methods, and the container read.
+# (`positions` was the eleventh until the fix of BUG-18: the IB book is read from `execution_snapshot`,
+# which says whether its position read was complete.)
+SDK_MEMBERS = {'connect', 'close', '_container', '_proposal_store', '_get_portfolio_state',
                'execution_snapshot', 'snapshot', 'snapshots_by_symbol', '_group_store', 'propose'}
 STORE_MEMBERS = {'query', 'get_group', 'create_group'}
 
@@ -576,13 +578,15 @@ ATTRIBUTES = {
                   'strategy', 'symbol', 'target_shares', 'target_weight', 'targets', 'targets_path', 'ticker',
                   'total_quantity', 'trade_date', 'turnover_notional', 'unfilled', 'unfilled_proposals',
                   'value', 'warnings', 'weight_sum', 'weights', 'working'},
+    # `secType`, `localSymbol` and `symbol` are read off the ib_async contract of a position row of the
+    # execution snapshot (what the row is, and its ticker as MMR.positions() spelt it).
     'sdk_gateway.py': {'_connected', '_container', '_duckdb_path', '_get_portfolio_state', '_group_store',
-                       '_mmr', '_proposal_store', 'action', 'close', 'config', 'connect', 'create_group',
-                       'created_at', 'cum_qty', 'datetime', 'empty', 'ensure', 'exec_id', 'execution_snapshot',
-                       'float_info', 'get_group', 'group', 'holdings', 'id', 'isfinite', 'iterrows',
-                       'metadata', 'net_liquidation', 'net_liquidation_evaluable', 'order_id', 'order_ids',
-                       'positions', 'propose', 'quantity', 'query', 'record', 'result', 'snap', 'snapshot',
-                       'snapshots_by_symbol', 'source', 'status', 'symbol', 'timezone', 'warning'},
+                       '_mmr', '_proposal_store', '_read_snapshot', 'action', 'close', 'config', 'connect',
+                       'create_group', 'created_at', 'cum_qty', 'datetime', 'ensure', 'exec_id',
+                       'execution_snapshot', 'float_info', 'get_group', 'group', 'holdings', 'id', 'isfinite',
+                       'localSymbol', 'metadata', 'net_liquidation', 'net_liquidation_evaluable', 'order_id',
+                       'order_ids', 'propose', 'quantity', 'query', 'record', 'result', 'secType', 'snap',
+                       'snapshot', 'snapshots_by_symbol', 'source', 'status', 'symbol', 'timezone', 'warning'},
     'status.py': {'capital_usd', 'drift_shares', 'holdings', 'open_proposals', 'price', 'shares', 'sleeve',
                   'target_shares', 'value', 'warnings', 'weights'},
     'targets.py': {'JSONDecodeError', 'as_of', 'compile', 'datetime', 'environ', 'expanduser', 'fsum', 'glob',
@@ -694,7 +698,7 @@ def test_private_members_are_read_only_off_self_except_the_four_sdk_ones():
         assert foreign == expected, f'trader/rebalance/{name}'
 
 
-def test_the_adapter_uses_exactly_ten_members_of_the_sdk_it_holds_and_never_hands_it_on():
+def test_the_adapter_uses_exactly_nine_members_of_the_sdk_it_holds_and_never_hands_it_on():
     parents, used = _parents(GATEWAY), []
     stores = 0
     for node in ast.walk(_tree(GATEWAY)):
@@ -710,7 +714,7 @@ def test_the_adapter_uses_exactly_ten_members_of_the_sdk_it_holds_and_never_hand
             f'{_where(GATEWAY, node)}: self._mmr used as a value (aliased, passed on or returned)')
         used.append(parent.attr)
     assert stores == 1
-    # each of the ten in ONE place: a second `self._mmr.propose(` is a second way to create a proposal
+    # each of the nine in ONE place: a second `self._mmr.propose(` is a second way to create a proposal
     assert sorted(used) == sorted(SDK_MEMBERS - {'connect'})
     # ... and off nothing but the handle: `mmr._proposal_store()` on a parameter called `mmr` is the
     # same store, reached without the name the rules follow
@@ -919,7 +923,9 @@ SHARP_STRINGS = {
     '__main__.py': {'close',                        # getattr(gateway, 'close', None): rule above
                     'propose', 'reconcile', 'status'},   # the names of three of its own commands
     'render.py': {'id', 'orders', 'status'},        # keys of the JSON it prints
-    'sdk_gateway.py': {'account', 'close', 'orders', 'status'},   # keys of the execution snapshot ('close': of a quote)
+    # keys of the execution snapshot ('close': of a quote; 'positions': its position rows - the SDK
+    # member of that name is no longer used, see SDK_MEMBERS)
+    'sdk_gateway.py': {'account', 'close', 'orders', 'positions', 'status'},
     'targets.py': {'id'},                           # a key of the targets file's `strategy`
 }
 

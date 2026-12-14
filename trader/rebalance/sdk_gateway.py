@@ -1,9 +1,10 @@
 """Production adapter: the ports implemented over :class:`trader.sdk.MMR`.
 
 This is the ONLY module in the package that touches the SDK, and it uses just
-these members: ``connect``/``close``, ``positions`` (IB book, read-only),
+these members: ``connect``/``close``,
 ``snapshot`` / ``snapshots_by_symbol`` (prices, read-only), ``_get_portfolio_state`` (NetLiquidation,
-read-only), ``execution_snapshot`` (IB execution receipts + order observations,
+read-only), ``execution_snapshot`` (the IB book with its completeness flag,
+IB execution receipts + order observations, all
 read-only), ``propose`` (creates a PENDING proposal) and the proposal/group
 stores for reads plus group creation. Sleeve fills live in the D13
 ``sleeve_fills`` table in the main DuckDB. Nothing here can approve, place,
@@ -67,18 +68,61 @@ class SdkGateway:
         return out
 
     # -- Broker ------------------------------------------------------------
+    def _read_snapshot(self, order_ids: Optional[list[int]]) -> Mapping[str, Any]:
+        """trader_service's read-only ``execution_snapshot`` - the one place the adapter asks for it."""
+        snap = self._mmr.execution_snapshot(order_ids=order_ids)
+        if not isinstance(snap, Mapping):
+            raise ConnectionError(f'execution_snapshot returned {type(snap).__name__}, not a snapshot')
+        return snap
+
     def stock_positions(self) -> Mapping[str, float]:
-        df = self._mmr.positions()
-        if df is None:
-            raise ConnectionError('positions() returned nothing')
+        """The account's COMPLETE stock book, symbol -> signed shares - or raise.
+
+        Read from the trader's execution snapshot (no order ids), which says
+        whether its position read was complete. A snapshot that does not say
+        ``positions_complete: True`` - the key missing, False, or anything that
+        is not the boolean - is not a book: IB disconnected, the account not
+        confirmed, the positions request failed or timed out. ``MMR.positions``
+        answered such a read from the trader's cache or as an empty frame, an
+        empty frame is a flat book, and the whole journaled sleeve was planned
+        again. A stock row whose size is not a finite number (None, NaN, an
+        infinity, text) is not a book either: summed, it is a NaN the planner
+        read as "IB shows none". Both raise, and the caller refuses
+        ``IB_UNREADABLE``.
+
+        Only stock rows of the snapshot's account count, summed per upper-cased
+        symbol; a contract that does not say what it is counts as a stock. A
+        COMPLETE read that lists no stock is an empty book.
+        """
+        snap = self._read_snapshot(None)
+        if snap.get('positions_complete') is not True:
+            raise ConnectionError('the IB position read is not complete (IB disconnected, the trading account not '
+                                  'confirmed, or the positions request failed or timed out) - not a book')
+        rows = snap.get('positions')
+        if not isinstance(rows, (list, tuple)):
+            raise ConnectionError(f'the IB position read carries {type(rows).__name__} where its rows should be '
+                                  f'- not a book')
+        account = str(snap.get('account') or '')
         out: dict[str, float] = {}
-        if df.empty:
-            return out
-        for _, row in df.iterrows():
-            if str(row.get('secType', 'STK')) != 'STK':
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise ValueError(f'a position row is {type(row).__name__}, not a row - the IB book cannot be read')
+            row_account = str(row.get('account') or '')
+            if account and row_account and row_account != account:
                 continue
-            sym = str(row['symbol']).upper()
-            out[sym] = out.get(sym, 0.0) + float(row['position'])
+            contract = row.get('contract')
+            if contract is None:
+                raise ValueError('a position row carries no contract - the IB book cannot be read')
+            if str(contract.secType or 'STK') != 'STK':
+                continue
+            sym = str(contract.localSymbol or contract.symbol or '').upper()
+            if not sym:
+                raise ValueError('a stock position row does not name its symbol - the IB book cannot be read')
+            size = row.get('position')
+            if not _reads_as_a_number(size):
+                raise ValueError(f'{sym}: IB reports a position size of {size!r}, which is not a finite number '
+                                 f'- the IB book cannot be read')
+            out[sym] = out.get(sym, 0.0) + float(size)
         return out
 
     def account_net_liquidation(self) -> Optional[float]:
@@ -95,10 +139,7 @@ class SdkGateway:
             return ExecutionEvidence(account='', account_confirmed=True, receipts_available=True,
                                      history_complete=True, orders_complete=True, observed_at='',
                                      orders=(), executions=(), complete=True, replay_scope='nothing requested')
-        snap = self._mmr.execution_snapshot(order_ids=ids)
-        if not isinstance(snap, Mapping):
-            raise ConnectionError(f'execution_snapshot returned {type(snap).__name__}, not a snapshot')
-        return evidence_from_snapshot(snap, ids)
+        return evidence_from_snapshot(self._read_snapshot(ids), ids)
 
     # -- FillsJournal -------------------------------------------------------
     def sleeve_holdings(self, sleeve: str) -> Mapping[str, float]:
