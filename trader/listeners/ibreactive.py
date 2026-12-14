@@ -554,9 +554,18 @@ class IBAIORx():
 
     @backoff.on_exception(backoff.expo, Exception, max_tries=5, max_time=60)
     def connect(self) -> 'IBAIORx':
-        def __handle_client_id_error(msg):
-            logging.error('clientId already in use, msg: {}, object ib_client_id: {}'.format(msg, self.ib_client_id))
-            raise ValueError('ib_client_id')
+        def __handle_socket_closed(msg):
+            # Says what was seen and names no cause: a socket closes during a
+            # connect because the gateway is restarting, because the handshake
+            # was never answered (ib_async closes it after its own timeout),
+            # or because IB refused the client id - and only IB can say the
+            # last (326, logged in IB's words by __handle_error). It used to
+            # say "clientId already in use" for all of them. It does not
+            # raise: eventkit swallowed the exception and logged a traceback,
+            # and the connect fails - and is retried - on ib_async's own
+            # exception either way.
+            logging.error('the IB socket closed during connect, msg: {!r}, ib_client_id: {}'.format(
+                msg, self.ib_client_id))
 
         if self.ib.isConnected():
             return self
@@ -591,7 +600,7 @@ class IBAIORx():
             self.ib.errorEvent += self.__handle_error
 
         net_client = cast(Client, self.ib.client)
-        net_client.conn.disconnected += __handle_client_id_error
+        net_client.conn.disconnected += __handle_socket_closed
 
         logging.debug('ibreactive.connect ib_server_address: {}, ib_server_port: {}, ib_client_id: {} ib_account: {}'.format(
             self.ib_server_address, self.ib_server_port, self.ib_client_id, self.ib_account
@@ -606,7 +615,7 @@ class IBAIORx():
             account=self.ib_account,
         )
 
-        net_client.conn.disconnected -= __handle_client_id_error
+        net_client.conn.disconnected -= __handle_socket_closed
 
         # NOTE: ib_async's ``connectAsync`` (which the sync ``connect``
         # calls through) already fires ``reqPositionsAsync`` and

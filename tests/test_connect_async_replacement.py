@@ -687,10 +687,9 @@ def test_a_service_that_was_turned_away_at_its_start_is_the_same_client_when_its
         wire.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW-WP-22-2: the synchronous connect says "clientId already in use" at ERROR for EVERY socket that closes '
-    'during a connect - one hung up on inside the handshake, one it closed itself after its own ten-second '
-    'timeout - although IB said 326 in neither case.'))
+# (BUG-132, was NEW-WP-22-2: it said "clientId already in use" at ERROR for EVERY socket that closed during a
+# connect - one hung up on inside the handshake, one it closed itself after its own ten-second timeout -
+# although IB said 326 in neither case.)
 @pytest.mark.parametrize('first_try, what_happened', [('hangup', 'Peer closed connection during the handshake'),
                                                       ('mute', 'TimeoutError')])
 def test_a_synchronous_connect_says_the_client_id_is_in_use_only_when_ib_said_so(
@@ -722,6 +721,67 @@ def test_a_synchronous_connect_says_the_client_id_is_in_use_only_when_ib_said_so
         assert not [line for line in said if 'already in use' in line]
     finally:
         wire.close()
+
+
+def _a_start_whose_first_try_fails(monkeypatch, caplog, first_try):
+    """One synchronous connect: the first try ends as `first_try`, the second
+    is let in. Returns every log record of it and what the gateway said on
+    each of the two connections."""
+    wire = Wire(monkeypatch)
+    _synchronous_tries_without_their_waits(monkeypatch)
+    try:
+        client = wire.wrapper(client_id=23)
+        wire.gateway.connects.append(first_try)
+        with caplog.at_level(logging.DEBUG), collector_off():
+            assert client.connect() is client
+        if not (client.ib.isConnected() and len(wire.gateway.sessions) == 2
+                and any(r.getMessage().startswith('Backing off connect') for r in caplog.records)):
+            raise RuntimeError(f'the scenario did not take place: {wire.connections()}')
+        return list(caplog.records), [list(session.told) for session in wire.gateway.sessions]
+    finally:
+        wire.close()
+
+
+@pytest.mark.parametrize('first_try', ['hangup', 'mute', 'in_use'])
+def test_a_socket_that_closes_during_a_synchronous_connect_is_reported_once_as_that_at_error_with_the_client_id(
+        monkeypatch, caplog, first_try):
+    """BUG-132, the half that must not be lost with the wrong sentence: the
+    close is still SAID, at the level it was said at (ERROR - it reaches
+    errors.log), once per failed try, with the client id the try was made
+    under - and as what it is, a socket that closed during a connect. A
+    repair that drops the handler, or lowers it, leaves a hung-up start with
+    nothing of the wrapper's own in the error log."""
+    records, _ = _a_start_whose_first_try_fails(monkeypatch, caplog, first_try)
+    closes = [r for r in records if r.name == 'ibreactivex' and 'socket closed during connect' in r.getMessage()]
+    assert [(r.levelno, 'ib_client_id: 23' in r.getMessage()) for r in closes] == [(logging.ERROR, True)]
+
+
+@pytest.mark.parametrize('first_try', ['hangup', 'mute', 'in_use'])
+def test_the_handler_of_a_socket_that_closes_during_a_synchronous_connect_does_not_raise(
+        monkeypatch, caplog, first_try):
+    """BUG-132: the handler used to raise ValueError('ib_client_id') inside
+    ib_async's disconnected event. eventkit swallows a listener's exception
+    and logs it at ERROR with its traceback, so every failed first try of a
+    start put a second ERROR - a traceback naming the client id - beside the
+    first. The connect fails, and is retried, on ib_async's own exception
+    with or without it (the scenario helper requires the retry)."""
+    records, _ = _a_start_whose_first_try_fails(monkeypatch, caplog, first_try)
+    assert not [r.getMessage() for r in records if r.name.startswith('eventkit')]
+    assert not [r.getMessage() for r in records if r.exc_info and r.exc_info[0] is ValueError]
+
+
+def test_when_ib_does_say_the_client_id_is_in_use_the_only_line_that_says_so_is_ibs_own(monkeypatch, caplog):
+    """BUG-132, the other side: IB's 326 still reaches the log, in IB's words
+    and at ERROR (the wrapper's own `ibrx ... errorCode: 326` line) - and
+    that line is the ONLY one that says the id is in use. Before the repair
+    the handler added a second one of its own."""
+    records, told = _a_start_whose_first_try_fails(monkeypatch, caplog, 'in_use')
+    assert told == [[CLIENT_ID_IN_USE], []], 'the scenario: IB said 326 on the first try and nothing on the second'
+    in_use = [(r.levelno, r.getMessage()) for r in records
+              if r.name == 'ibreactivex' and 'already in use' in r.getMessage()]
+    assert len(in_use) == 1
+    level, line = in_use[0]
+    assert level == logging.ERROR and 'errorCode: 326' in line and CLIENT_ID_IN_USE[1] in line
 
 
 def test_a_wrapper_that_is_connected_is_left_exactly_as_it_is(wire):
