@@ -12584,7 +12584,7 @@ def _handle_data_backup(args: argparse.Namespace):
     import os as _os
     from pathlib import Path as _Path
     from trader.container import Container
-    from trader.data.db_backup import run_backup
+    from trader.data.db_backup import latest_not_moved, run_backup
     from trader.data.duckdb_store import SHADOWED_DB_MARKER, ShadowedDatabaseError, _assert_not_shadowed
 
     cfg = Container.instance().config()
@@ -12626,6 +12626,11 @@ def _handle_data_backup(args: argparse.Namespace):
         backup_dir = data_dir.parent / 'backups_host'
 
     summary = run_backup(data_dir, backup_dir, keep=keep, name=name)
+    # A complete automatic snapshot that `latest` was not moved to is not the
+    # recovery point: the link names what it named, nothing was pruned, and an
+    # empty volume would be seeded from the older snapshot. Said, and exit
+    # status 1 - recorded, never raised: this is not allowed to end the REPL.
+    stale_latest = latest_not_moved(summary, backup_dir, name)
     if host_database:
         summary = {**summary, 'backup_dir': str(backup_dir), 'host_database': True}
 
@@ -12633,6 +12638,8 @@ def _handle_data_backup(args: argparse.Namespace):
         print(_json_dumps({'data': summary, 'title': 'DB Backup'}))
         if not summary.get('complete', False):
             raise SystemExit(1)
+        if stale_latest:
+            _set_exit_code(1)       # the document is the same; `latest_updated` in it is false
         return
     if host_database:
         console.print(
@@ -12651,6 +12658,9 @@ def _handle_data_backup(args: argparse.Namespace):
             console.print(f'  [green]✓[/green] {d["db"]:>22}  {d["bytes"]/1e6:.0f} MB')
         else:
             console.print(f'  [red]✗ {d["db"]:>22}  {d.get("error")}[/red]')
+    if stale_latest:
+        print_status(f'DB backup is NOT the recovery point: {stale_latest}', success=False)
+        return
     if summary['pruned']:
         console.print(f'\n[dim]pruned {len(summary["pruned"])} old snapshot(s), keeping newest {keep}[/dim]')
     console.print(f'[dim]latest → {backup_dir}/latest[/dim]')

@@ -388,6 +388,34 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
     }
 
 
+def latest_not_moved(summary: dict, backup_dir, name: Optional[str] = None) -> Optional[str]:
+    """What to say about a run whose snapshot did not become the recovery point.
+
+    None for every run that is not that: an incomplete snapshot (reported as
+    incomplete, by its own branch), a named backup (it never moves ``latest``),
+    and an automatic one whose ``latest`` was moved in this run.
+
+    Otherwise the snapshot is whole and can be restored by name, but ``latest``
+    - what an empty database volume is seeded from - is where it was, and
+    because of that nothing was pruned (``run_backup``). The link is read off
+    the disk as it is now. The only other trace of such a night is one WARNING
+    (``_update_latest``); with exit status 0 the scheduler recorded it as
+    backed up (BUG-377).
+    """
+    if name or summary.get('complete') is not True or summary.get('latest_updated'):
+        return None
+    link = Path(os.path.expanduser(str(backup_dir))) / 'latest'
+    if link.is_symlink():
+        stands = f'{link} still points at {os.readlink(link)}'
+    elif link.exists():
+        stands = f'{link} is not a link and was left as it is'
+    else:
+        stands = f'there is no {link}'
+    return (f'the snapshot {summary.get("dir")} was written and is complete, but `latest` was not moved: '
+            f'{stands}. Nothing was pruned. This snapshot is not what an empty database volume would be '
+            f'seeded from; the log line "db-backup: latest symlink update failed" says why.')
+
+
 def restore_snapshot(snapshot_dir, data_dir) -> dict:
     """Restore a verified complete snapshot into an empty database directory.
 
@@ -491,5 +519,9 @@ if __name__ == '__main__':
     if args.command == 'backup':
         summary = run_backup(args.data_dir, args.backup_dir, name=args.name, keep=args.keep)
         print(json.dumps(summary, indent=2))
+        # Standard output stays the one document; the sentence goes to stderr.
+        stale = latest_not_moved(summary, args.backup_dir, args.name)
+        if stale:
+            parser.exit(1, f'db-backup: {stale}\n')
         raise SystemExit(0 if summary['complete'] else 1)
     print(json.dumps(restore_snapshot(args.snapshot_dir, args.data_dir), indent=2))

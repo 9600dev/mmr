@@ -32,6 +32,14 @@ that is the owner's):
     volume. The stores refuse to open a database there; the backup handler
     did not, so a host-side run snapshotted the HOST database, moved `latest`
     to it and pruned a real recovery point.
+
+Fixed with its tests written first (seen failing on the tree before it):
+  * BUG-377 - a complete automatic snapshot that `latest` could not be moved
+    to ended 0 with the line "latest → <backups>/latest", in the handler and
+    in the offline tool. It ends 1 and says which snapshot `latest` still
+    names. The --name half (a named backup prints that line too) is pinned
+    as a strict expected failure and handed back: two landed tests of
+    decision 52 require the line for --name.
 """
 import argparse
 import ast
@@ -258,6 +266,209 @@ def test_the_handler_defaults_are_those_of_the_command_line(install, monkeypatch
     assert seen == {'keep': 7, 'name': None}
     parsed = cli.build_parser().parse_args(['data', 'backup'])
     assert (parsed.keep, parsed.name) == (7, None)
+
+
+# ── BUG-377: a complete snapshot that did not become the recovery point ──────
+
+def _words(text: str) -> str:
+    """Rich breaks a long line where it likes; the words are what is compared."""
+    return ''.join(text.split())
+
+
+def _exit_status(status):
+    """What the process ends with: the code of a SystemExit, or - the handler
+    having returned - the exit code it recorded for `main()` to end with."""
+    return status if status is not None else cli._exit_code
+
+
+def _latest_cannot_be_moved(monkeypatch):
+    """The rename that puts the new `latest` link in place fails, as on a
+    directory entry that cannot be replaced. Everything before it - the copies,
+    the manifest - is done; the link still names what it named."""
+    real = db_backup.os.replace
+
+    def replace(source, destination, *args, **kwargs):
+        if Path(destination).name == 'latest':
+            raise PermissionError('read-only directory entry')
+        return real(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(db_backup.os, 'replace', replace)
+
+
+@pytest.fixture
+def the_night_latest_did_not_move(install, monkeypatch):
+    """One good night (`latest` names it), then the move of `latest` fails."""
+    _database(install.data / 'mmr.duckdb')
+    _ticking_clock(monkeypatch)
+    assert install.backup(keep=1)[0] is None and cli._exit_code == 0
+    previous, = install.snapshots()
+    _latest_cannot_be_moved(monkeypatch)
+    return SimpleNamespace(install=install, previous=previous)
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_a_complete_snapshot_that_latest_was_not_moved_to_ends_non_zero_and_says_what_latest_still_names(
+        the_night_latest_did_not_move, json_mode):
+    """BUG-377. The snapshot is whole, the link still names LAST night's, and
+    nothing was pruned: an empty volume would be seeded from the older one.
+    The night ended 0 with the line "latest → <backups>/latest"."""
+    install, previous = the_night_latest_did_not_move.install, the_night_latest_did_not_move.previous
+
+    status, output = install.backup(json_mode=json_mode, keep=1)
+
+    assert _exit_status(status) == 1, 'pycron records the night as backed up'
+    written, = [name for name in install.snapshots() if name != previous]
+    assert install.latest() == previous, 'the fixture: the link was not moved'
+    assert (install.backups / previous).is_dir(), 'the snapshot `latest` names was pruned'
+    if json_mode:
+        document = json.loads(output)                                   # the same document as a healthy run's
+        assert document['title'] == 'DB Backup' and sorted(document) == ['data', 'title']
+        assert document['data']['complete'] is True and document['data']['latest_updated'] is False
+        assert document['data']['pruned'] == [] and document['data']['dir'] == str(install.backups / written)
+    else:
+        said = _words(output)
+        assert 'latest→' not in said and 'latest->' not in said, 'a line that reads as if the link had moved'
+        assert _words(f'DB backup → {install.backups / written}') in said, 'the snapshot WAS written'
+        assert _words(f'{install.backups}/latest still points at {previous}') in said
+        assert _words('Nothing was pruned') in said
+        assert 'INCOMPLETE' not in output, 'the snapshot is complete: it can be restored by name'
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_the_first_snapshot_ever_that_latest_was_not_moved_to_says_there_is_no_latest(install, monkeypatch,
+                                                                                    json_mode):
+    """No earlier night: there is no link at all, and an empty volume would be
+    seeded from nothing."""
+    _database(install.data / 'mmr.duckdb')
+    _latest_cannot_be_moved(monkeypatch)
+
+    status, output = install.backup(json_mode=json_mode)
+
+    assert _exit_status(status) == 1 and install.latest() is None
+    snapshot, = install.snapshots()
+    if json_mode:
+        assert json.loads(output)['data']['latest_updated'] is False
+    else:
+        said = _words(output)
+        assert 'latest→' not in said and _words(f'there is no {install.backups}/latest') in said
+        assert snapshot in said
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_a_night_latest_did_not_move_does_not_end_the_operators_interactive_session(
+        the_night_latest_did_not_move, monkeypatch, json_mode):
+    """U16's rule for this handler: typed in the REPL, a failure is said and
+    recorded - a SystemExit out of a handler ends the session."""
+    monkeypatch.setattr(cli, '_interactive', True)
+
+    status, output = the_night_latest_did_not_move.install.backup(json_mode=json_mode, keep=1)
+
+    assert status is None, f'the handler raised SystemExit({status}) inside the REPL'
+    assert cli._exit_code == 1
+    if not json_mode:
+        assert _words(f'still points at {the_night_latest_did_not_move.previous}') in _words(output)
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_a_healthy_night_still_ends_zero_with_the_line_that_says_where_latest_is(install, monkeypatch, json_mode):
+    """Control: the link moved in this run, so the line is true."""
+    _database(install.data / 'mmr.duckdb')
+    _ticking_clock(monkeypatch)
+    assert install.backup(keep=1)[0] is None
+
+    status, output = install.backup(json_mode=json_mode, keep=1)
+
+    snapshot, = install.snapshots()                       # last night's was pruned
+    assert _exit_status(status) == 0 and install.latest() == snapshot
+    if json_mode:
+        data = json.loads(output)['data']
+        assert data['latest_updated'] is True and len(data['pruned']) == 1
+    else:
+        said = _words(output)
+        assert _words(f'latest → {install.backups}/latest') in said and 'stillpointsat' not in said
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_a_named_backup_ends_zero_although_latest_is_where_it_was(the_night_latest_did_not_move, json_mode):
+    """Control: a named backup never moves `latest` (`latest_updated` is false
+    by design), so that is no failure - also on a night the link could not
+    have been moved."""
+    install, previous = the_night_latest_did_not_move.install, the_night_latest_did_not_move.previous
+
+    status, output = install.backup(json_mode=json_mode, name='before_upgrade')
+
+    assert _exit_status(status) == 0 and install.latest() == previous
+    assert sorted(install.snapshots()) == sorted([previous, 'before_upgrade'])
+    if json_mode:
+        data = json.loads(output)['data']
+        assert data['complete'] is True and data['latest_updated'] is False
+    else:
+        assert 'stillpointsat' not in _words(output) and 'INCOMPLETE' not in output
+
+
+BUG_377_NAMED = ('BUG-377, the --name half - handed back, not built: a named backup still prints "latest → '
+                 '<backups>/latest", a line that reads as if the link had moved. Two landed tests of decision 52 '
+                 '(tests/test_backup_under_host_db_override.py::test_the_text_says_the_directory_and_that_what_an_'
+                 'empty_volume_is_seeded_from_was_not_touched[named] and ::test_which_directory_is_written_for_'
+                 'every_marker_override_kind_and_output[... named, text]) require that line for --name')
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_377_NAMED)
+def test_a_named_backup_says_latest_is_unchanged_and_prints_no_line_that_reads_as_if_it_had_moved(install,
+                                                                                                monkeypatch):
+    _database(install.data / 'mmr.duckdb')
+    _ticking_clock(monkeypatch)
+    assert install.backup(keep=1)[0] is None
+    automatic, = install.snapshots()
+
+    status, output = install.backup(json_mode=False, name='before_upgrade')
+
+    assert _exit_status(status) == 0 and install.latest() == automatic
+    said = _words(output)
+    assert 'latest→' not in said, 'a named backup never moves `latest`'
+    assert 'unchanged' in said
+
+
+@pytest.mark.parametrize('link, says', [
+    ('names last night', '{backups}/latest still points at 2026-12-01T03-17-00_clean'),
+    ('absent', 'there is no {backups}/latest'),
+    ('a directory', '{backups}/latest is not a link'),
+])
+def test_what_is_said_about_latest_is_read_off_the_disk(tmp_path, link, says):
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    if link == 'names last night':
+        assert _nightly(data, backups, 1)['latest_updated']
+    elif link == 'a directory':
+        (backups / 'latest').mkdir(parents=True)                # a real cause: a link copied as a directory
+        (backups / 'latest' / 'mmr.duckdb').write_text('x')
+    tonight = backups / '2026-12-02T03-17-00_clean'
+    summary = {'complete': True, 'latest_updated': False, 'dir': str(tonight), 'pruned': []}
+
+    said = db_backup.latest_not_moved(summary, backups, None)
+
+    assert says.format(backups=backups) in said and str(tonight) in said and 'Nothing was pruned' in said
+    assert '→' not in said and '->' not in said
+    assert db_backup.latest_not_moved(summary, backups, 'milestone') is None, 'a named backup never moves it'
+    assert db_backup.latest_not_moved({**summary, 'latest_updated': True}, backups, None) is None
+    assert db_backup.latest_not_moved({**summary, 'complete': False}, backups, None) is None, (
+        'an incomplete snapshot is reported as incomplete, by the branch that always did')
+
+
+def test_latest_as_a_directory_is_a_real_night_on_which_the_link_cannot_be_moved(tmp_path):
+    """Not only a stand-in for `os.replace`: a `latest` that was copied as a
+    directory cannot be replaced by a link, on Linux as on macOS."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    (backups / 'latest').mkdir(parents=True)
+    (backups / 'latest' / 'mmr.duckdb').write_text('a copy, not a link')
+
+    summary = _nightly(data, backups, 1)
+
+    assert summary['complete'] is True and summary['latest_updated'] is False
+    assert f'{backups}/latest is not a link' in db_backup.latest_not_moved(summary, backups, None)
 
 
 def test_today_an_unconfigured_database_path_is_a_message_and_exit_status_zero(install, monkeypatch):
@@ -1190,6 +1401,47 @@ def test_the_offline_tool_exits_zero_only_for_a_complete_snapshot(tmp_path):
     status, document, _ = _offline('backup', good, tmp_path / 'backups-good', '--name', 'before_upgrade')
     assert status == 0 and document['timestamp'] == 'before_upgrade'
     assert (tmp_path / 'backups-good' / 'latest').resolve().name.endswith('_clean')
+
+
+def _offline_on_a_night_latest_cannot_be_moved(*arguments):
+    """The same FILE run as a script, in a process whose `os.replace` refuses
+    to put anything in place of a `latest` entry."""
+    program = (
+        'import os, runpy, sys\n'
+        'real = os.replace\n'
+        'def replace(source, destination, *args, **kwargs):\n'
+        '    if os.path.basename(str(destination)) == "latest":\n'
+        '        raise PermissionError("read-only directory entry")\n'
+        '    return real(source, destination, *args, **kwargs)\n'
+        'os.replace = replace\n'
+        'sys.argv = sys.argv[1:]\n'
+        'runpy.run_path(sys.argv[0], run_name="__main__")\n')
+    process = subprocess.run([sys.executable, '-c', program, db_backup.__file__, *map(str, arguments)],
+                             capture_output=True, text=True)
+    return process.returncode, json.loads(process.stdout), process.stderr
+
+
+def test_the_offline_tool_exits_non_zero_when_the_snapshot_did_not_become_the_recovery_point(tmp_path):
+    """BUG-377, behind `./docker.sh -B` with the stack down: it exited 0 on
+    `complete` alone. Standard output stays the one JSON document."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    status, first, _ = _offline('backup', data, backups, '--keep', '1')
+    assert status == 0 and first['latest_updated'] is True
+
+    status, document, stderr = _offline_on_a_night_latest_cannot_be_moved('backup', data, backups, '--keep', '1')
+
+    assert status == 1, 'docker.sh would print "Backup complete"'
+    assert document['complete'] is True and document['latest_updated'] is False and document['pruned'] == []
+    assert (backups / 'latest').resolve().name == first['timestamp'] and Path(first['dir']).is_dir()
+    assert f'{backups}/latest still points at {first["timestamp"]}' in stderr and document['dir'] in stderr
+    assert 'Nothing was pruned' in stderr
+
+    status, document, stderr = _offline_on_a_night_latest_cannot_be_moved(
+        'backup', data, backups, '--name', 'before_upgrade')
+    assert status == 0 and document['timestamp'] == 'before_upgrade', 'a named backup never moves `latest`'
+    assert 'still points at' not in stderr
 
 
 def test_the_offline_tool_restores_once_and_fails_loudly_the_second_time(tmp_path):
