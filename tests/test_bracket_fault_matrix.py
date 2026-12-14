@@ -30,8 +30,13 @@ refused take-profit could be ignored altogether, with the suite green
 ignored').
 
 The cells where the BROKER rejects a protective leg after its receipt are the
-first half of BUG-31: MMR looks only at the entry and reports success. They
-are stated here as the correct behaviour and marked xfail(strict).
+first half of BUG-31. Since 2026-12 the placement REPORTS it - the reply is
+'UNKNOWN: ...' naming every order of the group, not success (assertion 1.
+below holds; tests/test_multileg_verdict.py has the report's own table). What
+the cells also ask is that the caller is not LEFT with an entry working beside
+a dead leg, and only a cancel of the entry gives that: what MMR does to the
+surviving orders is the owner's decision N2. They stay xfail(strict), reasoned
+'decision needed: N2', and fail at the one assertion that needs the act.
 """
 import pytest
 
@@ -66,8 +71,10 @@ _IS = {
     'trail': lambda sent: sent.parent_id != 0 and sent.order_type == 'TRAIL',
 }
 
-BUG_31 = ('BUG-31: multi-leg placement judges the entry alone, so a protective leg the broker '
-          'rejects after its receipt is reported as success with the entry working beside it')
+N2 = ('decision needed: N2 (BUG-31, the part that ACTS): a protective leg the broker rejects after its '
+      'receipt is now REPORTED (UNKNOWN, every order named) and the entry is left working beside it - '
+      'cancelling an unfilled entry whose protection is dead is the owner\'s decision, after the paper '
+      'measurements it asks for')
 
 
 def _cells():
@@ -77,7 +84,7 @@ def _cells():
                 for side in ('BUY', 'SELL'):
                     marks = ()
                     if kind == 'rejected' and position > 0:
-                        marks = (pytest.mark.xfail(strict=True, reason=BUG_31),)
+                        marks = (pytest.mark.xfail(strict=True, reason=N2),)
                     yield pytest.param(exit_type, leg, kind, side, marks=marks,
                                        id=f'{exit_type}-{leg}-{kind}-{side}')
 
@@ -158,9 +165,10 @@ async def test_what_a_failed_leg_leaves_behind(tmp_path, exit_type, leg, kind, s
             assert row['status'] == 'UNKNOWN' and reserved == sent_ids and result.not_submitted is False
 
         else:
-            # The broker refused a PROTECTIVE LEG after its receipt (BUG-31, xfail above).
-            # Correct: the reply is not a success (asserted at 1.) and the caller is not left
-            # with an entry working beside a dead leg it believes is protecting it.
+            # The broker refused a PROTECTIVE LEG after its receipt (BUG-31; decision N2, xfail
+            # above). Correct: the reply is not a success (asserted at 1., and true since the
+            # report) and the caller is not left with an entry working beside a dead leg it
+            # believes is protecting it (this assertion: it needs the entry cancelled).
             entry_id = sent_ids[0]
             assert entry_id not in at_exchange or set(sent_ids) <= set(at_exchange)
 

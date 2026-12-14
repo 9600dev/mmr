@@ -16,6 +16,7 @@ from trader.common.helpers import ListHelper
 from trader.common.ib_compat import (
     DEFAULT_TIF, UNSET_DOUBLE, account_money, blank_exchange_route, forget_unanswered, is_inventory_listing_route,
     listing_lookup, new_limit_order, new_market_order, new_order, new_stop_order, new_ticker, num, num_or_none,
+    reported,
     set_order_number,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging, TRACE
@@ -163,6 +164,144 @@ def _is_transient_refusal(error: Any) -> bool:
     """
     text = str(error or '')
     return 'UNKNOWN:' in text or 'DEFERRED:' in text
+
+
+def _broker_quantity(value: Any, unreported: float) -> Optional[float]:
+    """A quantity as a broker report carries it: ``unreported`` for ``None``
+    (ib_async 3 leaves a status quantity ``None`` until TWS reports one), and
+    ``None`` for anything that cannot be read as a quantity - not a number,
+    NaN, an infinity, IBKR's unset sentinel, a negative. Never raises."""
+    try:
+        number = reported(value, unreported)
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+    return number if 0.0 <= number < UNSET_DOUBLE else None
+
+
+def _reported_fill(trade: Any) -> Optional[float]:
+    """How much of this Trade the broker has reported filled: the larger of
+    its status's ``filled`` and the shares of its execution reports.
+
+    ``0.0`` is "nothing reported filled"; ``None`` is "a report is there and
+    cannot be read as a quantity" - which is not zero, and every reader here
+    treats it as a fill it cannot size. Never raises."""
+    status_filled = _broker_quantity(getattr(getattr(trade, 'orderStatus', None), 'filled', None), 0.0)
+    if status_filled is None:
+        return None
+    fills = getattr(trade, 'fills', None)
+    executed = 0.0
+    for fill in fills if isinstance(fills, (list, tuple)) else ():
+        shares = _broker_quantity(getattr(getattr(fill, 'execution', None), 'shares', None), 0.0)
+        if shares is None:
+            return None
+        executed += shares
+    return max(status_filled, executed)
+
+
+def _ended_entry_fill_note(trades: list) -> str:
+    """What to add to 'Order rejected by IB (entry status=...)' when the entry
+    the broker ended had filled something first (BUG-31).
+
+    The verdict "rejected" is read from the entry's LAST status word, so an
+    entry that filled 9 of 23 and had its remainder cancelled is answered as
+    rejected - and, when it has protective legs, the cancel loop has just
+    sent a cancel for each of them. Both are today's behaviour and stay
+    (what MMR should DO then is the owner's decision N2); what was missing is
+    that the reply said neither. ``''`` when nothing is reported filled, so
+    the reply of a plain rejection is byte for byte what it was.
+
+    The words are an addition to an existing failure and choose their
+    vocabulary accordingly: nothing here is a word a caller files a reply by
+    (no UNKNOWN - ``_place_flip_split`` labels an opening half by it - and
+    none of the executor's transport words). Direction-neutral: the entry can
+    be a SELL. Never raises.
+    """
+    entry = trades[0]
+    filled = _reported_fill(entry)
+    if filled == 0.0:
+        return ''
+    ordered = _broker_quantity(getattr(getattr(entry, 'order', None), 'totalQuantity', None), math.nan)
+    of_what = f'{ordered:g}' if ordered is not None else 'the quantity ordered'
+    if filled is None:
+        note = (f' after a fill whose size could not be read (of {of_what}) - what filled stands, '
+                'only the remainder ended')
+    else:
+        note = f' after {filled:g} of {of_what} had filled - that fill stands, only the remainder ended'
+    leg_ids = [getattr(getattr(leg, 'order', None), 'orderId', '?') for leg in trades[1:]]
+    if leg_ids:
+        note += (f'; a cancel was sent for its protective order(s) {leg_ids}, so what filled may have no '
+                 'protective order working: see `mmr orders` and `mmr portfolio`, then protect or close it')
+    return note
+
+
+def _dead_leg_report(tracker: Any, trades: list) -> str:
+    """The failure text for a multi-leg placement whose protective leg the
+    broker has ALREADY ended unfilled, or ``''`` (BUG-31).
+
+    Only the entry's verdict used to be read: BUY 23 with a stop the broker
+    refused after its receipt (a price off the tick grid) answered success,
+    was journaled SUBMITTED and its proposal marked EXECUTED, with the entry
+    working and nothing protecting it.
+
+    A REPORT, and best effort. It reads what the lifecycle tracker has
+    recorded at this instant - no wait, no time under the account order
+    lock - by the very rule the entry's own verdict is read by
+    (``OrderLifecycleTracker._decisive``: Cancelled / ApiCancelled /
+    Inactive). A leg the broker ends a moment later is not seen and the
+    placement still answers success. It cancels nothing, sends nothing and
+    refuses nothing: what MMR should do with the surviving orders is the
+    owner's decision N2.
+
+    Said only when a leg is dead with NO fill and no leg of the group has a
+    fill: a take-profit that filled ends its sibling, and that is the
+    bracket working. A fill that cannot be read counts as a fill (nothing is
+    reported), so doubt leaves the reply as it was.
+
+    The text starts with ``UNKNOWN:`` on purpose: for a position-crossing
+    order ``_place_flip_split`` labels the opening half by that word, and an
+    entry that is at the broker must never be labelled REJECTED. It names
+    every order of the group with its status - the entry, the dead legs and
+    the legs still working (a bracket with a dead take-profit still has its
+    stop) - because the caller is left with no order ids.
+
+    Never raises: a report that cannot be made leaves the reply as it was.
+    """
+    if len(trades) < 2:
+        return ''
+    try:
+        from trader.trading.order_lifecycle import OrderLifecycleTracker
+
+        def order_id_of(trade: Any) -> int:
+            return int(getattr(trade.order, 'orderId', 0) or 0)
+
+        def described(trade: Any, status: Any) -> str:
+            return (f'{trade.order.orderType} {trade.order.action} (order {order_id_of(trade)}) '
+                    f'status {status or "not reported yet"}')
+
+        entry = trades[0]
+        seen = []
+        for leg in trades[1:]:
+            status = tracker.latest_status(order_id_of(leg), trade=leg)
+            decisive = OrderLifecycleTracker._decisive(status) if isinstance(status, str) else None
+            seen.append((leg, status, decisive, _reported_fill(leg)))
+        if any(decisive == 'filled' or filled != 0.0 for _leg, _status, decisive, filled in seen):
+            return ''
+        dead = [order_id_of(leg) for leg, _status, decisive, _filled in seen if decisive == 'rejected']
+        if not dead:
+            return ''
+        entry_status = tracker.latest_status(order_id_of(entry), trade=entry) or 'not reported yet'
+        group = [f'entry {described(entry, entry_status)}'] + [
+            described(leg, status) + (', ended unfilled' if decisive == 'rejected' else '')
+            for leg, status, decisive, _filled in seen]
+        return (f'UNKNOWN: protective order(s) {dead} of this placement were ended by IB unfilled; '
+                f'entry order {order_id_of(entry)} (status {entry_status}) was NOT cancelled and is not '
+                f'protected by them. Every order of this placement: {"; ".join(group)}. Nothing was '
+                'cancelled or sent again here: see `mmr orders` and `mmr portfolio`, then protect, close '
+                'or cancel what is there')
+    except Exception as ex:
+        logging.error('place_expressive_order: could not read whether the broker has ended a protective '
+                      'leg of this placement (its result stands as it is): %s', ex)
+        return ''
 
 
 class Trader():
@@ -2788,16 +2927,30 @@ class Trader():
                      'quantity': sum(num(t.order.totalQuantity) for t in reduce_result.obj or []),
                      'order_ids': [t.order.orderId for t in reduce_result.obj or []]}
         if not open_result.is_success():
-            logging.warning(
-                'flip split: reduction of %s placed; opening remainder of %s '
-                'REFUSED by the gates (%s); reduction execution remains pending',
-                plan.reduce_qty, plan.open_qty, open_result.error)
+            # An UNKNOWN opening half was not refused: an order of it may be
+            # at the broker (a lost receipt, an entry working beside a
+            # protective leg the broker ended). The words say so; the status
+            # label is read off the same word as before.
+            opening_unknown = 'UNKNOWN' in str(open_result.error)
+            if opening_unknown:
+                logging.warning(
+                    'flip split: reduction of %s placed; what became of the opening remainder of %s '
+                    'is NOT KNOWN - an order of it may be at the broker (%s); reduction execution '
+                    'remains pending',
+                    plan.reduce_qty, plan.open_qty, open_result.error)
+                said = (f'what became of the opening remainder of {plan.open_qty:g} is not known '
+                        '(an order of it may be at the broker)')
+            else:
+                logging.warning(
+                    'flip split: reduction of %s placed; opening remainder of %s '
+                    'REFUSED by the gates (%s); reduction execution remains pending',
+                    plan.reduce_qty, plan.open_qty, open_result.error)
+                said = f'the opening remainder of {plan.open_qty:g} was refused'
             result = SuccessFail.fail(
-                error=f'PARTIAL: flip split: reduction {plan.reduce_qty:g} submitted, but the '
-                      f'opening remainder of {plan.open_qty:g} was refused: '
-                      f'{open_result.error}')
+                error=f'PARTIAL: flip split: reduction {plan.reduce_qty:g} submitted, but '
+                      f'{said}: {open_result.error}')
             result.obj = {'reduction': reduction,
-                          'opening': {'status': 'UNKNOWN' if 'UNKNOWN' in str(open_result.error) else 'REJECTED',
+                          'opening': {'status': 'UNKNOWN' if opening_unknown else 'REJECTED',
                                       'quantity': plan.open_qty, 'error': open_result.error}}
             return result
 
@@ -4976,6 +5129,9 @@ class Trader():
             # rejection downgrades to failure; a slow (timeout) status leaves the
             # result as success, because the order is placed and may be working
             # and reporting failure there would be the more dangerous lie.
+            # (Since 2026-12 one more reply is not a success: an entry that
+            # stands beside a protective leg the broker has already ended -
+            # answered UNKNOWN, with nothing cancelled. See _dead_leg_report.)
             tracker = getattr(self, 'order_tracker', None)
             if tracker is not None and trades:
                 entry_id = int(getattr(trades[0].order, 'orderId', 0) or 0)
@@ -4985,8 +5141,21 @@ class Trader():
                         for t in trades:
                             _cancel_trade_safely(t)
                         reason = tracker.latest_status(entry_id, trade=trades[0]) or 'rejected'
+                        # The prefix is read by callers ('rejected', 'entry
+                        # status='); what follows it says what the status word
+                        # alone hides: a fill that stands, and the cancel just
+                        # sent for the legs of an entry that had filled.
                         return SuccessFail.fail(
-                            error=f'Order rejected by IB (entry status={reason})')
+                            error=f'Order rejected by IB (entry status={reason})'
+                                  f'{_ended_entry_fill_note(trades)}')
+                    # The entry stands. A protective leg the broker has
+                    # already ended unfilled is reported - UNKNOWN, never a
+                    # bare success - and nothing is cancelled, sent or waited
+                    # for. Only an opening group has legs: a closing entry's
+                    # were dropped when it was classified.
+                    dead_legs = _dead_leg_report(tracker, trades)
+                    if dead_legs:
+                        return SuccessFail.fail(error=dead_legs)
 
             return SuccessFail.success(obj=trades)
 
