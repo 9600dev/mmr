@@ -2137,18 +2137,6 @@ class MMR:
 
         # Auto-size when neither quantity nor amount is provided
         _cached_snap = None  # reused below to avoid duplicate snapshot RPC
-        # The quote that sized a proposal that is not a stock: the proposed
-        # instrument's own (decision 41). It is the one stored with the
-        # proposal, as a stock's sizing quote is; it is NOT handed to the
-        # exit-leg judgement below, which asks as it always did (which price
-        # judges a non-stock entry's legs is BUG-99's other half and is not
-        # decided: judged against its own price, an exit the SDK cannot see is
-        # refused at propose - tests/test_exits_propose_cannot_see.py).
-        _own_sizing_snap = None
-        # Not a stock: an option, a future, a pair. A blank type is not a
-        # statement that the instrument is something else, and keeps the
-        # stock's statements.
-        _not_a_stock = str(sec_type or '').strip().upper() not in ('', 'STK')
         if quantity is None and amount is None:
             try:
                 from trader.trading.position_sizing import (
@@ -2163,23 +2151,8 @@ class MMR:
                 liq = None
                 vol_info = None
                 try:
-                    if _not_a_stock:
-                        # Its own quote, by the conId the proposal pins - the
-                        # caller's or the one resolved above. `snapshot(symbol)`
-                        # resolves a STOCK: an AAPL call was sized on the
-                        # spread of AAPL the share, and on that share's volume
-                        # and volatility. No pin (trader_service unreachable,
-                        # a pin that is not a conId): no quote, and the sizer
-                        # runs without liquidity as it does for any proposal
-                        # whose quote cannot be had.
-                        _pin = metadata.get('con_id') or metadata.get('conId')
-                        if type(_pin) is int and _pin > 0:
-                            _own_sizing_snap = self.snapshot(
-                                _pin, exchange=exchange, currency=currency, sec_type=sec_type)
-                        snap = _own_sizing_snap
-                    else:
-                        _cached_snap = self.snapshot(symbol, exchange=exchange, currency=currency)
-                        snap = _cached_snap
+                    _cached_snap = self.snapshot(symbol, exchange=exchange, currency=currency)
+                    snap = _cached_snap
                     if snap:
                         _bid = snap.get('bid', 0) or 0
                         _ask = snap.get('ask', 0) or 0
@@ -2206,14 +2179,7 @@ class MMR:
                             bid=_bid, ask=_ask, last=_last,
                             bid_size=_bid_sz, ask_size=_ask_sz,
                         )
-                        # Try to get ADV + ATR from local historical data.
-                        # For a stock only. An option, a future or a pair is
-                        # sized with NO bars - not the symbol's, not those of
-                        # the stock that shares it, and not its own either
-                        # (decision 41: "the sizing result says no volatility
-                        # data was used"; its own daily bars would scale the
-                        # amount UP for a quiet series, and IB quote bars
-                        # store volume 0).
+                        # Try to get ADV + ATR from local historical data
                         try:
                             import datetime as _dt
                             from trader.data.duckdb_store import DuckDBDataStore
@@ -2226,7 +2192,7 @@ class MMR:
                             hist_path = cfg.get('history_duckdb_path', '') or cfg.get('duckdb_path', '')
                             _conid = (_cached_snap or {}).get('conId') if _cached_snap else None
                             read_key = str(_conid) if _conid else symbol
-                            if hist_path and not _not_a_stock:
+                            if hist_path:
                                 ds = DuckDBDataStore(hist_path)
                                 start = _dt.datetime.now() - _dt.timedelta(days=60)
                                 hist = ds.read(read_key, start=start, bar_size='1 day')
@@ -2262,9 +2228,6 @@ class MMR:
                         'reasoning': result.reasoning,
                         'capped_by': result.capped_by,
                         'warnings': result.warnings,
-                        # Whether an ATR reached the sizer. Never for an
-                        # instrument that is not a stock (no bars are read).
-                        'volatility_used': vol_info is not None,
                     }
                 else:
                     # The sizer blocked/zeroed the trade (e.g. at the position
@@ -2276,7 +2239,6 @@ class MMR:
                         'reasoning': result.reasoning,
                         'capped_by': result.capped_by,
                         'warnings': result.warnings,
-                        'volatility_used': vol_info is not None,
                     }
             except Exception:
                 pass  # Fall through — proposal will have no size, same as before
@@ -2354,8 +2316,7 @@ class MMR:
         snapshot_info = None
         try:
             # Capture bid/ask/last at proposal time — reuse cached snapshot from sizing
-            # (for an instrument that is not a stock, its own sizing quote).
-            snap = _own_sizing_snap if _own_sizing_snap is not None else _cached_snap
+            snap = _cached_snap
             # An entry that reduces a held position asks for no quote: the
             # record is all it would serve, and the request stood in front of
             # every close (an executor's included) for as long as the venue
@@ -3403,7 +3364,7 @@ class MMR:
 
     def snapshot(self, symbol: Union[str, int], delayed: bool = False,
                  exchange: str = '', currency: str = '',
-                 source: str = 'ib', sec_type: str = 'STK') -> dict:
+                 source: str = 'ib') -> dict:
         """Get a price snapshot for *symbol*.
 
         Parameters
@@ -3414,10 +3375,6 @@ class MMR:
             ``bid``/``ask`` come back as ``NaN`` (TD's REST quote doesn't
             expose level-1 quote sides; subscribe to the WebSocket via
             ``watch --source twelvedata`` for streaming bid/ask).
-        sec_type : str
-            The security type the instrument is resolved under on the IB
-            path ('STK' by default: the call every caller made before the
-            keyword existed). The vendor path quotes stocks and ignores it.
         """
         if source == 'twelvedata':
             if exchange or currency:
@@ -3464,7 +3421,7 @@ class MMR:
                 'name': payload.get('name', ''),
                 'source': 'twelvedata',
             }
-        contract = self._resolve_contract(symbol, sec_type=sec_type, exchange=exchange, currency=currency)
+        contract = self._resolve_contract(symbol, exchange=exchange, currency=currency)
         ticker = consume(
             self._rpc.rpc(return_type=Ticker).get_snapshot(contract, delayed)
         )
