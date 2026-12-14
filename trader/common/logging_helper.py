@@ -13,6 +13,7 @@ import logging.config
 import os
 import re
 import sys
+import threading
 import time
 import warnings
 import yaml
@@ -371,13 +372,36 @@ class LogLevels(IntEnum):
 
 global_loggers: Dict[str, Logger] = {}
 
+# The logging configuration is applied ONCE per process (BUG-448). Some thirty
+# modules ask for their logger at import, several of them are first imported
+# inside a function (the proposal store, the order-lifecycle tracker, the
+# backtester in the CLI), and until 2026-12-15 every NEW name read the YAML and
+# ran dictConfig again: every handler closed and rebuilt, every configured level
+# reset. Whatever had been set at run time was undone at that moment -
+# `trader_service --debug` lost its verbose IB logging the first time the
+# service read a proposal, a service started with TRADER_NODEBUG stopped being
+# quiet, a handler added by hand (pytest's capture) was gone. The first
+# application sets up every logger the configuration names, so a later name
+# has nothing to gain from a second one.
+_configuration_applied = False
+_configuration_lock = threading.RLock()
+
 
 def setup_logging(default_path='',
                   module_name='root',
                   default_level=logging.DEBUG,
                   env_key='LOG_CFG',
-                  suppress_external_info=False) -> Logger:
-    global global_loggers
+                  suppress_external_info=False,
+                  reapply=False) -> Logger:
+    """The logger for ``module_name``; the first call in a process also applies
+    the logging configuration.
+
+    Later calls only hand out loggers, whatever name they ask for: a level or a
+    handler set while the process runs stays as it was set. ``reapply=True``
+    asks for the configuration to be read and applied again on purpose (a test
+    that replaced it and puts the session's back; nothing in production does).
+    """
+    global global_loggers, _configuration_applied
 
     if not default_path:
         from trader.container import ensure_config_dir
@@ -397,35 +421,45 @@ def setup_logging(default_path='',
     logging.getLogger('parso.cache.pickle').setLevel(logging.WARNING)
     logging.getLogger('asyncio').setLevel(logging.WARNING)
 
-    if module_name in global_loggers:
+    if module_name in global_loggers and not reapply:
         return global_loggers[module_name]
 
-    warnings.simplefilter(action='ignore', category=FutureWarning)
-    if suppress_external_info:
-        suppress_external()
-    path = default_path
-    value = os.getenv(env_key, None)
-    if value:
-        path = value
-    if os.path.exists(path):
-        with open(path, 'rt') as f:
-            try:
-                config = yaml.safe_load(f.read())
-                _stamp_log_filenames(config)
-                _drop_unwritable_handlers(config)
-                _dedupe_propagated_handlers(config)
-                _attach_service_role_filters(config)
-                logging.config.dictConfig(config)
-            except Exception as e:
-                print(e)
-                print('Error in Logging Configuration. Using default configs')
-                logging.basicConfig(level=default_level)
-    else:
-        logging.basicConfig(level=default_level)
-        print('Failed to load configuration file. Using default configs')
+    with _configuration_lock:
+        if _configuration_applied and not reapply:
+            # Already applied in this process: hand out the logger and touch
+            # nothing else.
+            global_loggers[module_name] = logging.getLogger(module_name)
+            return global_loggers[module_name]
+        # Marked before the work: a module imported while the configuration is
+        # being built (a handler class, a filter) asks for its logger too.
+        _configuration_applied = True
 
-    global_loggers[module_name] = logging.getLogger(module_name)
-    return global_loggers[module_name]
+        warnings.simplefilter(action='ignore', category=FutureWarning)
+        if suppress_external_info:
+            suppress_external()
+        path = default_path
+        value = os.getenv(env_key, None)
+        if value:
+            path = value
+        if os.path.exists(path):
+            with open(path, 'rt') as f:
+                try:
+                    config = yaml.safe_load(f.read())
+                    _stamp_log_filenames(config)
+                    _drop_unwritable_handlers(config)
+                    _dedupe_propagated_handlers(config)
+                    _attach_service_role_filters(config)
+                    logging.config.dictConfig(config)
+                except Exception as e:
+                    print(e)
+                    print('Error in Logging Configuration. Using default configs')
+                    logging.basicConfig(level=default_level)
+        else:
+            logging.basicConfig(level=default_level)
+            print('Failed to load configuration file. Using default configs')
+
+        global_loggers[module_name] = logging.getLogger(module_name)
+        return global_loggers[module_name]
 
 def set_log_level(module_name: str, level: LogLevels):
     global global_loggers
