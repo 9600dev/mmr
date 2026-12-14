@@ -40,6 +40,16 @@ its own stop, while it waited). Rule 3 is for a close that still has shares to
 sell; such a request is examined as it always was - see "The prediction is
 about shares that can be sold" below, and why.
 
+Two more, found by the review of 2026-12-14 (each left an exit waiting that
+used to leave, or cancelled a stop that could not be put back). "Cover" in
+rule 3 is said of the largest single foreign order; while no single order
+covers the position and the foreign orders TOGETHER still reserve all of it,
+the close is examined as it always was ("while the foreign orders together
+reserve the position", below). And a close let out while the order its
+prediction named still works never leaves later than that order would have
+let it, whatever the trader answers ("Released while the order the prediction
+named still works", at the end).
+
 Every test here drives the real ``AutoExecutor`` (temporary DuckDB and SQLite
 journal) against the suite's ``SnapshotSDK``; the same rules through an order
 book with a trailing position report, and through the real trader, are in
@@ -54,6 +64,7 @@ import pandas as pd
 import pytest
 
 from review.test_review_strategy_contract import TS, make_work
+from review.test_review_strategy_contract import FakeResult
 from test_executor_deferred_close import FOREIGN, VERDICT, _deferred_warnings, _deferring_approve, _foreign_reduction
 from test_intent_support import CONID, OWNER, SnapshotSDK, build_executor, clock  # noqa: F401
 from test_intent_support import open_owned
@@ -581,22 +592,64 @@ def test_only_orders_of_this_instrument_owned_elsewhere_and_still_working_are_in
         assert _holds(executor, close) is True
 
 
-def test_the_prediction_made_again_is_about_the_largest_single_foreign_order_not_about_their_sum(
-        tmp_path, monkeypatch, clock):
-    """As the first time: one foreign order that covers the position is a deferral the trader
-    is certain to issue; two that only TOGETHER reserve it are not - the trader takes the
-    larger of two orders in one blocking OCA group and the sum of two that are not, and the
-    executor cannot see which they are. So the order the prediction named, cut to 100, with another for
-    40 beside it, no longer holds the close back: it is put to the trader, which decides (and,
-    if it defers, names both - tests/test_executor_deferral_exits.py, "released, and the trader
-    defers", has what follows from that)."""
-    was = _deferred(tmp_path, monkeypatch, 'predicted')
-    was.foreign['totalQuantity'] = 100.0
-    another = _another_foreign_order(was.sdk, 40)
-    assert _holds(was.executor) is False
+def _a_foreign_order(sdk, order_id, quantity, **fields):
+    row = dict(orderId=order_id, orderRef='global', conId=CONID, status='Submitted', action='SELL',
+               orderType='LMT', totalQuantity=quantity, filled=0.0, clientIntentId=f'direct:{order_id}')
+    row.update(fields)
+    sdk.accepted.append(row)
+    return row
 
-    another['totalQuantity'] = 140.0                    # either of them alone is enough
-    assert _holds(was.executor) is True
+
+# what becomes of the order the prediction named (555), the other foreign orders, does the deferral
+# hold, and was the close let out while the order it named still works
+TOGETHER = {
+    'cut to 100, another for 40: together all 140': (dict(totalQuantity=100.0), [40.0], True, False),
+    'cut to 100, two others for 20 each': (dict(totalQuantity=100.0), [20.0, 20.0], True, False),
+    'cut to 100, another for 39: one share is free': (dict(totalQuantity=100.0), [39.0], False, True),
+    'cut to 100, another part-filled down to 39': (dict(totalQuantity=100.0), [dict(totalQuantity=60.0, filled=21.0)],
+                                                   False, True),
+    'cut to 100, another whose size cannot be read': (dict(totalQuantity=100.0), ['?'], True, False),
+    'cut to 100, another whose size is not a number': (dict(totalQuantity=100.0), [float('nan')], True, False),
+    'cut to 100, another for 40 that has ended': (dict(totalQuantity=100.0), [dict(totalQuantity=40.0, status='Cancelled')],
+                                                  False, True),
+    'cut to 100, another for 40 on another instrument': (dict(totalQuantity=100.0), [dict(totalQuantity=40.0, conId=2222)],
+                                                         False, True),
+    'cut to 100, a BUY for 40 beside it': (dict(totalQuantity=100.0), [dict(totalQuantity=40.0, action='BUY')],
+                                           False, True),
+    'cut to 100, the strategy\'s own SELL for 40 beside it': (
+        dict(totalQuantity=100.0), [dict(totalQuantity=40.0, orderRef=OWNER)], False, True),
+    'gone, two others together all 140': (dict(status='Cancelled'), [100.0, 40.0], False, False),
+    'cut to 100, another for 140: either is enough': (dict(totalQuantity=100.0), [140.0], True, False),
+}
+
+
+@pytest.mark.parametrize('case', sorted(TOGETHER))
+def test_while_the_foreign_orders_together_reserve_the_position_the_close_waits_as_it_always_did(
+        tmp_path, monkeypatch, clock, case):
+    """The prediction is about the LARGEST SINGLE foreign order: one that covers the position is
+    a deferral the trader is certain to issue. Made again, it can stop answering while the
+    foreign orders TOGETHER still reserve every share - the order it named cut to 100, another
+    for 40 beside it. The trader adds those up and would defer; put to it, the close became a
+    deferral of the trader's that named both, after the holding's own stop had been cancelled
+    for the attempt, and an exit that left when the order the prediction named went was left
+    waiting behind the other (review of 2026-12-14: an operator's order and another strategy's
+    ordinary stop). The owner's answer releases a close whose foreign orders "no longer cover
+    the position"; of this book it says nothing. So here the close is examined as it always
+    was - by the order its deferral names: it waits while that order works and leaves when it
+    has gone. Nothing is asked, cancelled, renewed or written."""
+    named, others, holds, let_out_early = TOGETHER[case]
+    was = _deferred(tmp_path, monkeypatch, 'predicted')
+    was.foreign.update(named)
+    for number, other in enumerate(others):
+        fields = dict(other) if isinstance(other, dict) else dict(totalQuantity=other)
+        _a_foreign_order(was.sdk, 556 + number, fields.pop('totalQuantity'), **fields)
+
+    assert _holds(was.executor) is holds
+    close = _close(was.executor)
+    assert (close['payload'].get('deferred_ahead_of') is not None) is let_out_early
+    if not let_out_early:
+        assert close['payload'] == was.payload, 'the deferral was touched'
+    assert (was.sdk.approve_calls, was.sdk.cancel_calls) == (was.approvals, was.cancels)
 
 
 # ---------------------------------------------------------------------------
@@ -828,3 +881,192 @@ def test_nothing_but_the_executor_writes_those_words():
     elsewhere = sorted(str(path.relative_to(package)) for path in package.rglob('*.py')
                        if 'predicted before cancelling' in path.read_text(encoding='utf-8'))
     assert elsewhere == ['strategy/auto_executor.py']
+
+
+# ---------------------------------------------------------------------------
+# Released while the order the prediction named still works.
+# ---------------------------------------------------------------------------
+# The rule a deferral was always examined by lets the close out when the order
+# it named has stopped working. A prediction made again can let it out earlier,
+# while that order still works - and the trader, which counts capacity the
+# executor cannot see (an order's journaled size after it was reduced outside
+# MMR, sends it has not seen confirmed), may defer it. That verdict names every
+# order the trader counted; waiting for all of them, an exit that used to leave
+# when the order the prediction named went was left behind another strategy's
+# stop (review of 2026-12-14). So a close let out early remembers the deferral
+# it left (``deferred_ahead_of``: its reason, clock and count), and whatever
+# the trader answers meanwhile, it leaves no later than that deferral would
+# have let it: at the first pass that sees the order it named not working, due
+# or not - and from there it is that deferral again.
+
+BOTH = VERDICT.replace(f'[{FOREIGN} (owner proposal)]', f'[{FOREIGN} (owner proposal), 556 (owner global)]')
+
+
+def _let_out_early_and_deferred_by_the_trader(tmp_path, monkeypatch, clock):
+    """Order 555 covers all 140: predicted. The account then holds 240 and another foreign order
+    rests for 40: what the executor sees reserves 180 of 240, so at the due retry the close is put
+    to the trader - which defers it, naming both orders."""
+    was = _deferred(tmp_path, monkeypatch, 'predicted')
+    _a_foreign_order(was.sdk, 556, 40.0)
+    was.sdk.broker[CONID] = 240.0
+    inner = was.sdk.approve
+
+    def approve(pid, **kwargs):
+        if was.sdk.propose_calls[-1]['action'] == 'SELL' and was.trader['defer']:
+            was.sdk.approve_calls.append(pid)
+            return FakeResult(ok=False, error=BOTH)
+        return inner(pid, **kwargs)
+
+    monkeypatch.setattr(was.sdk, 'approve', approve)
+    clock.advance(BACKOFF[0] + 1)
+    was.executor.manage_positions()
+    close = _close(was.executor)
+    assert was.sdk.approve_calls == was.approvals + [101], 'premise: the trader was asked once'
+    assert close['status'] == 'WAITING' and close['payload']['deferred_reason'] == BOTH
+    assert close['payload']['deferred_predicted'] is False and close['payload']['deferred_count'] == 2
+    return was
+
+
+def test_a_close_let_out_early_remembers_the_deferral_it_left(tmp_path, monkeypatch, clock):
+    was = _let_out_early_and_deferred_by_the_trader(tmp_path, monkeypatch, clock)
+    assert _close(was.executor)['payload']['deferred_ahead_of'] == dict(
+        reason=was.payload['deferred_reason'], at=was.payload['deferred_at'], count=1)
+
+
+def test_it_leaves_when_the_order_the_prediction_named_has_gone_whatever_the_trader_named(
+        tmp_path, monkeypatch, clock):
+    was = _let_out_early_and_deferred_by_the_trader(tmp_path, monkeypatch, clock)
+    asked = list(was.sdk.approve_calls)
+
+    clock.advance(1)                                    # inside the trader's backoff, order 555 working
+    was.executor.manage_positions()
+    assert was.sdk.approve_calls == asked
+
+    clock.advance(BACKOFF[1] + 1)                       # due, and both orders the trader named work
+    was.executor.manage_positions()
+    assert was.sdk.approve_calls == asked
+
+    was.foreign['status'] = 'Cancelled'                 # the order the prediction named goes ...
+    was.trader['defer'] = False
+    clock.advance(BACKOFF[2] + 1)                       # (the second verdict would be due here, were there one)
+    was.executor.manage_positions()                     # ... and 556, which the trader named too, still works
+    assert was.sdk.approve_calls == asked + [102]
+    close = _close(was.executor)
+    assert close['status'] != 'WAITING' and close['payload']['order_ids'], close
+
+
+def test_and_it_does_not_wait_out_the_traders_backoff_for_that(tmp_path, monkeypatch, clock):
+    """As it always did: the deferral it left was due when it was let out, so the moment the
+    order that deferral named stops working is the moment the close leaves."""
+    was = _let_out_early_and_deferred_by_the_trader(tmp_path, monkeypatch, clock)
+    was.foreign['status'] = 'Cancelled'
+    was.trader['defer'] = False
+
+    clock.advance(1)                                    # nine seconds of the trader's backoff are left
+    was.executor.manage_positions()
+
+    assert was.sdk.approve_calls == was.approvals + [101, 102]
+    assert _close(was.executor)['payload']['order_ids']
+
+
+def test_from_there_it_is_the_deferral_it_left_again(tmp_path, monkeypatch, clock):
+    """The order the prediction named has gone and the trader, asked, defers once more. That is
+    the verdict the close would have met anyway: it is the second deferral, not the third, it is
+    the trader's, and it keeps the trader's wait for both orders."""
+    was = _let_out_early_and_deferred_by_the_trader(tmp_path, monkeypatch, clock)
+    was.foreign['status'] = 'Cancelled'
+    clock.advance(1)
+    was.executor.manage_positions()
+
+    close = _close(was.executor)
+    assert was.sdk.approve_calls == was.approvals + [101, 102]
+    assert close['status'] == 'WAITING' and close['payload']['deferred_count'] == 2
+    assert close['payload']['deferred_predicted'] is False and close['payload']['deferred_ahead_of'] is None
+
+    clock.advance(BACKOFF[1] + 1)                       # due: order 556, which the verdict named, still works
+    was.executor.manage_positions()
+    clock.advance(1)
+    was.executor.manage_positions()
+    assert was.sdk.approve_calls == was.approvals + [101, 102]
+
+
+def test_a_close_let_out_when_the_order_it_named_had_gone_left_nothing_behind(tmp_path, monkeypatch, clock):
+    """The other way round: the order the prediction named has already gone when the close is
+    let out - as it always was. The trader's verdict is then the one it would have met, and it
+    waits that verdict's wait: there is no earlier deferral to leave by."""
+    was = _deferred(tmp_path, monkeypatch, 'predicted')
+    was.foreign['status'] = 'Cancelled'
+    _a_foreign_order(was.sdk, 556, 40.0)
+    clock.advance(BACKOFF[0] + 1)
+    was.executor.manage_positions()                     # the trader (which defers every SELL here) is asked
+    close = _close(was.executor)
+    assert was.sdk.approve_calls == was.approvals + [101] and close['payload']['deferred_count'] == 2
+    assert close['payload'].get('deferred_ahead_of') is None
+
+    clock.advance(1)                                    # inside the backoff of that verdict
+    was.executor.manage_positions()
+    assert was.sdk.approve_calls == was.approvals + [101]
+
+
+def test_a_release_that_cannot_be_recorded_is_not_made(tmp_path, monkeypatch, clock):
+    """Let out early and unrecorded, the close could be held by the trader's verdict for longer
+    than the deferral it left would have held it. The journal cannot take the record: it waits,
+    as that deferral does while the order it named works."""
+    was = _deferred(tmp_path, monkeypatch, 'predicted')
+    was.sdk.broker[CONID] = 240.0
+    update = was.executor.intents.update
+
+    def failing(intent, **fields):
+        if 'deferred_ahead_of' in fields:
+            raise RuntimeError('the journal cannot be written')
+        return update(intent, **fields)
+
+    monkeypatch.setattr(was.executor.intents, 'update', failing)
+    assert _holds(was.executor) is True
+
+    monkeypatch.setattr(was.executor.intents, 'update', update)
+    assert _holds(was.executor) is False
+
+
+def test_a_close_that_was_let_out_early_before_waits_in_the_band_while_the_order_it_left_works(
+        tmp_path, monkeypatch, clock):
+    """Let out early once, deferred, and predicted again behind another order (557), which has
+    since gone. The order the first prediction named (555, cut to 100) and another (556, 40) now
+    reserve all 140 together. By the order the current deferral names the close would be put to
+    a trader that defers it; by the deferral it left, it waits - as it always did."""
+    was = _deferred(tmp_path, monkeypatch, 'predicted')
+    close = _close(was.executor)
+    left = dict(reason=was.payload['deferred_reason'], at=was.payload['deferred_at'], count=1)
+    was.executor.intents.update(
+        close, deferred_ahead_of=left, deferred_count=3,
+        deferred_reason=was.payload['deferred_reason'].replace(f'[{FOREIGN} (owner', '[557 (owner'))
+    was.foreign['totalQuantity'] = 100.0
+    _a_foreign_order(was.sdk, 556, 40.0)
+
+    assert _holds(was.executor, close) is True
+    assert close['payload']['deferred_ahead_of'] == left
+
+    was.foreign['status'] = 'Cancelled'                 # the order it left by goes: so does the close
+    assert _holds(was.executor, close) is False
+    assert close['payload']['deferred_ahead_of'] is None and close['payload']['deferred_count'] == 1
+
+
+def test_an_exit_that_goes_out_leaves_no_record_of_a_deferral_behind(tmp_path, monkeypatch, clock):
+    was = _deferred(tmp_path, monkeypatch, 'predicted')
+    was.sdk.broker[CONID] = 240.0
+    was.trader['defer'] = False
+    seen = []
+    update = was.executor.intents.update
+
+    def recording(intent, **fields):
+        seen.append(fields.get('deferred_ahead_of'))
+        return update(intent, **fields)
+
+    monkeypatch.setattr(was.executor.intents, 'update', recording)
+    clock.advance(BACKOFF[0] + 1)
+    was.executor.manage_positions()
+
+    close = _close(was.executor)
+    assert close['payload']['order_ids'], 'premise: the exit went out'
+    assert any(isinstance(record, dict) for record in seen), 'premise: it was let out early'
+    assert close['payload']['deferred_ahead_of'] is None

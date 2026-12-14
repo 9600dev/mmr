@@ -2163,6 +2163,8 @@ class AutoExecutor:
         cleared: dict[str, Any] = {}
         if payload.get('deferred_at') is not None:
             cleared = dict(deferred_at=None, deferred_reason=None, deferred_retry_requested=False)
+            if payload.get('deferred_ahead_of') is not None:
+                cleared['deferred_ahead_of'] = None
             self._volatile('_deferred_warned', dict).pop(intent['intent_id'], None)
             logging.info('auto-executor: exit %s for %s/%s proceeds after %s deferral(s)',
                          intent['intent_id'], intent['strategy'], intent['conid'],
@@ -2272,13 +2274,25 @@ class AutoExecutor:
                 DEFERRED_RETRY_SECONDS[-1])
 
     def _deferral_due(self, intent: dict) -> bool:
-        """Has the deferred close waited out its current backoff step?"""
+        """Has the deferred close waited out its current backoff step?
+
+        Or, for a close that is ahead of the deferral it left
+        (_deferral_still_holds): has the order that deferral named stopped
+        working?
+        """
         payload = intent['payload']
         deferred_at = payload.get('deferred_at')
         if not isinstance(deferred_at, (int, float)) or isinstance(deferred_at, bool):
             return True
         step = min(max(int(payload.get('deferred_count', 1) or 1) - 1, 0), len(DEFERRED_RETRY_SECONDS) - 1)
-        return time.time() - float(deferred_at) >= DEFERRED_RETRY_SECONDS[step]
+        if time.time() - float(deferred_at) >= DEFERRED_RETRY_SECONDS[step]:
+            return True
+        # A close that was let out of a predicted deferral early, and deferred
+        # by the trader, does not owe the trader's backoff once the order that
+        # prediction named has stopped working: that is the moment it has
+        # always left at (_deferral_still_holds, "ahead of").
+        ahead_of = payload.get('deferred_ahead_of')
+        return isinstance(ahead_of, dict) and not self._named_orders_working(intent, ahead_of.get('reason'))
 
     def _deferral_still_holds(self, intent: dict) -> bool:
         """Is what deferred this close still in the way?
@@ -2305,6 +2319,28 @@ class AutoExecutor:
         on its ordinary path and the trader decides. A read that is not
         complete says nothing either way: wait.
 
+        "Cover" is said of the largest single foreign order, as the first
+        prediction was. Between that and nothing lies a book the owner's
+        answer does not speak of: no single foreign order covers the position
+        and TOGETHER they still reserve all of it (the order the prediction
+        named cut to 100 of 140, another strategy's stop for the other 40).
+        The trader adds them up and would defer; put to it, the close came
+        back as a deferral naming both orders, its own stop cancelled for the
+        attempt, and an exit that used to leave when the order the prediction
+        named went waited behind the other. There the close is examined as it
+        always was, by the order its deferral names.
+
+        A close let out while the order its prediction named still works is
+        AHEAD OF the rule it was always examined by, and the trader - which
+        counts capacity no order row shows - may still defer it. The deferral
+        it left is kept (``deferred_ahead_of``: reason, clock, count), and
+        while it is, the close leaves no later than that deferral would have
+        let it: at the first pass that sees the order it named not working,
+        whatever the trader's verdict names and whether or not that verdict's
+        backoff has run (_deferral_due). Leaving that way it is that deferral
+        again, so what follows counts and waits from where it would have. A
+        release that cannot be recorded is not made.
+
         The prediction is about shares that can be sold, so it is made again
         only for a close that still has some: the strategy's holding is there
         and is the one this close is for, and the account is seen to hold the
@@ -2321,6 +2357,21 @@ class AutoExecutor:
         _foreign_reservation_covering closes its verdict with.
         """
         payload = intent['payload']
+        ahead_of = payload.get('deferred_ahead_of')
+        if isinstance(ahead_of, dict) and not self._named_orders_working(intent, ahead_of.get('reason')):
+            # The order the released prediction named has stopped working: the
+            # close leaves now, as it always did, and is again the deferral it
+            # was - so whatever happens to it next (a new prediction, a verdict
+            # of the trader) counts and waits from where it would have.
+            try:
+                self.intents.update(intent, deferred_reason=ahead_of.get('reason'), deferred_at=ahead_of.get('at'),
+                                    deferred_count=ahead_of.get('count'), deferred_predicted=True,
+                                    deferred_retry_requested=True, deferred_ahead_of=None,
+                                    error=ahead_of.get('reason'))
+            except Exception:
+                logging.exception('auto-executor: exit %s leaves a deferral it was ahead of, unrecorded',
+                                  intent['intent_id'])
+            return False
         predicted = payload.get('deferred_predicted')
         if predicted is None:
             predicted = str(payload.get('deferred_reason') or '').endswith(_PREDICTED_DEFERRAL_ENDING)
@@ -2341,9 +2392,47 @@ class AutoExecutor:
                     return True
                 held = broker.get(conid, 0.0)
                 if held > 0:
-                    return self._foreign_reservation_covering(
-                        strategy, conid, held, self._records(snapshot.get('orders'))) is not None
-        named = {int(match) for match in _DEFERRED_ORDER_ID.findall(str(intent['payload'].get('deferred_reason') or ''))}
+                    rows = self._records(snapshot.get('orders'))
+                    if self._foreign_reservation_covering(strategy, conid, held, rows) is not None:
+                        return True
+                    if self._foreign_reductions_reserve_all(strategy, conid, held, rows):
+                        # No single foreign order covers the position and
+                        # together they still reserve all of it: the trader
+                        # would defer. The owner's answer does not speak of
+                        # this book, so the close is examined as it always
+                        # was - by the order its deferral names (below), and
+                        # one that was let out early before by the order that
+                        # deferral named, which still works.
+                        if isinstance(ahead_of, dict):
+                            return True
+                    elif isinstance(ahead_of, dict) or not self._named_orders_working(
+                            intent, payload.get('deferred_reason')):
+                        return False
+                    else:
+                        # Released while the order the prediction named still
+                        # works: earlier than the rule by the named order
+                        # would have. What that rule was waiting for is kept,
+                        # so that nothing the trader answers to this release
+                        # can make the close leave later than it would have.
+                        try:
+                            self.intents.update(intent, deferred_ahead_of=dict(
+                                reason=payload.get('deferred_reason'), at=payload.get('deferred_at'),
+                                count=payload.get('deferred_count')))
+                        except Exception:
+                            logging.exception('auto-executor: exit %s stays deferred: its release could not be '
+                                              'recorded', intent['intent_id'])
+                            return True
+                        return False
+        return self._named_orders_working(intent, payload.get('deferred_reason'))
+
+    def _named_orders_working(self, intent: dict, reason: object) -> bool:
+        """Is a foreign order that ``reason`` names still observed working on this conId?
+
+        The rule every deferral was examined by before deferrals recorded who
+        made them. No order id named: no. A book that cannot be read: yes
+        (keep waiting rather than churn protection).
+        """
+        named = {int(match) for match in _DEFERRED_ORDER_ID.findall(str(reason or ''))}
         if not named:
             return False
         try:
@@ -2356,6 +2445,31 @@ class AutoExecutor:
                    and split_order_reference(row.get('orderRef'))[0] != intent['strategy']
                    and any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))
                    for row in rows)
+
+    @staticmethod
+    def _foreign_reductions_reserve_all(strategy: str, conid: int, held: float, rows: list) -> bool:
+        """Do the foreign working SELLs on this conId TOGETHER reserve ``held``?
+
+        The trader adds foreign working reductions up (blocking OCA groups
+        aside, which these rows do not show), so this is the most it can hold
+        against a close from what the executor sees. A row whose size cannot
+        be read may reserve anything: yes.
+        """
+        together = 0.0
+        for row in rows:
+            if (int(row.get('conId', 0) or 0) != int(conid) or str(row.get('action', '')).upper() != 'SELL'
+                    or split_order_reference(row.get('orderRef'))[0] == strategy
+                    or not any(row.get(field) in _WORKING_STATUSES for field in ('status', 'brokerStatus'))):
+                continue
+            try:
+                total = float(row.get('totalQuantity', 0) or 0)
+                filled = float(row.get('filled', 0) or 0)
+            except (TypeError, ValueError):
+                return True
+            if not (math.isfinite(total) and math.isfinite(filled)):
+                return True
+            together += max(0.0, total - filled)
+        return held - together <= 0
 
     def _foreign_reservation_covering(self, strategy: str, conid: int, held: float, rows: list) -> Optional[str]:
         """A DEFERRED verdict the trader is certain to return, predicted locally.

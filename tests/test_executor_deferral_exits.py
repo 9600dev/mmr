@@ -29,15 +29,23 @@ moves on every reading, so one more or one fewer clock read would show.
     position, the close waits behind that one without starting a second deferral, and leaves
     the moment it goes (the old gate let the retry through, predicted afresh and started a
     longer backoff).
-  * LATER, in one sequence, and by the trader's rule: the prediction compares the largest
-    single foreign order with the position. When that order is cut down and a second foreign
-    order makes up the rest, the prediction no longer answers and the close is put to the
-    trader - which adds the two up and defers it (the holding's own stop is cancelled for the
-    attempt and put back in the same pass). From then on it is a deferral the trader issued,
-    waiting for BOTH orders: if the order the prediction named is the first to go, the exit
-    that used to leave then - beside the other order - now waits for that one as well. A
-    close first asked for in such a book has always waited so ("trader-issued deferrals keep
-    the wait"); what is new is that a close deferred earlier now gets there.
+  * UNCHANGED, where the answer does not speak: the prediction compares the largest single
+    foreign order with the position. When that order is cut down and a second foreign order
+    makes up the rest, no single order covers the position and TOGETHER they still reserve
+    all of it - the trader, which adds them up, would defer. There the close is examined as
+    it always was, by the order its deferral names: nothing is asked or cancelled while that
+    order works, and the exit leaves when it has gone (review of 2026-12-14: put to the
+    trader in this book, the close came back as a deferral naming both orders, its own stop
+    cancelled for the attempt, and waited behind the second one - an exit that used to leave).
+  * NEVER LATER, when the trader counts more than the executor can see: a close let out
+    while the order its prediction named still works can be deferred by the trader on
+    capacity that is in no order row (the journaled size of an order reduced outside MMR,
+    sends it has not seen confirmed). Whatever that verdict names, the close leaves at the
+    first pass that sees the order the prediction named not working - the pass it left at
+    with the gate as it was - and from there waits and counts as it would have. (What is not
+    as it was: the holding's own stop is cancelled for the attempt the trader defers, as on
+    every close. Protective repair asks for it again; the model broker places it, the real
+    trader only where the capacity it counts leaves room.)
   * UNCHANGED too: a deferred request that has NOTHING LEFT TO SELL - its holding sold
     elsewhere, or by its own stop, while it waited. The owner's answer is about exits and
     these send none, so they are examined as they always were; with the prediction made
@@ -48,7 +56,11 @@ THROUGH THE REAL SDK AND TRADER (``stale_state_support.native_stack``: MMR's pro
 protect and cancel, the RPC handlers, the Trader's coordinator, journals and risk gate over a
 fake broker transport): the BUG-121 state itself, where the real trader places the exit the
 old gate never asked it for; a predicted deferral behind an operator's order, released by its
-cancel; a deferral the real trader issued; and a plain close beside the holding's own stop.
+cancel; a deferral the real trader issued; a plain close beside the holding's own stop; and
+the four sequences of the review of 2026-12-14 (at the end of the file): an operator's order
+and another strategy's ordinary stop that reserve everything between them, with the holding
+unprotected and with its stop working; BUG-121's state with a third holder; and an order
+reduced outside MMR, where the real trader defers a close the executor let out.
 """
 import asyncio
 import contextlib
@@ -58,14 +70,16 @@ from unittest import mock
 import pytest
 
 from executor_model_broker import ALPHA, ExecutorHarness
+from executor_model_broker import Reply
 from stale_state_support import Clock, executor_environment, native_stack
+from test_intent_support import age_opening_fills
 from test_executor_unpriceable_stop_exits import _everything, _record_calls
 from trader.objects import Action
 from trader.strategy import auto_executor as auto_executor_module
 from trader.strategy.auto_executor import AutoExecutor
 from trader.trading.order_reference import split_order_reference
 
-A, B = 'orb_alpha', 'vwap_bravo'
+A, B, C = 'orb_alpha', 'vwap_bravo', 'macd_charlie'
 PREDICTED = '(predicted before cancelling own protection)'
 BACKOFF = auto_executor_module.DEFERRED_RETRY_SECONDS
 
@@ -285,7 +299,27 @@ def _trader_issued_the_position_grows_under_the_orders(h):
     _passes(h, 3)
 
 
+def _two_orders_reserve_it_together(first_to_go):
+    """The operator cuts the order the prediction named to 100 and rests another for the other
+    40: neither covers the 140, together they reserve all of it."""
+    def scenario(h):
+        named = _predicted_behind_an_order_for_everything(h)
+        _passes(h, 7)
+        row = h.broker.orders[named]
+        row['totalQuantity'] = row['remaining'] = 100.0
+        other = h.broker.foreign_sell_order(ALPHA.conid, 40, order_type='STP')
+        _passes(h, 14)
+        first, last = (named, other) if first_to_go == 'named' else (other, named)
+        h.broker.broker_cancels(first)
+        _passes(h, 30)
+        h.broker.broker_cancels(last)
+        _passes(h, 3)
+        _passes(h, 2, 301)
+    return scenario
+
+
 UNCHANGED = {
+    'predicted, then two orders reserve it together, the named one goes first': _two_orders_reserve_it_together('named'),
     'sell signal': _sell_signal,
     'operator close': _operator_close,
     'time exit': _time_exit,
@@ -302,6 +336,8 @@ UNCHANGED = {
 }
 # What the scenario must have sent for the strategy that exits, as (kind, type, quantity, status).
 SOLD = {
+    'predicted, then two orders reserve it together, the named one goes first': (
+        A, [('stop', 'STP', 140, 'Cancelled'), ('close', 'MKT', 140, 'Filled')]),
     'sell signal': (A, [('stop', 'STP', 140, 'Cancelled'), ('close', 'MKT', 140, 'Filled')]),
     'operator close': (A, [('stop', 'STP', 140, 'Cancelled'), ('close', 'MKT', 140, 'Filled')]),
     'time exit': (A, [('stop', 'STP', 140, 'Cancelled'), ('close', 'MKT', 140, 'Filled')]),
@@ -545,80 +581,153 @@ def test_behind_a_second_order_that_covers_everything_the_exit_waits_without_a_s
     assert sent(before) - second == pytest.approx(4 + BACKOFF[1], abs=0.1)
 
 
-# -- released, and the trader defers --------------------------------------------------------------
+# -- two orders that reserve it together -------------------------------------------------------------
 #
 # The prediction compares the LARGEST SINGLE foreign order with the position: a lower bound on
 # what the trader reserves whatever the OCA grouping, which the executor cannot see. Made again,
-# it can stop answering while the foreign orders TOGETHER still reserve everything - here the
-# operator cuts the order the prediction named to 100 and rests another for the other 40. The
-# close then "proceeds on its ordinary path and the trader decides": the holding's own stop is
-# cancelled, the trader adds the two orders up and defers, and the stop is put back in the same
-# pass. From there it is a deferral the TRADER issued and keeps the trader's wait - for every
-# order the trader named - which is what a close first asked for in this book has always done
-# (the two "trader-issued" exits above).
-#
-# It is also the one sequence found in which the exit leaves LATER than it did. As it was, the
-# close did not meet the trader while the order the prediction named was working, and left when
-# that order went - beside the other one, which by then reserved 40 of the 140. As built it was
-# put to the trader while the two orders reserved everything, and waits for both. The owner's
-# sentence for that wait: "trader-issued deferrals keep the wait".
+# it can stop answering while the foreign orders TOGETHER still reserve everything. The owner's
+# answer releases a close whose foreign orders no longer cover the position; this book it does
+# not speak of, and the close is examined in it as it always was: while the order the prediction
+# named works nothing is asked, and when it goes the exit leaves (that scenario is in the table
+# of exits that reach the broker the same, above). When the OTHER order goes first the two no
+# longer reserve everything - "the foreign order shrank" - and the exit leaves then, where with
+# the gate as it was it waited on for the order the prediction named.
 
-def _released_to_a_trader_that_defers(first_to_go):
-    def scenario(h):
-        named = _predicted_behind_an_order_for_everything(h)
-        _passes(h, 7)
-        row = h.broker.orders[named]
-        row['totalQuantity'] = row['remaining'] = 100.0     # the operator cuts the order to 100...
-        other = h.broker.foreign_sell_order(ALPHA.conid, 40, order_type='STP')     # ...and rests another for the 40
-        _passes(h, 14)
-        first, last = (named, other) if first_to_go == 'the order the prediction named' else (other, named)
-        h.broker.broker_cancels(first)
-        _passes(h, 30)
-        h.broker.broker_cancels(last)
-        _passes(h, 3)
-        _passes(h, 2, 301)
-    return scenario
-
-
-@pytest.mark.parametrize('first_to_go, left_as_it_was, left_as_built', [
-    ('the order the prediction named', 14 + 1, 14 + 30 + 1),    # later as built: it waits for the other order too
-    ('the other order', 14 + 30 + 1, 14 + 30 + 1),              # the same: both wait for the order the prediction named
+@pytest.mark.parametrize('first_to_go, left_as_built, left_as_it_was', [
+    ('named', 14 + 1, 14 + 1),
+    ('other', 14 + 1, 14 + 30 + 1),
 ])
-def test_released_to_a_trader_that_defers_the_exit_keeps_the_traders_wait_for_every_order_it_named(
-        first_to_go, left_as_it_was, left_as_built):
-    scenario = _released_to_a_trader_that_defers(first_to_go)
+def test_while_two_orders_reserve_it_together_the_trader_is_not_asked_and_the_exit_leaves_no_later(
+        first_to_go, left_as_built, left_as_it_was):
+    built = run_exit(_two_orders_reserve_it_together(first_to_go))
+    before = run_exit(_two_orders_reserve_it_together(first_to_go), as_it_was=True)
+
+    for run, left in ((built, left_as_built), (before, left_as_it_was)):
+        cut = [row for row in run['orders'] if row['kind'] == 'foreign'][1]['placed_at']
+        # The trader is asked ONCE, and places: the holding's stop is cancelled once, for the
+        # exit that goes out - not for an attempt the trader defers...
+        assert [call[0] for call in run['calls']].count('approve') == 2, 'the entry, and the exit'
+        assert _sells(run, A) == [('stop', 'STP', 140, 'Cancelled'), ('close', 'MKT', 140, 'Filled')]
+        # ...it is still the ONE deferral, the executor's own...
+        deferral, = _deferrals(run)
+        assert PREDICTED in str(deferral)
+        # ...and the exit leaves at the first pass after the two stopped reserving everything.
+        sent = next(row['placed_at'] for row in run['orders'] if row['kind'] == 'close')
+        assert sent - cut == pytest.approx(left, abs=0.1)
+        assert run['violations'] == []
+
+
+# -- let out early, and the trader counts more than the executor sees --------------------------------
+#
+# A close the prediction no longer holds is put to the trader while the order the prediction
+# named still works. The trader can defer it on capacity that is in no order row. Its verdict
+# then names every order it counted - and with the gate as it was, the close was not asked
+# for at all until the order the prediction named went, and left then. So that nothing the
+# trader answers makes it leave later, the close keeps the deferral it left
+# (tests/test_executor_deferral_origin.py, "Released while the order the prediction named
+# still works").
+
+def _the_trader_counts(h, shares):
+    """From here the trader holds ``shares`` against a SELL that are in no order row (it has
+    not seen an earlier send confirmed). Returns the dict to change that with."""
+    hidden, approve, broker = dict(shares=float(shares)), h.broker.approve, h.broker
+
+    def counting(proposal_id, resume=False):
+        proposal = broker.proposals[proposal_id]
+        foreign = broker.working(conid=ALPHA.conid, action='SELL', kinds=('foreign',))
+        held = broker.position(ALPHA.conid)
+        if (proposal['action'] == 'SELL' and hidden['shares']
+                and sum(broker.remainder(row) for row in foreign) + hidden['shares'] >= held > 0):
+            broker.approve_calls.append((proposal_id, bool(resume)))
+            intent_id = str(proposal['metadata'].get('client_intent_id') or f'proposal:{proposal_id}')
+            broker.claims[intent_id] = 'RETRYABLE'
+            proposal['status'] = 'FAILED'
+            named = ', '.join(f"{row['orderId']} (owner {row['orderRef'] or 'operator'})" for row in foreign)
+            return Reply(ok=False, not_submitted=True, error=(
+                f"REJECTED: intent {intent_id}: DEFERRED: SELL {proposal['quantity']:g} not placed: all {held:g} "
+                f"held are reserved by working reductions owned elsewhere [{named}] and {hidden['shares']:g} by "
+                f"unconfirmed earlier sends; that owner must retire them (or cancel them explicitly) before this close"))
+        return approve(proposal_id, resume)
+
+    h.broker.approve = counting
+    return hidden
+
+
+def _let_out_early_to_a_trader_that_counts_more(h, shares):
+    """Deferred by the executor behind an order for all 140. The account then holds 240 and a
+    second foreign order rests for 40: 180 of 240 reserved as the executor sees it. At the next
+    pass the close is put to the trader, which counts ``shares`` more and defers, naming both
+    orders. Returns (the order the prediction named, the other, the trader's hidden count)."""
+    named = _predicted_behind_an_order_for_everything(h)
+    _passes(h, 7)
+    hidden = _the_trader_counts(h, shares)
+    h.broker.hold_manual(ALPHA.conid, 100)
+    other = h.broker.foreign_sell_order(ALPHA.conid, 40, order_type='STP')
+    _passes(h, 3)
+    return named, other, hidden
+
+
+def _the_named_order_goes_inside_the_traders_backoff(h):
+    named, _other, hidden = _let_out_early_to_a_trader_that_counts_more(h, 60)
+    h.broker.broker_cancels(named)                      # 3 s into the 10 s of the trader's verdict
+    hidden['shares'] = 0.0                              # ... and what the trader counted is confirmed
+    _passes(h, 3)
+    _passes(h, 2, 301)
+
+
+def _the_named_order_goes_and_the_other_the_trader_named_stays(h):
+    named, _other, hidden = _let_out_early_to_a_trader_that_counts_more(h, 60)
+    _passes(h, 20)                                      # due again and again: both orders it named work
+    h.broker.broker_cancels(named)
+    hidden['shares'] = 0.0
+    _passes(h, 3)
+    _passes(h, 2, 301)
+
+
+def _the_named_order_goes_and_the_trader_defers_once_more(h):
+    """The trader counts everything the account holds, so it defers the close again when the
+    order the prediction named has gone - with the gate as it was, that is the first time it is
+    asked. Two seconds later its count is confirmed."""
+    named, other, hidden = _let_out_early_to_a_trader_that_counts_more(h, 240)
+    h.broker.broker_cancels(named)
+    h.broker.broker_cancels(other)
+    _passes(h, 2)
+    hidden['shares'] = 0.0
+    _passes(h, 45)
+    _passes(h, 2, 301)
+
+
+# name -> (the scenario, deferrals as built, deferrals with the gate as it was)
+LET_OUT_EARLY = {
+    'the named order goes inside the backoff of the trader\'s verdict': (
+        _the_named_order_goes_inside_the_traders_backoff, 2, 1),
+    'the named order goes, the other order the trader named stays': (
+        _the_named_order_goes_and_the_other_the_trader_named_stays, 2, 1),
+    'the named order goes and the trader defers once more': (
+        _the_named_order_goes_and_the_trader_defers_once_more, 3, 2),
+}
+
+
+@pytest.mark.parametrize('name', sorted(LET_OUT_EARLY))
+def test_let_out_early_and_deferred_by_the_trader_the_exit_leaves_when_it_did_with_the_gate_as_it_was(name):
+    scenario, deferred_built, deferred_before = LET_OUT_EARLY[name]
 
     built = run_exit(scenario)
     before = run_exit(scenario, as_it_was=True)
 
-    foreign = [row for row in built['orders'] if row['kind'] == 'foreign']
-    cut = foreign[1]['placed_at']                               # when the second foreign order was placed
-    left = lambda run: next(row['placed_at'] for row in run['orders'] if row['kind'] == 'close') - cut   # noqa: E731
-
-    # As it was: the one deferral, the executor's own. The trader is asked once, when the order
-    # the prediction named has gone, and places the exit - also beside the other order.
-    assert len(_deferrals(before)) == 1 and PREDICTED in str(_deferrals(before)[0])
-    assert _sells(before, A) == [('stop', 'STP', 140, 'Cancelled'), ('close', 'MKT', 140, 'Filled')]
-    assert left(before) == pytest.approx(left_as_it_was, abs=0.1)
-
-    # As built: at the first pass after the cut the prediction no longer answers (100 < 140) and
-    # the trader is asked. It defers, naming both orders...
-    own, traders = _deferrals(built)
-    assert PREDICTED in str(own) and PREDICTED not in str(traders)
-    assert f"[{foreign[0]['orderId']} (owner order), {foreign[1]['orderId']} (owner order)]" in str(traders)
-    # ...the stop cancelled for that attempt is back within the pass that asked...
-    stops = [row for row in built['orders'] if row['kind'] == 'stop']
-    assert [(row['totalQuantity'], row['status']) for row in stops] == [(140, 'Cancelled'), (140, 'Cancelled')]
-    assert stops[1]['placed_at'] - cut == pytest.approx(1, abs=0.1)
-    # ...and the exit leaves once BOTH orders the trader named have gone.
-    assert _sells(built, A) == [('stop', 'STP', 140, 'Cancelled'), ('stop', 'STP', 140, 'Cancelled'),
-                                ('close', 'MKT', 140, 'Filled')]
-    assert left(built) == pytest.approx(left_as_built, abs=0.1)
-
-    # Either way the whole holding is sold once, nothing harmful was asked for, and nobody
-    # else's order or share is touched.
+    sent = lambda run: next(row['placed_at'] for row in run['orders'] if row['kind'] == 'close')   # noqa: E731
+    # As built the trader was asked while the order the prediction named still worked, and
+    # deferred: one deferral more than with the gate as it was, and the stop cancelled for it.
+    assert (len(_deferrals(built)), len(_deferrals(before))) == (deferred_built, deferred_before)
+    assert PREDICTED in str(_deferrals(built)[0]) and PREDICTED not in str(_deferrals(built)[1])
+    assert 'unconfirmed earlier sends' in str(_deferrals(built)[1])
+    # The exit - all 140, once - leaves at the same pass in both.
     for run in (built, before):
-        assert run['violations'] == [] and [row for row in run['owned'] if row[2]] == []
+        assert _sells(run, A)[-1] == ('close', 'MKT', 140, 'Filled')
+        assert [sell[0] for sell in _sells(run, A)].count('close') == 1
+        assert run['violations'] == [] and [row for row in run['owned'] if row[0] == A and row[2]] == []
+    assert sent(built) == pytest.approx(sent(before), abs=0.1)
+    # Nobody else's order is touched.
     others = lambda run: [(row['kind'], row['orderRef'], row['totalQuantity'], row['status'])    # noqa: E731
                           for row in run['orders'] if row['orderRef'] != A]
     assert others(built) == others(before)
@@ -945,3 +1054,194 @@ def test_what_the_real_trader_is_asked_and_what_it_places(tmp_path, name):
         assert placed_before == sent[:-1] + [(B, 'STP', 'SELL', 140.0, 'Submitted')]
         assert [line for line in asked_before if line.startswith('place_expressive_order: SELL')] == []
         assert asked[-1] == 'place_expressive_order: SELL 140 -> ok'
+
+
+# -- the sequences of the review of 2026-12-14 ---------------------------------------------------
+#
+# Only orders placed through MMR, and positions moved the way an account's positions move. In
+# the first two an operator's resting order and another strategy's ordinary stop reserve every
+# share between them and neither covers the position alone; in the third the same is true of
+# two strategies' stops inside BUG-121's reporting gap; in the fourth the operator has reduced
+# its order outside MMR, which the real trader does not yet count.
+
+def _operators_order(ctx, quantity):
+    resting = asyncio.run(ctx.api.place_standalone_order(
+        contract=ctx.contract, action='SELL', quantity=quantity, order_type='LMT', limit_price=12.0))
+    assert resting.is_success(), resting.error
+    return ctx.server.placed[-1]
+
+
+def _enter_and_protect(ctx, strategy, quantity):
+    """The entry fills and its stop is placed right after, as the strategy's own signal
+    processing does when the fill is seen in time."""
+    _enter(ctx, strategy, quantity)
+    ctx.executor._snapshot_cache = None
+    ctx.executor._reconcile_intents(strategy, ctx.contract.conId)
+    ctx.executor._ensure_protective(strategy, ctx.contract.conId)
+
+
+def _passes_after(ctx, seconds, count=3):
+    ctx.seconds.advance(seconds)
+    for _ in range(count):
+        ctx.executor.manage_positions()
+
+
+def _real_another_strategys_stop_beside_the_operators_order(ctx):
+    """100 manual shares and A's 40. The operator's resting SELL for all 140 is there before A
+    has a stop (the trader defers that stop behind it) and A's SELL is deferred by the executor.
+    C then enters 40 and gets its stop: 140 + 40 reserve all 180. The operator cancels its order."""
+    _enter(ctx, A, 40)
+    resting = _operators_order(ctx, 140)
+    ctx.executor.manage_positions()
+    _signal_sell(ctx, A)
+    assert _close_of(ctx, A)['payload']['deferred_reason'].endswith(PREDICTED)
+    _enter_and_protect(ctx, C, 40)
+    ctx.executor.manage_positions()
+    _due_passes(ctx)
+    ctx.steps['before the cancel'] = _at_the_broker(ctx)
+    assert ctx.api.cancel_order(resting.order.orderId).is_success()
+    _passes_after(ctx, 1)
+    ctx.steps['at the first passes after the cancel'] = _at_the_broker(ctx)
+    _passes_after(ctx, BACKOFF[2] + 1)
+    _passes_after(ctx, 301)
+
+
+def _real_the_holdings_own_stop_in_that_book(ctx):
+    """140 manual shares, A's 40 under its stop, the operator's resting SELL for 100, C's 40
+    under its stop. The operator sells 120 by hand: 100 held, all covered by its order - A's
+    SELL is deferred by the executor, A's stop untouched. It buys 40 back: 140 held, the order
+    (100) and C's stop (40) reserve all of it."""
+    _enter(ctx, A, 40)
+    ctx.executor.manage_positions()
+    _operators_order(ctx, 100)
+    _enter_and_protect(ctx, C, 40)
+    ctx.executor.manage_positions()
+    age_opening_fills(ctx.executor)
+    ctx.server.inventory -= 120
+    _signal_sell(ctx, A)
+    assert _close_of(ctx, A)['payload']['deferred_reason'].endswith(PREDICTED)
+    ctx.server.inventory += 40
+    _due_passes(ctx)
+    _passes_after(ctx, BACKOFF[1] + 1)
+    _passes_after(ctx, 301)
+
+
+def _real_a_third_holder_inside_the_reporting_gap(ctx):
+    """BUG-121's state: A's 7 under its stop, B's 140 filled and unreported, B's SELL deferred
+    by the executor. C enters 50 and gets its stop: the account is seen to hold 57, and the two
+    stops reserve all of it. B's retry comes due while its report still trails; then the report
+    arrives; much later A's stop - the order the prediction named - is ended."""
+    _enter(ctx, A, 7)
+    ctx.executor.manage_positions()
+    named = ctx.server.placed[-1]
+    _enter(ctx, B, 140, report_trails=True)
+    _signal_sell(ctx, B)
+    assert _close_of(ctx, B)['payload']['deferred_reason'].endswith(PREDICTED)
+    _enter_and_protect(ctx, C, 50)
+    _due_passes(ctx)
+    ctx.steps['due inside the gap'] = _at_the_broker(ctx)
+    ctx.server.inventory += 140
+    _passes_after(ctx, BACKOFF[1] + 1)
+    ctx.steps['after the report arrived'] = _at_the_broker(ctx)
+    _passes_after(ctx, 301)
+    assert ctx.api.cancel_order(named.order.orderId).is_success()
+    _passes_after(ctx, 301)
+    _passes_after(ctx, 301)
+
+
+def _real_the_operators_order_is_reduced_outside_mmr(ctx):
+    """The first book, and the operator reduces its order from 140 to 100 in TWS: what the
+    executor sees reserves 140 of the 180 held, while the real trader still holds the order's
+    journaled size against the exit. Then the operator cancels the order."""
+    _enter(ctx, A, 40)
+    resting = _operators_order(ctx, 140)
+    ctx.executor.manage_positions()
+    _signal_sell(ctx, A)
+    assert _close_of(ctx, A)['payload']['deferred_reason'].endswith(PREDICTED)
+    _enter_and_protect(ctx, C, 40)
+    resting.order.totalQuantity = 100
+    resting.orderStatus.remaining = 100
+    ctx.server.order_tracker.on_trade(resting)
+    ctx.server.order_tracker.flush(2)
+    _due_passes(ctx)
+    ctx.steps['before the cancel'] = _at_the_broker(ctx)
+    assert ctx.api.cancel_order(resting.order.orderId).is_success()
+    _passes_after(ctx, 1, count=1)                      # one pass, nine seconds inside the trader's backoff
+    ctx.steps['at the first pass after the cancel'] = _at_the_broker(ctx)
+    _passes_after(ctx, BACKOFF[1] + 1)
+    _passes_after(ctx, 301)
+
+
+def _reviewed_run(tmp_path, scenario, held, *, as_it_was):
+    with real_stack(tmp_path, held=held, protective_pct='8', as_it_was=as_it_was) as ctx:
+        ctx.steps = {}
+        scenario(ctx)
+        return _at_the_broker(ctx), list(ctx.asked), ctx.steps
+
+
+def _asked_for_the_exit(asked):
+    return [line[:len('place_expressive_order: SELL 40 -> DEFERRED')] for line in asked
+            if line.startswith('place_expressive_order: SELL')]
+
+
+def test_behind_an_operators_order_and_another_strategys_stop_the_real_trader_is_asked_when_the_order_goes(tmp_path):
+    scenario = _real_another_strategys_stop_beside_the_operators_order
+    placed, asked, steps = _reviewed_run(tmp_path, scenario, 100, as_it_was=False)
+    placed_before, asked_before, steps_before = _reviewed_run(tmp_path, scenario, 100, as_it_was=True)
+
+    exit_of_a = (A, 'MKT', 'SELL', 40.0, 'Submitted')
+    assert placed == [(A, 'MKT', 'BUY', 40.0, 'Filled'), ('', 'LMT', 'SELL', 140.0, 'Cancelled'),
+                      (C, 'MKT', 'BUY', 40.0, 'Filled'), (C, 'STP', 'SELL', 40.0, 'Submitted'), exit_of_a]
+    assert exit_of_a not in steps['before the cancel']
+    assert exit_of_a in steps['at the first passes after the cancel']
+    assert _asked_for_the_exit(asked) == ['place_expressive_order: SELL 40 -> ok'], 'asked once, and placed'
+    assert (placed, asked, steps) == (placed_before, asked_before, steps_before)
+
+
+def test_in_that_book_the_holdings_own_stop_stays_working_and_nothing_is_asked(tmp_path):
+    scenario = _real_the_holdings_own_stop_in_that_book
+    placed, asked, _steps = _reviewed_run(tmp_path, scenario, 140, as_it_was=False)
+    placed_before, asked_before, _steps = _reviewed_run(tmp_path, scenario, 140, as_it_was=True)
+
+    assert placed == [(A, 'MKT', 'BUY', 40.0, 'Filled'), (A, 'STP', 'SELL', 40.0, 'Submitted'),
+                      ('', 'LMT', 'SELL', 100.0, 'Submitted'),
+                      (C, 'MKT', 'BUY', 40.0, 'Filled'), (C, 'STP', 'SELL', 40.0, 'Submitted')]
+    assert [line for line in asked if line.startswith(('cancel_order', 'place_expressive_order: SELL'))] == []
+    assert (placed, asked) == (placed_before, asked_before)
+
+
+def test_with_a_third_holder_in_the_gap_the_exit_goes_out_when_the_report_arrives_and_is_not_asked_before(tmp_path):
+    scenario = _real_a_third_holder_inside_the_reporting_gap
+    placed, asked, steps = _reviewed_run(tmp_path, scenario, 0, as_it_was=False)
+    placed_before, asked_before, steps_before = _reviewed_run(tmp_path, scenario, 0, as_it_was=True)
+
+    exit_of_b = (B, 'MKT', 'SELL', 140.0, 'Submitted')
+    # Inside the gap the two stops reserve all 57 the account is seen to hold: nothing is asked.
+    assert steps['due inside the gap'] == steps_before['due inside the gap']
+    # The report arrives: 57 of 197 reserved. As built the exit goes out; as it was, B got a stop.
+    assert exit_of_b in steps['after the report arrived']
+    assert exit_of_b not in steps_before['after the report arrived']
+    assert (B, 'STP', 'SELL', 140.0, 'Submitted') in steps_before['after the report arrived']
+    # The trader was asked for the exit once, and placed it - in both; as it was, only once the
+    # order the prediction named had ended.
+    assert _asked_for_the_exit(asked) == _asked_for_the_exit(asked_before) == ['place_expressive_order: SELL 140 -> ok']
+    assert exit_of_b in placed and exit_of_b in placed_before
+
+
+def test_let_out_to_a_real_trader_that_still_counts_the_orders_old_size_the_exit_leaves_when_the_order_goes(tmp_path):
+    scenario = _real_the_operators_order_is_reduced_outside_mmr
+    placed, asked, steps = _reviewed_run(tmp_path, scenario, 100, as_it_was=False)
+    placed_before, asked_before, steps_before = _reviewed_run(tmp_path, scenario, 100, as_it_was=True)
+
+    exit_of_a = (A, 'MKT', 'SELL', 40.0, 'Submitted')
+    # As built the real trader is asked while the operator's order works, and defers ...
+    assert _asked_for_the_exit(asked) == ['place_expressive_order: SELL 40 -> DEFERRED',
+                                          'place_expressive_order: SELL 40 -> ok']
+    assert _asked_for_the_exit(asked_before) == ['place_expressive_order: SELL 40 -> ok']
+    # ... and the same orders reach the broker, the exit at the first pass after the cancel.
+    assert placed == placed_before == [
+        (A, 'MKT', 'BUY', 40.0, 'Filled'), ('', 'LMT', 'SELL', 100.0, 'Cancelled'),
+        (C, 'MKT', 'BUY', 40.0, 'Filled'), (C, 'STP', 'SELL', 40.0, 'Submitted'), exit_of_a]
+    for run in (steps, steps_before):
+        assert exit_of_a not in run['before the cancel']
+        assert run['at the first pass after the cancel'][-1] == exit_of_a
