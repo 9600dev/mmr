@@ -24,21 +24,29 @@ show the rule as designed still holds and where the window ends. Every bar here
 is timezone-aware and the clock is the send instant itself; none of this
 depends on the naive-timestamp convention of the older executor fixtures.
 
-FOR WHOEVER FIXES BUG-20 - the fixtures come first. Once the send instant is
-judged, the six xfails below expire and 260 other tests of this package fail
-with them (measured 2026-12-11 with a send-instant check seeded into
-``_execute_open``: close_backoff 6, emergency_memory 31, emergency_sizing 49,
-env_switches 16, opening_admission 23, pending_proposal 54, submission_filing
-81), every one refused as "ASX regular session closed at 16:10; a market order
-sent at 20:39 Australia/Sydney". None of them is about the session. Like
-tests/test_auto_executor.py, whose convention they share (97 of its tests, by
-the register's count), they take ``make_work``'s naive bar - 10:39, read by the
-session rule as the venue's wall clock - and a clock showing the same digits in
-UTC, which is 20:39 in Sydney: four of those files set that clock themselves,
-the other three take it from the shared fixtures
-(``test_intent_support.build_executor``, ``test_execution_recovery.recovery``).
-A bar and a clock in ONE zone, as in this file, is what they need before the
-rule can land.
+THE FIXTURES CAME FIRST (D69, decision 45), and are done. Measured 2026-12-11
+with a send-instant check seeded into ``_execute_open``: the six xfails below
+expired and 260 other tests of this package failed with them (close_backoff 6,
+emergency_memory 31, emergency_sizing 49, env_switches 16, opening_admission
+23, pending_proposal 54, submission_filing 81), every one refused as "ASX
+regular session closed at 16:10; a market order sent at 20:39
+Australia/Sydney". None of them was about the session: like
+tests/test_auto_executor.py, they took ``make_work``'s naive bar - 10:39, read
+by the session rule as the venue's wall clock - and a clock showing the same
+digits in UTC, which is 20:39 in Sydney. Measured again on 2026-12-15, on the
+tree as it had grown (222 files that drive the executor, 13,014 tests): the
+seed refused an entry in 1,389 tests of 79 files and 1,344 of them failed.
+
+The fixtures now hand the executor an AWARE bar and a clock in that bar's own
+zone, both inside the regular session of the fixture instrument's listing venue
+(``review.test_review_strategy_contract``: ``make_work``, ``AWARE_TS``,
+``FIXTURE_NOW``, the LSE listing of ``LifecycleSDK``; the same in
+tests/test_auto_executor.py, tests/executor_model_broker.py and
+tests/stale_state_support.py). With the same seed on that tree, the entries
+refused are the six BUG_20 rows below and the two tests of
+tests/invariants/test_manifest.py that open a holding through that file's own
+fixture (human-owned: handed back, not moved). What is left for whoever fixes
+BUG-20 is the rule.
 """
 from types import SimpleNamespace
 

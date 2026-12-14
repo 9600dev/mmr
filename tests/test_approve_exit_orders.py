@@ -3719,7 +3719,7 @@ def test_a_buy_signal_on_the_bar_of_the_executors_close_is_held_by_the_bar_recor
     assert ctx.manager.cooldown_seconds == 0
     wire = record_the_wire(ctx.server)
     _open_and_fill(ctx)
-    bar = TS + pd.Timedelta(minutes=1)
+    bar = (TS + pd.Timedelta(minutes=1)).tz_localize('UTC')     # as the executor is handed it: an aware instant
     _close_on(ctx, monkeypatch, bar, retired=retired)
 
     ctx.manager._process_signal(ctx.work(bar_ts=bar))
