@@ -4,7 +4,8 @@ Between 2026-12-10 and 2026-12-15 the trade-execution code was verified
 ([`docs/VERIFICATION_2026-12.md`](VERIFICATION_2026-12.md) says what was assessed, how, and what is still not
 covered). The verification registered 455 numbered defects (BUG-01 to BUG-455). This is the record of the repairs
 that are merged: one entry per fix unit, describing the tree at commit `829fd8d9` (the integration branch
-`reconcile/trial`, called "the trunk" below). The operator's summary of the same changes is the section "Behaviours
+`reconcile/trial`, called "the trunk" below). Five units merged last have short entries of their own near the end,
+and the run of the suite on that tree had one failing test, repaired in the test by the next commit; see "Merged last". The operator's summary of the same changes is the section "Behaviours
 changed 2026-12-13 to 2026-12-15" of `CLAUDE.md`; where the two differ in detail, this record is the fuller one.
 
 It is not a record of every defect. Most of the 455 are not repaired: a defect that is only pinned (a strict expected
@@ -35,8 +36,8 @@ A unit whose repair was built and taken out again, because it refused or delayed
 did not cover what it changed, has a short entry headed "tests only": what remains on the trunk is the tests of
 today's behaviour and the strict expected failures.
 
-Three things are at the end of the document: [Not merged](#not-merged) (units and parts of units that are not on the
-trunk), [Open questions for the owner](#open-questions-for-the-owner) (every "Not built / handed back" line, one line
+Four things are at the end of the document: the five units merged last, [Not merged](#not-merged) (units and parts
+of units that are not on the trunk), [Open questions for the owner](#open-questions-for-the-owner) (every "Not built / handed back" line, one line
 each, grouped by area), and under the same heading the checks that are owed before the trunk is deployed.
 
 "Strict xfail" and "strict expected failure" are the same thing: a test marked `xfail(strict=True)`, which fails the
@@ -2413,6 +2414,54 @@ checkout older than this commit runs the old script and gets no check.
 
 **Tests:** `tests/test_private_values_guard.py`, `tests/conftest.py`.
 
+## Merged last: C16, C39, D09, D17 and D53
+
+These five units were merged in the last batch before this record was written. They are on the tree at `829fd8d9`,
+so what follows is true of it; the entries are short because they were read from the code and the commits, not
+written up in the form above. The run of the suite on that tree (2026-12-15, whole files in eight processes: 73,332
+passed, 24 skipped, 794 expected failures) had ONE failure, which failed alone as well:
+`tests/test_executor_emergency_sizing.py::test_a_contract_never_changes_what_a_call_does` lists every contracted
+function of three modules and had no case for `submission_outcome.claim_never_sent`, which D09 adds. The next commit
+on the trunk (`e6584f75`, that test file only) gives the table its case, and the file passes there (119 tests). The
+suite as a whole has not been run since.
+
+- **C16** - BUG-191, BUG-175. An order under a label that ENDS in the bare marker (`strat|mmr:`) went out naming no
+  request, so the service could not match it to its own reservation: the working order was counted once as an order
+  and once more as a reservation (held 1,500, SELL 500 working under such a label: the operator's SELL 1000 went out
+  for 500, and a later close was DEFERRED behind an unconfirmed send until an operator settled it). The bare marker
+  is now taken off and the request id appended as for any other label; only the reference changes. No MMR command
+  sends such a label; an RPC peer or a strategy given such a name can. And the refusal of an opening under the
+  in-memory order journal (U02) is preceded by one ERROR naming the request and the instrument (`DURABILITY
+  DEGRADED: opening order NOT sent for intent ...`).
+- **C39** - BUG-325, BUG-225, BUG-168, BUG-328: what the executor writes in the strategy log. An order the executor
+  finds at the broker after it got no clean answer (approve's reply lost, or its result unrecordable) is taken over
+  with the cooldown clock started for a CLOSE and one INFO line (`auto-executor: OPENING / CLOSING ... order(s) N
+  taken over from the broker's record (...); awaiting fills`); before, a BUY signal seconds after such a close
+  opened the position again (BUY 4, SELL 4, BUY 4). After a successful approve one WARNING names each working exit
+  the strategy's close cancelled. The ERROR for a CLOSE filed UNKNOWN whose stop was already cancelled says that the
+  holding may have NO stop and NO exit working and names the two `mmr strategies` commands. An opening stopped
+  between its proposal and its approval (authority withdrawn, kill switch set, live arm removed) is one WARNING and
+  one decision row. Not built, with the owner: the per-bar record of a taken-over close - with the cooldown at 0 or
+  over, a BUY on the bar of that close still opens again.
+- **D09** - BUG-85, the trader's half; decision 18 ("the snapshot states the proof in its own field").
+  `Trader.execution_snapshot(intent_id=...)` carries two more keys: `never_sent` (true exactly when the durable
+  journal answered, no claim row lists a reserved order, and the answering row is REJECTED or RETRYABLE) and
+  `intent_claim` (`{'status', 'reserved_orders'}`). The decision is the pure `submission_outcome.claim_never_sent`.
+  NOTHING READS THE KEYS YET: the executor's resolution of an intent left UNKNOWN after a clean refusal is not
+  built, and the three BUG-85 markers of `tests/test_intent_unknown_after_clean_refusal.py` stay.
+- **D17** - BUG-147, decision 73 ("replay journals each execution at its price"). An order that completed in several
+  executions while MMR was not listening (a stop that filled during a restart) was journaled by the history replay
+  as ONE row at price 0.0, `price_evaluable` False, when IB listed the receipts oldest first: a stop that sold 50 at
+  9.40 and 50 at 9.30 read SELL 100 at 0.0, `strategies pnl` could not price the round trip and the proposal's
+  outcome had no average. Inside a replay the journal now advances receipt by receipt (50 @ 9.40, then 50 @ 9.30);
+  the tracker's row, which the executor and reduction coordination read, is unchanged. Newly permitted, only with a
+  turnover cap switched on: a day on which such a fill left the turnover history unvalued refused every further
+  opening (`unevaluable:turnover-history`); the fill has a price now.
+- **D53** - BUG-43, the second edit; decision 56. The reason given for a rejected protective order (`IB REJECTED
+  protective ...: <reason>`, in the reply, the trader's ERROR line and the executor's record) is `<status>:
+  <message>` for the LAST log message that is not a notice by `ib_informational.is_live_order_notice`, and the status
+  alone when every message is a notice. It used to quote a notice as if it were the cause. The verdict is untouched.
+
 ## Not merged
 
 Two units were merged and reverted, and are not on the trunk:
@@ -2452,9 +2501,9 @@ repair is not):
 Not built by decision: BUG-51 (approve's refusals before the claim carry no `not_submitted`) was dropped by decision
 19. BUG-04 (an exit sent in full after its position shrank) is accepted behaviour by decision 3 (D33).
 
-Units that were planned and not yet built have no entry in this record. Two of them are named above because merged
-units depend on them: D06 (the executor's half of BUG-62; nothing reads `operatorReleased`) and the strict loader of
-decision 58.
+Units that were planned and are not yet built or not yet merged have no entry in this record. Three of them are named above because merged
+units depend on them: D06 (the executor's half of BUG-62; nothing reads `operatorReleased`), the executor's half of
+decision 18 (nothing reads `never_sent`), and the strict loader of decision 58.
 
 ## Open questions for the owner
 
@@ -2500,7 +2549,7 @@ asked about. The entry has the measured case.
 - An exit handed to a half-open socket is not uniformly UNKNOWN: a plain close, a limit close and a protective stop are written to it and answered success. Unchanged; to be read beside the four-probe window. [D08]
 - Own-quote sizing of an option, future or pair proposal (decision 41): store such an exit unsized and say so, size on the own quote without the spread penalty and minimum zeroing a non-stock proposal, or leave it? [D109]
 - A strategy's own SELL while it is not RUNNING (decision 36) is still skipped: executed, it gets the executor's close, whose failure modes the answer does not accept. [D25]
-- An opening or add judged while another working BUY's fill report is not a number leaves the executor's intent UNKNOWN in the running process; resolving it from the trader's journal (decision 18) is not built. The strict xfail in `tests/test_executor_raised_refusal_filing.py` and the comment in the arm still read "decision needed". [the narrowing of the exception arm]
+- An opening or add judged while another working BUY's fill report is not a number leaves the executor's intent UNKNOWN in the running process; resolving it from the trader's journal (decision 18) is built on the trader's side only (D09: the snapshot states `never_sent`) and the executor does not read it. The strict xfail in `tests/test_executor_raised_refusal_filing.py` and the comment in the arm still read "decision needed". [the narrowing of the exception arm]
 
 ### Journals, reservations and reconnects
 
