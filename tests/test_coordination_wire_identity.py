@@ -25,8 +25,12 @@ Three defects are pinned as strict xfails:
   is invisible to coordination, and several of them collapse into one row;
 * BUG-11 -- a cancel aimed at another client's order is written on our
   connection and lands on our own order of that number;
-* BUG-34 -- other clients' orders are a connect-time snapshot: one that has
-  ended keeps reserving shares, one placed later is never seen.
+* BUG-34 -- other clients' orders are only as fresh as the last all-clients
+  read: one placed since is never seen (the half that stays pinned: owner
+  decision 12 adds no read before every exit). The other half -- one that
+  has ended kept reserving shares for the life of the connection -- is a
+  plain test since D37: it stops counting once a later all-clients read no
+  longer lists it.
 
 What holds today is stated beside each (and over generated books at the
 bottom): no cancel is written for an order of another owner or for an order
@@ -259,8 +263,10 @@ class _Desk:
             journal.journal.close()
 
     async def connect_time_read(self):
-        """The open-order read ``Trader.setup_subscriptions`` makes at every connect."""
-        return await asyncio.wait_for(self.ib.reqAllOpenOrdersAsync(), 5)
+        """The open-order read ``Trader.setup_subscriptions`` makes at every
+        connect: through the Trader's one all-clients read, which records what
+        the answer lists (``Trader.reread_all_open_orders``, D37)."""
+        return await self.trader.reread_all_open_orders(5)
 
     async def protect(self, contract, quantity, owner='', kind='STP'):
         """A working exit of ``owner`` that this session places itself, through
@@ -707,10 +713,6 @@ async def test_control_an_order_in_the_connect_time_snapshot_defers_a_strategy_e
     assert not result.is_success() and 'DEFERRED' in result.error, result.error
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG-34: another client's order that has ended at the broker stays in the working set for "
-    'the life of the connection (even a later all-clients read that no longer lists it does not '
-    'retire it), so a strategy exit is DEFERRED behind an order that does not exist'))
 @pytest.mark.asyncio
 async def test_an_exit_is_not_deferred_behind_another_clients_order_that_has_ended(desk):
     """probe_b2 steps 2-4."""
@@ -732,8 +734,10 @@ async def test_an_exit_is_not_deferred_behind_another_clients_order_that_has_end
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "BUG-34: an order another client places after the connect-time read is never seen (nothing "
-    're-reads the all-clients book before an exit is sent), so a full-size exit is placed beside it'))
+    "BUG-34, the accepted limit (owner decision 12, D37 state S5): an order another client places "
+    'after the last all-clients read is not seen until the next one is made - by a connect or a '
+    'reconcile. "The plan does not add a read before every exit, which is what seeing an order '
+    'placed elsewhere since the last connect would need", so a full-size exit is placed beside it'))
 @pytest.mark.asyncio
 async def test_an_exit_is_not_placed_in_full_beside_an_order_another_client_placed_since_connect(desk):
     """probe_b2 step 5. The gateway answers any open-order request made while

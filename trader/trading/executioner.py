@@ -636,10 +636,24 @@ class TradeExecutioner():
         leaves the new reduction pending/unknown; it never submits a second
         independently executable close. Confirmed fills force a fresh clamp.
         """
+        # An order this client did not place - a manual TWS or mobile order,
+        # another API client's - counts only while IB's latest all-clients
+        # open-order answer lists it (owner decision 12; Trader.ended_elsewhere).
+        # IB sends this client no status for such an order, so the session's
+        # record of one that has ended stays "working" for the life of the
+        # connection (BUG-34). An order this client placed is never judged by
+        # that answer, and an answer that is not the bool True is "not ended":
+        # a trader that cannot say (a stand-in, an older one) counts every
+        # order, as before.
+        ended_elsewhere = getattr(self.trader, 'ended_elsewhere', None)
+
+        def counted(trade) -> bool:
+            return not (callable(ended_elsewhere) and ended_elsewhere(trade) is True)
+
         try:
             unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
             working = [t for t in self.trader.working_trades(contract)
-                       if t.order.action == order.action and t.order.orderId != order.orderId]
+                       if t.order.action == order.action and t.order.orderId != order.orderId and counted(t)]
         except WorkingOrdersUnreadableError as ex:
             # Nothing has been sent, so this is a clean deferral, not an
             # UNKNOWN: the broker's working set is what decides whether this
@@ -746,7 +760,7 @@ class TradeExecutioner():
         if held is None or not math.isfinite(held):
             raise RuntimeError('UNKNOWN: broker inventory unreadable after cancellation')
         remaining = unobserved + capacity([t for t in self.trader.working_trades(contract)
-                                          if t.order.action == order.action])
+                                          if t.order.action == order.action and counted(t)])
         available = max(0.0, abs(held) - remaining)
         correct_direction = (order.action == 'SELL' and held > 0) or (order.action == 'BUY' and held < 0)
         if not correct_direction or available <= 0:

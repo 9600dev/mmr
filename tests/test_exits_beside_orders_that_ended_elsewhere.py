@@ -1,0 +1,310 @@
+"""Exits beside an order this client did not place: the tree before D37 and the tree with it.
+
+D37 (owner decision 12, BUG-34) changes ONE thing for an exit: an order this
+client did not place - another API client's, a manual TWS order - stops
+counting in reduction coordination once a complete all-clients open-order
+answer of the current connection has listed it and the latest one does not
+("so an order that has ended stops holding shares"). It can only release.
+
+This file sends the same exits through the real stack over a real ib_async
+session (the desk of ``tests/test_coordination_wire_identity.py``: the real
+``Trader`` placement paths, the chokepoint, the coordinator, the reservation
+journal; the broker a script that answers as IB does) and states, for each,
+what reached the broker on the tree BEFORE the unit (``BEFORE``, measured on
+a worktree of the unit's base, where this file runs unchanged with
+``MMR_D37_TREE=before``) and on the tree with it (``NOW``).
+
+Every difference is an exit that used to be DEFERRED, or cut down, behind an
+order that no longer exists at the broker and is now sent, in full or around
+what is left. Nothing else differs: not a cancel, not an order of another
+size, not an exit that was sent before and is not now. The controls are the
+states the unit must NOT touch - the other client's order is still listed;
+it was never listed by an answer this Trader recorded; the absent order is
+one THIS client placed; the later read failed; the view is from before a
+reconnect - and are the same on both trees.
+"""
+import asyncio
+import os
+from decimal import Decimal
+
+import pytest
+
+from test_coordination_wire_identity import AAA, OTHER_CLIENT, OWN, TWS, desk  # noqa: F401 - the fixture
+from trader.messaging.trader_service_api import TraderServiceApi
+
+TREE = os.environ.get('MMR_D37_TREE', 'now')
+THEIRS = 41
+
+
+async def _all_clients_read(d, timeout=5):
+    """The all-clients open-order read as the tree under test makes it at a
+    connect and in a reconcile: through ``Trader.reread_all_open_orders``
+    where there is one (D37), straight from ib_async before it."""
+    reread = getattr(d.trader, 'reread_all_open_orders', None)
+    if reread is not None:
+        return await reread(timeout)
+    return await asyncio.wait_for(d.ib.reqAllOpenOrdersAsync(), timeout)
+
+
+def _outcome(d, result, before):
+    """(how the reply reads, the orders written, the cancels written)."""
+    if result.is_success():
+        reply = 'placed'
+    else:
+        error = str(result.error)
+        reply = next((word for word in ('DEFERRED', 'UNKNOWN', 'PARTIAL') if word in error), 'refused')
+    written = [(request.order.action, Decimal(request.order.totalQuantity), request.order.orderType)
+               for request in d.gateway.placed[before:]]
+    return reply, written, list(d.gateway.cancels)
+
+
+async def _ended(d, quantity=100, owner='orb_theirs', **order):
+    """Client 9's SELL ``quantity`` #41 is listed by the connect-time read,
+    ends at the broker (we are told nothing), and a later all-clients read -
+    a reconcile's - no longer lists it."""
+    order.setdefault('order_id', THEIRS)
+    theirs = d.gateway.other_order(AAA, 'SELL', quantity, owner=owner, **order)
+    await _all_clients_read(d)
+    d.gateway.ends_elsewhere(theirs)
+    await _all_clients_read(d)
+    return theirs
+
+
+# --------------------------------------------------------------------------- the exits
+
+async def a_plain_close(d):
+    await _ended(d)
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 100, 'global'), before)
+
+
+async def a_partial_close(d):
+    await _ended(d)
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 40, 'global'), before)
+
+
+async def a_close_beside_our_own_working_stop(d):
+    """Our stop for 60 (the operator's) and client 9's ended SELL 40: the
+    close displaces our stop and used to be cut to the 60 the other order
+    left; now it goes out for the position."""
+    stop = await d.protect(AAA, 60, owner='')
+    await _ended(d, quantity=40)
+    before = len(d.gateway.placed)
+    reply, written, cancels = _outcome(d, await d.exit(AAA, 100, 'global'), before)
+    return reply, written, ['our stop' if number == stop.order.orderId else number for number in cancels]
+
+
+async def the_reduction_half_of_a_position_crossing_order(d):
+    """SELL 150 against 100 held, on the direct path: the reduction is the
+    100, the remainder an opening the harness' policy decides."""
+    await _ended(d)
+    before = len(d.gateway.placed)
+    result = await TraderServiceApi(d.trader).place_order_simple(
+        AAA, 'SELL', None, 150, None, market_order=True, client_intent_id='crossing')
+    await asyncio.sleep(0)
+    return _outcome(d, result, before)
+
+
+async def a_strategys_close(d):
+    await _ended(d, owner='')
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 100, 'orb_aaa'), before)
+
+
+async def a_protective_stop(d):
+    await _ended(d)
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 100, '', kind='STP'), before)
+
+
+async def a_close_beside_a_manual_order_that_ended(d):
+    """A manual TWS order has no API order id; its identity is its permId.
+    The operator's close: such an order falls in the operator's class."""
+    await _ended(d, quantity=100, owner='', client_id=TWS, order_id=0, order_type='STP')
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 100, 'orb_aaa'), before)
+
+
+# --------------------------------------------------------------------------- the controls
+
+async def control_the_other_order_is_still_listed(d):
+    theirs = d.gateway.other_order(AAA, 'SELL', 100, order_id=THEIRS, owner='orb_theirs')
+    await _all_clients_read(d)
+    await _all_clients_read(d)
+    assert theirs in [entry[1] for entry in d.gateway.elsewhere]
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 100, 'global'), before)
+
+
+async def control_an_order_no_recorded_answer_ever_listed(d):
+    """Client 9 places its order after the connect-time read; ANOTHER
+    all-clients read delivers it to ib_async (not the Trader's). It is in no
+    answer the Trader recorded, and absence from the latest one retires
+    nothing."""
+    await _all_clients_read(d)
+    d.gateway.other_order(AAA, 'SELL', 100, order_id=THEIRS, owner='orb_theirs')
+    await asyncio.wait_for(d.ib.reqAllOpenOrdersAsync(), 5)
+    assert d.believed_working(AAA) == [(OTHER_CLIENT, THEIRS)]
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 100, 'global'), before)
+
+
+async def control_an_order_this_client_placed_is_never_retired_by_absence(d):
+    """Our stop from an earlier session (another strategy's), listed at
+    connect and - whatever the reason - absent from a later answer. IB
+    reports the status of our own orders to us; absence proves nothing."""
+    ours = d.gateway.other_order(AAA, 'SELL', 100, client_id=OWN, order_id=12, owner='orb_other', order_type='STP')
+    await _all_clients_read(d)
+    d.gateway.ends_elsewhere(ours)              # the answer stops listing it; no status says it ended
+    await _all_clients_read(d)
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 100, 'orb_aaa'), before)
+
+
+async def control_a_later_read_that_fails_changes_nothing(d):
+    theirs = d.gateway.other_order(AAA, 'SELL', 100, order_id=THEIRS, owner='orb_theirs')
+    await _all_clients_read(d)
+    d.gateway.ends_elsewhere(theirs)
+    answer = d.gateway._answer_open_orders
+    d.gateway._answer_open_orders = lambda every_client: None        # IB does not answer
+    with pytest.raises(asyncio.TimeoutError):
+        await _all_clients_read(d, timeout=0.2)
+    d.gateway._answer_open_orders = answer
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 100, 'global'), before)
+
+
+async def control_an_answer_on_a_socket_that_is_not_connected_changes_nothing(d):
+    theirs = d.gateway.other_order(AAA, 'SELL', 100, order_id=THEIRS, owner='orb_theirs')
+    await _all_clients_read(d)
+    d.gateway.ends_elsewhere(theirs)
+    connected = d.ib.isConnected
+    d.ib.isConnected = lambda: False            # the answer arrives as the link goes
+    try:
+        await _all_clients_read(d)
+    finally:
+        d.ib.isConnected = connected
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 100, 'global'), before)
+
+
+async def control_a_view_from_before_a_reconnect_is_not_used(d):
+    """Both answers were taken on the IB object of the old connection. The
+    Trader now holds a new one, whose own connect-time read has not run:
+    nothing is known about other clients' orders on it."""
+    await _ended(d)
+    working = d.ib.openTrades
+
+    class NewSession:
+        """What the coordinator reads of the session after a reconnect that
+        has not completed its setup: the same orders, another IB object."""
+        def __getattr__(self, name):
+            return getattr(d.ib, name)
+
+    d.trader.client.ib = NewSession()
+    assert d.trader.client.ib.openTrades == working
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 100, 'global'), before)
+
+
+SELL = 'SELL'
+DEFERRED_NOTHING = ('DEFERRED', [], [])
+
+#: scenario -> what reached the broker BEFORE the unit, and NOW.
+EXITS = {
+    a_plain_close: (DEFERRED_NOTHING, ('placed', [(SELL, 100, 'MKT')], [])),
+    a_partial_close: (DEFERRED_NOTHING, ('placed', [(SELL, 40, 'MKT')], [])),
+    a_close_beside_our_own_working_stop: (('placed', [(SELL, 60, 'MKT')], ['our stop']),
+                                          ('placed', [(SELL, 100, 'MKT')], ['our stop'])),
+    the_reduction_half_of_a_position_crossing_order: (DEFERRED_NOTHING, ('placed', [(SELL, 100, 'MKT')], [])),
+    a_strategys_close: (DEFERRED_NOTHING, ('placed', [(SELL, 100, 'MKT')], [])),
+    a_protective_stop: (DEFERRED_NOTHING, ('placed', [(SELL, 100, 'STP')], [])),
+    a_close_beside_a_manual_order_that_ended: (('placed', [(SELL, 100, 'MKT')], []),
+                                               ('placed', [(SELL, 100, 'MKT')], [])),
+}
+CONTROLS = {
+    control_the_other_order_is_still_listed: DEFERRED_NOTHING,
+    control_an_order_no_recorded_answer_ever_listed: DEFERRED_NOTHING,
+    control_an_order_this_client_placed_is_never_retired_by_absence: DEFERRED_NOTHING,
+    control_a_later_read_that_fails_changes_nothing: DEFERRED_NOTHING,
+    control_an_answer_on_a_socket_that_is_not_connected_changes_nothing: DEFERRED_NOTHING,
+    control_a_view_from_before_a_reconnect_is_not_used: DEFERRED_NOTHING,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario', list(EXITS), ids=lambda scenario: scenario.__name__)
+async def test_an_exit_beside_an_order_that_ended_elsewhere(desk, scenario):  # noqa: F811
+    before, now = EXITS[scenario]
+    assert await scenario(desk()) == (before if TREE == 'before' else now)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario', list(CONTROLS), ids=lambda scenario: scenario.__name__)
+async def test_what_the_unit_does_not_touch_is_the_same_on_both_trees(desk, scenario):  # noqa: F811
+    assert await scenario(desk()) == CONTROLS[scenario]
+
+
+def test_every_difference_is_an_exit_that_was_held_back_and_is_now_sent():
+    """The table itself: where the trees differ, the tree before sent
+    NOTHING, or less, and wrote the same cancels; the tree with the unit
+    sends the exit as requested. No exit that was sent before is missing,
+    smaller, or of another kind now."""
+    differ = {scenario.__name__: (before, now) for scenario, (before, now) in EXITS.items() if before != now}
+    assert len(differ) == 6 and len(EXITS) == 7
+    for before, now in differ.values():
+        assert now[2] == before[2], 'a cancel differs'
+        assert len(now[1]) == 1
+        (side, quantity, kind), = now[1]
+        for was_side, was_quantity, was_kind in before[1]:
+            assert (was_side, was_kind) == (side, kind) and was_quantity < quantity
+
+
+# --------------------------------------------------------------------------- a trader that cannot say
+
+@pytest.mark.parametrize('answer', ['a mock', 1, 'yes', None, False], ids=repr)
+def test_only_the_bool_true_says_an_order_ended_elsewhere(answer):
+    """A stand-in trader (a ``MagicMock`` answers every call with a truthy
+    mock) or an older one does not say "ended": every order counts, as it
+    did before the question was asked. Another strategy's stop for the whole
+    position defers the operator's close, whatever such a trader answers."""
+    import reactivex as rx
+    from unittest.mock import AsyncMock, MagicMock
+    from ib_async import Contract, Order, OrderStatus, Trade
+    from trader.objects import ContractOrderPair, ExecutorCondition
+    from trader.trading.executioner import TradeExecutioner
+
+    contract = Contract(secType='STK', conId=4391, symbol='AMD', exchange='SMART', currency='USD')
+    stop = Trade(contract, Order(orderId=12, clientId=9, action='SELL', totalQuantity=100.0, orderType='STP',
+                                 auxPrice=1.0, account='DU1', orderRef='orb_other'),
+                 OrderStatus(orderId=12, status='Submitted', remaining=100.0))
+    trader = MagicMock()
+    trader.ib_account = 'DU1'
+    trader.trading_runtime_ib_client_id = 7
+    trader.order_reduces_exposure = MagicMock(return_value=True)
+    trader.enforce_approver_tier = AsyncMock(return_value=None)
+    trader.unobserved_reduction_quantity = AsyncMock(return_value=0.0)
+    trader._signed_position = MagicMock(return_value=100.0)
+    trader.working_trades = lambda _contract: [stop]
+    if answer != 'a mock':
+        trader.ended_elsewhere = MagicMock(return_value=answer)
+    placed, errors = [], []
+
+    async def place(_contract, order):
+        placed.append(order)
+        return rx.from_iterable([MagicMock()])
+
+    trader.client.subscribe_place_order = AsyncMock(side_effect=place)
+    executioner = TradeExecutioner()
+    executioner.connect(trader)
+    order = Order(action='SELL', totalQuantity=100.0, orderType='MKT', account='DU1', orderRef='global')
+
+    async def run():
+        observable = await executioner.place_order(ContractOrderPair(contract=contract, order=order),
+                                                   condition=ExecutorCondition.NO_CHECKS)
+        observable.subscribe(on_next=lambda _: None, on_error=errors.append)
+
+    asyncio.run(run())
+    assert placed == [] and len(errors) == 1 and 'DEFERRED' in str(errors[0]), (placed, errors)
+    trader.client.ib.cancelOrder.assert_not_called()

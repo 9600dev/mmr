@@ -40,6 +40,7 @@ from trader.trading import gateway_marker, gateway_recovery, ib_farms
 from trader.trading import reservation_release
 from trader.trading import quote_usability
 from trader.trading.ib_farms import FarmStatus
+from trader.trading.order_identity import order_identity, placed_by
 from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
@@ -1170,8 +1171,10 @@ class Trader():
         # make sure we're getting either live, or delayed data
         self.client.ib.reqMarketDataType(self.market_data)
 
-        orders = await single_flight(
-            self.client.ib, 'openOrders', self.client.ib.reqAllOpenOrdersAsync, 30.0)
+        # Through the Trader's one all-clients read, so that what this answer
+        # lists is what "an order another client placed is still working"
+        # means on this connection (owner decision 12; ended_elsewhere).
+        orders = await self.reread_all_open_orders(30.0)
         for o in orders:
             self.book.on_next(o)
 
@@ -2539,16 +2542,113 @@ class Trader():
                     or getattr(order, 'account', '') != self.ib_account
                     or trade.orderStatus.status in self._TERMINAL_STATUSES):
                 continue
-            if order.orderId:
-                key: tuple = (getattr(order, 'clientId', 0), order.orderId)
-            else:
-                perm_id = getattr(order, 'permId', 0)
-                # Only a whole number other than zero names an order. Anything
-                # else (unset, a stand-in) leaves the record a row of its own.
-                names_an_order = isinstance(perm_id, int) and not isinstance(perm_id, bool) and perm_id != 0
-                key = ('permId', perm_id) if names_an_order else ('trade', id(trade))
+            # Who the order is: the one pure rule (order_identity). What it
+            # does not name keeps the key it always had - an order id that is
+            # not a positive whole number is still that client's order of
+            # that "number", and a record with neither id is a row of its own.
+            key: Optional[tuple] = order_identity(
+                getattr(order, 'clientId', 0), order.orderId, getattr(order, 'permId', 0))
+            if key is None:
+                key = (getattr(order, 'clientId', 0), order.orderId) if order.orderId else ('trade', id(trade))
             rows[key] = trade
         return list(rows.values())
+
+    async def reread_all_open_orders(self, timeout: float) -> list:
+        """One all-clients open-order read (``reqAllOpenOrders``), bounded,
+        and the Trader's ONE way of making it: what a complete answer lists
+        is recorded as this connection's view of the orders this client did
+        not place (``ended_elsewhere``).
+
+        IB sends this client no status for an order it did not place - a
+        manual TWS or mobile order, another API client's. ib_async files
+        every order of any all-clients answer in its trade list and never
+        retires one: an order that has ended at the broker stays "working"
+        there for the life of the connection (BUG-34). The only evidence
+        that it ended is a later all-clients answer that no longer lists it.
+
+        ``timeout`` bounds the request (``single_flight`` withdraws one it
+        gives up on) AND the wait for its turn: ``single_flight`` runs one
+        fixed-key request at a time and bounds only the request.
+
+        Returns the trades of the answer, and raises what the request raises
+        (a timeout included): the caller decides what a failed read means. A
+        read that fails records nothing - the view stays the one there was.
+        This does NOT feed the book (the connect-time read does that itself:
+        feeding again would prepend every order to the book's history).
+        """
+        ib = self.client.ib
+        trades = await asyncio.wait_for(
+            single_flight(ib, 'openOrders', ib.reqAllOpenOrdersAsync, timeout), timeout)
+        self._record_all_clients_answer(ib, trades)
+        return trades
+
+    def _record_all_clients_answer(self, ib, trades) -> None:
+        """Keep what a COMPLETE all-clients open-order answer of ``ib``
+        listed: ``(ib, SEEN, LATEST)`` - every identity any complete answer
+        of this IB object has listed, and what this one listed.
+
+        Complete means: the answer arrived and the socket it arrived on is
+        connected. Anything else - a socket that is not connected (the bool
+        True is the only "connected"), no session at all (a stand-in client),
+        an answer that is not a list of orders - records nothing. An answer taken on another IB object
+        starts the sets again: SEEN never crosses a reconnect. Never raises:
+        the record is evidence for a later exit, and the read that produced
+        it must not fail for it.
+        """
+        try:
+            if ib is None or ib.isConnected() is not True or not isinstance(trades, (list, tuple)):
+                return
+            latest = set()
+            for trade in trades:
+                order = trade.order
+                identity = order_identity(getattr(order, 'clientId', None), getattr(order, 'orderId', None),
+                                          getattr(order, 'permId', None))
+                if identity is not None:
+                    latest.add(identity)
+            previous = getattr(self, '_all_clients_view', None)
+            seen = previous[1] if previous is not None and previous[0] is ib else frozenset()
+            self._all_clients_view = (ib, seen | latest, frozenset(latest))
+        except Exception as ex:
+            logging.warning('the all-clients open-order answer could not be recorded (%s: %s); the view of '
+                            "other clients' orders stays the one there was", type(ex).__name__, ex)
+
+    def ended_elsewhere(self, trade) -> bool:
+        """True when ``trade`` is an order this client did NOT place that
+        has ended at the broker, as far as this connection can know: a
+        complete all-clients open-order answer of the CURRENT IB object
+        listed it once, and the latest one does not (owner decision 12:
+        "after a fresh re-read of every client's open orders ... so an
+        order that has ended stops holding shares").
+
+        False - the order counts, as it always did - for:
+
+          * an order this client placed (its client id and an API order
+            id): never judged by absence from an answer. IB reports its
+            status to this client itself;
+          * an order no all-clients answer of this connection ever listed.
+            ib_async files every order of ANY all-clients answer, so an
+            order can be in its list that no answer this Trader recorded
+            holds; "not in the latest answer" alone would retire it;
+          * a view taken on another IB object (before a reconnect), or none;
+          * an order without an identity, a client id of this trader that
+            cannot be read, and anything that cannot be read at all.
+
+        It can only release: an order stops counting. What it releases on
+        is one IB answer.
+        """
+        try:
+            view = getattr(self, '_all_clients_view', None)
+            if view is None or view[0] is not self.client.ib:
+                return False
+            order = trade.order
+            client_id, order_id = getattr(order, 'clientId', None), getattr(order, 'orderId', None)
+            own = getattr(self, 'trading_runtime_ib_client_id', None)
+            if isinstance(own, bool) or not isinstance(own, int) or placed_by(client_id, order_id, own):
+                return False
+            identity = order_identity(client_id, order_id, getattr(order, 'permId', None))
+            return identity is not None and identity in view[1] and identity not in view[2]
+        except Exception:
+            return False
 
     def _live_submitted_trades(self) -> list:
         """Locally submitted trades that can still be believed.
@@ -7655,7 +7755,14 @@ class Trader():
         # Open orders — reqAllOpenOrders returns Trade objects (order+contract+status).
         open_orders = []
         try:
-            for t in (await self.client.get_open_orders()) or []:
+            ib = getattr(self.client, 'ib', None)       # the session the request is made on
+            answer = (await self.client.get_open_orders()) or []
+            # An all-clients answer: what it lists is this connection's view
+            # of the orders this client did not place (ended_elsewhere), as
+            # the connect-time read's is. Without this an order first seen
+            # here would be in ib_async's list and in no recorded answer.
+            self._record_all_clients_answer(ib, answer)
+            for t in answer:
                 order = getattr(t, 'order', t)
                 contract = getattr(t, 'contract', None)
                 st = getattr(t, 'orderStatus', None)
