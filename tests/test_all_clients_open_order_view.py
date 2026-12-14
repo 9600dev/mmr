@@ -11,6 +11,11 @@ What reaches the broker because of it is
 the view (the connect-time read of ``setup_subscriptions``, ``reconcile``'s
 read, any later re-read), that a re-read does not feed the book, and the rule
 over generated answers against a model written out in the test.
+
+An answer is COMPLETE only when it is certainly that read's: on a connection
+on which any request has been given up before its answer came (ib_async's own
+counters), an "all-clients answer" may be the late answer to an own-orders
+read - the two share one request key - and records nothing.
 """
 import asyncio
 from types import SimpleNamespace
@@ -18,20 +23,26 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import given, settings, strategies as st
 
-from test_coordination_wire_identity import (AAA, BBB, OTHER_CLIENT, OWN, TWS, _runtime, _shutdown,  # noqa: F401
-                                             desk)
+from test_coordination_wire_identity import (AAA, BBB, OTHER_CLIENT, OWN, REQ_ALL_OPEN_ORDERS, TWS,  # noqa: F401
+                                             _runtime, _shutdown, desk)
+from trader.listeners.ibreactive import single_flight
 from trader.trading.order_identity import order_identity, placed_by
 from trader.trading.trading_runtime import Trader
 
 
 class _Session:
-    """As much of an ``ib_async.IB`` as the record reads."""
+    """As much of an ``ib_async.IB`` as the record reads: whether the socket
+    is connected, and ib_async's counters of the requests given up on it."""
 
-    def __init__(self, connected=True):
-        self.connected = connected
+    def __init__(self, connected=True, abandoned=0, withdrawn=0):
+        self.connected, self.abandoned, self.withdrawn = connected, abandoned, withdrawn
 
     def isConnected(self):
         return self.connected
+
+    def runtimeState(self):
+        return SimpleNamespace(counters=SimpleNamespace(requestsAbandoned=self.abandoned,
+                                                        requestsWithdrawn=self.withdrawn))
 
 
 def _record(client_id, order_id, perm_id):
@@ -48,10 +59,11 @@ def _bare_trader(session):
 # what a record of an order carries: (client id, order id, permId)
 _RECORDS = st.tuples(st.sampled_from([OWN, OTHER_CLIENT, TWS, None]), st.sampled_from([0, 12, 41, 42, -3, None]),
                      st.sampled_from([0, 9001, 9002]))
-# one step: ('answer', which session, connected?, the records it lists) or ('reconnect',)
-_STEPS = st.lists(st.one_of(
-    st.tuples(st.just('answer'), st.booleans(), st.lists(_RECORDS, max_size=4)),
-    st.tuples(st.just('reconnect'))), max_size=8)
+# one step: ('answer', connected?, the records it lists), ('reconnect',), or a request given up on
+# the current session: ('abandoned',) by its caller, ('withdrawn',) by single_flight
+_ANSWER = st.tuples(st.just('answer'), st.booleans(), st.lists(_RECORDS, max_size=4))
+_STEPS = st.lists(st.one_of(_ANSWER, _ANSWER, _ANSWER, st.tuples(st.just('reconnect')),
+                            st.tuples(st.sampled_from(['abandoned', 'withdrawn']))), max_size=8)
 
 
 @settings(max_examples=300, deadline=None)
@@ -59,18 +71,25 @@ _STEPS = st.lists(st.one_of(
 def test_an_order_counts_unless_a_complete_answer_of_this_connection_listed_it_and_the_latest_does_not(steps, asked):
     session = _Session()
     trader = _bare_trader(session)
-    seen, latest = set(), None                  # the model: of the CURRENT session only
+    seen, latest, given_up = set(), None, False     # the model: of the CURRENT session only
     for step in steps:
         if step[0] == 'reconnect':
             session = _Session()
             trader.client.ib = session
-            seen, latest = set(), None
+            seen, latest, given_up = set(), None, False
+            continue
+        if step[0] in ('abandoned', 'withdrawn'):
+            setattr(session, step[0], getattr(session, step[0]) + 1)
+            given_up = True
             continue
         _kind, complete, listed = step
         session.connected = complete
         trader._record_all_clients_answer(session, [_record(*record) for record in listed])
         session.connected = True
-        if complete:                            # an answer on a socket that is not connected records nothing
+        # An answer on a socket that is not connected records nothing, and
+        # neither does one on a session on which a request was given up: it
+        # may be the late answer to that request.
+        if complete and not given_up:
             latest = {order_identity(*record) for record in listed} - {None}
             seen |= latest
     identity = order_identity(*asked)
@@ -178,3 +197,127 @@ async def test_reconciles_read_feeds_the_view(desk):  # noqa: F811
     assert [(request.order.action, request.order.totalQuantity) for request in d.gateway.placed[before:]] == [
         ('SELL', '100')]
     assert d.gateway.cancels == []
+
+
+# --------------------------------------------------------------------------- an answer that may be another request's
+#
+# ``reqOpenOrders`` (this client's orders) and ``reqAllOpenOrders`` share one
+# request key, and IB's answer names no request. ``single_flight`` withdraws a
+# request it gives up on, so the answer to it, when it is only late, completes
+# the NEXT request on the key. An "all-clients answer" on a connection on
+# which a request was given up may therefore list this client's orders only.
+
+@pytest.mark.parametrize('counters', [
+    dict(abandoned=1), dict(withdrawn=1), dict(abandoned=2, withdrawn=3), dict(abandoned=-1),
+    dict(abandoned=False, withdrawn=False), dict(abandoned=None), dict(withdrawn='0'), dict(abandoned=0.0),
+], ids=repr)
+def test_on_a_session_on_which_a_request_was_given_up_or_that_cannot_say_nothing_is_recorded(counters):
+    session = _Session()
+    trader = _bare_trader(session)
+    theirs = _record(OTHER_CLIENT, 41, 9001)
+    trader._record_all_clients_answer(session, [theirs])
+    before = trader._all_clients_view
+    for name, value in counters.items():
+        setattr(session, name, value)
+
+    trader._record_all_clients_answer(session, [])
+
+    assert trader._all_clients_view is before
+    assert trader.ended_elsewhere(theirs) is False          # the view stays the one there was
+
+
+def test_a_session_without_ib_asyncs_counters_records_nothing():
+    class Bare:
+        def isConnected(self):
+            return True
+
+    session = Bare()
+    trader = _bare_trader(session)
+    trader._record_all_clients_answer(session, [_record(OTHER_CLIENT, 41, 9001)])
+    assert getattr(trader, '_all_clients_view', None) is None
+
+
+def test_what_was_recorded_before_a_request_was_given_up_stays(caplog):
+    """An order a clean answer no longer listed HAD ended; one it listed
+    counts. Neither changes when recording stops, and the trader says once,
+    per connection, that it has stopped."""
+    session = _Session()
+    trader = _bare_trader(session)
+    ended, working = _record(OTHER_CLIENT, 41, 9001), _record(OTHER_CLIENT, 42, 9002)
+    trader._record_all_clients_answer(session, [ended, working])
+    trader._record_all_clients_answer(session, [working])
+    session.withdrawn = 1
+    with caplog.at_level('WARNING'):
+        trader._record_all_clients_answer(session, [])
+        trader._record_all_clients_answer(session, [])
+    assert trader.ended_elsewhere(ended) is True and trader.ended_elsewhere(working) is False
+    said = [record.getMessage() for record in caplog.records if 'no longer recorded' in record.getMessage()]
+    assert len(said) == 1 and '1 request(s) were given up' in said[0] and '0 abandoned, 1 withdrawn' in said[0]
+
+
+@pytest.mark.asyncio
+async def test_the_real_sessions_counters_are_the_ones_the_rule_reads(desk):  # noqa: F811
+    """Against ib_async itself: a request ``single_flight`` gives up on is
+    counted WITHDRAWN, one whose caller simply stops waiting ABANDONED, and
+    a session on which every request was answered counts neither."""
+    d = desk()
+    await d.connect_time_read()
+    await d.trader.reconcile_with_broker()
+    counters = d.ib.runtimeState().counters
+    assert (counters.requestsAbandoned, counters.requestsWithdrawn) == (0, 0)
+    assert d.trader._no_request_given_up(d.ib) is True
+
+    answer = d.gateway._answer_open_orders
+    d.gateway._answer_open_orders = lambda every_client: None        # IB does not answer
+    with pytest.raises(asyncio.TimeoutError):
+        await single_flight(d.ib, 'openOrders', d.ib.reqOpenOrdersAsync, 0.2)
+    counters = d.ib.runtimeState().counters
+    assert (counters.requestsAbandoned, counters.requestsWithdrawn) == (0, 1)
+    assert d.trader._no_request_given_up(d.ib) is False
+
+    other = desk()
+    other.gateway._answer_open_orders = lambda every_client: None
+    waiting = asyncio.ensure_future(other.ib.reqOpenOrdersAsync())
+    await asyncio.sleep(0)
+    waiting.cancel()                                                # its caller stops waiting; nothing is withdrawn
+    await asyncio.sleep(0.05)
+    counters = other.ib.runtimeState().counters
+    assert (counters.requestsAbandoned, counters.requestsWithdrawn) == (1, 0)
+    assert other.trader._no_request_given_up(other.ib) is False
+    other.gateway._answer_open_orders = answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['MKT', 'STP'])
+async def test_a_late_answer_to_an_own_orders_read_does_not_end_another_clients_working_order(desk, kind):  # noqa: F811
+    """The sequence of the review of D37 (2026-12-15), on the real session.
+    Client 9's SELL 100 #41 is listed by the connect-time read and working
+    throughout. An own-orders read times out; the gateway delivers its answer
+    while ``reconcile_with_broker``'s all-clients request is in flight, then
+    that request's own answer. Recorded as an all-clients answer, the late
+    one made #41 'ended elsewhere' and a close of 100 (a stop for 100) went
+    out beside the live SELL 100. It records nothing: the exit is DEFERRED
+    and nothing is written, as before the unit."""
+    from test_exits_beside_orders_that_ended_elsewhere import (_an_open_order_read_is_given_up,
+                                                               _the_late_answer_arrives_inside_the_next_read)
+    d = desk()
+    theirs = d.gateway.other_order(AAA, 'SELL', 100, order_id=41, owner='orb_theirs')
+    await d.connect_time_read()
+    trade = d.ib.wrapper.trades[(OTHER_CLIENT, 41)]
+    view = d.trader._all_clients_view
+    owed = await _an_open_order_read_is_given_up(d)
+    _the_late_answer_arrives_inside_the_next_read(d, owed)
+
+    await d.trader.reconcile_with_broker()
+    await asyncio.sleep(0.05)
+
+    assert owed == []           # the reconcile was handed the late answer: this client's orders, so none
+    assert theirs in [entry[1] for entry in d.gateway.elsewhere] and trade.orderStatus.status == 'Submitted'
+    assert d.trader._all_clients_view is view
+    assert d.trader.ended_elsewhere(trade) is False
+    requests = len(d.gateway.requests)
+    result = await d.exit(AAA, 100, 'global' if kind == 'MKT' else '', kind=kind)
+    assert not result.is_success() and 'DEFERRED' in str(result.error), result.error
+    assert d.gateway.placed == [] and d.gateway.cancels == []
+    assert d.gateway.working_at_the_broker(AAA, 'SELL') == 100
+    assert REQ_ALL_OPEN_ORDERS not in d.gateway.requests[requests:]     # and no read was added to the exit

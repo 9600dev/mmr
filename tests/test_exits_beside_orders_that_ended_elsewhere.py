@@ -21,7 +21,11 @@ size, not an exit that was sent before and is not now. The controls are the
 states the unit must NOT touch - the other client's order is still listed;
 it was never listed by an answer this Trader recorded; the absent order is
 one THIS client placed; the later read failed; the view is from before a
-reconnect - and are the same on both trees.
+reconnect; the "all-clients answer" is the late answer to an own-orders read
+that was given up (the two requests share one key, and the order is working
+throughout) - and are the same on both trees. So are all seven exits on a
+connection on which a request has been given up: an answer there may be
+another request's, and releases nothing.
 """
 import asyncio
 import os
@@ -30,6 +34,7 @@ from decimal import Decimal
 import pytest
 
 from test_coordination_wire_identity import AAA, OTHER_CLIENT, OWN, TWS, desk  # noqa: F401 - the fixture
+from trader.listeners.ibreactive import single_flight
 from trader.messaging.trader_service_api import TraderServiceApi
 
 TREE = os.environ.get('MMR_D37_TREE', 'now')
@@ -189,6 +194,65 @@ async def control_an_answer_on_a_socket_that_is_not_connected_changes_nothing(d)
     return _outcome(d, await d.exit(AAA, 100, 'global'), before)
 
 
+async def _an_open_order_read_is_given_up(d):
+    """IB is slow: an own-orders read (``reqOpenOrders`` - the read
+    ``execution_snapshot`` makes, 5 s there) is not answered in its bound and
+    is given up. Returns what the gateway still owes: the request it has not
+    answered."""
+    owed = []
+    answer = d.gateway._answer_open_orders
+    d.gateway._answer_open_orders = owed.append
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await single_flight(d.ib, 'openOrders', d.ib.reqOpenOrdersAsync, 0.2)
+    finally:
+        d.gateway._answer_open_orders = answer
+    assert owed == [False]                      # one request, for this client's orders only
+    return owed
+
+
+def _the_late_answer_arrives_inside_the_next_read(d, owed):
+    """The gateway answers the request it owed while the NEXT open-order
+    request is in flight, and that request's own answer after it. IB's answer
+    names no request: the first one completes whoever is waiting."""
+    answer = d.gateway._answer_open_orders
+
+    def late_then_its_own(every_client):
+        d.gateway._answer_open_orders = answer
+        answer(owed.pop(0))
+        asyncio.get_running_loop().call_soon(answer, every_client)
+
+    d.gateway._answer_open_orders = late_then_its_own
+
+
+async def _their_working_order_beside_a_late_own_orders_answer(d):
+    """Client 9's SELL 100 #41 is listed at connect and WORKING THROUGHOUT.
+    An own-orders read is given up; its late answer - this client's orders
+    only, so without #41 - is delivered inside the reconcile's all-clients
+    read. That answer is not an all-clients answer, whatever request it
+    completed."""
+    theirs = d.gateway.other_order(AAA, 'SELL', 100, order_id=THEIRS, owner='orb_theirs')
+    await _all_clients_read(d)
+    owed = await _an_open_order_read_is_given_up(d)
+    _the_late_answer_arrives_inside_the_next_read(d, owed)
+    await d.trader.reconcile_with_broker()
+    await asyncio.sleep(0.05)                   # the reconcile's own answer lands, to nobody
+    assert owed == [] and theirs in [entry[1] for entry in d.gateway.elsewhere]
+    assert d.gateway.working_at_the_broker(AAA, 'SELL') == 100
+
+
+async def control_a_late_answer_to_an_own_orders_read_is_not_an_all_clients_answer(d):
+    await _their_working_order_beside_a_late_own_orders_answer(d)
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 100, 'global'), before)
+
+
+async def control_a_stop_beside_a_late_answer_to_an_own_orders_read(d):
+    await _their_working_order_beside_a_late_own_orders_answer(d)
+    before = len(d.gateway.placed)
+    return _outcome(d, await d.exit(AAA, 100, '', kind='STP'), before)
+
+
 async def control_a_view_from_before_a_reconnect_is_not_used(d):
     """Both answers were taken on the IB object of the old connection. The
     Trader now holds a new one, whose own connect-time read has not run:
@@ -230,6 +294,8 @@ CONTROLS = {
     control_a_later_read_that_fails_changes_nothing: DEFERRED_NOTHING,
     control_an_answer_on_a_socket_that_is_not_connected_changes_nothing: DEFERRED_NOTHING,
     control_a_view_from_before_a_reconnect_is_not_used: DEFERRED_NOTHING,
+    control_a_late_answer_to_an_own_orders_read_is_not_an_all_clients_answer: DEFERRED_NOTHING,
+    control_a_stop_beside_a_late_answer_to_an_own_orders_read: DEFERRED_NOTHING,
 }
 
 
@@ -244,6 +310,21 @@ async def test_an_exit_beside_an_order_that_ended_elsewhere(desk, scenario):  # 
 @pytest.mark.parametrize('scenario', list(CONTROLS), ids=lambda scenario: scenario.__name__)
 async def test_what_the_unit_does_not_touch_is_the_same_on_both_trees(desk, scenario):  # noqa: F811
     assert await scenario(desk()) == CONTROLS[scenario]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario', list(EXITS), ids=lambda scenario: scenario.__name__)
+async def test_on_a_connection_on_which_a_request_was_given_up_every_exit_goes_as_before_the_unit(desk, scenario):  # noqa: F811
+    """``reqOpenOrders`` and ``reqAllOpenOrders`` share one request key and
+    IB's answer names no request, so once a request has been given up on a
+    connection, a later "all-clients answer" may be the late answer to it -
+    this client's orders only. Nothing such an answer lists, or does not
+    list, releases a share: the seven exits go exactly as on the tree before
+    the unit, on both trees (here the request given up is never answered at
+    all: the rule does not wait to find out)."""
+    d = desk()
+    await _an_open_order_read_is_given_up(d)
+    assert await scenario(d) == EXITS[scenario][0]
 
 
 def test_every_difference_is_an_exit_that_was_held_back_and_is_now_sent():

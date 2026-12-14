@@ -2572,7 +2572,9 @@ class Trader():
 
         Returns the trades of the answer, and raises what the request raises
         (a timeout included): the caller decides what a failed read means. A
-        read that fails records nothing - the view stays the one there was.
+        read that fails records nothing - the view stays the one there was -
+        and neither does an answer that may be another request's
+        (``_no_request_given_up``).
         This does NOT feed the book (the connect-time read does that itself:
         feeding again would prepend every order to the book's history).
         """
@@ -2587,16 +2589,21 @@ class Trader():
         listed: ``(ib, SEEN, LATEST)`` - every identity any complete answer
         of this IB object has listed, and what this one listed.
 
-        Complete means: the answer arrived and the socket it arrived on is
-        connected. Anything else - a socket that is not connected (the bool
-        True is the only "connected"), no session at all (a stand-in client),
-        an answer that is not a list of orders - records nothing. An answer taken on another IB object
+        Complete means: the answer arrived, the socket it arrived on is
+        connected, AND the answer is this request's
+        (``_no_request_given_up``). Anything else - a socket that is not
+        connected (the bool True is the only "connected"), no session at all
+        (a stand-in client), an answer that is not a list of orders, an IB
+        object on which a request has been given up - records nothing: the
+        view stays the one there was. An answer taken on another IB object
         starts the sets again: SEEN never crosses a reconnect. Never raises:
         the record is evidence for a later exit, and the read that produced
         it must not fail for it.
         """
         try:
             if ib is None or ib.isConnected() is not True or not isinstance(trades, (list, tuple)):
+                return
+            if not self._no_request_given_up(ib):
                 return
             latest = set()
             for trade in trades:
@@ -2611,6 +2618,61 @@ class Trader():
         except Exception as ex:
             logging.warning('the all-clients open-order answer could not be recorded (%s: %s); the view of '
                             "other clients' orders stays the one there was", type(ex).__name__, ex)
+
+    def _no_request_given_up(self, ib) -> bool:
+        """True when every request made on ``ib`` so far has been waited for
+        until its answer: ib_async's own counters of that IB object
+        (``IB.runtimeState().counters``, totals since the IB was created)
+        show none abandoned and none withdrawn. Only then is the answer an
+        all-clients read was given certainly that read's.
+
+        Why. ``reqOpenOrders`` (this client's orders; ``execution_snapshot``
+        and two more reads make it) and ``reqAllOpenOrders`` share ONE
+        request key, and IB's answer names no request. ``single_flight``
+        withdraws a request it gives up on, so its answer, when it is only
+        late, completes the NEXT request on the key. When that is an
+        all-clients read, its "answer" lists this client's orders alone:
+        recorded as LATEST, every other client's WORKING order would be
+        "ended elsewhere" and an exit would be sent in full beside it.
+        Measured on the real ib_async session (review of D37, 2026-12-15):
+        client 9's SELL 100 #41 working throughout, an own-orders read given
+        up after 0.2 s, its late answer delivered inside the next reconcile's
+        all-clients read - a close of 100 and a stop for 100 both went out
+        beside the live order.
+
+        The rule is wider than the danger on purpose. A request this process
+        gave up on is not remembered per key anywhere the Trader can read
+        (``single_flight`` and ``ib_compat.forget_unanswered`` keep no
+        record, and ib_async's registry forgets a withdrawn request), so
+        ANY request given up on this IB object - a history request that
+        timed out included - ends the recording for the life of the
+        connection. What was recorded before stays (an order a clean answer
+        no longer listed HAD ended). Nothing recorded from then on means the
+        behaviour before this view existed: an order of another client that
+        ends later keeps counting until the next connection. It can only
+        withhold a release, never make one.
+
+        Counters that cannot be read (a stand-in session, an ib_async
+        without them), or that are not whole numbers, are "given up".
+        """
+        try:
+            counters = ib.runtimeState().counters
+            given_up = (counters.requestsAbandoned, counters.requestsWithdrawn)
+        except Exception:
+            return False
+        if any(type(count) is not int for count in given_up):
+            return False
+        if given_up == (0, 0):
+            return True
+        if getattr(self, '_all_clients_answers_not_recorded_on', None) is not ib:
+            self._all_clients_answers_not_recorded_on = ib
+            logging.warning(
+                'all-clients open-order answers are no longer recorded on this IB connection: %d request(s) '
+                'were given up on it before their answer came (%d abandoned, %d withdrawn), and a late answer '
+                'to one of them can complete a later open-order read. An order of another client that ends '
+                'from here on keeps counting against an exit until the next connection.',
+                sum(given_up), given_up[0], given_up[1])
+        return False
 
     def ended_elsewhere(self, trade) -> bool:
         """True when ``trade`` is an order this client did NOT place that
