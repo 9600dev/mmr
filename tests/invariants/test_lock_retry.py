@@ -202,7 +202,6 @@ def test_a_permanent_failure_is_not_contention_wherever_the_database_lives(text,
     assert not is_lock_contention(text.format(path=path)), f'read as a held file because of its path: {path}'
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_WP25_PATH_IN_TEXT)
 @pytest.mark.parametrize('folder', ['blocker', 'unlocked', 'Conflicts', 'clock'])
 def test_a_damaged_database_fails_at_once_whatever_its_directory_is_called(directory, folder):
     """The same, through the real store and the real DuckDB error."""
