@@ -16,6 +16,7 @@ of tests/review/test_review_order_contract.py with the clock injected.
 """
 import asyncio
 import contextlib
+import copy
 import logging
 import time
 
@@ -259,6 +260,32 @@ async def test_two_reads_at_once_write_the_record_once(server, clock):
 
     assert reads[0] == reads[2] == 0 and [row['settled'] for row in reads[1]] == [True]
     assert len(journal.settlements(server.ib_account)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_read_that_began_before_the_settlement_cannot_bring_the_claim_back_through_the_census(server, clock):
+    """`list_order_reservations` does not take the order lock. A read that
+    began before the operator's in-memory settlement can finish after it and
+    put what it read - the claim, still unsettled - back into the process's
+    census: its own list of what to hold out was taken before the act. When
+    the journal then cannot be reached, the census answers, and the claim the
+    operator released must stay out of it."""
+    sent = await _send_that_never_arrived(server, clock)
+    read_before_the_act = copy.deepcopy(server._server_reservation_cache)
+    assert [row['intent_id'] for row in read_before_the_act[1]] == ['uncertain-stop']
+    with _outage(server, 'the-audit-write-fails'):
+        taken = await server.settle_order_reservation('uncertain-stop', CLIENT_ID, sent.orderId, 'IB has no such order')
+    assert taken['settled'] is True and taken['durable'] is False
+
+    server._server_reservation_cache = read_before_the_act          # the late read re-caches what it read
+
+    with _outage(server, 'the-journal-cannot-be-reached'):
+        assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 0
+        assert await server.list_order_reservations() == []
+        result = await _close(server, 'during-the-outage')
+        assert result.is_success(), result.error
+    trade, = server.placed
+    assert (trade.order.action, trade.order.totalQuantity) == ('SELL', 40)
 
 
 @pytest.mark.asyncio
