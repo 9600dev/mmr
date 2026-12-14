@@ -32,6 +32,7 @@ def _submitted(order) -> OrderStatus:
     return OrderStatus(orderId=order.orderId, status='Submitted',
                        filled=Decimal(0), remaining=order.totalQuantity)
 
+from quote_support import live_at_each_read
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.common.reactivex import EventSubject, SuccessFail
 from trader.listeners.ibreactive import IBAIORx
@@ -108,7 +109,11 @@ def _trader(held=0, gate_enabled=True, portfolio_value=100_000):
         # no working orders and says so explicitly.
         openTrades=lambda: [],
     )
-    trader.client.get_snapshot = AsyncMock(return_value=ticker)
+    # The quote of an order says when it was received and of what type
+    # (tests/quote_support.py), and says it when it is READ: this fixture's
+    # quote, or whichever quote a test has put in `return_value` by then. (A
+    # test that means a quote of another age or type puts its own reader here.)
+    trader.client.get_snapshot = live_at_each_read(AsyncMock(return_value=ticker))
     trader.check_order_margin = AsyncMock(return_value={
         'initMarginAfter': 100,
         'equityWithLoanAfter': portfolio_value,

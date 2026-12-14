@@ -63,6 +63,7 @@ import reactivex as rx
 from hypothesis import example, given, settings, strategies as st
 from ib_async import Position, Stock
 
+from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader, _stock
 from trader.data.event_store import EventType
 from trader.data.server_order_journal import ServerOrderJournal
@@ -89,7 +90,7 @@ class _RecordingTrader:
         self.executioner = SimpleNamespace(helper_create_order=self._size)
 
     async def _snapshot(self, contract):
-        return SimpleNamespace(ask=10.0, bid=8.0)
+        return live_now(SimpleNamespace(ask=10.0, bid=8.0))
 
     def _size(self, *arguments):
         if isinstance(self._sized, Exception):

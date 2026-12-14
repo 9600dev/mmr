@@ -63,6 +63,7 @@ from ib_async import Option, Position, Stock
 
 import trader as trader_package
 # The review harness: the real Trader on a fake broker transport.
+from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader, _trader
 from trader.trading.risk_gate import RiskInputs
 
@@ -892,7 +893,7 @@ class Quotes:
             await asyncio.sleep(wait)
         if isinstance(answer, BaseException):
             raise answer
-        return answer
+        return live_now(answer)                # received when it is answered, live (tests/quote_support.py)
 
 
 def _date_rows_as_the_ledger_does(events) -> None:

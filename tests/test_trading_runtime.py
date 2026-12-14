@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from quote_support import live_at_each_read
 from trader.trading.trading_runtime import AccountNotPinnedError, Trader
 
 
@@ -1203,7 +1204,7 @@ class TestStructuralCheckPrecedesTheBroker:
         t.check_order_margin = AsyncMock(
             return_value={'initMarginAfter': 1.0, 'equityWithLoanAfter': 2.0})
         t.client = MagicMock()
-        t.client.get_snapshot = AsyncMock(return_value=MagicMock(ask=20.0, bid=19.0))
+        t.client.get_snapshot = live_at_each_read(AsyncMock(return_value=MagicMock(ask=20.0, bid=19.0)))
         t.executioner = MagicMock()
         t.executioner.subscribe_place_order_direct = AsyncMock()
         return t
@@ -1324,8 +1325,8 @@ class TestProtectiveChildIsActuallyAChild:
         t.check_order_margin = AsyncMock(
             return_value={'initMarginAfter': 1.0, 'equityWithLoanAfter': 2.0})
         t.client = MagicMock()
-        t.client.get_snapshot = AsyncMock(
-            return_value=MagicMock(ask=20.0, bid=19.0, last=19.5, close=19.5))
+        t.client.get_snapshot = live_at_each_read(AsyncMock(
+            return_value=MagicMock(ask=20.0, bid=19.0, last=19.5, close=19.5)))
         t.client.ib.accountValues = MagicMock(return_value=[])
         t.client.ib.managedAccounts = MagicMock(return_value=['DU1'])
         t.client.ib.cancelOrder = MagicMock()
@@ -1475,7 +1476,8 @@ class TestFlipSplitting:
         t.check_order_margin = AsyncMock(
             return_value={'initMarginAfter': 1.0, 'equityWithLoanAfter': 2.0})
         t.client = MagicMock()
-        t.client.get_snapshot = AsyncMock(return_value=MagicMock(ask=20.0, bid=19.0, last=19.5, close=19.5))
+        t.client.get_snapshot = live_at_each_read(
+            AsyncMock(return_value=MagicMock(ask=20.0, bid=19.0, last=19.5, close=19.5)))
         t.client.ib.accountValues = MagicMock(return_value=[])
         t.client.ib.managedAccounts = MagicMock(return_value=['DU1'])
         placed = []

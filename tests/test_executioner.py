@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import reactivex as rx
 
+from quote_support import live_at_each_read
 from trader.trading.approved_order import mint_approved_order
 
 # A faithful gate record for tests that mint an OPENING token and hand it
@@ -58,7 +59,7 @@ def _make_executioner_with_trader(risk_gate=None, book_orders=None, ib_account='
     trader.event_store = MagicMock()
     trader.client = MagicMock()
     trader.client.subscribe_place_order = AsyncMock(return_value=rx.from_iterable([MagicMock()]))
-    trader.client.get_snapshot = AsyncMock(return_value=MagicMock(bid=100, ask=101))
+    trader.client.get_snapshot = live_at_each_read(AsyncMock(return_value=MagicMock(bid=100, ask=101)))
     trader.risk_gate = risk_gate
     trader.order_reduces_exposure = MagicMock(return_value=is_exit)
     # The approver notional tier is a separate collaborator on the real Trader;
