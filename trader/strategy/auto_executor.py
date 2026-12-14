@@ -3776,6 +3776,10 @@ class AutoExecutor:
                     # A stop of this holding that is still working stays as it
                     # is; "the holding has no stop" would be false beside it.
                     self._warn_stop_unpriceable(strategy, conid, pos)
+                else:
+                    # ...and when it covers another quantity than the holding,
+                    # that is said: without a plan it cannot be re-sized.
+                    self._warn_stop_cannot_be_resized(strategy, conid, pos, own)
                 return
             # Pending cancel remains executable. Never remove a reservation
             # until a fresh complete broker observation confirms termination.
@@ -3946,6 +3950,53 @@ class AutoExecutor:
             'between 0 and the entry cost %s exists at a stop distance of %s%% (MMR_PROTECTIVE_STOP_PCT); '
             'the holding has no broker-side disaster stop',
             strategy, conid, position.get('avg_cost'), pct)
+
+    def _warn_stop_cannot_be_resized(self, strategy, conid, position, own):
+        """Say, once, that a working stop no longer matches its holding and cannot follow it.
+
+        The other half of ``_warn_stop_unpriceable``: no stop can be planned
+        for the price, and a stop of the holding (``own``, its working
+        protective rows) is still there - placed while one could be priced.
+        The percentage changed across a restart, or a pyramid add moved the
+        average to where no cent price fits. That stop is left exactly as it
+        is: nothing could be placed in its stead, so it is neither cancelled
+        nor re-sized (the owner's decision 60, 2026-12-13).
+
+        While it covers the whole holding there is nothing to say. When it
+        covers another quantity - 140 of a stack of 280 - the rest of the
+        holding has no broker-side stop (or the stops would sell more than the
+        holding), and until 2026-12 nothing said so. Now an ERROR does: how
+        much of how much, why it cannot be re-sized, and which orders they are.
+        "Held" is the quantity attributed to the holding.
+
+        The two guards are ``_warn_stop_unpriceable``'s: an unknown cost is
+        ``_warn_cost_pending``'s to report, and the plan is asked again with
+        the attributed quantity standing in for the broker's, so a None that
+        came from the position read stays as quiet as it was.
+
+        Once per (holding, stop distance, covered, held) per process: a stop
+        that part-fills, or a stack that grows again, is another fact and is
+        said again. A report and nothing more: no order, cancellation, intent
+        or holding is touched, and every pass still retries.
+        """
+        if not position.get('cost_evaluable', False):
+            return  # the owned cost is what is missing; _warn_cost_pending has said so
+        pct = self.protective_stop_pct
+        held = position['quantity']
+        if protective_stop_plan(held, held, position.get('avg_cost'), pct) is not None:
+            return
+        covered = sum(max(0.0, float(row.get('totalQuantity', 0)) -
+                          float(row.get('filled', 0) or 0)) for row in own)
+        if abs(covered - held) < 1e-9:
+            return
+        self._warn_once(
+            ('stop-cannot-be-resized', strategy, conid, position.get('ownership_epoch'), pct, covered, held),
+            logging.error,
+            'auto-executor: the protective stop of %s conId %s covers %s of %s held and cannot be re-sized: '
+            'no stop price strictly between 0 and the entry cost %s exists at a stop distance of %s%% '
+            '(MMR_PROTECTIVE_STOP_PCT); working stop order(s) %s left as they are',
+            strategy, conid, covered, held, position.get('avg_cost'), pct,
+            ', '.join(str(row.get('orderId')) for row in own))
 
     @staticmethod
     def _is_owned_protective(row, strategy, conid):

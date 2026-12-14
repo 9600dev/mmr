@@ -21,6 +21,8 @@ queue and worker dispatch) over the model broker of tests/executor_model_broker.
   the stop on the next pass.
 
 That the report changes nothing an exit does is tests/test_executor_unpriceable_stop_exits.py.
+What is said of a stop that IS still working and covers another quantity than its holding
+(the owner's decision 60) is tests/test_executor_stop_coverage_report.py.
 """
 import contextlib
 import logging
@@ -80,6 +82,15 @@ def report_line(strategy, conid, cost, pct):
     return (f'auto-executor: NO protective stop can be placed for {strategy} conId {conid}: no stop price '
             f'strictly between 0 and the entry cost {cost!r} exists at a stop distance of {float(pct)!r}% '
             f'(MMR_PROTECTIVE_STOP_PCT); the holding has no broker-side disaster stop')
+
+
+def coverage_line(strategy, conid, covered, held, cost, pct, *orders):
+    """The other line (decision 60), written out: a stop that is still working, what it covers
+    of what is held, why it cannot be re-sized, and which order(s) it is."""
+    return (f'auto-executor: the protective stop of {strategy} conId {conid} covers {covered!r} of {held!r} '
+            f'held and cannot be re-sized: no stop price strictly between 0 and the entry cost {cost!r} exists '
+            f'at a stop distance of {float(pct)!r}% (MMR_PROTECTIVE_STOP_PCT); working stop order(s) '
+            f"{', '.join(str(order) for order in orders)} left as they are")
 
 
 def open_holding(harness, strategy=OWNER, instrument=ALPHA, quantity=140, **fields):
@@ -360,32 +371,24 @@ def test_a_holding_whose_stop_is_still_working_is_never_told_it_has_none():
         assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and broker.violations == []
 
 
-@pytest.mark.parametrize('covered', ['the whole holding', 'half of it'])
+@pytest.mark.parametrize('covered', ['the whole holding'])
 def test_today_a_working_stop_that_can_no_longer_be_planned_is_left_as_it_is_and_nothing_is_said(covered):
-    """TODAY'S behaviour, pinned because the intended one is the owner's to state (it is not
-    part of BUG-54's fix, which reports a holding that has NO stop).
+    """TODAY'S behaviour for a stop that still covers THE WHOLE holding. It was pinned because
+    the intended one was the owner's to state, and it stays after the owner's decision 60
+    (2026-12-13, "Report (ERROR naming covered vs held), leave the stop"): nothing is
+    uncovered here, so there is no "covered vs held" to name.
 
     The holding has a working stop and the plan for it is None for the price: the percentage
-    changed (the stop still covers the whole holding), or a pyramid add at a lower price moved
-    the average to where no cent price fits (the stop still covers the first lot only, 140 of
-    280). Before the fix and after it the executor returns at once: the stop is neither
-    cancelled nor re-sized, and no line is written - "the holding has no stop" would be false,
-    and what should be said about a stop that can no longer follow its holding (and whether a
-    half-covered stack should be closed, or the old stop kept at its price) is undecided.
+    changed. The executor returns at once: the stop is neither cancelled nor re-sized, and no
+    line is written - "the holding has no stop" would be false. (The stop that covers only
+    part of its holding was this test's second case until decision 60; it is the next test.)
     """
-    price = 100.0 if covered == 'the whole holding' else 0.011
-    with executor_under('8', price) as (harness, heard):
+    with executor_under('8', 100.0) as (harness, heard):
         broker = harness.broker
         open_holding(harness, pyramid_max_adds=1)
         stop, = broker.working_stops(OWNER, ALPHA.conid)
-        if covered == 'the whole holding':
-            os.environ['MMR_PROTECTIVE_STOP_PCT'] = '100'   # restored by the harness
-            held_now, cost_now, pct_now = 140, 100.0, 100.0
-        else:
-            broker.instruments[ALPHA.conid] = ALPHA._replace(price=0.010)
-            harness.clock.advance(60)
-            harness.buy(OWNER, ALPHA.conid, 140, pyramid_max_adds=1)    # the add fills at once, at 1.0 cent
-            held_now, cost_now, pct_now = 280, pytest.approx(0.0105), 8.0
+        os.environ['MMR_PROTECTIVE_STOP_PCT'] = '100'       # restored by the harness
+        held_now, cost_now, pct_now = 140, 100.0, 100.0
         for _ in range(3):
             harness.manage()
 
@@ -395,3 +398,35 @@ def test_today_a_working_stop_that_can_no_longer_be_planned_is_left_as_it_is_and
         assert broker.working_stops(OWNER, ALPHA.conid) == [stop] and broker.remainder(stop) == 140
         assert broker.cancel_calls == [] and len(broker.protective_calls) == 1
         assert heard.loud() == [] and broker.violations == []
+
+
+def test_a_working_stop_that_covers_half_of_its_holding_is_left_as_it_is_and_one_error_names_140_covered_of_280_held():
+    """Decision 60: "Report (ERROR naming covered vs held), leave the stop".
+
+    A pyramid add at a lower price moved the average to where no cent price fits; the stop
+    placed for the first lot still covers 140 of 280. As before the decision the executor
+    returns at once and the stop is neither cancelled nor re-sized - nothing could be placed
+    in its stead. What is new is that it SAYS so, once, at ERROR: how much of how much, why
+    the stop cannot be re-sized, and which order it is. (Until then this was the second case
+    of the today-pin above, and asserted that nothing is said.)
+    tests/test_executor_stop_coverage_report.py holds the rule over every case.
+    """
+    with executor_under('8', 0.011) as (harness, heard):
+        broker = harness.broker
+        open_holding(harness, pyramid_max_adds=1)
+        stop, = broker.working_stops(OWNER, ALPHA.conid)
+        broker.instruments[ALPHA.conid] = ALPHA._replace(price=0.010)
+        harness.clock.advance(60)
+        harness.buy(OWNER, ALPHA.conid, 140, pyramid_max_adds=1)    # the add fills at once, at 1.0 cent
+        held_now, cost_now, pct_now = 280, pytest.approx(0.0105), 8.0
+        for _ in range(3):
+            harness.manage()
+
+        held = harness.holding(OWNER, ALPHA.conid)
+        assert held['quantity'] == held_now and held['cost_evaluable'] and held['avg_cost'] == cost_now
+        assert protective_stop_plan(held_now, held_now, held['avg_cost'], pct_now) is None, 'premise: no plan'
+        assert broker.working_stops(OWNER, ALPHA.conid) == [stop] and broker.remainder(stop) == 140
+        assert broker.cancel_calls == [] and len(broker.protective_calls) == 1
+        assert [(level, line) for level, line in heard.records if level >= logging.WARNING] == [
+            (logging.ERROR, coverage_line(OWNER, ALPHA.conid, 140.0, 280.0, held['avg_cost'], '8', stop['orderId']))]
+        assert broker.violations == []
