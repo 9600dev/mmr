@@ -127,7 +127,10 @@ every pinned sequence before it:
         only at a proposal's last order (the machine found it in 4 runs of 5, nothing pinned did);
     an order the broker has no status word for - for a fix that counts as working only the statuses
         ib_async has for an order that is not over, and for one that takes no word to mean "over"
-        (the machine draws ib_async's words and passed with both).
+        (the machine draws ib_async's words and passed with both);
+    a fill nobody journaled beside the order that is still working - for a fix that judges the
+        working orders before the journal, where U14 judges the journal first (nothing is created
+        either way, so the machine cannot tell them apart).
 
 NEW-WP-16-3 (strict xfail, its own section): an order can rest at the broker under a FAILED proposal -
 the reduction `approve` placed before the opening half of a position-crossing SELL was refused - and
@@ -1206,6 +1209,31 @@ def test_control_an_open_proposal_of_the_previous_decision_blocks_the_next_one_a
         code, created = sleeve.propose()
         assert (code, created) == (1, []) and 'SLEEVE_BUSY' in sleeve.refusal
         assert 'rebalance:s2p:2026-09-28' in sleeve.refusal and len(batch) == 2
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+# A plain test, written after fix unit U14 (76f3f876) had landed: U14 judges the journal first ("its
+# remedy, `reconcile`, comes first for an order that is part-filled, unjournaled and still working").
+# A fix that judges the working orders first fails it.
+def test_a_fill_nobody_journaled_is_answered_for_before_the_order_that_is_still_working():
+    """80 of the 100 AAA have filled and BBB has filled whole; `reconcile` has not run and the AAA order
+    is still working, so both refusals apply to the next decision. The journal's comes first - what
+    this state was answered with before there was a second one - and once the journal is current the
+    working order refuses in its turn. Nothing is created at either step."""
+    sleeve = _first_batch_working()
+    try:
+        aaa, bbb = sorted(sleeve.broker.working_orders(), key=lambda order: order.symbol)
+        sleeve.broker.fill(aaa.order_id, 80)                 # 80 of 100 AAA: still working
+        sleeve.broker.fill(bbb.order_id, 125)                # BBB complete
+        sleeve.decide_again()
+        code, created = sleeve.propose()
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (UNRECONCILED_EXECUTIONS)')
+        assert 'AAA +80, BBB +125' in sleeve.refusal and 'ORDERS_WORKING' not in sleeve.refusal
+        assert sleeve.reconcile() == 0
+        code, created = sleeve.propose()
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
         sleeve.check()
     finally:
         sleeve.close()
