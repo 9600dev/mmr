@@ -36,7 +36,9 @@ import pandas as pd
 import pytest
 from hypothesis import event, example, given, settings, strategies as st
 
-from rebalance_fakes import TODAY, FakeGateway, evidence, executed, filled_order, make_doc, write_targets
+from rebalance_fakes import (
+    TODAY, FakeGateway, evidence, executed, filled_order, journaled, make_doc, write_targets,
+)
 from test_rebalance_gateway import FakeMMR, _row, order_row, receipt_row, snapshot_reply
 from trader.rebalance.__main__ import main
 from trader.rebalance.fills import reconcile_sleeve
@@ -166,7 +168,7 @@ def _the_whole_sleeve_journaled(positions) -> FakeGateway:
     msft, msft_receipt = filled_order(902, 'MSFT', 'BUY', 7, 400.0, exec_id='x2')
     return FakeGateway(proposals=[executed(1, 'AAPL', 'BUY', 25), executed(2, 'MSFT', 'BUY', 7)],
                        evidence=evidence([aapl, msft], [aapl_receipt, msft_receipt]),
-                       fills={'s2p': {'AAPL': 25.0, 'MSFT': 7.0}}, positions=positions,
+                       rows=[journaled('x1', 'AAPL', 25.0), journaled('x2', 'MSFT', 7.0)], positions=positions,
                        prices={'AAPL': 200.0, 'MSFT': 400.0})
 
 
