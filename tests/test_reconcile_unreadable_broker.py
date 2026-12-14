@@ -166,9 +166,6 @@ async def test_positions_of_the_other_account_are_not_reconciled(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW-WP07-B: reconcile_with_broker reads every account\'s open orders (reqAllOpenOrders) and keeps no '
-    'account on them, so another account\'s stop on the same instrument counts as protection for ours'))
 async def test_another_account_s_stop_does_not_protect_this_account_s_position(tmp_path):
     """Long 100 AAA here with no exit working. The master account, which
     holds AAA too, has a sell stop on it. Our position is still unprotected."""
@@ -185,6 +182,70 @@ async def test_another_account_s_stop_does_not_protect_this_account_s_position(t
                                            quantity=5000, order_type='STP', owner='desk', client_id=9, auxPrice=9))
         beside = await stack.trader.reconcile_with_broker()
         assert [finding['kind'] for finding in findings(beside, symbol='AAA')] == ['unprotected_position']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('order_type, price', [('STP', {'auxPrice': 9}), ('LMT', {'lmtPrice': 12}),
+                                               ('TRAIL', {'auxPrice': 1})])
+async def test_only_an_exit_of_the_pinned_account_ends_the_unprotected_finding(tmp_path, order_type, price):
+    """BUG-138, both sides of the rule on the real stack. The master account's
+    stop, limit or trailing stop on AAA is read (it is in the open-order
+    count) and protects nothing here: the finding stands, a warning, and the
+    report is diverged. The same order in the PINNED account ends it - the
+    rule is about whose order it is, not about a second order being there."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway = stack.gateway
+        gateway.hold_position(ACCOUNT, AAA, 100, '10.5')
+        gateway.hold_position(MASTER, AAA, 5000, 10)
+        gateway.orders.append(broker_order(AAA, order_id=31, perm_id=9131, account=MASTER, action='SELL',
+                                           quantity=5000, order_type=order_type, owner='desk', client_id=9, **price))
+        await stack.connect()
+
+        report = await stack.trader.reconcile_with_broker()
+        assert report['ib_open_orders'] == 1, 'control: the other account\'s order was read'
+        finding, = findings(report, symbol='AAA')
+        assert (finding['kind'], finding['severity']) == ('unprotected_position', 'warning')
+        assert finding['detail'] == 'position 100 AAA has no protective (SELL) stop/limit order at IB'
+        assert report['diverged'] is True and report['checked_positions'] == 1
+
+        gateway.orders.append(broker_order(AAA, order_id=32, perm_id=3232, account=ACCOUNT, action='SELL',
+                                           quantity=100, order_type=order_type, owner='orb', intent='i-exit',
+                                           **price))
+        ours = await stack.trader.reconcile_with_broker()
+        assert ours['ib_open_orders'] == 2 and findings(ours, symbol='AAA') == []
+
+
+@pytest.mark.asyncio
+async def test_a_sleeve_member_beside_another_account_s_stop_is_unprotected_by_design(tmp_path):
+    """The same position as a member of a rebalance sleeve: info, as with nobody's order on it."""
+    from trader.data.position_groups import PositionGroupStore
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        groups = PositionGroupStore(stack.trader.duckdb_path)
+        groups.create_group('sleeve_paper')
+        groups.add_member('sleeve_paper', 'AAA')
+        gateway = stack.gateway
+        gateway.hold_position(ACCOUNT, AAA, 100, '10.5')
+        gateway.orders.append(broker_order(AAA, order_id=31, perm_id=9131, account=MASTER, action='SELL',
+                                           quantity=5000, order_type='STP', owner='desk', client_id=9, auxPrice=9))
+        await stack.connect()
+        finding, = findings(await stack.trader.reconcile_with_broker(), symbol='AAA')
+        assert (finding['kind'], finding['severity']) == ('unprotected_by_design', 'info')
+
+
+@pytest.mark.asyncio
+async def test_another_account_s_working_buy_still_holds_an_approved_proposal_critical(tmp_path):
+    """What BUG-138 deliberately leaves alone: proposals are matched to open
+    orders without the account. Scoping that would turn `approved_order_working`
+    (critical: do not re-approve) into "safe to re-evaluate" - the permitting
+    direction, and the owner's."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway = stack.gateway
+        gateway.orders.append(broker_order(AAA, order_id=51, perm_id=9151, account=MASTER, action='BUY',
+                                           quantity=100, owner='desk', client_id=9, lmtPrice=10))
+        await stack.connect()
+        proposal_id = approved(stack.trader, 'AAA', 'BUY', 100, 10)
+        finding, = findings(await stack.trader.reconcile_with_broker(), proposal_id=proposal_id)
+        assert (finding['kind'], finding['severity']) == ('approved_order_working', 'critical')
 
 
 # ---------------------------------------------------------------------------------------------

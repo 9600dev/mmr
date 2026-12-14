@@ -157,6 +157,7 @@ def reconcile(
     unprotected_by_design: Optional[set] = None,
     known_outcomes: Optional[Dict[Any, str]] = None,
     unreadable: Optional[Mapping[str, str]] = None,
+    account: Optional[str] = None,
 ) -> ReconciliationReport:
     """Pure reconciliation core.
 
@@ -173,6 +174,14 @@ def reconcile(
     report draws no conclusion from what is absent there: see the module
     docstring. With ``unreadable`` None or empty the findings are exactly what
     they were before the keyword existed.
+
+    ``account`` is the account the positions belong to. An open order that
+    states ANOTHER account (its ``account`` key) is not protection for them:
+    the open-orders read covers every account of the login, and a stop on the
+    same instrument in the other account used to silence ``unprotected_position``
+    here. An order that states no account, and a call without ``account``,
+    are judged as before. Only protection is scoped: how proposals are matched
+    to open orders and fills does not read the account.
     """
     unread = _unread_inputs(unreadable)
     orders_read = 'open_orders' not in unread
@@ -352,6 +361,8 @@ def reconcile(
             if o.get('conId') == con_id
             and _norm_action(o.get('action', '')) == exit_action
             and str(o.get('orderType', '')).upper() in _PROTECTIVE_TYPES
+            # another account's order protects nothing here; one that states no account counts
+            and (account is None or not o.get('account') or o.get('account') == account)
         ]
         if not protective:
             if symbol in unprotected_by_design:

@@ -5968,6 +5968,9 @@ class Trader():
                     'action': _action(order),
                     'orderType': str(getattr(order, 'orderType', '') or ''),
                     'status': str(getattr(st, 'status', '') or ''),
+                    # reqAllOpenOrders lists every account of the login: the
+                    # row says whose order it is ('' when the order does not).
+                    'account': str(getattr(order, 'account', '') or ''),
                 })
         except Exception as ex:
             logging.warning('reconcile: get_open_orders failed: %s', ex)
@@ -6053,7 +6056,10 @@ class Trader():
 
         report = reconcile(proposals, open_orders, executions, positions,
                            unprotected_by_design=sleeve_symbols,
-                           known_outcomes=known_outcomes, unreadable=unreadable)
+                           known_outcomes=known_outcomes, unreadable=unreadable,
+                           # the positions above are the pinned account's: another
+                           # account's stop on the same instrument does not protect them
+                           account=(getattr(self, 'ib_account', None) or None))
         for f in report.findings:
             if f.severity == 'info':
                 # Expected states (sleeve members without stops, journal-known

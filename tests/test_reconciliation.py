@@ -105,6 +105,44 @@ class TestPositionProtection:
             positions=[{'conId': 1, 'symbol': 'AAPL', 'position': 0}], now=_NOW)
         assert r.checked_positions == 0
 
+    # BUG-138: whose order it is. The table is the whole rule of the `account` keyword.
+    @staticmethod
+    def _beside_a_stop(stated, account, **keyword):
+        stop = {'order_id': 5, 'symbol': 'AAPL', 'action': 'SELL', 'orderType': 'STP',
+                'status': 'Submitted', 'conId': 1}
+        if stated is not ...:
+            stop['account'] = stated
+        if account is not ...:
+            keyword['account'] = account
+        r = reconcile([], open_orders=[stop], executions=[],
+                      positions=[{'conId': 1, 'symbol': 'AAPL', 'position': 100}], now=_NOW, **keyword)
+        return sorted(_kinds(r))
+
+    def test_a_stop_that_states_another_account_is_not_protection(self):
+        assert self._beside_a_stop('U_MASTER', 'DU_PINNED') == ['unprotected_position']
+        assert self._beside_a_stop('U_MASTER', 'DU_PINNED', unprotected_by_design={'AAPL'}) == [
+            'unprotected_by_design']
+
+    def test_a_stop_of_the_same_account_or_one_that_states_none_is_protection(self):
+        assert self._beside_a_stop('DU_PINNED', 'DU_PINNED') == []
+        for states_none in (..., '', None):                       # the key absent, empty, None
+            assert self._beside_a_stop(states_none, 'DU_PINNED') == []
+
+    def test_a_call_that_names_no_account_judges_every_order_as_before(self):
+        for stated in (..., '', 'U_MASTER', 'DU_PINNED'):
+            assert self._beside_a_stop(stated, ...) == []         # the keyword not given
+            assert self._beside_a_stop(stated, None) == []
+
+    def test_proposals_are_matched_to_orders_whatever_account_they_state(self):
+        """Only protection is scoped: another account's working BUY still holds an
+        APPROVED proposal at `approved_order_working` (critical), with the account given."""
+        r = reconcile([_prop(1, 'APPROVED')],
+                      open_orders=[{'order_id': 9, 'symbol': 'AAPL', 'action': 'BUY', 'orderType': 'LMT',
+                                    'status': 'Submitted', 'conId': 1, 'account': 'U_MASTER'}],
+                      executions=[], positions=[], now=_NOW, account='DU_PINNED')
+        assert _kinds(r) == {'approved_order_working'}
+        assert r.ib_open_orders == 1                              # and it is still counted as read
+
 
 def test_report_diverged_flag_and_dict():
     r = reconcile([_prop(1, 'APPROVED')], [], [], [], now=_NOW)
