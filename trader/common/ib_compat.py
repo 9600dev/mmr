@@ -35,6 +35,7 @@ UNSET value is configurable, and MMR keeps 2.x's ``nan`` (``IB_DEFAULTS``,
 ticker keeps its meaning. ib_async's own default is ``None``.
 """
 
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -45,6 +46,8 @@ import sys
 import deal
 from ib_async import IB, AccountValue, Contract, IBDefaults, Order, Ticker
 from ib_async.order import orderDecimal
+
+from trader.trading.quote_usability import QuoteFacts
 
 
 # IBKR's "no value" sentinels. ib_async 3 strips them from what it RECEIVES,
@@ -294,6 +297,64 @@ def new_ticker(contract: Optional[Contract] = None, **fields: Any) -> Ticker:
     for name, value in fields.items():
         setattr(ticker, name, value)
     return ticker
+
+
+# IBKR's market-data types whose halt status ib_async writes to `delayedHalted`
+# (tick 90), not to `halted` (tick 49): DELAYED and DELAYED_FROZEN.
+_DELAYED_TYPES = (3, 4)
+
+
+def _received_at(ticker: Any) -> Optional[float]:
+    """``ticker.time`` as epoch seconds, or None when it is not an AWARE
+    datetime. A naive one is not read: ``.timestamp()`` would take it for
+    local time, hours off for a UTC stamp."""
+    try:
+        stamp = ticker.time
+        if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+            return None
+        return float(stamp.timestamp())
+    except Exception:       # noqa: BLE001 - a time that cannot be read is no time
+        return None
+
+
+def _market_data_type(ticker: Any) -> Optional[int]:
+    try:
+        kind = ticker.marketDataType
+        if isinstance(kind, bool) or not isinstance(kind, int):
+            return None
+        return int(kind)
+    except Exception:       # noqa: BLE001 - a type that cannot be read is no type
+        return None
+
+
+def _halt_status(ticker: Any, kind: Optional[int]) -> Optional[float]:
+    """The halt status of the quote's OWN type: None when none is reported
+    (unset, NaN), the number when there is one, +infinity for a value that is
+    no number at all - which the rule reads as a halt, never as "no halt"."""
+    try:
+        raw = ticker.delayedHalted if kind in _DELAYED_TYPES else ticker.halted
+        if raw is None:
+            return None
+        if isinstance(raw, bool):
+            return math.inf
+        try:
+            float(raw)
+        except (TypeError, ValueError, ArithmeticError):
+            return math.inf
+        return num_or_none(raw)
+    except Exception:       # noqa: BLE001 - a halt field that cannot be read is not "no halt"
+        return math.inf
+
+
+def quote_facts(ticker: Any) -> QuoteFacts:
+    """What a Ticker says about itself, for ``quote_usability.opening_quote_gap``:
+    when its last packet arrived, IBKR's market-data type, and the halt status
+    of that type. TOTAL: whatever ``ticker`` is, this returns - a field that
+    cannot be read is "not stated" (the time, the type) or a halt (the halt),
+    each of which the rule refuses an opening on."""
+    kind = _market_data_type(ticker)
+    return QuoteFacts(received_at=_received_at(ticker), market_data_type=kind,
+                      halted=_halt_status(ticker, kind))
 
 
 # ---------------------------------------------------------------------------

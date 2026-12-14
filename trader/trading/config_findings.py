@@ -18,7 +18,9 @@ file is understood ... 0 is the only off for the approver tier")
         value ``gate_decision.coerce_limit`` refuses;
       * a ``require_proposal_approval`` that is not a YAML boolean;
       * an ``approver_required_above_usd`` that is not a finite number >= 0 (a boolean, text,
-        NaN, an infinity and a negative number are none).
+        NaN, an infinity and a negative number are none);
+      * an ``opening_quote_max_age_s`` that is not a number of seconds from 1 to 86400 (made
+        by the Trader on the value it holds, not by ``config_findings`` on the document).
 
     trader_service STARTS on such a file, says every finding at ERROR, and refuses every order
     the server classifies as an OPENING until it is restarted on a file with none. An exit is
@@ -59,11 +61,16 @@ NO_LIMIT = 'no-such-limit'              # a key inside risk_limits that is not a
 BAD_LIMIT = 'unusable-limit'            # a limit value coerce_limit refuses
 NOT_A_FLAG = 'flag-not-a-boolean'       # require_proposal_approval is not true / false
 NOT_AN_AMOUNT = 'threshold-not-an-amount'   # approver_required_above_usd is no amount
-KINDS = (UNREAD, TWICE, NOT_A_MAPPING, NO_LIMIT, BAD_LIMIT, NOT_A_FLAG, NOT_AN_AMOUNT)
+# opening_quote_max_age_s is no number of seconds from 1 to 86400 (owner decision 7; the
+# value's own rule is trader/trading/quote_usability.max_age_seconds). A finding on the
+# value a Trader HOLDS only: Trader.__init__ makes it, from the file or the environment.
+NOT_A_QUOTE_AGE = 'quote-age-not-a-bound'
+KINDS = (UNREAD, TWICE, NOT_A_MAPPING, NO_LIMIT, BAD_LIMIT, NOT_A_FLAG, NOT_AN_AMOUNT, NOT_A_QUOTE_AGE)
 
 SECTION = 'risk_limits'
 GATE = 'require_proposal_approval'
 TIER = 'approver_required_above_usd'
+QUOTE_AGE = 'opening_quote_max_age_s'
 
 # Every top-level key of trader.yaml that something reads. A LITERAL: a pure module cannot
 # import the Trader, the strategy runtime and the data service to assemble it.
@@ -93,8 +100,8 @@ KNOWN_TOP_LEVEL_KEYS = frozenset({
     'zmq_pubsub_server_port', 'zmq_rpc_server_address', 'zmq_rpc_server_port',
     'zmq_strategy_rpc_server_address', 'zmq_strategy_rpc_server_port',
     # -- constructor parameters of Trader, StrategyRuntime and DataService not named above
-    'approver_key', 'approver_required_above_usd', 'gateway_lost_after_s', 'paper_trading',
-    'proposal_ttl_hours', 'require_proposal_approval', 'simulation',
+    'approver_key', 'approver_required_above_usd', 'gateway_lost_after_s', 'opening_quote_max_age_s',
+    'paper_trading', 'proposal_ttl_hours', 'require_proposal_approval', 'simulation',
     'strategy_callback_timeout_s', 'strategy_isolate_callbacks', 'strategy_max_frame_bytes',
     'strategy_memory_limit_bytes', 'strategy_startup_timeout_s', 'trader_config',
     'zmq_data_rpc_server_address', 'zmq_data_rpc_server_port',
@@ -143,6 +150,8 @@ def _phrase(kind: str, named: str, lines: Tuple[int, ...]) -> str:
         return f"'{SECTION}' is not a mapping"
     if kind == NOT_A_FLAG:
         return f"'{GATE}' is not true or false"
+    if kind == NOT_A_QUOTE_AGE:
+        return f"'{QUOTE_AGE}' is not a number of seconds from 1 to 86400"
     return f"'{TIER}' is not an amount"
 
 

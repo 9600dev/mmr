@@ -16,7 +16,7 @@ from trader.common.helpers import ListHelper
 from trader.common.ib_compat import (
     DEFAULT_TIF, UNSET_DOUBLE, account_money, blank_exchange_route, forget_unanswered, is_inventory_listing_route,
     listing_lookup, new_limit_order, new_market_order, new_order, new_stop_order, new_ticker, num, num_or_none,
-    reported,
+    quote_facts, reported,
     set_order_number,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging, TRACE
@@ -28,7 +28,9 @@ from trader.data.market_data import SecurityDataStream
 from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.base_amount import NO_RATE, local_amount
-from trader.trading.config_findings import TIER_REFUSAL, held_findings, refusal_text, usable_threshold
+from trader.trading.config_findings import (
+    NOT_A_QUOTE_AGE, QUOTE_AGE, TIER_REFUSAL, Finding, held_findings, refusal_text, usable_threshold,
+)
 from trader.trading.exit_class import reduces_exposure
 from trader.trading.gate_valuation import (
     aggregate_exposure, direct_opening_valuation, exposure_readable, opening_needs_live_price,
@@ -36,6 +38,7 @@ from trader.trading.gate_valuation import (
 )
 from trader.trading import gateway_marker, gateway_recovery, ib_farms
 from trader.trading import reservation_release
+from trader.trading import quote_usability
 from trader.trading.ib_farms import FarmStatus
 from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
@@ -330,6 +333,7 @@ class Trader():
                  approver_key: str = '',
                  proposal_ttl_hours: float = 24.0,
                  gateway_lost_after_s: float = 600.0,
+                 opening_quote_max_age_s: float = quote_usability.DEFAULT_MAX_AGE_S,
                  config_findings: tuple = (),
                  trader_config: str = ''):
         # The trader.yaml this service's Container read, as the Container hands
@@ -392,11 +396,29 @@ class Trader():
         self._config_findings: tuple = _stated + tuple(
             finding for finding in held_findings(require_proposal_approval, approver_required_above_usd)
             if finding not in _stated)
+        # How long before an order the last tick of its quote may have arrived
+        # for the quote to size or value an OPENING (owner decision 7;
+        # trader/trading/quote_usability.py). Nothing on an order path asks
+        # yet. A value that is no bound does NOT end the start - a refusal to
+        # start takes the service's exits with it, and this key governs
+        # openings only: it is one more finding (decision 15), and
+        # _opening_quote_gap answers the sentence below for every quote.
+        self._opening_quote_max_age_s: Optional[float] = None
+        self._opening_quote_setting_error: Optional[str] = None
+        try:
+            self._opening_quote_max_age_s = quote_usability.max_age_seconds(opening_quote_max_age_s)
+        except Exception:   # noqa: BLE001 - whatever the value is, it is not a bound
+            self._opening_quote_setting_error = (
+                f'{quote_usability.SETTING} is not usable ({opening_quote_max_age_s!r})')
+            self._config_findings += (Finding(NOT_A_QUOTE_AGE, QUOTE_AGE),)
         if self._config_findings:
+            _said = '; '.join(finding.sentence for finding in self._config_findings)
+            if self._opening_quote_setting_error is not None:
+                _said += f' [{self._opening_quote_setting_error}]'
             logging.error(
                 'trader.yaml is not understood (%d finding(s)): %s. trader_service starts and serves every '
                 'exit, and it sends NO opening order until it is restarted on a corrected file',
-                len(self._config_findings), '; '.join(finding.sentence for finding in self._config_findings))
+                len(self._config_findings), _said)
         # PENDING-proposal time-to-live (trader.data.proposal_expiry). The
         # authorization in place_expressive_order refuses to OPEN on a proposal
         # older than this, and the pulse sweeps stale PENDING rows to EXPIRED.
@@ -2018,6 +2040,35 @@ class Trader():
         ``opening_restore_error`` - in the shared opening policy and at the
         placement chokepoint for a non-exit token - and never for an exit."""
         return refusal_text(tuple(getattr(self, '_config_findings', ()) or ()))
+
+    def _quote_clock(self) -> float:
+        """The clock a quote's age is read against: the process clock, epoch
+        seconds - the one ib_async stamps a Ticker with and IBAIORx records a
+        loss of market data with. A seam of its own, NOT ``_order_instant``:
+        that one says which SESSION an order is judged in (tests pin it to a
+        Tuesday afternoon), this one how long ago a packet arrived."""
+        return time.time()
+
+    def _opening_quote_gap(self, ticker: Any) -> Optional[str]:
+        """Why ``ticker`` is not a quote an OPENING may be sized or valued on,
+        or None when it is one (owner decision 7:
+        ``quote_usability.opening_quote_gap`` over what the Ticker states, this
+        service's bound and the last recorded loss of market data).
+
+        Called by nothing on an order path yet, and never to be asked for an
+        exit. TOTAL: whatever goes wrong inside is answered as a sentence - a
+        quote that cannot be judged is not a usable one."""
+        try:
+            unusable = getattr(self, '_opening_quote_setting_error', None)
+            if unusable is not None:
+                return unusable
+            bound = getattr(self, '_opening_quote_max_age_s', None)
+            return quote_usability.opening_quote_gap(
+                quote_facts(ticker), self._quote_clock(),
+                quote_usability.DEFAULT_MAX_AGE_S if bound is None else bound,
+                getattr(self.client, '_md_lost_at', None))
+        except Exception as ex:     # noqa: BLE001 - total by contract: see the docstring
+            return f'the quote could not be judged ({type(ex).__name__}: {ex})'
 
     def restore_marker_status(self) -> dict:
         """What the restore marker says and whether it is refusing opens."""
