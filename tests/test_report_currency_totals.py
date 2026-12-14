@@ -12,12 +12,15 @@ holding a USD long, an AUD long and a USD SHORT that is in profit.
     session             names the currencies of its daily PnL
     portfolio-snapshot  converts to base
     portfolio-risk      converts to base              (never executed by a test before)
-    portfolio (header)  adds USD to AUD under a `$`   BUG-58, xfail(strict)
-    strategies pnl      adds USD to AUD, no label     BUG-58, xfail(strict)
+    portfolio (header)  a line per currency, long and short apart, `$` for USD only
+    strategies pnl      a row per (strategy, currency), no total across currencies
 
-The two BUG-58 markers expire on any treatment the property allows - the
-currencies named, the total converted, or the total withheld - and on nothing
-less; what decides that is tested below, with the outputs written out. The
+The last two added USD to AUD (BUG-58) until the owner's decision 51 of
+2026-12-13: per currency, long and short apart, no FX in the ledger, `$` only
+for USD. They were held under xfail(strict) markers that expired on any
+treatment the property allows - the currencies named, the total converted, or
+the total withheld - and on nothing less; what decides that is tested below,
+with the outputs written out, and stays as the judge of both reports. The
 header prints three totals and may print them on more than one line: every
 line is read and each total is judged on its own, so a header that treats one
 total honestly and leaves the others as they are does not pass.
@@ -196,13 +199,6 @@ def _ledger(mmr, monkeypatch, tmp_path):
     return _strategies_pnl(monkeypatch, tmp_path, marks=[])
 
 
-BUG_58 = pytest.mark.xfail(strict=True, reason=(
-    'decision needed: N15 (the part of BUG-58 that is not fixed) - `strategies pnl` and the '
-    '`portfolio` header add amounts in different currencies into one figure and do not say so. '
-    'Fixed: the sign of the Return % of a short. Undecided: per currency or converted, and '
-    'whether Positions is a net or a gross total'))
-
-
 # What each report must do with the two-currency book. The four that are right
 # today are held to what they do; the two that are wrong are held to the
 # property, and so accept every treatment it allows - a strict xfail that a
@@ -321,8 +317,8 @@ REPORTS = [
     pytest.param(_session, _says_what_it_adds, id='session'),
     pytest.param(_snapshot, _is_in_base_currency, id='portfolio-snapshot'),
     pytest.param(_risk, _is_in_base_currency, id='portfolio-risk'),
-    pytest.param(_portfolio_header, _header_does_not_add_usd_to_aud, id='portfolio header', marks=BUG_58),
-    pytest.param(_ledger, _ledger_does_not_add_usd_to_aud, id='strategies pnl', marks=BUG_58),
+    pytest.param(_portfolio_header, _header_does_not_add_usd_to_aud, id='portfolio header'),
+    pytest.param(_ledger, _ledger_does_not_add_usd_to_aud, id='strategies pnl'),
 ]
 
 
@@ -587,13 +583,11 @@ def test_the_risk_report_refuses_a_book_it_cannot_convert(tmp_path, fx):
 # BUG-58, each face of it
 # ---------------------------------------------------------------------------
 
-@BUG_58
 def test_the_portfolio_header_does_not_print_usd_plus_aud_as_one_amount(monkeypatch, tmp_path):
     header = _header(_portfolio_command(monkeypatch, _mmr(TWO_CURRENCIES, tmp_path))[0])
     assert _header_does_not_add_usd_to_aud(header), header
 
 
-@BUG_58
 def test_strategies_pnl_does_not_report_usd_plus_aud_as_one_realized_total(monkeypatch, tmp_path):
     """With the service up and both instruments marked (the table above runs it
     with no live position to mark against)."""
@@ -604,13 +598,24 @@ def test_strategies_pnl_does_not_report_usd_plus_aud_as_one_realized_total(monke
 
 
 def test_what_strategies_pnl_reports_for_the_two_currency_ledger_today(monkeypatch, tmp_path):
-    """Pinned so BUG-58's fix is a visible change, and so the marker above
-    cannot stay red for another reason: one row, 100 USD + 100 AUD = 200.00,
-    and no currency anywhere in the output."""
+    """Decision 51. It was one row, 100 USD + 100 AUD = 200.00, and no
+    currency anywhere in the output. It is a row per (strategy, currency),
+    each with its own figures; the strategy's entry has `by_currency` and
+    `mixed_currencies`, and its total is withheld - never a sum."""
     output = _strategies_pnl(monkeypatch, tmp_path, marks=[])
-    row, = output['rows']
-    assert (row['strategy'], row['realized_total'], row['trades']) == ('pairs', RAW_REALIZED, 2)
-    assert not _says_what_it_adds(output)
+    assert [(row['strategy'], row['currency'], row['realized_total'], row['trades'])
+            for row in output['rows']] == [('pairs', 'AUD', 100.0, 1), ('pairs', 'USD', 100.0, 1)]
+    assert all(figure != RAW_REALIZED for row in output['rows'] for figure in _row_figures(row))
+    pairs = output['strategies']['pairs']
+    assert pairs['mixed_currencies'] is True
+    assert pairs['realized_total'] is None and pairs['realized_today'] is None
+    assert (pairs['closed_trades'], pairs['wins']) == (2, 2)          # counts, not money
+    assert list(pairs['by_currency']) == ['AUD', 'USD']
+    for currency in ('AUD', 'USD'):
+        bucket = pairs['by_currency'][currency]
+        assert (bucket['realized_total'], bucket['closed_trades'], bucket['wins']) == (100.0, 1, 1)
+        assert bucket['open_lots'] == []
+    assert _says_what_it_adds(output)
 
 
 def test_a_short_in_profit_does_not_show_a_negative_return(monkeypatch, tmp_path):
@@ -621,11 +626,23 @@ def test_a_short_in_profit_does_not_show_a_negative_return(monkeypatch, tmp_path
 
 
 def test_what_the_two_currency_portfolio_header_prints_today(monkeypatch, tmp_path):
-    """Pinned so BUG-58's fix is a visible change: the three totals are the
-    column sums - USD plus AUD, and a long value plus a short one."""
+    """Decision 51. The three totals were the column sums - USD plus AUD, and
+    a long value plus a short one: `+ 80.00`, `+ 1,500.00`, `$ 0.00`. They
+    are a line per currency: that currency's Daily P&L and Unrealized, the
+    market value of its long positions and, apart from it, of its short ones;
+    a side with no position is not printed; `$` for USD only."""
     header = _header(_portfolio_command(monkeypatch, _mmr(TWO_CURRENCIES, tmp_path))[0])
-    assert _money(header) == [RAW_DAILY, RAW_UNREALIZED, 0.0]
-    assert not _says_what_it_adds(header)
+    title, aud, usd = header.splitlines()
+    assert title.strip() == 'Portfolio'
+    assert aud.split() == ['AUD', 'Daily', 'P&L:', '-50.00', 'Unrealized:', '-500.00',
+                           'Positions:', 'AUD', '4,000.00', 'long']
+    assert usd.split() == ['USD', 'Daily', 'P&L:', '+', '130.00', 'Unrealized:', '+', '2,000.00',
+                           'Positions:', '$', '5,000.00', 'long', '$', '-9,000.00', 'short']
+    assert '$' not in aud and 'short' not in aud                     # no dollar sign, no empty side
+    assert _money(header) == [-50.0, -500.0, 4_000.0, 130.0, 2_000.0, 5_000.0, -9_000.0]
+    for added in (RAW_DAILY, RAW_UNREALIZED, *RAW_POSITIONS, BASE_DAILY, BASE_UNREALIZED, BASE_VALUE):
+        assert added not in _money(header)                           # nothing added, nothing converted
+    assert _says_what_it_adds(header)
 
 
 # ---------------------------------------------------------------------------

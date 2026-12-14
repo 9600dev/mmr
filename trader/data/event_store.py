@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from enum import Enum
+from trader.data.currency_totals import fill_currency, ledger_by_currency, strategy_figures
 from trader.data.duckdb_store import DuckDBConnection
 # The pairing arithmetic is pure and lives in its own module, where it carries
 # contracts and is mutation-tested. Re-exported here: this is where every
@@ -13,6 +14,7 @@ from typing import Any, Dict, List, Optional
 
 import datetime as dt
 import json
+import logging
 
 
 class EventType(str, Enum):
@@ -233,8 +235,22 @@ class EventStore:
     # used to appear in `strategies pnl` as a strategy called "global".
     NON_STRATEGY_TAGS = ('', 'order', 'proposal', 'to_market', 'global', 'manual')
 
-    def realized_pnl_by_strategy(self) -> dict:
+    def realized_pnl_by_strategy(self, currency_of=None) -> dict:
         """Aggregate ORDER_FILLED events into per-strategy realized PnL.
+
+        Every figure is per (strategy, currency) and no rate is applied
+        (2026-12, BUG-58): a strategy whose trades are all in one currency has
+        the keys it always had and, when that currency is known, ``currency``;
+        one that traded several has
+        ``by_currency: {CCY: {the same keys}}``, ``mixed_currencies: True``
+        and NO ``realized_total`` / ``realized_today`` (``None``) - 100 USD
+        plus 100 AUD used to be reported as 200.0. A fill's currency is the
+        one recorded with it (every fill from 2026-12 on); for older fills
+        ``currency_of(conid)`` is asked - the catalogue's currency for that
+        conId when it has exactly one, else ''. Fills nothing is known about,
+        and an instrument recorded in two currencies, are ``unknown``, a
+        currency of its own: with no resolver a ledger of old rows is one
+        bucket per strategy, with exactly the keys it always had.
 
         Requires fills tagged with the strategy name via orderRef (approve
         derives it from proposal.metadata['strategy']); fills recorded before
@@ -263,6 +279,7 @@ class EventStore:
         # all-or-nothing per fill; annotate BOTH sides of a round trip or the
         # survivor shows up as an open lot / unmatched sell.
         kept, excluded = [], 0
+        recorded: Dict[Any, set] = {}
         for r in (rows or []):
             try:
                 meta = json.loads(r[6]) if r[6] else {}
@@ -279,43 +296,28 @@ class EventStore:
                 kept.append((*r[:4], fill_price_or_none(
                     r[4], price_evaluable=meta.get('price_evaluable', True)), r[5],
                     fill_order_key(meta, r[7])))
+                recorded.setdefault(r[1], set()).add(str(meta.get('currency') or ''))
         closed, open_lots, unmatched = pair_fills_long_only(kept)
 
-        today = dt.date.today()
-        strategies: Dict[str, dict] = {}
+        currencies: Dict[Any, str] = {}
 
-        def _bucket(name: str) -> dict:
-            return strategies.setdefault(name, {
-                'realized_total': 0.0, 'realized_today': 0.0,
-                'closed_trades': 0, 'wins': 0, 'open_lots': [],
-                'unevaluable_trades': 0, 'unevaluable_trades_today': 0,
-            })
+        def _currency(conid) -> str:
+            if conid not in currencies:
+                seen = frozenset(recorded.get(conid, ()))
+                catalogue = None
+                if currency_of is not None and not (seen - {''}):
+                    try:
+                        catalogue = currency_of(conid)
+                    except Exception as exc:   # a report: a catalogue that cannot be read is `unknown`
+                        logging.warning('strategies pnl: currency of conId %s not resolved: %s', conid, exc)
+                currencies[conid] = fill_currency(seen, catalogue if isinstance(catalogue, str) else None)
+            return currencies[conid]
 
-        for trade in closed:
-            b = _bucket(trade['strategy'])
-            b['closed_trades'] += 1
-            closed_at = trade['closed_at']
-            closed_today = (closed_at is not None
-                            and getattr(closed_at, 'date', None)
-                            and closed_at.date() == today)
-            if trade['pnl'] is None:
-                b['realized_total'] = None
-                b['wins'] = None
-                b['unevaluable_trades'] += 1
-                if closed_today:
-                    b['realized_today'] = None
-                    b['unevaluable_trades_today'] += 1
-            else:
-                if b['realized_total'] is not None:
-                    b['realized_total'] += trade['pnl']
-                if trade['pnl'] > 0 and b['wins'] is not None:
-                    b['wins'] += 1
-                if closed_today and b['realized_today'] is not None:
-                    b['realized_today'] += trade['pnl']
-        for lot in open_lots:
-            _bucket(lot['strategy'])['open_lots'].append(
-                {'conid': lot['conid'], 'quantity': lot['quantity'],
-                 'entry_price': lot['entry_price']})
+        by_currency = ledger_by_currency(
+            closed, open_lots, {row['conid']: _currency(row['conid']) for row in (*closed, *open_lots)},
+            today=dt.date.today())
+        strategies: Dict[str, dict] = {
+            name: strategy_figures(buckets) for name, buckets in by_currency.items()}
 
         return {
             'strategies': strategies,
