@@ -933,6 +933,44 @@ def test_a_fill_annotated_by_hand_with_the_flag_or_the_reason_alone_can_be_resto
     assert report['strategies']['orb_a']['realized_total'] == pytest.approx(7 * 1.75)
 
 
+@pytest.mark.xfail(strict=True, reason=(
+    'NEW-WP-17-1: EventStore.set_fill_exclusion raises TypeError for a fill whose stored annotation is '
+    'JSON but not an object (a list, text, a number, null), a fill the ledger keeps and pairs - so it '
+    'cannot be annotated out'))
+@pytest.mark.parametrize('metadata', ['[1, 2]', '"text"', '7', 'null'], ids=repr)
+def test_a_fill_whose_annotation_is_not_an_object_can_still_be_excluded(store, metadata):
+    """The ledger reads such an annotation as none: the fill stays in
+    (test_a_fill_whose_annotation_cannot_be_read_stays_in_the_ledger).
+    Excluding the fill should replace the annotation, as it does for one
+    that is not JSON at all
+    (test_a_fill_whose_annotation_cannot_be_read_can_still_be_excluded)."""
+    _raw_fill(store, 'BUY', 7, 31.5, 0, metadata=metadata)
+    _raw_fill(store, 'SELL', 7, 33.25, 1)
+    buy_id, _sell_id = sorted(e_id for (e_id,) in store.db.execute(
+        'SELECT id FROM trading_events ORDER BY id', [], fetch='all'))
+    assert store.realized_pnl_by_strategy()['excluded_fills'] == 0
+
+    assert store.set_fill_exclusion([buy_id], True, 'bad row') == 1
+    report = store.realized_pnl_by_strategy()
+    assert report['excluded_fills'] == 1 and report['unmatched_sells'] == 1
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'NEW-WP-17-2: EventStore.list_fills raises JSONDecodeError when one listed fill has an annotation '
+    'that is not JSON, and hands back a list, text, a number or None as the annotation of one that is '
+    'JSON but not an object - the listing `strategies fills` shows, for a fill the ledger keeps'))
+@pytest.mark.parametrize('metadata', ['not json', '[1, 2]', '"text"', '7', 'null'], ids=repr)
+def test_a_fill_whose_annotation_cannot_be_read_is_still_listed_with_no_annotation(store, metadata):
+    """The listing is where the id to exclude comes from. One row with an
+    annotation that cannot be read should cost that row its annotation, not
+    the operator the whole listing."""
+    _raw_fill(store, 'BUY', 7, 31.5, 0, metadata=metadata)
+    _raw_fill(store, 'SELL', 7, 33.25, 1)
+
+    listed = store.list_fills()
+    assert [(e.action, e.quantity, e.metadata) for e in listed] == [('SELL', 7, {}), ('BUY', 7, {})]
+
+
 def test_a_batch_refused_on_its_first_id_changes_nothing(store):
     """The part of all-or-nothing that holds today: nothing precedes the bad id."""
     buy_id, sell_id = _round_trip(store)
