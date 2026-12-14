@@ -339,6 +339,11 @@ class Trader():
         # the order journal cannot be asked (_run_order_intent); it is never
         # cleared, and it is gone at a restart.
         self._intents_with_reserved_orders: dict[str, set[int]] = {}
+        # Operator settlements taken while the order journal could not record
+        # them, by physical key: what the journal will be told (``record``),
+        # the claim as it was read (``row``) and whether a write of it is in
+        # flight. They hold for this process only (see _load_reservations).
+        self._pending_operator_settlements: Dict[tuple, dict] = {}
 
         self.zmq_strategy_client: RPCClient[strategy_bus.StrategyServiceApi]
         self.zmq_messagebus: MessageBusServer
@@ -2983,8 +2988,20 @@ class Trader():
         """Durable reservation rows (else the complete process cache) merged
         with the emergency journal. Reads stay off the IB loop. Returns
         ``(rows, journal_or_None, emergency_or_None)``; ``journal`` is None
-        when the durable read failed and the cache answered."""
+        when the durable read failed and the cache answered.
+
+        A settlement the operator made while the journal could not record it
+        (``_pending_operator_settlements``) is written here, by the first
+        durable read that succeeds, with its original reason, actor and
+        instant. Written or not, its claim is left out of what this returns
+        and out of the cache for as long as this process lives; it reserves
+        again only after a restart, where nothing remembers the act. The
+        wider listing shows it as settled and says where the record is."""
         journal = None
+        pending = self.__dict__.setdefault('_pending_operator_settlements', {})
+        # Every key that is pending NOW stays out of this read, whether or not
+        # its record lands below: the rows are read before that write.
+        held_out = dict(pending)
         try:
             journal = await asyncio.to_thread(self.server_order_journal)
             # reservations() is the unsettled read every capacity decision goes
@@ -2994,6 +3011,8 @@ class Trader():
                 rows = await asyncio.to_thread(journal.list_reservations, account, True)
             else:
                 rows = await asyncio.to_thread(journal.reservations, account)
+                rows = [row for row in rows
+                        if (row['intent_id'], row['client_id'], row['order_id']) not in held_out]
                 self._server_reservation_cache = (account, rows)
             self._reservation_cache_error = ''
             self._journal_recovered()
@@ -3007,6 +3026,26 @@ class Trader():
             # update the cache. A new process starts without this proof.
             rows = cached[1]
             logging.warning('durable capacity read failed; using complete process cache: %s', ex)
+        if journal is not None:
+            for key, entry in held_out.items():
+                if entry['writing'] or key not in pending:
+                    continue  # another read of this process is writing it: one row, never two
+                record = entry['record']
+                entry['writing'] = True
+                try:
+                    await asyncio.to_thread(
+                        journal.record_settlement, *key, account=record['account'], reason=record['reason'],
+                        actor=record['actor'],
+                        evidence=dict(record['evidence'], recorded_in_memory_at=record['settled_at']))
+                except Exception as ex:
+                    logging.warning('operator settlement of reservation %s is still held in memory only: '
+                                    'the order journal could not record it (%s)', key, ex)
+                else:
+                    pending.pop(key, None)
+                    logging.warning('operator settlement of reservation %s, taken in memory at %s, '
+                                    'is now recorded in the order journal', key, self._iso(record['settled_at']))
+                finally:
+                    entry['writing'] = False
         emergency = getattr(self, '_emergency_order_journal', None)
         merged = {(r['intent_id'], r['client_id'], r['order_id']): r for r in rows}
         emergency_rows = [] if emergency is None else (
@@ -3021,6 +3060,14 @@ class Trader():
                 counts = (previous['leg_count'], row['leg_count'])
                 row = dict(row, leg_count=max(counts) if all(counts) else 0)
             merged[key] = row
+        for key, entry in held_out.items():
+            if not include_settled:
+                merged.pop(key, None)
+            elif entry['record']['account'] == account:
+                # Settled: by its journal row when the write above landed,
+                # else by this process's own record (the cache has dropped it).
+                merged[key] = dict(merged.get(key) or entry['row'], settled=1,
+                                   settlement_pending=key in pending)
         return list(merged.values()), journal, emergency
 
     def _reservation_view(self, account: str, rows: list[dict]) -> dict:
@@ -3326,7 +3373,11 @@ class Trader():
         None), and ``blocking``: whether it currently reserves executable
         capacity on its instrument, computed by the SAME classification the
         reduction coordinator uses. A blocking row with ``observation`` None
-        is the phantom-send signature. Read-only: it never settles anything.
+        is the phantom-send signature. It settles nothing itself; like every
+        reservation read, it is where a settlement the operator made while
+        the journal was down gets written once the journal answers. Until
+        then such a claim is listed (with ``include_settled``) as settled,
+        with a note saying the record is in memory.
         """
         account = account or self.ib_account
         rows, _journal, _emergency = await self._load_reservations(account, include_settled)
@@ -3338,7 +3389,9 @@ class Trader():
             blocking = False
             reserved: Optional[float] = None
             note: Optional[str] = None
-            if reservation.get('settled'):
+            if reservation.get('settlement_pending'):
+                note = 'settled by the operator in memory; not yet in the journal'
+            elif reservation.get('settled'):
                 note = 'settled'
             elif verdict['settle']:
                 note = f'retired on next evaluation: {verdict["settle_reason"]}'
@@ -3379,9 +3432,13 @@ class Trader():
                                        reason: str) -> dict:
         """Explicit operator retirement of a reservation that has NO broker
         observation. Never invoked automatically. Refused while the broker
-        view is incomplete, while any tracker observation or session trade
-        matches the identity, or when the settlement cannot be made durable
-        with its reason. Serialized with placements so it cannot race a
+        view is incomplete, or while any tracker observation, session trade
+        or working order matches the identity. It is NOT refused for want of
+        a durable write: while the order journal cannot be read or written
+        the settlement is taken in memory (``durable: False`` in the reply,
+        the journal's reason in ``evidence['journal_error']``, a WARNING),
+        holds for this process, and is written by the first reservation read
+        that succeeds. Serialized with placements so it cannot race a
         capacity evaluation."""
         if not isinstance(reason, str) or not reason.strip():
             return {'settled': False, 'error': 'a non-empty reason is required'}
@@ -3432,19 +3489,37 @@ class Trader():
                     return {'settled': False,
                             'error': f'refused: a working broker order matches this identity '
                                      f'({working[0].orderStatus.status})'}
-            if journal is None:
-                return {'settled': False,
-                        'error': 'refused: execution journal unavailable; a settlement must be durable'}
             evidence = dict(rule='operator', broker_view_complete=True, boot_id=_BOOT_ID,
                             conid=conid, action=verdict['side'], quantity=verdict['quantity'],
                             reserved_at=target.get('reserved_at'), created_at=target.get('created_at'))
-            try:
-                record = await asyncio.to_thread(
-                    journal.record_settlement, *key, account=account, reason=reason,
-                    actor='operator', evidence=evidence)
-            except Exception as ex:
-                self._journal_degraded = str(ex)
-                return {'settled': False, 'error': f'settlement not persisted: {ex}'}
+            # Every refusal is above this line. From here the operator's
+            # attested act stands: in the journal when it can be written,
+            # else in this process, to be written by the first reservation
+            # read that succeeds (_load_reservations). An exit the claim was
+            # deferring does not wait for the journal.
+            unwritten = ''
+            record: dict = {}
+            if journal is None:
+                unwritten = (getattr(self, '_reservation_cache_error', '')
+                             or 'the order journal cannot be reached')
+            else:
+                try:
+                    record = await asyncio.to_thread(
+                        journal.record_settlement, *key, account=account, reason=reason,
+                        actor='operator', evidence=evidence)
+                except Exception as ex:
+                    self._journal_degraded = str(ex)
+                    unwritten = str(ex) or type(ex).__name__
+            if unwritten:
+                record = dict(intent_id=key[0], client_id=key[1], order_id=key[2], account=account,
+                              reason=reason.strip(), actor='operator',
+                              evidence=dict(evidence, journal_error=unwritten), settled_at=time.time())
+                self.__dict__.setdefault('_pending_operator_settlements', {})[key] = dict(
+                    record=dict(record), row=dict(target), writing=False)
+                logging.warning('RESERVATION SETTLED by operator IN MEMORY ONLY: intent %s client %s order %s: '
+                                'the order journal could not record it (%s). It holds for this process and is '
+                                'written when the journal answers; after a restart before that, the claim '
+                                'reserves again', key[0], key[1], key[2], unwritten)
             if emergency is not None:
                 emergency.settle_reservations([key])
             cached = getattr(self, '_server_reservation_cache', None)
@@ -3463,7 +3538,7 @@ class Trader():
                           'account': record['account'], 'reason': record['reason'],
                           'evidence': record.get('evidence', {}), 'settled_at': record['settled_at']})
             record['settled_at'] = self._iso(record['settled_at'])
-            return {'settled': True, **record, 'observation': None}
+            return {'settled': True, 'durable': not unwritten, **record, 'observation': None}
 
     async def _mirror_audit_event(self, event_type_name: str, *, strategy_name: str, conid: Any = 0,
                                   action: Any = '', quantity: Any = 0.0, order_id: Any = 0,

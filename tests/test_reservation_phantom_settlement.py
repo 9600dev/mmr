@@ -179,22 +179,38 @@ async def test_settlement_refused_when_ib_async_saw_the_identity_this_session(ph
 
 
 @pytest.mark.asyncio
-async def test_settlement_refused_when_not_durable(phantom_server, monkeypatch):
-    """An in-memory-only release would come back after a restart and would
-    have let a close through in between: no durable audit row, no release."""
+async def test_settlement_is_taken_in_memory_when_it_cannot_be_made_durable(phantom_server, monkeypatch):
+    """Owner decision 17b (2026-12-13): "`reservations settle --attest`
+    accepted in memory while the journal is down". The operator's attested
+    act stands although its audit row cannot be written: the claim stops
+    reserving in this process, the reply says the record is not durable, and
+    the row is written - once - by the first reservation read that succeeds.
+
+    (Until then this test was ``test_settlement_refused_when_not_durable``
+    and required the refusal "settlement not persisted".)"""
     server = phantom_server.make()
     sent = await uncertain_stop(server)
     journal = server.server_order_journal()
+    record_settlement = journal.record_settlement
     monkeypatch.setattr(journal, 'record_settlement',
                         lambda *args, **kwargs: (_ for _ in ()).throw(OSError('database is locked')))
 
-    refused = await server.settle_order_reservation('uncertain-stop', 7, sent.orderId, 'x')
+    taken = await server.settle_order_reservation('uncertain-stop', 7, sent.orderId, 'x')
 
-    assert refused['settled'] is False and 'not persisted' in refused['error']
-    monkeypatch.undo()
-    assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 40
-    assert journal.settlements(server.ib_account) == []
-    assert not (await _close(server)).is_success()
+    assert taken['settled'] is True and taken['durable'] is False, taken
+    assert 'database is locked' in taken['evidence']['journal_error']
+    assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 0, 'the capacity reads 0 in this process'
+    assert journal.settlements(server.ib_account) == [], 'no settlement row until a read succeeds'
+    monkeypatch.setattr(journal, 'record_settlement', record_settlement)
+    assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 0
+    audit, = journal.settlements(server.ib_account)
+    assert (audit['intent_id'], audit['actor'], audit['reason']) == ('uncertain-stop', 'operator', 'x')
+    assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 0
+    assert len(journal.settlements(server.ib_account)) == 1, 'exactly one afterwards'
+    result = await _close(server)
+    assert result.is_success(), result.error
+    trade, = server.placed
+    assert trade.order.action == 'SELL' and trade.order.totalQuantity == 40
 
 
 # --- the narrow automatic settlement -----------------------------------------

@@ -351,8 +351,9 @@ async def test_nothing_is_released_while_the_journal_cannot_be_reached(server, c
 async def test_shares_are_never_released_without_the_record(server, clock, monkeypatch, outage):
     """"Retired DURABLY with its reason, or not at all": while the reason
     cannot be written the 40 shares are still spoken for, on that same
-    evaluation, and a close of the same shares waits. The operator path
-    refuses in this situation (test_settlement_refused_when_not_durable)."""
+    evaluation, and a close of the same shares waits. The operator's own
+    attested settlement is a different act and is taken in memory in this
+    situation (test_settlement_is_taken_in_memory_when_it_cannot_be_made_durable)."""
     await _send_that_never_arrived(server, clock, age=1)
     assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 40
     clock.now += GRACE
