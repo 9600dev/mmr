@@ -3038,12 +3038,14 @@ class AutoExecutor:
 
         The record below writes the rule as ``value.isoformat() if value else
         None``: a value that is no time and is empty or zero becomes "no time
-        rule". It is not refused and not changed here;
-        ``signal_codec.close_by_time_note`` words what happens, and it is
-        logged once per strategy, instrument, level and value. A strategy run
-        in its own process had this said by that process: what crosses from
-        there is already none, and gets no second line. A report must not cost
-        the entry, so nothing raised here leaves this method.
+        rule", and a time of day that names a zone is written without it and
+        read on the session clock. Neither is refused and neither is changed
+        here; ``signal_codec.close_by_time_note`` words what happens, and it
+        is logged once per strategy, instrument, level and value. A strategy
+        run in its own process had this said by that process: what crosses
+        from there is already none, or a time without a zone, and gets no
+        second line. A report must not cost the entry, so nothing raised here
+        leaves this method.
         """
         try:
             note = close_by_time_note(work.close_by_time, work.bar_ts)

@@ -166,8 +166,8 @@ def close_by_time_note(close_by_time: Any, session_bar: Any) -> Optional[Dict[st
 
     The wire form above and the executor's record of an entry both write the
     rule with ``value.isoformat() if value else None``. Nothing is refused by
-    that; a value that is no time and is empty or zero is changed by it into
-    "no rule" without a word. This says the word, and decides
+    that; a value that is no time, or a time whose zone that text does not
+    carry, is changed by it without a word. This says the word, and decides
     nothing: the caller logs the note and goes on exactly as before. It is
     asked where the value is still whole - in the strategy's own process
     before the signal is flattened, and in the executor for a strategy run
@@ -180,9 +180,16 @@ def close_by_time_note(close_by_time: Any, session_bar: Any) -> Optional[Dict[st
 
     * A value that is not a time and is empty or zero (``''``, ``0``,
       ``False``) is read as "no time rule": ERROR.
+    * A time of day whose zone ``isoformat()`` drops (a NAMED zone: its offset
+      depends on the date, and a time of day has none) is read on the session
+      clock: ERROR when that is another instant on the bar's day than the one
+      the strategy named, or when the two cannot be compared; WARNING when it
+      is the same instant.
 
-    Not said here: ``None`` and a time of day (midnight is a time); any other
-    value (``isoformat`` fails on it, or the reader of its text does).
+    Not said here: ``None`` and a time without a zone (nothing is lost;
+    midnight is a time); a time that states a fixed UTC offset (its text keeps
+    the offset, and the holding's record says so when it drops the rule); any
+    other value (``isoformat`` fails on it, or the reader of its text does).
 
     Never raises: a value whose truth, text or zone cannot be read gets no
     note, and the conversion that follows fails on it as it always did.
@@ -196,7 +203,43 @@ def close_by_time_note(close_by_time: Any, session_bar: Any) -> Optional[Dict[st
             shown = repr(close_by_time)[:NOTE_VALUE_LIMIT]
             return {'level': 'ERROR', 'value': shown,
                     'text': f'close_by_time={shown} is not a time of day: the holding has no time exit'}
+        zone = close_by_time.tzinfo
+        if zone is None or close_by_time.utcoffset() is not None:
+            return None
+        wall = close_by_time.replace(tzinfo=None)
+        carried = str(zone)[:NOTE_VALUE_LIMIT]
+        session_zone = getattr(session_bar, 'tzinfo', None)
+        said = f'close_by_time={wall.isoformat()} carried the time zone {carried}, which is dropped: the time exit is '
+        if session_zone is None:
+            said += 'read on the clock of its bars, which states no zone'
+        else:
+            said += f'read on the session clock ({str(session_zone)[:NOTE_VALUE_LIMIT]})'
+        later = _read_later_by(wall, zone, session_zone, session_bar)
+        if later is None:
+            level, said = 'ERROR', said + '; whether that is the instant the strategy named could not be established'
+        elif later == dt.timedelta(0):
+            level, said = 'WARNING', said + f', the same instant on {session_bar.date().isoformat()}'
+        else:
+            minutes = abs(later) // dt.timedelta(minutes=1)
+            level = 'ERROR'
+            said += (f', {minutes // 60}h{minutes % 60:02d} {"later" if later > dt.timedelta(0) else "earlier"} '
+                     f'than the instant the strategy named on {session_bar.date().isoformat()}')
+        return {'level': level, 'value': f'{wall.isoformat()} {carried}', 'text': said}
+    except Exception:
         return None
+
+
+def _read_later_by(wall: dt.time, named_zone: Any, session_zone: Any, session_bar: Any) -> Optional[dt.timedelta]:
+    """How much LATER the time of day ``wall`` falls on the session clock than
+    in the zone the strategy named, on the day of ``session_bar``; negative
+    when it falls earlier, ``None`` when either zone cannot say (no session
+    zone, no date, a wall time a zone skips or repeats and refuses to place)."""
+    try:
+        moment = dt.datetime.combine(session_bar.date(), wall)
+        named, read = named_zone.utcoffset(moment), session_zone.utcoffset(moment)
+        if not isinstance(named, dt.timedelta) or not isinstance(read, dt.timedelta):
+            return None
+        return named - read
     except Exception:
         return None
 
