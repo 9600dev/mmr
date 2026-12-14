@@ -23,8 +23,9 @@ THE HARMS
   tracker or driver handler on the live connection.
 * INHERITED: the new connection is believed to have said what the old one
   said - its broken farms, its "IBKR connection lost".
-* TRIGGER-HAPPY: a connection that had answered is closed for silence before
-  four requests in a row went unanswered on it.
+* TRIGGER-HAPPY: a connection is closed for silence before four requests in a
+  row went unanswered ON IT - whether or not it had answered one, and whatever
+  an earlier connection, or the outage before it, left unanswered.
 * UNDEAD: after shutdown, something connects again.
 * STRANGER: a connection made somewhere else, under another client id, or for
   no account or another one. The orders the service placed belong to the
@@ -72,12 +73,15 @@ checked after every step
 here cannot go back to being about that other trader without this file
 saying so.
 
-Two regions are deliberately not generated, because the properties are false
-there today and are pinned elsewhere as strict expected failures: the
-unanswered-probe count carried into a fresh connection (BUG-104 - so
-TRIGGER-HAPPY is stated only for a connection that has answered at least
-once), and the book's handler being attached more than once (BUG-105 - so
-TWICE does not count the book). The first connect is made cleanly: a setup
+One region is deliberately not generated, because the property is false
+there today and is pinned elsewhere as a strict expected failure: the book's
+handler being attached more than once (BUG-105 - so TWICE does not count the
+book). (Until owner decision 17c - "four unanswered requests made on that
+connection; requests made while disconnected neither counted nor reported" -
+there was a second: the unanswered-probe count was carried into a fresh
+connection, BUG-104, and TRIGGER-HAPPY was stated only for a connection that
+had answered at least once. It is stated for every connection now.) The first
+connect is made cleanly: a setup
 that fails at the FIRST connect is another package's subject (owner decision
 17a: in a trader that ``Trader.connect()`` started it is said at ERROR and
 the reconnect path is forced to run it again -
@@ -607,9 +611,10 @@ class ReconnectDriver(RuleBasedStateMachine):
             outcomes = session.outcomes_of('currentTime')
             assert outcomes and outcomes[-1] == 'silent', (
                 f'connection {session.index} was closed by the trader while IB was answering it: {outcomes}')
-            if 'answered' in outcomes:
-                last_answer = len(outcomes) - 1 - outcomes[::-1].index('answered')
-                assert len(outcomes) - 1 - last_answer >= SILENT_PROBES_BEFORE_RECONNECT, outcomes
+            last_answer = len(outcomes) - 1 - outcomes[::-1].index('answered') if 'answered' in outcomes else -1
+            assert len(outcomes) - 1 - last_answer >= SILENT_PROBES_BEFORE_RECONNECT, (
+                f'connection {session.index} was closed by the trader after fewer than four unanswered '
+                f'requests in a row of its own: {outcomes}')
 
     @invariant()
     def after_shutdown_nothing_connects_again(self) -> None:
@@ -778,6 +783,27 @@ def test_pinned_one_answer_then_four_unanswered_requests_close_the_connection_at
     assert first.closed_by == 'client' and first.index not in state.forced
     assert first.outcomes_of('currentTime') == ['answered', 'silent', 'silent', 'silent', 'silent']
     assert second.closed_by is None
+
+
+def test_pinned_a_fresh_connection_is_not_closed_for_what_the_outage_before_it_left_unanswered():
+    """TRIGGER-HAPPY for a connection that has not answered yet (BUG-104, owner
+    decision 17c), as one sequence: two answered requests; the socket drops
+    and four attempts are refused, a 62 s outage in which the old connection's
+    heartbeat fires twice; then the fresh connection's first three live
+    requests get no answer. Until the count belonged to one connection the
+    two requests made while the socket was down were counted ("Not
+    connected"), and the fresh connection was closed at its SECOND unanswered
+    request: ['silent', 'silent']. Three of its own leave it open, and the
+    fourth request is answered on it."""
+    state = _run(lambda machine: machine.time_passes(seconds=61.0),
+                 lambda machine: machine.the_socket_drops_and_the_reconnect_meets_trouble(
+                     connect_failures=['refuse'] * 4, setup_failures=[]),
+                 lambda machine: machine.the_next_live_requests_get_no_answer(silent=3),
+                 lambda machine: machine.time_passes(seconds=125.0))
+    first, fresh = state.gateway.sessions
+    assert first.closed_by != 'client'
+    assert fresh.closed_by is None, f'closed by the {fresh.closed_by} after {fresh.outcomes_of("currentTime")}'
+    assert fresh.outcomes_of('currentTime')[:4] == ['silent', 'silent', 'silent', 'answered']
 
 
 def test_pinned_three_unanswered_requests_and_then_an_answer_close_nothing_however_often():
