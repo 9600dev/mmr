@@ -62,12 +62,12 @@ def _rate_rows(form, value, currency='USD'):
 
 
 def _account(rate_rows, cash_tag='$LEDGER-CashBalance'):
-    """A CAD account holding 5,000 CAD and 5,000 USD, with the given USD rate rows."""
+    """A CAD account holding 4,250 CAD and 4,250 USD, with the given USD rate rows."""
     return [
-        _av('NetLiquidation', '11800', 'CAD'),
-        _av(cash_tag, '5000', 'CAD'),
-        _av(cash_tag, '5000', 'USD'),
-        _av(cash_tag, '11800', 'BASE'),
+        _av('NetLiquidation', '10030', 'CAD'),
+        _av(cash_tag, '4250', 'CAD'),
+        _av(cash_tag, '4250', 'USD'),
+        _av(cash_tag, '10030', 'BASE'),
         _av('$LEDGER-ExchangeRate', '1.00', 'CAD'),
         *rate_rows,
     ]
@@ -79,13 +79,13 @@ def _account(rate_rows, cash_tag='$LEDGER-CashBalance'):
 @pytest.mark.parametrize('value', NO_RATE, ids=NO_RATE_IDS)
 def test_a_rate_row_that_holds_no_rate_gives_an_empty_rate_and_base_value(value, form):
     """The measured case is the marker: an exchange rate of 2,147,483,647 and a base value of
-    10,737,418,235,000 for 5,000 USD, summed into the total."""
+    10,737,418,235,000 for 4,250 USD, summed into the total."""
     out = _view(_account(_rate_rows(form, value)))
     usd = out['currencies']['USD']
     assert usd == {'cash': 4250.0, 'exchange_rate': None, 'base_value': None}
     # the other currency is untouched, and the total is that currency alone
-    assert out['currencies']['CAD'] == {'cash': 4250.0, 'exchange_rate': 1.0, 'base_value': 5000.0}
-    assert out['total_base_value'] == pytest.approx(3100.0)
+    assert out['currencies']['CAD'] == {'cash': 4250.0, 'exchange_rate': 1.0, 'base_value': 4250.0}
+    assert out['total_base_value'] == pytest.approx(4250.0)
     assert out['total_partial'] is True
 
 
@@ -95,8 +95,8 @@ def test_a_ledger_row_that_holds_no_rate_does_not_hide_a_real_plain_row(value):
     win whatever it held."""
     out = _view(_account([_av('ExchangeRate', '1.36', 'USD'), _av('$LEDGER-ExchangeRate', value, 'USD')]))
     assert out['currencies']['USD'] == {'cash': 4250.0, 'exchange_rate': 1.36,
-                                        'base_value': pytest.approx(6800.0)}
-    assert out['total_base_value'] == pytest.approx(11800.0)
+                                        'base_value': pytest.approx(5780.0)}
+    assert out['total_base_value'] == pytest.approx(10030.0)
     assert out['total_partial'] is False
 
 
@@ -107,8 +107,8 @@ def test_the_base_currency_is_at_one_whatever_its_own_rate_row_holds(value):
         _av('$LEDGER-CashBalance', '4250', 'CAD'),
         _av('$LEDGER-ExchangeRate', value, 'CAD'),
     ])
-    assert out['currencies'] == {'CAD': {'cash': 3100.0, 'exchange_rate': 1.0, 'base_value': 3100.0}}
-    assert out['total_base_value'] == pytest.approx(3100.0)
+    assert out['currencies'] == {'CAD': {'cash': 4250.0, 'exchange_rate': 1.0, 'base_value': 4250.0}}
+    assert out['total_base_value'] == pytest.approx(4250.0)
     assert out['total_partial'] is False
 
 
@@ -148,7 +148,7 @@ def test_a_currency_with_no_rate_row_at_all_makes_the_total_partial():
     """Already left out of the total before; nothing said so."""
     out = _view(_account([]))
     assert out['currencies']['USD'] == {'cash': 4250.0, 'exchange_rate': None, 'base_value': None}
-    assert out['total_base_value'] == pytest.approx(3100.0)
+    assert out['total_base_value'] == pytest.approx(4250.0)
     assert out['total_partial'] is True
 
 
@@ -170,10 +170,10 @@ def test_healthy_rows_are_shown_as_they_were(form, cash_tag):
         'account': ACCOUNT,
         'base_currency': 'CAD',
         'currencies': {
-            'CAD': {'cash': 3100.0, 'exchange_rate': 1.0, 'base_value': 3100.0},
-            'USD': {'cash': 4250.0, 'exchange_rate': 1.36, 'base_value': pytest.approx(6800.0)},
+            'CAD': {'cash': 4250.0, 'exchange_rate': 1.0, 'base_value': 4250.0},
+            'USD': {'cash': 4250.0, 'exchange_rate': 1.36, 'base_value': pytest.approx(5780.0)},
         },
-        'total_base_value': pytest.approx(11800.0),
+        'total_base_value': pytest.approx(10030.0),
         'total_partial': False,
         'consolidated': False,
     }
@@ -190,12 +190,12 @@ def test_a_cash_row_that_holds_no_number_gives_no_cash_figure(value, cash_tag):
     """The marker was shown as 2,147,483,647.00 USD of cash, worth 2,920,577,759.92 CAD."""
     out = _view([
         _av('NetLiquidation', '4250', 'CAD'),
-        _av(cash_tag, '5000', 'CAD'),
+        _av(cash_tag, '4250', 'CAD'),
         _av(cash_tag, value, 'USD'),
         _av('$LEDGER-ExchangeRate', '1.36', 'USD'),
     ])
-    assert out['currencies'] == {'CAD': {'cash': 3100.0, 'exchange_rate': 1.0, 'base_value': 3100.0}}
-    assert out['total_base_value'] == pytest.approx(3100.0)
+    assert out['currencies'] == {'CAD': {'cash': 4250.0, 'exchange_rate': 1.0, 'base_value': 4250.0}}
+    assert out['total_base_value'] == pytest.approx(4250.0)
 
 
 @pytest.mark.parametrize('value', NO_NUMBER)
