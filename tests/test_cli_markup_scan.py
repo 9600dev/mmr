@@ -48,7 +48,7 @@ _NUMBER_SPEC = re.compile(r'[dfgGeE%xXobn,]$')
 #: one of MMR's own words and returns MMR's own words or markup).
 OWN_WORDS_CALLS = frozenset({
     'escape', 'len', 'int', 'float', 'round', 'abs', 'sum', 'bool', 'range',
-    '_size_in_full', '_price_in_full', '_amount_text', '_outcome_markup', '_market_session_label',
+    'figure_in_full', '_size_in_full', '_price_in_full', '_signed_in_full', '_amount_text', '_outcome_markup', '_market_session_label',
     '_fmt', '_fmt_price', '_fmt_volume', '_fmt_time', '_fmt_financial_value',
     # "This is markup, on purpose": the caller answers for what it wraps.
     '_Markup',

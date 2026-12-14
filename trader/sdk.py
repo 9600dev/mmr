@@ -44,6 +44,35 @@ import zmq
 logger = logging.getLogger(__name__)
 
 
+def figure_in_full(value: Any) -> str:
+    """A size or a price with every digit it has, its sign, and no exponent:
+    100.0 -> '100', 7.5 -> '7.5', 12345.67 -> '12345.67', 1234567.0 ->
+    '1234567', -2.5 -> '-2.5', 1e22 -> '10000000000000000000000'.
+
+    What a command shows of an order is the figure the order carries. ``:g``
+    wrote six significant digits (12345.67 -> '12345.7', 1234567 ->
+    '1.23457e+06'), ``:.0f`` and ``int()`` wrote whole numbers (2.5 -> '2',
+    7.5 -> 7): the operator was asked about, and told, a number that was not
+    the one sent. Read back as a number, the text is the number.
+
+    It NEVER raises - in `close` and `resize-positions` it runs before the
+    order is sent. What is not a finite number is written as ``:g`` wrote it
+    ('nan', 'inf'); what is not a number at all is written '?' (the old
+    formats raised on it), so the text never holds anything but digits, a
+    sign, a point and those words.
+    """
+    try:
+        from decimal import Decimal
+        number = float(value)
+        if not math.isfinite(number):
+            return f'{number:g}'
+        text = format(Decimal(repr(number)), 'f')
+        text = text.rstrip('0').rstrip('.') if '.' in text else text
+        return '0' if text == '-0' else text
+    except Exception:        # not a number: never fail the command for a figure
+        return '?'
+
+
 def tick_is_for(tick: Any, con_id: int) -> bool:
     """Is this published tick the instrument a subscriber asked for?
 
@@ -3270,7 +3299,7 @@ class MMR:
     @staticmethod
     def _ambiguous_position_error(symbol: str, rows: pd.DataFrame) -> str:
         listings = ', '.join(
-            f"conId {int(r['conId'])} ({r.get('currency', '') or '?'}, {float(r['position']):g})"
+            f"conId {int(r['conId'])} ({r.get('currency', '') or '?'}, {figure_in_full(float(r['position']))})"
             for _, r in rows.iterrows())
         return (f'{symbol} names more than one open position: {listings}. '
                 f'Pass the conId (`mmr close {symbol} --conid <id>`).')

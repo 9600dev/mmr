@@ -18,7 +18,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from rich.markup import escape
-from trader.sdk import MMR
+from trader.sdk import MMR, figure_in_full
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import argparse
@@ -2741,9 +2741,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     lmt = _safe_float(row.get('lmtPrice'))
                     aux = _safe_float(row.get('auxPrice'))
                     if lmt:
-                        price_parts.append(f'limit ${lmt:.2f}')
+                        price_parts.append(f'limit ${_price_in_full(lmt)}')
                     if aux:
-                        price_parts.append(f'stop ${aux:.2f}')
+                        price_parts.append(f'stop ${_price_in_full(aux)}')
                     price_str = ', '.join(price_parts) if price_parts else 'MARKET'
 
                     # Order value and account %
@@ -2820,14 +2820,14 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     filled = _safe_float(row.get('filled')) or 0
                     if filled > 0:
                         avg = _safe_float(row.get('avgFillPrice'))
-                        fill_str = f'  [dim]filled {filled:.0f}/{qty:.0f}' + (f' @ ${avg:.2f}' if avg else '') + '[/dim]'
+                        fill_str = f'  [dim]filled {_size_in_full(filled)}/{_size_in_full(qty)}' + (f' @ ${avg:.2f}' if avg else '') + '[/dim]'
 
                     # Company name line
                     name_str = f'  [dim]{escape(str(name))}[/dim]' if name else ''
 
                     console.print(
                         f'  [bold]#{escape(str(oid))}[/bold] [{action_color}]{escape(str(action))}[/{action_color}] '
-                        f'[bold]{escape(str(sym))}[/bold] x{qty:.0f} {escape(str(otype))} ({price_str}) '
+                        f'[bold]{escape(str(sym))}[/bold] x{_size_in_full(qty)} {escape(str(otype))} ({price_str}) '
                         f'[{status_style}]{escape(str(status))}[/{status_style}] '
                         f'[dim]{escape(str(row.get("tif", "")))}[/dim]'
                         f'{value_str}{market_str}{parent_str}{fill_str}{name_str}'
@@ -3749,16 +3749,16 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
                 fill = detail.get('fill')
                 if fill:
                     _px = fill.get('avg_fill_price')
-                    _px_s = f' @ {_px:.4g}' if _px else ''
+                    _px_s = f' @ {figure_in_full(_px)}' if _px else ''
                     console.print(f'  fill outcome:     {_outcome_markup(fill.get("outcome"))}'
-                                  f'  (filled {fill.get("filled_quantity") or 0:g}{_px_s})')
+                                  f'  (filled {figure_in_full(fill.get("filled_quantity") or 0)}{_px_s})')
                     # Bracket / stop legs trade the other side; their fills
                     # are not part of the entry's fill above.
                     _exit_q = fill.get('exit_filled_quantity')
                     if _exit_q:
                         _exit_px = fill.get('exit_avg_fill_price')
-                        _exit_px_s = f' @ {_exit_px:.4g}' if _exit_px else ''
-                        console.print(f'  exit legs filled: {_exit_q:g}{_exit_px_s}')
+                        _exit_px_s = f' @ {figure_in_full(_exit_px)}' if _exit_px else ''
+                        console.print(f'  exit legs filled: {figure_in_full(_exit_q)}{_exit_px_s}')
                 rejection_reason = detail.get('rejection_reason')
                 if rejection_reason:
                     console.print(f'  rejection_reason: {escape(str(rejection_reason))}')
@@ -3822,14 +3822,14 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
     for p in props:
         # Size
         if p.quantity is not None and p.quantity == p.quantity:
-            size = f'{p.quantity:g} shares'
+            size = f'{figure_in_full(p.quantity)} shares'
         elif p.amount is not None and p.amount == p.amount:
             size = _amount_text(p.amount)
         else:
             size = '?'
 
         # Order type
-        order_desc = 'MARKET' if p.execution.order_type == 'MARKET' else f'LIMIT @{p.execution.limit_price:g}'
+        order_desc = 'MARKET' if p.execution.order_type == 'MARKET' else f'LIMIT @{figure_in_full(p.execution.limit_price)}'
 
         # Exit
         exit_abbrev = {'NONE': '', 'BRACKET': 'bracket', 'TRAILING_STOP': 'trailing stop', 'STOP_LOSS': 'stop loss'}
@@ -3867,11 +3867,11 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
             last = snapshot.get('last')
             parts = []
             if bid is not None and bid == bid:  # not NaN
-                parts.append(f'bid {bid:g}')
+                parts.append(f'bid {figure_in_full(bid)}')
             if ask is not None and ask == ask:
-                parts.append(f'ask {ask:g}')
+                parts.append(f'ask {figure_in_full(ask)}')
             if last is not None and last == last:
-                parts.append(f'last {last:g}')
+                parts.append(f'last {figure_in_full(last)}')
             if parts:
                 details.append(f'[dim]{" / ".join(parts)}[/dim]')
 
@@ -4338,7 +4338,7 @@ def _strategy_close_line(report: dict) -> str:
     """One line for a close carried out by a strategy's executor."""
     name, status = report.get('strategy'), report.get('status')
     quantity = report.get('quantity')
-    held = f'{float(quantity):g} held by ' if isinstance(quantity, (int, float)) else ''
+    held = f'{figure_in_full(float(quantity))} held by ' if isinstance(quantity, (int, float)) else ''
     if status == 'SUBMITTED':
         tail = f'order(s) {report.get("order_ids")}'
     elif status == 'CLOSED':
@@ -4452,7 +4452,9 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
             f'{abs(pos_size)}; clamping to {abs(pos_size)} to avoid flipping the '
             f'position.[/yellow]')
 
-    ok = _confirm(f'Close {symbol} ({close_qty:g} shares) at market? [y/N] ', args.yes)
+    # The size asked about, and reported below, is the size sent - every digit
+    # of it (``_size_in_full`` cannot raise: it runs before the order goes out).
+    ok = _confirm(f'Close {symbol} ({_size_in_full(close_qty)} shares) at market? [y/N] ', args.yes)
     if ok is None:
         print_status(f'close {symbol}: confirmation required — pass --yes for non-interactive use',
                      success=False)
@@ -4478,7 +4480,7 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
     if result.is_success():
         only_strategies = bool(by_strategy) and info['order_id'] is None
         message = (f'close {symbol}: handed to the strategy executor - ' + '; '.join(strategy_lines)
-                   if only_strategies else f'close {symbol} {close_qty:g}: submitted')
+                   if only_strategies else f'close {symbol} {_size_in_full(close_qty)}: submitted')
         if _json_mode:
             data = {'success': True, 'symbol': symbol, 'quantity': close_qty, **info, 'message': message}
             if by_strategy:
@@ -4488,7 +4490,7 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
             print(_json_dumps(data))
         else:
             if not only_strategies:
-                console.print(f'[green]Close {escape(str(symbol))} {close_qty:g}: submitted — order '
+                console.print(f'[green]Close {escape(str(symbol))} {_size_in_full(close_qty)}: submitted — order '
                               f'{escape(str(info["order_id"]))}, {escape(str(info["broker_status"]))}[/green]')
             for report, line in zip(by_strategy, strategy_lines):
                 color = 'green' if report.get('status') in ('SUBMITTED', 'CLOSED') else 'yellow'
@@ -4525,6 +4527,25 @@ def _size_in_full(position) -> str:
         return text.rstrip('0').rstrip('.') if '.' in text else text
     except Exception:
         return f'{size:.0f}'
+
+
+def _price_in_full(value) -> str:
+    """A price as the order holds it, with at least the two decimals a price
+    was always shown with: 165.0 -> '165.00', 1.08 -> '1.08', 1.08345 ->
+    '1.08345' (it read '1.08'), 0.004 -> '0.004' (it read '0.00'). Never
+    raises (``figure_in_full``)."""
+    text = figure_in_full(value)
+    whole, point, decimals = text.partition('.')
+    if not whole.lstrip('-').isdigit() or (point and not decimals.isdigit()):
+        return text                 # 'nan', 'inf', not a number: as it is
+    return f'{whole}.{decimals.ljust(2, "0")}'
+
+
+def _signed_in_full(value) -> str:
+    """A change of size in full, with its sign: -2.5 -> '-2.5' (it read '-2'),
+    40.0 -> '+40', 0 -> '+0'. Never raises (``figure_in_full``)."""
+    text = figure_in_full(value)
+    return text if text.startswith('-') or not text[:1].isdigit() else f'+{text}'
 
 
 def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
@@ -4671,7 +4692,7 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
             console.print(f'[yellow]{escape(str(msg))}[/yellow]')
         return
     if pos_size and args.quantity and abs(args.quantity) > abs(pos_size):
-        msg = f'{symbol}: requested {abs(args.quantity):g} exceeds position size {abs(pos_size):g}'
+        msg = f'{symbol}: requested {_size_in_full(args.quantity)} exceeds position size {_size_in_full(pos_size)}'
         if _json_mode:
             print(_json_dumps({'success': False, 'message': msg}))
         else:
@@ -4706,8 +4727,8 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
         tif=args.tif, exchange=args.exchange, currency=currency, con_id=con_id)
 
     ok = result.is_success() if hasattr(result, 'is_success') else bool(result)
-    desc = {'STP': f'stop @ {value:g}', 'TRAIL': f'{value:g}% trailing stop',
-            'LMT': f'take-profit @ {value:g}'}[order_type]
+    desc = {'STP': f'stop @ {figure_in_full(value)}', 'TRAIL': f'{figure_in_full(value)}% trailing stop',
+            'LMT': f'take-profit @ {figure_in_full(value)}'}[order_type]
     trade = getattr(result, 'obj', None) if ok else None
     order_id = getattr(getattr(trade, 'order', None), 'orderId', None)
     broker_status, ib_messages = _order_status(trade)
@@ -4718,11 +4739,11 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
                           'broker_status': broker_status,
                           'ib_messages': ib_messages,
                           'replaced': replaced,
-                          'message': (f'{args.action} {order_type} ({desc}) for {qty:g} {symbol}'
+                          'message': (f'{args.action} {order_type} ({desc}) for {_size_in_full(qty)} {symbol}'
                                       if ok else getattr(result, 'error', 'failed'))}))
     elif ok:
         console.print(f'[green]Protective {escape(str(args.action))} {escape(str(order_type))} placed: {escape(str(desc))} '
-                      f'for {qty:g} {escape(str(symbol))} ({escape(str(args.tif))}) — order {escape(str(order_id))}, {escape(str(broker_status))}[/green]')
+                      f'for {_size_in_full(qty)} {escape(str(symbol))} ({escape(str(args.tif))}) — order {escape(str(order_id))}, {escape(str(broker_status))}[/green]')
         for line in replaced:
             console.print(f'[yellow]  ! {escape(str(line))}[/yellow]')
     else:
@@ -4781,12 +4802,18 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
         # old {:+d} raised "Unknown format code 'd'" and crashed the plan
         # rendering, including --dry-run, before showing anything. Found live
         # 2026-07-27 by actually running the dry-run in the surface battery.
-        delta_str = f'{adj["delta_qty"]:+.0f}'
+        delta_str = _signed_in_full(adj["delta_qty"])
+        # A size no whole number can be read from (nan, inf) ended the command
+        # HERE, before anything was asked or executed, because int() raised.
+        # The table no longer needs int(); the plan is still not shown, and
+        # not offered for execution, for such a size.
+        int(adj['current_qty'])
+        int(adj['target_qty'])
         action_style = 'green' if adj['action'] == 'BUY' else 'red'
         table.add_row(
             _cell(adj['symbol']),
-            str(int(adj['current_qty'])),
-            str(int(adj['target_qty'])),
+            figure_in_full(adj['current_qty']),
+            figure_in_full(adj['target_qty']),
             delta_str,
             f'[{action_style}]{escape(str(adj["action"]))}[/{action_style}]',
             f'${adj["current_value"]:,.0f}',
@@ -4800,8 +4827,9 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
         console.print('\n[bold]Associated orders to adjust:[/bold]')
         for adj in plan['adjustments']:
             for o in adj.get('associated_orders', []):
-                old_qty = int(o['quantity'])
-                new_qty = abs(int(adj['target_qty']))
+                int(o['quantity'])          # as above: what int() refused is still refused
+                old_qty = figure_in_full(o['quantity'])
+                new_qty = _size_in_full(adj['target_qty'])
                 if o['orderType'] == 'TRAIL' and o['trailingPercent']:
                     price_str = f'{o["trailingPercent"]}%'
                 elif o['orderType'] in ('STP', 'STP LMT'):
