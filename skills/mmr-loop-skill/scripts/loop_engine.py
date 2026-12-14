@@ -29,7 +29,6 @@ DEFAULT_CONFIG = {
     # Scanning
     "scan_presets": ["momentum", "mean-reversion", "breakout", "volatile", "gap-down"],
     "scan_num": 10,                     # ideas per scan
-    "max_proposals_per_cycle": 2,       # max proposals created per cycle
 
     # Thresholds for triggering analysis
     "position_move_pct": 0.015,         # 1.5% move triggers deeper analysis
@@ -37,7 +36,6 @@ DEFAULT_CONFIG = {
 
     # Risk
     "risk_hhi_warning": 0.15,           # HHI above this triggers warning
-    "auto_approve": False,              # NEVER auto-approve by default
 
     # Context management
     "compact_after_cycle": True,        # compact context after each DIGEST phase
@@ -166,7 +164,6 @@ class TradingLoop:
         "last_cycle_time": 0,
         "last_monitor_time": 0,
         "last_summary": "",
-        "proposals_this_cycle": 0,
         "tracked_positions": {},  # symbol -> {"side": "LONG", "entry": 50.15, "qty": 100, "stop_pct": -1.5, "add_pct": 2.0}
     }
 
@@ -265,7 +262,6 @@ class TradingLoop:
             cls._state["cycle"] += 1
             cls._state["last_cycle_time"] = time.time()
             cls._state["last_monitor_time"] = time.time()  # monitor runs as part of cycle
-            cls._state["proposals_this_cycle"] = 0
             cycle_num = cls._state["cycle"]
 
             preset = cls.config["scan_presets"][
@@ -343,7 +339,6 @@ class TradingLoop:
         tickers = cls.config.get("tickers", [])
         exchange = cls.config.get("exchange", "")
         currency = cls.config.get("currency", "")
-        max_proposals = cls.config.get("max_proposals_per_cycle", 2)
         move_threshold = cls.config.get("position_move_pct", 0.015)
 
         prompt = f"""[Trading Loop] Cycle {cycle_num} — {datetime.now().strftime('%H:%M:%S')}
@@ -407,7 +402,7 @@ Analyze results:
 - Identify actionable ideas from the scan (score > 6, not already held)
 - If remaining_positions = 0, do NOT propose new positions
 
-## PHASE 3: PROPOSE (max {max_proposals} this cycle)
+## PHASE 3: PROPOSE
 For each actionable idea, create a proposal **sequentially** (do NOT use asyncio.gather — DuckDB allows only one writer at a time):
 ```python
 result = await MMRHelpers.propose(symbol, "BUY", confidence=X,

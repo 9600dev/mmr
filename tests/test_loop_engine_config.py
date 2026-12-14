@@ -7,22 +7,30 @@ in the test environment, and so until this file NO test could import it: a versi
 that raised at import passed the suite. Here it is loaded with two stub modules in
 the runtime's place.
 
-Its configuration carries keys that read like limits. Of those,
+Its configuration carried keys that read like limits. Of those,
 
-* ``auto_approve`` is read by no code at all (its documentation describes an
+* ``auto_approve`` was read by no code at all (its documentation described an
   auto-approval that does not exist);
-* ``max_proposals_per_cycle`` is only printed into the prompt - the counter that
-  would enforce it, ``proposals_this_cycle``, is reset every cycle and never
-  advanced;
-* ``daily_pnl_alert_pct``, ``risk_hhi_warning`` and ``compact_after_cycle`` are
-  read by nothing either.
+* ``max_proposals_per_cycle`` was only printed into the prompt - the counter that
+  would have enforced it, ``proposals_this_cycle``, was reset every cycle and
+  never advanced.
 
-Whether to enforce or to delete them is the owner's (decision 22); until then the
-statement "a key is something the code acts on" is xfail(strict), and what the
-loop does today - in particular that it never tells the model to approve, place or
-cancel anything - is pinned. That is stated on what REACHES the model: the message
-the runtime's hook injects when a cycle is due, not only the function that builds
-it (an instruction appended between the two would otherwise be nobody's).
+The owner's decision 53 (2026-12-13) deleted both, with the counter, the
+"(max N this cycle)" of the prompt's third heading and their lines in
+references/LOOP_CONFIG.md. What is held here since: neither comes back (as a
+default, as a state key, as a key the code reads with a default of its own, as a
+phrase in the prompt), and a configuration that still carries one is ignored
+like any unknown key.
+
+* ``daily_pnl_alert_pct``, ``risk_hhi_warning`` and ``compact_after_cycle`` are
+  read by nothing either. Decision 53 does not cover them: for those three the
+  statement "a key is something the code acts on" stays xfail(strict).
+
+What the loop does - in particular that it never tells the model to approve,
+place or cancel anything - is pinned. That is stated on what REACHES the model:
+the message the runtime's hook injects when a cycle is due, not only the function
+that builds it (an instruction appended between the two would otherwise be
+nobody's).
 """
 from __future__ import annotations
 
@@ -40,19 +48,28 @@ from hypothesis import strategies as st
 from agent_surface_harness import (ENGINE_PATH, REPO, load_loop_engine, no_role_from_the_shell,  # noqa: F401
                                    nothing_leaves_the_process)
 
-DECISION_22 = pytest.mark.xfail(strict=True, reason=(
-    'decision needed: 22 - auto_approve and the proposal cap, enforce or delete: the key is in DEFAULT_CONFIG '
-    'and in the documentation, and no code reads or enforces it'))
+NOT_COVERED_BY_53 = pytest.mark.xfail(strict=True, reason=(
+    'not covered by decision 53 (which deleted auto_approve and max_proposals_per_cycle): the key is in '
+    'DEFAULT_CONFIG and in the documentation, and no code reads or enforces it'))
 
 # Every key, written out: a new one has to be put on one side or the other.
 ACTED_ON = ('scan_interval_seconds', 'monitor_interval_seconds', 'scan_presets', 'scan_num',
-            'max_proposals_per_cycle', 'position_move_pct', 'location', 'tickers', 'exchange', 'currency',
+            'position_move_pct', 'location', 'tickers', 'exchange', 'currency',
             'monitor_stop_pct', 'monitor_add_pct')
-READ_BY_NOTHING = ('auto_approve', 'daily_pnl_alert_pct', 'risk_hhi_warning', 'compact_after_cycle')
+READ_BY_NOTHING = ('daily_pnl_alert_pct', 'risk_hhi_warning', 'compact_after_cycle')
+
+# Deleted by decision 53: the two configuration keys and the counter of the cycle state.
+DELETED_KEYS = ('auto_approve', 'max_proposals_per_cycle')
+DELETED_COUNTER = 'proposals_this_cycle'
 
 # The helpers the cycle prompt may name: reads, and `propose`.
 PROMPT_MAY_CALL = frozenset({'status', 'portfolio_snapshot', 'portfolio_diff', 'market_hours', 'portfolio_risk',
                              'session_status', 'ideas', 'propose'})
+
+# The third phase's heading, whole: it names no number.
+PROPOSE_HEADING = '\n## PHASE 3: PROPOSE\n'
+# "(max 2 this cycle)", in any spelling, on one line.
+A_PER_CYCLE_MAXIMUM = re.compile(r'\bmax\b[^\n]*\bthis cycle\b', flags=re.I)
 
 
 class _FrozenClock(dt.datetime):
@@ -125,7 +142,7 @@ def test_every_key_is_classified(engine):
     assert not set(ACTED_ON) & set(READ_BY_NOTHING)
 
 
-@pytest.mark.parametrize('key', [pytest.param(key, marks=[DECISION_22] if key in READ_BY_NOTHING else [])
+@pytest.mark.parametrize('key', [pytest.param(key, marks=[NOT_COVERED_BY_53] if key in READ_BY_NOTHING else [])
                                  for key in ACTED_ON + READ_BY_NOTHING])
 def test_a_configuration_key_is_read_by_code(engine, key):
     """A key nobody reads is a promise nobody keeps: setting it changes nothing. (A
@@ -133,7 +150,27 @@ def test_a_configuration_key_is_read_by_code(engine, key):
     assert key not in engine.DEFAULT_CONFIG or key in _keys_read_by_code()
 
 
-@DECISION_22
+def test_the_code_reads_no_key_the_defaults_do_not_hold(engine):
+    """The other half of the statement above. A key that is taken out of
+    DEFAULT_CONFIG and still read with a default of its own
+    (``config.get("max_proposals_per_cycle", 2)``) is not deleted: it is a setting
+    with no documentation that `start_trading_loop` cannot set."""
+    assert _keys_read_by_code() <= set(engine.DEFAULT_CONFIG)
+
+
+def test_no_key_about_approving_or_about_a_number_of_proposals_comes_back(engine):
+    """Decision 53: the loop has no approval setting and no proposal cap. Neither
+    returns under another name - a default whose name speaks of approving or of
+    proposals - and the deleted names appear nowhere in the engine's code (as a
+    key, as a state entry, as text in a prompt)."""
+    for key in engine.DEFAULT_CONFIG:
+        assert 'approve' not in key.lower() and 'proposals' not in key.lower(), key
+    strings = {node.value for node in ast.walk(_source_tree())
+               if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+    for name in DELETED_KEYS + (DELETED_COUNTER,):
+        assert not [text for text in strings if name in text], name
+
+
 def test_the_per_cycle_proposal_cap_is_enforced_or_gone(engine):
     """`max_proposals_per_cycle` ("Cap on proposals created per cycle. Prevents
     flooding.") is a number in a prompt: nothing counts the proposals of a cycle and
@@ -164,26 +201,39 @@ def _documented_defaults() -> dict:
 
 
 def test_the_documented_defaults_are_the_codes(engine):
-    """The reference table and DEFAULT_CONFIG agree key by key - among them the two
-    that matter: nothing is approved automatically, and a cycle proposes at most two."""
+    """The reference table and DEFAULT_CONFIG agree key by key: a key the table
+    documents is a default of the code with that value, and the code has no default
+    the table leaves out but the two of the position monitor."""
     documented = _documented_defaults()
-    assert len(documented) == 14
+    assert len(documented) == 12
     assert {key: engine.DEFAULT_CONFIG[key] for key in documented} == documented
-    assert documented['auto_approve'] is False and documented['max_proposals_per_cycle'] == 2
     assert set(engine.DEFAULT_CONFIG) - set(documented) == {'monitor_stop_pct', 'monitor_add_pct'}
     assert (engine.DEFAULT_CONFIG['monitor_stop_pct'], engine.DEFAULT_CONFIG['monitor_add_pct']) == (-1.5, 2.0)
 
 
-def test_by_default_nothing_is_approved_automatically_and_a_cycle_proposes_at_most_two(engine):
-    """The two defaults that matter, on the code alone. (The comparison with the
-    reference table above passes a change that is made in both places.) They are
-    what a loop that is started with no arguments runs with."""
-    assert engine.DEFAULT_CONFIG['auto_approve'] is False
-    assert engine.DEFAULT_CONFIG['max_proposals_per_cycle'] == 2
+def test_the_reference_document_names_neither_deleted_key():
+    """Decision 53 deletes "both keys and the doc line": not only the two rows of
+    the tables but the lines of the two example configurations that set a cap."""
+    text = (REPO / 'skills' / 'mmr-loop-skill' / 'references' / 'LOOP_CONFIG.md').read_text()
+    for name in DELETED_KEYS:
+        assert name not in text, name
+
+
+def test_the_loop_has_no_approval_setting_and_no_proposal_cap(engine):
+    """On the code alone (the comparison with the reference table above passes a
+    change that is made in both places): the loop has no approval setting and no
+    proposal cap, and its prompt names reads and propose and nothing else. That is
+    what a loop started with no arguments runs with."""
+    for name in DELETED_KEYS:
+        assert name not in engine.DEFAULT_CONFIG
+    assert DELETED_COUNTER not in engine.TradingLoop._state
     asyncio.run(engine.start_trading_loop())
-    assert engine.TradingLoop.config['auto_approve'] is False
-    assert engine.TradingLoop.config['max_proposals_per_cycle'] == 2
-    assert 'max 2 this cycle' in engine.TradingLoop._build_cycle_prompt(1, 'momentum')
+    for name in DELETED_KEYS:
+        assert name not in engine.TradingLoop.config
+    (message,) = _hook_pass(engine).inject                          # cycle 1, as the model receives it
+    assert DELETED_COUNTER not in engine.TradingLoop._state         # a due cycle does not bring the counter back
+    assert _helpers_named(message) == PROMPT_MAY_CALL and 'approve' not in message.lower()
+    assert PROPOSE_HEADING in message and not A_PER_CYCLE_MAXIMUM.search(message)
 
 
 # --------------------------------------------------------------------------- what the loop tells the model to do
@@ -198,7 +248,8 @@ def test_the_cycle_prompt_names_reads_and_propose_and_nothing_else(engine):
     prompt = engine.TradingLoop._build_cycle_prompt(1, 'momentum')
     assert _helpers_named(prompt) == PROMPT_MAY_CALL
     assert 'approve' not in prompt.lower()
-    assert 'max 2 this cycle' in prompt                      # the cap, as the model is told it
+    assert PROPOSE_HEADING in prompt                         # the third phase is headed with no number,
+    assert not A_PER_CYCLE_MAXIMUM.search(prompt)            # and no other line names a per-cycle maximum
 
 
 def test_a_due_cycle_puts_the_cycle_prompt_and_nothing_else_before_the_model(engine):
@@ -214,7 +265,7 @@ def test_a_due_cycle_puts_the_cycle_prompt_and_nothing_else_before_the_model(eng
     assert message.startswith('[Trading Loop] Cycle 1 ')
     assert _helpers_named(message) == PROMPT_MAY_CALL and 'approve' not in message.lower()
     assert result.continue_loop is True
-    assert engine.TradingLoop._state['cycle'] == 1 and engine.TradingLoop._state['proposals_this_cycle'] == 0
+    assert engine.TradingLoop._state['cycle'] == 1
 
 
 def test_each_due_cycle_takes_the_next_preset_and_a_cycle_that_is_not_due_injects_nothing(engine):
@@ -260,34 +311,45 @@ _text = st.text(alphabet='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01
 @given(preset=st.sampled_from(['momentum', 'mean-reversion', 'breakout', 'volatile', 'gap-down', 'gap-up']),
        cycle=st.integers(min_value=1, max_value=10**6), location=_text, exchange=_text, currency=_text,
        tickers=st.lists(_text.filter(bool), max_size=6), scan_num=st.integers(min_value=1, max_value=100),
-       cap=st.integers(min_value=0, max_value=50), auto_approve=st.booleans(),
+       stale=st.fixed_dictionaries({}, optional={'max_proposals_per_cycle': st.integers(min_value=0, max_value=50),
+                                                 'auto_approve': st.booleans()}),
        move=st.floats(min_value=0.001, max_value=0.2))
 def test_whatever_the_configuration_the_prompt_never_names_an_order_helper(
-        preset, cycle, location, exchange, currency, tickers, scan_num, cap, auto_approve, move):
+        preset, cycle, location, exchange, currency, tickers, scan_num, stale, move):
     """For every configuration, every cycle number and every preset: the message a due
-    cycle puts before the model (through the hook) is the prompt as built, and it
-    names no helper outside the reads and `propose`. (The free text is at most ten
-    characters: shorter than `MMRHelpers.` plus a name, so no configuration value
-    can itself spell a helper call.)"""
+    cycle puts before the model (through the hook) is the prompt as built, it
+    names no helper outside the reads and `propose`, and it names no per-cycle
+    maximum of proposals - also for a saved configuration that still carries a key
+    decision 53 deleted, which is word for word the configuration without it. (The
+    free text is at most ten characters: shorter than `MMRHelpers.` plus a name, so
+    no configuration value can itself spell a helper call - or "this cycle".)"""
     engine = _frozen(load_loop_engine())
     engine.TradingLoop.config.update(location=location, exchange=exchange, currency=currency, tickers=tickers,
-                                     scan_num=scan_num, max_proposals_per_cycle=cap, auto_approve=auto_approve,
-                                     position_move_pct=move, scan_presets=[preset])
+                                     scan_num=scan_num, position_move_pct=move, scan_presets=[preset])
+    without = engine.TradingLoop._build_cycle_prompt(cycle, preset)
+    engine.TradingLoop.config.update(stale)
     engine.TradingLoop._state.update(running=True, cycle=cycle - 1, last_cycle_time=0)
     (message,) = _hook_pass(engine).inject
-    assert message == engine.TradingLoop._build_cycle_prompt(cycle, preset)
+    assert message == engine.TradingLoop._build_cycle_prompt(cycle, preset) == without
     assert _helpers_named(message) <= PROMPT_MAY_CALL
-    assert f'max {cap} this cycle' in message
+    assert PROPOSE_HEADING in message and not A_PER_CYCLE_MAXIMUM.search(message)
 
 
-def test_setting_auto_approve_changes_nothing_the_loop_says_or_does(engine):
-    """What is true today and must stay true unless the owner decides otherwise: with
-    `auto_approve` set, the loop's instructions are word for word the same. No
-    approval happens because a configuration key was flipped."""
-    before = engine.TradingLoop._build_cycle_prompt(7, 'breakout')
-    asyncio.run(engine.start_trading_loop(auto_approve=True))
-    engine.TradingLoop.config['auto_approve'] = True
-    assert engine.TradingLoop._build_cycle_prompt(7, 'breakout') == before
+def test_a_configuration_that_still_carries_a_deleted_key_is_ignored_like_any_unknown_key(engine):
+    """`auto_approve` and `max_proposals_per_cycle` are no keys any more. Handed to
+    `start_trading_loop` they are dropped like `not_a_key`; written straight into
+    the configuration (``TradingLoop.config.update(...)``, as a saved snippet of
+    the old documentation does) they are read by nothing: the loop's instructions
+    are word for word the same. No approval happens, and no cap is announced,
+    because a key was set."""
+    before = engine.TradingLoop._build_cycle_prompt(1, 'momentum')
+    asyncio.run(engine.start_trading_loop(auto_approve=True, max_proposals_per_cycle=7, not_a_key=1))
+    assert not {'auto_approve', 'max_proposals_per_cycle', 'not_a_key'} & set(engine.TradingLoop.config)
+    assert engine.TradingLoop._build_cycle_prompt(1, 'momentum') == before
+    engine.TradingLoop.config.update({'auto_approve': True, 'max_proposals_per_cycle': 7, 'not_a_key': 1})
+    assert engine.TradingLoop._build_cycle_prompt(1, 'momentum') == before
+    (message,) = _hook_pass(engine).inject
+    assert message == before
 
 
 # --------------------------------------------------------------------------- starting and stopping
@@ -310,8 +372,10 @@ def test_start_applies_known_keys_ignores_unknown_ones_and_registers_one_hook(en
 
 
 def test_today_any_value_is_accepted_for_any_key(engine):
-    """TODAY: `start_trading_loop(max_proposals_per_cycle=10**6)` is taken as given and
-    the model is then told "max 1000000 this cycle"."""
-    asyncio.run(engine.start_trading_loop(max_proposals_per_cycle=10**6, auto_approve=True))
-    assert engine.TradingLoop.config['auto_approve'] is True          # accepted without a word
-    assert 'max 1000000 this cycle' in engine.TradingLoop._build_cycle_prompt(1, 'momentum')
+    """TODAY: `start_trading_loop(scan_num=10**6)` is taken as given and the model is
+    then told to ask for a million ideas. (The two keys this was first written about
+    are deleted - decision 53 - and are no keys at all:
+    test_a_configuration_that_still_carries_a_deleted_key_is_ignored_like_any_unknown_key.)"""
+    asyncio.run(engine.start_trading_loop(scan_num=10**6))
+    assert engine.TradingLoop.config['scan_num'] == 10**6             # accepted without a word
+    assert 'num=1000000)' in engine.TradingLoop._build_cycle_prompt(1, 'momentum')

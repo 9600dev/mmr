@@ -15,7 +15,6 @@ All configuration is set via `TradingLoop.config` before starting the loop.
 |-----|---------|-------------|
 | `scan_presets` | `["momentum", "mean-reversion", "breakout", "volatile", "gap-down"]` | Presets to rotate through. Each cycle uses the next preset in the list. |
 | `scan_num` | `10` | Number of ideas to request per scan. |
-| `max_proposals_per_cycle` | `2` | Cap on proposals created per cycle. Prevents flooding. |
 
 ## Market Targeting
 
@@ -38,7 +37,6 @@ All configuration is set via `TradingLoop.config` before starting the loop.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `auto_approve` | `false` | If true, auto-approves proposals below a confidence threshold. **Use with extreme caution.** |
 
 ## Context Management
 
@@ -67,7 +65,6 @@ TradingLoop.config.update({
     "scan_interval_seconds": 60,
     "scan_presets": ["momentum", "gap-up", "breakout", "volatile"],
     "scan_num": 20,
-    "max_proposals_per_cycle": 3,
 })
 await TradingLoop.start()
 ```
@@ -77,7 +74,6 @@ await TradingLoop.start()
 TradingLoop.config.update({
     "scan_interval_seconds": 900,  # 15 minutes
     "scan_presets": ["mean-reversion"],
-    "max_proposals_per_cycle": 1,
     "position_move_pct": 0.03,  # only flag 3%+ moves
 })
 await TradingLoop.start()
