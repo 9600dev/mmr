@@ -321,3 +321,52 @@ async def test_a_late_answer_to_an_own_orders_read_does_not_end_another_clients_
     assert d.gateway.placed == [] and d.gateway.cancels == []
     assert d.gateway.working_at_the_broker(AAA, 'SELL') == 100
     assert REQ_ALL_OPEN_ORDERS not in d.gateway.requests[requests:]     # and no read was added to the exit
+
+
+# --------------------------------------------------------------------------- two clauses nothing held
+
+@pytest.mark.asyncio
+async def test_the_bound_of_the_read_covers_the_wait_for_its_turn(desk):  # noqa: F811
+    """``single_flight`` runs one open-order request at a time and bounds the
+    REQUEST, not the wait for its turn. With an unanswered own-orders read
+    holding the key for three seconds, an all-clients read bounded at 0.3 s
+    ends at 0.3 s (the connect-time read of ``setup_subscriptions`` likewise
+    ends at its 30 s, the wait included) and has sent nothing."""
+    d = desk()
+    await d.connect_time_read()
+    view = d.trader._all_clients_view
+    d.gateway._answer_open_orders = lambda every_client: None        # IB does not answer
+    holder = asyncio.ensure_future(single_flight(d.ib, 'openOrders', d.ib.reqOpenOrdersAsync, 3.0))
+    await asyncio.sleep(0.05)                                        # it holds the key now
+    sent = len(d.gateway.requests)
+    started = asyncio.get_running_loop().time()
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await d.trader.reread_all_open_orders(0.3)
+        waited = asyncio.get_running_loop().time() - started
+    finally:
+        holder.cancel()
+        await asyncio.gather(holder, return_exceptions=True)
+
+    assert 0.25 <= waited < 1.5, waited
+    assert d.gateway.requests[sent:] == []                           # its turn never came: nothing was asked
+    assert d.trader._all_clients_view is view
+
+
+@pytest.mark.parametrize('own', [None, True, '7', 7.0, 'absent'], ids=repr)
+def test_a_trader_that_cannot_read_its_own_client_id_ends_no_order(own):
+    """Without its own client id a trader cannot tell the orders it placed
+    from the others, and an order this client placed is never judged by
+    absence from an answer: nothing is 'ended elsewhere' - not client 7's
+    order 12, not (``True == 1``) client 1's, not another client's."""
+    session = _Session()
+    trader = _bare_trader(session)
+    records = [_record(OWN, 12, 9001), _record(1, 12, 9002), _record(OTHER_CLIENT, 41, 9003), _record(TWS, 0, 9004)]
+    trader._record_all_clients_answer(session, records)
+    trader._record_all_clients_answer(session, [])
+    assert [trader.ended_elsewhere(record) for record in records] == [False, True, True, True]   # premise
+    if own == 'absent':
+        del trader.trading_runtime_ib_client_id
+    else:
+        trader.trading_runtime_ib_client_id = own
+    assert [trader.ended_elsewhere(record) for record in records] == [False, False, False, False]
