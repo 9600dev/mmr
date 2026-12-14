@@ -59,6 +59,12 @@ PURE_BUILTINS = {
 }
 PURE_BUILTINS |= {name for name in dir(builtins)
                   if isinstance(getattr(builtins, name), type) and issubclass(getattr(builtins, name), BaseException)}
+# The two other text-like builtin types beside `str`. `float()` parses all three, so a function that
+# must tell a word from a number names them: `isinstance(value, (str, bytes, bytearray))` in
+# close_order.finite_size (fix unit U28, BUG-24) is the use that needs them. Like `str` and `list`
+# they build a value from their argument and reach nothing else; a parameter of either type that is
+# changed in place is still reported by the mutation rules below.
+PURE_BUILTINS |= {'bytes', 'bytearray'}
 
 PURE_MODULES = {'math', 'typing'}
 
@@ -340,6 +346,18 @@ class TestTheCheckItself:
                      '    return dt.time.fromisoformat(x), dt.datetime.utcnow()\n'):
             problems = self._check(tmp_path, monkeypatch, 'import datetime as dt\ndef f(x):\n' + body)
             assert any("uses module 'datetime'" in problem for problem in problems), (body, problems)
+
+    def test_the_text_like_builtin_types_are_values_and_the_builtins_that_reach_outside_are_not(self, tmp_path, monkeypatch):
+        """`bytes` and `bytearray` are types like `str`: close_order.finite_size (fix unit U28) names them to
+        tell a word from a number. The builtins that read, write, or run what they are handed stay refused,
+        and so does changing a parameter of either type in place."""
+        clean = 'def f(x):\n    return None if isinstance(x, (str, bytes, bytearray)) else float(x)\n'
+        assert self._check(tmp_path, monkeypatch, clean) == []
+        for name in ('open', 'print', 'input', 'getattr', 'setattr', 'next', 'eval', 'exec', 'globals', 'memoryview'):
+            problems = self._check(tmp_path, monkeypatch, f'def f(x):\n    return {name}\n')
+            assert any(f"refers to '{name}'" in problem for problem in problems), (name, problems)
+        problems = self._check(tmp_path, monkeypatch, 'def f(x):\n    x.extend(bytes(1))\n    return x\n')
+        assert any("calls .extend() on 'x'" in problem for problem in problems), problems
 
     def test_a_helper_in_another_module_is_followed(self, tmp_path, monkeypatch):
         package = tmp_path / 'trader' / 'probe'
