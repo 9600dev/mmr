@@ -4,6 +4,10 @@
 Only Git pathname metadata is read; file contents are never inspected or printed.
 The native pre-push hook supplies every ref update on stdin. Checking full
 reachable history also catches a credential file deleted before the branch tip.
+
+A push that passes is then handed to scripts/private_values_guard.py, which
+reads what the pushed commits ADD against a local list of the operator's
+private values (that guard reads contents; this one never does).
 """
 
 from __future__ import annotations
@@ -58,11 +62,26 @@ def pushed_tips(raw: bytes) -> list[str]:
     return sorted(tips)
 
 
-def check(mode: str) -> int:
+def private_values_status(updates: bytes) -> int:
+    """Hand the same ref updates to the private-values guard beside this file.
+
+    git runs ONE pre-push hook, and the installed one names this script, so the
+    second push-time check is reached from here: a clone that installed the
+    hook before that guard existed gets it without installing anything again.
+    """
+    sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "private_values_guard.py")
+    if not os.path.isfile(sibling):
+        print("Private-values guard: NOT ARMED - scripts/private_values_guard.py is not in "
+              "this checkout. Nothing was checked for private values.", file=sys.stderr)
+        return 0
+    return subprocess.run([sys.executable, sibling, "pre-push"], input=updates, check=False).returncode
+
+
+def check(mode: str, updates: bytes = b"") -> int:
     if mode == "staged":
         paths = git("ls-files", "--cached", "-z")
     else:
-        tips = pushed_tips(sys.stdin.buffer.read())
+        tips = pushed_tips(updates)
         if not tips:
             return 0
         if git("rev-parse", "--is-shallow-repository").strip() == b"true":
@@ -92,7 +111,10 @@ def main() -> int:
     parser.add_argument("remote_args", nargs="*")
     args = parser.parse_args()
     try:
-        return check(args.mode)
+        if args.mode == "staged":
+            return check(args.mode)
+        updates = sys.stdin.buffer.read()
+        return check(args.mode, updates) or private_values_status(updates)
     except (OSError, RuntimeError, UnicodeError) as exc:
         print(f"Credential guard failed: {exc}", file=sys.stderr)
         return 1

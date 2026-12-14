@@ -18,6 +18,29 @@ repos:
         pass_filenames: false
         always_run: true
 
+      # The operator's private values (broker account numbers) are refused in
+      # every line a commit ADDS and, below, in its message. The values are read
+      # from a local file outside the checkout (see the script); where there is
+      # none the hook says NOT ARMED and passes - `verbose` is what makes
+      # pre-commit show that line. The push-time half is reached through the
+      # native pre-push hook (scripts/env_guard.py hands the push on).
+      - id: private-values-guard
+        name: refuse the operator's private values in a staged change (local list)
+        entry: python3 scripts/private_values_guard.py staged
+        language: system
+        stages: [pre-commit]
+        pass_filenames: false
+        always_run: true
+        verbose: true
+
+      - id: private-values-message
+        name: refuse the operator's private values in a commit message (local list)
+        entry: python3 scripts/private_values_guard.py message
+        language: system
+        stages: [commit-msg]
+        always_run: true
+        verbose: true
+
       - id: invariants-guard
         name: spec-protection guard (tests/invariants is human-owned)
         entry: python3 scripts/invariants_guard.py

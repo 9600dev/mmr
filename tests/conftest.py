@@ -29,6 +29,13 @@ os.environ['MMR_CACHE_DIR'] = tempfile.mkdtemp(prefix='mmr-pytest-cache-')
 # (the writer never creates it - that is the watchdog's to do).
 os.environ['MMR_GATEWAY_RECOVERY_DIR'] = tempfile.mkdtemp(prefix='mmr-pytest-recovery-')
 
+# The commit and push hooks read the operator's list of private values from
+# ~/.config/mmr-private (scripts/private_values_guard.py). A test that runs a
+# hook must neither read that list nor be refused by what is on it: the suite
+# names a list that does not exist, and the guard's own tests name a scratch one.
+os.environ['MMR_PRIVATE_VALUES_FILE'] = os.path.join(
+    tempfile.mkdtemp(prefix='mmr-pytest-private-'), 'no_list.txt')
+
 # Arm the live-port guard (AUDIT_ROADMAP G7): with this set, RPCClient.connect
 # refuses tcp://127.0.0.1:{42001,42003,42005} — so a test that constructs a real
 # client against the default ports fails LOUDLY here instead of landing its
