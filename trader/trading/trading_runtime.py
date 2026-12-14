@@ -2860,13 +2860,31 @@ class Trader():
                 except Exception as ex:
                     logging.warning('account PnL callback cleanup failed: %s', ex)
             if subscription.request_started:
+                # Cancel only a request the IB object still has. ib_async
+                # closes and forgets every subscription BEFORE it reports a
+                # socket loss, and unregisters by itself a request it could
+                # not send; asked to cancel what it no longer has, it logs
+                # 'cancelPnL: No subscription for account ...' at ERROR - one
+                # false line per socket drop (BUG-439). Asked through the
+                # reader _account_pnl_is_current goes by, for the request
+                # cancelPnL(account, '') would cancel: this account, no model
+                # (IB.pnl(account, '') lists the account's model subsets too).
+                # An object that cannot say is cancelled on, as before: a
+                # request that was registered and never sent must still be
+                # cancelled even when no PnL object was returned, otherwise
+                # every retry meets it.
                 try:
-                    # reqPnL registers the request BEFORE sending it. A send
-                    # failure can therefore need cancellation even when no PnL
-                    # object was returned; otherwise every retry asserts.
-                    subscription.ib.cancelPnL(subscription.account, '')
-                except Exception as ex:
-                    logging.warning('account PnL request cleanup failed: %s', ex)
+                    registered = any(
+                        getattr(item, 'account', None) == subscription.account
+                        and getattr(item, 'modelCode', None) == ''
+                        for item in list(subscription.ib.pnl(subscription.account, '')))
+                except Exception:
+                    registered = True
+                if registered:
+                    try:
+                        subscription.ib.cancelPnL(subscription.account, '')
+                    except Exception as ex:
+                        logging.warning('account PnL request cleanup failed: %s', ex)
 
     def _ensure_account_pnl_subscription(self) -> None:
         """On the IB loop, request exactly the pinned account's full PnL.
