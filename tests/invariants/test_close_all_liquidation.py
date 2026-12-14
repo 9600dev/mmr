@@ -130,11 +130,12 @@ is closed through that strategy's executor, not by a direct market order, so
 "exactly one market order for the size held" (statement 2) is a statement about
 operator-owned positions; the hand-over to the executor is not this file's.
 
-BUG-76: the loop over positions has no isolation, and ``MMR.close_position`` lets an
-RPC timeout out as an exception - the first close that does not answer ends the
-liquidation. Statement 3 is xfail(strict) for a close that raises.
+BUG-76, repaired since: the loop over positions had no isolation, and
+``MMR.close_position`` let an RPC timeout out as an exception - the first close
+that did not answer ended the liquidation. Statement 3 was xfail(strict) for a
+close that raises until then.
 
-Statement 4 holds today, and has to go on holding under whatever repairs BUG-76:
+Statement 4 held before that repair, and has to go on holding after it:
 it does not say HOW MANY of the other positions are attempted (that is statement
 3), only that nothing is sent twice and nothing else is sent. Until it was
 written, the only tests in which a close's RPC raised were the strict xfails -
@@ -194,10 +195,6 @@ from rich.errors import MarkupError
 from trader.common.reactivex import SuccessFail
 
 _SETTINGS = settings(max_examples=150, deadline=None)
-
-BUG_76 = pytest.mark.xfail(strict=True, reason=(
-    'BUG-76: close-all-positions cancels every order, then stops at the first close that raises - the '
-    'positions after it are never attempted and are left open with their stops cancelled'))
 
 CANCEL_UNANSWERED = pytest.mark.xfail(strict=True, reason=(
     'WP-29 finding (the BUG-76 family, no BUG id): a cancel-all that does not answer ends close-all-positions '
@@ -322,7 +319,6 @@ class TestOneFailureNeverStrandsTheRest:
         assert set(rpc.refusals) == refused == told       # refused exactly those, and the caller was told why
         assert result.returncode == (1 if refused else 0)
 
-    @BUG_76
     @_SETTINGS
     @given(book=_books(min_open=2), data=st.data())
     def test_a_close_that_never_answers_stops_nothing_and_is_reported(self, book, data):
@@ -1332,7 +1328,6 @@ class TestACallThatComesBackWithNoAnswer:
 
 
 class TestPinnedRegressions:
-    @BUG_76
     def test_the_first_close_times_out_and_the_short_behind_it_is_never_attempted(self):
         """The reproduction of BUG-76: F (long 100) and T (short 34); F's close raises
         TimeoutError; cancel-all had already run; T was never attempted."""
