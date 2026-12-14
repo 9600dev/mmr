@@ -379,6 +379,26 @@ def test_an_unpriced_fill_delta_does_not_drag_the_average_below_every_fill(tmp_p
 
 LIFECYCLE = {EventType.ORDER_SUBMITTED, EventType.ORDER_FILLED, EventType.ORDER_CANCELLED,
              EventType.ORDER_REJECTED}
+# The other half, written out. The test below runs over every member of
+# EventType and expects a member that is not in LIFECYCLE to be no part of an
+# order's story - so a kind of event added later (ORDER_PARTIALLY_FILLED, say)
+# would be put on that side by nobody, and a proposal whose order wrote such
+# rows would go on reading "working". A new member is in neither set until
+# somebody decides.
+NOT_LIFECYCLE = {EventType.SIGNAL, EventType.RISK_GATE_REJECTED, EventType.RESERVATION_SETTLED,
+                 EventType.RESTORE_MARKER_ACKNOWLEDGED}
+
+
+def test_every_event_type_is_part_of_an_order_s_story_or_listed_as_not_one():
+    undecided = sorted(kind.value for kind in set(EventType) - LIFECYCLE - NOT_LIFECYCLE)
+    assert undecided == [], (
+        f'{undecided}: can the story of an order contain an event of this type? Put it in LIFECYCLE '
+        '(and teach query_by_order_ids and fill_outcome to read it) or in NOT_LIFECYCLE')
+    assert LIFECYCLE | NOT_LIFECYCLE == set(EventType) and not LIFECYCLE & NOT_LIFECYCLE
+    assert sorted(kind.value for kind in LIFECYCLE) == [
+        'ORDER_CANCELLED', 'ORDER_FILLED', 'ORDER_REJECTED', 'ORDER_SUBMITTED']
+    assert sorted(kind.value for kind in NOT_LIFECYCLE) == [
+        'RESERVATION_SETTLED', 'RESTORE_MARKER_ACKNOWLEDGED', 'RISK_GATE_REJECTED', 'SIGNAL']
 
 
 def test_the_time_bound_is_inclusive_and_is_a_lower_bound(book):
