@@ -336,6 +336,10 @@ class TraderServiceApi(RPCHandler):
             executioner = getattr(self.trader, 'executioner', None)
             if executioner is not None and hasattr(executioner, 'pop_displaced'):
                 displaced = executioner.pop_displaced()
+        # The one warning a PLACED direct order carries when the working exits it
+        # cancelled could not be read or described (BUG-224).
+        exits_not_listed = ('working exit order(s) may have been cancelled to make room for this order and '
+                            'could not be listed: check `mmr orders`')
         if result is not None:
             if not result.is_success() and getattr(observable, 'not_submitted', False) is True:
                 # The trader's own statement: this intent reserved no broker
@@ -343,10 +347,25 @@ class TraderServiceApi(RPCHandler):
                 # from the observable's error (BUG-30).
                 result.not_submitted = True
             if displaced and result.is_success():
-                from trader.trading.executioner import describe_displaced
-                result.warnings = describe_displaced(displaced)
-                for line in result.warnings:
-                    logging.warning('place_order_simple: %s', line)
+                # Bookkeeping about an order that is AT THE BROKER: it must
+                # not cost the caller the reply. Describing the list was
+                # outside any guard; had it failed, a close that was placed
+                # would have been answered with an error, and might have been
+                # sent again (BUG-224).
+                try:
+                    from trader.trading.executioner import describe_displaced
+                    result.warnings = describe_displaced(displaced)
+                    for line in result.warnings:
+                        logging.warning('place_order_simple: %s', line)
+                except Exception as ex:
+                    logging.error(
+                        'place_order_simple: the order was placed; could not describe the working exits '
+                        'it cancelled (%s: %s) - check `mmr orders`', type(ex).__name__, ex)
+                    result.warnings = [exits_not_listed]
+            elif result.is_success() and getattr(observable, 'displaced_unlisted', False) is True:
+                # The trader could not read the list at all (it has logged
+                # why): the same single warning.
+                result.warnings = [exits_not_listed]
             elif isinstance(displaced, list) and displaced:
                 # The order FAILED after coordination cancelled working exits
                 # to make room for it (a `close` displaces the operator's own
@@ -364,8 +383,19 @@ class TraderServiceApi(RPCHandler):
                         displaced, symbol, restore=bool(getattr(result, 'not_submitted', False)))
                 except Exception as ex:
                     logging.error('place_order_simple: could not account for displaced exits: %s', ex)
-                    note = (f' Working exit order(s) were CANCELLED to make room for this placement and '
-                            f'could not be accounted for ({type(ex).__name__}: {ex}): check `mmr orders` '
+                    # The sentence names the orders, in the bracketed form of
+                    # the others: this place holds the list and printed no
+                    # ids (BUG-224). Reading an id cannot raise here: an
+                    # entry that cannot be read is named '?'.
+                    cancelled_ids = []
+                    for item in displaced:
+                        try:
+                            cancelled_ids.append(getattr(item[1], 'orderId', '?'))
+                        except Exception:
+                            cancelled_ids.append('?')
+                    note = (f' Working exit order(s) {cancelled_ids} were CANCELLED to make '
+                            f'room for this placement and could not be accounted for '
+                            f'({type(ex).__name__}: {ex}): check `mmr orders` '
                             f'and re-protect {symbol} if it is still held.')
                 base = str(result.error or result.exception or 'order placement failed').rstrip('.')
                 result.error = f'{base}.{note}'

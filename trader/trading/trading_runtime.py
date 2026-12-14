@@ -6422,8 +6422,26 @@ class Trader():
             # function had returned - the lock released - and, for a failure,
             # to say the order's "outcome is unknown" whatever had happened
             # to it (BUG-30).
+            #
+            # The placement has RETURNED: what follows is bookkeeping about an
+            # order that is already at the broker, or already refused. It
+            # must not replace that answer. Reading the record was outside
+            # any guard, so a read that failed left this function as an
+            # exception - the caller of a close that WAS placed was shown an
+            # error and might send it again (BUG-224). Nothing known makes the
+            # read fail; if it does, the answer goes out as it is, the failure
+            # is logged, and a placed order's reply says that exits may have
+            # been cancelled and could not be listed.
             executioner = getattr(self, 'executioner', None)
-            displaced = executioner.pop_displaced() if hasattr(executioner, 'pop_displaced') else []
+            unlisted = False
+            try:
+                displaced = executioner.pop_displaced() if hasattr(executioner, 'pop_displaced') else []
+            except Exception as ex:
+                logging.error(
+                    'place_order_simple: %s %s: could not read the working exits this order cancelled '
+                    '(%s: %s); its answer goes out without them - check `mmr orders`',
+                    action, getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
+                displaced, unlisted = [], True
             if not isinstance(displaced, list):
                 displaced = []
             if not result.is_success():
@@ -6453,6 +6471,9 @@ class Trader():
             setattr(observable, 'client_intent_id', getattr(result, 'client_intent_id', intent_id))
             # What a placed order cancelled, for the reply's warnings.
             setattr(observable, 'displaced', displaced)
+            if unlisted:
+                # ... and that the list could not be read: one warning.
+                setattr(observable, 'displaced_unlisted', True)
             return observable
 
     async def _place_order_simple(

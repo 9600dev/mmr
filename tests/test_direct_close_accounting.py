@@ -607,3 +607,126 @@ async def test_a_crossing_approve_that_raises_after_its_reduction_went_out_does_
         assert names_order(result, stop_id) and _record(stack) == []
     finally:
         stack.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. The bookkeeping itself fails: the reply survives it (BUG-224)
+# ---------------------------------------------------------------------------
+#
+# After a direct order has been placed two pieces of bookkeeping still run before the reply
+# leaves: the trader reads its record of cancelled exits, and the wrapper turns the list
+# into the reply's warnings. Neither was guarded: had either failed, the caller of a close
+# that WAS placed got an exception - an error for an order that is at the broker, which
+# they might send again. Nothing known makes them fail; these tests make them.
+
+NOT_LISTED = ('working exit order(s) may have been cancelled to make room for this order and could not be '
+              'listed: check `mmr orders`')
+
+
+def _the_read_fails(stack):
+    def unreadable():
+        raise RuntimeError('the record cannot be read')
+
+    stack.trader.executioner.pop_displaced = unreadable
+
+
+def _describing_fails(stack, monkeypatch):
+    import trader.trading.executioner as executioner
+
+    def undescribable(displaced):
+        raise RuntimeError('the record cannot be described')
+
+    monkeypatch.setattr(executioner, 'describe_displaced', undescribable)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('broken', ['the trader cannot read the record', 'the wrapper cannot describe it'])
+async def test_a_direct_close_that_went_out_is_answered_as_placed_when_its_bookkeeping_fails(
+        tmp_path, monkeypatch, caplog, broken):
+    """The close is at the broker. Its reply is the success it is - it names the order - with
+    ONE warning that working exits may have been cancelled and could not be listed; the
+    failure is logged at ERROR; the order lock is free and nothing else was sent."""
+    import logging
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        before = await _place_book(stack, 'one-exit')
+        if broken == 'the trader cannot read the record':
+            _the_read_fails(stack)
+        else:
+            _describing_fails(stack, monkeypatch)
+        with caplog.at_level(logging.ERROR):
+            result = await _close(stack)
+
+        assert result.is_success(), result.error
+        assert result.obj.order.orderType == 'MKT' and float(result.obj.order.totalQuantity) == 100.0
+        assert result.warnings == [NOT_LISTED]
+        assert result.not_submitted is False and result.client_intent_id == 'the-close'
+        assert _sent(stack, len(before)) == [('AUDIT', 'MKT', 'SELL', 100.0)]
+        assert len(stack.broker.cancels) == len(before), 'the stop was cancelled for the close, and nothing else'
+        assert _lock_is_free(stack)
+        errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR
+                  and 'working exits' in record.getMessage()]
+        assert len(errors) == 1 and 'RuntimeError: the record cannot be' in errors[0], errors
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_direct_close_is_answered_with_its_failure_when_the_record_cannot_be_read(tmp_path, caplog):
+    """The other reply the read could cost: a refusal. It goes out as the refusal it is -
+    the journal's verdict, the trader's statement that nothing was sent, the intent - and
+    not as an exception; the failed read is logged."""
+    import logging
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        before = await _place_book(stack, 'one-exit')
+        stack.broker.no_order_id()
+        _the_read_fails(stack)
+        with caplog.at_level(logging.ERROR):
+            result = await _close(stack)
+
+        assert not result.is_success() and result.not_submitted is True
+        assert str(result.error).startswith('REJECTED: intent the-close: ')
+        assert 'were CANCELLED' not in str(result.error), 'nothing is said about exits that could not be read'
+        assert result.client_intent_id == 'the-close'
+        assert _sent(stack, len(before)) == [] and _lock_is_free(stack)
+        assert [record for record in caplog.records if 'could not read the working exits' in record.getMessage()]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_the_wrappers_fallback_sentence_names_the_orders_it_holds():
+    """A trader without a durable journal hands nothing over, and the wrapper accounts for a
+    FAILED order's cancelled exits itself. When that accounting raises, the failure keeps
+    its own text and gains the fallback sentence - which held the list and printed no ids.
+    It names them now, in the bracketed form of the other sentences."""
+    trader = _trader(held=100, gate_enabled=False)
+    try:
+        stop = await trader.place_standalone_order(_stock(), 'SELL', 100, 'STP', aux_price=8)
+        assert stop.is_success(), stop.error
+        place = trader.client.subscribe_place_order.side_effect
+
+        async def fails_for_the_close(contract, order):
+            if order.orderType == 'MKT':
+                raise ValueError('broker refused the request')
+            return await place(contract, order)
+
+        trader.client.subscribe_place_order.side_effect = fails_for_the_close
+
+        async def no_accounting(displaced, symbol, *, restore, outcome_known=False):
+            raise RuntimeError('ledger down')
+
+        trader._account_for_displaced = no_accounting
+        result = await TraderServiceApi(trader).place_order_simple(
+            _stock(), 'SELL', equity_amount=None, quantity=100, limit_price=None, market_order=True)
+
+        assert not result.is_success()
+        assert 'broker refused the request' in result.error
+        assert result.error.endswith(
+            f' Working exit order(s) [{stop.obj.order.orderId}] were CANCELLED to make room for this placement '
+            f'and could not be accounted for (RuntimeError: ledger down): check `mmr orders` and re-protect '
+            f'AUDIT if it is still held.')
+        assert [t.order.orderType for t in trader.placed if t.orderStatus.status == 'Submitted'] == []
+    finally:
+        trader.order_tracker.close(timeout=1)
