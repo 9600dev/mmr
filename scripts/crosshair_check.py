@@ -261,25 +261,38 @@ TARGETS = [
     #
     # WHAT CROSSHAIR SAYS ABOUT ONE DEFECT IS NOT A FIXED FACT. The budget is
     # wall-clock, so what is explored inside it depends on the machine and on
-    # what else the machine is doing. The same defects were measured three
+    # what else the machine is doing. The same defects were measured five
     # times with the same command: by the package (2026-12-11, load average
-    # 40 to 80), by its reviewer (load 18 to 40) and by the follow-up
+    # 40 to 80), by its reviewer (load 18 to 40), by the follow-up
     # (2026-12-14, load 26 to 67; 102 runs, 3 to 5 of every defect of the
-    # three steps). Inside one measurement a verdict repeated itself run
-    # after run, with the one exception of 3 in 4 below. Between
-    # measurements six verdicts differ, in both directions:
+    # three steps), by the follow-up's verifier (the same day, load 21 to
+    # 74; 63 runs: every one of the 37 once, the rows of the table below two
+    # to four times) and by a second follow-up (the same day, load 36 to 70;
+    # 12 runs, the two rows of closed_against_lot only). Inside one
+    # measurement a verdict repeated itself run after run, with two
+    # exceptions that the table shows (5/8 and 3/4). Between measurements
+    # seven verdicts differ, in both directions:
     #
-    #                                          package  reviewer   follow-up
-    #   closed_against_lot  half the PnL       clean    found 4/4  clean 5/5
-    #   extended_lot  the higher of the two
-    #                 prices as the basis      clean    found 4/4  found 5/5
-    #   extended_lot  the basis unchanged      found    .          clean 3/3
-    #   extended_lot  the new fill's price     found    .          clean 3/3
-    #   merged_exit   at its latest partial    found    clean 3/4  clean 5/5
-    #   merged_exit   at its first partial     found    clean 2/2  clean 5/5
-    #   (a dot: not one of the four the reviewer reported as different)
+    #                              package  reviewer   follow-up  verifier   second
+    #   closed_against_lot
+    #     half the PnL             clean    found 4/4  clean 5/5  clean 4/4  clean 4/4
+    #     one and a half times
+    #       the PnL                clean    .          clean 3/3  found 4/4  found 5/8
+    #   extended_lot
+    #     the higher of the two
+    #       prices as the basis    clean    found 4/4  found 5/5  found 2/2  .
+    #     the basis unchanged      found    .          clean 3/3  clean 2/2  .
+    #     the new fill's price     found    .          clean 3/3  clean 2/2  .
+    #   merged_exit
+    #     at its latest partial    found    clean 3/4  clean 5/5  clean 2/2  .
+    #     at its first partial     found    clean 2/2  clean 5/5  clean 2/2  .
+    #   (a dot: no verdict on record from that measurement - the reviewer
+    #   ran 23 of the defects and reported four verdicts as different and no
+    #   others, the second follow-up ran two rows. found 5/8: found in five
+    #   runs of eight and not in the other three, minutes apart on one
+    #   machine.)
     #
-    # So the conclusions are drawn per KIND of defect, from what the three
+    # So the conclusions are drawn per KIND of defect, from what the
     # measurements have in common.
     #
     #   Found in every run that was made of them, 20 defects:
@@ -299,33 +312,51 @@ TARGETS = [
     #   Found in some runs and not in others, or in none, 17 defects:
     #     the ARITHMETIC of extended_lot, 6 - the basis a plain mean, with
     #       swapped weights, one part in a million too high (found by the
-    #       package and in every run of the follow-up); unchanged, the new
-    #       fill's price, the higher of the two prices (the table above)
+    #       package and in every run of the follow-up and of its verifier);
+    #       unchanged, the new fill's price, the higher of the two prices
+    #       (the table above)
     #     the ARITHMETIC of merged_exit, 5 - the exit priced at the plain
     #       mean of its partials, one part in a million too high (found by
-    #       the package and in every run of the follow-up); at its latest
-    #       partial, at its first (the table); at its larger partial (found
-    #       in no run that was made of it, nor at 60 s)
-    #     the AMOUNT of realized PnL in closed_against_lot, 6 - half of it
-    #       (the table); one and a half times it, the PnL of the whole
+    #       the package and in every run of the follow-up and of its
+    #       verifier); at its latest partial, at its first (the table); at
+    #       its larger partial (found in none of the measurements above, in
+    #       at least five runs, nor at 60 s)
+    #     the AMOUNT of realized PnL in closed_against_lot, 6 - half of it,
+    #       one and a half times it (the table); the PnL of the whole
     #       oversized fill, always zero, one part in a million too high
-    #       (found in no run that was made of them); a cent a share skimmed
-    #       off (found, but through the SIGN: a sale at the basis that
-    #       loses, with both prices zero)
+    #       (found in none of the measurements above, in at least five runs
+    #       of each - which is what this comment said of one and a half
+    #       times the PnL after four clean runs, one measurement before it
+    #       was found in four runs of four); a cent a share skimmed off
+    #       (found, but through the SIGN: a sale at the basis that loses,
+    #       with both prices zero)
     #
     # So an OK on extended_lot, merged_exit and closed_against_lot says that
     # their shares and their unknown prices are right, and for
     # closed_against_lot the sign of realized PnL. For the basis of a lot,
     # the price of a merged exit and the AMOUNT of realized PnL an OK is WEAK
-    # evidence: a defect there is found on one machine and not on the next.
-    # It is not no evidence either. The reviewer's runs produced a
-    # counterexample to the statement that the PnL is the proceeds less the
-    # cost removed - closed_against_lot(999750062482381.0, 4001.5,
-    # 999750062482380.0, 0.75) with half the PnL - which an earlier version
-    # of this comment said no seed had produced. What carries those three
-    # does not depend on the machine: the contract when it runs and the
-    # books of the ledger (both held defect by defect beside SEEDED_DEFECTS,
-    # with that counterexample pinned), the spec
+    # evidence: a defect there is found in one run and not in the next - on
+    # another machine, under another load, and for one and a half times the
+    # PnL in runs minutes apart on one machine. It is not no evidence
+    # either. Runs have produced counterexamples to the statement that the
+    # PnL is the proceeds less the cost removed, which an earlier version of
+    # this comment said no seed had produced:
+    #   half the PnL (the reviewer's runs)
+    #     closed_against_lot(999750062482381.0, 4001.5,
+    #                        999750062482380.0, 0.75)
+    #   one and a half times the PnL (the verifier's runs, then the second
+    #   follow-up's: the same sale, 4000 below a basis of about 1e15)
+    #     closed_against_lot(1000000000000000.0, 1000000000000000.0,
+    #                        1000000000000000.0, 999999999996000.0)
+    #     closed_against_lot(1000000000000000.0, 999999999999999.5,
+    #                        1000000000000000.0, 999999999995999.5)
+    # and one to the statement that a lot keeps its cost, with the higher of
+    # the two prices as the basis (the follow-up's runs):
+    #     extended_lot(1.0, 3.0, 500000000000001.0, 1.0)
+    # What carries the basis, the exit price and the amount does not depend
+    # on the machine: the contract when it runs and the books of the ledger
+    # (both held defect by defect beside SEEDED_DEFECTS, with these
+    # counterexamples pinned, PINNED_COUNTEREXAMPLES), the spec
     # (tests/invariants/test_fill_pairing.py) and the mutation score.
     #
     # The docstring of trader/data/fill_pairing.py (WHAT THEY DO NOT SAY)
