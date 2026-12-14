@@ -12490,16 +12490,34 @@ def _handle_data_compact(args: argparse.Namespace):
     (see trader/data/db_compact.py). The rebuild holds each file's lock for
     about as long as the nightly backup does, verifies every table before the
     swap, and keeps the replaced file unless told to discard it.
+
+    Refuses a data directory the stores themselves refuse: the host-side shadow
+    of the container volume (``duckdb_store._assert_not_shadowed``). Neither the
+    report nor the rebuild goes through a store, so nothing else stops them
+    there: the report described the host's stand-in files as if they were the
+    store, and ``--apply`` rebuilt whichever of them it judged worth it. The
+    container proxy keeps a one-shot command away from here only while the
+    container is running and docker answers; the REPL never asks it. Under the
+    stores' override (``MMR_ALLOW_HOST_DB=1``) the command runs on the host
+    files, as it did.
     """
     import os as _os
     from pathlib import Path as _Path
     from trader.container import Container
     from trader.data.db_compact import compact_database, database_usage
+    from trader.data.duckdb_store import ShadowedDatabaseError, _assert_not_shadowed
 
     cfg = Container.instance().config()
     duckdb_path = _os.path.expanduser(cfg.get('duckdb_path', '') or '')
     if not duckdb_path:
         print_status('duckdb_path not configured — nothing to compact', success=False)
+        return
+    try:
+        # ONE definition of "shadowed" and one text for it: the store's own,
+        # asked before the directory is listed or any file in it is opened.
+        _assert_not_shadowed(duckdb_path)
+    except ShadowedDatabaseError as ex:
+        print_status(str(ex), success=False)        # records exit status 1; returns, so a REPL session goes on
         return
     data_dir = _Path(duckdb_path).parent
     wanted = set(getattr(args, 'db', None) or [])
