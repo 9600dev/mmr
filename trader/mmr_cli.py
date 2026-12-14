@@ -235,9 +235,20 @@ def _position_return_pct(df):
 
 
 def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
-    """Build a renderable Group of portfolio cards from a DataFrame."""
+    """Build a renderable Group of portfolio cards from a DataFrame.
+
+    The totals above the cards are stated per currency (2026-12, BUG-58): one
+    line for each currency of the book, Daily P&L and Unrealized over that
+    currency's positions only, and Positions as the market value of the long
+    positions and, apart from it, of the short ones - a side with no position
+    is not printed. `$` is printed for USD only; any other currency is named.
+    Nothing is converted. A book that is all USD and all long prints the one
+    line it always did. (A USD long, an AUD long and a USD short used to
+    print `Positions: $ 0.00`: USD plus AUD, long plus short.)
+    """
     from rich.console import Group
     import math
+    from trader.data.currency_totals import UNKNOWN, BookRow, book_totals, currency_code
 
     if df is None or df.empty:
         return Text('No positions', style='dim')
@@ -248,9 +259,10 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
         return f'{v:,.{decimals}f}'
 
     panels = []
-    total_daily = 0.0
-    total_unrealized = 0.0
-    total_value = 0.0
+    book = []
+
+    def _counted(v):
+        return float(v) if isinstance(v, (int, float)) and v == v else 0.0
 
     # Sort by symbol for stable ordering
     if 'symbol' in df.columns:
@@ -267,9 +279,8 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
         pct = row.get('%', 0)
         con_id = row.get('conId', '')
 
-        total_daily += daily if isinstance(daily, (int, float)) and daily == daily else 0
-        total_unrealized += unrealized if isinstance(unrealized, (int, float)) and unrealized == unrealized else 0
-        total_value += mkt_value if isinstance(mkt_value, (int, float)) and mkt_value == mkt_value else 0
+        book.append(BookRow(currency_code(row.get('currency', '')), _counted(daily),
+                            _counted(unrealized), _counted(mkt_value)))
 
         pnl_color = 'green' if unrealized >= 0 else 'red'
         daily_color = 'green' if daily >= 0 else 'red'
@@ -294,10 +305,6 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
 
     # Summary header (shown above cards so it's always visible)
     header = Text()
-    daily_color = 'green' if total_daily >= 0 else 'red'
-    daily_sign = '+' if total_daily > 0 else ''
-    unr_color = 'green' if total_unrealized >= 0 else 'red'
-    unr_sign = '+' if total_unrealized > 0 else ''
 
     if account_summary:
         cash = account_summary.get('cash', '')
@@ -311,11 +318,34 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
             header.append(f'   Net Liq:   {net_liq:>12}')
             header.append('\n')
 
-    header.append('  Daily P&L:  ')
-    header.append(f'{daily_sign}{_fmt(total_daily):>12}', style=f'bold {daily_color}')
-    header.append(f'   Unrealized: ')
-    header.append(f'{unr_sign}{_fmt(total_unrealized):>12}', style=unr_color)
-    header.append(f'   Positions: ${_fmt(total_value):>12}')
+    # One line per currency; no amount of one currency is added to another's.
+    totals = book_totals(book)
+    # The one line the header always printed: a book that is all USD and all long.
+    as_before = len(totals) == 1 and totals[0].currency == 'USD' and totals[0].short_value is None
+    heading = max(len(line.currency) for line in totals)
+    for number, line in enumerate(totals):
+        if number:
+            header.append('\n')
+        daily_color = 'green' if line.daily >= 0 else 'red'
+        daily_sign = '+' if line.daily > 0 else ''
+        unr_color = 'green' if line.unrealized >= 0 else 'red'
+        unr_sign = '+' if line.unrealized > 0 else ''
+        # `$` for USD only; any other currency is named and carries no `$`
+        # (a currency that is not known has no name but the line's own).
+        unit = {'USD': '$', UNKNOWN: ''}.get(line.currency, f'{line.currency} ')
+        header.append('  ' if as_before else f'  {line.currency:<{heading}}   ')
+        header.append('Daily P&L:  ')
+        header.append(f'{daily_sign}{_fmt(line.daily):>12}', style=f'bold {daily_color}')
+        header.append(f'   Unrealized: ')
+        header.append(f'{unr_sign}{_fmt(line.unrealized):>12}', style=unr_color)
+        header.append('   Positions: ')
+        if as_before and line.long_value is not None:
+            header.append(f'{unit}{_fmt(line.long_value):>12}')
+            continue
+        # Long and short apart; a side with no position is not printed (never as 0.00).
+        sides = [f'{unit}{_fmt(value):>12} {side}' for value, side in
+                 ((line.long_value, 'long'), (line.short_value, 'short')) if value is not None]
+        header.append('   '.join(sides) if sides else f'{"-":>13}')
 
     return Group(
         Text(f'\n{title}', style='bold'),
@@ -7853,9 +7883,19 @@ def _handle_strategy_pnl(args: argparse.Namespace):
     trade). Every figure is GROSS: fill events record no commission, and the
     output says so (``pnl_basis`` / ``commissions`` in JSON, the table title
     and a note otherwise) instead of leaving the numbers to be read as net.
+
+    Every figure is per (strategy, CURRENCY): one row for each, and no rate
+    is applied anywhere (2026-12, BUG-58; a strategy with a +100 USD and a
+    +100 AUD round trip used to show 200.00). A fill's currency is the one
+    recorded with it (every fill from 2026-12); an older fill takes the
+    catalogue's currency for its conId when the universes give exactly one,
+    and is ``unknown`` - a currency of its own - otherwise. A row states its
+    ``currency`` unless its strategy's fills are all ``unknown``: that row
+    has the keys it always had.
     """
     import pandas as pd
     from trader.container import Container
+    from trader.data.currency_totals import UNKNOWN
     from trader.data.event_store import EventStore, fill_price_or_none
 
     cfg = Container.instance().config()
@@ -7864,8 +7904,31 @@ def _handle_strategy_pnl(args: argparse.Namespace):
         print_status('duckdb_path not configured', success=False)
         return
 
+    # The catalogue's word on a conId whose fills recorded no currency: read
+    # once, and only if such a fill exists. A conId the universes hold in two
+    # currencies, or not at all, has no answer here ('').
+    catalogue: dict = {}
+
+    def _catalogue_currency(conid) -> str:
+        if 'read' not in catalogue:
+            catalogue['read'] = {}        # a catalogue that cannot be read answers nothing, once
+            from trader.data.universe import UniverseAccessor
+            accessor = UniverseAccessor(duckdb_path, cfg.get('universe_library', 'Universes'))
+            listed: dict = {}
+            for universe in accessor.get_all():
+                for definition in universe.security_definitions:
+                    currency = str(getattr(definition, 'currency', '') or '').strip().upper()
+                    if currency:
+                        listed.setdefault(int(definition.conId), set()).add(currency)
+            catalogue['read'] = listed
+        try:
+            found = catalogue['read'].get(int(conid), set())
+        except (TypeError, ValueError):
+            return ''
+        return next(iter(found)) if len(found) == 1 else ''
+
     store = EventStore(duckdb_path)
-    report = store.realized_pnl_by_strategy()
+    report = store.realized_pnl_by_strategy(currency_of=_catalogue_currency)
     strategies = report['strategies']
     if not getattr(args, 'all', False):
         strategies = {k: v for k, v in strategies.items()
@@ -7897,9 +7960,19 @@ def _handle_strategy_pnl(args: argparse.Namespace):
     except Exception as e:
         rpc_error = e  # service down — the realized ledger is still available
 
-    rows = []
+    # One row per (strategy, currency): a strategy that traded two currencies
+    # has two rows and no figure that adds them.
+    per_currency = []
     for name in sorted(strategies):
-        s = strategies[name]
+        entry = strategies[name]
+        if entry.get('mixed_currencies'):
+            per_currency.extend((name, currency, bucket)
+                                for currency, bucket in entry['by_currency'].items())
+        else:
+            per_currency.append((name, entry.get('currency'), entry))      # None: nothing known
+
+    rows = []
+    for name, currency, s in per_currency:
         open_qty = sum(lot['quantity'] for lot in s['open_lots'])
         unrealized = None
         if s['open_lots'] and prices:
@@ -7914,6 +7987,7 @@ def _handle_strategy_pnl(args: argparse.Namespace):
         closed = s['closed_trades']
         rows.append({
             'strategy': name,
+            **({} if currency is None else {'currency': currency}),
             'realized_today': (round(s['realized_today'], 2)
                                if s['realized_today'] is not None else None),
             'realized_total': (round(s['realized_total'], 2)
@@ -7940,10 +8014,24 @@ def _handle_strategy_pnl(args: argparse.Namespace):
                     'rows': rows}, title='Strategy PnL')
         return
     display_rows = [{k: '-' if v is None else v for k, v in row.items()} for row in rows]
+    # The currency column is shown as soon as one row has a currency to state.
+    stated = any('currency' in row for row in rows)
+    if stated:
+        display_rows = [{'strategy': row['strategy'], 'currency': row.get('currency', UNKNOWN),
+                         **{k: v for k, v in row.items() if k not in ('strategy', 'currency')}}
+                        for row in display_rows]
     print_df(pd.DataFrame(display_rows),
-             title='Per-strategy PnL (attributed fills; gross, before commissions)')
+             title='Per-strategy PnL (attributed fills; gross, before commissions; per currency)')
     console.print(f'[dim]commissions: {commissions_note}. '
                   "'trades' counts exit orders, not partial fills.[/dim]")
+    if stated:
+        console.print('[dim]every figure is in the currency of its row; nothing is converted or '
+                      'added across currencies.[/dim]')
+    if any(row.get('currency', UNKNOWN) == UNKNOWN for row in rows):
+        console.print(f"[dim]currency {UNKNOWN} for {'some' if stated else 'these'} fills: recorded "
+                      'before 2026-12 with a conId that is in no universe, or in universes of two '
+                      "currencies. Their figures are in the instruments' own currencies, "
+                      'unconverted.[/dim]')
     if report.get('unevaluable_trades'):
         console.print(f"[dim]{report['unevaluable_trades']} matched close(s) lack "
                       'a usable fill price or cost basis — affected PnL and '
