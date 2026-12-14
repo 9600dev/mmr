@@ -32,16 +32,32 @@ parts, each measured here:
    with no previous close in the way - the alerts are word for word the old ones.
    Where they differ, the difference is one of a written list, each with the old
    answer beside the new one: the old one is produced by the reference, not
-   remembered. (That the reference IS the old check was measured against the old
-   tree while the repair was made - 21,000 generated answers, records and
-   fallbacks, 11,596 of them cases in which the old check raised: the same alerts
-   or the same exception every time. And that the list is complete: of 12,000
-   generated answers the old check raised on 5,242, the two agreed on 5,850, and
-   each of the 908 they answered differently had a row with a last trade that is
-   no price, a previous close in the way or a bid that is no price - or ``data``
-   that is not a list. Those answers were asked for positions tracked under a
-   symbol in text; the one difference that needs a key that is not text stands
-   beside the list.)
+   remembered. The list is of answers (``data`` that is not a list, an entry
+   that is no row, a price that is none) and of records (a side, an entry, a
+   record that is no dict; a threshold that is no number, where the old check
+   raised on it). It names thirteen things a session can hold, and a generated
+   differential holds it whole: a session with none of the thirteen - and no
+   watchlist key that is not text, the one thing beside the list - is answered
+   word for word as the reference answers it.
+
+   A threshold that is a NUMBER is not on the list, whatever number it is. An
+   infinity, a NaN, a bool: the old check compared them as they stand - a target
+   of ``float("inf")`` is a position tracked with a stop only - and so does the
+   repaired one. As the repair was first built it named such a record and never
+   judged it, which took away alerts the old check gave on a current price;
+   whether that is the right answer is the owner's decision, so the old answer
+   stands, pinned beside the list from what the engine file of 4bbe2ef answers.
+
+   (That the reference IS the old check, and that the list is whole, was
+   measured with the engine FILE of 4bbe2ef: against the reference, over 9,000
+   generated sessions - the same alerts or the same exception every time - and
+   against the repaired engine, over the review's two session generators with
+   six seeds they had not been run with, 120,000 sessions. In 43,406 of those
+   the old engine raised and the repaired one returned. Of the 70,413 STOP-LOSS
+   and TARGET-HIT alerts the old engine gave on a current price for a position
+   with an evaluable side and entry, none was missing from the repaired engine's
+   answer; of the 45,354 sessions that hold nothing of the list, none was
+   answered differently; the repaired engine raised in none.)
 
 4. WHAT A CALL OF THE ENGINE DOES TO THE BLOCK IT IS WRITTEN IN. A block the
    model writes is one cell of Python: an exception out of a statement ends the
@@ -99,6 +115,7 @@ import contextlib
 import inspect
 import io
 import json
+import math
 import re
 import subprocess
 import textwrap
@@ -116,8 +133,10 @@ from agent_surface_harness import (ENGINE_PATH, STATE_CHANGING_COMMANDS, Account
                                    nothing_leaves_the_process, sdk_over)
 from non_stock_harness import GATE_STATES, coordinated_trader, future, option, pair, run, stock
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
-from test_loop_engine_judgement import (NO_PRICE_LINE, NO_RECORD_LINE, FAILED_LINE, Quotes, check, engine_tracking,
-                                        positions_lists)
+from test_loop_engine_judgement import (FAILED_LINE, NO_PRICE_LINE, NO_RECORD_LINE, THRESHOLDS_COMPARED_AS_THEY_STAND,
+                                        TRACKED_WITH_A_THRESHOLD_THAT_IS_NOT_FINITE, Quotes, check, engine_tracking,
+                                        nameless_rows, own_move_pct, positions_lists, quote_rows)
+from test_loop_engine_judgement import _answers_without_a_list, _not_a_row, _single_answers, _thresholds_of
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.book import BookSubject
 
@@ -710,6 +729,14 @@ def _quote(**fields):
     return {'data': [{'symbol': 'BHP', **fields}]}
 
 
+def _cannot(reason: str) -> str:
+    return f'{NO_RECORD_LINE}BHP ({reason}){CANNOT}'
+
+
+def _without(record: dict, name: str) -> dict:
+    return {key: value for key, value in record.items() if key != name}
+
+
 # (what it is, the record, the batch, the per-symbol answers, the old answer, the new answer)
 CHANGED = [
     # -- it raised: now the position is named
@@ -720,6 +747,7 @@ CHANGED = [
     ('one quote where a list belongs', LONG, {'data': {'symbol': 'BHP', 'last': 48.0}}, None, AttributeError, [BLIND]),
     ('entries that are not quotes', LONG, {'data': [None, 'BHP 48.00', 7]}, None, AttributeError, [BLIND]),
     ('a price that is text', LONG, _quote(last='n/a', close=50.0), None, ValueError, [BLIND]),
+    ('a price that is a list', LONG, _quote(last=[48.0]), None, TypeError, [BLIND]),
     ('a symbol that cannot be a dict key', LONG, {'data': [{'symbol': ['BHP'], 'last': 48.0}]}, None, TypeError, [BLIND]),
     ('a number too large for a float', LONG, _quote(last=10 ** 400), None, OverflowError, [BLIND]),
     ('the fallback is answered with the timeout payload', LONG, RuntimeError('batch failed'),
@@ -739,6 +767,8 @@ CHANGED = [
      [_target('52.00', '+4.00')], [BLIND]),
     ("a short and only yesterday's close, 4% higher: a stop on yesterday became named", SHORT, _quote(close=52.0), None,
      [_stop('52.00', '-4.00', 'SHORT 350')], [BLIND]),
+    ("text for yesterday's close and a bid 10% lower: it raised, now a stop on the bid", LONG,
+     _quote(last=None, close='n/a', bid=45.0), None, ValueError, [_stop('45.00', '-10.00')]),
     # -- it judged on something that is not a price
     ("IB's -1 for last and bid", LONG, _quote(last=-1, bid=-1), None, [_stop('-1.00', '-102.00')], [BLIND]),
     ('a negative last trade and a real bid', LONG, _quote(last=-3.0, bid=45.0), None, [_stop('-3.00', '-106.00')],
@@ -757,20 +787,68 @@ CHANGED = [
     # -- "data" that is not a list prices nothing, a tuple included
     ('a tuple of quotes', LONG, {'data': ({'symbol': 'BHP', 'last': 48.0},)}, None, [_stop('48.00', '-4.00')], [BLIND]),
     # -- records: what a watchlist can hold (track_position stores what it is given), and what the check made of it
+    # .. a side that is not LONG or SHORT was read as a short
     ("a side of 'SELL' was a short by accident", {**LONG, 'side': 'SELL'}, _quote(last=52.0), None,
-     [_stop('52.00', '-4.00', 'SELL 350')], [f"{NO_RECORD_LINE}BHP (side 'SELL' is not LONG or SHORT){CANNOT}"]),
+     [_stop('52.00', '-4.00', 'SELL 350')], [_cannot("side 'SELL' is not LONG or SHORT")]),
     ("a side of 'long' was a short: a 4% fall was a target", {**LONG, 'side': 'long'}, _quote(last=48.0), None,
-     [_target('48.00', '+4.00', 'long 350')], [f"{NO_RECORD_LINE}BHP (side 'long' is not LONG or SHORT){CANNOT}"]),
+     [_target('48.00', '+4.00', 'long 350')], [_cannot("side 'long' is not LONG or SHORT")]),
+    ("a side of 'BUY', 0.4% up: silence became named", {**LONG, 'side': 'BUY'}, _quote(last=50.2), None, [],
+     [_cannot("side 'BUY' is not LONG or SHORT")]),
+    ('a record without a side', _without(LONG, 'side'), _quote(last=48.0), None, KeyError,
+     [_cannot('side None is not LONG or SHORT')]),
+    # .. an entry that is not a finite number above 0
     ('an entry of 0', {**LONG, 'entry': 0.0}, _quote(last=48.0), None, ZeroDivisionError,
-     [f'{NO_RECORD_LINE}BHP (entry 0.0 is not a finite number above 0){CANNOT}']),
+     [_cannot('entry 0.0 is not a finite number above 0')]),
     ('an entry that is not a number', {**LONG, 'entry': float('nan')}, _quote(last=48.0), None, [],
-     [f'{NO_RECORD_LINE}BHP (entry nan is not a finite number above 0){CANNOT}']),
-    ('a record without an entry', {'side': 'LONG', 'qty': 350, 'stop_pct': -1.5, 'add_pct': 2.0}, _quote(last=48.0),
-     None, KeyError, [f'{NO_RECORD_LINE}BHP (entry None is not a finite number above 0){CANNOT}']),
+     [_cannot('entry nan is not a finite number above 0')]),
+    ('an infinite entry: silence became named', {**LONG, 'entry': float('inf')}, _quote(last=48.0), None, [],
+     [_cannot('entry inf is not a finite number above 0')]),
+    ('a negative entry: a stop at -196% became named', {**LONG, 'entry': -50.0}, _quote(last=48.0), None,
+     ['STOP-LOSS BHP: LONG 350@-50.00, now 48.00 (-196.00%). Threshold: -1.5%. Consider closing.'],
+     [_cannot('entry -50.0 is not a finite number above 0')]),
+    ('true for an entry: a target from an entry of 1.00 became named', {**LONG, 'entry': True}, _quote(last=48.0), None,
+     ['TARGET-HIT BHP: LONG 350@1.00, now 48.00 (+4700.00%). Threshold: +2.0%. Consider taking profit or adding.'],
+     [_cannot('entry True is not a finite number above 0')]),
+    ('a record without an entry', _without(LONG, 'entry'), _quote(last=48.0), None, KeyError,
+     [_cannot('entry None is not a finite number above 0')]),
+    ('nothing for an entry', {**LONG, 'entry': None}, _quote(last=48.0), None, TypeError,
+     [_cannot('entry None is not a finite number above 0')]),
+    ('an entry too large for a float', {**LONG, 'entry': 10 ** 400}, _quote(last=48.0), None, OverflowError,
+     [_cannot(f'entry {10 ** 400} is not a finite number above 0')]),
+    # .. an entry that is text, and spells a number: the arithmetic raised on it, now it is read
+    ('an entry that is text', {**LONG, 'entry': '50.0'}, _quote(last=48.0), None, TypeError, [_stop('48.00', '-4.00')]),
+    # .. a record that is not a record
+    ('a record that is not a dict', None, _quote(last=48.0), None, TypeError, [_cannot('the record is not a dict')]),
+    # .. a record that cannot be evaluated and has no price either: it was named for the price, now for itself
+    ("a side of 'BUY' and no price", {**LONG, 'side': 'BUY'}, {'data': []}, None, [BLIND],
+     [_cannot("side 'BUY' is not LONG or SHORT")]),
+    ('an entry of 0 and no price', {**LONG, 'entry': 0.0}, {'data': []}, None, [BLIND],
+     [_cannot('entry 0.0 is not a finite number above 0')]),
+    ('a record that is not a dict and no price', None, {'data': []}, None, [BLIND],
+     [_cannot('the record is not a dict')]),
+    # .. a threshold. One that is a NUMBER is not on this list, whatever number it is - an infinity, a NaN, a
+    #    bool: it is compared as it stands, as it was (the two tests after this list). One that is no number
+    #    raised where the move was compared with it - the stop; the target when the stop had not fired - and the
+    #    record is named there; text that spells a number raised as well, and is read.
+    ('a stop that is no number', {**LONG, 'stop_pct': None}, _quote(last=48.0), None, TypeError,
+     [_cannot('stop_pct None is not a finite number')]),
+    ('a record without a stop', _without(LONG, 'stop_pct'), _quote(last=48.0), None, KeyError,
+     [_cannot('stop_pct None is not a finite number')]),
+    ('a target that is no number, the stop not crossed', {**LONG, 'add_pct': None}, _quote(last=50.2), None, TypeError,
+     [_cannot('add_pct None is not a finite number')]),
+    ('a record without a target, the stop not crossed', _without(LONG, 'add_pct'), _quote(last=50.2), None, KeyError,
+     [_cannot('add_pct None is not a finite number')]),
     ('a threshold that is text', {**LONG, 'stop_pct': '-1.5'}, _quote(last=48.0), None, TypeError,
      [_stop('48.00', '-4.00')]),
-    ('a record without a quantity', {'side': 'LONG', 'entry': 50.0, 'stop_pct': -1.5, 'add_pct': 2.0},
-     _quote(last=48.0), None, KeyError, [_stop('48.00', '-4.00', 'LONG ?')]),
+    ('a target that is text, reached', {**LONG, 'add_pct': '2.0'}, _quote(last=52.0), None, TypeError,
+     [_target('52.00', '+4.00')]),
+    ('a stop that is the text "nan": it raised, now it is never crossed', {**LONG, 'stop_pct': 'nan'},
+     _quote(last=48.0), None, TypeError, []),
+    # .. the quantity, which is only printed
+    ('a record without a quantity', _without(LONG, 'qty'), _quote(last=48.0), None, KeyError,
+     [_stop('48.00', '-4.00', 'LONG ?')]),
+    ('a record without a quantity, at its target', _without(LONG, 'qty'), _quote(last=52.0), None, KeyError,
+     [_target('52.00', '+4.00', 'LONG ?')]),
 ]
 
 
@@ -778,7 +856,11 @@ CHANGED = [
 def test_where_the_monitor_says_something_else_now_it_is_one_of_these(record, batch, single, was, now):
     """The whole list of what changed in the check's answers, one case each. ``was``
     is what the reference - the old check - answers for the case (alerts, or the
-    exception it raised); ``now`` is the repaired check's answer."""
+    exception it raised); ``now`` is the repaired check's answer.
+
+    "Whole" is a claim, and it is held further down: every session of a generated
+    sample that the two checks answer differently holds one of the things these
+    rows show (``ON_THE_LIST``), and each of those things has a row here."""
     assert _was({'BHP': record}, batch, single) == was
     engine = load_loop_engine(helpers=Quotes(batch, single))
     engine.TradingLoop._state['tracked_positions']['BHP'] = record
@@ -808,20 +890,434 @@ def test_a_row_with_an_empty_symbol_is_not_on_that_list_either():
     assert check(engine) == the_check_as_it_was({'': LONG}, batch) == [BLIND.replace('BHP', '')]
 
 
-def test_one_more_difference_needs_a_watchlist_key_that_is_not_text():
+@pytest.mark.parametrize('batch,was,now', [
+    ({'data': [{'symbol': 265598, 'last': 48.0}]}, [_stop('48.00', '-4.00').replace('BHP', '265598')],
+     [BLIND.replace('BHP', '265598')]),
+    ({'data': []}, TypeError, [BLIND.replace('BHP', '265598')]),
+], ids=['a row that names its symbol with the number: it was judged on it', 'no row: the old check raised'])
+def test_one_more_difference_needs_a_watchlist_key_that_is_not_text(batch, was, now):
     """Not among the cases above, which all track BHP: a position tracked under the
-    NUMBER 265598 (``track_position`` stores what it is given for a symbol) and a
-    row that names its symbol with that number. The old check judged the position
-    on that row. A row names a symbol in text or it names nothing, so now the
-    position is named as unpriced. No quote command prints such a row - the CLI's
-    JSON carries a symbol as text - and none can be started for a number at all
-    (an argv is text), so through the real helper nothing changed: a position
-    tracked under a number was never priced."""
-    batch = {'data': [{'symbol': 265598, 'last': 48.0}]}
-    assert _was({265598: LONG}, batch) == [_stop('48.00', '-4.00').replace('BHP', '265598')]
+    NUMBER 265598 (``track_position`` stores what it is given for a symbol).
+
+    A row that names its symbol with that number priced the position in the old
+    check, which judged it on that row. A row names a symbol in text or it names
+    nothing, so now the position is named as unpriced. No quote command prints
+    such a row - the CLI's JSON carries a symbol as text - and none can be
+    started for a number at all (an argv is text), so through the real helper a
+    position tracked under a number was never priced: the old check then raised
+    TypeError where it joined the names of the positions it had no price for
+    (measured with the engine file of 4bbe2ef: "sequence item 0: expected str
+    instance, int found"), for every position on the watchlist. Now it names
+    the position by the number it is tracked under."""
+    assert _was({265598: LONG}, batch) == was
     engine = load_loop_engine(helpers=Quotes(batch))
     asyncio.run(engine.track_position(265598, 'LONG', 50.0, 350, -1.5, 2.0))
-    assert check(engine) == [BLIND.replace('BHP', '265598')]
+    assert check(engine) == now
+
+
+# ---- a threshold that is a number is NOT on the list: the old check's answer, kept
+
+@pytest.mark.parametrize('record,last,alerts', THRESHOLDS_COMPARED_AS_THEY_STAND,
+                         ids=[f'{_thresholds_of(record)} at {last}' for record, last, _ in
+                              THRESHOLDS_COMPARED_AS_THEY_STAND])
+def test_a_threshold_that_is_a_number_is_not_on_that_list_whatever_number_it_is(record, last, alerts):
+    """decision needed: should a threshold that is NaN be named, and is an infinite
+    threshold the way to say no target / no stop?
+
+    An infinity, a NaN, a bool, an integer too large for a float - written into
+    the watchlist as a threshold, each is compared as it stands, and a target
+    that is no number at all is not looked at once the stop has fired. The table
+    (tests/test_loop_engine_judgement.py) holds what the check of 4bbe2ef
+    answered for each row, measured with that commit's engine file - which
+    returned every one of these answers. Here the three are held together: the
+    measured answer, the reference's, and the repaired check's are the same
+    alerts word for word, and the session holds nothing of the list."""
+    batch = _quote(last=last)
+    assert the_check_as_it_was({'BHP': record}, batch) == alerts
+    engine = load_loop_engine(helpers=Quotes(batch))
+    engine.TradingLoop._state['tracked_positions']['BHP'] = record
+    assert check(engine) == alerts
+    assert listed_in({'BHP': record}, batch) == set()
+
+
+@pytest.mark.parametrize('position,last,alerts', TRACKED_WITH_A_THRESHOLD_THAT_IS_NOT_FINITE,
+                         ids=[' '.join(repr(part) for part in position[1:]) + f' at {last}' for position, last, _ in
+                              TRACKED_WITH_A_THRESHOLD_THAT_IS_NOT_FINITE])
+def test_a_position_tracked_with_a_threshold_that_is_not_finite_is_not_on_that_list(position, last, alerts):
+    """decision needed: should a threshold that is NaN be named, and is an infinite
+    threshold the way to say no target / no stop?
+
+    The same through ``track_position`` itself, which stores ``float("inf")``,
+    ``float("-inf")``, ``float("nan")`` and the texts that spell them: a position
+    tracked with a stop only, with a target only, with a threshold that is never
+    crossed. What the check of 4bbe2ef answered for each call (measured with
+    that commit's engine file, which returned every one), what the reference
+    answers for the record the call leaves and what the repaired check answers
+    are the same alerts, word for word."""
+    batch = _quote(last=last)
+    engine = load_loop_engine(helpers=Quotes(batch))
+    asyncio.run(engine.track_position(*position))
+    tracked = dict(engine.TradingLoop._state['tracked_positions'])
+    assert the_check_as_it_was(tracked, batch) == alerts
+    assert check(engine) == alerts
+    assert listed_in(tracked, batch) == set()
+
+
+# ---- that the list is whole
+
+def _number_of(value):
+    """What float() reads, a bool excepted - else None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _is_a_price(value) -> bool:
+    """A finite number above zero that is not a bool."""
+    number = _number_of(value)
+    return number is not None and math.isfinite(number) and number > 0
+
+
+def _threshold_of(value) -> tuple:
+    """('a number', it as it stands) - an int, a float, a bool; ('text', the number
+    it spells) - anything else float() reads; ('no number', None)."""
+    if isinstance(value, (int, float)):
+        return 'a number', value
+    try:
+        return 'text', float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 'no number', None
+
+
+def _what_a_row_is(row) -> set:
+    """What one entry of an answer's list is to the two price chains. Nothing of the
+    list when both read the same price from it: its last trade, when that is a
+    price; else - with no previous close in the way - its bid when that is a
+    price, or nothing at all."""
+    if not isinstance(row, dict):
+        return {'an entry that is no row'}
+    found = set()
+    last, close, bid = row.get('last'), row.get('close'), row.get('bid')
+    if _is_a_price(last):
+        read = last
+    elif last:
+        found.add('a last trade that is no price')
+        read = last
+    elif close:
+        found.add("yesterday's close in the way")
+        read = close
+    else:
+        if bid and not _is_a_price(bid):
+            found.add('a bid that is no price')
+        read = bid
+    symbol = row.get('symbol', '')
+    if symbol and not isinstance(symbol, str) and read:
+        found.add('a symbol that is not text')                    # the old check priced a key that is no text by it
+    return found
+
+
+def _what_a_record_is(record, price) -> set:
+    """What a tracked record is to the two checks, given the price both read for it
+    (None: neither has one). A threshold counts only where the old check came to
+    compare the position's move with it: the stop, and the target when the stop
+    did not fire."""
+    if not isinstance(record, dict):
+        return {'a record that is not a dict'}
+    if record.get('side') not in ('LONG', 'SHORT'):
+        return {'a side that is not LONG or SHORT'}
+    entry = record.get('entry')
+    if not _is_a_price(entry):
+        return {'an entry that is not a finite number above 0'}
+    if price is None:
+        return set()                                              # neither check looked at such a record any further
+    found = set() if isinstance(entry, (int, float)) else {'an entry that is text'}
+    own = own_move_pct(record['side'], _number_of(entry), price)
+    for name, is_through in (('stop_pct', lambda at: own <= at), ('add_pct', lambda at: own >= at)):
+        what, at = _threshold_of(record.get(name, _ABSENT))
+        if what == 'no number':
+            return found | {'a threshold that is no number'}
+        if what == 'text':
+            found.add('a threshold that is text')
+        if is_through(at):
+            return found | ({'a record without a quantity'} if 'qty' not in record else set())
+    return found
+
+
+def _entries_of(batch, single, symbols) -> tuple:
+    """(the entries the old check went through for an answer, whether ``data`` was
+    something else than a list)."""
+    if isinstance(batch, BaseException):
+        answers = [(single or {}).get(symbol) for symbol in symbols]
+        return [answer['data'] for answer in answers if isinstance(answer, dict) and 'data' in answer], False
+    data = batch.get('data', []) if isinstance(batch, dict) else []
+    return (data, False) if isinstance(data, list) else ([], True)
+
+
+def listed_in(tracked: dict, batch, single=None) -> set:
+    """Everything of the list that a session holds: what is tracked, what
+    ``snapshots_batch`` answered (an exception instance: it raised) and what
+    ``snapshot`` answered per symbol. Decided from the session alone - no answer
+    of either check is asked for."""
+    entries, not_a_list = _entries_of(batch, single, list(tracked))
+    found, prices = ({'data that is not a list'} if not_a_list else set()), {}
+    for entry in entries:
+        what = _what_a_row_is(entry)
+        found |= what
+        if what or not isinstance(entry.get('symbol', ''), str):
+            continue
+        read = entry.get('last') if _is_a_price(entry.get('last')) else entry.get('bid')
+        if _is_a_price(read):
+            prices[entry.get('symbol', '')] = _number_of(read)        # the price both checks read from the row
+    for symbol, record in tracked.items():
+        if not isinstance(symbol, str):
+            found.add(BESIDE_THE_LIST)
+        found |= _what_a_record_is(record, prices.get(symbol) if isinstance(symbol, str) and symbol else None)
+    return found
+
+
+# What a session can hold that is on the list: the thirteen things of which every row of CHANGED shows exactly
+# one - and the one beside the list, which needs a watchlist key that is not text.
+ON_THE_LIST = (
+    'data that is not a list', 'an entry that is no row', 'a symbol that is not text',
+    'a last trade that is no price', "yesterday's close in the way", 'a bid that is no price',
+    'a record that is not a dict', 'a side that is not LONG or SHORT', 'an entry that is not a finite number above 0',
+    'an entry that is text', 'a threshold that is no number', 'a threshold that is text', 'a record without a quantity')
+BESIDE_THE_LIST = 'a key that is not text'
+
+
+def test_every_row_of_the_list_shows_one_thing_of_it_and_every_thing_has_its_rows():
+    """The rows and the things they show, held to each other: ``listed_in`` finds
+    exactly one thing in the case of every row, each of the thirteen is shown by
+    a row - most by several, the old answer differing - and the thing beside the
+    list is found in both of its cases. (Neither check is asked anything here:
+    what the check of 4bbe2ef answered for each row is the row's ``was``, held
+    in the test of the rows.)"""
+    shown = {}
+    for name, record, batch, single, _, _ in CHANGED:
+        (what,) = listed_in({'BHP': record}, batch, single)
+        shown.setdefault(what, []).append(name)
+    assert set(shown) == set(ON_THE_LIST) and len(ON_THE_LIST) == 13
+    assert {what: len(rows) for what, rows in shown.items()} == {
+        'data that is not a list': 4, 'an entry that is no row': 3, 'a symbol that is not text': 1,
+        'a last trade that is no price': 10, "yesterday's close in the way": 8, 'a bid that is no price': 1,
+        'a record that is not a dict': 2, 'a side that is not LONG or SHORT': 5,
+        'an entry that is not a finite number above 0': 9, 'an entry that is text': 1,
+        'a threshold that is no number': 4, 'a threshold that is text': 3, 'a record without a quantity': 2}
+    assert listed_in({265598: LONG}, {'data': []}) == {BESIDE_THE_LIST}
+    assert listed_in({265598: LONG}, {'data': [{'symbol': 265598, 'last': 48.0}]}) == {BESIDE_THE_LIST,
+                                                                                    'a symbol that is not text'}
+
+
+# What a watchlist can hold for a threshold: mostly a finite number of either sign; a number that is not finite, a
+# bool, an integer too large for a float (each compared as it stands); text that spells a number; no number.
+_STORED_THRESHOLDS = {
+    'finite': st.floats(min_value=-12.0, max_value=12.0).map(lambda x: round(x, 2)),
+    'a number all the same': st.sampled_from([0, -2, 3, float('nan'), float('inf'), float('-inf'), True, False,
+                                              10 ** 400, -(10 ** 400)]),
+    'text': st.sampled_from(['-1.5', '2.0', ' 3 ', 'nan', 'inf', '-inf']),
+    'no number': st.sampled_from([None, _ABSENT, 'tight', '', [], [2.0]]),
+}
+_a_stored_threshold = st.sampled_from(['finite'] * 10 + ['a number all the same'] * 4 + ['text', 'no number']).flatmap(
+    _STORED_THRESHOLDS.get)
+_beside_a_price = st.fixed_dictionaries({}, optional={'bid': _anything, 'close': _anything, 'ask': _anything})
+_no_price_but_something = st.sampled_from([-1, -48.25, float('nan'), float('inf'), True, 'n/a', '0', 'nan', [48.0],
+                                           10 ** 400])
+
+
+def _present(fields: dict) -> dict:
+    return {name: value for name, value in fields.items() if value is not _ABSENT}
+
+
+@st.composite
+def watched(draw, symbol):
+    """One tracked record and the entries of an answer that are about it. Mostly a
+    position as ``track_position`` stores one - with thresholds of every kind a
+    watchlist can hold - and a current quote near its entry, so that stops and
+    targets are crossed; one time in a few, something of the list is put into the
+    record or into its quote."""
+    entry = draw(st.floats(min_value=1.0, max_value=500.0).map(lambda x: round(x, 2)))
+    record = {'side': draw(st.sampled_from(['LONG', 'SHORT'])), 'entry': entry, 'qty': 350,
+              'stop_pct': draw(_a_stored_threshold), 'add_pct': draw(_a_stored_threshold)}
+    odd = draw(st.sampled_from([None] * 26 + ['side', 'entry', 'an entry in text', 'no quantity', 'quantity',
+                                              'not a dict']))
+    if odd == 'side':
+        record['side'] = draw(st.sampled_from(['long', 'BUY', 'SELL', '', None, 1, _ABSENT]))
+    elif odd == 'entry':
+        record['entry'] = draw(st.sampled_from([0, 0.0, -50.0, float('nan'), float('inf'), True, None, _ABSENT, 'fifty',
+                                                [50.0], 10 ** 400]))
+    elif odd == 'an entry in text':
+        record['entry'] = repr(entry)
+    elif odd == 'no quantity':
+        del record['qty']
+    elif odd == 'quantity':
+        record.update(qty=draw(st.sampled_from([None, 0, 'lots'])), entry=int(entry) + 1)
+    record = _present(record)
+    if odd == 'not a dict':
+        record = draw(st.sampled_from([None, 'LONG 350@50.00', 7, [], ('LONG', 50.0)]))
+    price = round(entry * draw(st.floats(min_value=0.88, max_value=1.12)), 4)
+    quote = draw(st.sampled_from(['a last trade'] * 10 + ['a bid'] * 4 + ['no row'] * 2 + [
+        'two rows', 'anything', 'a last trade that is no price', "yesterday's close in the way", 'a bid that is no price']))
+    if quote == 'a last trade':
+        rows = [_present({'symbol': symbol, 'last': price, **draw(_beside_a_price)})]
+    elif quote == 'a bid':
+        rows = [_present({'symbol': symbol, 'bid': price, 'last': draw(_nothing), 'close': draw(_nothing)})]
+    elif quote == 'two rows':
+        rows = [{'symbol': symbol, 'last': round(price * 1.03, 4)}, {'symbol': symbol, 'last': price}]
+    elif quote == 'anything':
+        rows = [draw(quote_rows(symbol))[0]]
+    elif quote == 'a last trade that is no price':
+        rows = [_present({'symbol': symbol, 'last': draw(_no_price_but_something),
+                          'bid': draw(st.sampled_from([price, _ABSENT]))})]
+    elif quote == "yesterday's close in the way":
+        rows = [_present({'symbol': symbol, 'last': draw(_nothing),
+                          'close': draw(st.sampled_from([round(price * 1.04, 4), round(price * 0.96, 4), 'n/a',
+                                                         float('nan')])),
+                          'bid': draw(st.sampled_from([price, _ABSENT]))})]
+    elif quote == 'a bid that is no price':
+        rows = [_present({'symbol': symbol, 'bid': draw(_no_price_but_something), 'last': draw(_nothing),
+                          'close': draw(_nothing)})]
+    else:
+        rows = []
+    return record, rows
+
+
+@st.composite
+def sessions(draw):
+    """A watchlist and an answer of the quote helper, as (what is tracked, what
+    ``snapshots_batch`` answered - an exception instance: it raised -, what
+    ``snapshot`` answered per symbol). About a third of them hold nothing of the
+    list."""
+    symbols = draw(st.lists(st.sampled_from(_SYMBOLS), min_size=1, max_size=3, unique=True))
+    if draw(st.integers(min_value=0, max_value=14)) == 0:
+        symbols.append(265598)                                    # a key that is not text: beside the list
+    tracked, entries = {}, []
+    for symbol in symbols:
+        tracked[symbol], rows = draw(watched(symbol))
+        entries += rows
+    if draw(st.integers(min_value=0, max_value=11)) == 0:
+        entries += draw(st.lists(st.one_of(_not_a_row, nameless_rows()), min_size=1, max_size=2))
+    entries = list(draw(st.permutations(entries)))
+    shape = draw(st.sampled_from(['a list'] * 7 + ['not a list', 'the fallback', 'the fallback']))
+    if shape == 'a list':
+        return tracked, draw(st.sampled_from([{'data': entries}, {'data': entries, 'title': 'Snapshots'}])), None
+    if shape == 'not a list':
+        return tracked, draw(st.sampled_from(_answers_without_a_list(entries))), None
+    single = {}
+    for symbol in symbols:
+        own = [entry for entry in entries if isinstance(entry, dict) and entry.get('symbol') == symbol]
+        its_quote = {'data': own[-1]} if own else None
+        single[symbol] = draw(st.one_of(*[st.just(its_quote)] * 4, _single_answers.map(lambda pair: pair[0])))
+    return tracked, RuntimeError('snapshot-batch failed'), single
+
+
+def _both_answers(tracked: dict, batch, single) -> tuple:
+    """(what the reference - the old check - answers, what the repaired check
+    answers) for one session."""
+    engine = load_loop_engine(helpers=Quotes(batch, single))
+    engine.TradingLoop._state['tracked_positions'].update(tracked)
+    return _was(tracked, batch, single), check(engine)
+
+
+def _about_this_position_only(symbol, batch, single) -> tuple:
+    """The answer with every row that names ANOTHER symbol in text taken out - so
+    that what is asked is about one position and nothing beside it."""
+    if isinstance(batch, BaseException):
+        return batch, {symbol: (single or {}).get(symbol)}
+    if not (isinstance(batch, dict) and isinstance(batch.get('data'), list)):
+        return batch, None
+    kept = [entry for entry in batch['data']
+            if not (isinstance(entry, dict) and isinstance(entry.get('symbol'), str) and entry['symbol'] != symbol)]
+    return {**batch, 'data': kept}, None
+
+
+def test_the_sessions_drawn_below_are_of_every_kind_in_numbers():
+    """The property below says "the same answer unless ..." and "no alert is lost":
+    it is worth its strategy only if that draws, in numbers, sessions that hold
+    nothing of the list, sessions that hold each thing of it, and positions whose
+    thresholds are not finite numbers that the old check judged (the reference
+    gives a STOP-LOSS or a TARGET-HIT for them). Counted over a fixed sample of
+    the same strategy."""
+    seen = {'nothing of the list': 0, 'a threshold that is not finite, judged by the old check': 0,
+            'answered differently': 0, **{what: 0 for what in ON_THE_LIST + (BESIDE_THE_LIST,)}}
+
+    @settings(max_examples=600, deadline=None, database=None, derandomize=True)
+    @given(session=sessions())
+    def sample(session):
+        tracked, batch, single = session
+        listed = listed_in(tracked, batch, single)
+        seen['nothing of the list'] += not listed
+        for what in listed:
+            seen[what] += 1
+        was, now = _both_answers(tracked, batch, single)
+        seen['answered differently'] += was != now
+        for symbol, record in tracked.items():
+            if isinstance(was, list) and isinstance(record, dict) and any(
+                    isinstance(record.get(name), float) and not math.isfinite(record[name])
+                    for name in ('stop_pct', 'add_pct')):
+                seen['a threshold that is not finite, judged by the old check'] += any(
+                    alert.split(':')[0] in (f'STOP-LOSS {symbol}', f'TARGET-HIT {symbol}') for alert in was)
+
+    sample()
+    assert seen['nothing of the list'] >= 100 and seen['answered differently'] >= 150, seen
+    assert seen['a threshold that is not finite, judged by the old check'] >= 10, seen
+    assert all(seen[what] >= 5 for what in ON_THE_LIST + (BESIDE_THE_LIST,)), seen
+
+
+@_SETTINGS
+@given(session=sessions())
+def test_every_difference_from_the_old_check_is_on_the_list_and_no_alert_on_a_current_price_is_lost(session):
+    """The repaired check against the check of 4bbe2ef (the reference), over
+    generated sessions - watchlists of every record a watchlist can hold, answers
+    of every shape. Three statements, each about every session:
+
+    1. THE LIST IS WHOLE. A session that holds nothing of the list is answered
+       word for word alike - the judgements, the degraded alert, their order. So
+       wherever the two answers differ, the session holds something the rows of
+       CHANGED show.
+
+    2. NO ALERT ON A CURRENT PRICE IS LOST. Where the old check returned, every
+       STOP-LOSS and TARGET-HIT it gave for a position whose side is LONG or
+       SHORT, whose entry is a finite number above zero and whose quote is one
+       both checks read the same price from, is in the repaired check's answer,
+       word for word - whatever its thresholds are (an infinity, a NaN, a bool; a
+       target that is no number, the stop crossed) and whatever else the session
+       holds. This is the statement the first version of the repair broke: it
+       named a position tracked with a stop only (``add_pct=float("inf")``) and
+       never judged it.
+
+    3. THE SAME, POSITION BY POSITION. Each position asked alone - on the answer
+       with the rows of the other symbols taken out - is answered alike unless
+       something of the list is in what is left.
+
+    (Measured beside this, in scratch, with the engine FILE of 4bbe2ef in the
+    reference's place: the same statements over 120,000 sessions of the review's
+    two generators, six seeds.)"""
+    tracked, batch, single = session
+    was, now = _both_answers(tracked, batch, single)
+
+    if not listed_in(tracked, batch, single):
+        assert now == was
+
+    if isinstance(was, list):
+        entries, _ = _entries_of(batch, single, list(tracked))
+        for symbol, record in tracked.items():
+            its_rows = [entry for entry in entries if entry.get('symbol', '') == symbol]
+            if not (isinstance(symbol, str) and isinstance(record, dict) and record.get('side') in ('LONG', 'SHORT')
+                    and _is_a_price(record.get('entry')) and its_rows and not any(map(_what_a_row_is, its_rows))):
+                continue
+            for alert in was:
+                if alert.split(':')[0] in (f'STOP-LOSS {symbol}', f'TARGET-HIT {symbol}'):
+                    assert alert in now
+
+    for symbol, record in tracked.items():
+        alone = {symbol: record}
+        its_batch, its_single = _about_this_position_only(symbol, batch, single)
+        if not listed_in(alone, its_batch, its_single):
+            was_alone, now_alone = _both_answers(alone, its_batch, its_single)
+            assert now_alone == was_alone
 
 
 # =========================================================================== 4. a track_position call and an order in one block
