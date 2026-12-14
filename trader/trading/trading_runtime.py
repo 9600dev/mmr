@@ -1319,6 +1319,31 @@ class Trader():
             if getattr(self, '_ib_farms_ib', None) is not ib:
                 self._farms().reset()
         self._publish_gateway_state()       # a 1100 belongs to the IB object that delivered it
+        # ib_async numbers every request and every order from ONE counter, and
+        # it looks an error up by that number alone: a notice addressed to a
+        # stream (IB's per-stream 10197, a refused market-data request) is
+        # applied to the order that shares its number - Cancelled in this
+        # process, its cancel event fired, while it is still working at IB.
+        # The floor above the journal's order numbers used to be taken only
+        # when the next ORDER was numbered, so until then the streams below
+        # (the account's PnL, each position's, the tickers) took their numbers
+        # from the gateway's own counter, which a recreated gateway restarts
+        # and which knows nothing of a number reserved just before a reconnect
+        # (measured: order 11 reserved, the reconnect, the first ticker stream
+        # numbered 11, the order sent as 11, and one 10197 for that stream
+        # left the order Cancelled). So it is taken here, before the first of
+        # them; the call where an order is numbered stays, as the second line.
+        # Inside its own guard, and bounded: a journal that cannot be read, or
+        # not at once, leaves the gateway's counter in force for this set-up.
+        # Not awaited: everything from here to the duplicate check below runs
+        # in one piece, as it did, so which call owns a set-up and when the
+        # first set-up of a start begins are what they were.
+        try:
+            self._floor_order_ids_at_setup()
+        except Exception as ex:
+            logging.warning('order ids were not floored at connection set-up (%s); the set-up goes on with the '
+                            "gateway's counter, and the journal is read again when the next order is numbered",
+                            ('%s: %s' % (type(ex).__name__, ex)).rstrip(': '))
         # Replacement IB objects can arrive while a prior setup is unwinding.
         # Bind the account feed before coalescing or awaiting other setup work.
         self._ensure_account_pnl_subscription()
@@ -4672,24 +4697,64 @@ class Trader():
         for row in legs:
             row['leg_count'] = 0
 
-    async def _floor_order_ids(self) -> None:
-        """Once per IB connection: never allocate an order id this client has
-        used before. See ServerOrderJournal.max_order_id, and
-        EmergencyOrderJournal.max_order_id for the ids this process reserved
-        in memory only. A journal that cannot be read leaves IB's own counter
-        in force, raised above the in-memory ids when there are any — an exit
-        must not wait on this."""
+    #: How long a connection's set-up waits for the journal's highest order id
+    #: before it goes on without it (_floor_order_ids_at_setup). The order
+    #: path has no such bound and never had: it reads the journal again when
+    #: it numbers its next order.
+    ORDER_ID_FLOOR_SETUP_WAIT_S = 0.5
+
+    def _floor_order_ids_at_setup(self) -> None:
+        """The floor of _floor_order_ids, taken when a connection is set up:
+        before MMR asks for the first stream on it (connected_event), so that
+        no request of the connection - not only no order - is given a number
+        the journal holds for this client.
+
+        Not a coroutine, on purpose: connected_event runs from its first line
+        to its duplicate check without yielding, and which of two calls owns a
+        set-up, and when the first set-up of a start begins, hang on that. The
+        journal is read in a thread of its own and waited for, for at most
+        ORDER_ID_FLOOR_SETUP_WAIT_S and once per IB object. A journal that
+        cannot be read, or not in that time, leaves the gateway's counter in
+        force for the set-up (raised above the in-memory ids when there are
+        any); the order path reads the journal again, as it always did."""
         ib = self.client.ib
-        if getattr(self, '_order_id_floor_ib', None) is ib:
+        if (getattr(self, '_order_id_floor_ib', None) is ib
+                or getattr(self, '_order_id_floor_setup_ib', None) is ib):
             return
+        self._order_id_floor_setup_ib = ib          # one wait per connection, however often its set-up runs
+        in_memory = self._floor_order_ids_in_memory(ib)
+        answer: list = []
+
+        def read() -> None:
+            try:
+                answer.append(self.server_order_journal().max_order_id(self.trading_runtime_ib_client_id))
+            except Exception as ex:
+                answer.append(ex)
+
+        reader = threading.Thread(target=read, name='order-id-floor', daemon=True)
+        reader.start()
+        reader.join(self.ORDER_ID_FLOOR_SETUP_WAIT_S)
+        try:
+            if not answer:
+                raise TimeoutError(f'no answer in {self.ORDER_ID_FLOOR_SETUP_WAIT_S}s')
+            if isinstance(answer[0], Exception):
+                raise answer[0]
+            self._floor_order_ids_above(ib, answer[0], in_memory)
+        except Exception as ex:
+            self._order_ids_not_floored(ex, in_memory)
+
+    def _floor_order_ids_in_memory(self, ib) -> int:
+        """Raise ``ib``'s id sequence above the ids this process's in-memory
+        journal holds; returns the highest of them (0: none, or not readable)."""
         # What this process's in-memory journal holds comes first and has a
         # guard of its own. An id reserved there (an exit sent while its
         # reservation or its claim could not be written) is unknown to the
         # durable journal, so the floor read from that alone handed it out
         # again when the gateway's counter restarted: 53 twice on the wire.
-        # Not inside the guard below - the durable read aborts that one, and
-        # these are the ids of exactly the hours in which it does - and not
-        # outside any: every order awaits this, and nothing here may stop one.
+        # Not inside the guard of the durable read - that read aborts its
+        # guard, and these are the ids of exactly the hours in which it does -
+        # and not outside any: every order awaits this, and nothing here may
+        # stop one.
         in_memory = 0
         try:
             emergency = getattr(self, '_emergency_order_journal', None)
@@ -4700,23 +4765,48 @@ class Trader():
         except Exception as ex:
             in_memory = 0
             logging.warning('could not floor order ids from the in-memory order journal (%s)', ex)
+        return in_memory
+
+    def _floor_order_ids_above(self, ib, top: int, in_memory: int) -> None:
+        """``top`` is the durable journal's highest id for this client: raise
+        ``ib``'s sequence above it and record that this connection is floored."""
+        if top > 0:
+            ib.client.updateReqId(top + 1)
+        if max(top, in_memory) > 0:
+            logging.info('order ids for client %s start above %d (highest id ever reserved)',
+                         self.trading_runtime_ib_client_id, max(top, in_memory))
+        self._order_id_floor_ib = ib
+
+    def _order_ids_not_floored(self, ex: Exception, in_memory: int) -> None:
+        if in_memory > 0:
+            logging.warning('could not floor order ids from the journal (%s); they start above %d, the '
+                            'highest id the in-memory order journal holds, and the journal is read again '
+                            'at the next order', ex, in_memory)
+        else:
+            logging.warning('could not floor order ids from the journal (%s); using the '
+                            "gateway's counter as is", ex)
+
+    async def _floor_order_ids(self) -> None:
+        """Once per IB connection: never allocate an order id this client has
+        used before. See ServerOrderJournal.max_order_id, and
+        EmergencyOrderJournal.max_order_id for the ids this process reserved
+        in memory only. A journal that cannot be read leaves IB's own counter
+        in force, raised above the in-memory ids when there are any — an exit
+        must not wait on this.
+
+        The connection's set-up takes the same floor first, before any stream
+        is asked for (_floor_order_ids_at_setup); a connection it floored is
+        not read for again here, and one it could not floor is."""
+        ib = self.client.ib
+        if getattr(self, '_order_id_floor_ib', None) is ib:
+            return
+        in_memory = self._floor_order_ids_in_memory(ib)
         try:
             journal = await asyncio.to_thread(self.server_order_journal)
             top = await asyncio.to_thread(journal.max_order_id, self.trading_runtime_ib_client_id)
-            if top > 0:
-                ib.client.updateReqId(top + 1)
-            if max(top, in_memory) > 0:
-                logging.info('order ids for client %s start above %d (highest id ever reserved)',
-                             self.trading_runtime_ib_client_id, max(top, in_memory))
-            self._order_id_floor_ib = ib
+            self._floor_order_ids_above(ib, top, in_memory)
         except Exception as ex:
-            if in_memory > 0:
-                logging.warning('could not floor order ids from the journal (%s); they start above %d, the '
-                                'highest id the in-memory order journal holds, and the journal is read again '
-                                'at the next order', ex, in_memory)
-            else:
-                logging.warning('could not floor order ids from the journal (%s); using the '
-                                "gateway's counter as is", ex)
+            self._order_ids_not_floored(ex, in_memory)
 
     async def reserve_broker_order(self, order: Order, is_exit: bool = False,
                                    contract: Optional[Contract] = None) -> None:

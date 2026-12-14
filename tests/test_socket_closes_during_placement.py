@@ -375,14 +375,20 @@ def test_a_placement_that_goes_on_while_the_socket_is_still_down_sends_nothing(w
     assert world.set_up() and _sent(world) == []
 
 
-def test_today_an_order_reserved_before_the_reconnect_goes_out_under_its_old_id(world):
-    """Pinned by name, not endorsed. The id was allocated on the OLD
-    connection's counter; the order is sent with it on the NEW connection,
-    whose own counter is raised above the journal's highest id only when the
-    next order id is allocated (``_floor_order_ids``). Two facts, neither of
-    which depends on where a gateway starts a connection's ids: the order goes
-    out on the second connection under the id reserved on the first, and the
-    next order's id is past it."""
+def test_an_order_reserved_before_the_reconnect_goes_out_under_its_old_id(world):
+    """The id was allocated on the OLD connection's counter; the order is
+    sent with it on the NEW connection - it is the id the journal holds for
+    it. Two facts, neither of which depends on where a gateway starts a
+    connection's ids: the order goes out on the second connection under the
+    id reserved on the first, and the next order's id is past it.
+
+    (Until BUG-192 was repaired this was pinned by name, as that day's
+    behaviour: the new connection's counter was raised above the journal's
+    highest id only when the next ORDER id was allocated, and until then a
+    stream of the new connection could be given the held order's id. The
+    counter is now raised when the connection is set up as well
+    (``Trader.connected_event``; tests/test_request_numbers_on_a_new_connection.py).
+    Both facts stand as they stood.)"""
     trader = world.trader
     parked, release = _park(world, 'between the reservation and the send')
     placement = world.loop.create_task(
@@ -395,7 +401,7 @@ def test_today_an_order_reserved_before_the_reconnect_goes_out_under_its_old_id(
     release.set()
     assert world.run(placement).is_success()
     assert _sent(world) == [(1, reserved_id)], 'not sent on the new connection under the id it had reserved'
-    # the floor is applied when the next ORDER is allocated, and then ids move past it
+    # the next order's id is past it
     assert _exit(world, BHP, 'BUY', 40, 'cover').is_success()
     (connection, cover_id), = _sent(world, 'cover')
     assert connection == 1 and cover_id > reserved_id, 'an order id in use was handed out again'
