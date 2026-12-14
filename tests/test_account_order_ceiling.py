@@ -402,6 +402,33 @@ def test_off_the_event_loop_the_ceiling_is_the_same_ceiling_on_one_read(tmp_path
     assert 'account_order_rate' not in unreadable.checks
 
 
+def test_off_the_event_loop_an_order_below_the_ceiling_goes_on_to_the_days_turnover(tmp_path):
+    """The ceiling ON and a turnover cap ON, the order below both.
+
+    ``evaluate_off_loop`` finds out what to read by asking the decision, read
+    by read: the hour's submissions first, and - when the decision then stops
+    at the turnover cap for want of the day - the day's turnover. The second
+    question has to be put with BOTH counts of the first read. Put with the
+    owner's count alone, the decision stops at the ceiling ("not read") and
+    never reaches the turnover cap, so the day is never read off the loop
+    and ``evaluate`` refuses EVERY opening on both order paths with
+    ``unevaluable:turnover-history-not-read`` - whenever the two limits are
+    on together, however far below them the account is."""
+    real = EventStore(str(tmp_path / 'events.duckdb'))
+    real.append(_row('someone', order_id=1))
+    store = _CountingStore(real)
+    gate = RiskGate(RiskLimits(max_opening_orders_per_hour=5, max_daily_open_notional=1e9), store)
+
+    result = asyncio.run(gate.evaluate_off_loop(_signal('new'), **ACCOUNT))
+
+    assert result.approved, result.reason
+    assert result.checks['account_order_rate'] == 'pass'
+    assert result.checks['daily_turnover'] == 'pass'
+    # The hour once (both counts), then the day (its submissions and its
+    # fills) once: all three in the worker, none again in evaluate.
+    assert store.reads == [EventType.ORDER_SUBMITTED, EventType.ORDER_SUBMITTED, EventType.ORDER_FILLED]
+
+
 # --------------------------------------------------------------------------
 # Through both order paths (BUG-26's measured case)
 # --------------------------------------------------------------------------
