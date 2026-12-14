@@ -29,7 +29,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from agent_surface_harness import (InProcessMmr, RecordingSdk, load_helpers, no_role_from_the_shell,  # noqa: F401
@@ -293,14 +293,29 @@ _ANY_WORDS = st.text(alphabet=st.characters(min_codepoint=32, max_codepoint=126,
                      min_size=1, max_size=60).map(lambda words: ' '.join(words.split())).filter(bool)
 
 
+def _failure_heading(words: str) -> str:
+    """The sentence `approve` opens a failure with. The handler has two, and which
+    one it uses is its own rule, older than this file and not changed by it: a
+    text that names leverage, margin or the risk gate, in any case, is reported
+    as a refusal by the risk gate."""
+    named = any(key in words.lower() for key in ('leverage', 'margin', 'risk gate'))
+    return 'Proposal #3 rejected by risk gate: ' if named else 'Approve #3 failed: '
+
+
 @settings(max_examples=150, deadline=None)
 @given(words=_ANY_WORDS)
+@example('LEVERAGE')
+@example('a margin [/call]')
 def test_whatever_is_in_a_failure_text_brackets_and_backslashes_included_it_is_printed_as_it_is(words):
     """For ALL one-line texts (no ':', which the console reads as the start of a
     pictogram's name - NEW-WP-28-1, another finding): what the SDK said is what
-    is printed, character for character, and the command fails."""
+    is printed, character for character, and the command fails. That holds under
+    either of the handler's two opening sentences; the risk gate's is where a
+    bracketed server text is most likely, so those texts are kept in, and two of
+    them are always tried (Hypothesis does generate `LEVERAGE`: it takes string
+    constants from the project's source)."""
     result = run_mmr(['approve', '3'], _approving(lambda proposal_id, approver_key=None: SuccessFail.fail(error=words)))
-    assert f'Approve #3 failed: {words}' in result.flat and result.returncode == 1
+    assert f'{_failure_heading(words)}{words}' in result.flat and result.returncode == 1
 
 
 # --------------------------------------------------------------------------- the helper
