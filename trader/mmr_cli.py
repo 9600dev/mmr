@@ -639,6 +639,36 @@ def print_status(message, success=True):
     _print_words(message, 'green' if success else 'red')
 
 
+def _print_cancel_all_answer(result) -> None:
+    """What `cancel-all` did, as trader_service answered it.
+
+    A success lists the orders a cancel was made for - the working orders THIS
+    trader placed - and, apart, the orders it left working because MMR did not
+    place them (another API client's, a manual TWS or mobile order): MMR never
+    cancels those, so a success does not say that nothing is left working
+    (owner decision 12 of 2026-12-13). ``--json``: ``cancelled`` (order ids)
+    and ``not_cancelled`` (one line per order left). A failure is the
+    service's own words, as before.
+    """
+    if not result.is_success():
+        print_status(f'Cancel-all failed: {result.error}', success=False)
+        return
+    cancelled = list(result.obj or [])
+    not_cancelled = [str(line) for line in (getattr(result, 'warnings', None) or [])]
+    done = (f'Cancel requested for {len(cancelled)} working order(s) placed by MMR: '
+            + ', '.join(f'#{order_id}' for order_id in cancelled)) if cancelled else (
+        'No working order placed by MMR: nothing was cancelled')
+    left = (f'Left working, NOT placed by MMR and never cancelled by it ({len(not_cancelled)}): '
+            + '; '.join(not_cancelled)) if not_cancelled else ''
+    if _json_mode:
+        print(_json_dumps({'success': True, 'message': f'{done}. {left}' if left else done,
+                           'cancelled': cancelled, 'not_cancelled': not_cancelled}))
+        return
+    _print_words(done, 'green')
+    if left:
+        _print_words(left, 'yellow')
+
+
 # ------------------------------------------------------------------
 # Argparse parser
 # ------------------------------------------------------------------
@@ -3125,11 +3155,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 print_status(f'Cancel failed: {result.error}', success=False)
 
         elif cmd == 'cancel-all':
-            result = mmr.cancel_all()
-            if result.is_success():
-                print_status('All orders cancelled')
-            else:
-                print_status(f'Cancel-all failed: {result.error}', success=False)
+            _print_cancel_all_answer(mmr.cancel_all())
 
         elif cmd == 'to-market':
             _print_to_market_result(args.order_id, mmr.to_market(args.order_id))

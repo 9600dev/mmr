@@ -59,6 +59,7 @@ from trader.trading.executioner import (
 )
 from trader.trading.executioner import EXCHANGE_RATES_UNREADABLE, exchange_rates_unreadable
 from trader.trading.executioner import take_cuts
+from trader.trading.executioner import order_left_working_line
 from trader.trading.portfolio import Portfolio
 from trader.trading.strategy import Strategy, StrategyConfig, StrategyState
 from typing import Any, Callable, cast, Dict, List, NamedTuple, Optional, Tuple, Union
@@ -7415,19 +7416,51 @@ class Trader():
 
     @log_method
     def cancel_all(self) -> SuccessFail[List[int]]:
+        """Ask IB to cancel every order THIS client placed that the book does
+        not show as ended, and no other order (owner decision 12 of
+        2026-12-13: "cancel-all cancels only this client's and names the
+        rest").
+
+        One cancel per order, by who the order is (``order_identity``): an
+        order whose latest status is an ended one gets none; an order whose
+        status is not known does. Success means each of those cancels was
+        made: ``obj`` lists their order ids, and ``warnings`` carries one
+        line for every order the book shows working that this client did not
+        place - another API client's, a manual one - which is NOT cancelled
+        and never is (an order of those that has ended at the broker,
+        ``ended_elsewhere``, is not named). A cancel that could not be made
+        fails the call, naming the order.
+
+        Until 2026-12 this walked every order number the book had ever held
+        (BUG-50): a cancel was sent for orders that had filled or been
+        cancelled, they were reported as cancelled, and one order of another
+        client - the book is loaded from an all-clients read, so one manual
+        TWS order was enough - made every cancel-all answer failure although
+        each order it may cancel had been cancelled.
+        """
+        own = self.trading_runtime_ib_client_id
         cancelled = []
         failed_cancels = []
-        for order_id, _ in self.book.get_orders().items():
-            trade: Optional[Trade] = self.cancel_order(order_id)
-            if trade:
-                cancelled.append(order_id)
-            else:
-                failed_cancels.append(order_id)
+        left_working = []
+        for order, latest in self.book.latest_by_identity().values():
+            status = getattr(getattr(latest, 'orderStatus', None), 'status', None)
+            if status in self._TERMINAL_STATUSES:
+                continue
+            order_id = getattr(order, 'orderId', None)
+            if placed_by(getattr(order, 'clientId', None), order_id, own):
+                trade: Optional[Trade] = self.cancel_order(order_id)
+                if trade:
+                    cancelled.append(order_id)
+                else:
+                    failed_cancels.append(order_id)
+            elif latest is None or not self.ended_elsewhere(latest):
+                left_working.append(order_left_working_line(order))
 
         if failed_cancels:
             return SuccessFail.fail(error=f'Failed to cancel: {failed_cancels}')
-        else:
-            return SuccessFail.success(obj=cancelled)
+        result = SuccessFail.success(obj=cancelled)
+        result.warnings = left_working
+        return result
 
     async def scanner_data(self, **kwargs) -> list[dict]:
         return await self.client.scanner_data(**kwargs)

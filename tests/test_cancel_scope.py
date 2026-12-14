@@ -298,9 +298,6 @@ def test_cancel_all_reaches_every_own_working_order_and_no_one_elses(entries):
             f'the book holds only this client\'s working orders, yet the reply is {result.error or result.obj}')
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-50: cancel_all walks every order the book has ever held, so an order that already '
-    'Filled or was Cancelled is sent a cancel and counted as cancelled'))
 @pytest.mark.parametrize('ended', ENDED)
 def test_cancel_all_sends_nothing_for_an_order_that_has_already_ended(ended):
     working = _trade(1)
@@ -313,9 +310,6 @@ def test_cancel_all_sends_nothing_for_an_order_that_has_already_ended(ended):
     assert result.is_success() and result.obj == [1]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-50: one order of another client (or a manual TWS order) in the book makes cancel_all '
-    'report failure although every order it may cancel was cancelled'))
 @pytest.mark.parametrize('client_id,order_id', [(OTHER, 3), (TWS, 0)])
 def test_cancel_all_is_not_failed_by_an_order_it_may_not_cancel(client_id, order_id):
     working = _trade(1)

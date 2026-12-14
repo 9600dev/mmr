@@ -23,6 +23,7 @@ from trader.trading.approved_order import ApprovedOrder, ExitReason, mint_approv
 from trader.trading.gate_decision import ORDER_HISTORY_UNREADABLE
 from trader.trading.gate_evidence import record_refusal
 from trader.trading.order_identity import placed_by
+from trader.trading.order_identity import order_identity
 from trader.trading.order_math import order_notional, whole_shares_for_notional
 from trader.trading.order_structure import rejection_for_order
 from trader.trading.order_reference import order_owner, split_order_reference
@@ -487,6 +488,21 @@ def cancel_not_made_reason(order_id: int, order: Optional[Order], own_client_id:
             f'(API client {own_client_id}), and MMR never cancels an order it did not place; nothing was '
             f'sent. The order book is keyed by the bare order number, so an MMR order numbered '
             f'{order_id} cannot be reached behind it')
+
+
+def order_left_working_line(order: Order) -> str:
+    """One order ``cancel-all`` leaves working because this API client did not
+    place it, named the way the broker knows it (``order_identity``): another
+    client's order by its number and that client, an order with no API order
+    id - one placed by hand in TWS or the mobile app - by its permanent id.
+    These lines are the ``warnings`` of ``Trader.cancel_all``'s success."""
+    client_id, order_id = getattr(order, 'clientId', None), getattr(order, 'orderId', None)
+    identity = order_identity(client_id, order_id, getattr(order, 'permId', None))
+    if identity is None:
+        return f'an order nothing identifies (order id {order_id}, client id {client_id})'
+    if identity[0] == 'permId':
+        return f'manual order permId {identity[1]}'
+    return f'order {identity[1]} placed by API client {identity[0]}'
 
 
 def cancel_not_tracked_reason(order_id: int) -> str:

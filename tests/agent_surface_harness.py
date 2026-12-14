@@ -1847,10 +1847,19 @@ class WorkingOrders:
         return SimpleNamespace(order=SimpleNamespace(orderId=order_id))
 
     def cancel_all(self) -> SuccessFail:
+        from ib_async import Contract, Order, OrderStatus, Trade
+        from trader.trading.book import BookSubject
         from trader.trading.trading_runtime import Trader
         self.asked += 1
-        service = SimpleNamespace(book=SimpleNamespace(get_orders=lambda: dict.fromkeys(list(self.working))),
-                                  cancel_order=self._cancel)
+        # The service's book as the order events fill it: each working order is
+        # one this trader (API client 7) placed. cancel-all reads the book by
+        # who placed an order, so the stand-in is the real book.
+        book = BookSubject()
+        for order_id in self.working:
+            book.add_update_trade(Trade(Contract(), Order(orderId=order_id, clientId=7),
+                                        OrderStatus(orderId=order_id, clientId=7, status='Submitted')))
+        service = SimpleNamespace(book=book, cancel_order=self._cancel, trading_runtime_ib_client_id=7,
+                                  _TERMINAL_STATUSES=Trader._TERMINAL_STATUSES, ended_elsewhere=lambda trade: False)
         return Trader.cancel_all(service)
 
 
