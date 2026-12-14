@@ -247,7 +247,12 @@ class TraderServiceApi(RPCHandler):
 
         def on_error(ex):
             nonlocal result
-            result = SuccessFail.fail(error=str(ex), exception=ex)
+            # An exception with no text (asyncio.TimeoutError, a bare
+            # RuntimeError()) used to leave here as a failure with an empty
+            # error: `--json` printed "error": "". Its type name is the least
+            # that can be said (BUG-183).
+            text = str(ex)
+            result = SuccessFail.fail(error=text if text.strip() else type(ex).__name__, exception=ex)
             task.set()
 
         def on_completed():
@@ -341,7 +346,18 @@ class TraderServiceApi(RPCHandler):
                 result.execution_outcome = outcome
                 if outcome['opening']['status'] != 'SUBMITTED':
                     result.error = f"PARTIAL: reduction SUBMITTED; opening {outcome['opening']['status']}: {outcome['opening'].get('error', '')}"
-        return result if result else SuccessFail.fail()
+        if result is None:
+            # The placement ended and produced neither an order nor an error.
+            # No path of the trader ends that way today; if one ever does, the
+            # caller is not handed a failure without words (BUG-183). What
+            # became of the order is not known here, and the reply says so: it
+            # states nothing about what was sent and re-places nothing.
+            intent = getattr(observable, 'client_intent_id', client_intent_id)
+            result = SuccessFail.fail(error=(
+                'UNKNOWN: the placement ended without a result; the order MAY have been placed - '
+                'reconcile with `mmr orders`' + (f' (intent {intent})' if intent else '')))
+            result.client_intent_id = intent
+        return result
 
     @rpcmethod
     def cancel_order(self, order_id: int) -> SuccessFail[Trade]:
