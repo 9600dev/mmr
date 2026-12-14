@@ -28,8 +28,10 @@ isolation (SAFETY_ROADMAP tranche 2/3).
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -187,20 +189,63 @@ _TY_PROBE = textwrap.dedent(
 )
 
 
-@pytest.mark.skipif(shutil.which('uv') is None, reason='ty dev toolchain (uv) not present')
+# The tree this file is in: the checker is started there, so ``trader`` is this
+# tree's own code whatever environment the tests borrow.
+_REPO = Path(__file__).resolve().parents[2]
+
+_TY_MISSING = (
+    'the type checker `ty` is not installed beside the interpreter running the '
+    'tests ({interpreter}), in this tree\'s own environment ({tree_env}) or on '
+    'the search path, so the property was NOT checked: install it with '
+    '`uv sync --all-extras` (it is in the `dev` extra) and run this test again.'
+)
+
+
+def _find_ty():
+    """Where the type checker is, or None. It is looked for and never built:
+    beside the interpreter that is running the tests, else in this tree's own
+    environment, else on the search path.
+
+    ``uv run ty`` is not used. It first creates or re-syncs the environment of
+    whatever tree it is started in (786 MB in one recorded scratch copy, with
+    no checker in it; and where two trees share one environment it re-points
+    the installed ``trader`` at the tree that ran last), and the test then
+    failed with words that read as a hole in the type gate (BUG-444).
+    """
+    beside = Path(sys.executable).parent / 'ty'
+    own = _REPO / '.venv' / 'bin' / 'ty'
+    for candidate in (beside, own):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which('ty')
+    return Path(found) if found else None
+
+
 def test_ty_rejects_bare_contract_order_to_sink(tmp_path):
     """The load-bearing property of this phase: ``ty`` flags a placement that
     skips the gate. We run the real type-checker on a probe that calls the
     sink with a bare contract/order and assert it is reported as a type error,
     while the minted-token call is clean.
+
+    A missing checker is a FAILURE that names the tool and the command that
+    installs it. Only a machine with no dev toolchain at all (no checker and
+    no ``uv``) skips, as it always did.
     """
-    repo = Path(__file__).resolve().parents[2]
+    ty = _find_ty()
+    if ty is None:
+        if shutil.which('uv') is None:
+            pytest.skip('ty dev toolchain (uv) not present')
+        pytest.fail(_TY_MISSING.format(
+            interpreter=Path(sys.executable).parent,
+            tree_env=_REPO / '.venv' / 'bin'))
     probe = tmp_path / 'ty_probe_approved_order.py'
     probe.write_text(_TY_PROBE)
+    # --python: third-party imports (ib_async, ...) are resolved from the
+    # environment the tests are running in, not from one the checker guesses.
     proc = subprocess.run(
-        ['uv', 'run', 'ty', 'check', str(probe),
+        [str(ty), 'check', str(probe), '--python', sys.prefix,
          '--output-format', 'concise', '--exit-zero'],
-        cwd=repo, capture_output=True, text=True, timeout=180,
+        cwd=_REPO, capture_output=True, text=True, timeout=180,
     )
     out = proc.stdout + proc.stderr
     # The gate-skipping call must be flagged: Expected `ApprovedOrder`, found a
