@@ -1489,16 +1489,19 @@ def test_suggest_says_of_each_branch_the_shortest_thing_that_takes_it_alone(tmp_
 # finding answering for anything). But six of the sequences are longer than one symbol, in a
 # world, against a broker or at a depth that no scenario has, so nobody else plays them. Here
 # each is JUDGED: by the specification, strictly, after every step and a second after the
-# last, with NO finding answering. In five of them nothing stands. In one, four verdicts do:
-# one is a pinned finding's own (FN-J), and three are of a finding that this ledger made, by
-# being told its line was untrue. A file about reach may not pass that over (the design,
-# section 9): the sequence is held to exactly what it shows, and a strict xfail says what a
-# fix looks like.
+# last, with NO finding answering. In none of them does anything stand. (In one, four verdicts
+# did: one was a pinned finding's own, FN-J's, and three were of a finding that this ledger
+# made, by being told its line was untrue. BUG-05, commit 34ecd3fa, closed both: an exit
+# through the approve path names what it cancelled, and the record of what a call displaced
+# is read by that call or discarded, never left for the next one. The sequence is kept, and
+# is held to showing nothing.)
 #
 # (The thirteen probes that are one caller action are cells of the single-step product, which
 # the model's own table judges.)
 # ---------------------------------------------------------------------------
 
+# CLOSED by BUG-05, commit 34ecd3fa ("exits a placement cancelled are accounted for by that placement, on every
+# path"): what the finding was, as it was written when the ledger made it.
 FN_AK = ('FN-AK (a provisional id: reported with the reach ledger, and not yet an entry of '
          'tests/execution_model/findings.py): the record of the working exits a call displaced outlives the call. '
          'An exit through the approve path leaves it behind (nobody takes it: FN-J), the chokepoint clears it only '
@@ -1516,14 +1519,11 @@ STANDS = {
     'simple.sell-40-lmt > protect.stp.strategy > fill-during-cancel > simple.sell-100-mkt': (),
     'simple.sell-100-mkt > fill > resize.same': (),
     'sdk.approve.buy-100-lmt > fill > simple.sell-150-mkt > retry': (),
-    'protect.stp > approve.sell-100-mkt > malformed.protect.no-trigger': (
-        ('FN-J', 'I5f/undisclosed SIMX cover=100 owed=100 own=100 position=100 reducing=100 working=100 orders=1 '
-                 '| ok SUBMITTED'),
-        (FN_AK, 'I4/malformed-request SIMX orders=1 | failed UNKNOWN'),
-        (FN_AK, 'I8/unneeded SIMX orders=1 | failed UNKNOWN'),
-        (FN_AK, 'I5f/undisclosed SIMX orders=1 | failed UNKNOWN'),
-    ),
+    # (Until BUG-05: FN-J's I5f/undisclosed of the exit, and three of FN-AK's of the refused stop: I4/malformed-
+    # request, I8/unneeded and I5f/undisclosed, each `| failed UNKNOWN`.)
+    'protect.stp > approve.sell-100-mkt > malformed.protect.no-trigger': (),
 }
+FN_AK_SEQUENCE = 'protect.stp > approve.sell-100-mkt > malformed.protect.no-trigger'
 
 
 def longer_probes() -> dict:
@@ -1574,15 +1574,10 @@ def test_every_sequence_among_the_probes_that_nobody_else_plays_is_judged():
 @pytest.mark.parametrize('key', list(STANDS))
 def test_a_probe_that_nobody_else_plays_is_judged_strictly_and_shows_exactly_what_is_pinned_of_it(key):
     """What the strict specification says of the sequence is what is pinned of it, to the
-    number and to what the caller was told: nothing, of five of the six. And it is judged
-    of something: every one of them puts an order on the wire, and is judged after each of
-    its steps and once more.
-
-    Of the sixth, four verdicts. The first is finding FN-J's own (an exit through the approve
-    path does not say which working exit it cancelled): the exploration's register answers
-    for it, by FN-J and by no other. The other three are FN-AK's, and are held to the line:
-    no register has a predicate for them (and two predicates of the register cannot READ the
-    second: reported with this, to their owner)."""
+    number and to what the caller was told: nothing, of every one of the six. And it is
+    judged of something: every one of them puts an order on the wire, and is judged after
+    each of its steps and once more. (A verdict that a register's finding answers for would
+    be held to that finding and to no other; one of FN-AK's, to the last symbol.)"""
     played, steps = judged_strictly(key)
     said = [(step, verdict) for step in steps for verdict in step.unattributed]
     assert [stated(verdict, step) for step, verdict in said] == [line for _whose, line in STANDS[key]]
@@ -1595,23 +1590,28 @@ def test_a_probe_that_nobody_else_plays_is_judged_strictly_and_shows_exactly_wha
             assert step.name == key.split(reach.SEPARATOR)[-1] and step is steps[-2]    # (its last symbol)
 
 
-@pytest.mark.parametrize('key', [
-    pytest.param(key, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=FN_AK))
-    for key, pins in STANDS.items() if any(whose == FN_AK for whose, _line in pins)])
+@pytest.mark.parametrize('key', [FN_AK_SEQUENCE])
 def test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_another_call_displaced(key):
-    """What a fix looks like: the refused protective order sends nothing, cancels nothing, and
-    the three verdicts are gone. (Then this passes, a strict xfail that passes fails the
-    suite; the probe no longer takes its branch, and the line it is on is written again.)"""
+    """FN-AK, CLOSED (BUG-05, commit 34ecd3fa): this was the strict xfail that said what a fix
+    looks like, and it passes. The refused protective order sends nothing and cancels nothing:
+    the stop the EARLIER call displaced is not put back by it (that call's record was read by
+    that call), so the caller's working close is left alone, and the specification says
+    nothing of the step. (The probe no longer takes the branch its line is on: that line is
+    written again when the ledger is taken again on this tree.)"""
+    assert STANDS[key] == () and 'CLOSED' not in FN_AK       # (the words of the finding are as they were written)
     _played, steps = judged_strictly(key)
     last = steps[-2]
     assert last.kind == 'call' and [stated(verdict, last) for verdict in last.unattributed] == []
+    assert last.received == () and last.evidence.cancels == () and not last.report.ok
+    assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
 
 
 # the symbols of a probe, joined -> what its line says BECOMES of its last request, in structured fields: (the
 # caller is told it succeeded, the durable status of its intent, the caller is told that nothing was sent)
 BECOMES = {
     'simple.sell-100-mkt > fill > resize.same': (False, 'RETRYABLE', True),
-    'simple.sell-40-lmt > protect.stp.strategy > fill-during-cancel > simple.sell-100-mkt': (False, 'RETRYABLE', False),
+    # (The caller is told that nothing was sent since BUG-30, commit c7963c80: the same refusal, said in full.)
+    'simple.sell-40-lmt > protect.stp.strategy > fill-during-cancel > simple.sell-100-mkt': (False, 'RETRYABLE', True),
 }
 
 
@@ -2313,7 +2313,8 @@ SHOWN = {
     FN_AL: ('nominal', 'long-100', _a_stop_the_encoder_cannot_write_and_the_exits_after_it, (
         ('approve.sell-40-mkt',
          'I3/unplaced SIMX cover=100 owed=40 position=100 reducing=40 | failed not-submitted RETRYABLE'),
-        ('simple.sell-100-mkt', 'I3/unplaced SIMX cover=100 owed=100 position=100 reducing=100 | failed RETRYABLE'),
+        ('simple.sell-100-mkt',
+         'I3/unplaced SIMX cover=100 owed=100 position=100 reducing=100 | failed not-submitted RETRYABLE'),
         ('protect.stp',
          'I3/unplaced SIMX cover=100 owed=100 position=100 reducing=100 | failed not-submitted RETRYABLE'))),
     FN_AM: ('nominal', 'flat', _an_entry_whose_stop_is_the_unset_sentinel, (
@@ -2387,7 +2388,7 @@ def test_finding_fn_an_is_of_what_the_contract_says_it_is_and_of_nothing_else():
 
 @pytest.mark.parametrize('through, said', [
     ('protect', ['I8/unneeded SIMX orders=1 | failed UNKNOWN']),
-    ('approve', ['I8/unneeded SIMX orders=1 | failed UNKNOWN', 'I5f/undisclosed SIMX orders=1 | failed UNKNOWN']),
+    ('approve', ['I8/unneeded SIMX orders=1 | failed UNKNOWN']),     # (and I5f/undisclosed, until BUG-05 named it)
     ('direct', ['I8/unneeded SIMX orders=1 | failed UNKNOWN']),
 ])
 def test_finding_fn_al_is_also_of_the_stop_that_was_working_when_the_request_came(through, said):
@@ -2398,8 +2399,9 @@ def test_finding_fn_al_is_also_of_the_stop_that_was_working_when_the_request_cam
     and the send raises. Nothing was sent, the answer is a failure whose outcome "nobody
     knows", so nothing is put back: a second later NOTHING is working, and the position has
     no protection at all. The specification says that the stop did not stand in the way of
-    anything (the request could put nothing on the wire); and, of the approve path, that the
-    answer does not name it. (Whatever is written to fix FN-AL has to refuse before it
+    anything (the request could put nothing on the wire). (Of the approve path it also said
+    that the answer does not name the stop; since BUG-05 the answer names it.) (Whatever is
+    written to fix FN-AL has to refuse before it
     cancels: this is held to exactly what stands today, and fails when that changes.)"""
     stop, asked, later = judged('nominal', 'long-100', _a_stop_and_then_what_the_encoder_cannot_write, through=through)
     assert stop.report.ok and stop.verdicts == later.verdicts == ()
