@@ -328,6 +328,21 @@ _OPTIONS_BEFORE_SUB_ACTION: Dict[str, Dict[str, int]] = {
                   "--card": 0, "--all": 0, "--archived": 0},
 }
 
+# The SDK's own budgets (trader/sdk.py: MMR.__init__, and enable_strategy /
+# reload_strategies, on which `strategies deploy` / `undeploy` wait as well),
+# and what a helper allows on top: its clock starts first - process start,
+# connect, the upstream check and resolution all come before the RPC that
+# matters - so with an equal budget the command is killed before it can print
+# what the SDK concluded. 60 s is the headroom `approve` has always had.
+_SDK_RPC_BUDGET_S = 30
+_SDK_STRATEGY_CONTROL_BUDGET_S = 125
+_HEADROOM_S = 60
+_DEFAULT_BUDGET_S = 30
+_ORDER_BUDGET_S = _SDK_RPC_BUDGET_S + _HEADROOM_S                                # 90
+_STRATEGY_CONTROL_BUDGET_S = _SDK_STRATEGY_CONTROL_BUDGET_S + _HEADROOM_S        # 185
+_LIQUIDATION_BUDGET_S = 120              # one order after another: close-all-positions, resize-positions
+
+
 def _command_words(args: Sequence[str]) -> Tuple[Optional[str], Optional[str]]:
     """(command, sub-action) of an `mmr` argv, aliases resolved; a part that
     cannot be told from the tables above is None."""
@@ -358,6 +373,20 @@ def _command_class(args: Sequence[str]) -> str:
     if command in _SUB_ACTION_CLASS:
         return _SUB_ACTION_CLASS[command].get(action, _OTHER)
     return _COMMAND_CLASS.get(command, _OTHER) if command is not None else _OTHER
+
+
+def _budget_for(args: Sequence[str]) -> int:
+    """The budget a command gets when it is typed into the escape hatch: the
+    one the helper named after that command gives it."""
+    kind = _command_class(args)
+    command, action = _command_words(args)
+    if kind == _ORDER:
+        liquidation = command in ("close-all-positions", "resize-positions", "resize")
+        return _LIQUIDATION_BUDGET_S if liquidation else _ORDER_BUDGET_S
+    if kind == _CONTROL:
+        waits_on_the_runtime = command == "strategies" and action != "disable"
+        return _STRATEGY_CONTROL_BUDGET_S if waits_on_the_runtime else _ORDER_BUDGET_S
+    return _DEFAULT_BUDGET_S
 
 
 _EXPIRED_READ = "ERROR: Command timed out after {timeout}s — trader_service may be unresponsive " \
@@ -1312,7 +1341,7 @@ class MMRHelpers:
             args.extend(["--exchange", exchange])
         if currency:
             args.extend(["--currency", currency])
-        return await _run_cli(*args, timeout=30)
+        return await _run_cli(*args, timeout=_ORDER_BUDGET_S)
 
     @staticmethod
     async def sell(
@@ -1358,7 +1387,7 @@ class MMRHelpers:
             args.extend(["--exchange", exchange])
         if currency:
             args.extend(["--currency", currency])
-        return await _run_cli(*args, timeout=30)
+        return await _run_cli(*args, timeout=_ORDER_BUDGET_S)
 
     @staticmethod
     async def cancel(order_id: int) -> str:
@@ -1371,7 +1400,7 @@ class MMRHelpers:
         Example:
         result = await MMRHelpers.cancel(12345)
         """
-        return await _run_cli("cancel", str(order_id))
+        return await _run_cli("cancel", str(order_id), timeout=_ORDER_BUDGET_S)
 
     @staticmethod
     async def cancel_all() -> str:
@@ -1382,7 +1411,7 @@ class MMRHelpers:
         Example:
         result = await MMRHelpers.cancel_all()
         """
-        return await _run_cli("cancel-all")
+        return await _run_cli("cancel-all", timeout=_ORDER_BUDGET_S)
 
     # ------------------------------------------------------------------
     # Strategies
@@ -1553,7 +1582,7 @@ class MMRHelpers:
         Example:
         result = await MMRHelpers.enable_strategy("smi_crossover")
         """
-        return await _run_cli("strategies", "enable", name)
+        return await _run_cli("strategies", "enable", name, timeout=_STRATEGY_CONTROL_BUDGET_S)
 
     @staticmethod
     async def disable_strategy(name: str) -> str:
@@ -1566,7 +1595,7 @@ class MMRHelpers:
         Example:
         result = await MMRHelpers.disable_strategy("smi_crossover")
         """
-        return await _run_cli("strategies", "disable", name)
+        return await _run_cli("strategies", "disable", name, timeout=_ORDER_BUDGET_S)
 
     @staticmethod
     async def reload_strategies() -> str:
@@ -1578,7 +1607,7 @@ class MMRHelpers:
         Example:
         result = await MMRHelpers.reload_strategies()
         """
-        return await _run_cli("strategies", "reload")
+        return await _run_cli("strategies", "reload", timeout=_STRATEGY_CONTROL_BUDGET_S)
 
     # ------------------------------------------------------------------
     # Universe Management (most commands work without trader_service)
@@ -2285,7 +2314,7 @@ class MMRHelpers:
             args.append("--market")
         if limit_price is not None:
             args.extend(["--limit", str(limit_price)])
-        return await _run_cli(*args, timeout=30)
+        return await _run_cli(*args, timeout=_ORDER_BUDGET_S)
 
     @staticmethod
     async def sell_option(
@@ -2319,7 +2348,7 @@ class MMRHelpers:
             args.append("--market")
         if limit_price is not None:
             args.extend(["--limit", str(limit_price)])
-        return await _run_cli(*args, timeout=30)
+        return await _run_cli(*args, timeout=_ORDER_BUDGET_S)
 
     # ------------------------------------------------------------------
     # Data Exploration (no service needed)
@@ -3007,7 +3036,7 @@ class MMRHelpers:
             args.extend(["--class", class_name])
         if params:
             args.extend(["--params", json.dumps(params)])
-        return await _run_cli_json_str(*args)
+        return await _run_cli_json_str(*args, timeout=_STRATEGY_CONTROL_BUDGET_S)
 
     @staticmethod
     async def strategy_undeploy(name: str) -> str:
@@ -3020,7 +3049,7 @@ class MMRHelpers:
         Example:
         result = await MMRHelpers.strategy_undeploy("my_strategy")
         """
-        return await _run_cli_json_str("strategies", "undeploy", name)
+        return await _run_cli_json_str("strategies", "undeploy", name, timeout=_STRATEGY_CONTROL_BUDGET_S)
 
     @staticmethod
     async def strategy_signals(name: str, limit: int = 20) -> str:
@@ -3268,7 +3297,7 @@ class MMRHelpers:
         cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli", "close-all-positions"]
         result = subprocess.run(
             cmd, input="y\n", capture_output=True, text=True,
-            cwd=_STARTED_IN, timeout=120,
+            cwd=_STARTED_IN, timeout=_LIQUIDATION_BUDGET_S,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"},
         )
         output = (result.stdout + result.stderr).strip()
@@ -3299,7 +3328,7 @@ class MMRHelpers:
             args.extend(["--min-bound", str(min_bound)])
         if dry_run:
             args.append("--dry-run")
-        return await _run_cli(*args, timeout=120)
+        return await _run_cli(*args, timeout=_LIQUIDATION_BUDGET_S)
 
     # ------------------------------------------------------------------
     # Trade Proposals (no service needed to create; approve needs trader_service)
@@ -3444,7 +3473,7 @@ class MMRHelpers:
         # that so it can finish and report, instead of being SIGKILLed mid-order
         # at exactly the RPC timeout (which would look like a clean failure while
         # the order may actually be live).
-        result = await _run_cli("approve", str(proposal_id), timeout=90)
+        result = await _run_cli("approve", str(proposal_id), timeout=_ORDER_BUDGET_S)
         if "timed out" in result.lower():
             return (
                 f"UNKNOWN: approve #{proposal_id} did not return in time. The order "
@@ -3468,7 +3497,7 @@ class MMRHelpers:
         args = ["reject", str(proposal_id)]
         if reason:
             args.extend(["--reason", reason])
-        return await _run_cli(*args)
+        return await _run_cli(*args, timeout=_ORDER_BUDGET_S)
 
     # ------------------------------------------------------------------
     # Market Scanning & Ideas
@@ -4092,4 +4121,6 @@ class MMRHelpers:
         # keeps "a b c" as one argument instead of being mangled into three.
         import shlex
         args = shlex.split(command)
-        return await _run_cli(*args)
+        # The budget of the helper named after the command: `cli("approve 3")` on a
+        # fixed 30 s undid the precaution approve() takes (BUG-75). A read keeps 30 s.
+        return await _run_cli(*args, timeout=_budget_for(args))

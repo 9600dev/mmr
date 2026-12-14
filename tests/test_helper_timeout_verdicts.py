@@ -398,8 +398,8 @@ def test_the_answer_without_a_verdict_is_this_word_for_word(name, ending):
 def test_the_verdict_carries_the_budget_each_helper_gave():
     """The number in the sentence is the helper's own budget for that command."""
     budgets = {name: _asked(name, 'the budget expires')[1][0].timeout for name in ('buy', 'approve', 'resize_positions')}
-    assert budgets == {'buy': 30, 'approve': 90, 'resize_positions': 120}
-    assert _told('buy', 'the budget expires').startswith('UNKNOWN: `buy` timed out after 30s in the helper, ')
+    assert budgets == {'buy': 90, 'approve': 90, 'resize_positions': 120}
+    assert _told('buy', 'the budget expires').startswith('UNKNOWN: `buy` timed out after 90s in the helper, ')
     assert _told('resize_positions', 'the budget expires').startswith(
         'UNKNOWN: `resize-positions` timed out after 120s in the helper, ')
     assert '\n\nUNKNOWN: `approve` timed out after 90s in the helper, ' in _told('approve', 'the budget expires')
