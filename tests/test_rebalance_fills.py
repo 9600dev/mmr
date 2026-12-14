@@ -210,7 +210,7 @@ def test_an_unknown_fill_quantity_is_refused_with_or_without_receipts():
     """A tracker row with fillQuantityKnown=False (status Unknown) proves nothing about what filled."""
     records = [executed(1, 'AAPL', 'BUY', 25, order_ids=[901])]
     unknown = observed(901, 'AAPL', 'BUY', 'Unknown', filled=0, known=False)
-    with pytest.raises(ExecutionsIncomplete, match='cannot establish the fill quantity \(status Unknown\)'):
+    with pytest.raises(ExecutionsIncomplete, match=r'cannot establish the fill quantity \(status Unknown\)'):
         match_executions('s2p', records, evidence([unknown], []))
     # Receipts alongside an Unknown observation cannot prove they are ALL the executions: still refused.
     with pytest.raises(ExecutionsIncomplete, match='cannot establish the fill quantity'):
