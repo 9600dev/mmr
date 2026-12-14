@@ -33,7 +33,7 @@ operation sequences and compares all three after every step (harms 1, 3, 5, 6
 at the journals themselves). PART II drives the real ``Trader`` - intent
 claim, gates, chokepoint, reduction coordinator, lifecycle tracker - against a
 broker that counts what reaches it, through restarts and journal outages
-(harms 1-4 end to end). PART III states three properties the code does not
+(harms 1-4 end to end). PART III states two properties the code does not
 satisfy today; each is pinned ``xfail(strict)`` and names its defect.
 
 Three limits are part of the model, because they are part of the design:
@@ -1092,9 +1092,6 @@ class IntentMachine(RuleBasedStateMachine):
         self.station = _Station(self.directory, self.broker, 1)
         self.made: dict[str, _Request] = {}
         self.forgotten: collections.Counter = collections.Counter()
-        # Direct exits reserved only in memory whose send failed, and the
-        # process that made each (see _new, and PART III 4).
-        self.looks_unsent: dict[str, int] = {}
         self._run(self.station.reserved(LONG, 'SELL'))      # a running service has read its books
 
     def teardown(self):
@@ -1202,8 +1199,7 @@ class IntentMachine(RuleBasedStateMachine):
         intent = self._new(kind, path, quantity, owner, wire, 'the reservation cannot be written', True)
         self._restart()
         self._again(intent, again, storage)
-        if intent not in self.looks_unsent:
-            _SEEN['an exit reserved only in memory was asked again after a restart'] += 1
+        _SEEN['an exit reserved only in memory was asked again after a restart'] += 1
         return intent
 
     @precondition(lambda self: self.station.number < _MOST_RESTARTS)
@@ -1254,23 +1250,9 @@ class IntentMachine(RuleBasedStateMachine):
                 _SEEN['a send lost its receipt' if send.reached else 'a send never reached the wire'] += 1
         if healthy and path == 'expressive' and not result.is_success() and not asked.reserved:
             assert asked.told_nothing_was_sent, f'{intent}: a refusal that reserved nothing did not say so'
-        if (path == 'simple' and storage == 'the reservation cannot be written' and asked.new
-                and not result.is_success()):
-            # A direct order whose send failed after its reservation fell back
-            # to memory: the durable claim is filed as if nothing had been
-            # reserved (PART III, 4). In this process the claim in memory
-            # still answers for it; what a later process does with the
-            # request is left out of the generated histories (see _again).
-            self.looks_unsent[intent] = self.station.number
         return intent
 
     def _again(self, intent, wire, storage):
-        if self.looks_unsent.get(intent, self.station.number) != self.station.number:
-            # Not generated: the process that held this exit's reservation in
-            # memory is gone, and the durable claim reads as if nothing had
-            # been reserved, so the request is granted and sent a second time.
-            # Pinned in PART III (4).
-            return
         durable, memory = self.station.claims(intent)
         hidden = storage in _OUTAGES_THAT_HIDE_A_DURABLE_CLAIM and durable is not None and memory is None
         # This process handed an order of this intent to the wire - so it had
@@ -1572,7 +1554,7 @@ def test_a_reservation_the_operator_retires_while_the_journal_cannot_be_written_
 
 
 # ===========================================================================
-# PART III - three properties the code does not satisfy today
+# PART III - two properties the code does not satisfy today
 # ===========================================================================
 # Each is a counterexample to a harm stated at the top of this file, found on
 # the unmodified code and pinned here ``xfail(strict)``: the marker expires
@@ -1741,17 +1723,9 @@ def _traders(held=None):
         shutil.rmtree(directory, ignore_errors=True)
 
 
-_SENT_AGAIN_ON_THE_DIRECT_PATH = pytest.mark.xfail(strict=True, reason=(
-    'WP-14 finding (no register id yet): a direct order (mmr buy / sell / close) whose send fails leaves '
-    '_run_order_intent through its except branch, which reads and finishes the journal the intent STARTED '
-    'with, not the one in force. With the reservation held in memory, the durable claim is filed RETRYABLE '
-    'with no order, and after a restart the same exit is granted and sent a second time'))
-
-
-@pytest.mark.parametrize('path', ['expressive', pytest.param('simple', marks=_SENT_AGAIN_ON_THE_DIRECT_PATH),
-                                  'standalone'])
-# No shrinking phase, as for BUG-12 above: on the direct path it fails on its
-# first example today; on the other two paths all 25 run.
+@pytest.mark.parametrize('path', ['expressive', 'simple', 'standalone'])
+# No shrinking phase, as for BUG-12 above: on the direct path it failed on its
+# first example until owner decision 71; all 25 run on every path.
 @settings(max_examples=25, deadline=None, derandomize=True, database=None, suppress_health_check=_EVERY_CHECK_OFF,
           phases=(Phase.generate,))
 @given(short=st.booleans(), quantity=st.integers(1, 3000),
@@ -1765,12 +1739,7 @@ def test_an_exit_reserved_only_in_memory_whose_send_failed_is_never_sent_again(
     in memory, and the send did not report back. Whether or not the order is
     at the broker, it was reserved, so the request is refused when it is asked
     again - by the same process and by every process after it - and no second
-    order goes to the wire.
-
-    On the direct path the caller is told RETRYABLE, and after a restart the
-    exit goes out again: 10 sold for a request of 5. PART II leaves this
-    history out (``IntentMachine.looks_unsent``); with the defect fixed, that
-    exclusion goes and the machine generates it."""
+    order goes to the wire."""
     request = _Request('exit-short' if short else 'exit-long', path, quantity, 'orb_one')
     with _traders() as (station, broker, run, restart):
         broker.wire = wire
