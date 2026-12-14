@@ -168,6 +168,22 @@ def test_protect_reports_a_fractional_trigger_and_a_large_size():
     assert (placed['aux_price'], placed['quantity']) == (1.234567, 12345.67)
 
 
+@pytest.mark.parametrize('symbol, trigger, size, placed_size', [
+    ('ODD', '1.5', '12345.67', 12345.67),         # it read 'for 12345.7 ODD'
+    ('BIG', '0.5', '1234567', 1234567.0),         # it read 'for 1.23457e+06 BIG'
+])
+def test_protect_says_in_text_mode_the_size_it_placed_in_full(symbol, trigger, size, placed_size):
+    """The line an operator reads after `protect`: the size of the order that was
+    placed, with every digit and no exponent - the --json message above says the
+    same, and neither is the figure rounded to six digits."""
+    sdk, rpc = _account()
+    result = run_mmr(['protect', symbol, '--stop', trigger], sdk)
+    assert (f'Protective SELL STP placed: stop @ {trigger} for {size} {symbol} (GTC) — order 1091, Submitted'
+            in result.flat)
+    assert rpc.made('place_standalone_order')[0].kwargs['quantity'] == placed_size
+    assert result.returncode == 0
+
+
 def test_protect_names_both_sizes_of_a_request_above_the_position():
     sdk, rpc = _account()
     result = run_mmr(['protect', 'ODD', '--stop', '1.5', '--quantity', '1234567.5'], sdk)
@@ -275,6 +291,20 @@ def test_the_resize_plan_lists_a_fractional_trim_as_it_will_be_made():
     result = run_mmr(['resize-positions', '--max-bound', '120', '--dry-run'], sdk)
     assert _cells(result)[:5] == ['WDS', '7.5', '5', '-2.5', 'SELL']
     assert 'WDS: STP SELL 7.5 @ $20.00 → STP SELL 5 @ $20.00' in result.flat
+    assert sdk.made('execute_resize_plan') == []
+
+
+def test_the_resize_plan_says_the_fractional_size_a_stop_beside_the_holding_is_adjusted_to():
+    """7.5 held beside a stop for 7.5, trimmed to 2.5: the 'Associated orders to
+    adjust' line said the stop would become one for 2 (the target as a whole
+    number), and for 0 when the target was 0.4."""
+    sdk = RecordingSdk(compute_resize_plan=lambda **bounds: _plan(7.5, 2.5, stop_quantity=7.5))
+    result = run_mmr(['resize-positions', '--max-bound', '60', '--dry-run'], sdk)
+    assert _cells(result)[:5] == ['WDS', '7.5', '2.5', '-5', 'SELL']
+    assert 'WDS: STP SELL 7.5 @ $20.00 → STP SELL 2.5 @ $20.00' in result.flat
+    sdk = RecordingSdk(compute_resize_plan=lambda **bounds: _plan(7.5, 0.4, stop_quantity=7.5))
+    result = run_mmr(['resize-positions', '--max-bound', '10', '--dry-run'], sdk)
+    assert 'WDS: STP SELL 7.5 @ $20.00 → STP SELL 0.4 @ $20.00' in result.flat
     assert sdk.made('execute_resize_plan') == []
 
 
