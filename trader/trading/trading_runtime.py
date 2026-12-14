@@ -29,7 +29,7 @@ from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.base_amount import NO_RATE, local_amount
 from trader.trading.config_findings import (
-    NOT_A_QUOTE_AGE, QUOTE_AGE, TIER_REFUSAL, Finding, held_findings, refusal_text, usable_threshold,
+    MARKET_DATA_TYPE, NOT_A_MARKET_DATA_TYPE, NOT_A_QUOTE_AGE, QUOTE_AGE, TIER_REFUSAL, Finding, held_findings, refusal_text, usable_threshold,
 )
 from trader.trading.exit_class import reduces_exposure
 from trader.trading.gate_valuation import (
@@ -476,6 +476,7 @@ class Trader():
                  proposal_ttl_hours: float = 24.0,
                  gateway_lost_after_s: float = 600.0,
                  opening_quote_max_age_s: float = quote_usability.DEFAULT_MAX_AGE_S,
+                 ib_market_data_type: int = 3,
                  config_findings: tuple = (),
                  trader_config: str = ''):
         # The trader.yaml this service's Container read, as the Container hands
@@ -553,10 +554,31 @@ class Trader():
             self._opening_quote_setting_error = (
                 f'{quote_usability.SETTING} is not usable ({opening_quote_max_age_s!r})')
             self._config_findings += (Finding(NOT_A_QUOTE_AGE, QUOTE_AGE),)
+        # The market-data type the CONNECTION is set to at every connect and
+        # reconnect (setup_subscriptions; owner decision 33: "connect-time type
+        # a named setting"): 1 live, 2 frozen, 3 live or - where the account
+        # has no live subscription - delayed (the default: what was always
+        # sent), 4 delayed frozen. It governs the requests made after it that
+        # state no type of their own: a live stream requested before any
+        # quote or delayed request has switched the connection to 1.
+        # Anything but one of those four whole numbers does NOT end the start
+        # (a refusal to start takes the service's exits with it): the
+        # connection is set to 3 and the value is one more finding
+        # (decision 15).
+        self.market_data: int = 3
+        self._market_data_type_setting_error: Optional[str] = None
+        if type(ib_market_data_type) is int and ib_market_data_type in (1, 2, 3, 4):
+            self.market_data = ib_market_data_type
+        else:
+            self._market_data_type_setting_error = (
+                f'{MARKET_DATA_TYPE} is not usable ({ib_market_data_type!r}); the connection is set to 3')
+            self._config_findings += (Finding(NOT_A_MARKET_DATA_TYPE, MARKET_DATA_TYPE),)
         if self._config_findings:
             _said = '; '.join(finding.sentence for finding in self._config_findings)
             if self._opening_quote_setting_error is not None:
                 _said += f' [{self._opening_quote_setting_error}]'
+            if self._market_data_type_setting_error is not None:
+                _said += f' [{self._market_data_type_setting_error}]'
             logging.error(
                 'trader.yaml is not understood (%d finding(s)): %s. trader_service starts and serves every '
                 'exit, and it sends NO opening order until it is restarted on a corrected file',
@@ -617,8 +639,6 @@ class Trader():
         self.risk_gate: Optional[RiskGate] = None
         # takes care of execution of orders
         self.executioner: TradeExecutioner
-        # a list of all the universes of stocks we have registered
-        self.market_data = 3
         self.zmq_rpc_server: RPCServer[bus.TraderServiceApi]
         self.zmq_pubsub_server: MultithreadedTopicPubSub
         self.zmq_pubsub_contracts: Dict[int, Observable[IBAIORxError]] = {}
