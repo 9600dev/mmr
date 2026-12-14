@@ -6749,11 +6749,15 @@ class Trader():
                 result_trade, timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))
             if verdict == ENDED:
                 # Over, and not by IB's word against it (order_acceptance):
-                # some of it traded before it ended. It protects nothing, so
-                # this is a failure - but the exits it displaced are NOT put
-                # back: they were sized for the position before it traded (a
-                # sell stop for 100 over the 70 left, or over none). They are
-                # named, and nothing is cancelled or placed.
+                # some of it traded before it ended, or a cancel that was
+                # requested ended it. It protects nothing, so this is a
+                # failure - but the exits it displaced are NOT put back. After
+                # a fill they were sized for the position before it traded (a
+                # sell stop for 100 over the 70 left, or over none); after a
+                # cancel request - `cancel` and `cancel-all` take no order
+                # lock and can land inside this wait - a stop put back would
+                # be an order placed after the operator's own cancel. They
+                # are named, and nothing is cancelled or placed.
                 symbol = getattr(contract, 'symbol', '?')
                 msg = (f'protective {order_type} {action} {quantity:g} {symbol} '
                        f'(order {result_trade.order.orderId}) is NOT working: {detail}.')

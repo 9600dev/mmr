@@ -267,3 +267,67 @@ class TestProtectOnTheRealStack:
         assert not any(event.startswith('sent STP') for event in seen.events)
         assert seen.events.count('cancel') == 1                               # the operator's, and no other
         assert _sells(seen) == [(70.0, 'an exit')] and seen.held == [70.0]    # the close of what is held: whole
+
+
+class TestYourOwnCancelIsNotARejection:
+    """Part 2 of the unit, the owner's answer to the second question of
+    2026-12-15: "... your own cancel inside the wait is not read as a
+    rejection". `cancel` and `cancel-all` take no order lock, so one can land
+    while a protective placement waits for IB's verdict. The cancelled order
+    read as REJECTED and the stop it had displaced was put back after the
+    operator's own cancel (on the real stack: ``tests/test_decision_48_
+    differential.py``, ``TestACancelThatArrivesDuringTheWait``).
+
+    4. An order that is over, has not traded, and for which a cancel was
+       requested is ENDED - unless the broker said something against it.
+    5. A broker message that is neither a notice nor the cancel's
+       confirmation keeps the rejection, whatever was asked afterwards."""
+
+    @pytest.mark.parametrize('says', [None, *NOTICES])
+    @pytest.mark.parametrize('confirmed_with', [None, 202], ids=['a status alone', 'IB 202'])
+    def test_a_cancel_this_client_asked_for_ends_the_order(self, says, confirmed_with):
+        ib, gateway, trade = _placed(says)
+        ib.cancelOrder(trade.order)                      # what `cancel` / `cancel-all` do
+        assert trade.orderStatus.status == 'PendingCancel'
+        assert oa.classify(trade) == (UNCONFIRMED, 'PendingCancel')          # requested is not confirmed
+        if confirmed_with:
+            gateway.error(trade.order.orderId, 202, 'Order Canceled - reason:')
+        else:
+            gateway.status(trade.order.orderId, 'Cancelled')
+        assert trade.orderStatus.status == 'Cancelled' and trade.isDone()
+        verdict, detail = oa.classify(trade)
+        assert verdict == ENDED
+        assert detail.startswith('it was cancelled by a cancel request (Cancelled')
+
+    @pytest.mark.parametrize('dead', ['Cancelled', 'ApiCancelled', 'Inactive'])
+    def test_an_order_the_broker_ends_with_no_cancel_asked_for_is_rejected_as_it_was(self, dead):
+        ib, gateway, trade = _placed('2109')
+        gateway.status(trade.order.orderId, dead)
+        assert oa.classify(trade) == (REJECTED, dead)
+
+    @pytest.mark.parametrize('code', [201, 135, 10052, 10327, 2200])
+    def test_the_brokers_word_against_the_order_is_a_rejection_whatever_was_asked_as_well(self, code):
+        # The cancel is pending when the broker ends the order with a message of its own.
+        ib, gateway, trade = _placed('2109')
+        ib.cancelOrder(trade.order)
+        gateway.error(trade.order.orderId, code, f'text of {code}')
+        assert trade.orderStatus.status == 'Cancelled'
+        assert oa.classify(trade) == (REJECTED, f'Cancelled: Error {code}, reqId {trade.order.orderId}: text of {code}')
+
+    def test_a_hard_marker_before_the_cancel_stays_a_rejection(self):
+        # 434 on an order that never worked is a rejection at once; a cancel-all that lands before the wait
+        # has read it, and is then confirmed, does not turn it into the operator's cancel.
+        ib, gateway, trade = _placed('434')
+        assert oa.classify(trade)[0] == REJECTED
+        ib.cancelOrder(trade.order)
+        assert oa.classify(trade) == (UNCONFIRMED, 'PendingCancel')          # as before
+        gateway.status(trade.order.orderId, 'Cancelled')
+        assert oa.classify(trade)[0] == REJECTED
+
+    def test_a_cancel_reported_by_the_broker_as_pending_counts_as_asked_for(self):
+        # A cancel asked for elsewhere (another terminal of the account): IB reports PendingCancel, then
+        # Cancelled. That status is never part of a refusal.
+        ib, gateway, trade = _placed('2109')
+        gateway.status(trade.order.orderId, 'PendingCancel')
+        gateway.status(trade.order.orderId, 'Cancelled')
+        assert oa.classify(trade)[0] == ENDED

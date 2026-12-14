@@ -35,6 +35,18 @@ the stop it had replaced back at its old size - a sell stop for 100 over the
 70 still held, or over a flat position when the fill was complete. Now such
 an order is ACCEPTED while it lives, and ENDED - a fourth verdict - when it
 is over: nothing of it is cancelled and nothing is put back on either.
+
+YOUR OWN CANCEL IS NOT A REJECTION (the owner's answer of the same day).
+`cancel` and `cancel-all` take no order lock, so one can land while a
+protective placement waits here. The cancelled order read as rejected by the
+broker, and the stop it had displaced was put back AFTER the operator's own
+cancel. An order that is over because a cancel was REQUESTED for it is ENDED
+too. The evidence is a ``PendingCancel`` entry in the order's log: ib_async
+writes one when THIS client asks for a cancel, and IB reports that status for
+a cancel asked for elsewhere - never for a refusal. A broker message about
+the order that is neither a notice nor the cancel's own confirmation (202)
+keeps the verdict it had: an order the broker refused is rejected, whatever
+was asked of it as well.
 """
 
 import asyncio
@@ -49,14 +61,16 @@ ACCEPTED = 'ACCEPTED'
 REJECTED = 'REJECTED'
 UNCONFIRMED = 'UNCONFIRMED'
 # The order is over and the broker did not refuse it: it traded before it
-# ended. It protects nothing - and it is no licence to put back what it had
-# displaced.
+# ended, or a cancel request ended it. It protects nothing - and it is no
+# licence to put back what it had displaced.
 ENDED = 'ENDED'
 
 _WORKING = {'Submitted', 'PreSubmitted', 'Filled'}
 _DEAD = {'Cancelled', 'ApiCancelled', 'Inactive'}
 # IBKR's "no value" for a double (ib_async 2 wrote it into unset fields).
 _UNSET_DOUBLE = 1.7976931348623157e308
+# IB's confirmation of a cancel ("Order Canceled - reason:").
+_CANCEL_CONFIRMED = 202
 
 
 def _hard_validation_entry(log: Iterable[Any]):
@@ -110,6 +124,24 @@ def ever_worked(trade: Any) -> bool:
     return _ever_working(getattr(trade, 'log', ()) or ()) or traded_quantity(trade) > 0.0
 
 
+def _cancel_requested(log: Iterable[Any]) -> bool:
+    """Was a cancel asked for? ``PendingCancel`` is the status of an order
+    whose cancel has been requested and not yet confirmed: ib_async logs it
+    when this client asks, IB reports it when the cancel was asked for
+    elsewhere. A refusal never passes through it."""
+    return any(getattr(entry, 'status', '') == 'PendingCancel' for entry in (log or ()))
+
+
+def _broker_objected(log: Iterable[Any]) -> bool:
+    """Has the broker said anything about the order that is neither a notice
+    about a live order nor the confirmation of a cancel?"""
+    for entry in log or ():
+        code = getattr(entry, 'errorCode', None)
+        if code and code != _CANCEL_CONFIRMED and not is_live_order_notice(code, getattr(entry, 'message', None)):
+            return True
+    return False
+
+
 def classify(trade: Any) -> Tuple[str, str]:
     """Instantaneous verdict for a freshly placed order.
 
@@ -118,7 +150,8 @@ def classify(trade: Any) -> Tuple[str, str]:
     REJECTED   the broker refused it (dead state, or a hard validation error
                on an order that never reached a working state)
     ENDED      it is over and the broker did not refuse it: it traded before
-               it ended
+               it ended, or a cancel that was requested ended it and the
+               broker said nothing against the order
     UNCONFIRMED none of these yet (PendingSubmit, a cancel requested and not
                confirmed, or a warning marker behind which every message is
                a notice about a live order: 2100-2199, 10349, the 399 hold
@@ -132,6 +165,8 @@ def classify(trade: Any) -> Tuple[str, str]:
     if status in _DEAD:
         if traded > 0.0:
             return ENDED, f'{traded:g} of it traded and it then ended ({_reason(log, status)})'
+        if _cancel_requested(log) and not _broker_objected(log):
+            return ENDED, f'it was cancelled by a cancel request ({_reason(log, status)})'
         return REJECTED, _reason(log, status)
     if traded > 0.0 and status != 'PendingCancel':
         return ACCEPTED, status
