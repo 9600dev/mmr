@@ -834,12 +834,6 @@ def test_control_in_the_same_process_the_retired_deployment_carries_the_exit_pol
     assert _sold(stack), _seen(stack)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'decision needed: new (BUG-22, the loader half; no number in the decision list yet). A deployment loaded '
-    'from conids written as a BARE STRING and then retired - by the very edit that repairs the entry - makes '
-    'every later tick raise TypeError in on_ticker_next (`conId in (s.conids or [])` is `2222 in "2222"`), so '
-    'no bar reaches any strategy or any time exit in that process. Refusing such an entry in the loader closed '
-    'it, and the refusal was taken out for the time exit it cost an adopted holding'))
 def test_a_bare_string_entry_that_is_then_repaired_does_not_stop_the_ticks(running):
     """The other direction, written down so that it is not lost: what the
     loader's refusal protected against. It is the tick path, which the

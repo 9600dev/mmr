@@ -24,6 +24,7 @@ from trader.strategy.auto_executor import AutoExecutor
 from trader.strategy.parameters import session_bar_ts
 from trader.strategy.signal_handoff import build_signal_work
 from trader.trading.strategy import Signal, Strategy, StrategyConfig, StrategyContext, StrategyState
+from collections.abc import Mapping
 from typing import Any, cast, Dict, List, Optional
 
 import asyncio
@@ -1360,8 +1361,7 @@ class StrategyRuntime():
         # for ALL strategies is then silently dropped and open positions go
         # unmanaged. A single misbehaving strategy must not take down the feed.
         strategies = list(self.strategies.get(conId, []))
-        strategies += [s for s in getattr(self, '_retired_strategies', [])
-                       if conId in (s.conids or []) and s.name not in {x.name for x in strategies}]
+        strategies += self._retired_deployments_for(conId, strategies)
         for strategy in strategies:
             try:
                 # Hand the strategy proper OHLCV bars (historical priming +
@@ -1445,6 +1445,74 @@ class StrategyRuntime():
                 continue
 
             self._handle_signal(strategy, conId, signal, last_bar)
+
+    def _retired_deployments_for(self, conId: int, loaded: List[Strategy]) -> List[Strategy]:
+        """The retired deployments this tick's instrument belongs to, without
+        those whose name a loaded subscriber of the instrument carries.
+
+        This runs on the tick path OUTSIDE the per-strategy protection, so
+        nothing a retired deployment looks like may raise here (BUG-307). The
+        loader keeps ``conids: '2222'`` (quotes, no brackets) as the TEXT; the
+        edit that repairs the entry retires that deployment and keeps it; and
+        ``2222 in '2222'`` then raised TypeError on every tick of every
+        instrument - which detaches this observer from the tick feed, for all
+        strategies, until the service restarts.
+
+        A retired deployment's conids are consulted when they are a list, a
+        tuple, a set or a mapping, and answer as they always did. (A mapping
+        is what ``conids: {2222, 3333}`` is in YAML: the loader subscribes the
+        strategy to its keys, and its retired deployment carries the time exit
+        of what it holds - matching it to nothing would withhold that exit.)
+        Nothing declared matches nothing, silently, as before. Any other shape,
+        and anything that raises, matches NO instrument and is said once per
+        deployment at ERROR.
+        """
+        declaring: List[Strategy] = []
+        for retired in list(getattr(self, '_retired_strategies', [])):
+            try:
+                conids = retired.conids
+                if not conids:
+                    continue
+                if not isinstance(conids, (list, tuple, set, frozenset, Mapping)):
+                    self._note_unreadable_retired(retired, f'it is a {type(conids).__name__}')
+                elif conId in conids:
+                    declaring.append(retired)
+            except Exception as ex:
+                self._note_unreadable_retired(retired, f'reading it raised {ex!r}')
+        if not declaring:
+            return declaring
+        # As before: the loaded names are asked for only once a retired
+        # deployment declares the instrument.
+        loaded_names = {x.name for x in loaded}
+        matched: List[Strategy] = []
+        for retired in declaring:
+            try:
+                if retired.name not in loaded_names:
+                    matched.append(retired)
+            except Exception as ex:
+                self._note_unreadable_retired(retired, f'its name could not be compared: {ex!r}')
+        return matched
+
+    def _note_unreadable_retired(self, retired, why: str) -> None:
+        """One ERROR per retired deployment the tick path cannot match to an
+        instrument. Never raises: it is called from the unprotected part of
+        ``on_ticker_next``."""
+        try:
+            logged = self.__dict__.setdefault('_retired_unreadable_logged', {})
+            if id(retired) in logged:
+                return
+            logged[id(retired)] = retired                # kept, so the id is not reused while it is noted
+            try:
+                shown = '%.120r' % (getattr(retired, 'conids', None),)
+            except Exception:
+                shown = '<cannot be shown>'
+            logging.error(
+                'the retired deployment of strategy %s has conids %s, which cannot be read as a list of '
+                'instruments (%s): it is matched to no tick and is handed no bar. The tick feed goes on for '
+                'every other deployment. (Said once for this retired deployment.)',
+                getattr(retired, 'name', '?'), shown, why)
+        except Exception:
+            pass
 
     def _note_trade(self, conId: int, normalized: pd.DataFrame) -> None:
         """Remember the last tick where cumulative day volume ROSE, per conId.
