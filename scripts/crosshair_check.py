@@ -128,6 +128,9 @@ TARGETS = [
     # to refuse a wrong answer in tests/test_proposal_contracts.py.
     ("trader.trading.proposal.exit_geometry_errors", 10),
     ("trader.trading.proposal.protective_trigger_error", 10),
+    # U32 (BUG-44): the price a MARKET entry's legs are judged against, for
+    # propose and for the server. Floats only, no text before the float work.
+    "trader.trading.proposal.market_entry_reference",
     "trader.trading.base_currency.to_base",
     "trader.data.proposal_expiry.proposal_ttl",
     "trader.data.proposal_expiry.is_expired",
