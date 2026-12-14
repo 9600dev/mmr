@@ -199,17 +199,10 @@ async def test_asking_again_for_that_exit_sends_nothing(servers, path, held, act
     assert _sent(server) == [(action, 40.0)]
 
 
-# The three order paths, and whether the send reported back. One cell does not
-# hold today and is pinned as such.
-_SENT_AGAIN_ON_THE_DIRECT_PATH = (
-    'WP-14 finding (no register id yet): a direct order (mmr buy / sell / close) whose send fails leaves '
-    '_run_order_intent through its except branch, which reads and finishes the journal the intent STARTED '
-    'with, not the one in force. With the reservation held in memory, the durable claim is filed RETRYABLE '
-    'with no order, and after a restart the same exit is granted and sent a second time')
+# The three order paths, and whether the send reported back. (Until owner
+# decision 71 the direct path's no-receipt cell did not hold: BUG-145, BUG-160.)
 AFTER_A_RESTART = [
-    pytest.param(path, reported_back, id=f'{path}-{"acknowledged" if reported_back else "no-receipt"}',
-                 marks=([pytest.mark.xfail(strict=True, reason=_SENT_AGAIN_ON_THE_DIRECT_PATH)]
-                        if (path, reported_back) == ('simple', False) else []))
+    pytest.param(path, reported_back, id=f'{path}-{"acknowledged" if reported_back else "no-receipt"}')
     for path in ('expressive', 'simple', 'standalone') for reported_back in (True, False)]
 
 

@@ -2960,7 +2960,14 @@ class Trader():
                     kwargs['allow_open'] = False
                 logging.error('DURABILITY DEGRADED: submitting only the reduction for intent %s: %s', intent_id, ex)
             token = _CURRENT_INTENT.set(intent_id)
-            journal_token = _CURRENT_JOURNAL.set(journal)
+            # The journal this placement begins with: the durable one, or the
+            # in-memory one when the claim itself could only be made there.
+            # reserve_broker_order replaces the journal IN FORCE with the
+            # in-memory one when an exit's durable reservation cannot be
+            # written; both arms below read and finish the one in force, and
+            # the exception arm compares it with this one.
+            started = journal
+            journal_token = _CURRENT_JOURNAL.set(started)
             try:
                 result = await call(*args, **kwargs)
                 if isinstance(result, Observable):
@@ -2991,6 +2998,22 @@ class Trader():
                     result.not_submitted = True
                 return result
             except Exception as ex:
+                # The journal in force at this moment, as the arm above reads
+                # it: the in-memory one when reserve_broker_order fell back to
+                # it. The direct path (mmr buy / sell / close) hands every
+                # failure back as a throwing observable, so a direct exit
+                # whose send failed always ends here. Read from the journal
+                # the placement STARTED with, an exit reserved in memory read
+                # as "no order reserved": its durable claim was filed
+                # RETRYABLE with no order although order 1 may be at the
+                # broker, and after a restart the same intent id was granted
+                # and the exit sent a second time (10 sold for a request of
+                # 5; BUG-145, BUG-160). Now, as on the approve and standalone
+                # paths (owner decision 71: "UNKNOWN reply, claim kept"): the
+                # in-memory row is filed UNKNOWN with its order, the reply is
+                # UNKNOWN, and the durable claim is left CLAIMED - which is
+                # what refuses the same id in every later process.
+                journal = _CURRENT_JOURNAL.get() or started
                 try:
                     reserved = await asyncio.to_thread(journal.get, intent_id)
                     status = ('UNKNOWN' if reserved and reserved['orders'] else
@@ -3001,7 +3024,7 @@ class Trader():
                     status = 'UNKNOWN'
                 failure = SuccessFail.fail(error=f'{status}: intent {intent_id}: {ex}')
                 failure.client_intent_id = intent_id
-                if (status == 'REJECTED' or (status == 'RETRYABLE' and operation == 'simple')) and _CURRENT_JOURNAL.get() is journal:
+                if (status == 'REJECTED' or (status == 'RETRYABLE' and operation == 'simple')) and journal is started:
                     # "Nothing was sent": the statement the branch above makes
                     # for a refusal that comes back as a result, made here for
                     # a placement that RAISED and whose intent holds no broker
@@ -3042,13 +3065,15 @@ class Trader():
                     # would have read those words as a transport failure
                     # ('unknown', 'timeout', 'connection').
                     #
-                    # Only when the journal that was just read is the one in
-                    # force. reserve_broker_order moves an exit to the
-                    # in-memory journal when its durable reservation cannot be
-                    # written; `journal` is then still the durable one, which
-                    # holds no order for this intent although one was reserved
-                    # and may have been sent. "No order here" is not "nothing
-                    # was sent" in that state, and the flag must never say so.
+                    # Only when the journal that was just read is the one the
+                    # intent started with. reserve_broker_order moves an exit
+                    # to the in-memory journal when its durable reservation
+                    # cannot be written; the durable journal then holds a
+                    # claim and no order for this intent, although one was
+                    # reserved and may have been sent, and the in-memory row
+                    # can read "no order" again once that reservation was
+                    # given back. "No order here" is not "nothing was sent"
+                    # after such a fallback, and the flag must never say so.
                     failure.not_submitted = True
                 return failure
             finally:

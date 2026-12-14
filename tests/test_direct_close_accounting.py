@@ -493,7 +493,10 @@ async def test_a_direct_reply_never_says_nothing_was_sent_after_a_send_was_attem
 @pytest.mark.parametrize('asked', ['close-of-part', 'close-of-all', 'cover'])
 async def test_an_exit_reserved_in_memory_whose_receipt_is_lost_is_not_called_unsent(asked):
     """The cell above, alone and with its figures: the attempt, the reservation in memory,
-    the durable row that reads like a refusal - and a reply that does not say "not sent"."""
+    the durable row that holds a claim and no order - and a reply that does not say "not
+    sent". (Until owner decision 71 the durable claim was finished here as a refusal,
+    RETRYABLE or REJECTED with no order, and the next process granted the id again; it is
+    left CLAIMED now, as on the approve and standalone paths.)"""
     action, quantity, held = ASKED[asked]
     with desk({100: held}) as d:
         await d.books_are_read()
@@ -505,7 +508,7 @@ async def test_an_exit_reserved_in_memory_whose_receipt_is_lost_is_not_called_un
         assert [(order_id, side, size) for order_id, side, size, _is_exit in d.in_memory()] == [
             (1, action, float(quantity))]
         durable = d.server.server_order_journal().get('the-exit')
-        assert durable['orders'] == [] and durable['status'] in ('RETRYABLE', 'REJECTED')
+        assert durable['orders'] == [] and durable['status'] == 'CLAIMED'
         assert not result.is_success() and result.not_submitted is False
         assert 'UNKNOWN:' in result.error
 
