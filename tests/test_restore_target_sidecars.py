@@ -327,7 +327,8 @@ class Recovery:
             conn.execute("INSERT INTO execution_intents VALUES ('in-the-snapshot', 'orb_amd', 4391, 'OPEN', 'FILLED', "
                          "'{}', 1.0)")
         summary = run_backup(data, root / 'backups', name='nightly')
-        assert summary['complete'] and [item['db'] for item in summary['databases']] == DATABASES
+        assert summary['complete'] and [item['db'] for item in summary['databases']] == [
+            JOURNAL, 'mmr.duckdb', 'mmr_history.duckdb'], 'copied: the journal, then by name'
         self.snapshot = Path(summary['dir'])
         self.rows = {'mmr.duckdb': [('orb_amd', 4391, 140.0, 'OPEN')],
                      JOURNAL: [('in-the-snapshot', 'OPEN', 'FILLED')],

@@ -101,6 +101,53 @@ def _database_files(directory: Path) -> list[Path]:
                   if path.is_file() and path.suffix in ('.duckdb', '.sqlite3'))
 
 
+def _copy_order(databases: list[Path]) -> list[Path]:
+    """The order one snapshot copies its databases in: every SQLite execution
+    journal before any DuckDB file, each group by name (BUG-81).
+
+    The executor commits a fill to its inventory (DuckDB) before its intent
+    journal (SQLite) says FILLED. Copied in that same order - journal first - a
+    restored journal is never ahead of the restored inventory: every intent it
+    calls FILLED has its fill there. The other order restored a FILLED intent
+    with no holding behind it, which nothing reads again. ``_database_files``
+    itself stays in name order: it is what inventories are compared with.
+    """
+    return sorted(databases, key=lambda path: (path.suffix != '.sqlite3', path.name))
+
+
+# Reading an instant a manifest recorded is not a reading of the clock: the
+# parser is bound here, so that what replaces this module's clock (``dt``, to
+# date a run) does not have to know how to parse.
+_parse_instant = dt.datetime.fromisoformat
+
+
+def _instant(value) -> Optional[dt.datetime]:
+    try:
+        return _parse_instant(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _journal_copied_first(copies: list[dict]) -> Optional[bool]:
+    """Whether every ``.sqlite3`` copy of a snapshot completed before any
+    ``.duckdb`` copy started, by the instants its manifest recorded - never by
+    the order of the list. None when the snapshot holds only one kind; False
+    whenever the instants do not show it, an unreadable instant included."""
+    journals = [item for item in copies if Path(str(item.get('db'))).suffix == '.sqlite3']
+    inventories = [item for item in copies if Path(str(item.get('db'))).suffix == '.duckdb']
+    if not journals or not inventories:
+        return None
+    completed = [_instant(item.get('completed_at')) for item in journals]
+    started = [_instant(item.get('started_at')) for item in inventories]
+    try:
+        # One process makes the copies one after another: a journal copy that
+        # completed AT the instant the next copy started was before it.
+        return all(done is not None and begun is not None and done <= begun
+                   for done in completed for begun in started)
+    except TypeError:       # an instant with a UTC offset beside one without
+        return False
+
+
 # The log companions an engine looks for beside a database when it opens it,
 # by the suffix added to the database's name: SQLite replays "<name>-wal" and
 # rolls "<name>-journal" back into the file; DuckDB replays "<name>.wal" (and
@@ -324,6 +371,10 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
     latest or rotate recovery points. Snapshots are consistent PER DATABASE,
     not one cross-engine transaction; every restore requires broker
     reconciliation of the manifest's snapshot interval and subsequent gap.
+
+    The execution journals are copied before the DuckDB files (``_copy_order``)
+    and the manifest lists the copies in the order they were made, each with
+    the instants it started and completed.
     """
     data_dir = Path(os.path.expanduser(str(data_dir)))
     backup_dir = Path(os.path.expanduser(str(backup_dir)))
@@ -342,7 +393,7 @@ def run_backup(data_dir, backup_dir, keep: int = 7,
     dst_dir.mkdir(parents=True, exist_ok=False)
 
     results = []
-    for db in databases:
+    for db in _copy_order(databases):
         record = {'db': db.name, 'engine': 'sqlite' if db.suffix == '.sqlite3' else 'duckdb',
                   'started_at': _utcnow()}
         try:
@@ -458,6 +509,11 @@ def restore_snapshot(snapshot_dir, data_dir) -> dict:
         names.append(name)
     if set(names) != {path.name for path in _database_files(source)}:
         raise ValueError('backup database inventory does not match its manifest')
+    # The manifest lists the databases in the order they were COPIED, which is
+    # the journal first since BUG-81. What a restore does with their names -
+    # which companions it looks for, what it publishes after what - stays in
+    # name order, as it was when the manifest was in name order too.
+    names = sorted(names)
     # After every check of the snapshot itself (so none of their errors changes
     # precedence) and before anything is written into the target.
     stale = _stale_companions(destination, names)
@@ -476,6 +532,17 @@ def restore_snapshot(snapshot_dir, data_dir) -> dict:
         'snapshot_completed_at': manifest['completed_at'],
         'status': 'BROKER_RECONCILIATION_REQUIRED',
         'reason': 'Per-database snapshot interval and post-snapshot broker activity must be reconciled.',
+        # When each database of the snapshot was copied, from the manifest and
+        # nothing else, in the manifest's order - and whether the journal's copy
+        # is the older one. True: every intent the restored journal calls FILLED
+        # has its fill in the restored inventory, and a fill between the copies
+        # is a holding whose intents the journal does not hold. False (every
+        # snapshot taken before the journal was copied first): the restored
+        # journal can be ahead of the restored inventory.
+        'databases': [{'db': item['db'], 'engine': item.get('engine'),
+                       'started_at': item.get('started_at'), 'completed_at': item.get('completed_at')}
+                      for item in manifest['databases']],
+        'journal_copied_first': _journal_copied_first(manifest['databases']),
     }
     published = []
     with tempfile.TemporaryDirectory(prefix='.restore-', dir=destination) as staging:

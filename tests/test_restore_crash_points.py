@@ -121,7 +121,8 @@ def snapshot(tmp_path_factory):
         conn.execute("INSERT INTO execution_intents VALUES ('open-1', 'orb_amd', 4391, 'OPEN', 'FILLED', '{}', 1.0)")
     journal.close()
     summary = run_backup(data, root / 'backups', name='recovery')
-    assert summary['complete'] and [item['db'] for item in summary['databases']] == DATABASES
+    assert summary['complete'] and [item['db'] for item in summary['databases']] == [
+        'mmr.duckdb.execution.sqlite3', 'mmr.duckdb', 'mmr_history.duckdb'], 'copied: the journal, then by name'
     directory = Path(summary['dir'])
     manifest = json.loads((directory / MANIFEST).read_text())
     return directory, {item['db']: item['sha256'] for item in manifest['databases']}

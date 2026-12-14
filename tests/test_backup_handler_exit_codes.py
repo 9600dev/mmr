@@ -691,8 +691,9 @@ def test_the_manifest_says_what_was_copied_when_and_that_reconciliation_is_requi
     assert manifest['version'] == 1 and manifest['snapshot_id'] == '2026-12-01T03-17-00_clean'
     assert manifest['complete'] is True and manifest['inventory_stable'] is True and manifest['manual'] is False
     assert manifest['broker_reconciliation_required'] is True and manifest['consistency'] == 'per_database'
+    # In the order they were copied: the execution journal before the trading database (BUG-81).
     assert [(item['db'], item['engine'], item['ok']) for item in manifest['databases']] == [
-        ('mmr.duckdb', 'duckdb', True), ('mmr.duckdb.execution.sqlite3', 'sqlite', True)]
+        ('mmr.duckdb.execution.sqlite3', 'sqlite', True), ('mmr.duckdb', 'duckdb', True)]
     stamps = [manifest['started_at']]
     for item in manifest['databases']:
         copy = Path(summary['dir']) / item['db']
