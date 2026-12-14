@@ -53,9 +53,17 @@ class ProposalStore:
             updated_at TIMESTAMP NOT NULL,
             order_ids VARCHAR DEFAULT '[]',
             rejection_reason VARCHAR DEFAULT '',
-            sec_type VARCHAR DEFAULT 'STK'
+            sec_type VARCHAR DEFAULT 'STK',
+            submission_request VARCHAR
         )
     """
+
+    # The request an approval sent to the trader (see record_submission_request).
+    # A column of its own, LAST in the table: every reader of a row goes by
+    # position (_rows_to_proposals) or by name, so a table created before the
+    # column existed gains it in place (_ensure_table) and reads the same.
+    _SUBMISSION_REQUEST_COLUMN = 'submission_request'
+    _SUBMISSION_REQUEST_FIELDS = ('con_id', 'quantity', 'algo_name', 'client_intent_id')
 
     _CREATE_SEQUENCE = """
         CREATE SEQUENCE IF NOT EXISTS trade_proposals_id_seq START 1
@@ -78,6 +86,11 @@ class ProposalStore:
         def _init(conn):
             conn.execute(self._CREATE_TABLE)
             conn.execute(self._CREATE_SEQUENCE)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info('trade_proposals')").fetchall()}
+            if self._SUBMISSION_REQUEST_COLUMN not in columns:
+                # A store written by a build that had no such column.
+                conn.execute(
+                    f'ALTER TABLE trade_proposals ADD COLUMN {self._SUBMISSION_REQUEST_COLUMN} VARCHAR')
         self.db.execute_atomic(_init)
 
     def add(self, proposal: TradeProposal) -> int:
@@ -165,6 +178,76 @@ class ProposalStore:
             )
 
         self.db.execute_atomic(_merge)
+
+    def record_submission_request(self, proposal_id: int, request: dict, first_attempt: bool = False) -> bool:
+        """Record, ONCE, the request an approval is about to send to the trader.
+
+        ``request`` holds what an approval otherwise reads from the proposal's
+        free-form metadata at every call: the conId that is traded, the
+        quantity, the owner label (``algo_name``) and the order's identity
+        (``client_intent_id``). A repeated approval re-sends this record
+        (``MMR.approve``), so it has to be out of reach of everything that
+        writes the metadata: ``update_metadata`` merges any key into a row
+        that is not terminal, and a repeat rebuilt from a changed identity is
+        a second order for one proposal (BUG-345).
+
+        Written by ``MMR.approve`` and by nothing else, into a column of its
+        own, on a row that is APPROVED (a claim somebody holds) and has no
+        record yet. True when this call wrote it; False when a record already
+        stands, or the row is not APPROVED or is gone - nothing is changed
+        then. The first record is the one that counts.
+
+        ``first_attempt`` is the approval that has just made the claim
+        (PENDING -> APPROVED): the request it sends IS the first one, so its
+        record replaces whatever the column held before the claim - nothing
+        approve wrote, since approve writes only after a claim. A repeat
+        never replaces.
+        """
+        payload = json.dumps({field: request[field] for field in self._SUBMISSION_REQUEST_FIELDS})
+        unrecorded = '' if first_attempt else f' AND {self._SUBMISSION_REQUEST_COLUMN} IS NULL'
+
+        def _record(conn):
+            return conn.execute(
+                f"UPDATE trade_proposals SET {self._SUBMISSION_REQUEST_COLUMN} = ? "
+                f"WHERE id = ? AND status = 'APPROVED'{unrecorded} "
+                f"RETURNING id",
+                [payload, proposal_id],
+            ).fetchall()
+
+        return bool(self.db.execute_atomic(_record))
+
+    def submission_request(self, proposal_id: int) -> Optional[dict]:
+        """The request the first approval attempt recorded, or None.
+
+        None when nothing was recorded (the claimer never reached transport,
+        or the claim was made by a build that kept no record) and when what is
+        in the column is not a record this build wrote - that is said at
+        ERROR. A caller that gets None builds its request as a first attempt
+        does: a repeated close is never withheld for want of a record.
+        """
+        row = self.db.execute(
+            f'SELECT {self._SUBMISSION_REQUEST_COLUMN} FROM trade_proposals WHERE id = ?',
+            [proposal_id], fetch='one',
+        )
+        if not row or row[0] is None:
+            return None
+        try:
+            record = json.loads(row[0])
+        except ValueError:
+            record = None
+        usable = (
+            isinstance(record, dict)
+            and type(record.get('con_id')) is int and record['con_id'] > 0
+            and type(record.get('quantity')) in (int, float) and not record['quantity'] <= 0
+            and isinstance(record.get('algo_name'), str) and record['algo_name'] != ''
+            and isinstance(record.get('client_intent_id'), str) and record['client_intent_id'] != ''
+        )
+        if not usable:
+            logging.error(
+                'proposal #%s: the record of the request its approval sent cannot be used (%r) - a repeated '
+                'approval is built from the proposal as a first attempt is', proposal_id, row[0])
+            return None
+        return {field: record[field] for field in self._SUBMISSION_REQUEST_FIELDS}
 
     def update_status(self, id: int, status: str, **kwargs) -> None:
         """Update proposal status and optional fields (order_ids, rejection_reason).

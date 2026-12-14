@@ -2753,6 +2753,39 @@ class MMR:
             'does not show these orders: reconcile them against the broker (`mmr orders`, `mmr reconcile`)',
             proposal_id, ids, status, wanted)
 
+    @staticmethod
+    def _recorded_request(store, proposal_id: int) -> Optional[dict]:
+        """The request the first attempt of this approval recorded, for a
+        repeat to send again (BUG-345); None when there is none.
+
+        The record is a protection for the repeat and never a condition of
+        it: a store that cannot be read at this moment is said at ERROR and
+        answers None, and the repeat is then built from the proposal as it
+        always was. Raised from here it would withhold a repeated close that
+        is sent today."""
+        try:
+            record = store.submission_request(proposal_id)
+            return record if isinstance(record, dict) else None
+        except Exception as ex:
+            logger.error(
+                'proposal #%s: the record of the request its approval sent could not be read (%s: %s) - the '
+                'repeat is built from the proposal as a first attempt is', proposal_id, type(ex).__name__, ex)
+            return None
+
+    @staticmethod
+    def _record_request(store, proposal_id: int, request: dict, first_attempt: bool) -> None:
+        """Record what this approval is about to send, once (BUG-345).
+
+        Guarded for the same reason as the read: a record that cannot be
+        written is said at ERROR and the request leaves as it always did. A
+        repeat then finds no record and is built from the proposal."""
+        try:
+            store.record_submission_request(proposal_id, request, first_attempt=first_attempt)
+        except Exception as ex:
+            logger.error(
+                'proposal #%s: the request its approval sends could not be recorded (%s: %s) - a repeat of this '
+                'approval will be built from the proposal as it reads then', proposal_id, type(ex).__name__, ex)
+
     def approve(self, proposal_id: int, approver_key: Optional[str] = None,
                 resume: bool = False) -> SuccessFail:
         """Approve and execute a proposal. REQUIRES trader_service.
@@ -2802,6 +2835,25 @@ class MMR:
             return SuccessFail.fail(
                 error=f'Proposal #{proposal_id} was already claimed by another approver')
 
+        # A REPEAT of an approval sends the request the first attempt sent
+        # (BUG-345). Four things in a request come from the proposal's
+        # free-form metadata - the conId, the owner label, the order's
+        # identity and, for an amount-sized proposal, the size - and any
+        # writer of the store can merge into that while the row is APPROVED.
+        # Rebuilt from a changed identity, the repeat of BUY 40 whose reply was
+        # lost is a SECOND BUY 40 under another intent id; rebuilt with another
+        # owner label or size it is "another payload", which the trader refuses
+        # and which was then filed FAILED / never sent beside the first order.
+        # So the first attempt records what it sends in a column of its own,
+        # which update_metadata cannot reach (further down, just before
+        # transport), and a repeat reads that record here and not the metadata
+        # for those four (the size of a proposal that states a quantity stays
+        # that reviewed quantity). With no record - the claimer never reached
+        # transport, it claimed before the record existed, or the record
+        # cannot be read at this moment - the repeat is built as before: an
+        # exit is never withheld for want of one.
+        recorded = self._recorded_request(store, proposal_id) if resuming else None
+
         placement_started = False
         receipt_obj = None
         outcome = None
@@ -2812,7 +2864,9 @@ class MMR:
         replaced: list = []
         try:
             contract = self._resolve_contract(
-                proposal.metadata.get('con_id', proposal.metadata.get('conId', proposal.symbol)), sec_type=proposal.sec_type,
+                recorded['con_id'] if recorded is not None
+                else proposal.metadata.get('con_id', proposal.metadata.get('conId', proposal.symbol)),
+                sec_type=proposal.sec_type,
                 exchange=proposal.exchange, currency=proposal.currency,
             )
 
@@ -2826,9 +2880,16 @@ class MMR:
             # proposal reviewed as 1. It is read back in the one case where it
             # says something the columns do not: the RESUME of an amount-sized
             # proposal, which must repeat the quantity the earlier attempt
-            # sized and not size the amount again at another price.
+            # sized and not size the amount again at another price - and since
+            # BUG-345 only when that attempt left no record of its request (a
+            # claim made by a build that kept none). With a record, the
+            # quantity such a repeat sends is the one recorded. A proposal
+            # that states a quantity sends that reviewed quantity, on a first
+            # attempt and on a repeat alike, as before.
             qty = proposal.quantity
-            if qty is None and resuming:
+            if qty is None and recorded is not None:
+                qty = recorded['quantity']
+            elif qty is None and resuming:
                 qty = proposal.metadata.get('submission_quantity')
             if qty is None and proposal.amount is not None:
                 import math
@@ -2897,7 +2958,10 @@ class MMR:
             # it flows through orderRef into ORDER_FILLED.strategy_name, so
             # fills are attributable per strategy (`mmr strategies pnl`,
             # live-vs-backtest comparison). Manual proposals stay 'proposal'.
-            algo_name = str(proposal.metadata.get('strategy') or 'proposal')
+            algo_name = (recorded['algo_name'] if recorded is not None
+                         else str(proposal.metadata.get('strategy') or 'proposal'))
+            intent_id = (recorded['client_intent_id'] if recorded is not None
+                         else str(proposal.metadata.get('client_intent_id') or f'proposal:{proposal_id}'))
             resolved_approver_key = (
                 approver_key if approver_key is not None
                 else os.environ.get('MMR_APPROVER_KEY')) or ''
@@ -2905,6 +2969,14 @@ class MMR:
             # retry must not re-size an amount at a different market price.
             store.update_metadata(proposal_id, {'submission_quantity': float(qty),
                                                  'con_id': int(contract.conId)})
+            # ... and the request itself, once, where no metadata merge can
+            # change it: what a repeat of this approval will send (BUG-345).
+            # The metadata keys above stay what they were - the rebalancer
+            # reads the quantity that was sent from them.
+            if recorded is None:
+                self._record_request(store, proposal_id, {
+                    'con_id': int(contract.conId), 'quantity': float(qty),
+                    'algo_name': algo_name, 'client_intent_id': intent_id}, first_attempt=not resuming)
             placement_started = True
             try:
                 result = consume(
@@ -2915,7 +2987,7 @@ class MMR:
                         execution_spec=proposal.execution.to_dict(),
                         algo_name=algo_name,
                         approver_key=resolved_approver_key,
-                        client_intent_id=str(proposal.metadata.get('client_intent_id') or f'proposal:{proposal_id}'),
+                        client_intent_id=intent_id,
                         proposal_id=proposal_id,
                     )
                 )
