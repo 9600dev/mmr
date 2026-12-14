@@ -982,28 +982,35 @@ pytest_add_cli_args_test_selection = [
     # places _submit_intent calls the withdrawal from (what is withdrawn, what
     # is reported as left and in which words, which store is asked, proposal
     # first and intent second). The second constrains
+    # U29 (2026-12-14), BUG-82: the executor's proposal bookkeeping in
+    # auto_executor.py. (The unit also built a repair of BUG-13 - an opening
+    # abandoned between propose and approve withdrew its proposal - which was
+    # handed back to the owner after its second review; what the first file
+    # held of that repair went with it.) The second file constrains
     # _recorded_proposal_is_foreign and the branch of _submit_intent that drops
     # a recorded number (the control: its own proposal is resumed with
-    # resume=True and nothing else). Both run a real AutoExecutor and a real
+    # resume=True and nothing else). The first constrains
+    # _approval_proposal_store (which store the check asks), holds the
+    # scaffolding the second is built on, and states what an abandoned opening
+    # leaves behind today - among it that an opening whose propose raised asks
+    # no proposal store, which is what keeps the check from being put to an
+    # intent that recorded no number. Both run a real AutoExecutor and a real
     # ProposalStore over the suite's fake SDK: a third of a second a test.
-    # Two kinds of mutant of this code can be killed by no test: the case of
-    # the keywords and identifiers of the identity query (DuckDB reads
-    # `select id, status from trade_proposals` and `SELECT ID, STATUS FROM
-    # TRADE_PROPOSALS` as the statement that is written), and the value the
-    # local `proposal_id` is given before the `try` of _submit_intent (it is
+    # One mutant of this code can be killed by no test: the value the local
+    # `proposal_id` is given before the `try` of _submit_intent (it is
     # assigned again before anything can read it).
-    # NOT tests/test_executor_proposal_bookkeeping_exits.py: it drives every
-    # exit with the bookkeeping and with it switched off and compares the two,
-    # and its other half starts both real services; what it asserts about the
-    # two helpers is asserted in the two files above, and its eighty executor
-    # runs would be paid again by every surviving mutant of the executor
-    # functions an exit passes through.
+    # NOT tests/test_executor_proposal_bookkeeping_exits.py: it drives the
+    # exits of a holding over the model broker and through both real services,
+    # those that pass through the check with it and with it switched off; what
+    # it asserts about the check is asserted in the two files above, and its
+    # sixty executor runs would be paid again by every surviving mutant of the
+    # executor functions an exit passes through.
     # NOT tests/test_executor_submit_intent_source.py either (added after the
-    # review of the unit). It holds the second of the two mutants named above
-    # - the local `proposal_id = None` before the `try` of _submit_intent,
-    # which a later unit keys on - in the only place it can be held, the
-    # SOURCE of the function: so 'by no test' above means by no test that runs
-    # the code. Listed here it could kill nothing. mutmut keeps the function
+    # first review of the unit). It holds the mutant named above - the local
+    # `proposal_id = None` before the `try` of _submit_intent, which a later
+    # unit keys on - in the only place it can be held, the SOURCE of the
+    # function: so 'by no test' above means by no test that runs the code.
+    # Listed here it could kill nothing. mutmut keeps the function
     # under its name with its body as written, behind a trampoline, and runs a
     # renamed copy of it for each mutant; a test that reads the function by
     # its name reads the same text for every mutant (checked on mutmut 3.6.0's
