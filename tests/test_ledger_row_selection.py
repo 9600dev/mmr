@@ -102,13 +102,40 @@ def test_the_book_the_selection_tests_start_from(store):
 # D13: only ORDER_FILLED rows are fills
 # ---------------------------------------------------------------------------
 
-NOT_A_FILL = [kind for kind in EventType if kind is not EventType.ORDER_FILLED]
+# Written out, not computed from the enum. Computed ("every member that is not
+# ORDER_FILLED") the list grew with the enum, so a ninth event type - one
+# called ORDER_PARTIALLY_FILLED, say - was listed as not-a-fill by nobody and
+# the test below passed. A type that is added to EventType is now on neither
+# side until somebody puts it on one.
+NOT_A_FILL = [
+    EventType.SIGNAL,
+    EventType.ORDER_SUBMITTED,
+    EventType.ORDER_CANCELLED,
+    EventType.ORDER_REJECTED,
+    EventType.RISK_GATE_REJECTED,
+    EventType.RESERVATION_SETTLED,
+    EventType.RESTORE_MARKER_ACKNOWLEDGED,
+]
 
 
 def test_every_event_type_is_either_a_fill_or_listed_as_not_one():
     # A new event type must be classified here before it can reach the ledger unseen.
+    unclassified = sorted(kind.value for kind in set(EventType) - set(NOT_A_FILL) - {EventType.ORDER_FILLED})
+    assert unclassified == [], (
+        f'{unclassified}: is a row of this type a fill the ledger pairs, or not? List it in '
+        'NOT_A_FILL (the parametrised tests then hold it to moving nothing), or teach the ledger and '
+        'these tests that it is one')
     assert set(NOT_A_FILL) | {EventType.ORDER_FILLED} == set(EventType)
     assert len(NOT_A_FILL) == len(EventType) - 1 >= 7
+
+
+def test_the_list_of_what_is_not_a_fill_is_the_one_written_down():
+    """By value, so that the list cannot follow the enum: these seven and
+    ORDER_FILLED are the eight kinds of event the journal can hold today."""
+    assert sorted(kind.value for kind in NOT_A_FILL) == [
+        'ORDER_CANCELLED', 'ORDER_REJECTED', 'ORDER_SUBMITTED', 'RESERVATION_SETTLED',
+        'RESTORE_MARKER_ACKNOWLEDGED', 'RISK_GATE_REJECTED', 'SIGNAL']
+    assert EventType.ORDER_FILLED.value == 'ORDER_FILLED' and EventType.ORDER_FILLED not in NOT_A_FILL
 
 
 @pytest.mark.parametrize('kind', NOT_A_FILL, ids=lambda kind: kind.value)
@@ -776,6 +803,22 @@ def test_fills_at_one_instant_are_listed_newest_row_first(store):
     store.append(_fill('BUY', 2, 100.0, 0, order_id=2))
     assert [e.quantity for e in store.list_fills()] == [2, 1]
 
+
+@pytest.mark.parametrize('kind', NOT_A_FILL, ids=lambda kind: kind.value)
+def test_an_event_that_is_not_a_fill_is_never_listed_among_the_fills(store, kind):
+    """The listing is the third reader of "which rows are fills": it shows the
+    ids `exclude-fill` takes. Each kind of event that is not a fill, shaped
+    like one and stored between two fills of its own order and strategy,
+    stays out of it - with and without the strategy filter. (The test above
+    has a submission beside the fills and no other kind: a listing that also
+    showed cancellations passed.)"""
+    store.append(_fill('BUY', 7, 31.5, 0, order_id=1))
+    store.append(_event(kind, 'SELL', 7, 33.25, 30, order_id=2))
+    store.append(_fill('SELL', 3, 33.25, 60, order_id=2))
+
+    for listed in (store.list_fills(), store.list_fills(strategy='orb_a'), store.list_fills(limit=3)):
+        assert [(e.event_type, e.action, e.quantity) for e in listed] == [
+            (EventType.ORDER_FILLED, 'SELL', 3), (EventType.ORDER_FILLED, 'BUY', 7)]
 
 
 # ---------------------------------------------------------------------------
