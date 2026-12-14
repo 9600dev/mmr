@@ -992,6 +992,35 @@ elif check_tcp_port "$IB_HOST" "$IB_PORT"; then
     ok "IB Gateway already listening on $IB_HOST:$IB_PORT — reusing existing container"
     info "  (use './start_mmr.sh -g' to force a fresh restart of everything)"
 else
+    # Not beside a RUNNING MMR container (BUG-199). `./docker.sh -i` stops and
+    # removes every container named mmr-mmr / mmr_mmr before it recreates the
+    # gateway. On the machine where the Docker stack is trading, a host start
+    # typed while the gateway's port is closed (its container down, or being
+    # restarted by its watchdog) took the trading services down with it — no
+    # strategy exit, time exit or stop repair until the stack was started
+    # again — and on live left a new gateway waiting for a phone approval.
+    #
+    # So ask first, read-only, the question `./docker.sh -r` asks: is an MMR
+    # container running? `ps` without -a lists running containers only: a
+    # STOPPED left-over one is exactly what -i is there to remove, and does
+    # not stop this start. No runtime, or a listing that fails: as before.
+    # Not under -g: that is the operator asking for the teardown, and it has
+    # already run `./docker.sh -d` above.
+    MMR_CONTAINER_RUNNING=""
+    if [ -n "$RUNTIME" ] && [ "$RESTART_ALL" != true ]; then
+        MMR_CONTAINER_RUNNING=$($RUNTIME ps --filter "name=mmr[-_]mmr" --format '{{.Names}}' 2>/dev/null || true)
+        MMR_CONTAINER_RUNNING="${MMR_CONTAINER_RUNNING//$'\n'/ }"      # one line, were there two
+    fi
+    if [ -n "$MMR_CONTAINER_RUNNING" ]; then
+        fail "IB Gateway is not answering on $IB_HOST:$IB_PORT, and the Docker stack's MMR container is running: $MMR_CONTAINER_RUNNING"
+        info "  Starting the gateway from here runs './docker.sh -i', which removes that container"
+        info "  (the trading services in it) and recreates the gateway. Not done: nothing was"
+        info "  started and no container was touched."
+        info "    To work on the Docker stack:      ./docker.sh -u   (bring the whole stack up)"
+        info "                                      ./docker.sh -r   (restart the gateway; the MMR container comes back with it)"
+        info "    To run the services on this host: ./docker.sh -d   first (it stops the Docker stack), then this command again"
+        exit 1
+    fi
     step "Starting IB Gateway container..."
     ./docker.sh -i
 fi
