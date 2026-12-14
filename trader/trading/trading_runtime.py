@@ -45,7 +45,7 @@ from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
 from trader.trading import resize_plan as resize_rule
-from trader.trading.risk_gate import RiskGate, RiskGateResult, RiskInputs, RiskLimits
+from trader.trading.risk_gate import GATE_STATUS_KEYS, RiskGate, RiskGateResult, RiskInputs, RiskLimits, gate_status
 from trader.trading.submission_outcome import claim_never_sent
 from trader.listeners.ibreactive import IBAIORx, IBAIORxError, single_flight
 from trader.messaging.clientserver import MessageBusServer, MultithreadedTopicPubSub, RPCClient, RPCServer
@@ -7781,6 +7781,11 @@ class Trader():
         # end. False = pending or being retried: every opening is refused
         # (margin_checks, `broker_setup`), exits are served.
         setup_complete = not self._ib_setup_pending()
+        # Where the policy the gate has in force is not what its configuration
+        # states (risk_gate.gate_status): limits changed on the running
+        # service. Read on every call, like the flags above - a change made a
+        # moment ago is not served from the cache as "none".
+        gate_stated = gate_status(getattr(self, 'risk_gate', None))
         now = time.monotonic()
         cached_ts = getattr(self, '_status_cache_ts', 0.0)
         if now - cached_ts < 1.0:
@@ -7789,7 +7794,8 @@ class Trader():
                     and cached.get('ib_connected') == ib_connected
                     and cached.get('ib_upstream_connected') == upstream_connected
                     and cached.get('ib_upstream_error') == upstream_error
-                    and cached.get('ib_setup_complete') == setup_complete):
+                    and cached.get('ib_setup_complete') == setup_complete
+                    and all(cached.get(key) == gate_stated.get(key) for key in GATE_STATUS_KEYS)):
                 return cached
         status = {
             'ib_connected': ib_connected,
@@ -7851,6 +7857,9 @@ class Trader():
         _findings = tuple(getattr(self, '_config_findings', ()) or ())
         if _findings:
             status['config_findings'] = [finding.sentence for finding in _findings]
+        # The limits changed on the running service, for as long as they are
+        # not the configuration's. Absent when there is none.
+        status.update(gate_stated)
         # The execution journal as the order tracker sees it. While it is not
         # healthy every opening is refused (margin_checks, `execution_journal`)
         # and exits are served; `error` is why, in the tracker's own words.

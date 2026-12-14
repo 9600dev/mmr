@@ -7935,13 +7935,21 @@ def configuration_in_force(raw: Any) -> dict:
     ``config_findings``: what the trader.yaml the service started with states
     that nothing understands - a mistyped name or an unusable value under
     ``risk_limits`` among them (the default limit is in force for it). While
-    one stands the service sends no opening."""
+    one stands the service sends no opening.
+
+    ``risk_limits_changed``: the limits that were changed on the running
+    service (`mmr risk --max-...`, or the call behind it) and are not the ones
+    its trader.yaml gave: ``{limit: {configured, running}}``."""
     if not isinstance(raw, dict):
         return {}
     stated: dict = {}
     findings = raw.get('config_findings')
     if isinstance(findings, (list, tuple)) and findings:
         stated['config_findings'] = [str(finding) for finding in findings]
+    changed = raw.get('risk_limits_changed')
+    if isinstance(changed, dict) and changed:
+        stated['risk_limits_changed'] = {
+            str(key): dict(entry) for key, entry in changed.items() if isinstance(entry, dict)}
     return stated
 
 
@@ -7957,6 +7965,15 @@ def configuration_status_lines(stated: Any) -> list:
             '): the stack cannot open a position (exits are served) until trader_service is restarted on a '
             'corrected file')
         lines.append(f'\n[bold red]Configuration:[/bold red] {escape(said)}')
+    changed = stated.get('risk_limits_changed')
+    if changed:
+        each = []
+        for key in sorted(changed):
+            entry = changed[key]
+            each.append(f'{key} is {entry.get("running")!r}, the configuration gave {entry.get("configured")!r}')
+        said = (f'{len(each)} limit(s) changed on the running service and not in trader.yaml: ' + '; '.join(each)
+                + ". They last until trader_service restarts; the file's values apply again then")
+        lines.append(f'\n[bold yellow]Risk limits:[/bold yellow] {escape(said)}')
     return lines
 
 
