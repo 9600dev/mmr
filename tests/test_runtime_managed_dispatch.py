@@ -418,6 +418,8 @@ class TraderRpc:
         self.asked, self.published = [], []
         self.failing = set()              # conIds it cannot resolve just now
         self.not_publishing = set()       # conIds it resolves and then fails to publish
+        self.ib = {}                      # conId -> what IB itself answers for it (nothing, unless a test says)
+        self.asked_ib = []                # the conIds IB was asked about: those the catalogue had no row of
 
     def get_status(self):
         return {'boot_id': self.boot_id}
@@ -427,6 +429,12 @@ class TraderRpc:
         if conid in self.failing:
             raise TimeoutError('trader_service did not answer')
         return list(self.rows.get(conid, []))
+
+    def resolve_contract(self, contract):
+        """IB's own definition of a conId. The runtime asks for it when the catalogue holds no
+        row of a holding's conId (fix unit D97, owner decision 46)."""
+        self.asked_ib.append(contract.conId)
+        return list(self.ib.get(contract.conId, []))
 
     def publish_contract(self, contract, delayed=False):
         if contract.conId in self.not_publishing:
@@ -522,6 +530,44 @@ class TestTheExitFeedOfAManagedHolding:
         rpc.boot_id = 'boot-2'                           # its subscriptions died with it
         runtime._reconcile_sync()
         assert rpc.published == [7, 7]
+
+    # -- a holding's feed does not wait for a catalogue row (fix unit D97, owner decision 46) --
+
+    def test_with_no_catalogue_row_it_is_published_from_ibs_own_definition_of_that_conid(self, reconciling, caplog):
+        """`portfolio` is emptied at every trader start and an operator can remove a row: the
+        bars of a holding - and so its time exit - used to wait for the row to come back."""
+        runtime, rpc = reconciling
+        rpc.ib[9] = [_nasdaq(1000), _nasdaq(9)]          # IB's answer; only its row of conId 9 counts
+        runtime._managed_contexts = {('gone', 9): object()}
+        with caplog.at_level(logging.INFO):
+            runtime._reconcile_sync()
+            runtime._reconcile_sync()
+        assert rpc.published == [9] and runtime._published_conids == {9}
+        assert rpc.asked == [9] and rpc.asked_ib == [9]  # the catalogue first, then IB, once each
+        said = [record.getMessage() for record in caplog.records if 'is in no universe' in record.getMessage()]
+        assert said == ["exit feed for gone conId 9: the conId is in no universe; published from IB's own "
+                        'definition of it']
+        assert not [record for record in caplog.records if record.levelno >= logging.ERROR
+                    and 'exit feed' in record.getMessage()]
+
+    def test_an_ib_answer_naming_another_conid_publishes_nothing(self, reconciling, caplog):
+        runtime, rpc = reconciling
+        rpc.ib[9] = [_nasdaq(999)]
+        runtime._managed_contexts = {('gone', 9): object()}
+        with caplog.at_level(logging.ERROR):
+            runtime._reconcile_sync()
+        assert rpc.published == [] and runtime._published_conids == set()
+        assert rpc.asked_ib == [9]
+        assert ('could not restore exit feed for gone conId 9: ValueError: no exact contract for managed conId 9'
+                in caplog.text)
+
+    def test_ib_is_not_asked_about_a_conid_the_catalogue_holds(self, reconciling):
+        runtime, rpc = reconciling
+        rpc.rows[7] = [_nasdaq(7)]
+        rpc.ib[7] = [_nasdaq(7)]
+        runtime._managed_contexts = {('gone', 7): object()}
+        runtime._reconcile_sync()
+        assert rpc.published == [7] and rpc.asked_ib == []
 
 
 # ---------------------------------------------------------------------------

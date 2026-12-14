@@ -2795,11 +2795,22 @@ class StrategyRuntime():
             try:
                 definitions = self.trader_client.rpc().resolve_symbol(conid)
                 exact = [sd for sd in definitions or [] if sd.conId == conid]
+                from_ib = not exact
+                if from_ib:
+                    # No catalogue row (`portfolio` is emptied at every trader
+                    # start; an operator can remove one): a holding's feed does
+                    # not wait for it. IB is asked about exactly this conId and
+                    # only its own definition of it is published.
+                    definitions = self.trader_client.rpc().resolve_contract(Contract(conId=conid))
+                    exact = [sd for sd in definitions or [] if sd.conId == conid]
                 if not exact:
                     raise ValueError(f'no exact contract for managed conId {conid}')
                 contract = SecurityDefinition.to_contract(exact[0])
                 self.trader_client.rpc().publish_contract(contract=contract, delayed=False)
                 self._published_conids.add(conid)
+                if from_ib:
+                    logging.info("exit feed for %s conId %s: the conId is in no universe; published from IB's "
+                                 'own definition of it', name, conid)
             except Exception as ex:
                 cause = '{}: {}'.format(type(ex).__name__, ex)
                 if (conid, cause) not in said:
