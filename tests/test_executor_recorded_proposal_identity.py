@@ -144,6 +144,11 @@ OTHERS = {
     # holding in another instrument. The same strategy, the same source - and not this intent's.
     "another intent of the same strategy": dict(owner='auto-the-close-of-its-other-holding', strategy=OWNER,
                                                 action='SELL', quantity=6, symbol='OTHER', con_id=CONID + 1),
+    # ...and likelier still, its own for the SAME instrument: the opening it makes after the
+    # rewind. The executor keys everything else on (strategy, instrument); a proposal's owner
+    # is neither - it is the one intent the proposal was created for.
+    "another intent of the same strategy and instrument": dict(owner='auto-its-next-opening-of-this-instrument',
+                                                               strategy=OWNER, action='BUY', quantity=40),
 }
 
 
@@ -293,6 +298,7 @@ def test_the_number_is_dropped_even_when_no_proposal_can_be_created_in_its_place
     # for ANOTHER of its intents is as foreign as an operator's; its own row is its own whatever
     # strategy the row names.
     ("another intent's id, of the same strategy", True),
+    ("another intent's id, of the same strategy and instrument", True),
     ('no intent id, of the same strategy', True),
     ("its own id, under another strategy's name", False),
 ])
@@ -305,6 +311,9 @@ def test_a_row_is_foreign_only_when_it_positively_carries_another_owner(tmp_path
                 'no intent id': {}, 'an empty intent id': {'client_intent_id': ''},
                 "another intent's id, of the same strategy": {'client_intent_id': 'auto-another-close-of-its-own',
                                                                'strategy': OWNER},
+                "another intent's id, of the same strategy and instrument": {
+                    'client_intent_id': 'auto-another-close-of-its-own', 'strategy': OWNER,
+                    'con_id': CONID, 'conid': CONID},
                 'no intent id, of the same strategy': {'strategy': OWNER},
                 "its own id, under another strategy's name": {'client_intent_id': intent['intent_id'],
                                                                'strategy': 'beta'}}[carried]
