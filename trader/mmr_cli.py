@@ -3031,9 +3031,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
             return _handle_preflight(args)
 
         elif cmd == 'status':
-            if _json_mode:
-                import logging as _logging
-                _logging.disable(_logging.CRITICAL)
+            # No logging switch here any more: main() keeps every command's
+            # screen clean (BUG-447). The one that stood here switched logging
+            # off for the call and then fully ON - not back to what it was.
             result = mmr.status()
             # The execution journal's health, as trader_service states it (its
             # raw status, in one bounded request; `mmr verify` reads the same
@@ -3051,8 +3051,6 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 else:
                     _journal_block = None
             if _json_mode:
-                import logging as _logging
-                _logging.disable(_logging.NOTSET)
                 # JSON path: emit raw structured values verbatim. Agents
                 # / scripts can do math on result['pnl']['daily'] without
                 # parsing currency strings or stripping Rich markup.
@@ -16770,10 +16768,21 @@ def main():
             if fx_source in ('massive', 'twelvedata') or fx_action in ('snapshot-all', 'movers', 'convert'):
                 is_local = True
 
-        # Suppress logs by default; only show with --debug
+        # No log record on the screen unless --debug - and none thrown away
+        # (BUG-447). Until 2026-12-15 logging was switched OFF here for the
+        # whole process, so the ERROR approve logs when an order went out that
+        # the proposal ledger does not show, and the SDK's warnings, were
+        # written nowhere when an operator typed the command. Below WARNING
+        # nothing is made, as before; WARNING and above reach no handler - the
+        # screen and --json's one document are what they were, and no
+        # service-named file is written by a command - and are kept in the
+        # command line's own file (logs/cli.log), labelled with the command's
+        # NAME and the process id.
+        _restore_logging = None
         if not getattr(args, 'debug', False):
-            import logging as _logging
-            _logging.disable(_logging.CRITICAL)
+            from trader.common import logging_helper as _logging_helper
+            logging.disable(logging.INFO)
+            _restore_logging = _logging_helper.command_line_logging(str(cmd))
 
         mmr = MMR()
         # Some local-first commands ENRICH from trader_service when it's up:
@@ -16794,12 +16803,21 @@ def main():
             dispatch(mmr, args)
         finally:
             mmr.close()
+            if _restore_logging is not None:
+                # The command is over. What is left of the process - the
+                # interpreter's shutdown - logs nothing anywhere, as it never
+                # did; with that switched off, logging is handed back as it
+                # was found, for a caller that lives on in this process.
+                logging.disable(logging.CRITICAL)
+                _restore_logging()
         if _exit_code:
             sys.exit(_exit_code)
     else:
-        # Interactive REPL — suppress logs by default
-        import logging as _logging
-        _logging.disable(_logging.CRITICAL)
+        # Interactive REPL - the same: no record on the screen, WARNING and
+        # above kept in the command line's file.
+        from trader.common import logging_helper as _logging_helper
+        logging.disable(logging.INFO)
+        _restore_logging = _logging_helper.command_line_logging('(interactive)')
 
         mmr = MMR()
         try:
@@ -16811,6 +16829,8 @@ def main():
             repl(mmr)
         finally:
             mmr.close()
+            logging.disable(logging.CRITICAL)
+            _restore_logging()
 
 
 if __name__ == '__main__':

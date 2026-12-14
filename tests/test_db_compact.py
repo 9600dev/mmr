@@ -9,7 +9,6 @@ the source changed when it gives up.
 from __future__ import annotations
 
 import hashlib
-import logging
 import subprocess
 import sys
 import time
@@ -292,6 +291,7 @@ def _run_compact(tmp_path, monkeypatch, capsys, **flags):
     from types import SimpleNamespace
 
     from trader import mmr_cli as cli
+    from trader.common import logging_helper
     from trader.container import Container
 
     monkeypatch.setattr(Container, 'instance', classmethod(
@@ -300,11 +300,12 @@ def _run_compact(tmp_path, monkeypatch, capsys, **flags):
     monkeypatch.setattr(cli, '_exit_code', 0)
     arguments = {'apply': False, 'discard_old': False, 'db': None}
     arguments.update(flags)
-    logging.disable(logging.CRITICAL)          # as the CLI entry point does: stdout is the JSON document only
+    # as the CLI entry point does: no log record reaches a handler, so stdout is the JSON document only
+    restore_logging = logging_helper.command_line_logging('data')
     try:
         cli._handle_data_compact(argparse.Namespace(**arguments))
     finally:
-        logging.disable(logging.NOTSET)
+        restore_logging()
     return json.loads(capsys.readouterr().out), cli._exit_code
 
 

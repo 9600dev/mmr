@@ -65,6 +65,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
 from trader import mmr_cli as cli
+from trader.common import logging_helper
 from trader.container import Container
 from trader.data import db_backup
 from trader.data.db_backup import MANIFEST, backup_sqlite_database, restore_snapshot, run_backup
@@ -132,7 +133,8 @@ class Install:
         self._monkeypatch.setattr(cli, '_json_mode', json_mode)
         arguments = {'keep': 7, 'name': None}
         arguments.update(flags)
-        logging.disable(logging.CRITICAL)        # as the CLI entry point does: stdout is the document only
+        # as the CLI entry point does: no log record reaches a handler, so stdout is the document only
+        restore_logging = logging_helper.command_line_logging('data')
         try:
             try:
                 cli._handle_data_backup(argparse.Namespace(**arguments))
@@ -140,7 +142,7 @@ class Install:
             except SystemExit as ex:
                 status = ex.code
         finally:
-            logging.disable(logging.NOTSET)
+            restore_logging()
         return status, self._capsys.readouterr().out
 
     def snapshots(self):

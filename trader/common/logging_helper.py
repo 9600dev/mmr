@@ -10,6 +10,7 @@ import datetime as dt
 import inspect
 import logging
 import logging.config
+import logging.handlers
 import os
 import re
 import sys
@@ -460,6 +461,158 @@ def setup_logging(default_path='',
 
         global_loggers[module_name] = logging.getLogger(module_name)
         return global_loggers[module_name]
+
+# ---------------------------------------------------------------------------
+# The command line's own log
+# ---------------------------------------------------------------------------
+# Until 2026-12-15 every `mmr` command and the interactive prompt switched
+# Python's logging OFF for the whole process (logging.disable(CRITICAL)) to
+# keep tables and the --json document clean. That threw the records away: the
+# ERROR `approve` logs when an order went out that the proposal ledger does
+# not show, and the SDK's warnings, were written nowhere when an operator
+# typed the command (BUG-447). A command now keeps its screen exactly as
+# clean - no record reaches ANY handler while it runs - and what it logs at
+# WARNING or above goes to one file of the command line's own.
+#
+# Why not let the records through to the files the configuration declares: a
+# command's process has its own session-stamped set of the service-named
+# files, the role filter above lets a process of unknown role write them, and
+# the three monitor scripts follow the newest NON-EMPTY strategy_service_* /
+# trader_service_* file - a command would become the file they read.
+#
+# The file is not session-stamped: it rotates in place under its own bound,
+# like debug.log, and log retention (which removes stamped sessions) leaves it
+# alone on purpose. Like debug.log it is shared by every process that writes
+# it and RotatingFileHandler is not multi-process safe; at WARNING and above
+# it rolls rarely.
+COMMAND_LINE_LOG = 'cli.log'
+COMMAND_LINE_LOG_LEVEL = logging.WARNING
+_COMMAND_LINE_LOG_BYTES = 10 * 1024 * 1024
+_COMMAND_LINE_LOG_BACKUPS = 3
+
+
+class _CommandLineFile(logging.handlers.RotatingFileHandler):
+    """The command line's file. A record that cannot be written is dropped
+    without a word: the stock handler prints a traceback on standard error,
+    and the screen of a command is not the place for it."""
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        pass
+
+
+class _CommandLineCapture(logging.Filter):
+    """On EVERY logger while a command runs: keep the record in the command
+    line's file when it is a warning or worse, and hand it to no handler.
+
+    A filter on the logger a record is logged ON, not on handlers: a handler
+    that is attached later (a vendor client puts a stdout handler on its own
+    logger when it is first imported, in the middle of a command) is never
+    reached either, and nothing falls through to logging's last-resort
+    handler on standard error.
+    """
+
+    def __init__(self, handler: logging.Handler | None):
+        super().__init__()
+        self.handler = handler
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        handler = self.handler
+        if handler is not None and record.levelno >= handler.level:
+            try:
+                handler.handle(record)
+            except Exception:       # noqa: BLE001 - a log line never stops a command
+                pass
+        return False
+
+
+def _command_line_file(command: str, log_dir: str | None) -> logging.Handler | None:
+    """The handler for the command line's file, or None when the file cannot
+    be written (the records are then dropped, as they all were before)."""
+    directory = os.path.abspath(log_dir or MMR_LOG_DIR)
+    path = os.path.join(directory, COMMAND_LINE_LOG)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        if os.path.exists(path):
+            with open(path, 'a', encoding='utf8'):
+                pass
+        elif not os.access(directory, os.W_OK | os.X_OK):
+            return None
+        # delay: the file is made by the first record, so a command that logs
+        # nothing leaves nothing behind.
+        handler = _CommandLineFile(path, maxBytes=_COMMAND_LINE_LOG_BYTES,
+                                   backupCount=_COMMAND_LINE_LOG_BACKUPS, encoding='utf8', delay=True)
+    except OSError:
+        return None
+    handler.setLevel(COMMAND_LINE_LOG_LEVEL)
+    # The command NAME, never its arguments: `approve --approver-key ...` is a
+    # command line, and this file is on the shared log directory.
+    label = ' '.join(str(command).split()).replace('%', '%%') or '?'
+    handler.setFormatter(logging.Formatter(
+        f'%(asctime)s::%(name)s::%(levelname)s::[mmr {label} pid=%(process)d] %(message)s'))
+    return handler
+
+
+def _every_logger() -> List[Logger]:
+    return [logging.getLogger()] + [
+        lg for lg in list(logging.Logger.manager.loggerDict.values()) if isinstance(lg, logging.Logger)]
+
+
+_command_line_restore = None
+
+
+def command_line_logging(command: str, log_dir: str | None = None):
+    """Keep a command's screen clean without throwing its log records away.
+
+    From this call until the returned function is called, no log record of
+    this process reaches a handler - the console, the files the configuration
+    declares (so no service-named file is written by a command), a handler
+    added later - and every record at WARNING or above is written to
+    ``cli.log`` in the log directory, each line carrying ``command`` and the
+    process id. Loggers created meanwhile are covered too.
+
+    Args:
+        command: the command's NAME (``approve``), for the line's label. Never
+            pass the arguments: they can hold a key.
+        log_dir: where the file is (default ``MMR_LOG_DIR``).
+
+    Returns:
+        A function that puts logging back as it was (for a caller that goes on
+        living in the process: a test, an embedding). Calling it twice is
+        harmless; a second ``command_line_logging`` ends the first.
+    """
+    global _command_line_restore
+    if _command_line_restore is not None:
+        _command_line_restore()
+
+    handler = _command_line_file(command, log_dir)
+    capture = _CommandLineCapture(handler)
+    previous_class = logging.getLoggerClass()
+
+    def _init(self, name, level=logging.NOTSET):
+        previous_class.__init__(self, name, level)
+        self.addFilter(capture)
+
+    captured_class = type('_CommandLineLogger', (previous_class,), {'__init__': _init})
+    logging.setLoggerClass(captured_class)
+    for existing in _every_logger():
+        existing.addFilter(capture)
+
+    def restore() -> None:
+        global _command_line_restore
+        if _command_line_restore is not restore:
+            return
+        _command_line_restore = None
+        if logging.getLoggerClass() is captured_class:
+            logging.setLoggerClass(previous_class)
+        for known in _every_logger():
+            known.removeFilter(capture)
+        capture.handler = None
+        if handler is not None:
+            handler.close()
+
+    _command_line_restore = restore
+    return restore
+
 
 def set_log_level(module_name: str, level: LogLevels):
     global global_loggers
