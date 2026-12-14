@@ -18,7 +18,7 @@ import math
 from types import SimpleNamespace
 
 import pytest
-from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 
 from trader.data import event_store as event_store_module
 from trader.data.event_store import EventStore, EventType, TradingEvent, fill_order_key
@@ -558,6 +558,200 @@ def test_a_losing_trade_and_a_flat_trade_are_not_wins(store):
 
 
 # ---------------------------------------------------------------------------
+# D23: a win is a trade that made anything at all
+# ---------------------------------------------------------------------------
+#
+# The win above makes +5.00, and the property over ledgers draws 1-200 shares
+# at prices spread over 0.01-500.00: next to none of its trades makes a dollar
+# or less. With a win defined as "made more than a dollar" every test passed,
+# and a strategy whose winners each make fifty cents showed a win rate of 0%.
+
+@pytest.mark.parametrize('shares, bought_at, sold_at, made, wins', [
+    (4, 37.25, 37.375, 0.50, 1),             # fifty cents
+    (1, 20.0, 20.5, 0.50, 1),                # ... on one share
+    (2, 12.5, 12.505, 0.01, 1),              # a cent
+    (7, 3.31, 3.311, 0.007, 1),              # most of a cent
+    (8, 0.5, 0.5005, 0.004, 1),              # less than half a cent: shown as 0.00, and a win
+    (3, 0.0625, 0.0626, 0.0003, 1),          # a currency pair, three units
+    (5, 19.8, 20.0, 1.00, 1),                # a dollar
+    (5, 19.75, 20.0, 1.25, 1),
+    (4, 37.25, 37.25, 0.0, 0),               # flat: made nothing
+    (3, 0.0626, 0.0625, -0.0003, 0),
+    (8, 0.5005, 0.5, -0.004, 0),
+    (2, 12.505, 12.5, -0.01, 0),             # a cent lost is not a win either
+    (4, 37.375, 37.25, -0.50, 0),
+    (5, 20.0, 19.75, -1.25, 0),
+])
+def test_a_trade_is_a_win_exactly_when_it_made_more_than_nothing(store, shares, bought_at, sold_at,
+                                                                  made, wins):
+    """However little: there is no smallest win. A threshold of a dollar, of a
+    cent, or of what rounds to a cent each calls one of these rows wrong."""
+    store.append(_fill('BUY', shares, bought_at, 0, order_id=1, strategy='vwap_b', conid=2))
+    store.append(_fill('SELL', shares, sold_at, 60, order_id=2, strategy='vwap_b', conid=2))
+
+    report = store.realized_pnl_by_strategy()
+    trade, = report['closed_trades']
+    assert trade['pnl'] == pytest.approx(made, abs=1e-9)
+    assert (made > 0) == (sold_at > bought_at) == bool(wins)       # the row says what it means to
+    bucket = report['strategies']['vwap_b']
+    assert (bucket['closed_trades'], bucket['wins']) == (1, wins)
+
+
+# Three strategies whose every trade makes or loses less than a dollar.
+#   orb_a   +0.50, +0.01, +0.004 and -0.25, over two instruments: three wins of four
+#   vwap_b  a flat trade and -0.75: no win of two
+#   gap_c   +0.50 on one share and +0.01: two wins of two
+SMALL_TRADES = [
+    _fill('BUY', 4, 37.25, 0, order_id=1),
+    _fill('SELL', 4, 37.375, 1, order_id=2),                                        # +0.50
+    _fill('BUY', 2, 12.5, 2, order_id=3, conid=2),
+    _fill('SELL', 2, 12.505, 3, order_id=4, conid=2),                               # +0.01
+    _fill('BUY', 8, 0.5, 4, order_id=5, conid=2),
+    _fill('SELL', 8, 0.5005, 5, order_id=6, conid=2),                               # +0.004
+    _fill('BUY', 2, 9.375, 6, order_id=7),
+    _fill('SELL', 2, 9.25, 7, order_id=8),                                          # -0.25
+    _fill('BUY', 6, 41.1, 8, order_id=9, strategy='vwap_b'),
+    _fill('SELL', 6, 41.1, 9, order_id=10, strategy='vwap_b'),                      # flat
+    _fill('BUY', 3, 15.75, 10, order_id=11, strategy='vwap_b'),
+    _fill('SELL', 3, 15.5, 11, order_id=12, strategy='vwap_b'),                     # -0.75
+    _fill('BUY', 1, 20.0, 12, order_id=13, strategy='gap_c', conid=3),
+    _fill('SELL', 1, 20.5, 13, order_id=14, strategy='gap_c', conid=3),             # +0.50, one share
+    _fill('BUY', 5, 7.31, 14, order_id=15, strategy='gap_c', conid=3),
+    _fill('SELL', 5, 7.312, 15, order_id=16, strategy='gap_c', conid=3),            # +0.01
+]
+
+
+def test_a_strategy_whose_winners_each_make_less_than_a_dollar_has_every_one_of_them_counted(store):
+    for event in SMALL_TRADES:
+        store.append(event)
+
+    report = store.realized_pnl_by_strategy()
+    assert [trade['pnl'] for trade in report['closed_trades']] == [
+        pytest.approx(made, abs=1e-9) for made in (0.50, 0.01, 0.004, -0.25, 0.0, -0.75, 0.50, 0.01)]
+    figures = {name: (bucket['closed_trades'], bucket['wins']) for name, bucket in report['strategies'].items()}
+    assert figures == {'orb_a': (4, 3), 'vwap_b': (2, 0), 'gap_c': (2, 2)}
+    assert report['strategies']['orb_a']['realized_total'] == pytest.approx(0.264, abs=1e-9)
+    assert report['strategies']['vwap_b']['realized_total'] == pytest.approx(-0.75, abs=1e-9)
+    assert report['strategies']['gap_c']['realized_total'] == pytest.approx(0.51, abs=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# D23: every unpriced trade is counted, in the total and in today's
+# ---------------------------------------------------------------------------
+
+def _unpriced_round_trip(store, seconds, order_id, *, side, strategy='orb_a', conid=1, shares=6):
+    """Bought and sold, flat again - with no price evidence on one side."""
+    store.append(_fill('BUY', shares, 41.1, seconds, order_id=order_id, strategy=strategy, conid=conid,
+                       price_evaluable=side != 'entry'))
+    store.append(_fill('SELL', shares, 43.7, seconds + 1, order_id=order_id + 1, strategy=strategy,
+                       conid=conid, price_evaluable=side != 'exit'))
+
+
+@pytest.mark.parametrize('closed_today', [0, 1, 2, 3])
+def test_every_unpriced_trade_closed_today_is_counted_among_today_s(store, today_is, closed_today):
+    """Two unpriced trades closed today count two, and three count three -
+    beside two of yesterday and one dated tomorrow, which are in the total
+    and not in today's, and beside another strategy's, which is in neither.
+    With today's count set to one instead of raised by one, only a ledger the
+    property happened to draw with two such trades on one day noticed."""
+    today_is(dt.date(2026, 11, 13))
+    yesterday, tomorrow = -86_400, 86_400
+    _unpriced_round_trip(store, yesterday, 1, side='entry')
+    _unpriced_round_trip(store, yesterday + 10, 3, side='exit')
+    for index in range(closed_today):
+        _unpriced_round_trip(store, 10 * index, 5 + 2 * index, side=('entry', 'exit', 'entry')[index])
+    store.append(_fill('BUY', 5, 100.0, 50, order_id=21))
+    store.append(_fill('SELL', 5, 102.5, 51, order_id=22))                   # +12.50, today, priced
+    _unpriced_round_trip(store, tomorrow, 23, side='exit')
+    _unpriced_round_trip(store, 60, 31, side='entry', strategy='vwap_b', conid=2, shares=9)
+
+    report = store.realized_pnl_by_strategy()
+    orb = report['strategies']['orb_a']
+    assert orb['closed_trades'] == closed_today + 4
+    assert orb['unevaluable_trades'] == closed_today + 3
+    assert orb['unevaluable_trades_today'] == closed_today
+    assert orb['realized_total'] is None and orb['wins'] is None
+    if closed_today:
+        assert orb['realized_today'] is None
+    else:
+        assert orb['realized_today'] == pytest.approx(12.5)
+    vwap = report['strategies']['vwap_b']
+    assert (vwap['closed_trades'], vwap['unevaluable_trades'], vwap['unevaluable_trades_today']) == (1, 1, 1)
+    assert vwap['realized_total'] is None and vwap['realized_today'] is None
+    assert report['unevaluable_trades'] == closed_today + 4
+
+
+# A ledger of round trips: each buys and then sells the same shares of one
+# book under two orders of its own, so each is exactly one closed trade and
+# its book is flat before the next. The exit is a few ticks above, at or below
+# the entry - ticks down to a hundredth of a cent - so most trades make or
+# lose well under a dollar, many make nothing, and whether a trade won is read
+# off its two prices without doing the ledger's arithmetic. Two in five have
+# no price evidence on one side, and most are closed today: several unpriced
+# trades on one day are the rule here, not a lucky draw.
+_ROUND_TRIP = st.tuples(
+    st.sampled_from(['orb_a', 'vwap_b']), st.sampled_from([1, 2]),
+    st.integers(1, 9),                                                      # shares
+    st.integers(100, 5_000).map(lambda cents: cents / 100.0),               # bought at
+    st.integers(-6, 6), st.sampled_from([0.0001, 0.0025, 0.01, 0.125]),     # sold so many ticks above
+    st.sampled_from(['priced', 'priced', 'priced', 'entry unproven', 'exit unproven']),
+    st.sampled_from([0, 0, 0, -86_400, 86_400]))                            # closed today, yesterday, tomorrow
+
+
+@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(trips=st.lists(_ROUND_TRIP, max_size=8))
+@example(trips=[('orb_a', 1, 3, 20.25, 1, 0.0001, 'priced', 0)])            # made +0.0003: a win
+@example(trips=[('orb_a', 1, 1, 20.0, 4, 0.125, 'priced', 0),               # one share, +0.50
+                ('orb_a', 2, 2, 12.5, 1, 0.0025, 'priced', 0),              # +0.005
+                ('orb_a', 1, 2, 9.25, -1, 0.125, 'priced', 0)])             # -0.25
+@example(trips=[('vwap_b', 2, 6, 41.1, 2, 0.01, 'entry unproven', 0),       # two unpriced trades closed today
+                ('vwap_b', 2, 4, 43.7, -3, 0.01, 'exit unproven', 0),
+                ('vwap_b', 1, 5, 7.31, 0, 0.01, 'priced', 0)])
+def test_for_every_ledger_of_round_trips_the_wins_and_the_unknowns_are_counted_one_by_one(
+        tmp_path_factory, today_is, trips):
+    """Whatever was traded: a strategy's wins are its trades that sold above
+    what they were bought at - by a hundredth of a cent or by dollars - and
+    are withheld exactly when one of its trades has no proven price; its
+    unpriced trades are counted, each, in the total and among today's when
+    closed today. The expectation is taken from the fills, not from the
+    trades the report lists."""
+    today_is(dt.date(2026, 11, 13))
+    store = EventStore(str(tmp_path_factory.mktemp('round-trips') / 'ledger.duckdb'))
+    for index, (strategy, conid, shares, bought_at, ticks, tick, evidence, day) in enumerate(trips):
+        store.append(_fill('BUY', shares, bought_at, day + 2 * index, strategy=strategy, conid=conid,
+                           order_id=2 * index + 1, price_evaluable=evidence != 'entry unproven'))
+        store.append(_fill('SELL', shares, bought_at + ticks * tick, day + 2 * index + 1, strategy=strategy,
+                           conid=conid, order_id=2 * index + 2, price_evaluable=evidence != 'exit unproven'))
+    report = store.realized_pnl_by_strategy()
+
+    assert set(report['strategies']) == {trip[0] for trip in trips}
+    assert report['unmatched_sells'] == 0 and len(report['closed_trades']) == len(trips)
+    for name, bucket in report['strategies'].items():
+        mine = [trip for trip in trips if trip[0] == name]
+        todays = [trip for trip in mine if trip[7] == 0]
+        unknown = [trip for trip in mine if trip[6] != 'priced']
+        unknown_today = [trip for trip in todays if trip[6] != 'priced']
+
+        def made(some):
+            return sum(shares * ticks * tick for _s, _c, shares, _p, ticks, tick, _e, _d in some)
+
+        assert bucket['closed_trades'] == len(mine)
+        assert bucket['unevaluable_trades'] == len(unknown)
+        assert bucket['unevaluable_trades_today'] == len(unknown_today)
+        if unknown:
+            assert bucket['wins'] is None and bucket['realized_total'] is None
+        else:
+            assert bucket['wins'] == sum(1 for trip in mine if trip[4] > 0)
+            assert bucket['realized_total'] == pytest.approx(made(mine), abs=1e-9)
+        if unknown_today:
+            assert bucket['realized_today'] is None
+        else:
+            assert bucket['realized_today'] == pytest.approx(made(todays), abs=1e-9)
+        assert bucket['open_lots'] == []
+    assert report['unevaluable_trades'] == sum(1 for trip in trips if trip[6] != 'priced')
+
+
+# ---------------------------------------------------------------------------
 # D25: the fill listing
 # ---------------------------------------------------------------------------
 
@@ -581,6 +775,7 @@ def test_fills_at_one_instant_are_listed_newest_row_first(store):
     store.append(_fill('BUY', 1, 100.0, 0, order_id=1))
     store.append(_fill('BUY', 2, 100.0, 0, order_id=2))
     assert [e.quantity for e in store.list_fills()] == [2, 1]
+
 
 
 # ---------------------------------------------------------------------------
@@ -782,6 +977,26 @@ def test_a_strategy_s_row_shows_each_figure_of_its_bucket_in_its_own_column(ledg
     # The buckets beside the rows keep what the ledger computed, unrounded.
     assert rendered[0]['strategies']['orb_a']['realized_today'] == pytest.approx(15.661, abs=1e-9)
     assert rendered[0]['strategies']['orb_a']['realized_total'] == pytest.approx(115.661, abs=1e-9)
+
+
+def test_the_win_rate_counts_winners_of_less_than_a_dollar_and_shows_no_win_as_zero_percent(
+        ledger_cli, today_is):
+    """The column an operator reads. Three strategies whose every trade makes
+    or loses less than a dollar (SMALL_TRADES): three wins of four are 75%,
+    two of two 100% - not the 0% that "a win makes more than a dollar" shows
+    for both - and a strategy that traded and never won shows 0%, a figure,
+    not the dash of a win rate that is withheld."""
+    today_is(dt.date(2026, 11, 13))
+    ledger, rendered, _said, cli = ledger_cli
+    for event in SMALL_TRADES:
+        ledger.append(event)
+
+    cli._handle_strategy_pnl(SimpleNamespace(all=False))
+    assert [(row['strategy'], row['trades'], row['win_rate'], row['realized_total'], row['unevaluable_trades'])
+            for row in rendered[0]['rows']] == [
+        ('gap_c', 2, '100%', 0.51, 0), ('orb_a', 4, '75%', 0.26, 0), ('vwap_b', 2, '0%', -0.75, 0)]
+    assert {name: bucket['wins'] for name, bucket in rendered[0]['strategies'].items()} == {
+        'gap_c': 2, 'orb_a': 3, 'vwap_b': 0}
 
 
 @pytest.mark.parametrize('exit_price, shown', [
