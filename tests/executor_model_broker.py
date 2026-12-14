@@ -80,8 +80,15 @@ class Instrument(NamedTuple):
 
 # Two listings that share nothing: symbol, venue, currency and price all differ,
 # so an identity that is wrong in ANY one field names the other instrument or none.
-ALPHA = Instrument(1111, 'WDS', 'ASX', 'AUD', 'STK', 100.0)
-BRAVO = Instrument(2222, 'KGC', 'NYSE', 'USD', 'STK', 37.25)
+#
+# Both are listed where the model's clock is inside the REGULAR session (the LSE
+# and Xetra, 07:00-15:30 UTC on the model's date; the clock starts at 10:40 UTC):
+# the bar a signal carries is an aware instant, the clock is the instant it is
+# acted on, and an entry rule that judges either one finds it in session. (They
+# were on the ASX and the NYSE, where 10:40 UTC is 20:40 and 06:40: "in session"
+# only because a bar without a zone is read as the venue's own wall clock.)
+ALPHA = Instrument(1111, 'WDS', 'LSE', 'GBP', 'STK', 100.0)
+BRAVO = Instrument(2222, 'KGC', 'IBIS', 'EUR', 'STK', 37.25)
 
 # Written out here, not imported from the executor: the model's own statement of
 # which broker statuses can still execute.
@@ -159,6 +166,12 @@ class ModelClock:
         apart are then two bars, which is all the executor's per-bar rules see.
         """
         return pd.Timestamp(self.now - 60.0, unit='s').floor('s')
+
+    def signal_bar(self):
+        """That bar as a SIGNAL carries it to the executor: the same instant with
+        its zone. Production never hands the executor a bar without one, and
+        the session rule would read such a bar as the venue's wall clock."""
+        return self.bar().tz_localize('UTC')
 
 
 class ModelBroker:
@@ -850,7 +863,7 @@ class ExecutorHarness:
         self.executor._run()
 
     def work(self, strategy, conid, action, **fields) -> SignalWork:
-        values = dict(strategy_name=strategy, conid=int(conid), action=action, bar_ts=self.clock.bar(),
+        values = dict(strategy_name=strategy, conid=int(conid), action=action, bar_ts=self.clock.signal_bar(),
                       bar_size_seconds=60.0, probability=0.6, risk=0.4, auto_execute=True, state_running=True)
         values.update(fields)
         return SignalWork(**values)

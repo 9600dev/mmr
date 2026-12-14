@@ -69,7 +69,7 @@ def _close_by(route, harness, instrument):
 
 
 @pytest.mark.parametrize('route', ['sell signal', 'operator close', 'time exit', 'residual after a partial fill'])
-@pytest.mark.parametrize('instrument, other', [(ALPHA, BRAVO), (BRAVO, ALPHA)], ids=['WDS-on-ASX', 'KGC-on-NYSE'])
+@pytest.mark.parametrize('instrument, other', [(ALPHA, BRAVO), (BRAVO, ALPHA)], ids=['WDS-on-LSE', 'KGC-on-IBIS'])
 def test_every_field_of_a_close_proposal_is_the_holdings_own_listing(harness, route, instrument, other):
     broker = harness.broker
     for item, quantity in ((instrument, 24), (other, 31)):

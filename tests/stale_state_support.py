@@ -50,10 +50,15 @@ from trading_identity_support import paper_identity
 # with another can pass by coincidence.
 # ---------------------------------------------------------------------------
 
-WDS = SimpleNamespace(symbol='WDS', exchange='ASX', primaryExchange='ASX',
-                      currency='AUD', secType='STK', conId=1111)
-AMD = SimpleNamespace(symbol='AMD', exchange='NASDAQ', primaryExchange='NASDAQ',
-                      currency='USD', secType='STK', conId=4391)
+# Both are listed where the scenario clock is inside the REGULAR session (the
+# LSE and Xetra: 07:00-15:30 UTC on the fixture date, bars from 10:39 UTC).
+# They were on the ASX and NASDAQ, where that instant is 20:39 and 06:39 - "in
+# session" only while the bar had no zone and was read as each venue's own
+# wall clock.
+WDS = SimpleNamespace(symbol='WDS', exchange='LSE', primaryExchange='LSE',
+                      currency='GBP', secType='STK', conId=1111)
+AMD = SimpleNamespace(symbol='AMD', exchange='IBIS', primaryExchange='IBIS',
+                      currency='EUR', secType='STK', conId=4391)
 INSTRUMENTS = {WDS.conId: WDS, AMD.conId: AMD}
 PRICES = {WDS.conId: 100.0, AMD.conId: 37.25}
 
@@ -285,9 +290,10 @@ class AccountBroker(SnapshotSDK):
 class Clock:
     """The executor's wall clock (``AutoExecutor._now_utc``) and the bar it is
     on, moved together so an open is always decided on a fresh bar inside the
-    regular session of both venues above (10:39 is in session in Sydney and in
-    New York; a naive bar is venue-local for the session rule and UTC for the
-    stale-bar gate, which is how the runtime stamps them)."""
+    regular session of both venues above. ``bar`` is the bare UTC digits (how
+    a bar time is stored); ``make_work`` hands the executor that instant WITH
+    its zone, and ``now`` is the same instant plus 70 s - one reading for the
+    bar and for the clock (review.test_review_strategy_contract, "ONE ZONE")."""
 
     def __init__(self, bar=TS):
         self.bar = bar
