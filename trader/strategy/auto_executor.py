@@ -2428,6 +2428,16 @@ class AutoExecutor:
                      'OPENING' if action == 'BUY' else 'CLOSING', intent['strategy'], intent['conid'],
                      payload.get('reason') or 'signal', proposal_id,
                      ', '.join(str(int(oid)) for oid in order_ids) or 'none reported')
+        # The working exits the trader cancelled to make room for this order
+        # (BUG-225). A take-profit under the strategy's name is not one of the
+        # executor's own stops, so the executor does not cancel it itself; the
+        # trader does, for the close, and names it in the reply's warnings.
+        # Until now only the trader's log said so. Report only.
+        displaced = getattr(result, 'warnings', None)
+        for line in (displaced if isinstance(displaced, (list, tuple)) else ()):
+            logging.warning('auto-executor: a working exit was cancelled to make room for the order(s) of '
+                            'proposal #%s (%s conId %s): %s',
+                            proposal_id, intent['strategy'], intent['conid'], line)
         self._last_exec[(intent['strategy'], intent['conid'])] = time.time()
         self._reconcile_intent(intent)
 
