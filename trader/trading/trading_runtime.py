@@ -4229,11 +4229,26 @@ class Trader():
         self._cache_broker_reservation(intent_id, order, contract, is_exit, broker_reference)
         # Preserve the strategy prefix for the ledger; keep the complete ID for
         # broker-side recovery even when the sidecar is unavailable.
-        if '|mmr:' not in order.orderRef:
+        #
+        # A label whose LAST marker has nothing after it ('strat|mmr:') names
+        # no request: it passed the foreign-reference check above as "no
+        # foreign id" and, because it "already holds the marker", used to go
+        # out as written. The reservation just made is recorded under this
+        # intent, the broker's copy of the order then named none, and nothing
+        # could match the two: the working order was counted against the
+        # position twice and its reservation was never retired (BUG-191). The
+        # bare marker is taken off and the label gets its id like any other,
+        # inside the same 255 bytes. Only the reference changes. (A label
+        # that is not text is not looked at: it fails below as it always did.)
+        label = order.orderRef
+        bare = isinstance(label, str) and label.endswith('|mmr:')
+        if bare:
+            label = label[:-len('|mmr:')]
+        if bare or '|mmr:' not in label:
             suffix = f'|mmr:{intent_id}'
             if len(suffix.encode()) > 200:
                 raise ValueError('client_intent_id is too long for broker recovery identity')
-            prefix = order.orderRef.encode()[:max(0, 255 - len(suffix.encode()))].decode(errors='ignore')
+            prefix = label.encode()[:max(0, 255 - len(suffix.encode()))].decode(errors='ignore')
             order.orderRef = prefix + suffix
 
     async def unreserve_broker_order(self, order: Order) -> None:

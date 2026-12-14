@@ -467,9 +467,11 @@ async def test_a_stock_close_classified_before_its_holding_is_listed_meets_the_o
 #
 # Trader.reserve_broker_order appends '|mmr:<intent id>' to a label. A label
 # that already holds the delimiter is accepted there when what follows its
-# LAST delimiter is the id of the intent the order is sent under - or nothing -
-# and is sent as it was written; anything else after it is refused ("foreign
-# broker reference"). The audit writer stamps an accepted one with what stands
+# LAST delimiter is the id of the intent the order is sent under - or nothing;
+# anything else after it is refused ("foreign broker reference"). One that
+# names its intent is sent as it was written; one with nothing after its last
+# delimiter gets the intent id there (BUG-191: it used to be sent as written,
+# naming no request). The audit writer stamps an accepted one with what stands
 # before its FIRST delimiter.
 #
 # Both gate sites used to ask for such a label whole: 'strat|mmr:client-0' is
@@ -487,6 +489,13 @@ _CARRIES_THE_DELIMITER = {
     'nothing-after-the-delimiter': (lambda intent: 'strat|mmr:', 'strat'),
     'two-delimiters': (lambda intent: f'a|mmr:b|mmr:{intent}', 'a'),
 }
+
+
+def _sent_under(label, intent):
+    """The reference an accepted label of this table reaches the broker
+    under: the label as written, with the id of its request appended where
+    nothing follows its last delimiter (BUG-191)."""
+    return label + intent if label.endswith('|mmr:') else label
 
 
 @pytest.mark.asyncio
@@ -511,9 +520,14 @@ async def test_a_label_that_carries_the_delimiter_is_counted_under_the_owner_its
         for refused in outcomes[2:]:
             assert 'order rate limit exceeded: 2 >= 2/hour' in refused.error
             assert refused.not_submitted is True
-        # what reached the broker carries the label as it was written ...
+        # what reached the broker carries the label as it was written - and,
+        # where the label ended in the bare delimiter, the id of its request
+        # behind it (BUG-191: such an order used to go out naming no request,
+        # so nothing could match it to its own reservation) ...
         assert [sent.order_ref for sent in stack.broker.sent] == [
-            label_for('client-0'), label_for('client-1')]
+            _sent_under(label_for('client-0'), 'client-0'), _sent_under(label_for('client-1'), 'client-1')]
+        assert [sent.order_ref.startswith(label_for(f'client-{index}'))
+                for index, sent in enumerate(stack.broker.sent)] == [True, True]
         # ... and the rows the gate counts carry its owner
         assert [row.strategy_name for row in opening_submissions(_events(stack.trader))] == [owner] * 2
         assert {order_owner(sent.order_ref) for sent in stack.broker.sent} == {owner}
