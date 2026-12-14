@@ -413,18 +413,21 @@ class TestTheApproverTier:
         assert (refused is not None and 'approver key is required' in refused) if asks else refused is None
         assert _tier(threshold, key='K', configured='K') is None
 
-    @pytest.mark.parametrize('threshold', [NAN, INF, -INF, True, False, '5000', '0', '', '5,000', None, [5000]],
-                             ids=lambda value: repr(value))
+    @pytest.mark.parametrize('threshold', [NAN, INF, -INF, True, False, '5000', '0', '', '5,000', None, [5000],
+                                           10 ** 400],
+                             ids=lambda value: repr(value)[:12])
     def test_a_value_that_is_no_amount_refuses_every_opening_with_or_without_a_key(self, threshold):
         assert _tier(threshold) == TIER_REFUSAL
         assert _tier(threshold, key='K', configured='K') == TIER_REFUSAL
         assert _tier(threshold, held=500, action='SELL', force_open=True) == TIER_REFUSAL    # the opening half of a flip
 
-    @pytest.mark.parametrize('threshold', [NAN, INF, -INF, True, False, '5000', '', None, 100, -5000])
+    @pytest.mark.parametrize('threshold', [NAN, INF, -INF, True, False, '5000', '', None, 100, -5000,
+                                           10 ** 400, -(10 ** 400)], ids=lambda value: repr(value)[:12])
     @pytest.mark.parametrize('held, action', [(500, 'SELL'), (-500, 'BUY')])
     def test_an_exit_is_never_asked_whatever_the_threshold_is(self, threshold, held, action):
         """The exit exemption stands BEFORE the refusal of a value that is no amount: a close
-        never needs the tier."""
+        never needs the tier. And nothing before the exemption raises - not for a whole number
+        no float can hold either (``math.isfinite(-(10 ** 400))`` raises OverflowError)."""
         assert _tier(threshold, held=held, action=action) is None
 
     def test_a_negative_threshold_at_this_point_is_still_read_as_off(self):
@@ -433,7 +436,7 @@ class TestTheApproverTier:
         switched_off[-1.0] requires it and was not given to this unit to revise - handed back
         ('decision needed: 15, the negative threshold at the tier'). A service STARTED with a
         negative threshold sends no opening all the same: the value is a finding."""
-        assert _tier(-1.0) is None and _tier(-5000) is None
+        assert _tier(-1.0) is None and _tier(-5000) is None and _tier(-(10 ** 400)) is None
         assert held_findings(False, -1.0) == (Finding(NOT_AN_AMOUNT, TIER),)
 
     def test_a_text_threshold_no_longer_ends_the_start(self, site):

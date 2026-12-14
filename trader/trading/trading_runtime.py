@@ -2702,8 +2702,12 @@ class Trader():
         threshold = usable_threshold(held)
         if threshold is not None and threshold == 0:
             return None  # feature OFF
-        if (threshold is None and isinstance(held, (int, float)) and not isinstance(held, bool)
-                and math.isfinite(held) and held < 0):
+        # (No math.isfinite on a whole number: it converts, and raises for one
+        # no float can hold - here, before the exit exemption, where nothing
+        # may raise.)
+        if threshold is None and not isinstance(held, bool) and (
+                (isinstance(held, int) and held < 0)
+                or (isinstance(held, float) and math.isfinite(held) and held < 0)):
             # A NEGATIVE number is still read as off AT THIS POINT, as it
             # always was. The decision says it should refuse like the values
             # above; tests/test_tier_wiring.py::
