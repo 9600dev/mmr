@@ -1491,3 +1491,91 @@ def test_two_counterexamples_crosshair_itself_produced_are_refused_when_the_cont
                 if isinstance(contract, introspection.Ensure) and contract.message == _COST]
     with pytest.raises(deal.PostContractError, match=re.escape(_COST)):
         refuses.validate(held_qty, held_px, qty, px, result=(500000000000002.0, 3.0))
+
+
+def test_a_third_counterexample_crosshair_produced_is_refused_through_the_amount_alone():
+    """Pinned beside the two above: one and a half times the realized PnL.
+
+    The registry listed this defect among those of the AMOUNT that no run
+    had found: the first follow-up's three runs had reported the function
+    clean with it. The next measurement (the follow-up's verifier) found it
+    in four runs of four, each with this call, and the one after that in
+    some of its runs and not in others. Its shares are right and so is its
+    sign - a sale below the basis that loses - so nothing but "the PnL is
+    the proceeds less the cost removed" could have refused it.
+
+    The call is on the edge of what that statement refuses. The PnL is two
+    parts in a trillion of the turnover and the amount is held to one part
+    (test_the_money_statement_holds_to_one_part_in_a_trillion_of_the_turnover):
+    half the PnL again is just outside it, and with the sale one unit of
+    price nearer the basis the same defect is inside."""
+    held_qty, held_px, qty, px = 1000000000000000.0, 1000000000000000.0, 1000000000000000.0, 999999999996000.0
+    right = (1000000000000000.0, -4e+18, 0.0)
+    printed = (1000000000000000.0, -6e+18, 0.0)                    # what CrossHair said the defect returns
+    assert closed_against_lot(held_qty, held_px, qty, px) == right
+    assert fp._of_book_size(held_qty, held_px, qty, px)             # numbers a ledger may hold
+    assert printed == (right[0], right[1] * 1.5, right[2])          # the defect, and nothing else
+    assert printed[0] == min(qty, held_qty) and printed[2] == held_qty - printed[0]
+    assert px < held_px and printed[1] < 0
+    assert fp._close_stays_within_the_lot(held_qty, held_px, qty, px, right) is True
+    assert fp._close_stays_within_the_lot(held_qty, held_px, qty, px, printed) is False
+    refuses, = [contract for contract in _attached('closed_against_lot')
+                if isinstance(contract, introspection.Ensure) and contract.message == _CLOSE]
+    refuses.validate(held_qty, held_px, qty, px, result=right)
+    with pytest.raises(deal.PostContractError, match=re.escape(_CLOSE)):
+        refuses.validate(held_qty, held_px, qty, px, result=printed)
+
+    turnover = qty * (held_px + px)
+    assert abs(right[1]) / turnover == pytest.approx(2 * REL, rel=1e-9)
+    nearer = 999999999996001.0                                      # sold one unit of price nearer the basis
+    assert closed_against_lot(held_qty, held_px, qty, nearer) == (qty, -3.999e+18, 0.0)
+    assert fp._close_stays_within_the_lot(held_qty, held_px, qty, nearer, (qty, -3.999e+18 * 1.5, 0.0)) is True
+
+
+# The counterexamples CrossHair itself printed, as the registry quotes them:
+# the three pinned above, and a second call for the last of their defects
+# from the measurement after. The function, the seeded defect by the words
+# SEEDED_DEFECTS gives it, the call CrossHair printed, and the answer it said
+# the defect returns (None where only the call is on record).
+PINNED_COUNTEREXAMPLES = [
+    ('closed_against_lot', 'half the PnL',
+     (999750062482381.0, 4001.5, 999750062482380.0, 0.75), None),
+    ('extended_lot', 'the basis is the higher of the two prices',
+     (1.0, 3.0, 500000000000001.0, 1.0), (500000000000002.0, 3.0)),
+    ('closed_against_lot', 'one and a half times the PnL',
+     (1000000000000000.0, 1000000000000000.0, 1000000000000000.0, 999999999996000.0),
+     (1000000000000000.0, -6e+18, 0.0)),
+    # the same defect in the measurement after that one: another call, the same sale
+    ('closed_against_lot', 'one and a half times the PnL',
+     (1000000000000000.0, 999999999999999.5, 1000000000000000.0, 999999999995999.5),
+     (1000000000000000.0, -6e+18, 0.0)),
+]
+
+
+@pytest.mark.parametrize('name, defect, call, printed', PINNED_COUNTEREXAMPLES,
+                         ids=[f'{name}{call}: {defect}' for name, defect, call, _printed in PINNED_COUNTEREXAMPLES])
+def test_each_pinned_counterexample_is_the_answer_of_its_seeded_defect_and_is_refused(
+        name, defect, call, printed):
+    """A counterexample is one FOR a defect. Each call is put to the wrong
+    function the table holds under that name: its answer is the one CrossHair
+    printed, differs from the function's own, and is refused by the statement
+    the table names - on numbers a ledger may hold, which the function itself
+    answers without objection from any of its statements. A call copied with
+    one figure wrong, or filed under another defect, fails here - where the
+    printed answer is on record. Where only the call is, what is held is that
+    the defect it is filed under is refused on it."""
+    (wrong, statement), = [(wrong, statement) for function, what, _seen, wrong, _call, statement
+                           in SEEDED_DEFECTS if (function, what) == (name, defect)]
+    assert (name, defect) in [(function, what) for function, what, _wrong in _ARITHMETIC_AND_AMOUNT]
+    assert fp._of_book_size(*call)
+    right = getattr(fp, name)(*call)
+    answer = wrong(*call)
+    assert answer != right
+    if printed is not None:
+        assert answer == printed
+    ensures = [contract for contract in _attached(name) if isinstance(contract, introspection.Ensure)]
+    for ensure in ensures:
+        ensure.validate(*call, result=right)
+    refuses, = [ensure for ensure in ensures if ensure.message == statement]
+    with pytest.raises(deal.PostContractError, match=re.escape(statement)):
+        refuses.validate(*call, result=answer)
