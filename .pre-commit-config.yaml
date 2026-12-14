@@ -92,11 +92,20 @@ repos:
       # first-class, discoverable gate — run it after touching a contracted
       # function (order_math / position_sizing pure helpers / proposal
       # transitions), and in any nightly/CI job:
-      #     uv run pre-commit run crosshair-check --hook-stage manual
+      #     uv run pre-commit run crosshair-check --hook-stage manual --all-files
       # or directly:  uv run python scripts/crosshair_check.py
+      # `always_run` is what makes that command RUN (BUG-451): a hook that is
+      # handed no file names and matches no staged file is reported
+      # "(no files to check)Skipped" and the run ends with success, so on a
+      # clean tree the documented command passed without calling CrossHair.
+      # The stage is still manual only, so it never runs at a commit.
+      # `--all-files` is what makes it check the WORKING TREE: without it (or
+      # --files) the tool first sets every unstaged change aside for the length
+      # of the run, and the check is of the last staged state.
       - id: crosshair-check
         name: crosshair symbolic check (deal contracts on the pure kernel)
         entry: uv run python scripts/crosshair_check.py
         language: system
         pass_filenames: false
+        always_run: true
         stages: [manual]

@@ -31,7 +31,11 @@ Exit code: 0 if every target is clean, 1 if any target is not clean
 MANUAL-stage hook — CrossHair is too slow (tens of seconds/function) to run on
 every commit, so it does not block ``git commit``. Invoke deliberately with:
 
-    uv run pre-commit run crosshair-check --hook-stage manual
+    uv run pre-commit run crosshair-check --hook-stage manual --all-files
+
+(``--all-files`` checks the working tree: without it the tool sets unstaged
+changes aside for the length of the run. The hook carries ``always_run``, so
+the command runs this script also when nothing is staged.)
 
 `crosshair` is dev-only (in the `dev` extra); run via `uv run`.
 """
