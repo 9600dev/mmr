@@ -1,7 +1,9 @@
 """``set_risk_limits`` - the RPC that rewrites every live gate threshold.
 
-Any peer that can reach :42001 (and any ``MMR_ROLE``, through ``mmr risk``)
-may call it, and what it writes is the object the pre-trade risk gate reads on
+Any peer that can reach :42001 may call it (through ``mmr risk`` only the
+operator: since decision 13 the CLI's role gate refuses `risk` with a limit
+flag to a restricted ``MMR_ROLE``; the RPC itself checks no role and no key),
+and what it writes is the object the pre-trade risk gate reads on
 the next order. It had no test: no file under ``tests/`` named it, and its
 body was executed by none of 9,740 tests. Applying the values without
 validating them, applying none of them while echoing success, and applying

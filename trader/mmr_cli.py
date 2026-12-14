@@ -2209,88 +2209,279 @@ def build_parser() -> argparse.ArgumentParser:
 # is a cheap, legible extra layer: MMR_ROLE=proposer makes `approve` (and
 # every exposure-opening command) simply absent from the command surface.
 # Default 'operator' is unrestricted, so existing workflows are unchanged.
+#
+# The gate is an ALLOW-LIST (owner decision 13, 2026-12-13): every command and
+# sub-action of ``build_parser()`` has one row in ``_ROLE_TABLE`` naming its
+# capability, each restricted role is granted a set of capabilities, and a
+# command or sub-action with no row is refused to a restricted role. It was a
+# deny-list: whatever it did not name - deploy / undeploy, filter and session
+# writes, fill annotation, to-market, `risk` with a limit, and any command
+# added to the parser later - was allowed to every role (BUG-49).
 
 _ROLE_CAPABILITIES = {
     'operator': 'unrestricted (default)',
-    'proposer': 'reads/scans, propose, reject, and risk-REDUCERS (cancel/close) only — '
-                'no opens (buy/sell), no approve, no resize, no strategy control',
-    'approver': 'approve, reject, reads — no opens (buy/sell), no resize, no strategy control',
+    'proposer': 'reads/scans, local research, propose, reject / expire, and risk-REDUCERS '
+                '(cancel/close/protect) only — no opens (buy/sell), no approve, no resize, '
+                'no to-market, no strategy control or deployment, no limit / filter / session '
+                'change, no fill annotation, no reconciliation act',
+    'approver': 'approve, reject / expire, reads/scans, local research, and risk-REDUCERS '
+                '(cancel/close/protect) only — no opens (buy/sell), no propose, no resize, '
+                'no to-market, no strategy control or deployment, no limit / filter / session '
+                'change, no fill annotation, no reconciliation act',
 }
 
-# Commands that OPEN exposure (keyed by dispatch `cmd`). Denied to every
-# non-operator role.
-_ROLE_OPEN_COMMANDS = frozenset({'buy', 'sell'})
-_ROLE_RESIZE_COMMANDS = frozenset({'resize-positions', 'resize'})
-# Strategy sub-actions that CONTROL the live roster (vs. read it).
-_ROLE_STRATEGY_CONTROL_ACTIONS = frozenset({'enable', 'disable', 'reload', 'adopt', 'resolve-intent'})
-# Reconciliation ACTS (as opposed to the reads beside them) are operator-only:
-# each one releases a fail-closed block that exists because broker truth was
-# uncertain, so a non-operator role must never be able to clear it.
-_ROLE_RECONCILIATION_ACTS = frozenset({'restore-ack'})
+# What a command IS. One per row of the table below.
+_CAP_READ = 'READ'            # shows something
+_CAP_LOCAL = 'LOCAL'          # writes to research stores: no order, no policy, no live roster
+_CAP_PROPOSE = 'PROPOSE'      # writes a PENDING proposal
+_CAP_APPROVE = 'APPROVE'      # turns a proposal into an order
+_CAP_RETIRE = 'RETIRE'        # ends a proposal without an order
+_CAP_REDUCE = 'REDUCE'        # cancels working orders or reduces a held position
+_CAP_OPERATOR = 'OPERATOR'    # everything else: only the operator has it
+
+# What each restricted role is granted. 'operator' (and an unset role) is not
+# here: it is allowed everything with no table lookup. A role that is not a
+# key is unknown and is refused everything.
+_ROLE_GRANTS: Dict[str, frozenset] = {
+    'proposer': frozenset({_CAP_READ, _CAP_LOCAL, _CAP_PROPOSE, _CAP_RETIRE, _CAP_REDUCE}),
+    'approver': frozenset({_CAP_READ, _CAP_LOCAL, _CAP_APPROVE, _CAP_RETIRE, _CAP_REDUCE}),
+}
+
+
+def _role_rows(capability: str, *rows) -> Dict[Tuple[str, Optional[str]], str]:
+    """``'cmd'`` is the command with no sub-action; ``('cmd', 'a', 'b')`` is the
+    sub-actions a and b of cmd (``None`` among them: the bare command)."""
+    out: Dict[Tuple[str, Optional[str]], str] = {}
+    for row in rows:
+        if isinstance(row, str):
+            out[(row, None)] = capability
+        else:
+            for sub in row[1:]:
+                out[(row[0], sub)] = capability
+    return out
+
+
+# (command, sub-action) -> capability. Commands and sub-actions under the FIRST
+# name the parser registers for them (an alias is resolved through the parser
+# itself, see ``_role_surface``); sub-action None is the command typed with no
+# sub-action. tests/test_cli_role_surface.py holds this table to the parser
+# both ways: a parser command with no row, or a row with no parser command,
+# fails the suite. `risk` and `restore-ack` are a read or an act by their
+# ARGUMENTS (``_ROLE_BY_ARGUMENT``); their rows here are what they are when
+# the arguments do not make them a read.
+_ROLE_TABLE: Dict[Tuple[str, Optional[str]], str] = {
+    **_role_rows(
+        _CAP_READ,
+        'portfolio', 'positions', 'orders', 'trades', 'snapshot', 'snapshot-batch', 'depth',
+        'resolve', 'listen', 'watch', 'account', 'status', 'verify', 'preflight',
+        ('diagnose', None, 'portfolio'), 'market-hours', 'logs',
+        ('filter', None, 'show'),
+        ('session', None, 'limits'),
+        ('history', None, 'list'),
+        ('financials', None, 'balance', 'income', 'cashflow', 'ratios', 'filing'),
+        'news', 'news-search', 'movers', 'scan', 'ideas',
+        ('proposals', None, 'show'),
+        'portfolio-risk', 'reconcile',
+        ('reservations', None, 'list'),
+        'portfolio-snapshot', 'portfolio-diff', 'stream',
+        ('universe', None, 'list', 'show'),
+        ('sweep', None, 'list', 'show', 'overfit', 'watch'),
+        ('backtests', None, 'list', 'show', 'confidence', 'compare', 'help'),
+        ('data', None, 'summary', 'query', 'status', 'audit'),
+        ('strategies', None, 'intents', 'available', 'inspect', 'signals', 'pnl', 'fills'),
+        ('group', None, 'list', 'show'),
+        ('options', None, 'expirations', 'chain', 'snapshot', 'implied'),
+        ('forex', None, 'snapshot', 'snapshot-all', 'movers', 'quote', 'convert'),
+        # The REPL's own two. main() and _dispatch answer them without asking
+        # the gate; the rows are here because every parser command has one.
+        'help', 'exit',
+    ),
+    **_role_rows(
+        _CAP_LOCAL,
+        'backtest', 'bt-sweep', 'walk-forward',
+        ('sweep', 'run'),
+        ('backtests', 'archive', 'unarchive', 'delete'),
+        ('data', 'download', 'refresh', 'backup', 'compact', 'migrate-symbols', 'migrate-timezone',
+         'quarantine-bad-bars', 'dedup-daily'),
+        ('history', 'massive', 'twelvedata', 'ib'),
+        'news-fetch', 'news-enrich', 'news-universe',
+        ('strategies', 'create', 'backtest', 'gauntlet'),
+        ('universe', 'create', 'delete', 'add', 'remove', 'import'),
+        ('group', 'create', 'delete', 'add', 'remove', 'set'),
+    ),
+    **_role_rows(_CAP_PROPOSE, 'propose'),
+    **_role_rows(_CAP_APPROVE, 'approve'),
+    **_role_rows(_CAP_RETIRE, 'reject', ('proposals', 'expire')),
+    **_role_rows(_CAP_REDUCE, 'cancel', 'cancel-all', 'close', 'close-all-positions', 'protect'),
+    **_role_rows(
+        _CAP_OPERATOR,
+        'buy', 'sell',
+        ('options', 'buy', 'sell'),
+        'resize-positions', 'to-market',
+        ('strategies', 'enable', 'disable', 'reload', 'adopt', 'resolve-intent', 'deploy', 'undeploy',
+         'exclude-fill', 'include-fill'),
+        ('filter', 'deny', 'allow', 'remove', 'reset', 'set'),
+        ('session', 'reset', 'set'),
+        ('reservations', 'settle'),
+        'risk', 'restore-ack',              # unless their arguments make them a read
+    ),
+}
+
+_ROLE_OPERATOR_ONLY = ('operator-only (an order that can open exposure, a resize, to-market, strategy '
+                       'control or deployment, a risk-limit / filter / session change, fill annotation '
+                       'or a reconciliation act) and is not permitted')
+_ROLE_NO_ROW = ('the role allow-list has no row for it, and a command or sub-action the gate does '
+                'not know is not permitted')
+
+
+def role_verdict(role: str, capability: Optional[str]) -> Optional[str]:
+    """Why ``role`` is refused a command of ``capability``, or None (allowed).
+
+    Pure. ``role`` is the normalised name (stripped, lower-case); ``capability``
+    is the command's row in ``_ROLE_TABLE``, None when it has none. 'operator'
+    is allowed everything, a row or not. A role with no grants is unknown and
+    is refused everything. A restricted role is allowed exactly the
+    capabilities it is granted - so a command with no row is refused.
+    """
+    if role == 'operator':
+        return None
+    grants = _ROLE_GRANTS.get(role)
+    if grants is None:
+        return f'not a recognized role ({", ".join(sorted(_ROLE_CAPABILITIES))})'
+    if capability is None:
+        return _ROLE_NO_ROW
+    if capability in grants:
+        return None
+    if capability == _CAP_OPERATOR:
+        return _ROLE_OPERATOR_ONLY
+    # The whole point of the two roles: approve is absent from the proposer's
+    # surface, and - the symmetric half, found live 2026-07-27 when an
+    # approver's propose created a real PENDING proposal - propose from the
+    # approver's. One context must not both originate a trade and wave it
+    # through.
+    return f'the {capability.lower()} capability is absent from the {role} role'
+
+
+class _RoleCommand(NamedTuple):
+    canonical: str                       # the first name the parser registers for the command
+    dest: Optional[str]                  # the namespace attribute its sub-action lands in
+    actions: Dict[str, str]              # sub-action as typed (aliases included) -> its first name
+    flags: Tuple[Tuple[str, Any], ...]   # (dest, default) of every option the command declares
+
+
+_ROLE_SURFACE: Optional[Dict[str, _RoleCommand]] = None
+
+
+def _role_surface() -> Dict[str, _RoleCommand]:
+    """Every command name and alias the parser accepts -> how to read its row.
+
+    Read from ``build_parser()`` itself (once per process), so an alias is
+    resolved by the parser's own sub-parser map and the sub-action is read
+    from the destination that command declares - never from a second list
+    that could drift from the parser."""
+    global _ROLE_SURFACE
+    if _ROLE_SURFACE is None:
+        def _nested(parser):
+            return next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
+
+        def _first_names(action) -> Dict[str, str]:
+            first: Dict[int, str] = {}
+            return {name: first.setdefault(id(sub), name) for name, sub in action.choices.items()}
+
+        top = _nested(build_parser())
+        surface: Dict[str, _RoleCommand] = {}
+        if top is not None:
+            names = _first_names(top)
+            for name, parser in top.choices.items():
+                nested = _nested(parser)
+                flags = tuple((a.dest, a.default) for a in parser._actions
+                              if a.option_strings and not isinstance(a, argparse._HelpAction))
+                surface[name] = _RoleCommand(names[name], nested.dest if nested is not None else None,
+                                             _first_names(nested) if nested is not None else {}, flags)
+        _ROLE_SURFACE = surface
+    return _ROLE_SURFACE
+
+
+def _role_risk_is_read(args: argparse.Namespace, command: _RoleCommand) -> bool:
+    """`risk` with none of its limit flags shows the limits; with any it sets them.
+
+    Every option the `risk` parser declares is a limit, so a limit added to
+    the parser is an operator act without a line here."""
+    return all(getattr(args, dest, default) is default for dest, default in command.flags)
+
+
+def _role_restore_ack_is_read(args: argparse.Namespace, command: _RoleCommand) -> bool:
+    """`restore-ack --status` with no `--reason` reads the marker; anything else
+    acknowledges it - an act that releases a fail-closed block which exists
+    because broker truth was uncertain."""
+    return bool(getattr(args, 'status', False)) and not getattr(args, 'reason', None)
+
+
+# Commands that are a read or an act depending on their ARGUMENTS: when the
+# predicate holds the command is a READ, otherwise it is its row in the table.
+_ROLE_BY_ARGUMENT = {
+    'risk': _role_risk_is_read,
+    'restore-ack': _role_restore_ack_is_read,
+}
+
+
+def _capability_of(cmd: Optional[str], args: argparse.Namespace) -> Optional[str]:
+    """The capability of ``cmd`` as parsed into ``args``, or None when the
+    allow-list has no row for it (an unknown command, an unknown sub-action)."""
+    command = _role_surface().get(cmd) if isinstance(cmd, str) else None
+    if command is None:
+        return None
+    action = getattr(args, command.dest, None) if command.dest else None
+    if action is not None:
+        action = command.actions.get(action) if isinstance(action, str) else None
+        if action is None:
+            return None                  # a sub-action the parser does not have
+    capability = _ROLE_TABLE.get((command.canonical, action))
+    if capability is None:
+        return None
+    is_read = _ROLE_BY_ARGUMENT.get(command.canonical)
+    if is_read is not None and action is None and is_read(args, command):
+        return _CAP_READ
+    return capability
 
 
 def _role_allows(cmd: Optional[str], args: argparse.Namespace) -> Optional[str]:
     """Return a refusal reason string if the active MMR_ROLE forbids ``cmd``,
-    else None (allowed). Pure — reads only ``MMR_ROLE`` and ``args``.
+    else None (allowed). Reads only ``MMR_ROLE``, ``args`` and the parser.
 
-    'operator' (default / unset) allows everything. 'proposer' may read, scan,
-    propose, reject, and REDUCE risk (cancel/close) but never open, approve,
-    resize, or control strategies. 'approver' may approve, reject, and read but
-    not open, resize, or control strategies. An unrecognized role fails closed
-    (deny) rather than silently granting operator.
+    'operator' (default / unset) allows everything, with no table lookup.
+    'proposer' may read, research locally, propose, retire a proposal and
+    REDUCE risk (cancel / close / protect); 'approver' the same with approve
+    in place of propose. Everything else - and any command or sub-action
+    without a row in ``_ROLE_TABLE`` - is refused to both. An unrecognized
+    role fails closed (deny) rather than silently granting operator.
     """
     role = (os.environ.get('MMR_ROLE') or 'operator').strip().lower()
     if role == 'operator':
         return None
 
-    if role not in _ROLE_CAPABILITIES:
+    if role not in _ROLE_GRANTS:
         return (f'MMR_ROLE={role!r} is not a recognized role '
                 f'({", ".join(sorted(_ROLE_CAPABILITIES))}); refusing {cmd!r} (fail-closed)')
 
-    def _deny(reason: str) -> str:
-        return f'MMR_ROLE={role}: {reason} — command {cmd!r} refused'
-
-    # Strategy control is denied to both non-operator roles; strategy READS
-    # (list/signals/inspect/pnl/backtest/...) stay allowed.
-    if cmd in ('strategies', 'strat'):
-        if getattr(args, 'strat_action', None) in _ROLE_STRATEGY_CONTROL_ACTIONS:
-            return _deny('strategy control (enable/disable/reload) is not permitted')
+    reason = role_verdict(role, _capability_of(cmd, args))
+    if reason is None:
         return None
+    return f'MMR_ROLE={role}: {reason} — command {cmd!r} refused'
 
-    # Options buy/sell are trades; every other options action is a read.
-    if cmd in ('options', 'opt'):
-        if getattr(args, 'opt_action', None) in ('buy', 'sell'):
-            return _deny('placing option orders is not permitted')
-        return None
 
-    # Reservation reads are fine for any role; settling one is an operator act.
-    if cmd == 'reservations':
-        if getattr(args, 'res_action', None) == 'settle':
-            return _deny('settling order reservations is an operator-only reconciliation act')
-        return None
-    if cmd in _ROLE_RECONCILIATION_ACTS:
-        if getattr(args, 'status', False) and not getattr(args, 'reason', None):
-            return None  # a read
-        return _deny('acknowledging a restore marker is an operator-only reconciliation act')
-
-    if cmd in _ROLE_OPEN_COMMANDS:
-        return _deny('opening positions (buy/sell) is not permitted; propose instead')
-    if cmd in _ROLE_RESIZE_COMMANDS:
-        return _deny('resizing the portfolio is not permitted')
-
-    if role == 'proposer' and cmd == 'approve':
-        # The whole point: approve is absent from the proposer's surface.
-        return _deny('the approve capability is absent from the proposer role')
-
-    if role == 'approver' and cmd == 'propose':
-        # The SYMMETRIC half, missing until the 2026-07-27 live role matrix:
-        # an approver who can also propose defeats the two-person severing
-        # exactly as thoroughly as a proposer who can approve — one context
-        # would originate the trade and wave it through. Found live: the
-        # probe's propose sailed through and created a real PENDING proposal.
-        return _deny('the propose capability is absent from the approver role')
-
-    return None
+def _print_role_refusal(refusal: str, json_mode: bool) -> None:
+    """The role gate's refusal as the CLI prints it - one JSON document, or
+    two lines - which, through either branch, also makes the exit status 1."""
+    if json_mode:
+        print(_json_dumps({
+            'error': True,
+            'message': refusal,
+            'role': (os.environ.get('MMR_ROLE') or 'operator'),
+        }))
+    else:
+        console.print(
+            f'[bold red]Refused by role policy[/bold red]\n[dim]{refusal}[/dim]')
 
 
 # ------------------------------------------------------------------
@@ -2341,15 +2532,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
     # any handler, so the denied capability is never exercised.
     _role_refusal = _role_allows(cmd, args)
     if _role_refusal:
-        if _json_mode:
-            print(_json_dumps({
-                'error': True,
-                'message': _role_refusal,
-                'role': (os.environ.get('MMR_ROLE') or 'operator'),
-            }))
-        else:
-            console.print(
-                f'[bold red]Refused by role policy[/bold red]\n[dim]{_role_refusal}[/dim]')
+        _print_role_refusal(_role_refusal, _json_mode)
         return True
 
     # Commands that require a live IB upstream connection

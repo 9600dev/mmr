@@ -83,7 +83,9 @@ class TestRoleMatrix:
         ('universe', {}),
         ('group', {}),
         ('history', {}),
-        ('strategies', {'strat_action': 'list'}),
+        # (was `strat_action: 'list'`, a sub-action the parser does not have: the
+        # deny-list let anything unnamed through, the allow-list refuses it)
+        ('strategies', {}),
         ('strategies', {'strat_action': 'signals'}),
         ('options', {'opt_action': 'chain'}),
         ('forex', {'fx_action': 'snapshot'}),
