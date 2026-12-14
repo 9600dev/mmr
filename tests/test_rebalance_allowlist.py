@@ -207,9 +207,11 @@ IMPORTS = {
                        'trader.rebalance.fills', 'trader.rebalance.ports',
                        'trader.sdk:MMR'},
     # splits.py (decision 44): pure - a journaled fill in today's shares. The date rule is the one the
-    # fundamentals use for a filing's share count (share_basis: standard library only, no I/O).
-    'splits.py': {'datetime', 'deal', 'math', 'trader.data.share_basis:split_factor_after',
-                  'trader.rebalance.ports'},
+    # fundamentals use for a filing's share count (share_basis: standard library only, no I/O). Decimal
+    # and Fraction: a fill a split applies to is counted exactly, each stored number read as the decimal
+    # it is written as (45 x 7-for-5 is 63, not 62.99999999999999; 1.15 is 23 / 20).
+    'splits.py': {'datetime', 'deal', 'decimal:Decimal', 'fractions:Fraction', 'math',
+                  'trader.data.share_basis:split_factor_after', 'trader.rebalance.ports'},
     'status.py': {'dataclasses:dataclass', 'dataclasses:field', 'datetime',
                   'trader.rebalance.plan', 'trader.rebalance.ports', 'trader.rebalance.targets'},
     'targets.py': {'dataclasses:dataclass', 'dataclasses:field', 'datetime', 'decimal:Decimal',

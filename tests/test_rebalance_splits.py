@@ -95,6 +95,29 @@ def test_ib_at_twice_the_journal_with_no_split_recorded_is_outside_shares_as_bef
     assert [(o.action, o.quantity, o.symbol) for o in plan.orders] == [('BUY', 25, 'AAPL')]
 
 
+def test_a_whole_number_of_todays_shares_is_counted_as_that_number_whatever_the_ratio():
+    """45 x 7-for-5 is 63 shares. In binary floating point 7 / 5 is 1.4 minus a hair, 45 x 1.4 was
+    62.99999999999999 and floored to 62: holdings 62 of the 63 IB shows, and the plan bought the 63rd
+    again - BUG-19 for one share - beside its own warning that 45 journaled shares "count as 63"."""
+    gateway = FakeGateway(rows=[journaled('x1', 'AAPL', 45.0)], splits={'AAPL': [split('AAPL', SPLIT_DAY, 7, 5)]},
+                          positions={'AAPL': 63.0}, prices={'AAPL': 100.0, 'MSFT': 400.0})
+    plan = make_plan(_targets(weights={'AAPL': 0.63}, capital_usd=10_000.0), gateway, today=TODAY)
+    assert plan.holdings == {'AAPL': 63} and plan.orders == ()
+    assert list(plan.warnings) == ['AAPL: 45 journaled shares count as 63 after the 7-for-5 split of 2026-09-15']
+    gone = make_plan(_targets(weights={'MSFT': 0.3}, capital_usd=10_000.0), gateway, today=TODAY)
+    assert [(o.action, o.quantity, o.symbol) for o in gone.sells] == [('SELL', 63, 'AAPL')]      # it was 62
+
+
+def test_after_a_one_for_forty_nine_reverse_split_the_sleeve_sells_both_shares_it_holds():
+    """98 / 49 is 2 shares. Counted as 98 x (1 / 49) = 1.9999999999999998 it floored to 1: SELL 1 where
+    the code before any split was read planned SELL 2 (min(98, 2)), and the last share was never sold."""
+    gateway = FakeGateway(rows=[journaled('x1', 'AAPL', 98.0)], splits={'AAPL': [split('AAPL', SPLIT_DAY, 1, 49)]},
+                          positions={'AAPL': 2.0}, prices={'AAPL': 9_800.0, 'MSFT': 400.0})
+    plan = make_plan(_targets(weights={'MSFT': 0.3}), gateway, today=TODAY)
+    assert plan.holdings == {'AAPL': 2}
+    assert [(o.action, o.quantity, o.symbol) for o in plan.sells] == [('SELL', 2, 'AAPL')]
+
+
 def test_the_state_carries_the_rows_own_sums_beside_the_sums_in_todays_shares():
     gateway, _ = _bought_25_then(split('AAPL', SPLIT_DAY, 2, 1), ib=50.0, price=100.0)
     state = sleeve_state('s2p', gateway, TODAY)
@@ -166,11 +189,54 @@ def test_a_ratio_of_exactly_one_is_no_split_and_a_lower_case_record_is_this_tick
     assert _counted(rows, {'aapl': [split('aapl', SPLIT_DAY.isoformat(), 2, 1)]}) == {'AAPL': 50.0}
 
 
+@pytest.mark.parametrize('quantity, to, frm, counted', [
+    (45, 7, 5, 63), (5, 7, 5, 7), (25, 14, 5, 70), (100, 23, 20, 115), (100, 1.15, 1, 115), (20, 1.15, 1.0, 23),
+    (98, 1, 49, 2), (49, 1, 49, 1), (196, 1, 98, 2), (309, 1, 103, 3), (-45, 7, 5, -63), (-98, 1, 49, -2),
+    (45.0, '7', '5', 63), (30, 0.1, 1, 3), (7, 3, 0.7, 30),
+    (220, 1.15, 1, 253),          # read as the double nearest 1.15, however exactly: 252.99999999999997
+])
+def test_a_fill_whose_exact_count_is_whole_is_counted_as_exactly_that_many_shares(quantity, to, frm, counted):
+    """The ratio is read as the rational the record states (1.15 is 23 / 20) and the count converted
+    once: ``quantity * (split_to / split_from)`` in doubles put each of these one ulp off - 45 x 1.4 =
+    62.99999999999999, 98 x (1 / 49) = 1.9999999999999998, 100 x 1.15 = 114.99999999999999."""
+    result = _counted(_rows(('AAPL', quantity, BOUGHT)), {'AAPL': [split('AAPL', SPLIT_DAY, to, frm)]})['AAPL']
+    assert result == counted and math.floor(result) == counted and math.ceil(result) == counted
+
+
+def test_whole_counts_stay_whole_across_several_fills_and_several_splits():
+    """7-for-5 then 1-for-49 after one fill, 7-for-5 alone after the next, none after the last."""
+    splits = {'AAPL': [split('AAPL', SPLIT_DAY, 7, 5), split('AAPL', SPLIT_DAY + dt.timedelta(days=6), 1, 49)]}
+    rows = _rows(('AAPL', 35, BOUGHT), ('AAPL', 49, SPLIT_DAY + dt.timedelta(days=2)),
+                 ('AAPL', 4, SPLIT_DAY + dt.timedelta(days=8)))
+    assert _counted(rows, splits) == {'AAPL': 6.0}                    # 35 x 7/5 / 49 = 1, 49 / 49 = 1, and 4
+    assert _counted(rows, splits, through=SPLIT_DAY + dt.timedelta(days=5)) == {'AAPL': 102.0}     # 49 + 49 + 4
+    # The SUM is converted once, not each fill: a third of a share three times over is no whole share
+    # in doubles (1/3 + 4/3 + 1/3 = 1.9999999999999998), and neither is 7/5 + 14/5 + 14/5.
+    thirds = _rows(('AAPL', 1, BOUGHT), ('AAPL', 4, BOUGHT), ('AAPL', 1, BOUGHT))
+    assert _counted(thirds, {'AAPL': [split('AAPL', SPLIT_DAY, 1, 3)]}) == {'AAPL': 2.0}
+    fifths = _rows(('AAPL', 1, BOUGHT), ('AAPL', 2, BOUGHT), ('AAPL', 2, BOUGHT))
+    assert _counted(fifths, {'AAPL': [split('AAPL', SPLIT_DAY, 7, 5)]}) == {'AAPL': 7.0}
+
+
+def test_a_split_and_its_inverse_leave_the_plain_sum_bit_for_bit_and_a_huge_journal_is_not_a_crash():
+    there_and_back = {'AAPL': [split('AAPL', SPLIT_DAY, 7, 5), split('AAPL', SPLIT_DAY + dt.timedelta(days=1), 5, 7)]}
+    rows = _rows(('AAPL', 0.1, BOUGHT), ('AAPL', 0.2, BOUGHT))
+    quantities, warnings = split_adjusted_holdings(rows, there_and_back, TODAY)
+    assert quantities == {'AAPL': 0.1 + 0.2} and warnings == []                  # 0.30000000000000004, as summed
+    huge = _rows(('AAPL', 1.7e308, BOUGHT))
+    assert _counted(huge, {'AAPL': [split('AAPL', SPLIT_DAY, 1000, 1)]}) == {'AAPL': math.inf}
+    assert _counted(_rows(('AAPL', -1.7e308, BOUGHT)), {'AAPL': [split('AAPL', SPLIT_DAY, 10, 1)]}) == {
+        'AAPL': -math.inf}
+
+
 _DAYS = [BOUGHT + dt.timedelta(days=n) for n in range(0, 40, 3)]
 _fills = st.lists(st.tuples(st.sampled_from(['AAA', 'BBB', 'CCC']), st.integers(-400, 400), st.sampled_from(_DAYS)),
                   max_size=12)
+# Ratios whose double is BELOW the ratio are among them (7-for-5, 14-for-5, 23-for-20, 1-for-49,
+# 1-for-98, 1-for-103): a whole number of shares times one of those lands one ulp under itself.
 _split_rows = st.lists(st.tuples(st.sampled_from(['AAA', 'BBB', 'ZZZ']), st.sampled_from(_DAYS),
-                                 st.sampled_from([1, 2, 3, 4, 7, 10]), st.sampled_from([1, 2, 5, 10])), max_size=5)
+                                 st.sampled_from([1, 2, 3, 4, 7, 10, 14, 23]),
+                                 st.sampled_from([1, 2, 5, 10, 20, 49, 98, 103])), max_size=5)
 
 
 @settings(max_examples=300, deadline=None)
@@ -194,11 +260,37 @@ def test_the_counted_quantity_is_the_exact_rational_sum_and_untouched_tickers_su
                     factor *= Fraction(to, frm)
                     touched = True
             exact += quantity * factor
-        assert math.isclose(quantities[ticker], float(exact), rel_tol=1e-12, abs_tol=1e-9), (ticker, exact)
+        # Correctly rounded, not merely close: a count that is a whole number of shares IS that number
+        # (one ulp under it is one share fewer once floored), and no count is ever under its exact sum's
+        # whole shares.
+        assert quantities[ticker] == float(exact), (ticker, exact, quantities[ticker])
+        if exact.denominator == 1:
+            assert quantities[ticker] == exact and math.floor(quantities[ticker]) == exact
+        assert math.floor(quantities[ticker]) >= math.floor(exact)
         plain = sum(float(quantity) for name, quantity, _ in fills if name == ticker)
         if not touched:
             assert quantities[ticker] == plain                         # as it summed before, bit for bit
         assert (quantities[ticker] != plain) == any(w.startswith(f'{ticker}: ') for w in warnings)
+
+
+@settings(max_examples=400, deadline=None)
+@given(to=st.integers(1, 250), frm=st.integers(1, 250), lots=st.integers(-400, 400), ib_extra=st.integers(0, 3))
+def test_any_whole_lot_of_any_ratio_is_counted_whole_and_a_reverse_split_sells_what_ib_shows(to, frm, lots, ib_extra):
+    """``lots x frm`` shares after a ``to``-for-``frm`` split are ``lots x to`` shares, exactly - for every
+    ratio, not the ones a double happens to hold. And through the planner, for a name that left the
+    targets: with IB at the new basis the sleeve sells every one of its shares - after a reverse split
+    that is the ``min(journal, IB)`` it sold before splits were read, never one share fewer."""
+    rows = _rows(('AAPL', lots * frm, BOUGHT))
+    counted = _counted(rows, {'AAPL': [split('AAPL', SPLIT_DAY, to, frm)]})['AAPL']
+    assert counted == lots * to and math.floor(counted) == lots * to
+    if lots < 1:
+        return
+    gateway = FakeGateway(rows=rows, splits={'AAPL': [split('AAPL', SPLIT_DAY, to, frm)]},
+                          positions={'AAPL': float(lots * to + ib_extra)}, prices={'AAPL': 10.0, 'MSFT': 400.0})
+    plan = make_plan(_targets(weights={'MSFT': 0.3}), gateway, today=TODAY)
+    assert [(o.action, o.quantity, o.symbol) for o in plan.sells] == [('SELL', lots * to, 'AAPL')]
+    if to < frm and ib_extra == 0:
+        assert plan.sells[0].quantity == min(lots * frm, lots * to + ib_extra)          # as before the unit
 
 
 # ---------------------------------------------------------------------------

@@ -13,6 +13,15 @@ rule the fundamentals use for a filing's share count
 fill's trade date is not applied to that fill: sleeve orders are
 regular-session orders and fill after the split took effect.
 
+The count is EXACT. ``quantity * (split_to / split_from)`` in binary floating
+point is not: 7 / 5 is 1.4 minus a hair, 45 x 1.4 is 62.99999999999999, and
+the planner floors a holding to whole shares - 62 of the 63 the account
+shows, and the 63rd bought again. Each fill a split applies to is therefore
+counted as a rational number - the quantity and the two halves of each ratio
+read as the decimals they are stored as (1.15 is 23 / 20) - and the ticker's
+sum is converted to a float once, correctly rounded: a count that is a whole
+number of shares is that number, and none is ever below its own whole shares.
+
 The journal itself is never rewritten, and this module reads nothing: both
 functions are pure, take the journal's rows and the recorded split rows as
 they are stored, and never raise - a refusal that raised could not be one.
@@ -26,6 +35,8 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 import deal
@@ -80,6 +91,19 @@ def _ratio(record: Mapping[str, Any]) -> Optional[float]:
     return ratio if math.isfinite(ratio) and ratio > 0 else None
 
 
+def _exact(number: float) -> Fraction:
+    """A stored number as the decimal it is written as: 1.15 is 23 / 20, not the double nearest to it."""
+    return Fraction(Decimal(repr(float(number))))
+
+
+def _exact_ratio(record: Mapping[str, Any]) -> Optional[Fraction]:
+    """``split_to / split_from`` as a rational, for a row :func:`_ratio` has a ratio for - else None."""
+    split_to, split_from = _number(record.get('split_to')), _number(record.get('split_from'))
+    if _ratio(record) is None or split_to is None or split_from is None:
+        return None
+    return _exact(split_to) / _exact(split_from)
+
+
 def _label(record: Mapping[str, Any]) -> str:
     """"2-for-1", "1-for-10": the split as it is recorded."""
     return f'{_number(record.get("split_to")):g}-for-{_number(record.get("split_from")):g}'
@@ -93,26 +117,51 @@ def _recorded(splits: SplitRows) -> dict[str, list[Any]]:
     return by_ticker
 
 
-def _applicable(records: Sequence[Any]) -> list[tuple[dt.date, float, str]]:
-    """(execution date, ratio, label) of every row that IS a split, in date order.
+Event = tuple[dt.date, float, str, Fraction]      # execution date, ratio, label, the ratio as a rational
+
+
+def _applicable(records: Sequence[Any]) -> list[Event]:
+    """(execution date, ratio, label, exact ratio) of every row that IS a split, in date order.
 
     Only called on rows :func:`unusable_split` has passed; a row it would have
     refused is left out here, never guessed at.
     """
-    events: list[tuple[dt.date, float, str]] = []
+    events: list[Event] = []
     for record in records:
         if not isinstance(record, Mapping):
             continue
-        ratio, day = _ratio(record), _day(record.get('execution_date'))
-        if ratio is None or ratio == 1.0 or day is None:
+        ratio, day, exact = _ratio(record), _day(record.get('execution_date')), _exact_ratio(record)
+        if ratio is None or ratio == 1.0 or day is None or exact is None:
             continue
-        events.append((day, ratio, _label(record)))
+        events.append((day, ratio, _label(record), exact))
     events.sort(key=lambda event: event[0])
     return events
 
 
-def _factor(events: Sequence[tuple[dt.date, float, str]], trade_date: dt.date, through: dt.date) -> float:
-    return split_factor_after([(day, ratio) for day, ratio, _ in events], trade_date, through)
+def _factor(events: Sequence[Event], trade_date: dt.date, through: dt.date) -> float:
+    return split_factor_after([(day, ratio) for day, ratio, _, _ in events], trade_date, through)
+
+
+def _exact_factor(events: Sequence[Event], trade_date: dt.date, through: dt.date) -> Fraction:
+    """K as a rational: the product of the ratios of the splits ``split_factor_after`` applies.
+
+    Which splits those are is asked of that function, one split at a time (a
+    stand-in ratio of 2: applied, the answer is 2), so the date rule - strictly
+    after the trade date, on or before ``through`` - stays in one place.
+    """
+    factor = Fraction(1)
+    for day, _, _, exact in events:
+        if split_factor_after([(day, 2.0)], trade_date, through) == 2.0:
+            factor *= exact
+    return factor
+
+
+def _as_float(exact: Fraction) -> float:
+    """The nearest float (``float(Fraction)`` rounds correctly); past the largest, the infinity of its sign."""
+    try:
+        return float(exact)
+    except OverflowError:
+        return float('inf') if exact > 0 else float('-inf')
 
 
 def _grouped(rows: Sequence[Fill]) -> dict[str, list[Fill]]:
@@ -182,7 +231,7 @@ def _untouched(rows: Sequence[Fill], splits: SplitRows, through: dt.date) -> set
     """The tickers none of whose rows a recorded split applies to."""
     recorded = _recorded(splits)
     return {ticker for ticker, fills in _grouped(rows).items()
-            if all(_factor(_applicable(recorded.get(_key(ticker), [])), row.trade_date, through) == 1.0
+            if all(_exact_factor(_applicable(recorded.get(_key(ticker), [])), row.trade_date, through) == 1
                    for row in fills)}
 
 
@@ -217,29 +266,34 @@ def split_adjusted_holdings(rows: Sequence[Fill], splits: SplitRows,
                             through: dt.date) -> tuple[dict[str, float], list[str]]:
     """(per-ticker quantity in today's shares, one warning per ticker a split changed).
 
-    ``quantity x K`` summed over the ticker's rows in the order given, K the
-    product of the ratios of the ticker's recorded splits executed strictly
-    after the row's trade date and on or before ``through``. A row no split
-    applies to is added as it is (``x 1`` is not computed), so a ticker with
-    no split in the window is the plain sum, bit for bit.
+    ``quantity x K`` summed over the ticker's rows, K the product of the
+    ratios of the ticker's recorded splits executed strictly after the row's
+    trade date and on or before ``through``. A ticker no split applies to (K
+    is 1 for every row) is the plain sum of its rows in the order given, bit
+    for bit. Any other ticker is summed in exact rational arithmetic and
+    converted once: 45 shares after a 7-for-5 split are 63.0, not the
+    62.99999999999999 that ``45 * (7 / 5)`` is and that floors to 62.
     """
     recorded = _recorded(splits)
     quantities: dict[str, float] = {}
     warnings: list[str] = []
     for ticker, fills in _grouped(rows).items():
         events = _applicable(recorded.get(_key(ticker), []))
-        plain = counted = 0.0
-        applied: list[tuple[dt.date, float, str]] = []
+        plain = 0.0
+        exact, changed = Fraction(0), False
+        applied: list[Event] = []
         for row in fills:
-            factor = _factor(events, row.trade_date, through)
+            factor = _exact_factor(events, row.trade_date, through)
             plain += row.quantity
-            counted += row.quantity if factor == 1.0 else row.quantity * factor
+            exact += _exact(row.quantity) * factor
+            changed = changed or factor != 1
         for event in events:
             if event[0] <= through and any(row.trade_date < event[0] for row in fills):
                 applied.append(event)
+        counted = _as_float(exact) if changed else plain
         quantities[ticker] = counted
         if counted != plain:
-            named = ' and '.join(f'the {label} split of {day}' for day, _, label in applied)
+            named = ' and '.join(f'the {label} split of {day}' for day, _, label, _ in applied)
             warnings.append(f'{ticker}: {plain:g} journaled shares count as {counted:g} after {named}')
     return quantities, warnings
 
