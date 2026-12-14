@@ -215,6 +215,23 @@ class TraderServiceApi(RPCHandler):
                         _a, quantity, getattr(contract, 'symbol', '?'),
                         plan.reduce_qty, plan.open_qty)
                 else:
+                    # Said here, once, at WARNING: this refusal used to leave
+                    # no line in the trader's log at all - the caller's reply
+                    # was its only trace (BUG-349; the Trader's own refusal of
+                    # the same kind says its line since fix unit C15). A log
+                    # line and nothing else: the reply is the one it was, and
+                    # no audit event is written (which refusals leave one, and
+                    # where it may be written, is the owner's - decision 104).
+                    # The position is stated as this handler knows it: by what
+                    # its one look (the split above) made of the order. It is
+                    # not read a second time for the line.
+                    logging.warning(
+                        'direct order refused before the trader was asked: %s %s %s (conId %s) may not '
+                        'open (require_proposal_approval is true) and no share of it reduces the '
+                        'position as read for this request (%s)',
+                        _a, quantity, getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'),
+                        'the position could not be read, or the order not split against it' if plan is None
+                        else f'against it {plan.reduce_qty} would reduce and {plan.open_qty} would open')
                     # The front-door refusal: the trader has not been asked,
                     # so nothing was sent - and the reply states it (BUG-182).
                     return SuccessFail.never_sent(
