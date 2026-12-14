@@ -643,16 +643,12 @@ def test_a_stream_asked_for_as_delayed_is_requested_with_delayed_data_allowed(tm
         world.close()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'NEW-WP-22-1: the 10197 recovery pass asks again for every recorded stream with a bare reqMktData under '
-    'whatever market-data type the connection was left in, so a stream that was asked for as DELAYED (type 3) '
-    'is asked for again live-only (type 1, where every delayed request leaves the connection) - which a '
-    'reconnect, remembering how each stream was asked for, never does.'))
 def test_a_dark_pass_asks_for_a_delayed_stream_again_with_delayed_data_allowed(tmp_path, monkeypatch):
     """A reconnect asks for each instrument the way it was asked for (the
     publication machine's DELAYED FOR LIVE). The recovery pass is the other
-    place the trader asks again, and it has only the contract to go by. (What
-    IBKR serves for a live-only request where the account has no live
+    place the trader asks again; until fix unit D62 it had only the contract
+    to go by and asked for every stream live-only (NEW-WP-22-1 = BUG-149).
+    (What IBKR serves for a live-only request where the account has no live
     subscription is not measured here; a client asks for delayed data when it
     has none.)"""
     world = LinkWorld(tmp_path, monkeypatch)

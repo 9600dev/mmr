@@ -353,6 +353,15 @@ class IBAIORx():
         # reconnect: an entry is a stream requested on this connection or an
         # earlier one.
         self._streaming_contracts: Dict[int, Contract] = {}
+        # The keys of the streams above that were MADE as delayed (a request
+        # that went out inside the delayed bracket: type 3, the request, type
+        # 1). Written and discarded where the record above is. A recovery pass
+        # re-creates the stream that was working, so it asks for a delayed
+        # one inside the bracket again; without this it had only the contract
+        # to go by and asked for it live-only (BUG-149). A request that was
+        # answered from an existing stream and sent nothing made no stream
+        # and changes nothing here.
+        self._streaming_delayed: Set[int] = set()
         # Called with (code, message) for every "farm connection is OK"
         # message, which error_subject deliberately does not carry.
         self.farm_ok_listeners: List[Callable[[int, str], None]] = []
@@ -491,16 +500,55 @@ class IBAIORx():
             contracts = list(self.contracts_cache.keys())
         for c in contracts:
             self._cancel_stream_quietly(c)
+            # A stream that was made as DELAYED is asked for again the way it
+            # was made: inside the delayed bracket (market-data type 3, the
+            # request, back to 1), stated after the cancel and immediately
+            # before the request. Asked for with a bare request it went out
+            # live-only - type 1 is where every delayed request leaves the
+            # connection - which on a venue with no live subscription is no
+            # data, and which a reconnect, remembering how each stream was
+            # asked for, never does (BUG-149). Every other stream - one made
+            # live, one this pass has no record of - is requested as before.
+            delayed = self._made_as_delayed(c)
             try:
-                self._contracts_source.call_event_subscriber_sync(
-                    lambda c=c: self.ib.reqMktData(
-                        contract=c, genericTickList='',
-                        snapshot=False, regulatorySnapshot=False),
-                    asend_result=False)
+                if delayed:
+                    self.ib.reqMarketDataType(3)
+                try:
+                    self._contracts_source.call_event_subscriber_sync(
+                        lambda c=c: self.ib.reqMktData(
+                            contract=c, genericTickList='',
+                            snapshot=False, regulatorySnapshot=False),
+                        asend_result=False)
+                finally:
+                    if delayed:
+                        self.ib.reqMarketDataType(1)        # the bracket's close: back to live
             except Exception as ex:
                 logging.warning('10197 resubscribe failed for %s: %s',
                                 getattr(c, 'symbol', c), ex)
         return len(contracts)
+
+    def _made_as_delayed(self, contract: Contract) -> bool:
+        """Whether the recorded stream of ``contract`` was made as delayed.
+        False for anything there is no record of, and for a contract that has
+        no key (unqualified): never raises."""
+        try:
+            return hash(contract) in self._streaming_delayed
+        except Exception:
+            return False
+
+    def _note_stream(self, stream_key: int, contract: Contract, delayed: bool, made: bool) -> None:
+        """Record a STREAM request that has returned, for the 10197 recovery
+        pass: the contract always (as before), and - when the request really
+        went out (``made``) - whether the stream was made as delayed. ib_async
+        answers a request for an instrument that already has a stream with
+        that stream and sends nothing: the stream at IB is still the one that
+        was made first, the way it was made."""
+        self._streaming_contracts[stream_key] = contract
+        if made:
+            if delayed:
+                self._streaming_delayed.add(stream_key)
+            else:
+                self._streaming_delayed.discard(stream_key)
 
     def _cancel_stream_quietly(self, contract: Contract) -> None:
         """Cancel the contract's current streaming request, if it has one.
@@ -873,14 +921,13 @@ class IBAIORx():
             ),
             asend_result=False
         )
+        reqId = self._sent_req_id(reqId)
         if stream_key is not None:
-            self._streaming_contracts[stream_key] = contract
+            self._note_stream(stream_key, contract, delayed, made=reqId >= 0)
 
         if delayed:
             self.ib.reqMarketDataType(1)
             logging.debug('reqMarketDataType(1)')
-
-        reqId = self._sent_req_id(reqId)
 
         def filter_reqid(error: IBAIORxError):
             return error.reqId == reqId
@@ -937,14 +984,13 @@ class IBAIORx():
             ),
             asend_result=False
         )
+        reqId = self._sent_req_id(reqId)
         if stream_key is not None:
-            self._streaming_contracts[stream_key] = contract
+            self._note_stream(stream_key, contract, delayed, made=reqId >= 0)
 
         if delayed:
             self.ib.reqMarketDataType(1)
             logging.debug('reqMarketDataType(1)')
-
-        reqId = self._sent_req_id(reqId)
 
         def filter_contract(ticker):
             return self._filter_contract(contract, ticker)
@@ -1337,6 +1383,7 @@ class IBAIORx():
             if not had_stream:
                 try:
                     self._streaming_contracts.pop(hash(contract), None)
+                    self._streaming_delayed.discard(hash(contract))
                 except Exception:
                     pass            # an unqualified contract is not hashable
                 self._cancel_stream_quietly(contract)
