@@ -199,7 +199,7 @@ FN-AA (found 2026-12-11 by the second review of this table, with the table's
 own helper; the id is provisional). The chokepoint's check of an opening
 token's gate record is a DENYLIST of two words: a record that holds a check in
 the state ``fail`` or ``unevaluable`` is refused, and new exposure is placed on
-every other (``trading/executioner.py:539-541``). The specification's rule is
+every other (``trading/gate_evidence.py:84-92``). The specification's rule is
 an ALLOWLIST: every check passed or was skipped (``chokepoint_places``). They
 agree on the four states a check is documented to be in, which are the table's
 column, and disagree on every other: a state nobody declared
@@ -971,23 +971,23 @@ def test_every_field_of_a_frame_and_of_an_order_at_the_broker_is_compared_with_w
 FN_W = ('FN-W: a US stock whose contract names one US venue as its route and ANOTHER as its listing (ARCA / NYSE) '
         'is sent to the first directly by the chokepoint. The specification holds every US stock order to SMART '
         '(I4 route). The code leaves that shape alone on purpose: ib_compat.is_inventory_listing_route ("a '
-        'contract whose two fields name DIFFERENT venues is left alone", common/ib_compat.py:311-340) is the one '
-        'predicate behind the chokepoint (trading/executioner.py:449), the RPC boundary '
-        '(messaging/trader_service_api.py:57-59) and Trader.routable_contract (trading/trading_runtime.py:4845-4851). '
+        'contract whose two fields name DIFFERENT venues is left alone", common/ib_compat.py:556-585) is the one '
+        'predicate behind the chokepoint (trading/executioner.py:861), the RPC boundary '
+        '(messaging/trader_service_api.py:46-48) and Trader.routable_contract (trading/trading_runtime.py:7158-7164). '
         'Found by the chokepoint table, writing down what it leaves out.')
 FN_Y = ('FN-Y: the chokepoint sends on what the specification\'s rule for a frame (I4) refuses and no path should '
         'build: a contract that names no conId, a number assigned to an order as a binary float, an order type '
         'nobody knows, a trailing stop that states no trail. Its structural check is deliberately narrower '
         '(trading/order_structure.py: the side, the quantity, the price of a limit or a stop; "TRAIL orders are '
         'checked for action and quantity only"), and nothing in it looks at the conId or at how a number is held '
-        '(trading/executioner.py:397-476). Found by the chokepoint table, writing down what it leaves out.')
+        '(trading/executioner.py:809-888). Found by the chokepoint table, writing down what it leaves out.')
 FN_AA = ('FN-AA (provisional id): the chokepoint\'s check of an opening token\'s gate record is a DENYLIST of two '
          'words. A record holding a check in the state "fail" or "unevaluable" is refused, and new exposure is '
-         'placed on every other, whatever its checks say (trading/executioner.py:539-541). The specification\'s '
+         'placed on every other, whatever its checks say (trading/gate_evidence.py:84-92). The specification\'s '
          'rule is an ALLOWLIST: every check passed or was skipped (execution_spec.chokepoint_places). They agree '
          'on the four states a check is documented to be in and disagree on every other: a state nobody declared, '
          'no state at all, "FAIL". No path writes one today (trading/risk_gate.py and '
-         'trading/trading_runtime.py:1527-1549 write the four words), so a check added in a fifth state would be '
+         'trading/trading_runtime.py:1983-2013 write the four words), so a check added in a fifth state would be '
          'taken for one that passed. Which side gives way is a decision. Found by the second review of the '
          'chokepoint table, with the table\'s own helper.')
 # name -> (the finding, the column it would be a value of, the ONE clause of the rule for a frame it breaks, the
