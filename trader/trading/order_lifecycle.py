@@ -96,6 +96,14 @@ class OrderLifecycleTracker:
         self._delivery_error = ''
         self._identity_error = ''
         self._replay_required = False
+        # Which rows the broker has reported since the current connection's
+        # replay began: identity -> the replay generation it was last observed
+        # in. Memory only, never journaled - a row hydrated at start has no
+        # entry, and one last observed before the current replay began has an
+        # older generation. Either is "restored only": journal evidence, not
+        # an observation of this connection (marked_snapshot(): observedSinceReplay).
+        self._replay_generation = 0
+        self._observed_generation: dict[str, int] = {}
         self._closed = threading.Event()
         self._wake = threading.Event()
         self._delivery_wake = threading.Event()
@@ -130,6 +138,7 @@ class OrderLifecycleTracker:
                 # derived snapshots/aliases know nothing of previous fills;
                 # restore durable truth before replaying their raw observations.
                 self._snapshots.clear()
+                self._observed_generation.clear()   # hydrated rows carry no stamp
                 self._trade_receipts.clear()
                 self._acceptance_rows.clear()
                 self._unproven_trades.clear()
@@ -272,6 +281,7 @@ class OrderLifecycleTracker:
         row = self._merge_observation(raw, self._snapshots.get(identity))
         row['identity'] = identity
         self._snapshots[identity] = row
+        self._observed_generation[identity] = self._replay_generation
         self._remember_identity(row)
         return row
 
@@ -352,17 +362,29 @@ class OrderLifecycleTracker:
             self._submission_wake.wait(min(remaining, 0.05))
             self._submission_wake.clear()
 
-    def snapshot(self, order_ids: Optional[list[int]] = None) -> list[dict]:
+    def snapshot(self, order_ids: Optional[list[int]] = None, *, _marked: bool = False) -> list[dict]:
         with self._lock:
             rows = []
             for identity, row in self._snapshots.items():
                 if order_ids is not None and row['orderId'] not in order_ids:
                     continue
                 snapshot = dict(row)
+                if _marked:
+                    snapshot['observedSinceReplay'] = (
+                        self._observed_generation.get(identity) == self._replay_generation)
                 if identity in self._identity_conflicts:
                     snapshot['identityAmbiguous'] = True
                 rows.append(snapshot)
             return rows
+
+    def marked_snapshot(self, order_ids: Optional[list[int]] = None) -> list[dict]:
+        """``snapshot()``, each row also saying whether the broker has reported
+        its order since the current connection's replay began
+        (``observedSinceReplay``). False for a row known from the journal
+        only: hydrated at start, or last reported before that replay. One
+        lock hold, so a row and its mark are of the same instant. The journaled
+        row and ``snapshot()`` itself are as they were."""
+        return self.snapshot(order_ids, _marked=True)
 
     def execution_receipts(self, order_ids: Optional[list[int]] = None) -> list[dict]:
         if self._journal is None:
@@ -388,7 +410,12 @@ class OrderLifecycleTracker:
         """Suspend new-exposure authority until broker history is observed.
 
         This, and nothing else, forgets an observation the tracker refused:
-        the replay that starts here hands it every order again."""
+        the replay that starts here hands it every order again. It also
+        starts a new replay generation: every row is "restored only" until
+        the broker reports its order again (the replay's own answer, a
+        callback, an open-order read)."""
+        with self._lock:
+            self._replay_generation += 1
         self._replay_required = True
         self._ingest_error = ''
         self._unread = ''

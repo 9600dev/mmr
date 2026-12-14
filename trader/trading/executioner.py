@@ -247,7 +247,8 @@ def _client_reports_not_connected(ib: object) -> bool:
 _RESERVATION_TOOLING_HINT = (
     'inspect them with `mmr reservations`; once the broker confirms a send never '
     'reached IB, release it with `mmr reservations settle <intent_id> <client_id> '
-    '<order_id> --reason "..." --attest` (refused while a live broker observation matches)')
+    '<order_id> --reason "..." --attest` (refused while the broker has reported the identity '
+    'on the current connection)')
 
 
 def _working_reduction_quantity(trade: Trade) -> float:
@@ -542,7 +543,10 @@ class TradeExecutioner():
         identities = ''
         if isinstance(detail, list) and detail:
             identities = ' ' + ', '.join(
-                f'{item["intent_id"]}/{item["client_id"]}/{item["order_id"]} ({item["quantity"]:g})'
+                f'{item["intent_id"]}/{item["client_id"]}/{item["order_id"]} ({item["quantity"]:g}'
+                # A claim held by a journal row the broker has not reported on
+                # this connection: the operator's release applies to it.
+                f'{", known from the journal only" if item.get("journal_only") is True else ""})'
                 for item in detail if isinstance(item, dict)) + ';'
         return f' (unconfirmed sends:{identities} {_RESERVATION_TOOLING_HINT})'
 

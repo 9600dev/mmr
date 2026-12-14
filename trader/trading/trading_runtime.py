@@ -33,6 +33,7 @@ from trader.trading.gate_valuation import (
     opening_position, opening_valuation, tier_live_price, tier_valuation,
 )
 from trader.trading import gateway_marker, gateway_recovery, ib_farms
+from trader.trading import reservation_release
 from trader.trading.ib_farms import FarmStatus
 from trader.trading.order_reference import order_owner, split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
@@ -3190,16 +3191,39 @@ class Trader():
                                    settlement_pending=key in pending)
         return list(merged.values()), journal, emergency
 
+    def _tracker_rows(self) -> list[dict]:
+        """The lifecycle tracker's rows, each saying whether the broker has
+        reported its order since the current connection's replay began
+        (``observedSinceReplay``). A tracker that cannot say - a stand-in in a
+        test - gives its rows without the mark, and a row without the mark is
+        read as a live observation."""
+        from trader.trading.order_lifecycle import OrderLifecycleTracker
+        tracker = getattr(self, 'order_tracker', None)
+        if tracker is None:
+            return []
+        if isinstance(tracker, OrderLifecycleTracker):
+            return tracker.marked_snapshot()
+        return tracker.snapshot()
+
+    def _broker_view_complete(self) -> bool:
+        """Has THIS connection replayed IB's history, with the tracker owing no
+        further replay and the socket up? The one statement of it: the
+        reservation view, the operator's settlement and execution_snapshot's
+        ``broker_view_complete`` all read this (the snapshot's ``complete``
+        does not read ``replay_required``)."""
+        tracker = getattr(self, 'order_tracker', None)
+        return bool(self._history_replayed() and tracker is not None
+                    and not tracker.health['replay_required'] and self.client.ib.isConnected())
+
     def _reservation_view(self, account: str, rows: list[dict]) -> dict:
         """Everything a classification needs besides the claim itself: the
         tracker's observations indexed by reference and by identity, the
         per-reference topology of the claims, whether the broker view is
         complete, and which identities this IB session has handed to
         ``placeOrder`` (None when that cannot be read)."""
-        tracker = getattr(self, 'order_tracker', None)
         by_reference: dict[str, list[dict]] = {}
         by_identity: dict[tuple, list[dict]] = {}
-        for observation in tracker.snapshot() if tracker is not None else []:
+        for observation in self._tracker_rows():
             if observation.get('account') != account:
                 continue
             by_identity.setdefault((observation.get('clientId', 0), observation.get('orderId')), []).append(observation)
@@ -3214,9 +3238,7 @@ class Trader():
         # was. Before that replay completes the absence proves nothing. Another
         # client id's working orders are reported with orderId 0 and can never
         # be matched by identity, so those claims keep deferring.
-        broker_view_complete = bool(
-            self._history_replayed() and tracker is not None
-            and not tracker.health['replay_required'] and self.client.ib.isConnected())
+        broker_view_complete = self._broker_view_complete()
         topology: dict[str, set[tuple]] = {}
         topology_counts: dict[str, list[int]] = {}
         for reservation in rows:
@@ -3393,8 +3415,14 @@ class Trader():
             physical_key = verdict['physical_key']
             missing[physical_key] = max(missing.get(physical_key, 0.0), reserve)
             if reserve > 0:
-                detail.append(dict(intent_id=reservation['intent_id'], client_id=reservation['client_id'],
-                                   order_id=reservation['order_id'], quantity=reserve))
+                item = dict(intent_id=reservation['intent_id'], client_id=reservation['client_id'],
+                            order_id=reservation['order_id'], quantity=reserve)
+                if self._journal_only(verdict['observation']):
+                    # Nothing automatic (decision 1): it reserves as it always
+                    # did. It is only SAID that the broker has not reported it.
+                    item['journal_only'] = True
+                    self._warn_journal_only_claim(key, reservation, reserve)
+                detail.append(item)
         self._unobserved_reservation_detail = detail
         for key, reservation in phantoms:
             # Absence-as-evidence is retired DURABLY with its reason, or not at
@@ -3440,6 +3468,25 @@ class Trader():
             raise RuntimeError('UNKNOWN: competing reduction capacity overflow')
         return total
 
+    def _warn_journal_only_claim(self, key: tuple, reservation: dict, reserve: float) -> None:
+        """One WARNING per claim per connection for a reservation held by a
+        journal row the broker has not reported on this connection."""
+        ib = self.client.ib
+        warned_ib, warned = self.__dict__.get('_journal_only_claims_warned', (None, set()))
+        if warned_ib is not ib:
+            warned = set()
+        if key in warned:
+            return
+        warned.add(key)
+        self._journal_only_claims_warned = (ib, warned)
+        logging.warning(
+            'reservation intent %s client %s order %s (%s %s x %s) reserves %g on the word of a %s. '
+            'Nothing releases it automatically. If the order has ended (`mmr orders`, `mmr trades`), '
+            'release it with `mmr reservations settle %s %s %s --reason "..." --attest`',
+            key[0], key[1], key[2], reservation.get('action'), reservation.get('conid'),
+            reservation.get('quantity'), reserve, reservation_release.JOURNAL_ONLY_NOTE,
+            key[0], key[1], key[2])
+
     @staticmethod
     def _iso(epoch: Any) -> Optional[str]:
         if not isinstance(epoch, (int, float)) or isinstance(epoch, bool) or not math.isfinite(epoch):
@@ -3452,7 +3499,62 @@ class Trader():
             return None
         return {field: observation.get(field) for field in (
             'status', 'brokerStatus', 'filled', 'remaining', 'fillQuantityKnown', 'totalQuantity',
-            'permId', 'clientId', 'orderId', 'conId', 'action', 'clientIntentId', 'identityAmbiguous')}
+            'permId', 'clientId', 'orderId', 'conId', 'action', 'clientIntentId', 'identityAmbiguous',
+            'observedSinceReplay')}
+
+    @staticmethod
+    def _journal_only(observation: Optional[dict]) -> bool:
+        """Is this tracker row known from the journal only - hydrated at start,
+        or last reported before the current connection's replay began? A row
+        that does not carry the mark is read as a live observation."""
+        return observation is not None and observation.get('observedSinceReplay') is False
+
+    def _settlement_observations(self, target: dict, view: dict) -> tuple[dict, list[dict]]:
+        """The verdict for one reservation and every tracker row that matches
+        its identity (by client and order id, or by reference with no order
+        id): what the operator's settlement is judged against."""
+        verdict = self._classify_reservation(target, view)
+        client_id, order_id = target['client_id'], target['order_id']
+        observations = list(view['by_identity'].get((client_id, order_id), []))
+        observations += [row for row in view['by_reference'].get(verdict['reference'], [])
+                         if row.get('orderId') in (0, order_id) and row not in observations]
+        return verdict, observations
+
+    async def _open_order_read_for_release(self, key: tuple) -> Optional[dict]:
+        """The open-order read the operator's settlement of a JOURNAL-ONLY
+        reservation rests on, made before the order lock is taken (a placement
+        never waits for it). None when the target's observations are not all
+        journal-only: the act then needs no read and is judged as it always
+        was. Otherwise the bounded read execution_snapshot makes, every Trade
+        handed to the tracker - an order the broker lists becomes a live
+        observation and refuses the act - and whether it succeeded, on which
+        connection."""
+        account = self.ib_account
+        try:
+            rows, _journal, _emergency = await self._load_reservations(account)
+        except RuntimeError:
+            return None     # the act itself answers for an unreadable ledger
+        target = next((r for r in rows if (r['intent_id'], r['client_id'], r['order_id']) == key), None)
+        if target is None:
+            return None
+        _verdict, observations = self._settlement_observations(target, self._reservation_view(account, rows))
+        if not observations or not all(self._journal_only(row) for row in observations):
+            return None
+        ib = self.client.ib
+        tracker = getattr(self, 'order_tracker', None)
+        read: dict = dict(ib=ib, ok=False, error='', listed=0, at=None)
+        try:
+            fresh_trades = await single_flight(ib, 'openOrders', ib.reqOpenOrdersAsync, 5.0)
+            if tracker is not None:
+                for trade in fresh_trades:
+                    tracker.on_trade(trade)
+            read.update(ok=bool(ib.isConnected()), listed=len(fresh_trades), at=time.time())
+            if not read['ok']:
+                read['error'] = 'IB disconnected during the read'
+        except Exception as ex:
+            read['error'] = _named(ex)
+            logging.warning('open-order read for the release of reservation %s failed: %s', key, read['error'])
+        return read
 
     async def list_order_reservations(self, account: Optional[str] = None,
                                       include_settled: bool = False) -> list[dict]:
@@ -3498,6 +3600,10 @@ class Trader():
                     reserved = self._reserved_quantity(verdict, visible)
                     blocking = reserved > 0
                     note = 'reserving executable capacity' if blocking else 'matched to a broker observation'
+                    if blocking and self._journal_only(verdict['observation']):
+                        note = (f'reserving executable capacity: {reservation_release.JOURNAL_ONLY_NOTE}. '
+                                'Nothing releases it automatically; if the order has ended, the operator '
+                                'releases it with `mmr reservations settle` and --attest')
                 except Exception as ex:
                     visible_cache.setdefault(scope, ex)
                     blocking = True  # unreadable defers, exactly as the coordinator does
@@ -3536,6 +3642,9 @@ class Trader():
         except (TypeError, ValueError):
             return {'settled': False, 'error': 'client_id and order_id must be integers'}
         key = (str(intent_id), client_id, order_id)
+        # For a reservation known from the journal only, this connection's
+        # open orders are read first - outside the order lock.
+        read = await self._open_order_read_for_release(key)
         async with self.serialized_orders():
             account = self.ib_account
             try:
@@ -3547,40 +3656,83 @@ class Trader():
                 return {'settled': False,
                         'error': f'no unsettled reservation intent={key[0]} client={key[1]} order={key[2]} '
                                  f'for account {account}'}
+            # A fresh view, AFTER the read above was fed to the tracker: an
+            # order that read listed is a live observation here.
             view = self._reservation_view(account, rows)
-            if not view['broker_view_complete']:
-                return {'settled': False,
-                        'error': 'refused: broker view incomplete (execution replay pending or IB disconnected); '
-                                 'retry after replay completes'}
-            verdict = self._classify_reservation(target, view)
-            reference = verdict['reference']
-            observations = list(view['by_identity'].get((client_id, order_id), []))
-            observations += [row for row in view['by_reference'].get(reference, [])
-                             if row.get('orderId') in (0, order_id) and row not in observations]
-            if observations and not verdict['settle']:
-                return {'settled': False,
-                        'error': 'refused: broker evidence matches this identity '
-                                 f'({", ".join(str(o.get("status")) for o in observations)}); '
-                                 'only exact broker final-quantity evidence can retire it',
-                        'observation': [self._observation_summary(o) for o in observations]}
+            verdict, observations = self._settlement_observations(target, view)
+            restored = [row for row in observations if self._journal_only(row)]
             session = view['session_identities']
-            if session is not None and (client_id, order_id) in session:
-                return {'settled': False,
-                        'error': 'refused: ib_async handed this identity to placeOrder in the current session'}
+            # The read counts only for the connection it was made on.
+            open_orders_read = bool(read is not None and read['ok'] and read['ib'] is self.client.ib)
+
+            def judged(working_order_matches: bool) -> Optional[str]:
+                return reservation_release.operator_settlement_refusal(
+                    view_complete=bool(view['broker_view_complete']),
+                    verdict_settles=bool(verdict['settle']),
+                    live_observations=len(observations) - len(restored),
+                    restored_observations=len(restored),
+                    own_client=client_id == view['own_client_id'],
+                    open_orders_read=open_orders_read,
+                    session_holds_identity=session is not None and (client_id, order_id) in session,
+                    working_order_matches=working_order_matches)
+
+            # Every refusal that needs no further read comes first, in the
+            # order it always had; the working-order read is made only for an
+            # act nothing else refuses, and the decision is then taken on all
+            # of it.
             conid = verdict['conid']
-            if isinstance(conid, int) and not isinstance(conid, bool) and conid > 0:
+            working: list = []
+            why = judged(False)
+            if why is None and isinstance(conid, int) and not isinstance(conid, bool) and conid > 0:
                 try:
                     working = [t for t in self.working_trades(Contract(conId=conid))
                                if (t.order.clientId, t.order.orderId) == (client_id, order_id)]
                 except WorkingOrdersUnreadableError as ex:
                     return {'settled': False, 'error': f'refused: {ex}'}
-                if working:
-                    return {'settled': False,
-                            'error': f'refused: a working broker order matches this identity '
-                                     f'({working[0].orderStatus.status})'}
+                why = judged(bool(working))
+            if why == reservation_release.VIEW_INCOMPLETE:
+                return {'settled': False,
+                        'error': 'refused: broker view incomplete (execution replay pending or IB disconnected); '
+                                 'retry after replay completes'}
+            if why == reservation_release.EVIDENCE_MATCHES:
+                return {'settled': False,
+                        'error': 'refused: broker evidence matches this identity '
+                                 f'({", ".join(str(o.get("status")) for o in observations)}); '
+                                 'only exact broker final-quantity evidence can retire it',
+                        'observation': [self._observation_summary(o) for o in observations]}
+            if why == reservation_release.OPEN_ORDERS_UNREAD:
+                detail = str((read or {}).get('error') or '')
+                return {'settled': False,
+                        'error': "refused: this connection's open orders could not be read"
+                                 + (f' ({detail})' if detail else '')
+                                 + '; the order is known from the journal only and is released once an '
+                                   'open-order read of this connection succeeds and does not list it - retry',
+                        'observation': [self._observation_summary(o) for o in observations]}
+            if why == reservation_release.SESSION_HOLDS:
+                return {'settled': False,
+                        'error': 'refused: ib_async handed this identity to placeOrder in the current session'}
+            if why == reservation_release.WORKING_ORDER_MATCHES:
+                return {'settled': False,
+                        'error': f'refused: a working broker order matches this identity '
+                                 f'({working[0].orderStatus.status})'}
+            if why is not None:
+                return {'settled': False, 'error': f'refused: {why}'}
             evidence = dict(rule='operator', broker_view_complete=True, boot_id=_BOOT_ID,
                             conid=conid, action=verdict['side'], quantity=verdict['quantity'],
                             reserved_at=target.get('reserved_at'), created_at=target.get('created_at'))
+            if restored:
+                # The act rests on a journal row and on two reads of this
+                # connection that did not list its order: name all three.
+                evidence.update(
+                    journal_only=True,
+                    restored_observations=[dict(self._observation_summary(row) or {},
+                                                identity=row.get('identity'),
+                                                observed_at=row.get('observed_at')) for row in restored],
+                    restored_identities=sorted(str(row.get('identity')) for row in restored
+                                               if row.get('identity')),
+                    execution_replay_completed_at=getattr(self, '_execution_replay_completed_at', None),
+                    open_orders_read=dict(at=self._iso((read or {}).get('at')),
+                                          listed=(read or {}).get('listed')))
             # Every refusal is above this line. From here the operator's
             # attested act stands: in the journal when it can be written,
             # else in this process, to be written by the first reservation
@@ -3627,7 +3779,8 @@ class Trader():
                           'account': record['account'], 'reason': record['reason'],
                           'evidence': record.get('evidence', {}), 'settled_at': record['settled_at']})
             record['settled_at'] = self._iso(record['settled_at'])
-            return {'settled': True, 'durable': not unwritten, **record, 'observation': None}
+            return {'settled': True, 'durable': not unwritten, **record,
+                    'observation': [self._observation_summary(row) for row in restored] or None}
 
     async def _mirror_audit_event(self, event_type_name: str, *, strategy_name: str, conid: Any = 0,
                                   action: Any = '', quantity: Any = 0.0, order_id: Any = 0,
@@ -4092,7 +4245,7 @@ class Trader():
         # Read reference/permId-only completed observations too. Filtering by
         # numeric ID first would hide exactly the recovery evidence needed
         # when IB completedOrder reports an orderId of zero.
-        for row in tracker.snapshot() if tracker is not None else []:
+        for row in self._tracker_rows():
             if row.get('account') != self.ib_account:
                 continue
             row = dict(row)
@@ -4185,9 +4338,20 @@ class Trader():
             self._journal_degraded = str(ex)
         journal_healthy = (not bool(getattr(self, '_journal_degraded', ''))
                            and tracker is not None and tracker.health['healthy'])
+        # A row the operator released (`mmr reservations settle --attest`) and
+        # that the broker still has not reported on this connection says so:
+        # it would otherwise read as working for good, after every restart.
+        released = await self._operator_released_identities(orders)
+        for row in orders:
+            row['operatorReleased'] = bool(self._journal_only(row) and row.get('identity') in released)
         return {'complete': complete, 'positions_complete': positions_complete,
                 'account': self.ib_account, 'account_confirmed': account_confirmed,
                 'client_id': getattr(self, 'trading_runtime_ib_client_id', None),
+                # The evidence the operator's own release rests on, stated so
+                # that the executor's act is taken on no less: `complete` does
+                # not read the tracker's replay_required, this does.
+                'broker_view_complete': self._broker_view_complete(),
+                'trader_client_id': getattr(self, 'trading_runtime_ib_client_id', None),
                 'orders_complete': orders_complete, 'executions_complete': history_ready,
                 'execution_replay': {
                     'scope': 'broker_available_recent_history',
@@ -4205,6 +4369,33 @@ class Trader():
                                'avgCost': num(p.avgCost),
                                'account': p.account, 'contract': p.contract} for p in positions],
                 'executions': receipts}
+
+    async def _operator_released_identities(self, orders: list[dict]) -> set:
+        """Tracker identities the operator has released as journal-only rows:
+        read from the journal's settlement records (so it is the same after a
+        restart) and from settlements this process still holds in memory.
+        Asked only when a row could carry the mark; an unreadable journal
+        marks nothing (the row reads as it always did)."""
+        if not any(self._journal_only(row) for row in orders):
+            return set()
+        records = [entry['record'] for entry in
+                   self.__dict__.get('_pending_operator_settlements', {}).values()]
+        try:
+            journal = await asyncio.to_thread(self.server_order_journal)
+            records.extend(await asyncio.to_thread(journal.settlements, self.ib_account))
+        except Exception as ex:
+            logging.warning('operator settlement records unavailable; no order row is marked as '
+                            'released by the operator: %s', ex)
+        released: set = set()
+        for record in records:
+            evidence = record.get('evidence')
+            if (record.get('actor') != 'operator' or record.get('account') != self.ib_account
+                    or not isinstance(evidence, dict)):
+                continue
+            identities = evidence.get('restored_identities')
+            if isinstance(identities, list):
+                released.update(identity for identity in identities if isinstance(identity, str))
+        return released
 
     @staticmethod
     def _order_instant() -> dt.datetime:
