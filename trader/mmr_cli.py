@@ -2536,6 +2536,30 @@ def _print_role_refusal(refusal: str, json_mode: bool) -> None:
 # Command dispatch
 # ------------------------------------------------------------------
 
+_config_findings_said = False
+
+
+def _say_config_findings_once(mmr) -> None:
+    """One line on stderr, once per process, when the trader.yaml THIS process loaded states
+    something nothing understands (owner decision 15). The command carries on: the CLI refuses
+    nothing for it. A trader_service started on that file refuses every opening, and says so
+    itself (`mmr status`, `mmr verify`)."""
+    global _config_findings_said
+    if _config_findings_said:
+        return
+    findings = getattr(getattr(mmr, '_container', None), 'findings', None)
+    if not isinstance(findings, tuple) or not findings:
+        return
+    _config_findings_said = True
+    try:
+        sentences = '; '.join(str(finding.sentence) for finding in findings)
+        print(f'warning: trader.yaml is not understood ({len(findings)} finding(s)): {sentences}. '
+              'A trader_service started on this file sends no opening order until it is restarted '
+              'on a corrected one.', file=sys.stderr)
+    except Exception:       # noqa: BLE001 - a warning never stops a command
+        pass
+
+
 def dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
     """Execute a parsed command.  Returns True to continue the REPL, False to exit.
 
@@ -2556,6 +2580,7 @@ def dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
     # the ticker or the conId: have the SDK refuse the ambiguous case.
     if mmr is not None:
         mmr.numeric_symbol_guard = True
+    _say_config_findings_once(mmr)
     try:
         return _dispatch(mmr, args)
     finally:
@@ -7482,6 +7507,15 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
         # Would a gateway logged out of IBKR with its API port up be restarted?
         # PASS or WARN, never FAIL (see gateway_recovery_row).
         record('gateway_recovery', *gateway_recovery_row(service_status.get('gateway_recovery')))
+        # A trader.yaml the service does not understand: it is up, serves every
+        # exit and sends no opening until it is restarted on a corrected file.
+        _findings = service_status.get('config_findings')
+        if isinstance(_findings, (list, tuple)) and _findings:
+            _said = [str(finding) for finding in _findings]
+            record('configuration', 'FAIL',
+                   f'trader.yaml is not understood ({len(_said)} finding(s): ' + '; '.join(_said)
+                   + '): the stack cannot open a position (exits are served) until trader_service '
+                     'is restarted on a corrected file')
         if not service_status.get('storage_connected', True):
             record('storage', 'FAIL', 'DuckDB storage not connected')
     else:

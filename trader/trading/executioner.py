@@ -939,6 +939,15 @@ class TradeExecutioner():
             restored = self.trader.opening_restore_error()
             if isinstance(restored, str) and restored:
                 return rx.throw(ValueError(restored))
+            # A trader.yaml that is not understood authorizes no exposure
+            # either (owner decision 15). Asked here for a non-exit token only:
+            # an exit is never asked.
+            # getattr: stand-in traders of older tests have no such method;
+            # the Trader always does.
+            asked = getattr(self.trader, 'opening_config_error', None)
+            misread = asked() if callable(asked) else None
+            if isinstance(misread, str) and misread:
+                return rx.throw(ValueError(misread))
             # 'fail' is a check that ran and refused. 'unevaluable:' is a check
             # whose INPUT could not be read, which is equally disqualifying for
             # an opening order: the gate has no more idea than we do whether

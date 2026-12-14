@@ -1,7 +1,8 @@
 from pathlib import Path
 from trader.config import MMRConfig
+from trader.trading.config_findings import KNOWN_TOP_LEVEL_KEYS, LIMIT_NAMES, config_findings
 from trader.trading.service_identity import resolve_identity
-from typing import ClassVar, Dict, Mapping, Optional, Set, Tuple, Type
+from typing import Any, ClassVar, Dict, Mapping, Optional, Set, Tuple, Type
 
 import inspect
 import logging
@@ -133,6 +134,38 @@ def default_config_path() -> str:
     return str(config_dir / 'trader.yaml')
 
 
+class _RecordingLoader(yaml.SafeLoader):
+    """``yaml.SafeLoader`` that also records every TOP-LEVEL key the document states more
+    than once, with the lines it stands on. The value kept is the last one, as
+    ``yaml.safe_load`` keeps it: ``require_proposal_approval: true`` on its template line and
+    ``require_proposal_approval: false`` appended below leaves the gate off without a word,
+    and the parsed dictionary cannot show that it happened."""
+
+    def __init__(self, stream):
+        super().__init__(stream)
+        self.duplicates: Tuple[Tuple[Any, Tuple[int, ...]], ...] = ()
+
+    def construct_document(self, node):
+        if isinstance(node, yaml.MappingNode):
+            stated: Dict[object, list] = {}
+            for key_node, _value in node.value:
+                if not isinstance(key_node, yaml.ScalarNode) or key_node.tag == 'tag:yaml.org,2002:merge':
+                    continue
+                stated.setdefault(self.construct_object(key_node), []).append(key_node.start_mark.line + 1)
+            self.duplicates = tuple((key, tuple(lines)) for key, lines in stated.items() if len(lines) > 1)
+        return super().construct_document(node)
+
+
+def load_recording_duplicates(stream) -> Tuple[Any, Tuple[Tuple[Any, Tuple[int, ...]], ...]]:
+    """(the document as ``yaml.safe_load`` gives it, the top-level keys stated more than once
+    as (key, the lines it stands on)). Python-object tags are refused, as by ``safe_load``."""
+    loader = _RecordingLoader(stream)
+    try:
+        return loader.get_single_data(), loader.duplicates
+    finally:
+        loader.dispose()
+
+
 class Container():
     _instance: ClassVar[Optional['Container']] = None
     _instance_lock: ClassVar[threading.Lock] = threading.Lock()
@@ -146,7 +179,12 @@ class Container():
     # trader told PAPER_TRADING=false over a paper mode believed live, passed
     # its pin on a live account, and sat beside an executor that was built
     # from the mode and believed paper (BUG-86, owner decision 14a).
-    _OWNED: ClassVar[frozenset] = frozenset({'paper_trading'})
+    #
+    # `config_findings` is what THIS Container found in the file it read (owner
+    # decision 15): a Trader refuses every opening while one stands, so neither
+    # a CONFIG_FINDINGS variable nor a `config_findings:` key in the file may
+    # put another answer there.
+    _OWNED: ClassVar[frozenset] = frozenset({'paper_trading', 'config_findings'})
 
     def __init__(self, config_file: str = ''):
         if not config_file:
@@ -161,10 +199,21 @@ class Container():
             raise ValueError('configuration_file is not found {} or TRADER_CONFIG set incorrectly'.format(self.config_file))
 
         with open(self.config_file, 'r') as conf_file:
-            # safe_load refuses Python-object tags — guards against YAML-based
-            # arbitrary-code-execution in trader.yaml.
-            self.configuration: Dict = yaml.safe_load(conf_file) or {}
+            # A SafeLoader: it refuses Python-object tags — guards against
+            # YAML-based arbitrary-code-execution in trader.yaml. It also says
+            # which top-level keys the file states more than once.
+            loaded, duplicates = load_recording_duplicates(conf_file)
+            self.configuration: Dict = loaded or {}
             self.type_instance_cache: Dict[Type, object] = {}
+
+        # What this file states that nothing understands (owner decision 15,
+        # BUG-90): a key no component reads, a key stated twice, a risk limit
+        # or a policy value that is not one. Read here, from the document as
+        # loaded, before anything is written back into it. The service STARTS;
+        # a Trader resolved from this Container refuses every opening - never
+        # an exit - until it is restarted on a file with none.
+        self.findings: tuple = config_findings(
+            self.configuration, KNOWN_TOP_LEVEL_KEYS, LIMIT_NAMES, duplicates)
 
         self._resolve_lock = threading.Lock()
         # Tracks types currently being resolved (for circular-dep detection).
@@ -219,6 +268,10 @@ class Container():
         if isinstance(handed_on, str) and handed_on.startswith('~'):
             handed_on = os.path.join(os.curdir, handed_on)
         self.configuration['trader_config'] = handed_on
+        # Written after the load as well: the findings a constructor is handed
+        # are this Container's (see _OWNED), whatever the file says under that
+        # name.
+        self.configuration['config_findings'] = self.findings
 
     @classmethod
     def create(cls, config_file: str = '') -> 'Container':

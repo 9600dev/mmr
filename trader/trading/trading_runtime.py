@@ -28,6 +28,7 @@ from trader.data.market_data import SecurityDataStream
 from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.base_amount import NO_RATE, local_amount
+from trader.trading.config_findings import held_findings, refusal_text
 from trader.trading.exit_class import reduces_exposure
 from trader.trading.gate_valuation import (
     aggregate_exposure, direct_opening_valuation, exposure_readable, opening_needs_live_price,
@@ -328,7 +329,8 @@ class Trader():
                  approver_key: str = '',
                  proposal_ttl_hours: float = 24.0,
                  gateway_lost_after_s: float = 600.0,
-                 trader_config: str = ''):
+                 trader_config: str = '',
+                 config_findings: tuple = ()):
         # The trader.yaml this service's Container read, as the Container hands
         # it on (Container.__init__ puts its path into the configuration).
         # connect() loads the risk limits from it, so that the account and the
@@ -375,6 +377,25 @@ class Trader():
         self.approver_required_above_usd: float = approver_required_above_usd
         _env_key = os.environ.get('MMR_APPROVER_KEY')
         self.approver_key: str = _env_key if _env_key is not None else (approver_key or '')
+        # What the trader.yaml this service started with states that nothing
+        # understands (owner decision 15; trader/trading/config_findings.py):
+        # the findings the Container made on the file, and the findings on the
+        # two policy values this Trader HOLDS - which is what catches a value
+        # that arrived through the environment (APPROVER_REQUIRED_ABOVE_USD=nan).
+        # The service starts; while one stands every OPENING is refused
+        # (opening_config_error), an exit is never asked. They are those of the
+        # start: they end when the service is restarted on a corrected file,
+        # not when the file is edited - the values in force are still the ones
+        # read here.
+        _stated = tuple(config_findings or ())
+        self._config_findings: tuple = _stated + tuple(
+            finding for finding in held_findings(require_proposal_approval, approver_required_above_usd)
+            if finding not in _stated)
+        if self._config_findings:
+            logging.error(
+                'trader.yaml is not understood (%d finding(s)): %s. trader_service starts and serves every '
+                'exit, and it sends NO opening order until it is restarted on a corrected file',
+                len(self._config_findings), '; '.join(finding.sentence for finding in self._config_findings))
         # PENDING-proposal time-to-live (trader.data.proposal_expiry). The
         # authorization in place_expressive_order refuses to OPEN on a proposal
         # older than this, and the pulse sweeps stale PENDING rows to EXPIRED.
@@ -1932,6 +1953,10 @@ class Trader():
         if restored:
             return RiskGateResult(False, reason=restored,
                                   checks={'broker_reconciliation': 'unevaluable:restored-state'})
+        misread = self.opening_config_error()
+        if misread:
+            return RiskGateResult(False, reason=misread,
+                                  checks={'configuration': 'unevaluable:trader.yaml'})
         if self._ib_setup_pending():
             return RiskGateResult(False, reason='IB subscriptions are not set up on this connection (setup pending '
                                                 'or being retried); new exposure is disabled',
@@ -1974,6 +1999,14 @@ class Trader():
             return f'broker reconciliation marker cannot be read: {ex}'
         return ('broker reconciliation is required after database restore; new exposure is disabled '
                 '(review `mmr execution-snapshot`, then `mmr restore-marker ack --reason "..."`)')
+
+    def opening_config_error(self) -> Optional[str]:
+        """A trader.yaml that is not understood authorizes no exposure (owner
+        decision 15): the sentence an OPENING is refused with while a finding
+        of this service's start stands, else None. Asked beside
+        ``opening_restore_error`` - in the shared opening policy and at the
+        placement chokepoint for a non-exit token - and never for an exit."""
+        return refusal_text(tuple(getattr(self, '_config_findings', ()) or ()))
 
     def restore_marker_status(self) -> dict:
         """What the restore marker says and whether it is refusing opens."""
@@ -6712,6 +6745,12 @@ class Trader():
         # cancelling an order it means to replace): the effective value in
         # this process, env overrides included.
         status['require_proposal_approval'] = bool(getattr(self, 'require_proposal_approval', False))
+        # What the trader.yaml this service started with states that nothing
+        # understands: while the list is there, every opening is refused.
+        # Absent when there is none.
+        _findings = tuple(getattr(self, '_config_findings', ()) or ())
+        if _findings:
+            status['config_findings'] = [finding.sentence for finding in _findings]
         self._status_cache = status
         self._status_cache_ts = now
         return status
