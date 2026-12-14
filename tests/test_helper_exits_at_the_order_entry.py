@@ -205,7 +205,12 @@ STARTED = {
     'a cancel of everything': (['cancel-all'], None),
 }
 
-# Written on 28a4a459, the tree before the repair, and unchanged since.
+# Written on 28a4a459, the tree before the repair, and unchanged since - but for one
+# keyword, which is not the helper's doing: since fix unit D34 (BUG-03, decision 25:
+# "`mmr close` may only reduce: the close tells the server so, in every
+# configuration") `close` and the typed liquidation send `reduce_only=True` with
+# their order. Action, quantity, contract and every other argument are as written
+# on 28a4a459; `sell` / `buy` and the option order do not carry the keyword.
 AT_THE_ORDER_ENTRY = {
     'a plain close': [STATUS, _order('SELL', 100.0, F, market=True, **_TYPED)],
     'a partial close at a limit': [STATUS, _order('SELL', 2.5, GOOGL, market=False, limit=171.25, **_TYPED)],
@@ -214,13 +219,16 @@ AT_THE_ORDER_ENTRY = {
         STATUS, _order('SELL', 150.0, F, market=True, **_TYPED)],
     'the close command, beside whatever is working': [
         STATUS, PORTFOLIO, _asked('list_strategy_holdings', 9599491),
-        _order('SELL', 100.0, F, market=True, skip_risk_gate=False)],
+        _order('SELL', 100.0, F, market=True, skip_risk_gate=False, reduce_only=True)],        # D34
     'an option sold to close': [_order('SELL', 5.0, AAPL_CALL, market=False, limit=3.5)],
     'the liquidation, typed with its consent': [
         PORTFOLIO, _asked('cancel_all'),
-        _asked('list_strategy_holdings', 9599491), _order('SELL', 100.0, F, market=True, skip_risk_gate=True),
-        _asked('list_strategy_holdings', 208813719), _order('SELL', 7.5, GOOGL, market=True, skip_risk_gate=True),
-        _asked('list_strategy_holdings', 4036812), _order('BUY', 34.0, BHP, market=True, skip_risk_gate=True)],
+        _asked('list_strategy_holdings', 9599491),
+        _order('SELL', 100.0, F, market=True, skip_risk_gate=True, reduce_only=True),          # D34
+        _asked('list_strategy_holdings', 208813719),
+        _order('SELL', 7.5, GOOGL, market=True, skip_risk_gate=True, reduce_only=True),        # D34
+        _asked('list_strategy_holdings', 4036812),
+        _order('BUY', 34.0, BHP, market=True, skip_risk_gate=True, reduce_only=True)],         # D34
     'the liquidation helper': [PORTFOLIO],
     'a cancel': [STATUS, _asked('cancel_order', 12345)],
     'a cancel of everything': [STATUS, _asked('cancel_all')],
