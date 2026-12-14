@@ -1827,7 +1827,7 @@ def test_a_row_that_names_another_instrument_in_its_metadata_is_refused_where_a_
 # -- FN-AG: the SDK refuses an expired PENDING proposal in every world --------------------------------
 
 FN_AG = ('FN-AG: the SDK refuses to approve a PENDING proposal past its time to live in EVERY world, before it asks '
-         'the service anything (trader/sdk.py:2582-2592), and the specification\'s policy table refuses an expired '
+         'the service anything (trader/sdk.py:2811-2827), and the specification\'s policy table refuses an expired '
          'proposal only where an approved one is asked for: where none is, the open is authorised and owed (I12). '
          'DECISION NEEDED: most likely the table lacks a row; the SDK does what trader/data/proposal_expiry.py says.')
 
