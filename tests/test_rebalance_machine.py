@@ -21,7 +21,7 @@ not on the journal:
 It is checked after every step of a Hypothesis state machine and on pinned sequences. The pinned BUG-09
 sequences were strict xfails until `check_journal_current` refused on an order that has not finished
 (``ORDERS_WORKING``): the description of BUG-09 above is of the code before that, and the sequences now
-pass because `plan` and `propose` create nothing there.
+pass because `plan` and `propose` are refused there and create nothing.
 
 The machine is a random SEARCH - 250 sleeves a run, up to 30 steps each - and what a search finds it
 finds with a probability, not for certain. Measured on 2026-12-11 over fresh example databases, each
@@ -205,6 +205,7 @@ class Sleeve:
         self.stored_journal = isinstance(self.gateway, StoredJournalBrokerGateway)
         self.operator = Operator(self.gateway)
         self.refusal = ''
+        self.exit_code = None                                # no command typed yet
         if outside:
             self.broker.trade_outside_the_sleeve(OUTSIDE_ONLY, outside)
         for ticker, shares in sorted((seed or {}).items()):
@@ -267,6 +268,7 @@ class Sleeve:
         with contextlib.redirect_stderr(err):
             code = main(argv, gateway_factory=lambda: self.gateway, limits=PositionLimits(), out=out)
         self.refusal = err.getvalue().strip()
+        self.exit_code = code                                # like `refusal`: of the command typed last
         return code, out.getvalue()
 
     def plan(self) -> int:
@@ -1005,8 +1007,12 @@ def test_on_the_real_stack_last_months_journal_does_not_hide_this_mornings_fill(
 # else failed). The sequences below are BUG-09's as well and fail under that fix; they were strict
 # xfails until the right one landed (fix unit U14, 76f3f876). Each states harm in shares or dollars -
 # "create nothing" and "size net of what is still working" both satisfied the markers - and, since
-# the fix that landed REFUSES, that the caller is told so by name (ORDERS_WORKING): a command that
-# created nothing and said nothing passed every one of them.
+# the fix that landed REFUSES, that the command is refused: it exits 1, creates nothing, and what it
+# says on standard error begins `refused (ORDERS_WORKING)`. Harm alone passed for a command that
+# created nothing and said nothing; harm and the WORD on standard error passed for one that printed
+# it as a warning, exited 0 and proposed a batch sized net of the working orders - SELL 40 CCC of
+# the 0 the sleeve holds - and for one that refused, said so and exited 0 (review of this file's
+# adaptation to U14, 2026-12-14).
 
 def _the_scenario_is(as_described: bool, what: str) -> None:
     """A precondition INSIDE a strict-xfail test (the BUG-09 sequences were such tests until fix unit
@@ -1050,11 +1056,12 @@ def test_the_scenario_the_next_decision_is_another_batch_than_the_one_resting_at
 @pytest.mark.parametrize('partly_filled', [False, True], ids=['nothing filled', '80 of 100 filled and journaled'])
 def test_the_next_decision_proposed_while_the_previous_batch_is_working_asks_for_no_share_twice(partly_filled):
     """Either answer was right for the marker: create nothing, or size net of what is still working.
-    The fix that landed creates nothing, and says so."""
+    The fix that landed refuses: exit 1, nothing created, `refused (ORDERS_WORKING)`."""
     sleeve = _the_next_decision_while_the_previous_batch_is_working(partly_filled)
     try:
         assert sleeve.asked_twice() == {}
-        assert 'ORDERS_WORKING' in sleeve.refusal
+        assert (sleeve.exit_code, sleeve.proposals('PENDING', 'APPROVED')) == (1, [])     # of the helper's `propose`
+        assert sleeve.refusal.startswith('refused (ORDERS_WORKING)')
     finally:
         sleeve.close()
 
@@ -1071,7 +1078,7 @@ def test_a_plan_of_the_next_decision_made_while_the_previous_batch_is_working_do
             if not min(held, target) <= asking <= max(held, target):
                 twice[name] = f'{action} {shares:g} beside {sleeve.working(name):+g} working: would end at {asking:g}'
         assert twice == {}
-        assert 'ORDERS_WORKING' in sleeve.refusal
+        assert sleeve.exit_code == 1 and sleeve.refusal.startswith('refused (ORDERS_WORKING)')    # of that dry run
     finally:
         sleeve.close()
 
@@ -1080,7 +1087,7 @@ def test_a_plan_of_the_next_decision_made_while_the_previous_batch_is_working_do
 def test_a_next_decision_that_wants_more_of_a_working_name_asks_only_for_the_difference():
     """The first decision targets 50 AAA and its order rests at the broker; the next targets 100 AAA and
     125 BBB. Fifty are already asked for: for the marker the sleeve could ask for fifty more, or wait.
-    The fix that landed makes it wait, and says so."""
+    The fix that landed makes it wait: the command is refused, and nothing is created."""
     sleeve = Sleeve({'AAA': 0.25})
     try:
         _, (first,) = sleeve.propose()
@@ -1088,9 +1095,9 @@ def test_a_next_decision_that_wants_more_of_a_working_name_asks_only_for_the_dif
         _the_scenario_is((sleeve.working('AAA'), sleeve.target['AAA']) == (50.0, 50), 'BUY 50 AAA working, target 50')
         sleeve.decide_again({'AAA': 0.5, 'BBB': 0.25})
         _the_scenario_is((sleeve.target['AAA'], sleeve.target['BBB']) == (100, 125), 'the next targets: 100 and 125')
-        sleeve.propose()
+        code, created = sleeve.propose()
         assert sleeve.asked_twice() == {}
-        assert 'ORDERS_WORKING' in sleeve.refusal
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
     finally:
         sleeve.close()
 
@@ -1114,9 +1121,9 @@ def test_a_next_decision_in_other_names_does_not_spend_the_capital_the_working_b
         sleeve.operator.approve(first)
         _the_scenario_is(_asked_for_in_dollars(sleeve) == 5_000.0, '40 CCC at $125 working, nothing else')
         sleeve.decide_again({'AAA': 0.5, 'BBB': 0.25, 'DDD': 0.125})
-        sleeve.propose()
+        code, created = sleeve.propose()
         assert _asked_for_in_dollars(sleeve) <= CAPITAL
-        assert 'ORDERS_WORKING' in sleeve.refusal
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
     finally:
         sleeve.close()
 
@@ -1126,7 +1133,8 @@ def test_a_next_decision_in_other_names_does_not_spend_the_capital_the_working_b
 def test_a_sale_resting_at_the_broker_is_not_proposed_a_second_time(typed_for):
     """The sleeve holds 100 AAA and AAA has left its targets. `propose --sells-only` creates SELL 100
     AAA; it is approved after the close and rests at the broker. Typed again, the command may create
-    nothing or wait - it may not ask to sell the same hundred shares twice."""
+    nothing or wait - it may not ask to sell the same hundred shares twice. The fix that landed
+    refuses it."""
     sleeve = Sleeve(WEIGHTS[2], seed={'AAA': 100}, band='0')                 # targets: BBB, CCC, DDD
     try:
         _, (sale,) = sleeve.propose(sells_only=True)
@@ -1135,9 +1143,9 @@ def test_a_sale_resting_at_the_broker_is_not_proposed_a_second_time(typed_for):
                          'holds 100 AAA, SELL 100 working, nothing asked for twice yet')
         if typed_for == 'the next decision':
             sleeve.decide_again()
-        sleeve.propose(sells_only=True)
+        code, created = sleeve.propose(sells_only=True)
         assert sleeve.asked_twice() == {}
-        assert 'ORDERS_WORKING' in sleeve.refusal
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
     finally:
         sleeve.close()
 
@@ -1199,13 +1207,13 @@ def test_on_the_real_stack_the_next_decision_proposed_while_the_orders_rest_at_t
                                                      generated_at='2026-09-29T21:05:00Z'), name='2026-09-29.json')
     told = io.StringIO()
     with contextlib.redirect_stderr(told):
-        main(['propose', str(next_decision), '--today', '2026-09-29'], gateway_factory=lambda: gateway,
-             limits=PositionLimits(), out=io.StringIO())
+        code = main(['propose', str(next_decision), '--today', '2026-09-29'], gateway_factory=lambda: gateway,
+                    limits=PositionLimits(), out=io.StringIO())
     asked = {}
     for proposal in store.query(limit=50):                   # EXECUTED and resting, or PENDING
         asked[proposal.symbol] = asked.get(proposal.symbol, 0.0) + float(proposal.quantity)
     assert asked == {'AAPL': 25.0, 'MSFT': 7.0}
-    assert 'ORDERS_WORKING' in told.getvalue()
+    assert code == 1 and told.getvalue().startswith('refused (ORDERS_WORKING)')
 
 
 # ---------------------------------------------------------------------------
@@ -1232,9 +1240,9 @@ def test_on_the_real_stack_the_next_decision_proposed_while_the_orders_rest_at_t
 #
 # The sequences below are BUG-09's as well and fail under each of those; they were strict xfails until
 # the right fix landed (fix unit U14, 76f3f876). As above, each states harm in shares and that the
-# caller is told (ORDERS_WORKING) - "create nothing" and "size net of what is still working" both
-# satisfied the markers - and each has its control: what the sleeve does once the order in question
-# is no longer working.
+# command is refused (exit 1, nothing created, `refused (ORDERS_WORKING)`) - "create nothing" and
+# "size net of what is still working" both satisfied the markers - and each has its control: what
+# the sleeve does once the order in question is no longer working.
 
 TYPED_A_MONTH_BEFORE = dt.datetime(2026, 8, 31, 10, 5)       # when the operator typed it: a month before the decision
 A_MONTH_LATER = '2026-10-30'                                 # a Friday, 32 days after the first decision
@@ -1281,7 +1289,7 @@ def test_the_scenario_a_proposal_typed_into_the_sleeves_group_carries_nothing_of
 @pytest.mark.parametrize('typed_for', ['the first decision', 'the next decision', 'a decision a month later'])
 def test_a_working_order_typed_into_the_sleeves_group_by_hand_is_shares_already_asked_for(typed_for):
     """Either answer was right for the marker: create nothing, or ask for the other fifty. The fix
-    that landed creates nothing, and says so."""
+    that landed refuses: exit 1, nothing created, `refused (ORDERS_WORKING)`."""
     sleeve = _a_purchase_typed_by_hand_rests_at_the_broker()
     try:
         if typed_for == 'the next decision':
@@ -1290,9 +1298,9 @@ def test_a_working_order_typed_into_the_sleeves_group_by_hand_is_shares_already_
             sleeve.decide_again(as_of=A_MONTH_LATER)
         _the_scenario_is((sleeve.working('AAA'), sleeve.target['AAA'], sleeve.asked_twice()) == (50.0, 100, {}),
                          'BUY 50 AAA typed by hand is working, the target is 100, nothing asked for twice yet')
-        sleeve.propose()
+        code, created = sleeve.propose()
         assert sleeve.asked_twice() == {}
-        assert 'ORDERS_WORKING' in sleeve.refusal
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
     finally:
         sleeve.close()
 
@@ -1302,7 +1310,7 @@ def test_a_plan_made_while_an_order_typed_by_hand_is_working_does_not_size_its_s
     sleeve = _a_purchase_typed_by_hand_rests_at_the_broker()
     try:
         assert _sized_twice(sleeve) == {}
-        assert 'ORDERS_WORKING' in sleeve.refusal
+        assert sleeve.exit_code == 1 and sleeve.refusal.startswith('refused (ORDERS_WORKING)')    # of that dry run
     finally:
         sleeve.close()
 
@@ -1312,15 +1320,15 @@ def test_a_sale_typed_by_hand_and_resting_at_the_broker_is_not_proposed_on_top_o
     """The sleeve holds 100 AAA and AAA has left its targets. The operator typed SELL 60 AAA into the
     sleeve's group and approved it after the close. `propose --sells-only` may not ask for the whole
     hundred beside the sixty: for the marker it could ask for the other forty, or wait. The fix that
-    landed makes it wait, and says so."""
+    landed makes it wait: the command is refused, and nothing is created."""
     sleeve = Sleeve(WEIGHTS[2], seed={'AAA': 100}, band='0')                 # targets: BBB, CCC, DDD
     try:
         sleeve.operator.approve(sleeve.typed_by_hand('AAA', 'SELL', 60))
         _the_scenario_is((sleeve.held('AAA'), sleeve.working('AAA'), sleeve.asked_twice()) == (100.0, -60.0, {}),
                          'holds 100 AAA, SELL 60 typed by hand is working, nothing asked for twice yet')
-        sleeve.propose(sells_only=True)
+        code, created = sleeve.propose(sells_only=True)
         assert sleeve.asked_twice() == {}
-        assert 'ORDERS_WORKING' in sleeve.refusal
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
     finally:
         sleeve.close()
 
@@ -1392,9 +1400,9 @@ def test_the_scenario_a_decision_made_long_after_the_batch_whose_orders_are_stil
 def test_a_decision_made_long_after_the_batch_whose_orders_are_still_working_asks_for_no_share_twice(later):
     sleeve = _a_decision_made(later)
     try:
-        sleeve.propose()
+        code, created = sleeve.propose()
         assert sleeve.asked_twice() == {}
-        assert 'ORDERS_WORKING' in sleeve.refusal
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
     finally:
         sleeve.close()
 
@@ -1458,9 +1466,9 @@ def test_the_scenario_an_order_in_any_status_that_is_not_over_is_one_the_rebalan
 def test_an_order_that_is_not_over_is_not_asked_for_again_whatever_status_the_broker_has_for_it(status):
     sleeve = _first_batch_working_as(status)
     try:
-        sleeve.propose()
+        code, created = sleeve.propose()
         assert sleeve.asked_twice() == {}
-        assert 'ORDERS_WORKING' in sleeve.refusal
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
     finally:
         sleeve.close()
 
@@ -1492,9 +1500,9 @@ def test_the_scenario_an_order_whose_size_the_broker_did_not_report_is_one_the_r
 def test_an_order_whose_size_the_broker_did_not_report_is_not_asked_for_again():
     sleeve = _first_batch_working_with_no_size_reported()
     try:
-        sleeve.propose()
+        code, created = sleeve.propose()
         assert sleeve.asked_twice() == {}
-        assert 'ORDERS_WORKING' in sleeve.refusal
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
     finally:
         sleeve.close()
 
@@ -1509,9 +1517,9 @@ def test_the_second_order_of_a_proposal_sent_as_two_is_not_asked_for_again_while
         _the_scenario_is(sleeve.reconcile() == 0, 'the first order\'s fill was journaled')
         _the_scenario_is((sleeve.held('AAA'), sleeve.journal('AAA'), sleeve.working('AAA'), sleeve.asked_twice())
                          == (60.0, 60.0, 40.0, {}), 'holds 60 AAA, journaled; 40 working; nothing asked for twice yet')
-        sleeve.propose()
+        code, created = sleeve.propose()
         assert sleeve.asked_twice() == {}
-        assert 'ORDERS_WORKING' in sleeve.refusal
+        assert (code, created) == (1, []) and sleeve.refusal.startswith('refused (ORDERS_WORKING)')
     finally:
         sleeve.close()
 
@@ -1554,11 +1562,12 @@ def test_on_the_real_stack_a_resting_order_typed_by_hand_is_not_bought_on_top_of
     path = write_targets(tmp_path, make_doc(weights={'AAPL': 0.5}))          # 25 AAPL of $10,000
     told = io.StringIO()
     with contextlib.redirect_stderr(told):
-        main(['propose', str(path), '--today', '2026-09-29'], gateway_factory=lambda: gateway,
-             limits=PositionLimits(), out=io.StringIO())
+        code = main(['propose', str(path), '--today', '2026-09-29'], gateway_factory=lambda: gateway,
+                    limits=PositionLimits(), out=io.StringIO())
     asked = sum(float(proposal.quantity) for proposal in store.query(limit=50))      # EXECUTED and resting, or PENDING
     assert asked <= 25.0, f'{asked:g} AAPL asked for, where the target is 25'
-    assert 'ORDERS_WORKING' in told.getvalue()
+    assert code == 1 and told.getvalue().startswith('refused (ORDERS_WORKING)')
+    assert len(store.query(limit=50)) == 1                   # nothing stored beside the order typed by hand
 
 
 # ---------------------------------------------------------------------------
