@@ -205,11 +205,6 @@ def test_every_combination_of_ten_kinds_of_field_value_is_priced_by_the_rule():
 # The unset sentinel (register G62, skeptic's extra finding 5 for S14)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='WP16-F1 (G62 / S14 extra 5; the register gives this defect no BUG id): price_from_snapshot '
-                          "returns ib_async's unset sentinel (1.797e308) as a price, and infinity for a quote "
-                          'of two sentinels; the planner then sizes a held name to zero shares and plans a full '
-                          'SELL at an infinite notional instead of refusing UNPRICEABLE')
 @pytest.mark.parametrize('fields, expected', [
     (dict(last=UNSET), None),
     (dict(last=UNSET, bid=99.0, ask=100.0, close=90.0), 99.5),      # the next source in line, not the sentinel
@@ -222,10 +217,6 @@ def test_the_unset_sentinel_is_never_a_price_nor_part_of_one(fields, expected):
     assert price_from_snapshot(_snap(**fields)) == expected
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='WP16-F1 (G62 / S14 extra 5; no BUG id in the register): with the unset sentinel as the price of '
-                          'a HELD, still-targeted name the plan is a full SELL of it, where an unpriceable name '
-                          'must refuse the whole plan')
 def test_a_held_name_priced_at_the_unset_sentinel_is_not_sold(tmp_duckdb_path):
     targets = validate_targets(make_doc(weights={'AAPL': 0.5, 'MSFT': 0.3}))
     gateway = _gateway(tmp_duckdb_path, snapshots={'AAPL': {'last': UNSET}, 'MSFT': {'last': 400.0}},
@@ -236,6 +227,81 @@ def test_a_held_name_priced_at_the_unset_sentinel_is_not_sold(tmp_duckdb_path):
     except Refusal:
         return
     assert [(o.action, o.symbol) for o in plan.orders if o.symbol == 'AAPL'] == []
+
+
+ELEVEN_KINDS = TEN_KINDS + [UNSET]
+
+
+def test_every_combination_of_eleven_kinds_of_field_value_prices_the_sentinel_like_an_absent_field():
+    """BUG-159 / decision 70. Exhaustive: the ten kinds and the unset sentinel for each of last, bid, ask
+    and close - 14,641 snapshots. The rule, written without the code under test: a field that holds the
+    sentinel is priced exactly as if the snapshot did not have that key."""
+    import itertools
+
+    def absent_if_unset(value):
+        return MISSING if isinstance(value, float) and value == UNSET else value
+
+    wrong = []
+    for fields in itertools.product(ELEVEN_KINDS, repeat=4):
+        price = price_from_snapshot(_snap(*fields))
+        expected = documented_price(*(absent_if_unset(value) for value in fields))
+        if price != expected:
+            wrong.append((fields, price, expected))
+    assert wrong == []
+    assert len(list(itertools.product(ELEVEN_KINDS, repeat=4))) == 14_641
+
+
+@pytest.mark.parametrize('bid, ask', [
+    (1.5e308, 1.7e308),                                              # today: infinity (the sum overflows)
+    (math.nextafter(UNSET, 0.0), math.nextafter(UNSET, 0.0)),        # the largest numbers that ARE prices, locked
+    (9e307, math.nextafter(UNSET, 0.0)),
+])
+def test_a_quote_of_two_real_sides_too_large_to_add_still_has_a_midpoint_between_them(bid, ask):
+    """The contract says "None, or a finite number that is not the sentinel" of EVERY snapshot. Two real
+    sides above half the largest double sum to infinity, so the midpoint is taken without the sum."""
+    price = price_from_snapshot(_snap(last=NAN, bid=bid, ask=ask, close=90.0))
+    assert price is not None and math.isfinite(price) and bid <= price <= ask and price < UNSET
+
+
+def test_an_ordinary_quote_is_priced_at_the_sum_halved_as_before():
+    """... and only then: `bid + (ask - bid) / 2` differs from `(bid + ask) / 2` in the last bit for some
+    ordinary quotes (17 of 200,000 two-decimal quotes measured), and a snapshot that holds no sentinel
+    is priced as it was."""
+    import random
+    rng = random.Random(159)
+    differ = 0
+    for _ in range(20_000):
+        bid = round(rng.uniform(0.01, 1000.0), 2)
+        ask = round(bid + rng.uniform(0.0, 1.0), 2)
+        differ += (bid + ask) / 2.0 != bid + (ask - bid) / 2.0
+        assert price_from_snapshot(_snap(bid=bid, ask=ask)) == (bid + ask) / 2.0
+    assert differ > 0                                # the two formulas are told apart by this sample
+
+
+def test_a_name_whose_every_field_is_the_unset_sentinel_refuses_the_plan_as_unpriceable(tmp_duckdb_path):
+    """Rule 3: None is what the planner refuses - for a target that is not held as for one that is - and
+    the adapter says None, not 1.8e308, to whoever asks (`status` prints what it is told)."""
+    all_unset = {'last': UNSET, 'bid': UNSET, 'ask': UNSET, 'close': UNSET}
+    snapshots = dict(THREE_SOURCES, NVDA=all_unset)
+    gateway = _gateway(tmp_duckdb_path, snapshots=snapshots)
+    assert gateway.price('NVDA') is None
+    assert gateway.price_many(['AAPL', 'NVDA']) == {'AAPL': 200.0, 'NVDA': None}
+    targets = validate_targets(make_doc(weights={'AAPL': 0.5, 'MSFT': 0.3, 'NVDA': 0.1}))
+    with pytest.raises(Refusal) as refusal:
+        make_plan(targets, gateway, today=TODAY)
+    assert refusal.value.code == 'UNPRICEABLE' and 'NVDA' in refusal.value.message
+
+
+def test_a_real_quote_beside_an_unset_last_sizes_the_order_at_the_midpoint(tmp_duckdb_path):
+    """What the decision newly permits: the sentinel in one field does not spoil the snapshot. AAPL has
+    no last trade (unset) and a real quote of 249 / 251: 20 shares of a $5,000 target at 250. MSFT's ask
+    is unset beside a real bid: one side is no quote, so the close (300) - 10 shares of $3,000."""
+    snapshots = {'AAPL': {'last': UNSET, 'bid': 249.0, 'ask': 251.0, 'close': 100.0},
+                 'MSFT': {'last': NAN, 'bid': 399.0, 'ask': UNSET, 'close': 300.0}}
+    targets = validate_targets(make_doc(weights={'AAPL': 0.5, 'MSFT': 0.3}))
+    plan = make_plan(targets, _gateway(tmp_duckdb_path, snapshots=snapshots), today=TODAY)
+    assert sorted((o.symbol, o.action, o.quantity, o.price) for o in plan.orders) == [
+        ('AAPL', 'BUY', 20, 250.0), ('MSFT', 'BUY', 10, 300.0)]
 
 
 def test_control_the_same_held_name_at_a_real_price_is_left_alone(tmp_duckdb_path):

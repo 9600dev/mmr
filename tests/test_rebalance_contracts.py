@@ -1,10 +1,12 @@
 """The deal contract on ``sdk_gateway.price_from_snapshot``: what it says, that it is live, that it bites.
 
-The contract states what is true of the function TODAY, in terms of ``sdk_gateway._price`` (a finite
+The contract states what is true of the function, in terms of ``sdk_gateway._price`` (a finite
 number above zero that is not ib_async's unset sentinel):
 
     the result is None or above zero;  no snapshot, no price;
-    a last trade that is a price IS the price;  a snapshot that holds a price is never refused.
+    a last trade that is a price IS the price;  a snapshot that holds a price is never refused;
+    the result is None or a finite number that is not the unset sentinel (the fifth, decision 70 /
+    BUG-159: until then the function returned the sentinel, or infinity for a quote of two).
 
 CrossHair runs it (``scripts/crosshair_check.py``) and comes back clean, but that says little here: the
 argument is a ``Mapping[str, Any]``, and within its budget CrossHair explores snapshots of ONE key. It
@@ -58,6 +60,7 @@ POSITIVE = 'a price is never zero, negative or NaN'
 NO_SNAPSHOT = 'no snapshot, no price'
 LAST_WINS = 'a last trade that is a price IS the price, whatever the quote and the close say'
 NEVER_REFUSED = 'a snapshot that holds a price is never refused'
+FINITE = "a price is a finite number, and never ib_async's unset sentinel"
 
 
 def _clauses() -> dict:
@@ -65,15 +68,15 @@ def _clauses() -> dict:
             if isinstance(contract, introspection.Ensure)}
 
 
-def test_the_function_carries_four_postconditions_and_nothing_that_patches_the_process():
+def test_the_function_carries_five_postconditions_and_nothing_that_patches_the_process():
     """No ``deal.has()``: at runtime that marker replaces standard output, standard error and the socket
     class for the WHOLE process while the function runs, so a log line or a socket in another thread
     raises (tests/invariants/test_contracts_leave_the_process_alone.py). That the function does no I/O
     is read from its source instead."""
     contracts = list(introspection.get_contracts(price_from_snapshot))
-    assert set(_clauses()) == {POSITIVE, NO_SNAPSHOT, LAST_WINS, NEVER_REFUSED}
+    assert set(_clauses()) == {POSITIVE, NO_SNAPSHOT, LAST_WINS, NEVER_REFUSED, FINITE}
     assert sum(isinstance(contract, introspection.Has) for contract in contracts) == 0
-    assert len(contracts) == 4                       # no precondition and no `raises`: no input is refused
+    assert len(contracts) == 5                       # no precondition and no `raises`: no input is refused
 
 
 def test_a_snapshot_field_that_writes_while_it_is_converted_is_priced_like_any_other(capsys):
@@ -100,13 +103,13 @@ def test_a_snapshot_field_that_writes_while_it_is_converted_is_priced_like_any_o
     assert (socket.socket, sys.stdout, sys.stderr) == before
 
 
-def test_the_function_carries_four_postconditions_and_refuses_no_input():
+def test_the_function_carries_five_postconditions_and_refuses_no_input():
     contracts = list(introspection.get_contracts(price_from_snapshot))
-    assert set(_clauses()) == {POSITIVE, NO_SNAPSHOT, LAST_WINS, NEVER_REFUSED}
+    assert set(_clauses()) == {POSITIVE, NO_SNAPSHOT, LAST_WINS, NEVER_REFUSED, FINITE}
     beside_them = [type(contract).__name__ for contract in contracts if not isinstance(contract, introspection.Ensure)]
-    # No precondition and no `raises`: no input is refused. The one thing there can be beside the four
+    # No precondition and no `raises`: no input is refused. The one thing there can be beside the five
     # postconditions is the purity marker - there is one today, and that is the defect pinned below.
-    assert len(contracts) - len(beside_them) == 4 and beside_them in ([], ['Has'])
+    assert len(contracts) - len(beside_them) == 5 and beside_them in ([], ['Has'])
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +421,9 @@ def test_a_field_whose_conversion_writes_to_a_stream_is_priced_like_any_other(ca
     ({'last': 7.0}, None, NEVER_REFUSED),
     ({}, 5.0, NO_SNAPSHOT),
     (None, 5.0, NO_SNAPSHOT),
+    # the unset sentinel, and what it turns into: what the function answered until decision 70 / BUG-159
+    ({'last': UNSET}, UNSET, FINITE),
+    ({'bid': UNSET, 'ask': UNSET}, float('inf'), FINITE),
 ])
 def test_the_answer_a_wrong_implementation_would_give_is_refused_by_the_clause_that_names_it(
         snapshot, wrong_answer, clause):
@@ -433,9 +439,8 @@ def test_the_answer_a_wrong_implementation_would_give_is_refused_by_the_clause_t
     ({'bid': 100.0, 'ask': 99.0}, None),                 # a crossed quote is not a price: refusing is right
     ({'bid': 99.0}, None),
     ({'last': -1.0, 'close': NAN}, None),
-    ({'last': UNSET}, None),                             # the documented answer, which the contract admits ...
-    ({'last': UNSET}, UNSET),                            # ... as it admits today's (see the function's note)
-    ({'bid': UNSET, 'ask': UNSET}, float('inf')),
+    ({'last': UNSET}, None),                             # the unset sentinel is no price: refusing is right
+    ({'bid': UNSET, 'ask': UNSET}, None),
 ])
 def test_the_contract_does_not_claim_more_than_is_true_today(snapshot, answer):
     for postcondition in _clauses().values():

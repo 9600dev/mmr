@@ -245,6 +245,9 @@ def evidence_from_snapshot(snap: Mapping[str, Any], order_ids: Iterable[int]) ->
 
 
 @deal.ensure(
+    lambda _: _.result is None or (math.isfinite(_.result) and 0 < _.result < sys.float_info.max),
+    message="a price is a finite number, and never ib_async's unset sentinel")
+@deal.ensure(
     lambda _: _.result is None or _.result > 0,
     message='a price is never zero, negative or NaN')
 @deal.ensure(
@@ -262,18 +265,12 @@ def evidence_from_snapshot(snap: Mapping[str, Any], order_ids: Iterable[int]) ->
 def price_from_snapshot(snap: Mapping[str, Any] | None) -> Optional[float]:
     """last, else bid/ask midpoint, else close — or None. Never a guess.
 
-    The contract states what holds today, in terms of :func:`_price` (a finite
-    number above zero that is not ib_async's unset sentinel). It does NOT say
-    the result is such a number: a field equal to the sentinel is still read as
-    a price here (1.797e308, or infinity for a quote of two), which is pinned
-    as a known defect in ``tests/test_rebalance_price_source.py``.
-
-    ``deal.has()`` is enforced while the function runs, as on every contracted
-    kernel function: standard output, standard error and the socket class are
-    swapped for the duration of the call. A snapshot field whose own ``float()``
-    conversion wrote to a stream would therefore raise
-    ``deal.SilentContractError`` where the undecorated function priced it;
-    ``MMR.snapshot`` / ``snapshots_by_symbol`` hand this function floats and None.
+    A field is a price when :func:`_price` says so: a finite number above zero
+    that is not ib_async's unset sentinel (``sys.float_info.max``). A field that
+    holds the sentinel is no value, like -1, 0, NaN and a missing field: the
+    next source in line is asked, and with none left the answer is None, which
+    the planner refuses as ``UNPRICEABLE``. The contract says the same of the
+    result, for every snapshot: None, or such a number.
     """
     if not snap:
         return None
@@ -283,13 +280,16 @@ def price_from_snapshot(snap: Mapping[str, Any] | None) -> Optional[float]:
             v = float(snap.get(key, float('nan')))
         except (TypeError, ValueError):
             return float('nan')
-        return v if math.isfinite(v) and v > 0 else float('nan')
+        # ib_async's UNSET_DOUBLE (sys.float_info.max) is finite and positive: not a price (as _price).
+        return v if 0 < v < sys.float_info.max else float('nan')
 
     last, bid, ask, close = _f('last'), _f('bid'), _f('ask'), _f('close')
     if math.isfinite(last):
         return last
     if math.isfinite(bid) and math.isfinite(ask) and ask >= bid:
-        return (bid + ask) / 2.0
+        mid = (bid + ask) / 2.0
+        # Two real sides above half the largest double sum to infinity: the same midpoint, without the sum.
+        return mid if math.isfinite(mid) else bid + (ask - bid) / 2.0
     if math.isfinite(close):
         return close
     return None
