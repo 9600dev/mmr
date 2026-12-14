@@ -25,16 +25,24 @@ WHAT IT MUST NOT DO, each held by a test below:
   route, with no row and no line of this kind (the controls pass on the tree before the
   change as they do after it);
 * dedup the bar: a 'refused' row is read by nothing that decides an order, so the same bar
-  with a value that can be recorded still opens, and the holding is then sold in full.
+  with a value that can be recorded still opens, and the holding is then sold in full;
+* write to a store that has just failed: when the exception that dropped the BUY is the
+  decision log's own store (a ``duckdb.IOException`` - for a file another process holds,
+  raised only after the store's 55-110 s of retries), the line is said and the store is
+  NOT written to. The executor has ONE worker thread: a second wait there is a wait in
+  front of every exit queued behind the BUY.
 
 Everything here goes through the real SDK (propose / approve), the proposal store, the
 request handlers and the coordinated Trader over a fake broker transport
 (``native_submit_owner`` of tests/test_auto_executor.py).
 """
+import asyncio
 import datetime as dt
 import logging
+import threading
 from decimal import Decimal
 
+import duckdb
 import numpy as np
 import pandas as pd
 import pytest
@@ -324,6 +332,163 @@ def test_the_refused_row_does_not_stand_in_the_way_of_the_bar_or_of_the_exit(nat
     ctx.manager.manage_positions()
     assert ctx.server.inventory == 100
     assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId) is None
+
+
+# ---------------------------------------------------------------------------
+# A store that has just failed is not written to: the worker thread is the exits' too.
+# ---------------------------------------------------------------------------
+
+HELD = ('IO Error: Could not set lock on file "{path}": Conflicting lock is held in '
+        '/usr/bin/python3 (PID 4242). See also https://duckdb.org/docs/stable/connect/concurrency')
+STORE_FAILURES = [
+    pytest.param(HELD, id='held-by-another-process'),
+    pytest.param('IO Error: Cannot open file "{path}": Permission denied', id='cannot-be-opened'),
+]
+
+# What the handler spends on a store that fails at every use, counted on the tree before
+# the change (54fec27c: the control below passes there as it stands, and the pin fails
+# there on the ERROR line alone). A BUY spends one use, the one that drops it ...
+STORE_USES_OF_A_BUY_BEFORE_THE_CHANGE = 1
+# ... and the worker has spent three when the exit queued behind a dropped add is attempted.
+STORE_USES_BEFORE_THE_EXIT_BEFORE_THE_CHANGE = 3
+
+
+def _the_store_fails(ctx, monkeypatch, text=HELD, first_use=None):
+    """The executor's own DuckDB file cannot be used: every use of the store raises
+    DuckDB's IOException, as ``execute_atomic`` does - for a file another process holds,
+    only after its whole retry budget (55-110 s on a service). ``uses`` has one entry per
+    use (the thread that made it), so its length is the number of such waits spent;
+    ``raised`` has the exceptions. ``first_use`` is called inside the first one."""
+    uses, raised = [], []
+
+    def failing(fn):
+        uses.append(threading.current_thread().name)
+        if first_use is not None and len(uses) == 1:
+            first_use()
+        raised.append(duckdb.IOException(text.format(path=ctx.path)))
+        raise raised[-1]
+
+    monkeypatch.setattr(ctx.manager.state.db, 'execute_atomic', failing)
+    return uses, raised
+
+
+@pytest.mark.parametrize('text', STORE_FAILURES)
+def test_a_buy_the_decision_logs_own_store_dropped_is_said_and_the_store_is_not_written_to(
+        native_submit_owner, monkeypatch, caplog, text):
+    """The row could not have been written anyway, and trying costs the store's whole retry
+    budget a second time on the one thread that also serves the exits."""
+    ctx = native_submit_owner
+    uses, raised_by_the_store = _the_store_fails(ctx, monkeypatch, text)
+    written = []
+    log_decision = ctx.manager.state.log_decision
+
+    def recording(*args, **kwargs):
+        written.append(args)
+        return log_decision(*args, **kwargs)
+
+    monkeypatch.setattr(ctx.manager.state, 'log_decision', recording)
+    with caplog.at_level(logging.INFO), pytest.raises(duckdb.IOException) as raised:
+        ctx.manager._process_signal(ctx.work())
+
+    assert written == []                                    # the store is not written to
+    assert raised.value is raised_by_the_store[-1]          # the handler's own exception, itself
+    assert len(uses) == STORE_USES_OF_A_BUY_BEFORE_THE_CHANGE          # not one wait more than before
+    line, = _lines(caplog)                                  # the line is still said
+    assert ctx.owner in line and str(ctx.contract.conId) in line
+    assert 'IOException' in line and text.split(' "')[0] in line
+    assert line.isascii() and line.isprintable()
+    assert _rows(ctx) == []
+    assert ctx.server.placed == [] and ctx.rpc_calls == []
+
+
+def test_a_store_error_that_is_not_the_file_failing_still_leaves_its_row(native_submit_owner, monkeypatch, caplog):
+    """Only the store's file failing (IOException) withholds the write: any other DuckDB
+    error out of the handler is an exception like the rest, and the store can take the row."""
+    ctx = native_submit_owner
+    error = duckdb.ConversionException("Conversion Error: Could not convert string 'x' to INT32")
+
+    def unreadable(strategy, conid):
+        raise error
+
+    monkeypatch.setattr(ctx.manager.state, 'open_position', unreadable)
+    with caplog.at_level(logging.INFO), pytest.raises(duckdb.ConversionException) as raised:
+        ctx.manager._process_signal(ctx.work())
+
+    assert raised.value is error
+    (action, decision, reason), = _rows(ctx)
+    assert (action, decision) == ('BUY', 'refused') and 'ConversionException' in reason
+    line, = _lines(caplog)
+    assert reason in line
+
+
+def _uses_before_the_exit_queued_behind_a_dropped_add(ctx, monkeypatch, fails):
+    """The executor's real queue and worker thread, on a service that had been running. A
+    holding of four; from then on one of the executor's own files fails at every use
+    (``fails(first_use)`` arranges that, calls ``first_use`` inside the first failing use
+    and returns the list of uses, one thread name each); an add is in the handler when the
+    strategy's SELL is queued behind it. Returns the uses that had been spent at the moment
+    the SELL's journal-independent exit was first attempted - on a service, each one a wait
+    in front of that exit."""
+    _hold_four(ctx)
+    ctx.manager._reconcile_once()
+    assert ctx.manager._reconciled
+    in_the_handler, sell_is_queued, attempted = threading.Event(), threading.Event(), threading.Event()
+
+    def native_emergency_close(**kwargs):                   # the trader's real reduce-only endpoint
+        return asyncio.run(ctx.api.emergency_close_position(**kwargs))
+
+    def the_add_is_in_the_handler():
+        in_the_handler.set()
+        assert sell_is_queued.wait(30)
+
+    monkeypatch.setattr(ctx.rpc, 'emergency_close_position', native_emergency_close, raising=False)
+    uses = fails(the_add_is_in_the_handler)
+    spent = []
+    retry = ctx.manager._retry_emergency_exits
+
+    def attempting():
+        first = not spent
+        if first:
+            spent.append(list(uses))
+        try:
+            return retry()
+        finally:
+            if first:
+                attempted.set()
+
+    monkeypatch.setattr(ctx.manager, '_retry_emergency_exits', attempting)
+    try:
+        assert ctx.manager.submit_signal(ctx.work(bar_ts=TS + pd.Timedelta(minutes=1), pyramid_max_adds=1))
+        assert in_the_handler.wait(30)
+        assert ctx.manager.submit_signal(ctx.work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=2)))
+        sell_is_queued.set()
+        assert attempted.wait(30)
+    finally:
+        sell_is_queued.set()
+        ctx.manager.stop()
+        ctx.manager._worker.join(30)
+    assert not ctx.manager._worker.is_alive()
+    return spent[0]
+
+
+def test_control_an_exit_queued_behind_a_buy_the_failing_store_dropped_waits_no_longer_than_before(
+        native_submit_owner, monkeypatch):
+    """The store's file is held by another process while an add is in the handler and the
+    strategy's SELL is queued behind it. The SELL takes the journal-independent route and
+    the exit reaches the broker - after as many store waits on the worker thread as before
+    the change, not one more."""
+    ctx = native_submit_owner
+    key = (ctx.owner, ctx.contract.conId)
+
+    spent = _uses_before_the_exit_queued_behind_a_dropped_add(
+        ctx, monkeypatch, lambda first_use: _the_store_fails(ctx, monkeypatch, first_use=first_use)[0])
+
+    assert spent == ['auto-executor'] * STORE_USES_BEFORE_THE_EXIT_BEFORE_THE_CHANGE
+    assert ctx.manager._emergency_exits[key]['reason'] == 'SELL signal (local state unavailable)'
+    assert ctx.manager._emergency_exits[key]['attempted'] is True
+    assert _wire(ctx) == [('BUY', 4.0, 'MKT'), ('SELL', 4.0, 'MKT')]           # the exit is at the broker
+    assert len(ctx.rpc_calls) == 1                          # and no add is: the BUY of the holding only
+    assert _all_rows(ctx) == [('BUY', 'open')]
 
 
 # ---------------------------------------------------------------------------

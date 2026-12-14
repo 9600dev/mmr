@@ -2215,6 +2215,13 @@ class AutoExecutor:
         intent is known by the bar it carries. Any failure in here (the intent
         journal cannot be read, the decision log cannot be written) leaves the
         caller's traceback as the only record, as it was before.
+
+        When the exception IS the decision log's store failing (a DuckDB
+        IOException - for a file another process holds, raised only after
+        execute_atomic's 55-110 s of retries), the line is said and the row
+        is not attempted: it could not be written, and trying would wait that
+        budget a second time on the one worker thread, in front of every exit
+        queued behind this BUY.
         """
         try:
             if work.action != Action.BUY:
@@ -2225,6 +2232,8 @@ class AutoExecutor:
                 return
             reason = unrecorded_entry_reason(work, exc)
             logging.error('auto-executor: %s conId %s BUY %s', work.strategy_name, work.conid, reason)
+            if isinstance(exc, duckdb.IOException):
+                return
             self.state.log_decision(work.strategy_name, work.conid, work.bar_ts, 'BUY', 'refused', reason)
         except Exception:
             logging.debug('auto-executor: a dropped entry could not be recorded', exc_info=True)
