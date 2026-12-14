@@ -448,9 +448,10 @@ def test_a_lost_reply_to_an_option_order_is_answered_unknown(method, error):
     assert str(told.error).startswith('UNKNOWN')
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-73: closing a position has no UNKNOWN answer either - a lost '
-                                       'reply to `close` of an option position is a raw exception, with no '
-                                       'intent id to reconcile by')
+# BUG-73's close half: a lost reply to `close` of an option position was a raw exception. It is answered
+# UNKNOWN since BUG-76's repair (MMR.close_position answers a call that raised; U28), and this ran as
+# xfail(strict) until then. What is still so: a close carries no intent id to reconcile by - the close
+# call sends the same arguments as before, and none was added.
 @pytest.mark.parametrize('error', LOST, ids=['timeout', 'connection'])
 def test_a_lost_reply_to_the_close_of_an_option_position_is_answered_unknown(error):
     link = _DeadLink(error)
