@@ -2790,6 +2790,10 @@ class MMR:
         receipt_obj = None
         outcome = None
         order_ids = []
+        # The working exits the trader says this placement cancelled; taken as
+        # soon as its reply arrives, beside the receipt, for whichever reply is
+        # built from here on (BUG-343).
+        replaced: list = []
         try:
             contract = self._resolve_contract(
                 proposal.metadata.get('con_id', proposal.metadata.get('conId', proposal.symbol)), sec_type=proposal.sec_type,
@@ -2920,6 +2924,9 @@ class MMR:
             # fails. Neither IDs nor submitted quantities establish a fill.
             receipt_obj = result.obj
             outcome = getattr(result, 'execution_outcome', None)
+            named = getattr(result, 'warnings', None)
+            if isinstance(named, (list, tuple)):
+                replaced = list(named)
             if result.is_success():
                 if result.obj:
                     for t in result.obj:
@@ -2994,6 +3001,12 @@ class MMR:
                     reply.obj = list(order_ids)
                 if isinstance(outcome, dict):
                     reply.execution_outcome = outcome
+                # The order is at the broker, and so is what its placement
+                # cancelled: an approved SELL 40 beside a stop for 100 took
+                # the stop away, and this reply - a new object, like the
+                # success reply above - named the order and not the stop
+                # (BUG-343). How the reply is classified does not change.
+                reply.warnings = list(replaced)
                 return reply
             # Pre-order failures (contract resolution, price snapshot, quantity):
             # no order was placed, so FAILED is the correct terminal state.

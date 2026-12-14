@@ -326,3 +326,108 @@ def test_an_approved_close_beside_the_operators_stop_tells_the_operator_the_stop
     assert said['message'] == (
         f'Proposal #{proposal_id} approved and executed. Order IDs: [{close_trade.order.orderId}]. Replaced: '
         f'cancelled working STP SELL 2 AUDIT stop 8 (order {stop_id}) — reducing orders may not exceed the position')
+
+
+# --------------------------------------------------------------------------
+# Placed, and the result could not be recorded (BUG-343)
+# --------------------------------------------------------------------------
+#
+# approve answers "UNKNOWN: ... could not record the submission result" when a
+# step after the placement raises. That reply is built in approve's exception
+# handler, as a NEW failure object, and it carried the order ids and nothing
+# of what the trader said it had cancelled: 100 held under a stop, an approved
+# SELL 40 placed, the stop cancelled for it, the status write failing - the
+# operator was told to reconcile and not that 60 shares had no stop.
+#
+# Two ways into that reply. The first needs a store that fails. The second
+# needs none: an order that crosses the position is answered with the outcome
+# of its two halves, approve writes that outcome onto the row before the final
+# status, and a row that was retired while the request was with the trader is
+# terminal - the write is refused.
+
+_COULD_NOT_RECORD = ('UNKNOWN: proposal #1: could not record the submission result; reconcile broker orders '
+                     'before retrying. ({why})')
+
+
+def _the_status_write_raises(sdk, rpc, proposal_id, replaced):
+    rpc.place = _placed(replaced)
+    store = sdk._proposal_store()
+    real = store.try_transition
+
+    def status_write_fails(id, from_status, to_status, **kwargs):
+        if to_status == 'EXECUTED':
+            raise OSError('status write failed')
+        return real(id, from_status, to_status, **kwargs)
+
+    store.try_transition = status_write_fails
+    return [41], None, 'status write failed', 'APPROVED'
+
+
+def _retired_while_the_request_was_with_the_trader(sdk, rpc, proposal_id, replaced):
+    store = sdk._proposal_store()
+    answer = _placed_as_two_halves(replaced)
+
+    def place(**kwargs):
+        # A reject that found no broker evidence yet: the row is FAILED when
+        # the trader's answer comes back.
+        assert store.try_transition(proposal_id, 'APPROVED', 'FAILED', rejection_reason='another writer')
+        return answer(**kwargs)
+
+    rpc.place = place
+    return [71, 72], _SPLIT, (f"proposal {proposal_id} is 'FAILED' (terminal) — metadata is immutable on "
+                              f'terminal proposals'), 'FAILED'
+
+
+_UNRECORDED = {
+    'the status write raises': _the_status_write_raises,
+    'a crossing order whose proposal was retired while the request was with the trader':
+        _retired_while_the_request_was_with_the_trader,
+}
+
+
+def _an_unrecorded_placement(tmp_duckdb_path, way, replaced):
+    rpc = RecordingRpc()
+    sdk = make_sdk(tmp_duckdb_path, rpc)
+    proposal_id, _, _ = sdk.propose('NVDA', 'SELL', quantity=7.0, **NVDA.hints)
+    assert proposal_id == 1
+    ids, outcome, why, status = _UNRECORDED[way](sdk, rpc, proposal_id, replaced)
+    return sdk, rpc, SimpleNamespace(ids=ids, outcome=outcome, error=_COULD_NOT_RECORD.format(why=why), status=status)
+
+
+@pytest.mark.parametrize('replaced', [[], [STOP], [STOP, TARGET]], ids=['nothing', 'a stop', 'a stop and a target'])
+@pytest.mark.parametrize('way', list(_UNRECORDED))
+def test_the_reply_for_a_result_that_could_not_be_recorded_names_what_the_placement_replaced(
+        tmp_duckdb_path, way, replaced):
+    """The order is at the broker and its result could not be written down:
+    the reply is the UNKNOWN failure it was - the same words, the order ids,
+    the outcome of the two halves, never "nothing was sent" - and it names
+    each exit the trader said the placement cancelled. With nothing replaced
+    it is the reply it always was."""
+    sdk, rpc, expect = _an_unrecorded_placement(tmp_duckdb_path, way, replaced)
+
+    reply = sdk.approve(1)
+
+    assert not reply.is_success() and reply.not_submitted is False
+    assert str(reply.error) == expect.error
+    assert reply.obj == expect.ids and getattr(reply, 'execution_outcome', None) == expect.outcome
+    assert reply.warnings == replaced and isinstance(reply.warnings, list)
+    assert len(sent(rpc)) == 1 and sdk._proposal_store().get(1).status == expect.status
+
+
+@pytest.mark.parametrize('as_json', [False, True], ids=['text', 'json'])
+@pytest.mark.parametrize('replaced', [[], [STOP]], ids=['nothing', 'a stop'])
+@pytest.mark.parametrize('way', list(_UNRECORDED))
+def test_mmr_approve_says_once_what_an_unrecorded_placement_replaced(
+        tmp_duckdb_path, monkeypatch, capsys, way, replaced, as_json):
+    """`mmr approve` prints the UNKNOWN failure and, once, the stop that is
+    gone; with nothing replaced it prints the failure and no more."""
+    sdk, _rpc, expect = _an_unrecorded_placement(tmp_duckdb_path, way, replaced)
+
+    out, exit_code = _run_approve(sdk, monkeypatch, capsys, '1', as_json=as_json)
+
+    expected = f'Approve #1 failed: {expect.error}' + (f'. Replaced: {STOP}' if replaced else '')
+    if as_json:
+        assert json.loads(out) == {'success': False, 'message': expected}
+    else:
+        assert ' '.join(out.split()) == ' '.join(expected.split())
+    assert out.count('order 12') == len(replaced) and out.count('Replaced') == len(replaced) and exit_code == 1
