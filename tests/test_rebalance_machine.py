@@ -86,10 +86,11 @@ right fix does: one that looks only at working orders of proposals carrying the 
 (the machine passed 6 of 6 with it - while BUY 50 AAA typed into the sleeve's group by hand and
 resting at the broker, target 100, was answered with BUY 100), one that looks back a single session
 (told apart by the machine alone), one that counts only those two statuses as working. Section (3)
-of the BUG-09 markers pins all three, and a fourth of the same kind (only a proposal's FIRST broker
-order looked at): sixteen more strict xfails, each of which stays red under the half fix it is named
-for and expires under the right one, with the controls that say what the sleeve does once the order
-in question is over.
+of the BUG-09 markers pins all three, and two more of the same kind (only a proposal's FIRST broker
+order looked at; only orders with shares LEFT, computed from a size the broker did not report):
+seventeen more strict xfails, each of which stays red under the half fix it is named for and expires
+under the right one, with the controls that say what the sleeve does once the order in question is
+over.
 
 The same verifier found the journal check's counterpart: every pinned sequence of section (1) types
 the command for targets that still hold the name the journal is behind in, and so does the machine,
@@ -98,6 +99,22 @@ planned passed all of them (the machine 5 runs of 5). Section (4) is the day the
 of a name it bought and has not journaled: `plan`, `propose`, `propose --sells-only` and `status` each
 answer for that name, by name and quantity, over the fake journal, the production journal and the
 real stack; P12 of the spec says it for all histories.
+
+The machine walks those states as well since then. The operator types a proposal into the sleeve's
+group by hand (twice a sleeve at most, and never for more than the sleeve still wants in the name);
+the next decision can ROTATE - other weights, while nothing of the sleeve's is open or working; the
+broker can have any status ib_async has for an order that is not over; and one sleeve in three begins
+BEHIND - its seed batch filled and was never journaled, in names its targets may not hold. Measured
+with them (2026-12-14, ten fresh example databases each, the shrink phase off): nothing changed, 0 of
+10 - and 0 of 30 as the suite runs it; the right fix of BUG-09, 0 of 10; the two half fixes that look
+only at proposals the rebalancer stamped, 10 of 10 each (0 of 6 and 0 of 4 before); the one that counts
+two statuses as working, 10 of 10 (0 of 4); the one that looks back a session and the one keyed on the
+batch, 10 of 10 each; the journal check that looks only at the names being planned, 10 of 10 (0 of 5);
+the three that look at the newest batch only, 9, 8 and 10 of 10 (7, 5 and 5). Two things it still does
+not walk, and which pinned sequences alone hold: an order whose size the broker did not report (0 of
+10 for the half fix that counts shares left), and shares of a name the sleeve trades that somebody
+buys or sells OUTSIDE it - the property of this file measures the sleeve against its own executions,
+and WP16-F3 is a defect in exactly that state.
 """
 from __future__ import annotations
 
@@ -163,7 +180,7 @@ class Sleeve:
     NEIGHBOURS_ROWS = {'AAA': 1000.0, 'DDD': 3.0}
 
     def __init__(self, weights, seed=None, band: str = '0.25', outside: float = 0.0, stored_journal: bool = False,
-                 name: str = 's2p', beside: 'Sleeve | None' = None, neighbour: str = ''):
+                 name: str = 's2p', beside: 'Sleeve | None' = None, neighbour: str = '', seed_journaled: bool = True):
         self._tmp = tempfile.TemporaryDirectory()
         self.name, self.group, self.neighbour = name, f'sleeve_{name}', neighbour
         self.path = write_targets(Path(self._tmp.name), make_doc(weights=weights, capital_usd=CAPITAL, sleeve=name))
@@ -186,7 +203,7 @@ class Sleeve:
             self.broker.trade_outside_the_sleeve(OUTSIDE_ONLY, outside)
         for ticker, shares in sorted((seed or {}).items()):
             self._earlier_batch(ticker, shares)
-        if seed:
+        if seed and seed_journaled:                          # not journaled: the sleeve begins BEHIND in its seed
             assert self.reconcile() == 0
 
     def close(self) -> None:
@@ -210,7 +227,8 @@ class Sleeve:
         self.targets = load_targets(self.path)
 
     def _earlier_batch(self, name: str, shares: int) -> None:
-        """Last month's BUY: proposed, approved, filled - and journaled by the reconcile that follows."""
+        """Last month's BUY: proposed, approved, filled - and journaled by the reconcile that follows
+        (unless the sleeve is built with ``seed_journaled=False``: filled last month, and never journaled)."""
         record = ProposalRecord(id=len(self.gateway.proposals) + 1, symbol=name, action='BUY', quantity=float(shares),
                                 status='PENDING', source=f'rebalance:{self.name}:2026-08-31', group=self.group)
         self.gateway.proposals.append(record)
@@ -313,6 +331,15 @@ class Sleeve:
                 found[name] = (f'holds {held:g}, target {target}, working {self.working(name):+g}, '
                                f'proposed {self.proposed(name):+g}: would end at {asking:g}')
         return found
+
+    def room(self, name: str) -> int:
+        """Whole shares between what the sleeve has asked for in a name - held, working, proposed - and
+        its target (+ to buy, - to sell): what can still be asked for without asking for anything twice."""
+        return int(self.target[name] - (self.held(name) + self.working(name) + self.proposed(name)))
+
+    def is_idle(self) -> bool:
+        """Nothing of the sleeve's is open or working: every share it asked for has executed or lapsed."""
+        return not self.proposals('PENDING', 'APPROVED') and not any(order.working for order in self.orders())
 
     def check(self) -> None:
         assert self.asked_twice() == {}
@@ -1667,6 +1694,27 @@ def test_the_fill_refuses_the_next_decision_when_somebody_else_has_sold_the_name
         sleeve.close()
 
 
+def test_a_sleeve_that_begins_behind_in_a_name_its_targets_do_not_hold_is_refused_for_it():
+    """Last month's BUY 60 CCC filled and `reconcile` has never been run; this month's targets are AAA
+    and BBB. (How one sleeve in three of the machine begins - and the state the paper sleeve was found
+    in on 2026-11-14: filled orders, no journal at all.) Nothing is planned until the sixty are in the
+    journal; then they are sold, and the two names bought."""
+    sleeve = Sleeve(WEIGHTS[0], seed={'CCC': 60}, seed_journaled=False)
+    try:
+        assert (sleeve.held('CCC'), sleeve.journal('CCC'), sleeve.target['CCC']) == (60.0, 0.0, 0)
+        assert sleeve.plan() == 1 and 'UNRECONCILED_EXECUTIONS' in sleeve.refusal and 'CCC +60' in sleeve.refusal
+        assert sleeve.journal_is_current() is False
+        code, created = sleeve.propose()
+        assert (code, created) == (1, []) and 'CCC +60' in sleeve.refusal
+        assert sleeve.newly_journaled() == 1 and sleeve.journal_is_current() is True
+        code, created = sleeve.propose()
+        assert code == 0 and [(r.action, r.quantity, r.symbol) for r in created] == [
+            ('SELL', 60.0, 'CCC'), ('BUY', 100.0, 'AAA'), ('BUY', 125.0, 'BBB')]
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
 def test_on_the_real_stack_a_decision_in_another_name_is_refused_for_the_fill_nobody_journaled(
         tmp_path, tmp_duckdb_path, capsys):
     """Through the real ProposalStore, MMR.propose, SdkGateway and the production journal: the decision
@@ -1723,13 +1771,16 @@ def _walks_everything() -> bool:
 class SleeveMachine(RuleBasedStateMachine):
     """propose / plan / approve (as one broker order or as two) / claim / reject / fill / cancel /
     reconcile / outside trades, in any order - and the strategy deciding again (up to four more targets
-    files, each a new batch), at any point between them."""
+    files, each a new batch), at any point between them: with the same weights, or - while nothing of
+    the sleeve's is open or working - with others, so that names leave its targets and names enter
+    them. The operator also types proposals into the sleeve's group by hand (twice at most): rows that
+    carry nothing of a batch and are the sleeve's all the same."""
 
     def __init__(self):
         super().__init__()
         self.sleeve: Sleeve | None = None
         self._planned_in = self._reconciled_in = None
-        self._outside_trades = 0
+        self._outside_trades = self._typed_by_hand = self._other_statuses = 0
 
     def teardown(self):
         if self.sleeve is not None:
@@ -1740,7 +1791,9 @@ class SleeveMachine(RuleBasedStateMachine):
     # and the account's other name moves at most twice. Left unconditioned, those three rules took four
     # steps in five (measured: 81%, against 2% for fills and cancels; now 38% and 8%). `propose` is
     # never conditioned that way: with no order working it can always be typed again, so there is
-    # always a step to take.
+    # always a step to take. (With the three kinds of step the second round of the follow-up added -
+    # a proposal typed by hand, a decision that rotates, another status, each a twentieth of the
+    # steps or less - those shares are 37% and 8%: measured over one run's 5,249 steps.)
     def _at_the_broker(self) -> tuple:
         return tuple((order.order_id, order.status, order.filled) for order in self.sleeve.broker.orders.values())
 
@@ -1752,13 +1805,16 @@ class SleeveMachine(RuleBasedStateMachine):
     @initialize(weights=st.sampled_from(WEIGHTS),
                 seed=st.dictionaries(st.sampled_from(sorted(PRICES)), st.sampled_from([10, 60, 130]), max_size=3),
                 band=st.sampled_from(['0', '0.25', '2']), outside=st.sampled_from([0.0, 0.0, 40.0]),
-                name=st.sampled_from(['s2p', 'alpha', 's2p_live']))
-    def a_sleeve(self, weights, seed, band, outside, name):
+                name=st.sampled_from(['s2p', 'alpha', 's2p_live']), seed_journaled=st.sampled_from([True, True, False]))
+    def a_sleeve(self, weights, seed, band, outside, name, seed_journaled):
         # The table also holds the journal of another sleeve, which holds two of the same names - under
         # the name `s2p` whenever this sleeve is called something else, so that a rebalancer that reads
         # or writes `s2p` whatever it is asked finds 1,000 AAA there, or leaves its rows there.
+        # One sleeve in three begins BEHIND: last month's batch filled and was never journaled - in names
+        # its targets may not hold (a seed is drawn from all four names, the weights hold two or three),
+        # which is where a journal check that looks only at the names being planned does not look.
         self.sleeve = Sleeve(weights, seed=seed, band=band, outside=outside, name=name,
-                             neighbour='s2p' if name != 's2p' else 's2p_live')
+                             neighbour='s2p' if name != 's2p' else 's2p_live', seed_journaled=seed_journaled)
 
     # -- the strategy ----------------------------------------------------------------------------
     @precondition(lambda self: self.sleeve.decisions < len(SESSIONS))
@@ -1771,6 +1827,31 @@ class SleeveMachine(RuleBasedStateMachine):
         target = dict(self.sleeve.target)
         self.sleeve.decide_again()
         assert self.sleeve.target == target
+
+    @precondition(lambda self: self.sleeve.decisions < len(SESSIONS) and self.sleeve.is_idle())
+    @rule(weights=st.sampled_from(WEIGHTS))
+    def the_next_decision_rotates(self, weights):
+        """A new targets file with OTHER weights: names leave the targets and names enter them - the
+        day a journal check that looks only at the names being planned stops seeing the name the
+        sleeve bought and has not journaled. Only while nothing of the sleeve's is open or working:
+        the property of this file is stated against ONE target a name, and shares asked for under
+        the old target would be measured against the new."""
+        self.sleeve.decide_again(weights)
+        assert self.sleeve.asked_twice() == {}               # a decision asks for nothing by itself
+
+    # -- the operator, by hand -------------------------------------------------------------------
+    @precondition(lambda self: self._typed_by_hand < 2 and any(self.sleeve.room(name) for name in PRICES))
+    @rule(data=st.data())
+    def a_proposal_is_typed_into_the_group_by_hand(self, data):
+        """`mmr propose ... --group sleeve_<name>` for a part of what the sleeve still wants in a name
+        (never more: the operator's own hand asks for nothing twice either). The row carries nothing
+        of a batch - no rebalance source, no metadata - and is the sleeve's like any other: open, it
+        blocks a new batch; approved, its order is working; filled, it is inventory to journal."""
+        name = data.draw(st.sampled_from([name for name in sorted(PRICES) if self.sleeve.room(name)]))
+        room = self.sleeve.room(name)
+        shares = data.draw(st.one_of(st.just(abs(room)), st.integers(1, abs(room))))
+        self.sleeve.typed_by_hand(name, 'BUY' if room > 0 else 'SELL', shares)
+        self._typed_by_hand += 1
 
     # -- the rebalancer --------------------------------------------------------------------------
     @precondition(lambda self: self._what_a_plan_reads() != self._planned_in)
@@ -1861,6 +1942,15 @@ class SleeveMachine(RuleBasedStateMachine):
     @rule(data=st.data())
     def cancel(self, data):
         self.sleeve.broker.cancel(data.draw(st.sampled_from(self.sleeve.broker.working_orders())).order_id)
+
+    @precondition(lambda self: self._other_statuses < 2 and self.sleeve.broker.working_orders())
+    @rule(data=st.data())
+    def the_broker_has_another_status_for_a_working_order(self, data):
+        """Not acknowledged yet, a cancel not confirmed, a modification in flight: an order that is not
+        over is working in whatever status the broker has for it - it can still fill, and be cancelled."""
+        order = data.draw(st.sampled_from(self.sleeve.broker.working_orders()))
+        order.status = data.draw(st.sampled_from(NOT_OVER_AND_NOT_THE_MODELS))
+        self._other_statuses += 1
 
     @precondition(lambda self: self._outside_trades < 2)
     @rule(shares=st.sampled_from([15.0, 40.0, -15.0, -40.0]))
