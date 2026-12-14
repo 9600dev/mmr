@@ -182,10 +182,13 @@ _PERMANENT_TEXTS = [
 ]
 
 _WP25_PATH_IN_TEXT = (
-    'WP-25 finding (no BUG id yet): the classification searches the whole error text, and DuckDB puts the file '
-    'path in it - a database whose path contains "lock" or "conflict" has every permanent open failure retried '
-    'for the whole 55-110 s budget (trader/data/lock_retry.py is_lock_contention, called at '
-    'trader/data/duckdb_store.py:176; the same test is inline at db_backup.py:206 and db_compact.py:67)')
+    'BUG-144 (WP-25 finding; the owner\'s): the pure classifier searches the whole text it is given, and DuckDB '
+    'puts the file path in its errors - a text about a file whose path contains "lock" or "conflict" is read as '
+    'a held file whatever went wrong (trader/data/lock_retry.py is_lock_contention; its contract and two passing '
+    'properties of this file require exactly that). Since BUG-127 was repaired the store does not hand it such a '
+    'text: DuckDBConnection.execute_atomic takes its own path out first (the next test), and so do the copies '
+    'of the rule in db_backup.backup_database and db_compact._retry_on_lock. Whether this property is retired, '
+    're-pointed at the path-aware call, or the classifier changed, is the owner\'s decision')
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=_WP25_PATH_IN_TEXT)
