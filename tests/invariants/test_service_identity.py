@@ -1273,3 +1273,194 @@ class TestWhatMustHoldAndDoesNotYet:
                 if resolved.refusal is None and resolved.written_back[0] != 'paper':
                     selected_live.append((cell.labels, resolved.written_back))
         assert not selected_live, f'{len(selected_live)} cells, e.g. {selected_live[:2]}'
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 4. The two start instants: what the executor asks the trader before an opening
+#    (added 2026-12-15 with owner decision 14a - nothing above this line was edited)
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# Everything above resolves both services from ONE file and ONE environment, so it cannot say
+# the harm it opens with - "an executor that believes it is paper beside a trader pinned to a
+# live account" - for two processes started at two instants, each from an environment of its
+# own. The lattice has no cell for that. Since decision 14a ("live rules unless the trader
+# states a paper account AND the executor's mode is paper ... unreadable identity refuses
+# opens, never a close") the executor asks the trader (`get_trading_identity`) before each
+# opening, and what must hold is stated here:
+#
+#   a. Over the pure rule, exhaustively: for ALL statements a trader can make - and the ones
+#      it cannot - and both executor modes, `opening_rules` answers `paper` only when the
+#      executor's own mode is paper AND the statement is whole AND its mode is exactly `paper`
+#      AND its account is a paper account; `unreadable` for everything that is not a whole,
+#      self-consistent statement; never `paper` beside mode `live` or an account that is not
+#      a paper account.
+#   b. Through the real AutoExecutor, for drawn statements, modes, arming and `paper_only`: a
+#      BUY reaches `propose` only if (paper rules) or (live rules, armed, and the strategy is
+#      not `paper_only`); it reaches nothing when the trader states nothing that can be read.
+#   c. The other half: for ALL drawn statements, unreadable ones included, a SELL of an
+#      attributed holding reaches the broker exactly as it does beside a paper trader, and
+#      the trader is not asked.
+
+import tempfile                                                         # noqa: E402
+
+import pandas as pd                                                     # noqa: E402
+from hypothesis import HealthCheck                                      # noqa: E402
+
+from review.test_review_strategy_contract import LifecycleSDK, TS, make_work   # noqa: E402
+from trader.objects import Action                                       # noqa: E402
+from trader.trading.signal_decision import opening_rules                # noqa: E402
+
+OWNER, CONID = 'orb_test', 1111
+
+MODES = ['paper', 'live', 'Paper', 'PAPER', ' paper', '', None, 7, True]
+FLAGS = [True, False, None, 1, 0, 'true', 'True']
+ACCOUNTS = ['DU1234567', 'DF1234567', 'U12345678', 'F1234567', 'du1234567', ' DU1234567', '', None, 7]
+BOOTS = ['0123456789abcdef0123456789abcdef', '', None]
+FIELDS = ('account', 'paper_account', 'mode', 'boot_id')
+
+
+def every_statement():
+    """Every mapping of the four fields over the values above, each of them with one field
+    missing, and four things that are not mappings."""
+    for account, flag, mode, boot in itertools.product(ACCOUNTS, FLAGS, MODES, BOOTS):
+        whole = {'account': account, 'paper_account': flag, 'mode': mode, 'boot_id': boot}
+        yield whole
+        for field in FIELDS:
+            yield {key: value for key, value in whole.items() if key != field}
+    yield from (None, [], 'paper', 7)
+
+
+def states_paper(statement) -> bool:
+    """The statement of a paper trader, said without the function under test: the four fields,
+    mode the word ``paper``, an account that is text beginning with D, the flag True, a boot."""
+    return (isinstance(statement, dict) and set(statement) == set(FIELDS)
+            and statement['mode'] == 'paper' and statement['paper_account'] is True
+            and isinstance(statement['account'], str) and statement['account'].startswith('D')
+            and isinstance(statement['boot_id'], str) and statement['boot_id'] != '')
+
+
+def states_live_readably(statement) -> bool:
+    """A whole statement that is not a paper trader's: mode ``live``, or an account that is
+    not a paper account - said consistently (the flag is what the account's first letter says)."""
+    if not (isinstance(statement, dict) and set(statement) == set(FIELDS)):
+        return False
+    account, flag, mode, boot = (statement[field] for field in FIELDS)
+    if not (isinstance(account, str) and account and isinstance(boot, str) and boot):
+        return False
+    if type(flag) is not bool or flag is not account.startswith('D'):
+        return False
+    return type(mode) is str and mode in ('paper', 'live') and not (mode == 'paper' and flag)
+
+
+class TestTheRuleOverEveryStatement:
+    def test_paper_rules_need_the_executors_mode_the_traders_mode_and_the_traders_account(self):
+        counted = {'paper': 0, 'live': 0, 'unreadable': 0}
+        for own, statement in itertools.product((True, False), every_statement()):
+            rules, why = opening_rules(own, statement)
+            counted[rules] += 1
+            expected = ('paper' if own and states_paper(statement)
+                        else 'live' if states_paper(statement) or states_live_readably(statement)
+                        else 'unreadable')
+            assert rules == expected, (own, statement, rules, why)
+            assert isinstance(why, str) and why
+        assert counted['paper'] == 2 and counted['live'] > 10 and counted['unreadable'] > 10_000
+
+    def test_never_paper_rules_beside_a_trader_that_states_live_or_a_live_account_or_nothing(self):
+        for own, statement in itertools.product((True, False), every_statement()):
+            rules, _ = opening_rules(own, statement)
+            if rules != 'paper':
+                continue
+            assert own is True
+            assert statement['mode'] == 'paper' and statement['paper_account'] is True
+            assert statement['account'].startswith('D')
+
+
+# ── through the real executor ────────────────────────────────────────────────────────────────
+
+class StatedTrader(LifecycleSDK):
+    def __init__(self, statement):
+        super().__init__()
+        self.statement = statement
+        self.identity_reads = 0
+
+    def trading_identity(self, timeout=2.0):
+        self.identity_reads += 1
+        if self.statement == 'raises':
+            raise TimeoutError('no reply')
+        return dict(self.statement) if isinstance(self.statement, dict) else self.statement
+
+
+PAPER = {'account': 'DU1234567', 'paper_account': True, 'mode': 'paper', 'boot_id': 'b' * 32}
+statements = st.one_of(
+    st.just(PAPER),
+    st.sampled_from(['raises', None, 'paper', [], {}]),
+    st.fixed_dictionaries({
+        'account': st.sampled_from(['DU1234567', 'DF1234567', 'U12345678', 'F1234567', '', 'du1234567']),
+        'paper_account': st.sampled_from([True, False, None, 1]),
+        'mode': st.sampled_from(['paper', 'live', 'Paper', '']),
+        'boot_id': st.sampled_from(['b' * 32, 'c' * 32, '']),
+    }),
+    st.fixed_dictionaries({'account': st.just('DU1234567'), 'paper_account': st.just(True), 'mode': st.just('paper')}),
+)
+
+
+def _executor(trader, own_paper, armed):
+    patch = pytest.MonkeyPatch()
+    patch.delenv('MMR_AUTO_EXECUTE_DISABLED', raising=False)
+    patch.setenv('MMR_PROTECTIVE_STOP_PCT', '8')
+    if armed:
+        patch.setenv(AutoExecutor.LIVE_ARM_ENV, '1')
+    else:
+        patch.delenv(AutoExecutor.LIVE_ARM_ENV, raising=False)
+    patch.setattr(AutoExecutor, '_now_utc',
+                  lambda self: (TS.tz_localize('UTC') + pd.Timedelta(seconds=70)).to_pydatetime())
+    directory = tempfile.TemporaryDirectory()
+    ex = AutoExecutor(f'{directory.name}/state.duckdb', paper_trading=own_paper, cooldown_seconds=300,
+                      sdk_factory=lambda: trader)
+    ex._reconciled = True
+    return ex, patch, directory
+
+
+class TestThroughTheRealExecutor:
+    @given(statement=statements, own_paper=st.booleans(), armed=st.booleans(), paper_only=st.booleans())
+    @settings(max_examples=60, deadline=None, suppress_health_check=list(HealthCheck))
+    def test_an_open_reaches_propose_only_under_paper_rules_or_live_rules_armed_and_not_paper_only(
+            self, statement, own_paper, armed, paper_only):
+        trader = StatedTrader(statement)
+        ex, patch, directory = _executor(trader, own_paper, armed)
+        try:
+            ex._process_signal(make_work(quantity=140, paper_only=paper_only))
+        finally:
+            patch.undo()
+            directory.cleanup()
+        paper_rules = own_paper and states_paper(statement)
+        live_rules = not paper_rules and (states_paper(statement) or states_live_readably(statement))
+        may_open = paper_rules or (live_rules and armed and not paper_only)
+        opened = [call['action'] for call in trader.propose_calls]
+        assert opened == (['BUY'] if may_open else []), (statement, own_paper, armed, paper_only)
+        assert len(trader.approve_calls) == len(opened)
+        if not (states_paper(statement) or states_live_readably(statement)):
+            assert opened == [], 'an open beside a trader that states nothing that can be read'
+
+    @given(statement=statements)
+    @settings(max_examples=40, deadline=None, suppress_health_check=list(HealthCheck))
+    def test_a_sell_of_an_attributed_holding_reaches_the_broker_as_it_does_beside_a_paper_trader(self, statement):
+        wires = []
+        for stated in (PAPER, statement):
+            trader = StatedTrader(PAPER)
+            ex, patch, directory = _executor(trader, True, False)
+            try:
+                ex._process_signal(make_work(quantity=140))
+                trader.statement = stated
+                reads = trader.identity_reads
+                ex._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
+            finally:
+                patch.undo()
+                directory.cleanup()
+            assert trader.identity_reads == reads, 'the trader was asked for its identity by a close'
+            wires.append(([(call['action'], call['quantity'], call['symbol']) for call in trader.propose_calls],
+                          list(trader.approve_calls), list(trader.cancel_calls),
+                          [{key: value for key, value in call.items() if key != 'client_intent_id'}
+                           for call in trader.protective_calls],
+                          trader.broker.get(CONID)))
+        assert wires[0] == wires[1]
+        assert wires[0][0] == [('BUY', 140, 'WDS'), ('SELL', 140, 'WDS')] and wires[0][4] == 0
