@@ -210,6 +210,8 @@ CENSUS = [
     ('Trader._load_reservations', 'asyncio.to_thread(self.server_order_journal)', 1, SIDECAR_S, SIDECAR),
     ('Trader._load_reservations', 'asyncio.to_thread(journal.list_reservations)', 1, SIDECAR_S, SIDECAR),
     ('Trader._load_reservations', 'asyncio.to_thread(journal.reservations)', 1, SIDECAR_S, SIDECAR),
+    # the record of a settlement the operator made while the journal was down (decision 17b)
+    ('Trader._load_reservations', 'asyncio.to_thread(journal.record_settlement)', 1, SIDECAR_S, SIDECAR),
     ('Trader._probe_journal_if_degraded', 'asyncio.to_thread(self.server_order_journal)', 1, SIDECAR_S, SIDECAR),
     ('Trader._probe_journal_if_degraded', 'asyncio.to_thread(journal.reservations)', 1, SIDECAR_S, SIDECAR),
     ('Trader.reserve_broker_order', 'asyncio.to_thread(self.server_order_journal)', 1, SIDECAR_S, SIDECAR),
@@ -394,6 +396,10 @@ REPEATED = [
     # the record of a reservation IB never acknowledged: one sidecar write for each that is settled
     ('Trader.unobserved_reduction_quantity', 'asyncio.to_thread(journal.record_settlement)', 1,
      'once per phantom reservation'),
+    # the record of a settlement the operator made while the journal was down: one sidecar write for each
+    # that this process still holds in memory, on every reservation read until it is written
+    ('Trader._load_reservations', 'asyncio.to_thread(journal.record_settlement)', 1,
+     'once per operator settlement taken in memory and not yet in the journal'),
 ]
 
 
