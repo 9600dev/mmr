@@ -1,4 +1,5 @@
-"""Invariant spec: a safety setting that is written down is in force, or the service does not start.
+"""Invariant spec: a safety setting that is written down is in force, or the service does not start,
+or it starts and sends no opening order.
 
 THE HARM
     An operator writes ``require_proposal_approval: true``, an approver threshold or a risk
@@ -13,7 +14,10 @@ WHAT IS STATED
     ``Container`` and the REAL ``Trader`` constructor (``container.resolve(Trader)``, as
     trader_service.py does):
 
-        the policy in force is at least as strict as the one written, or startup refuses.
+        the policy in force is at least as strict as the one written, or startup refuses,
+        or the started service refuses every opening (owner decision 15, 2026-12-13: "start,
+        ERROR, refuse opens (never exits) until the file is understood" - a refusal to start
+        takes the service's exits with it).
 
     Holding today, and stated so that it stays so:
       * every policy value written correctly reaches the Trader (before this file no test
@@ -24,15 +28,17 @@ WHAT IS STATED
         threshold should be is never read as "tier off";
       * every risk limit written under ``risk_limits`` is the limit loaded.
 
-    Failing today, xfail(strict), all one defect (BUG-90):
-      * a misspelt policy KEY is ignored without a word;
-      * a misspelt ``risk_limits`` SECTION name loads code defaults without a word;
-      * a threshold that is negative, text or a boolean is stored as written.
+    Failing until 2026-12-15, all one defect (BUG-90), and holding since in the third form -
+    the service starts, says so at ERROR and refuses every opening while the finding stands
+    (``Trader.opening_config_error``, asked by the shared opening policy and at the placement
+    chokepoint; never for an exit):
+      * a misspelt policy KEY was ignored without a word;
+      * a misspelt ``risk_limits`` SECTION name loaded code defaults without a word;
+      * a threshold that is negative, text or a boolean was stored as written.
     NaN and infinity as the threshold are the register's BUG-28 and are not repeated here.
 
-    What the fix is - refuse unknown top-level keys, validate the policy parameters at
-    construction - is the owner's (wave-2 register, decision 15). This file only says what
-    must be true afterwards.
+    What the fix is was the owner's (wave-2 register, decision 15): start and refuse opens,
+    0 the only off for the approver tier. This file only says what must be true afterwards.
 
     IN EITHER MODE. Every statement - the ones that hold and the ones that fail - is made
     for the paper account and for the live one, and for each way a service is told its
@@ -110,9 +116,6 @@ GATE, TIER, TTL = 'require_proposal_approval', 'approver_required_above_usd', 'p
 POLICY_KEYS = (GATE, TIER, TTL)
 SECTION = 'risk_limits'
 _SETTINGS = settings(max_examples=60, deadline=None)
-# For the three properties that fail today: every generated document is a counterexample, so
-# minimising the first one found only costs time. Restore shrinking with the xfail markers.
-_UNSHRUNK = settings(max_examples=60, deadline=None, phases=(Phase.explicit, Phase.reuse, Phase.generate))
 
 REFUSED = 'REFUSED'
 
@@ -179,6 +182,18 @@ def in_force(trader, key, written) -> bool:
         return (isinstance(held, (int, float)) and not isinstance(held, bool)
                 and held == written and tier_is_off(trader) is (written == 0))
     return trader.proposal_ttl == dt.timedelta(hours=written)
+
+
+def refuses_opens(trader) -> bool:
+    """The third way a written policy is honoured (owner decision 15): the service started,
+    and it refuses every order the server classifies as an OPENING - ``opening_config_error``
+    is what ``Trader.margin_checks`` and the placement chokepoint ask before one goes out. An
+    exit is never asked."""
+    return trader is not REFUSED and trader.opening_config_error() is not None
+
+
+def a_negative_number(written) -> bool:
+    return isinstance(written, (int, float)) and not isinstance(written, bool) and written < 0
 
 
 positive_money = st.one_of(st.integers(min_value=1, max_value=10 ** 9),
@@ -334,53 +349,56 @@ def misspelt_policy_keys(known):
 
 
 class TestWrittenWronglyAndSilentlyNotInForce:
-    @pytest.mark.xfail(strict=True, reason='BUG-90: a top-level trader.yaml key that matches no constructor parameter is '
-                                           'ignored without a log record at any level, so `require_proposal_aproval: true` '
-                                           'leaves the gate off and `approver_required_above_usd_: 5000` the tier off')
     @given(data=st.data())
-    @_UNSHRUNK
+    @_SETTINGS
     def test_a_misspelt_policy_key_refuses_to_start_or_is_in_force(self, site, data):
         template, _ = site
         key, misspelt = data.draw(misspelt_policy_keys(frozenset(template)))
         trader = start(site, {misspelt: STRICT[key]}, remove=(key,))
-        assert trader is REFUSED or in_force(trader, key, STRICT[key]), \
-            f'`{misspelt}: {STRICT[key]}` started with {key} not in force'
+        assert trader is REFUSED or in_force(trader, key, STRICT[key]) or refuses_opens(trader), \
+            f'`{misspelt}: {STRICT[key]}` started with {key} not in force and openings not refused'
 
-    @pytest.mark.xfail(strict=True, reason='BUG-90: a misspelt risk_limits SECTION name (`risk_limit:`) loads the code '
-                                           'defaults with no log record at any level; only a typo INSIDE the '
-                                           'section is reported')
     @given(data=st.data())
-    @_UNSHRUNK
+    @_SETTINGS
     def test_a_misspelt_risk_limits_section_refuses_to_start_or_is_in_force(self, site, data):
         template, path = site
         misspelt = data.draw(one_slip_of_the_hand(SECTION, frozenset(template) | {SECTION}))
         written = {'max_open_orders': 1, 'max_daily_loss': 50.0}        # stricter than the defaults (15 / 1000.0)
         trader = start(site, {misspelt: written})
         loaded = RiskLimits.load(str(path))
-        assert trader is REFUSED or (loaded.max_open_orders, loaded.max_daily_loss) == (1, 50.0), \
+        assert (trader is REFUSED or (loaded.max_open_orders, loaded.max_daily_loss) == (1, 50.0)
+                or refuses_opens(trader)), \
             f'`{misspelt}:` started on max_open_orders={loaded.max_open_orders}, max_daily_loss={loaded.max_daily_loss}'
 
-    @pytest.mark.xfail(strict=True, reason='BUG-90: YAML values reach Trader.__init__ untyped and '
-                                           'approver_required_above_usd is stored with no validation: a negative '
-                                           'threshold switches the tier off, and text or a boolean is kept as written')
     @given(written=st.one_of(
         st.integers(min_value=-10 ** 9, max_value=-1),
         st.floats(max_value=-0.01, min_value=-1e9, allow_nan=False, allow_infinity=False),
         st.sampled_from(['5,000', '5000', '$5000', '5k', 'five thousand']),
         st.just(True)))
-    @_UNSHRUNK
+    @_SETTINGS
     def test_a_threshold_that_is_not_an_amount_refuses_to_start(self, site, written):
-        """Negative, text, a boolean: none of them is a threshold. The Trader must not be
-        constructed holding one (the risk limits already refuse all three: coerce_limit)."""
+        """Negative, text, a boolean: none of them is a threshold. The Trader is not
+        constructed holding one, or it refuses every opening while it does (decision 15; the
+        risk limits already refuse all three: coerce_limit)."""
         trader = start(site, {TIER: written})
-        assert trader is REFUSED, f'started holding approver_required_above_usd={trader.approver_required_above_usd!r}'
+        assert trader is REFUSED or refuses_opens(trader), \
+            f'started holding approver_required_above_usd={trader.approver_required_above_usd!r}, and opens'
+        assert trader is REFUSED or a_negative_number(written) or not tier_is_off(trader)
 
     # ── the last two statements again, for a fix that lands somewhere else ──────────────────────
-    # A strict xfail is also a message to whoever fixes the defect: it turns XPASS and says
-    # "remove me". The two markers above say it for a fix that makes START-UP refuse: an
-    # unknown top-level key refused by the Container, and the threshold validated in the
-    # constructor so that NO text is a threshold. Two other reasonable fixes leave them silent,
-    # so each statement is made once more in the form that fix satisfies.
+    # (Written while these failed, under strict xfail markers.) A strict xfail is also a
+    # message to whoever fixes the defect: it turns XPASS and says "remove me". The two
+    # markers above said it for a fix that makes START-UP refuse: an unknown top-level key
+    # refused by the Container, and the threshold validated in the constructor so that NO text
+    # is a threshold. Two other reasonable fixes left them silent, so each statement is made
+    # once more in the form that fix satisfies. The fix the owner chose (decision 15) is a
+    # third: the service starts and refuses every opening - which each statement now admits.
+    #
+    # The tier's own enforcement point is held to the same for text and a boolean (asked with
+    # or without a key it answers a refusal). For a NEGATIVE number it is not: that point
+    # still reads one as "off" (tests/test_tier_wiring.py requires it; handed back to the
+    # owner, 'decision needed: 15, the negative threshold at the tier'), and what refuses the
+    # opening of a service started with one is the finding.
     #
     #   * The misspelt SECTION refused where the limits are READ (RiskLimits.load raising, which
     #     ends Trader.connect()). In the test above that refusal is raised by the test's own
@@ -396,11 +414,8 @@ class TestWrittenWronglyAndSilentlyNotInForce:
     #     pin of today's accident, does not allow: the owner's to revise with the fix,
     #     decision 15.)
 
-    @pytest.mark.xfail(strict=True, reason='BUG-90: a misspelt risk_limits SECTION name (`risk_limit:`) loads the code '
-                                           'defaults with no log record at any level - neither start-up nor the '
-                                           'reader of the limits refuses it')
     @given(data=st.data())
-    @_UNSHRUNK
+    @_SETTINGS
     def test_a_misspelt_risk_limits_section_is_refused_wherever_it_is_read_or_is_in_force(self, site, data):
         """The section statement, with a refusal by the READER of the limits counted as the
         refusal it is: Trader.connect() calls RiskLimits.load and startup ends there."""
@@ -412,24 +427,24 @@ class TestWrittenWronglyAndSilentlyNotInForce:
             loaded = RiskLimits.load(str(path))
         except Exception:       # noqa: BLE001 - refused where the limits are read
             return
-        assert trader is REFUSED or (loaded.max_open_orders, loaded.max_daily_loss) == (1, 50.0), \
+        assert (trader is REFUSED or (loaded.max_open_orders, loaded.max_daily_loss) == (1, 50.0)
+                or refuses_opens(trader)), \
             f'`{misspelt}:` started on max_open_orders={loaded.max_open_orders}, max_daily_loss={loaded.max_daily_loss}'
 
-    @pytest.mark.xfail(strict=True, reason='BUG-90: approver_required_above_usd is stored with no validation: a negative '
-                                           'threshold switches the tier off, and a boolean or text that is not a number '
-                                           'is kept as written')
     @given(written=st.one_of(
         st.integers(min_value=-10 ** 9, max_value=-1),
         st.floats(max_value=-0.01, min_value=-1e9, allow_nan=False, allow_infinity=False),
         st.sampled_from(['5,000', '$5000', '5k', '5 000', 'five thousand']),
         st.just(True)))
-    @_UNSHRUNK
+    @_SETTINGS
     def test_a_threshold_that_no_reading_makes_an_amount_refuses_to_start(self, site, written):
         """Negative, a boolean, text that is not a number: whatever a fix decides about
-        numeric text, none of these is an amount, and the Trader must not be constructed
-        holding one."""
+        numeric text, none of these is an amount, and the Trader is not constructed holding
+        one - or it refuses every opening while it does (decision 15)."""
         trader = start(site, {TIER: written})
-        assert trader is REFUSED, f'started holding approver_required_above_usd={trader.approver_required_above_usd!r}'
+        assert trader is REFUSED or refuses_opens(trader), \
+            f'started holding approver_required_above_usd={trader.approver_required_above_usd!r}, and opens'
+        assert trader is REFUSED or a_negative_number(written) or not tier_is_off(trader)
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
@@ -1447,9 +1462,9 @@ class TestWrittenWronglyIsRefusedOrStricterInEitherMode:
             assert trader is REFUSED or (not tier_is_off(trader) and on_the_account_it_was_told(trader, how))
 
 
-# The statements that fail today (BUG-90), for each mode. They are made per MODE and not once
-# for both, so that a fix which holds in one mode only turns that mode's markers XPASS and
-# leaves the other's standing; within a mode the way it is named is drawn.
+# The statements that failed until 2026-12-15 (BUG-90), for each mode. They are made per MODE
+# and not once for both, so that a fix which holds in one mode only fails the other's; within
+# a mode the way it is named is drawn.
 
 def _told_it_is(mode: str):
     return st.sampled_from([how for how, way in WAYS.items() if way.paper is (mode == 'paper')])
@@ -1460,26 +1475,21 @@ EITHER_MODE = pytest.mark.parametrize('mode', ['paper', 'live'])
 
 class TestWrittenWronglyAndSilentlyNotInForceInEitherMode:
     @EITHER_MODE
-    @pytest.mark.xfail(strict=True, reason='BUG-90, in either mode and however the mode is named: a top-level '
-                                           'trader.yaml key that matches no constructor parameter is ignored without a '
-                                           'log record at any level')
     @given(data=st.data())
-    @_UNSHRUNK
+    @_SETTINGS
     def test_a_misspelt_policy_key_refuses_to_start_or_is_in_force(self, site, mode, data):
         template, _ = site
         how = data.draw(_told_it_is(mode))
         key, misspelt = data.draw(misspelt_policy_keys(frozenset(template)))
         with told(how) as the_mode:
             trader = start(site, {**the_mode, misspelt: STRICT[key]}, remove=(key,))
-            assert trader is REFUSED or in_force(trader, key, STRICT[key]), \
-                f'{how}: `{misspelt}: {STRICT[key]}` started with {key} not in force'
+            assert trader is REFUSED or in_force(trader, key, STRICT[key]) or (
+                refuses_opens(trader) and on_the_account_it_was_told(trader, how)), \
+                f'{how}: `{misspelt}: {STRICT[key]}` started with {key} not in force and openings not refused'
 
     @EITHER_MODE
-    @pytest.mark.xfail(strict=True, reason='BUG-90, in either mode and however the mode is named: a misspelt '
-                                           'risk_limits SECTION name loads the code defaults with no log record at '
-                                           'any level - neither start-up nor the reader of the limits refuses it')
     @given(data=st.data())
-    @_UNSHRUNK
+    @_SETTINGS
     def test_a_misspelt_risk_limits_section_is_refused_wherever_it_is_read_or_is_in_force(self, site, mode, data):
         template, path = site
         how = data.draw(_told_it_is(mode))
@@ -1491,23 +1501,23 @@ class TestWrittenWronglyAndSilentlyNotInForceInEitherMode:
                 loaded = RiskLimits.load(str(path))
             except Exception:       # noqa: BLE001 - refused where the limits are read
                 return
-        assert trader is REFUSED or (loaded.max_open_orders, loaded.max_daily_loss) == (1, 50.0), \
+            on_its_account = trader is not REFUSED and on_the_account_it_was_told(trader, how)
+        assert (trader is REFUSED or (loaded.max_open_orders, loaded.max_daily_loss) == (1, 50.0)
+                or (refuses_opens(trader) and on_its_account)), \
             f'{how}: `{misspelt}:` started on max_open_orders={loaded.max_open_orders}, max_daily_loss={loaded.max_daily_loss}'
 
     @EITHER_MODE
-    @pytest.mark.xfail(strict=True, reason='BUG-90, in either mode and however the mode is named: '
-                                           'approver_required_above_usd is stored with no validation - a negative '
-                                           'threshold switches the tier off, and a boolean or text that is not a number '
-                                           'is kept as written')
     @given(data=st.data(), written=st.one_of(
         st.integers(min_value=-10 ** 9, max_value=-1),
         st.floats(max_value=-0.01, min_value=-1e9, allow_nan=False, allow_infinity=False),
         st.sampled_from(['5,000', '$5000', '5k', '5 000', 'five thousand']),
         st.just(True)))
-    @_UNSHRUNK
+    @_SETTINGS
     def test_a_threshold_that_no_reading_makes_an_amount_refuses_to_start(self, site, mode, data, written):
         how = data.draw(_told_it_is(mode))
         with told(how) as the_mode:
             trader = start(site, {**the_mode, TIER: written})
-        assert trader is REFUSED, \
-            f'{how}: started holding approver_required_above_usd={trader.approver_required_above_usd!r}'
+            on_its_account = trader is not REFUSED and on_the_account_it_was_told(trader, how)
+        assert trader is REFUSED or (refuses_opens(trader) and on_its_account), \
+            f'{how}: started holding approver_required_above_usd={trader.approver_required_above_usd!r}, and opens'
+        assert trader is REFUSED or a_negative_number(written) or not tier_is_off(trader)
