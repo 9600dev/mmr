@@ -72,6 +72,7 @@ import json
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import math
+import numbers
 import os
 import reactivex as rx
 import reactivex.operators as ops
@@ -5600,6 +5601,24 @@ class Trader():
         opening_is_a_read = False
 
         if not is_exit:
+            # An OPENING whose quantity is not a number - text, as a raw RPC
+            # caller can send it - is malformed, and is refused here, before
+            # the broker is asked anything. The structural check above reads
+            # a quantity as the broker's encoder would (text '100' is 100),
+            # so BUY '100' from flat went on to a margin preview and then
+            # failed on an internal error where the gate valued it
+            # (BUG-416). Deliberately after classification, like the leg
+            # rules below: an exit with such a quantity is placed as it was
+            # (whether it should be is not decided here). numbers.Real is
+            # what the path works with (int, float, the numpy numbers); a
+            # Decimal is not one and failed the same way.
+            if isinstance(quantity, bool) or not isinstance(quantity, numbers.Real):
+                logging.warning(
+                    'refusing an opening order whose quantity is not a number before the '
+                    'broker is asked anything: %r (%s)', quantity, type(quantity).__name__)
+                return SuccessFail.fail(
+                    error=f'structurally malformed order — quantity {quantity!r} is '
+                          f'{type(quantity).__name__}, not a number')
             # Exit-leg geometry, for OPENING entries only: a stop on the wrong
             # side of a limit entry, or an inverted bracket, fires the moment
             # the entry fills. Deliberately after classification — a closing
