@@ -18,8 +18,8 @@ refused trim - an exit - as FINAL, and the same plan run again would be
 answered with the stored refusal instead of being sent. This file pins the
 filing, case by case, so that the words can change and the filing cannot.
 
-The words themselves are the last test: a strict expected failure until
-they change.
+The words themselves are the last test (a strict expected failure until
+they changed): 'DEFERRED: trim not sent: <reason>; nothing was sent'.
 
 ONE refusal keeps the old sentence, and is not among the cases here: the
 chokepoint's typed "order not sent" (the IB socket was not connected when
@@ -129,7 +129,9 @@ async def test_a_trim_whose_receipt_did_not_arrive_stays_unknown_with_its_order(
         broker.lose_receipt(lambda sent: sent.order_type == 'MKT', reaches_broker=reaches_broker)
         trim = await stack.api.resize_position(audit(), 50, client_intent_id='trim')
 
-        assert not trim.is_success() and trim.error.startswith('UNKNOWN: intent trim: ')
+        assert not trim.is_success()
+        assert trim.error.startswith('UNKNOWN: intent trim: UNKNOWN: resize submission requires reconciliation: ')
+        assert 'trim not sent' not in trim.error and 'nothing was sent' not in trim.error
         assert trim.not_submitted is not True
         row = stack.journal('trim')
         assert row['status'] == 'UNKNOWN' and len(row['orders']) == 1
@@ -142,9 +144,6 @@ async def test_a_trim_whose_receipt_did_not_arrive_stays_unknown_with_its_order(
         stack.close()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-187: a trim that sent nothing is answered "UNKNOWN: resize submission requires reconciliation: '
-    '<reason>" - words that send the operator off to reconcile an order that does not exist'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', list(NOT_SENT))
 async def test_a_trim_that_sent_nothing_says_so_and_not_that_it_needs_reconciling(tmp_path, case):

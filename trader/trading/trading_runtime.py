@@ -5952,6 +5952,27 @@ class Trader():
             trade = await asyncio.wait_for(observable.pipe(ops.take(1)), timeout=8.0)
         except Exception as ex:
             failure = f'UNKNOWN: resize submission requires reconciliation: {ex}'
+            # A trim refused BEFORE any broker order was reserved for it - no
+            # route, a malformed order, no order id, the shares held by an
+            # earlier send - sent nothing, and "requires reconciliation" sent
+            # the operator off to reconcile an order that does not exist
+            # while the same reply was marked "nothing was sent" (BUG-187).
+            # It says so, with the refusal's own reason. WORDS ONLY: the lead
+            # keeps a marker the filing rule reads (_is_transient_refusal),
+            # so the request is filed as before - it may be asked again under
+            # the same id - where a bare refusal would be filed final.
+            #
+            # "No order was reserved" is this process's own memory of the
+            # orders it reserved under the request (reserve_broker_order).
+            # The UNKNOWN words stay for everything else: an order was
+            # reserved (a lost receipt, the 8 s wait running out), a request
+            # with no id to remember it under, and the chokepoint's typed
+            # "order not sent" refusal - an order WAS reserved for that one
+            # and released when the closed socket refused the hand-over.
+            intent_id = _CURRENT_INTENT.get()
+            if (intent_id and not isinstance(ex, OrderNotSentRefusal)
+                    and not (getattr(self, '_intents_with_reserved_orders', None) or {}).get(intent_id)):
+                failure = f'DEFERRED: trim not sent: {ex}; nothing was sent'
         # What the trim's placement cancelled, read by the placement that
         # caused it and still under its hold of the order lock (BUG-276).
         # "No working exit" was decided above from IB's answer to THIS

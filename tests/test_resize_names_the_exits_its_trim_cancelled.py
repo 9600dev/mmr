@@ -262,7 +262,7 @@ async def test_a_failed_trim_names_the_exit_it_cancelled_and_places_nothing_for_
         if failure == 'no order id':
             # this failure's text carries the trader's state, its clock included: the first line is compared
             assert trim.error.splitlines()[0] == bare.error.splitlines()[0]
-            assert bare.error.startswith('UNKNOWN: resize submission requires reconciliation: ')
+            assert bare.error.startswith('DEFERRED: trim not sent: place_order()')
         else:
             assert trim.error == bare.error.rstrip('.') + '.' + sentence
         assert not any(word in sentence for word in FILING_WORDS)

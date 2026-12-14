@@ -504,8 +504,12 @@ async def test_a_resize_beside_an_unconfirmed_close_sends_nothing(tmp_path):
         trim = await stack.api.resize_position(audit(), 50, client_intent_id='trim')
 
         assert not trim.is_success() and 'DEFERRED' in trim.error and 'lost-close' in trim.error
+        # the first word as well: nothing was sent for the trim, and it says so (BUG-187)
+        assert trim.error.startswith('DEFERRED: trim not sent: DEFERRED: SELL 50 not placed: ')
+        assert trim.error.endswith('; nothing was sent') and 'requires reconciliation' not in trim.error
+        assert trim.not_submitted is True
         assert broker.sent == [] and broker.cancels == []
-        assert stack.journal('trim')['orders'] == []
+        assert stack.journal('trim')['orders'] == [] and stack.journal('trim')['status'] == 'RETRYABLE'
     finally:
         stack.close()
 
