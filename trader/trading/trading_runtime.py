@@ -914,6 +914,7 @@ class Trader():
                 # With close()'s own default budget, spelled as it always was
                 # (tests/test_service_entrypoints.py pins the call).
                 await asyncio.to_thread(self.order_tracker.close)
+                await asyncio.to_thread(self._say_what_the_order_record_left, self.order_tracker)
             except Exception as ex:
                 failed('the order record', ex)
         if client is not None:
@@ -923,6 +924,34 @@ class Trader():
                 failed('the IB client', ex)
         if failures:
             raise failures[0]
+
+    @staticmethod
+    def _say_what_the_order_record_left(tracker: Any) -> None:
+        """One line when the order record was closed with something unwritten.
+
+        The tracker's close() waits (5 s) for the broker events it has been
+        handed to reach the journal and for their audit copies to reach the
+        event store, and ignores the answer: a flush that gave up said
+        nothing. What is left is read here, after the close, when both
+        writer threads have been told to stop. Report only - it never fails
+        the stop, and a tracker that cannot be asked is passed over."""
+        try:
+            health = getattr(tracker, 'health', None)
+            unwritten = int(health.get('pending', 0) or 0) if isinstance(health, dict) else 0
+            if unwritten > 0:
+                logging.error(
+                    'shutdown: the order record was closed with %d broker order event(s) not yet in the '
+                    'journal: they are lost with this process, and the next start reads those orders as '
+                    'the journal last had them', unwritten)
+                return
+            pending_outbox = getattr(tracker, '_pending_outbox', None)
+            if callable(pending_outbox) and pending_outbox():
+                logging.warning(
+                    'shutdown: the order record was closed with audit copies not yet delivered to the event '
+                    'store; every order event is in the journal, and the next start delivers the copies')
+        except Exception as ex:
+            logging.warning('shutdown: what the order record left unwritten could not be read (%s: %s)',
+                            type(ex).__name__, ex)
 
     @log_method
     def reconnect(self):

@@ -386,6 +386,95 @@ class TestAStopBeforeTheStartHasBuiltEverything:
 
 
 # --------------------------------------------------------------------------------------------
+# An order record whose flush gives up
+# --------------------------------------------------------------------------------------------
+
+def _order_record_lines(said) -> list:
+    return [(level, message) for level, message in said
+            if message.startswith('shutdown: the order record was closed with ')]
+
+
+def _report_on_the_loop(stage, order, **status) -> None:
+    """As a socket delivers it: inside the loop, where the tracker waits for no write."""
+    async def report():
+        stage.gateway.report(order, **status)
+
+    stage.run(report())
+
+
+def _close_gives_up_quickly(trader, timeout: float = 0.2) -> None:
+    """The stop calls ``close()`` with its 5 s; here the same close gives up after ``timeout``."""
+    real_close = trader.order_tracker.close
+    trader.order_tracker.close = lambda: real_close(timeout)
+
+
+def _stuck(*args, **kwargs):
+    raise OSError('database is locked')
+
+
+class TestAnOrderRecordWhoseFlushGivesUp:
+    """The go-ahead part of decision 137 (BUG-194): the tracker's close ignores its flush's
+    answer, so a stop that left something unwritten said nothing. One line now says what."""
+
+    def test_order_events_not_yet_in_the_journal_are_said_at_error(self, stage, said):
+        trader = _started(stage)
+        tracker = trader.order_tracker
+        assert tracker.flush()
+        tracker._persist_observation = _stuck                    # the journal cannot be written
+        _report_on_the_loop(stage, A_LATER_FILL)
+        _report_on_the_loop(stage, A_LATER_FILL, status='Filled', filled='40', average_price=171.31)
+        assert tracker.health['pending'] >= 1
+        _close_gives_up_quickly(trader)
+        stage.run(trader.shutdown())                             # said, not raised
+        left = tracker.health['pending']
+        assert left >= 1
+        (level, message), = _order_record_lines(said)
+        assert level == 'error'
+        assert f'with {left} broker order event(s) not yet in the journal' in message
+        assert tracker._closed.is_set() and trader.client._shutdown is True
+
+    def test_only_audit_copies_not_yet_delivered_are_said_at_warning(self, stage, said):
+        trader = _started(stage)
+        tracker = trader.order_tracker
+        assert tracker.flush()
+        tracker._deliver = _stuck                                # the event store cannot be written
+        _report_on_the_loop(stage, A_LATER_FILL)
+        _report_on_the_loop(stage, A_LATER_FILL, status='Filled', filled='40', average_price=171.31)
+        assert stage.settle(lambda: tracker.health['pending'] == 0 and tracker._pending_outbox(), timeout=5.0), \
+            'the fill never reached the journal'
+        _close_gives_up_quickly(trader)
+        stage.run(trader.shutdown())
+        (level, message), = _order_record_lines(said)
+        assert level == 'warning'
+        assert 'audit copies not yet delivered' in message and 'the next start delivers' in message
+        assert tracker.health['pending'] == 0 and tracker._pending_outbox()
+
+    def test_a_stop_that_wrote_everything_says_neither(self, stage, said):
+        trader = _started(stage)
+        _report_on_the_loop(stage, A_LATER_FILL)
+        _report_on_the_loop(stage, A_LATER_FILL, status='Filled', filled='40', average_price=171.31)
+        stage.run(trader.shutdown())
+        assert _order_record_lines(said) == []
+        assert not [message for level, message in said if 'could not be read' in message]
+
+    def test_a_tracker_that_cannot_be_asked_does_not_fail_the_stop(self, stage, said):
+        trader = _started(stage)
+        tracker = trader.order_tracker
+        real_close = tracker.close
+
+        def close_and_then_be_unreadable():
+            real_close()
+            tracker._pending_outbox = _stuck
+
+        tracker.close = close_and_then_be_unreadable
+        stage.run(trader.shutdown())                             # does not raise
+        assert _order_record_lines(said) == [] and tracker._closed.is_set()
+        assert [level for level, message in said
+                if message.startswith('shutdown: what the order record left unwritten could not be read')
+                ] == ['warning']
+
+
+# --------------------------------------------------------------------------------------------
 # A reconnect that is already running
 # --------------------------------------------------------------------------------------------
 
