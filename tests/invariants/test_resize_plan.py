@@ -44,20 +44,28 @@ WHAT IS PINNED
     Nothing here says HOW a refusal is worded, or that a trim is a market
     order: only what may reach the broker.
 
-A KNOWN DEFECT, PINNED
-    The decision tells "other side of zero" by the sign of ``held * target``.
-    For two magnitudes below about 1.5e-162 that product underflows to zero
-    and a target through zero is planned as a trim of more than the position.
-    No broker reports such a position, so properties 1-4 quantify over
-    positions that are zero or at least a billionth of a share; the corner is
-    stated separately at the end as an expected failure.
+TWO DEFECTS THAT WERE PINNED HERE, AND ARE HISTORY
+    Until the owner's decision 63 (2026-12-13: "Defer them ... the trim rule
+    stated as comparisons") the decision told "other side of zero" by the
+    sign of ``held * target`` and "a grow" by ``abs(target) > abs(held)``.
 
-A SECOND KNOWN DEFECT, PINNED
-    Properties 1-4 quantify over targets that are Python numbers. A target
-    that is a numpy signed integer at its type's minimum (the RPC delivers a
-    numpy scalar as it was sent) is not seen as a grow, and is planned as a
-    BUY from flat or through zero from a short. Stated at the end as an
-    expected failure of property 1 (WP03-F2).
+    The product of two magnitudes below about 1.5e-162 underflows to zero, so
+    a target through zero was planned as a trim of more than the position
+    (WP03-F1, BUG-162). No broker reports such a position, so properties 1-4
+    quantify over positions that are zero or at least a billionth of a share;
+    the corner is stated separately at the end.
+
+    The ``abs()`` of a numpy signed integer at its type's minimum is that
+    minimum again, so such a target (the RPC delivers a numpy scalar as it
+    was sent) was not seen as a grow and was planned as a BUY from flat or
+    through zero from a short (WP03-F2; BUG-113, BUG-116, BUG-125). Properties
+    1-4 quantify over targets that are Python numbers; property 1 is stated
+    for these targets at the end.
+
+    Both statements at the end were strict expected failures from 2026-12-10
+    until the rule became two comparisons - a target between zero and the
+    position, zero included - which neither underflow nor wrap. They hold now
+    and are ordinary properties of this file.
 """
 
 import asyncio
@@ -389,14 +397,15 @@ def test_an_unprotected_position_is_trimmed_to_a_target_inside_it(held, keep, th
 
 
 # ---------------------------------------------------------------------------
-# The known defect
+# What was the known defect: two numbers whose product underflows
 # ---------------------------------------------------------------------------
+#
+# WP03-F1 / BUG-162 (found by CrossHair while resize_plan was being
+# contracted): "other side of zero" was the sign of held * target, which
+# underflows to zero for two magnitudes below ~1.5e-162, so a target through
+# zero was planned as a trim of more than the position. A strict expected
+# failure until decision 63; the rule as two comparisons makes no product.
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'WP03-F1 (not in the defect register; found by CrossHair while contracting resize_plan): '
-    '"other side of zero" is the sign of held * target, which underflows to zero for two '
-    'magnitudes below ~1.5e-162, so a target through zero is planned as a trim of more than '
-    'the position. Unreachable with a broker-reported position.'))
 @pytest.mark.parametrize(('held', 'target'), [
     (1e-170, -1e-170),
     (-3.647716365040595e-304, 1.6465652757783702e-304),      # CrossHair's counterexample
@@ -408,31 +417,27 @@ def test_a_target_through_zero_is_not_a_trim_however_small_the_numbers(held, tar
 
 
 # ---------------------------------------------------------------------------
-# A second known defect: a target that is a numpy integer at its minimum
+# What was the second known defect: a target that is a numpy integer at its
+# minimum
 # ---------------------------------------------------------------------------
 #
 # Properties 1-4 draw the target as a Python float or int, which is what the
 # SDK and the CLI send. The RPC does not insist on one: it delivers a numpy
 # scalar as the client sent it. For a numpy SIGNED INTEGER AT ITS TYPE'S
-# MINIMUM the decision's "is the target larger than the position" is
+# MINIMUM the decision's "is the target larger than the position" was
 # ``abs(target) > abs(held)``, and the abs() of that minimum is the minimum
 # again - a negative number, larger than nothing. So a target of int8 -128
-# (int16 -32768, int32 -2**31, int64 -2**63) is never a grow:
+# (int16 -32768, int32 -2**31, int64 -2**63) was never a grow:
 #
 #     flat,       target int8  -128   ->  BUY    128   an opening, ungated
 #     short 100,  target int16 -32768 ->  BUY 32,668   through zero, ungated
 #
 # The position in these cases is what the server reads from the broker (a
-# Python float); only the target is the caller's. Stated here as the property
-# it violates, as an expected failure, so that the fix makes it pass and the
-# marker expire.
+# Python float); only the target is the caller's. WP03-F2 (BUG-113, BUG-116,
+# BUG-125), found 2026-12-10 while a contract clause was being repaired, and
+# a strict expected failure of property 1 until decision 63: the rule as two
+# comparisons has no abs() to wrap.
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'WP03-F2 (not in the defect register; found 2026-12-10 while a contract clause was being '
-    "repaired): the abs() of a numpy signed integer at its type's minimum is that minimum again, "
-    'so the grow guard does not see such a target and it is planned as a trim - a BUY from flat, '
-    'or a BUY through zero from a short. Reachable by a raw RPC client (a numpy scalar survives '
-    'the wire); the SDK and the CLI send Python numbers.'))
 @pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy says "overflow" and carries on
 @pytest.mark.parametrize(('held', 'target'), [
     (0.0, np.int8(-128)),
