@@ -1003,8 +1003,21 @@ class TradeExecutioner():
             # a small sized notional into an oversized full share.
             multiplier = self._multiplier(contract)
             # num(): a Ticker field is `float | None` in ib_async 3. An unset
-            # side reads NaN, which the sizing contract refuses by name.
+            # side reads NaN, which the sizing contract refuses.
             ref_price = num(latest_tick.ask if action == Action.BUY else latest_tick.bid)
+            if not (math.isfinite(ref_price) and ref_price > 0):
+                # The sizing contract's own test of a price, asked here so
+                # that the refusal says which instrument could not be sized
+                # and which side of its quote is missing. Left to the
+                # contract it read "price must be a finite number > 0, got
+                # nan" (BUG-134). Nothing is refused here that the contract
+                # would have sized: this is the predicate it raises on. Both
+                # doors that size an amount pass this line - the direct path
+                # and the RPC handler's own sizing under
+                # require_proposal_approval.
+                raise ValueError(
+                    f'Cannot size {contract.symbol} from an amount: the quote has no '
+                    f'{"ask" if action == Action.BUY else "bid"} price')
             quantity = float(whole_shares_for_notional(equity_amount, ref_price, multiplier))
             assert quantity * ref_price * multiplier <= equity_amount * 1.05, (
                 f'sized quantity {quantity} x {ref_price} x {multiplier} exceeds '

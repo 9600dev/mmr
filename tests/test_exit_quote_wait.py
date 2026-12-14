@@ -344,14 +344,9 @@ _NOTHING_TO_SIZE_IT_AT = [
                  else ('refused_at_once', 'silent', 'last_and_no_book', 'late_first_tick'))]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW-WP-24-2: an order sized from an amount that has no price to be sized at is refused as "price must be '
-    'a finite number > 0, got nan" - the sizing kernel\'s own precondition, raised through '
-    'executioner.py:882. That is a quote with a last trade and no book, and an amount at a LIMIT whenever '
-    'market data is dark: needs_quote (trading_runtime.py:4200) does not count that order as needing its '
-    'quote, although it is sized at the book like any other, and logs that it is "placing the '
-    'quantity-specified" order without one. Nothing is sent; the refusal names neither the instrument nor '
-    'what is missing'))
+# BUG-134 (was NEW-WP-24-2), corrected: such an order was refused as "price must be a finite number > 0, got
+# nan" - the sizing kernel's own precondition - and, at a limit with market data dark, after a WARNING that a
+# "quantity-specified" order was being placed. tests/test_amount_without_a_price.py states what it is told now.
 @pytest.mark.parametrize('contract, action, amount, limit, _sized, kind', _NOTHING_TO_SIZE_IT_AT)
 def test_an_amount_with_no_price_to_size_it_at_is_refused_by_name(
         tmp_path, contract, action, amount, limit, _sized, kind):

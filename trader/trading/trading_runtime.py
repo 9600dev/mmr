@@ -4910,7 +4910,7 @@ class Trader():
         but the OPENING half of a position-crossing order, and an order no
         share of which reduces the position read below, are new trades and
         have to go through propose → approve like any other."""
-        # The snapshot is only NEEDED to size an amount without a limit price.
+        # The snapshot is only NEEDED to size an amount.
         # A quantity-specified order (every `mmr close`, `sell --quantity`)
         # does not use it for the order at all — yet a failed snapshot used to
         # raise here, so with market data dark (10197 competing session, a
@@ -4918,7 +4918,21 @@ class Trader():
         # also holding the account order lock for the snapshot's whole wait.
         # Now it is best-effort unless sizing depends on it. Without a price an
         # OPEN is still refused downstream (concentration is unevaluable).
-        needs_quote = quantity is None and not limit_price
+        #
+        # An amount at a LIMIT needs it as well (BUG-134): by today's rule
+        # helper_create_order sizes every amount on the side of the quote the
+        # order pays, whatever limit it carries, so with no snapshot there is
+        # nothing to size it at. This line used to leave that order out
+        # ("an amount without a limit price"): it went on with an empty quote,
+        # after a WARNING that a "quantity-specified" order was being placed,
+        # and was refused by the sizing step. It is refused here now, in the
+        # words the amount at the market already gets; the same orders are
+        # refused, and nothing waits longer. Should the owner decide that a
+        # limit order's amount is sized at its own limit (the open question
+        # "an amount as a ceiling"), that order needs no quote and the second
+        # half of this condition goes with the rule. An order that states
+        # neither a quantity nor an amount keeps its own refusal below.
+        needs_quote = quantity is None and (not limit_price or bool(equity_amount))
         try:
             latest_tick: Ticker = await self.client.get_snapshot(contract)
         except Exception as ex:
