@@ -212,15 +212,53 @@ class ReconcileReport:
         return out
 
 
-def executed_order_ids(records: Iterable[ProposalRecord]) -> tuple[dict[int, ProposalRecord], list[int]]:
-    """Broker order id -> EXECUTED proposal, plus the EXECUTED proposals carrying no order id.
+def submitted_reduction(rec: ProposalRecord) -> Optional[tuple[tuple[int, ...], float]]:
+    """The reduction ``approve`` recorded as SUBMITTED on this proposal: (its broker order ids, its quantity).
 
-    Only EXECUTED proposals count (D13): an APPROVED-but-unconfirmed submission
-    is not inventory and a FAILED one placed nothing the sleeve may keep.
+    A position-crossing order goes out as a reduction and an opening remainder.
+    ``approve`` stores the server's reply as ``metadata['submission_outcome']``;
+    its ``reduction`` says ``SUBMITTED`` with the order ids and the quantity that
+    were placed. None unless that block is a mapping, says exactly that, lists
+    one or more positive integer order ids and a finite positive quantity.
+    Nothing is coerced: an id that is text, zero, negative or a bool, or a
+    quantity that is text, a bool, zero or not finite, is a block nobody wrote.
+    """
+    outcome = rec.metadata.get('submission_outcome') if isinstance(rec.metadata, Mapping) else None
+    reduction = outcome.get('reduction') if isinstance(outcome, Mapping) else None
+    if not isinstance(reduction, Mapping) or reduction.get('status') != 'SUBMITTED':
+        return None
+    ids, quantity = reduction.get('order_ids'), reduction.get('quantity')
+    if not isinstance(ids, (list, tuple)) or not ids:
+        return None
+    if not all(isinstance(oid, int) and not isinstance(oid, bool) and oid > 0 for oid in ids):
+        return None
+    if isinstance(quantity, bool) or not isinstance(quantity, (int, float)):
+        return None
+    if not math.isfinite(quantity) or quantity <= 0:
+        return None
+    return tuple(ids), float(quantity)
+
+
+def executed_order_ids(records: Iterable[ProposalRecord]) -> tuple[dict[int, ProposalRecord], list[int]]:
+    """Broker order id -> the proposal it was placed for, plus the EXECUTED proposals carrying no order id.
+
+    EXECUTED proposals count (D13), with every order id they carry. So does the
+    submitted reduction of a FAILED one (:func:`submitted_reduction`), with the
+    reduction's order ids: the opening half of a position-crossing order was
+    refused, the reduction was placed, and what it sold the sleeve no longer
+    holds. An APPROVED-but-unconfirmed submission is not inventory, and a
+    FAILED proposal that carries order ids and no such block is ignored, like
+    every other status.
     """
     order_to_proposal: dict[int, ProposalRecord] = {}
     without_ids: list[int] = []
     for rec in records:
+        if rec.status == 'FAILED':
+            reduction = submitted_reduction(rec)
+            if reduction is not None:
+                for oid in reduction[0]:
+                    order_to_proposal[oid] = rec
+            continue
         if rec.status != 'EXECUTED':
             continue
         if not rec.order_ids:
@@ -231,8 +269,17 @@ def executed_order_ids(records: Iterable[ProposalRecord]) -> tuple[dict[int, Pro
     return order_to_proposal, sorted(without_ids)
 
 
-def submitted_quantity(rec: ProposalRecord) -> Optional[float]:
-    """The quantity approve sent to the broker for this proposal (recorded before transport), else the proposal's."""
+def submitted_quantity(rec: ProposalRecord, order_id: Optional[int] = None) -> Optional[float]:
+    """The quantity approve sent to the broker for this proposal (recorded before transport), else the proposal's.
+
+    For ``order_id`` an order of a FAILED proposal's submitted reduction, the
+    REDUCTION's quantity: that order was sent for the reduction alone, never
+    for the whole proposal.
+    """
+    if order_id is not None and rec.status == 'FAILED':
+        reduction = submitted_reduction(rec)
+        if reduction is not None and order_id in reduction[0]:
+            return reduction[1]
     raw = rec.metadata.get('submission_quantity', rec.quantity) if rec.metadata else rec.quantity
     try:
         quantity = float(raw) if raw is not None else float('nan')
@@ -316,7 +363,7 @@ def match_executions(sleeve: str, records: Iterable[ProposalRecord], evidence: E
             problems.append(f'{tag}: the broker tracker cannot establish the fill quantity (status {statuses}); '
                             f'it is not evidence of an unfilled order')
         elif not observations:
-            submitted = submitted_quantity(rec)
+            submitted = submitted_quantity(rec, oid)
             if (usable and len(problems) == before and submitted is not None and abs(covered - submitted) <= _EPS):
                 warnings.append(f'{tag}: no broker order observation; the receipts account for the whole submitted '
                                 f'quantity {submitted:g}, symbol and side taken from the proposal')

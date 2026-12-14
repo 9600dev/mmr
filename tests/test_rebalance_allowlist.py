@@ -923,6 +923,9 @@ def test_getattr_only_ever_asks_for_close_and_type_only_ever_for_a_name():
 SHARP_STRINGS = {
     '__main__.py': {'close',                        # getattr(gateway, 'close', None): rule above
                     'propose', 'reconcile', 'status'},   # the names of three of its own commands
+    # a key of the block `approve` stores as metadata['submission_outcome']: its `reduction` carries
+    # `status`, `quantity` and `order_ids` (fills.submitted_reduction reads it with dict.get)
+    'fills.py': {'status'},
     'render.py': {'id', 'orders', 'status'},        # keys of the JSON it prints
     # keys of the execution snapshot ('close': of a quote; 'positions': its position rows - the SDK
     # member of that name is no longer used, see SDK_MEMBERS)
