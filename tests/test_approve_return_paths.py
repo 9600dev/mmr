@@ -227,6 +227,36 @@ def _(ctx):
     return _approve(ctx, proposal_id)
 
 
+def _reads_as_undated(ctx: Ctx, proposal_id: int) -> None:
+    """The store hands this proposal out with no creation time (a store
+    double: the column may not be empty, so no row written through the store
+    reads that way). Every read is affected - approve's and the store's own
+    sweep alike."""
+    real = ctx.store._rows_to_proposals
+
+    def undated(rows):
+        proposals = real(rows)
+        for proposal in proposals:
+            if proposal.id == proposal_id:
+                proposal.created_at = None
+        return proposals
+
+    ctx.store._rows_to_proposals = undated
+
+
+@path('pending with no creation time', success=False, flagged=None, status='EXPIRED', requests=0, orders=0)
+def _(ctx):
+    # BUG-347. A proposal that cannot be dated cannot be shown to be fresh:
+    # the expiry rule treats it as expired whenever a limit is set. The
+    # refusal printed the creation time, and with none to print it raised a
+    # TypeError out of approve - after the row had been expired. It is the
+    # refusal a dated stale proposal gets. (No position on the flag: that is
+    # BUG-51's question for the dated rows above, and the same answer applies.)
+    proposal_id = ctx.quantity_proposal(BHP, 'SELL', 40.0)
+    _reads_as_undated(ctx, proposal_id)
+    return _approve(ctx, proposal_id)
+
+
 @path('rejected while pending', success=False, flagged=None, status='REJECTED', requests=0, orders=0)
 def _(ctx):
     # No position on the flag (owner decision). Every production writer reaches
@@ -1049,6 +1079,38 @@ def test_every_return_after_the_claim_is_reached_by_a_first_attempt_and_by_a_res
                                           if resuming and line not in after_the_claim)
     assert not before_the_claim_as_a_resume, (
         f'a resume returned before the claim (lines {before_the_claim_as_a_resume}): say what that means here')
+
+
+# --------------------------------------------------------------------------
+# What the expiry refusal says
+# --------------------------------------------------------------------------
+
+def test_an_undated_proposal_is_refused_in_the_stores_own_words(tmp_duckdb_path):
+    """BUG-347. With no creation time to print, the refusal says what the
+    store's own sweep says of such a row - "PENDING with no created_at" - and
+    is otherwise the refusal a dated stale proposal gets. It raised
+    ``TypeError: unsupported format string passed to NoneType.__format__``
+    out of approve, after the row had been expired."""
+    ctx, attempt = _run('pending with no creation time', tmp_duckdb_path)
+
+    assert str(attempt.reply.error) == (
+        f'Proposal #{attempt.proposal_id} expired: PENDING with no created_at (proposal_ttl_hours 24h). '
+        f'Re-propose with current prices.')
+    assert not attempt.reply.is_success() and attempt.reply.exception is None
+    row = ctx.store.get(attempt.proposal_id)
+    assert (row.status, row.rejection_reason) == ('EXPIRED', 'expired: PENDING with no created_at (ttl 24h)')
+    assert sent(ctx.rpc) == [] and ctx.trader.requests == []
+
+
+def test_a_dated_stale_proposal_is_refused_in_the_words_it_always_was(tmp_duckdb_path):
+    """The control: the refusal of a proposal that has a creation time."""
+    ctx, attempt = _run('pending past its ttl', tmp_duckdb_path)
+    row = ctx.store.get(attempt.proposal_id)
+
+    assert str(attempt.reply.error) == (
+        f'Proposal #{attempt.proposal_id} expired: created {row.created_at:%Y-%m-%d %H:%M}, older than '
+        f'proposal_ttl_hours (24h). Re-propose with current prices.')
+    assert row.status == 'EXPIRED' and sent(ctx.rpc) == []
 
 
 # --------------------------------------------------------------------------

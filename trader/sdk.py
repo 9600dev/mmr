@@ -2782,10 +2782,17 @@ class MMR:
         _ttl = self._proposal_ttl()
         if not resuming and is_expired(proposal.created_at, dt.datetime.now(), _ttl):
             store.expire_stale(_ttl)
+            # A proposal with no creation time is expired by that rule too (it
+            # cannot be shown to be fresh), and it has no time to print: the
+            # sentence below raised a TypeError out of approve, after the row
+            # had been expired (BUG-347). It gets the same refusal, in the
+            # words of the store's own sweep.
+            aged = (f'created {proposal.created_at:%Y-%m-%d %H:%M}, '
+                    f'older than proposal_ttl_hours ({describe_ttl(_ttl)})'
+                    if proposal.created_at else
+                    f'PENDING with no created_at (proposal_ttl_hours {describe_ttl(_ttl)})')
             return SuccessFail.fail(
-                error=(f'Proposal #{proposal_id} expired: created {proposal.created_at:%Y-%m-%d %H:%M}, '
-                       f'older than proposal_ttl_hours ({describe_ttl(_ttl)}). '
-                       f'Re-propose with current prices.'))
+                error=f'Proposal #{proposal_id} expired: {aged}. Re-propose with current prices.')
 
         # Atomically claim the proposal. This is a compare-and-swap on the DB row
         # (UPDATE ... WHERE status='PENDING'), so if a second process — the LLM
