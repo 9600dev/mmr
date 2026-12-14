@@ -1,0 +1,213 @@
+"""What `mmr cancel N` answers.
+
+A cancel is a request: IB applies it, or not, some time after it is written.
+Three things were wrong with what the operator - and the strategy executor,
+which cancels its own stops through the same call - was told about one:
+
+* a cancel the trader did not make was "Cancel failed: None": the reason was
+  an ERROR in trader_service's log and nowhere else (BUG-234);
+* a cancel asked while trader_service had no IB socket failed with ib_async's
+  own two words, "Not connected", which name neither the order nor whether
+  anything was written (BUG-431, the words only);
+* the command printed "Cancelled order N" for every reply that was not a
+  failure - also for an order that had FILLED before the cancel was typed
+  (BUG-235);
+* and the trader's ERROR for a cancel it declines was written once per
+  request, which for a strategy close waiting on its stop is once a second
+  (BUG-271, the trader's half).
+
+Everything here runs the production command line, the production SDK, the
+production ``TraderServiceApi`` / ``Trader`` / ``TradeExecutioner`` over a real
+``BookSubject``, and a real ``ib_async.IB`` whose socket is the only thing
+replaced: "the order reads PendingCancel" means what it means in production,
+because ib_async's own ``cancelOrder`` wrote it. Every reply crosses the wire
+encoding before the SDK reads it.
+
+What reaches the BROKER beside all this - nothing new, and no exit differently
+- is tests/test_cancel_answers_exit_differential.py.
+"""
+import json
+import logging
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from ib_async import IB, Order, OrderStatus, Position, Stock, Trade
+
+from command_harness import _the_cli, no_role_and_no_key, sdk_over
+from trader.messaging.clientserver import pack, unpack
+from trader.messaging.trader_service_api import TraderServiceApi
+from trader.trading.book import BookSubject
+from trader.trading.executioner import TradeExecutioner
+from trader.trading.trading_runtime import Trader
+
+ACCOUNT, OWN, OTHER = 'DU_CANCEL_ANSWERS', 7, 9
+AMD = Stock('AMD', 'SMART', 'USD', conId=4391)
+
+# The words a caller files a reply by (rule R9 of the fix plan). A reason added to a reply that had
+# none must not make any reader file the cancel as something else.
+FILING_WORDS = ('UNKNOWN:', 'DEFERRED:', 'PARTIAL:', 'unknown', 'timeout', 'timed out', 'connection', 'reject',
+                'refus', 'risk gate', 'margin', 'leverage')
+
+
+@pytest.fixture(autouse=True)
+def _an_operators_shell():
+    with no_role_and_no_key():
+        yield
+
+
+class Desk:
+    """trader_service as the SDK reaches it for a cancel, and the broker session behind it."""
+
+    def __init__(self, *, connected=True):
+        self.ib = IB()
+        self.written: list = []                 # order ids for which a cancel request left the client
+        if connected:
+            self.ib.client.cancelOrder = lambda order_id, *a, **k: self.written.append(order_id)   # no socket
+        else:
+            # The real client, never connected: only its outbound queue is watched.
+            self.ib.client.sendMsg = lambda *a, **k: self.written.append('a frame')
+        trader = object.__new__(Trader)
+        trader.trading_runtime_ib_client_id = OWN
+        trader.ib_account = ACCOUNT
+        trader.book = BookSubject()
+        trader.client = SimpleNamespace(ib=self.ib)
+        trader.executioner = TradeExecutioner()
+        trader.executioner.connect(trader)
+        self.trader = trader
+        self.api = TraderServiceApi(trader)
+        self.mmr, self.rpc = sdk_over(self)
+
+    # -- the broker ------------------------------------------------------------
+    def rest(self, order_id, *, client_id=OWN, total=50, tracked=True) -> Trade:
+        """A working SELL ``total`` at a limit appears in the book (and, ``tracked``, in the session)."""
+        order = Order(orderId=order_id, clientId=client_id, permId=0, action='SELL', totalQuantity=total,
+                      orderType='LMT', lmtPrice=100, account=ACCOUNT)
+        trade = Trade(AMD, order, OrderStatus(orderId=order_id, status='Submitted'))
+        if tracked:
+            self.ib.wrapper.trades[self.ib.wrapper.orderKey(client_id, order_id, 0)] = trade
+            self.report(trade, 'Submitted', 0)
+        self.trader.book.add_update_trade(trade)
+        return trade
+
+    def report(self, trade, status, filled, quantities=True):
+        """IB sends an order status; ``quantities=False``: with no figures in it."""
+        total = int(trade.order.totalQuantity)
+        self.ib.wrapper.orderStatus(
+            trade.order.orderId, status, Decimal(filled) if quantities else None,
+            Decimal(total - filled) if quantities else None, Decimal(100), 0, 0, Decimal(100),
+            trade.order.clientId, '')
+
+    # -- the endpoints the SDK calls ---------------------------------------------
+    def get_status(self):
+        return {'ib_upstream_connected': True}
+
+    def cancel_order(self, order_id):
+        return unpack(pack(self.api.cancel_order(order_id)))
+
+
+def _cancel(desk, order_id, capsys, monkeypatch, *, as_json=True):
+    """`mmr [--json] cancel N` through the production parser and dispatcher.
+    Returns ``(what was printed, the exit status the process would end with)``."""
+    cli = _the_cli()
+    monkeypatch.setattr(cli, '_json_mode', cli._json_mode)
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    logging.disable(logging.CRITICAL)           # as main() does for every command without --debug
+    try:
+        capsys.readouterr()
+        cli.dispatch(desk.mmr, cli.build_parser().parse_args(
+            (['--json'] if as_json else []) + ['cancel', str(order_id)]))
+    finally:
+        logging.disable(logging.NOTSET)
+    out = capsys.readouterr().out
+    return (json.loads(out) if as_json else ' '.join(out.split())), cli._exit_code
+
+
+# ---------------------------------------------------------------------------
+# BUG-234: a cancel the trader does not make says why
+# ---------------------------------------------------------------------------
+
+def _no_such_order(desk):
+    return 999, ('order 999 was NOT cancelled', 'no order 999 is known to this trader session', 'nothing was sent')
+
+
+def _another_clients(desk):
+    desk.rest(13, client_id=OTHER)
+    return 13, ('order 13 was NOT cancelled', 'placed by API client 9', 'not by MMR', 'nothing was sent',
+                'cannot be reached behind it')
+
+
+def _placed_by_hand(desk):
+    desk.rest(0, client_id=0)
+    return 0, ('order 0 was NOT cancelled', 'placed by hand in TWS', 'not by MMR', 'nothing was sent')
+
+
+def _not_tracked(desk):
+    desk.rest(11, tracked=False)
+    return 11, ('the cancel for order 11 was written', 'does not track the order', '`mmr orders`')
+
+
+NOT_MADE = [_no_such_order, _another_clients, _placed_by_hand, _not_tracked]
+
+
+@pytest.mark.parametrize('case', NOT_MADE, ids=lambda case: case.__name__.strip('_'))
+@pytest.mark.parametrize('as_json', [True, False], ids=['json', 'text'])
+def test_a_cancel_that_was_not_made_tells_the_operator_why(case, as_json, capsys, monkeypatch):
+    desk = Desk()
+    order_id, words = case(desk)
+
+    printed, status = _cancel(desk, order_id, capsys, monkeypatch, as_json=as_json)
+
+    message = printed['message'] if as_json else printed
+    assert message.startswith('Cancel failed: ') and 'None' not in message, message
+    assert all(word in message for word in words), message
+    assert status == 1 and (not as_json or printed['success'] is False)
+    assert desk.written == ([11] if case is _not_tracked else []), 'what is written to IB changed'
+
+
+@pytest.mark.parametrize('case', NOT_MADE, ids=lambda case: case.__name__.strip('_'))
+def test_the_reason_carries_no_word_a_caller_files_a_reply_by(case):
+    desk = Desk()
+    order_id, _ = case(desk)
+
+    reply = desk.cancel_order(order_id)
+
+    assert not reply.is_success() and isinstance(reply.error, str) and reply.error
+    assert [word for word in FILING_WORDS if word in reply.error] == [], reply.error
+    assert reply.obj is None and reply.not_submitted is False     # the reply's other fields are as they were
+
+
+def test_only_a_request_that_was_written_is_said_to_have_been_written():
+    """The one reason that says a cancel request left for IB is the one case
+    in which it did; the others say that nothing was sent, and nothing was."""
+    for case in NOT_MADE:
+        desk = Desk()
+        order_id, _ = case(desk)
+        reply = desk.cancel_order(order_id)
+        assert ('was written' in reply.error) == bool(desk.written), (case.__name__, reply.error)
+        assert ('nothing was sent' in reply.error) == (not desk.written), (case.__name__, reply.error)
+
+
+def test_a_cancel_that_is_made_carries_no_reason_and_writes_the_request_once():
+    """The control: an own working order. The reply is the success it was, with the Trade."""
+    desk = Desk()
+    desk.rest(11)
+
+    reply = desk.cancel_order(11)
+
+    assert reply.is_success() and reply.error is None
+    assert reply.obj.order.orderId == 11 and reply.obj.orderStatus.status == 'PendingCancel'
+    assert desk.written == [11]
+
+
+def test_to_market_repeats_the_reason_of_the_cancel_it_could_not_make():
+    """`mmr to-market N` cancels first; "cancel not confirmed (None)" was all it said."""
+    desk = Desk()
+    trade = desk.rest(11, tracked=False)
+    desk.get_trades = lambda: {11: [trade]}
+    desk.get_positions = lambda: [Position(ACCOUNT, AMD, 50, 100.0)]     # long 50: the SELL reduces
+
+    result = desk.mmr.to_market(11)
+
+    assert not result.is_success()
+    assert 'cancel not confirmed (the cancel for order 11 was written' in result.error, result.error

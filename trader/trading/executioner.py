@@ -179,6 +179,52 @@ ORDER_NOT_SENT = ('order not sent: the IB socket was not connected when the orde
                   'nothing left this process and its reservation was released')
 
 
+def cancel_not_made_reason(order_id: int, order: Optional[Order], own_client_id: int) -> str:
+    """Why ``cancel_order_id`` writes no cancel for ``order_id``, or '' when it
+    writes one.
+
+    ``order`` is what the book holds under that number (its newest entry), or
+    None. A cancel is written for an order THIS API client placed and for no
+    other: IB applies a cancel written on our connection to OUR order of that
+    number, whoever's order the book shows under it.
+
+    This is the decision itself, not a description beside it:
+    ``cancel_order_id`` asks here whether to write the request, and the reply
+    of ``TraderServiceApi.cancel_order`` carries the same words (BUG-234 - the
+    reason used to exist only as an ERROR in the trader's log, and the caller
+    read "Cancel failed: None").
+
+    The words are free of everything a caller files a reply by (UNKNOWN,
+    DEFERRED, PARTIAL, 'reject', 'refus', 'timeout', 'timed out',
+    'connection', 'risk gate', 'margin', 'leverage').
+    """
+    if not order:
+        return (f'order {order_id} was NOT cancelled: no order {order_id} is known to this trader '
+                f'session; nothing was sent')
+    placed_by = order.clientId
+    if placed_by == own_client_id:
+        return ''
+    if not placed_by and not order.orderId:
+        # A manual TWS order is reported with client id 0 and no API order number.
+        return (f'order {order_id} was NOT cancelled: it was placed by hand in TWS, not by MMR '
+                f'(API client {own_client_id}), and MMR never cancels an order it did not place; '
+                f'nothing was sent')
+    return (f'order {order_id} was NOT cancelled: it was placed by API client {placed_by}, not by MMR '
+            f'(API client {own_client_id}), and MMR never cancels an order it did not place; nothing was '
+            f'sent. The order book is keyed by the bare order number, so an MMR order numbered '
+            f'{order_id} cannot be reached behind it')
+
+
+def cancel_not_tracked_reason(order_id: int) -> str:
+    """The reply for a cancel that WAS written and that ib_async answered with
+    no Trade: the current broker session does not track the order (one placed
+    before a reconnect, say). Nothing here says the order is being cancelled,
+    and nothing says that nothing was sent - a request was."""
+    return (f'the cancel for order {order_id} was written to IB, but this trader session does not track '
+            f'the order, so whether it is being cancelled is not known here; `mmr orders` shows what the '
+            f'broker reports')
+
+
 # What an operator does about an unconfirmed earlier send. Named in the
 # DEFERRED reason so the log line that describes the stuck state also names
 # the way out of it (the tooling is `mmr reservations`, wired to the
@@ -1066,7 +1112,7 @@ class TradeExecutioner():
     def cancel_order_id(self, order_id: int) -> Optional[Trade]:
         # get the Order
         order = self.trader.book.get_order(order_id)
-        if order and order.clientId == self.trader.trading_runtime_ib_client_id:
+        if order and not cancel_not_made_reason(order_id, order, self.trader.trading_runtime_ib_client_id):
             logging.info('cancelling order {}'.format(order))
             trade = self.trader.client.ib.cancelOrder(order)
             return trade
@@ -1074,6 +1120,18 @@ class TradeExecutioner():
             logging.error('either order does not exist, or originating client_id is different: {} {}'
                           .format(order, self.trader.trading_runtime_ib_client_id))
             return None
+
+    def cancel_not_made(self, order_id: int) -> str:
+        """Why the ``cancel_order_id(order_id)`` that has just answered None
+        made no cancel - the text ``TraderServiceApi.cancel_order`` replies
+        with. Read from the same book entry, by the same rule, in the same
+        (synchronous) handler call: no order of that number, an order this
+        client did not place - or, when the rule would have written the
+        request, the one way left to a None: ib_async answered the written
+        request with no Trade."""
+        order = self.trader.book.get_order(order_id)
+        return (cancel_not_made_reason(order_id, order, self.trader.trading_runtime_ib_client_id)
+                or cancel_not_tracked_reason(order_id))
 
     def cancel_basket(
         self,

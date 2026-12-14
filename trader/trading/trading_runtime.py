@@ -5359,6 +5359,12 @@ class Trader():
     def cancel_order(self, order_id: int) -> Optional[Trade]:
         return self.executioner.cancel_order_id(order_id)
 
+    def cancel_not_made(self, order_id: int) -> str:
+        """Why the ``cancel_order(order_id)`` that has just answered None made
+        no cancel: the words the RPC reply carries (BUG-234). Asked in the
+        same handler call, of the same book."""
+        return self.executioner.cancel_not_made(order_id)
+
     @log_method
     def cancel_all(self) -> SuccessFail[List[int]]:
         cancelled = []

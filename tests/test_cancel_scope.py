@@ -143,14 +143,24 @@ def test_cancelling_an_order_this_client_did_not_place_sends_nothing_and_says_wh
     refusals = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
     assert len(refusals) == 2 and all('client_id is different' in line for line in refusals), (
         f'the refusal is not explained: {refusals}')
+    # ... and the reply says it too (BUG-234: it was a failure with no text, "Cancel failed: None").
+    whose = f'placed by API client {client_id}' if order_id else 'placed by hand in TWS'
+    assert f'order {order_id} was NOT cancelled' in reply.error and whose in reply.error, reply.error
+    assert 'not by MMR' in reply.error and 'nothing was sent' in reply.error, reply.error
+    # While the book is keyed by the bare number, an order of ours of that number is out of reach
+    # behind it (BUG-46). A manual order has no number an order of ours could share.
+    assert ('cannot be reached behind it' in reply.error) == bool(order_id), reply.error
 
 
 def test_cancelling_an_order_id_the_book_has_never_seen_sends_nothing():
     trader, session = _runtime(_trade(11))
 
     assert trader.cancel_order(999) is None
-    assert not TraderServiceApi(trader).cancel_order(999).is_success()
+    reply = TraderServiceApi(trader).cancel_order(999)
+    assert not reply.is_success()
     assert session.sent == []
+    assert 'no order 999 is known to this trader session' in reply.error, reply.error       # BUG-234
+    assert 'order 999 was NOT cancelled' in reply.error and 'nothing was sent' in reply.error
 
 
 def test_a_cancel_the_broker_session_does_not_know_is_reported_as_failed():
@@ -162,6 +172,9 @@ def test_a_cancel_the_broker_session_does_not_know_is_reported_as_failed():
 
     assert _identities(session.sent) == [(OWN, 11)]
     assert not reply.is_success()
+    # BUG-234: the reply names the case - and does not say that nothing was sent: a request was.
+    assert 'the cancel for order 11 was written' in reply.error, reply.error
+    assert 'does not track the order' in reply.error and 'nothing was sent' not in reply.error
 
 
 def _placed_by(numbers):

@@ -177,7 +177,7 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'resize_position': _row(REDUCE_ONLY, 'resize_position', 'routable_contract'),
     'emergency_close_position': _row(
         REDUCE_ONLY, 'get_positions', 'ib_account', 'routable_contract', 'place_expressive_order'),
-    'cancel_order': _row(REDUCE_ONLY, 'cancel_order'),
+    'cancel_order': _row(REDUCE_ONLY, 'cancel_order', 'cancel_not_made'),       # the second is a read: the reason
     'cancel_all': _row(REDUCE_ONLY, 'cancel_all'),
     'close_strategy_holding': _row(REDUCE_ONLY, 'close_strategy_holding'),
     # -- operator acts

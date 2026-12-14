@@ -318,11 +318,19 @@ class TraderServiceApi(RPCHandler):
 
     @rpcmethod
     def cancel_order(self, order_id: int) -> SuccessFail[Trade]:
+        """Ask IB to cancel one order of this API client.
+
+        Success means the request was written and ib_async answered with the
+        order's Trade - also for an order that had already ended (`mmr
+        to-market` requires that answer, and a locally finished status is not
+        always the broker's last word); the caller reads the Trade's status
+        for what happened. A cancel that was not made says why (BUG-234: the
+        failure used to carry no text, "Cancel failed: None")."""
         order = self.trader.cancel_order(order_id)
         if order:
             return SuccessFail.success(order)
         else:
-            return SuccessFail.fail()
+            return SuccessFail.fail(error=self.trader.cancel_not_made(order_id))
 
     @rpcmethod
     def cancel_all(self) -> SuccessFail[list[int]]:
