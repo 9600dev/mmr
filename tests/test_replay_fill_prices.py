@@ -99,9 +99,11 @@ def receipt(number: int, *, with_average=True) -> Fill:
                                avgPrice=average, orderRef='orb|mmr:i-stop'), CommissionReport(), TRADED_AT)
 
 
-def answer(*, completed=(), fills=()):
+def answer(*, completed=(), fills=(), session=None):
+    """``session``: what ``ib.trades()`` lists; by default the completed orders, as before."""
     return SimpleNamespace(reqCompletedOrdersAsync=AsyncMock(return_value=list(completed)),
-                           reqExecutionsAsync=AsyncMock(return_value=list(fills)), trades=lambda: list(completed))
+                           reqExecutionsAsync=AsyncMock(return_value=list(fills)),
+                           trades=lambda: list(completed if session is None else session))
 
 
 def replay(tracker, listing=(), *, with_average=True, quantity=QUANTITY, status='Filled') -> None:
@@ -205,6 +207,50 @@ def test_whatever_the_answer_holds_the_ledger_has_the_completed_quantity_once(bo
 def test_what_each_listing_leaves_in_the_ledger(book, listing, with_average, rows):
     replay(book.tracker(), listing, with_average=with_average)
     assert ledger(book.store) == rows
+
+
+# The listing table goes on, for the same stop in FOUR executions that is still in the session's own
+# list of trades: Filled, 100, with the broker's average for all of it - and no completed-order
+# report. The answer lists two of the four.
+FOUR = [(D(20), D('9.50')), (D(17), D('9.41')), (D(50), D('9.30')), (D(13), D('9.28'))]
+STATED_AVERAGE = D('9.3559')
+
+
+def one_of_four(number: int) -> Fill:
+    shares, price = FOUR[number - 1]
+    cumulative = sum(lot for lot, _price in FOUR[:number])
+    return Fill(AAA, Execution(execId=f'f{number}', time=TRADED_AT, orderId=18, clientId=7, permId=1818,
+                               acctNumber=ACCOUNT, side='SLD', shares=shares, cumQty=cumulative, price=price,
+                               avgPrice=D(0), orderRef='orb|mmr:i-stop'), CommissionReport(), TRADED_AT)
+
+
+@pytest.mark.parametrize('listing,rows', [
+    # a receipt that is its own shares, then one that is not: the 67 between them have no price, so
+    # the cost of the first 87 is NOT KNOWN and the average of all 100 cannot price the last 13
+    # (taken as the 190.00 the first row cost, it would: 13 at 57.35, marked priced)
+    ((1, 3), [(20, 9.50, True, 'f1'), (67, 0, False, 'f3'), (13, 0, False, None)]),
+    # the other way round: the first 37 have no price, the next 50 are that receipt's own. The cost
+    # of the first 87 is not the 465.00 of the 50 (that would price the last 13 at 36.20)
+    ((2, 3), [(37, 0, False, 'f2'), (50, 9.30, True, 'f3'), (13, 0, False, None)]),
+], ids=['its own shares, then not', 'not its own shares, then its own'])
+def test_the_broker_s_average_prices_nothing_once_an_earlier_cost_is_unknown(book, listing, rows):
+    """The notional checkpoint beside a receipt journaled below its row is
+    known only while every share before it was priced. The rest of the order
+    is journaled when the replay ends, from the broker's average for the
+    whole quantity LESS that checkpoint - so a checkpoint that claimed to be
+    known after an unpriced delta would put a wrong price in the ledger and
+    call it evaluable."""
+    working = Trade(AAA, Order(orderId=18, clientId=7, permId=1818, account=ACCOUNT, totalQuantity=QUANTITY,
+                               action='SELL', orderType='STP', orderRef='orb|mmr:i-stop'),
+                    OrderStatus(orderId=18, clientId=7, permId=1818, status='Filled', filled=QUANTITY,
+                                remaining=D(0), avgFillPrice=STATED_AVERAGE))
+    tracker = book.tracker()
+    asyncio.run(replay_execution_history(
+        answer(session=[working], fills=[one_of_four(number) for number in listing]), tracker))
+    assert tracker.flush(10.0), tracker.health
+    assert ledger(book.store) == rows
+    assert as_it_always_read(the_row(tracker))
+    assert tracker.mark_replay_complete() is True
 
 
 def test_a_cancelled_order_s_executions_keep_their_prices_and_it_is_cancelled_once(book):
@@ -314,6 +360,60 @@ def test_a_process_that_stops_after_any_journal_write_of_the_replay(book, writes
     again = book.restart()
     assert again.flush(10.0) and ledger(book.store) == after_the_restart
     assert as_it_always_read(the_row(again))
+
+
+# =============================================================================================
+# The same rules for what was heard before the journal was attached
+# =============================================================================================
+@pytest.fixture
+def late(tmp_path):
+    """A tracker built with NO event store - how Trader builds it - and the
+    store it is given later. What it hears meanwhile waits in its queue."""
+    store = EventStore(str(tmp_path / 'events.duckdb'))
+    tracker = OrderLifecycleTracker(None)
+    yield SimpleNamespace(store=store, tracker=tracker)
+    tracker.close(timeout=2)
+
+
+def test_a_whole_replay_heard_before_the_journal_is_attached_is_journaled_by_the_same_rules(late):
+    """The window opened and closed with nothing to write to. Attached
+    afterwards, the journal takes each receipt as its own shares at its own
+    price (rule 1) and, the window being closed already, the 13 no receipt
+    covered at once (rule 3): not one row of 100 at no price, and not 87 of
+    100."""
+    tracker = late.tracker
+    fills = [receipt(1, with_average=False), receipt(2, with_average=False)]
+    asyncio.run(replay_execution_history(answer(completed=[done()], fills=fills), tracker))
+    assert late.store.query_since(dt.datetime(2000, 1, 1), EventType.ORDER_FILLED) == []
+
+    tracker.set_event_store(late.store)
+    assert tracker.flush(10.0), tracker.health
+    assert ledger(late.store) == [(37, 9.41, True, 'e1'), (50, 9.30, True, 'e2'), (13, 0, False, None)]
+    assert len(checkpoints(late.store)) == len(set(checkpoints(late.store)))
+    assert as_it_always_read(the_row(tracker))
+    assert journal_row(tracker)[0] == 100
+    assert tracker.mark_replay_complete() is True
+
+
+def test_a_journal_attached_inside_the_window_leaves_the_rest_to_the_window_s_end(late):
+    """One receipt of a completed 100, then the journal, then the end of the
+    replay: the receipt's 37 at its price when the journal is attached, and
+    the other 63 when the window closes - the order is still remembered as
+    one whose receipts stopped short."""
+    tracker = late.tracker
+    tracker.begin_replay()
+    tracker.on_execution(done(), receipt(1, with_average=False), completed=True)
+    tracker.set_event_store(late.store)                         # inside the window
+    assert tracker.flush(10.0), tracker.health
+    assert ledger(late.store) == [(37, 9.41, True, 'e1')]
+    assert as_it_always_read(the_row(tracker))
+
+    tracker.end_replay()
+    assert tracker.flush(10.0), tracker.health
+    assert ledger(late.store) == [(37, 9.41, True, 'e1'), (63, 0, False, None)]
+    assert as_it_always_read(the_row(tracker))
+    assert journal_row(tracker)[0] == 100
+    assert tracker.mark_replay_complete() is True
 
 
 # =============================================================================================
