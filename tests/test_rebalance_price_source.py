@@ -838,8 +838,10 @@ def test_every_flag_of_the_evidence_is_its_own_key_of_the_snapshot_and_nothing_e
     said = dict(zip(SNAPSHOT_FLAGS, flags))
     reply = _with(snapshot_reply(orders=[row], executions=executions), **said, **elsewhere)
     evidence = evidence_from_snapshot(reply, [901])
-    assert evidence == evidence_from_snapshot(_with(snapshot_reply(orders=[plain], executions=executions), **said),
-                                              [901]), 'something beside the keys the evidence is made of was read'
+    # compared as written out, so that a number which is not one (should the adapter ever hand a NaN on,
+    # as a repair of WP16-F2 may) is the same on both sides
+    without = evidence_from_snapshot(_with(snapshot_reply(orders=[plain], executions=executions), **said), [901])
+    assert repr(evidence) == repr(without), 'something beside the keys the evidence is made of was read'
     (observation,) = evidence.orders
     assert observation.fill_quantity_known is (known is True)
     assert observation.identity_ambiguous is (ambiguous is True)
