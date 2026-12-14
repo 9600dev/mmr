@@ -449,6 +449,12 @@ only_mutate = [
     # at a stale, delayed or halted price; nothing on an order path calls it
     # yet, so the tests named below are all that hold it.
     "trader/trading/quote_usability.py",
+    # D37 (owner decision 12, BUG-34): who an order is and whether this client
+    # placed it. A clause that is missed is two orders counted as one, or an
+    # order of this client judged by an all-clients answer (and released on
+    # its absence). No mutation pass was run for this unit and the baseline
+    # has no floor for the module yet.
+    "trader/trading/order_identity.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -1105,4 +1111,9 @@ pytest_add_cli_args_test_selection = [
     # service starts, about what reaches the broker.
     "tests/invariants/test_quote_usability.py",
     "tests/test_opening_quote_rule.py",
+    # D37 (owner decision 12): the oracle for order_identity.py - the table
+    # over client id, order id and permanent id (0, negatives, bools, floats,
+    # text, nothing), "two records are one order iff their identities are
+    # equal and not None", and placed_by over the same values.
+    "tests/test_order_identity.py",
 ]

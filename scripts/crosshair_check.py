@@ -542,6 +542,17 @@ TARGETS = [
     # (_selected_events) takes events of any shape and is excluded in
     # tests/test_verification_wiring.py, with the reason.
     "trader.trading.proposal_outcome.submission_span",
+    # Fix unit D37 (owner decision 12, BUG-34): who an order is - (client id,
+    # order id) when it has an API order id, ('permId', permanent id) when it
+    # has none, nothing otherwise - and whether a client placed it. The
+    # parameters are what a broker record can carry (a whole number, a float,
+    # text, nothing); the postconditions are the rule, clause by clause.
+    "trader.trading.order_identity._whole",
+    "trader.trading.order_identity.has_api_order_id",
+    "trader.trading.order_identity._names_a_client",
+    "trader.trading.order_identity._names_an_order",
+    "trader.trading.order_identity.order_identity",
+    "trader.trading.order_identity.placed_by",
 ]
 
 
