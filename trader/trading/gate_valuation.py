@@ -27,11 +27,20 @@ and ``socket.socket`` process-wide for the duration of the call, and these
 run on the order path of a multi-threaded service. Without ``deal.safe`` an
 argument that is not a number also raises the same ``TypeError`` the inline
 arithmetic raised, rather than a contract error.
+
+``opening_position`` (2026-12, owner decision 72) alone is ``deal.safe``. It
+is a new rule, not an extraction, and it raises nothing over what a position
+row can state: any float, any size ib_async's decoder delivers (a finite
+``Decimal``, or nothing). A hand-built size that ``float()`` cannot convert
+is a contract error there; no order path gets that far with one, because the
+exit classifier's reader is asked first on both and raises the conversion's
+own error.
 """
 
+import functools
 import math
 
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import deal
 
@@ -435,6 +444,75 @@ def tier_valuation(
     price = max(snapshot_price, limit_val) if limit_val is not None else snapshot_price
     notional, evaluable = order_notional((price,), quantity, multiplier)
     return (notional, evaluable)
+
+
+# ---------------------------------------------------------------------------
+# The position an opening order is valued against
+# ---------------------------------------------------------------------------
+
+def _added_in_order(sizes: Sequence[Any]) -> float:
+    """Contract clause's own statement of "the sizes, added as the exit
+    classifier adds them": from 0.0, left to right, each one as
+    ``float(size or 0.0)`` (``Trader._signed_position``).
+
+    A fold and not ``sum()``: since Python 3.12 ``sum()`` compensates for
+    rounding, which is another arithmetic (1e16, 1.0, -1e16 is 0.0 added in
+    order and 1.0 summed), and the two readers of one position must not differ
+    in the last place."""
+    return functools.reduce(lambda total, size: total + float(size or 0.0), sizes, 0.0)
+
+
+def _same_number(a: float, b: float) -> bool:
+    """Equal, where a number that is not one (NaN) equals itself: a row whose
+    size is NaN is read as NaN by both readers, and that is agreement."""
+    return a == b or (a != a and b != b)
+
+
+@deal.safe
+@deal.ensure(
+    lambda _: (_.result is None) == any(size is None for size in _.sizes),
+    message='the position an opening is valued against is unknown exactly when one of its rows states no size')
+@deal.ensure(
+    lambda _: (_.result is None or any(size is None for size in _.sizes)
+               or _same_number(_.result, _added_in_order(_.sizes))),
+    message='a position whose every row states a size is those sizes added as the exit classifier adds them')
+def opening_position(sizes: Sequence[Optional[float]]) -> Optional[float]:
+    """The signed position an OPENING order is valued against, from the sizes
+    of the position rows of its instrument - or ``None``: unknown.
+
+    ``sizes`` holds the ``position`` of every row the position read lists for
+    the instrument in the pinned account, as the row states it (ib_async hands
+    a ``Decimal``; ``None`` is a row with NO size - the last position message
+    for the instrument carried none).
+
+    * A row with no size makes the position UNKNOWN (owner decision 72,
+      2026-12-13: "a row with no size is unknown for opens"). The exit
+      classifier's reader counts such a row as 0.0, which is right for what
+      it decides - no order becomes an exit by it - and wrong for a
+      valuation: an add to a holding of unknown size was judged for
+      concentration as if nothing were held (BUG-155: with 1,000 shares
+      held, a BUY of 100 worth 1,000 was judged on 11,000 when the row
+      stated its size and on 1,000 when it did not). Unknown is ``None``,
+      which ``aggregate_exposure`` turns into NaN and the gate refuses as
+      unevaluable - what a position read that FAILS already gives.
+    * Otherwise the answer is the classifier's own figure: the sizes added
+      from 0.0 in the order given, each as ``float(size or 0.0)``. A size
+      that is NaN, an infinity or IBKR's unset sentinel is therefore read
+      here exactly as the classifier reads it (the sentinel as a number:
+      that row stays as it is by the same decision), and no rows at all are
+      a position of 0.0 - flat.
+
+    Opening side only. Nothing that classifies an order, sizes a reduction or
+    coordinates one reads this; ``Trader.aggregate_position_value`` does, and
+    it is called for an order - or the half of one - that the server has
+    already classified as opening exposure.
+    """
+    if any(size is None for size in sizes):
+        return None
+    total = 0.0
+    for size in sizes:
+        total += float(size or 0.0)
+    return total
 
 
 # ---------------------------------------------------------------------------

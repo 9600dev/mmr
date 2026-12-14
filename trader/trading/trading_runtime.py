@@ -30,7 +30,7 @@ from trader.trading.base_amount import NO_RATE, local_amount
 from trader.trading.exit_class import reduces_exposure
 from trader.trading.gate_valuation import (
     aggregate_exposure, direct_opening_valuation, exposure_readable, opening_needs_live_price,
-    opening_valuation, tier_live_price, tier_valuation,
+    opening_position, opening_valuation, tier_live_price, tier_valuation,
 )
 from trader.trading import gateway_marker, gateway_recovery, ib_farms
 from trader.trading.ib_farms import FarmStatus
@@ -1895,8 +1895,15 @@ class Trader():
         always did; one that only the second list holds is raised as
         ``WorkingOrdersUnreadableError``, the unreadable book both order
         paths refuse an open on.
+
+        The position is read by ``_opening_position``, not by the exit
+        classifier's ``_signed_position``: a position row of the instrument
+        that states no size makes the position unknown here - NaN, which the
+        gate refuses - where the classifier's reader counts it as nothing
+        held (owner decision 72; BUG-155). Every other row is read as the
+        classifier reads it.
         """
-        held = self._signed_position(int(contract.conId or 0))
+        held = self._opening_position(int(contract.conId or 0))
         pending = 0.0
         every = 0.0
         # The book is only read for an exposure that can be computed: with the
@@ -2080,6 +2087,45 @@ class Trader():
             if c is not None and int(getattr(c, 'conId', 0) or 0) == conid:
                 total += float(getattr(p, 'position', 0.0) or 0.0)
         return total
+
+    def _opening_position(self, conid: int) -> Optional[float]:
+        """The signed position an OPENING order on ``conid`` is valued
+        against, in the pinned account - or None: unknown.
+
+        The read and the row filter are ``_signed_position``'s; the answer
+        differs from it in ONE state. A row of the instrument that states no
+        size is 0.0 to the exit classifier (no order becomes an exit by it)
+        and unknown here: the pure, contracted ``gate_valuation.
+        opening_position`` answers None when any of the instrument's rows has
+        no size, and their sum - the classifier's own arithmetic - otherwise.
+        None also when the read itself fails, as there.
+
+        Such a row is what MMR's cache keeps when the last position message
+        for the instrument carried no size; ``get_positions`` serves the
+        cache before a connection's first positions sync and when the live
+        read raises. Until 2026-12 an add to that holding was then judged
+        for concentration on the add alone (BUG-155; owner decision 72: "a
+        row with no size is unknown for opens").
+
+        ONLY ``aggregate_position_value`` reads this, for an order - or the
+        half of one - the server has already classified as opening exposure.
+        ``order_reduces_exposure``, ``split_for_order`` and reduction
+        coordination keep ``_signed_position``: answering None there would
+        raise the coordinator's UNKNOWN for an order already classified as an
+        exit, and the decision is for the opening side only.
+        """
+        try:
+            positions = self.get_positions()
+        except Exception as ex:
+            logging.warning('could not read broker positions to value an opening order: %s', ex)
+            return None
+        sizes: list = []
+        for p in positions or []:
+            c = getattr(p, 'contract', None)
+            # get_positions owns account filtering at the broker/cache boundary.
+            if c is not None and int(getattr(c, 'conId', 0) or 0) == conid:
+                sizes.append(getattr(p, 'position', 0.0))
+        return opening_position(sizes)
 
     def order_reduces_exposure(self, contract: Contract, action: str, quantity: float) -> bool:
         """The single server-side EXIT-CLASS predicate: True iff placing

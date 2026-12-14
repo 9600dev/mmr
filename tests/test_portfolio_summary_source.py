@@ -50,9 +50,6 @@ BUG_23 = ('decision needed: 6 (BUG-23, returned to the owner by the review of fi
           'has no account filter. Not listing such a row loses an order the server calls an exit when the '
           'position is reported between the client\'s read and the server\'s: '
           'tests/test_stale_portfolio_row_at_the_broker.py')
-UNKNOWN_READ_AS_FLAT = ('G16 (2026-12 gap register; latent, no BUG id): a remembered position whose size the '
-                        'broker did not state reads 0.0 (flat) to the exit classifier, NaN to the executor\'s '
-                        'snapshot')
 
 
 def _rows(summary):
@@ -307,12 +304,11 @@ class TestThePositionsReader:
         assert trader.order_reduces_exposure(AIG, 'SELL', 5) is False    # not provably an exit: gated like an open
 
     def test_a_remembered_row_whose_size_was_never_stated_is_read_as_flat(self):
-        # TODAY'S BEHAVIOUR, pending the owner's decision on what an unknown
-        # size means: the exit classifier's reader says 0.0 - flat - for the
-        # row the executor's snapshot reports as NaN and the emergency close
-        # refuses. What it should say is the spec's strict xfail
-        # (tests/invariants/test_position_readers.py: every reader calls a
-        # size the broker did not state unknown); this is what it says now.
+        # Decided 2026-12-13: the exit classifier's reader is unchanged; the
+        # opening side's reader says unknown. This reader says 0.0 - flat -
+        # for the row the executor's snapshot reports as NaN and the
+        # emergency close refuses, and no order becomes an exit by it. The
+        # reader an OPENING is valued on is the next test.
         ib, gateway = real_ib()
         trader = _trader(ib, synced=False)
         gateway.position(ACCOUNT, AIG, None)                 # the last word on AIG: a message with no size
@@ -320,16 +316,17 @@ class TestThePositionsReader:
         assert trader._signed_position(AIG.conId) == 0.0
         assert trader.order_reduces_exposure(AIG, 'SELL', 5) is False    # flat: a SELL is an open, and gated as one
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=UNKNOWN_READ_AS_FLAT)
-    def test_every_reader_calls_a_size_the_broker_did_not_state_unknown(self):
-        # What it should say. The same record is NaN in the executor's snapshot and refused by the emergency
-        # close; the exit classifier's reader alone has an answer for it, and the answer is "flat". No order
-        # is excused by it (the spec, tests/invariants/test_position_readers.py, holds that through the
-        # resolvers), so this is a reader that disagrees with its neighbours, not a harm - which is why it
-        # is pinned here, beside the reader, by its private name.
+    def test_the_reader_an_opening_is_valued_on_calls_a_size_the_broker_did_not_state_unknown(self):
+        # The decided statement (owner decision 72, 2026-12-13: "a row with no size is unknown for opens").
+        # Until then this test asked it of every reader, the exit classifier's included, and was a strict
+        # xfail; the classifier's reader keeps its answer (the test above) and no order is excused by it (the
+        # spec, tests/invariants/test_position_readers.py). What was a harm is the VALUATION: an add to a
+        # holding of unknown size was judged for concentration as if nothing were held (BUG-155). The reader
+        # an opening is valued on says unknown, and the exposure handed to the gate is NaN - unevaluable, as
+        # when the read fails. Through both order paths: tests/test_opening_position_order_paths.py.
         ib, gateway = real_ib()
         trader = _trader(ib, synced=False)
         gateway.position(ACCOUNT, AIG, None)
         assert [(p.contract.conId, p.position) for p in trader.get_positions()] == [(AIG.conId, None)]
-        signed = trader._signed_position(AIG.conId)
-        assert signed is None or math.isnan(signed), f'unknown size read as {signed!r}'
+        assert trader._opening_position(AIG.conId) is None
+        assert math.isnan(trader.aggregate_position_value(AIG, 'BUY', 100, 1000.0))
