@@ -65,6 +65,28 @@ def _price_or_none(value):
 
 
 
+#: What a direct order is answered when it may not open and no share of it
+#: reduces the position - word for word the sentence Trader._place_order_simple
+#: gives at ITS look at the position (pinned equal by
+#: tests/test_direct_gate_opening_authority.py). It carries none of the words a
+#: caller files a reply by: read by the intent wrapper it is a plain REJECTED.
+OPENING_AUTHORITY_WITHHELD = (
+    'Opening exposure requires an approved proposal '
+    '(this request carries no authority to open): '
+    'no share of this order reduces the position held now')
+
+
+def position_for_the_log(trader: 'Trader', contract: Contract) -> str:
+    """The signed position of ``contract`` in the pinned account, as a log line
+    states it. For a log line only: nothing is decided by it, and it never
+    raises (a read that fails is said, as the classifier's own read says it)."""
+    try:
+        held = trader._signed_position(int(getattr(contract, 'conId', 0) or 0))
+    except Exception as ex:
+        return f'the position could not be read: {ex}'
+    return 'the position could not be read' if held is None else f'position {held}'
+
+
 def describe_displaced(displaced: list) -> list:
     """Human/LLM-readable lines for orders a reduction coordination cancelled.
 
@@ -721,12 +743,23 @@ class TradeExecutioner():
         position_value_hint: Optional[float] = None,
         approver_key: str = '',
         force_open: bool = False,
+        allow_open: bool = True,
     ) -> Observable[Trade]:
         # ``force_open`` is set ONLY by the flip-splitting branch in
         # place_order_simple, for the OPENING half of a position-crossing
         # order. That half must be gated as new exposure even though the live
         # position read may still show the pre-reduction size, which would
         # otherwise re-classify it as an exit and wave it through.
+        #
+        # ``allow_open`` is the CALLER's authority to open exposure (default:
+        # it may). A caller that may only reduce - the direct path while
+        # proposals are required, or under the journal-outage override - has
+        # looked at the position itself; this method looks again, last before
+        # the broker, and until 2026-12 had never been told (BUG-348). With
+        # the authority withheld, an order that is no exit by the look below
+        # is refused there, before any gate, audit row, reservation or cancel.
+        # An order that IS an exit by that look is untouched, whatever its
+        # size against the position (owner decision 3).
         contract = contract_order.contract
         order = contract_order.order
 
@@ -745,6 +778,23 @@ class TradeExecutioner():
 
         is_exit = False if force_open else self.trader.order_reduces_exposure(
             contract, str(order.action), float(order.totalQuantity or 0))
+
+        if not allow_open and not is_exit:
+            # The cost of this rule, by name: order_reduces_exposure answers
+            # False when the position read itself FAILS, so a real close whose
+            # caller read the position and whose read here then raised is
+            # refused, where it used to go on to the opening gates (which
+            # read the position again, and sent it if that read answered).
+            # Nothing runs between the caller's look and this one today; a
+            # change that puts a wait between them has to bring this back to
+            # the owner (tests/test_direct_gate_opening_authority.py pins it).
+            logging.warning(
+                'order not sent: %s %s %s (conId %s) carries no authority to open and no share '
+                'of it reduces the position held now (read again for this line: %s)%s',
+                order.action, order.totalQuantity, getattr(contract, 'symbol', '?'),
+                getattr(contract, 'conId', '?'), position_for_the_log(self.trader, contract),
+                '; it was handed over as an opening part' if force_open else '')
+            return rx.throw(ValueError(OPENING_AUTHORITY_WITHHELD))
 
         # Hard attribute access — Trader.__init__ declares risk_gate = None,
         # so a missing gate is a real None, and non-exit-class orders fail

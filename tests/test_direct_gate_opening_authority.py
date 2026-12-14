@@ -35,9 +35,27 @@ that spec does not say:
    requirement the fingerprint no longer depends on the look.
 4. THE REFUSAL says what the server knows, in words no caller reads as "the
    order may have been sent".
+5. THE EXECUTIONER'S OWN LOOK (BUG-348, the executioner's half). The server
+   hands what it found to reduce the position to ``TradeExecutioner.
+   place_order``, which classifies it again - the last look before the broker -
+   and had never been told that the request may not open. It now takes the
+   caller's authority to open (default: may open). Withheld, an order that is
+   no exit by that look is refused before any gate, audit row, reservation or
+   cancel, in the sentence of the first look; an order that still is an exit
+   is the same order as before, whatever its size against the position. The
+   one cost is pinned by name: a position read that FAILS at that look reads
+   "no exit".
+
+   NOT here: that the direct path hands its authority down. The two keyword
+   lines in ``Trader._place_order_simple`` meet the recording executioner of
+   ``tests/invariants/test_proposal_gate_split.py`` (a fixed keyword list),
+   which the unit's brief does not name for revision; that part went back to
+   the owner, and the spec's expected failure
+   (``test_direct_gate_moving_position.py``, H) still states the open half.
 """
 import asyncio
 import datetime as dt
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -49,7 +67,8 @@ from review.test_review_order_contract import _coordinated_trader, _stock
 from trader.data.event_store import EventType
 from trader.data.server_order_journal import ServerOrderJournal
 from trader.messaging.trader_service_api import TraderServiceApi
-from trader.objects import Action
+from trader.objects import Action, ExecutorCondition
+from trader.trading.executioner import OPENING_AUTHORITY_WITHHELD
 from trader.trading.order_split import SplitPlan
 from trader.trading.risk_gate import RiskGate, RiskLimits
 from trader.trading.submission_outcome import CLOSE, OPEN, REJECTED, classify_submission
@@ -497,3 +516,199 @@ async def test_the_refusal_is_filed_as_a_refusal_by_every_caller_that_reads_it(s
     again = await _direct(server, 'SELL', 100.0, client_intent_id='the-close')
     assert not again.is_success() and result.error == f'REJECTED: intent the-close: {again.error}'
     assert server.placed == [] and _claim(server, 'the-close') == ('REJECTED', 0)
+
+
+# --------------------------------------------------------------------------- 5. the executioner's own look
+
+async def _handed_to_the_executioner(server, action, quantity, limit=None, **authority):
+    """One order as the direct path builds it and hands it over - valued at the quote, as
+    there - to the real executioner: the errors it answers with (an order that is placed
+    answers with none)."""
+    pair = server.executioner.helper_create_order(
+        _stock(), action, server.client.get_snapshot.return_value, None, quantity, limit, limit is None, 0.0,
+        algo_name='global')
+    observable = await server.executioner.place_order(
+        pair, ExecutorCondition.SANITY_CHECK, position_value_hint=quantity * QUOTE['ask'], **authority)
+    errors = []
+    observable.subscribe(on_next=lambda _: None, on_error=errors.append)
+    return errors
+
+
+def _watched(server):
+    """Everything an opening order touches before it is refused or sent: the calls made to the
+    trading filter, the margin preview and the reservation are listed."""
+    seen = []
+    gate, margin, reserve = server.risk_gate.check_instrument, server.margin_checks, server.reserve_broker_order
+
+    def filtered(**instrument):
+        seen.append('trading filter')
+        return gate(**instrument)
+
+    async def previewed(contract, order):
+        seen.append('margin')
+        return await margin(contract, order)
+
+    async def reserved(order, is_exit=False, contract=None):
+        seen.append('reservation')
+        return await reserve(order, is_exit=is_exit, contract=contract)
+
+    server.risk_gate.check_instrument, server.margin_checks, server.reserve_broker_order = filtered, previewed, reserved
+    return seen
+
+
+def _stamps(server):
+    """Whether each submission was stamped an exit, in the order they were sent. (Handed to the
+    executioner outside an intent, an order has no id yet when its submission is recorded, so
+    the rows are read in order and not by id.)"""
+    return [bool(event.metadata.get('exit_class')) for event in server.event_store.events
+            if event.event_type == EventType.ORDER_SUBMITTED]
+
+
+def _orders(server):
+    """Every order at the broker, field for field, without the stamp ``_at_the_broker`` looks
+    up by order id."""
+    return [{field: value for field, value in order.items() if field != 'exit'} for order in _at_the_broker(server)]
+
+
+# (position at the executioner's look, action, quantity, what else the order is handed with)
+_NO_EXIT_AT_THE_LAST_LOOK = {
+    'long 100 at the first look, flat at the last: SELL 100': (0.0, Action.SELL, 100.0, {}),
+    'the long has already flipped short: SELL 100': (-100.0, Action.SELL, 100.0, {}),
+    'the short was covered meanwhile: BUY 50': (0.0, Action.BUY, 50.0, {}),
+    'a buy onto a long': (100.0, Action.BUY, 50.0, {}),
+    'handed over as an opening part, with the authority withheld': (100.0, Action.SELL, 100.0, dict(force_open=True)),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', sorted(_NO_EXIT_AT_THE_LAST_LOOK))
+async def test_with_the_authority_withheld_what_is_no_exit_at_the_executioners_look_is_not_sent(servers, state):
+    """Refused in the first look's sentence, before anything else: no gate is asked, no audit
+    row is written, nothing is reserved, cancelled or sent. With the authority (the control -
+    what every caller of the executioner gets today) the same order goes through the opening
+    gates of this world and is placed as the opening it is."""
+    held, action, quantity, more = _NO_EXIT_AT_THE_LAST_LOOK[state]
+    withheld, handed = servers(held), servers(held)
+    seen = _watched(withheld)
+
+    errors = await _handed_to_the_executioner(withheld, action, quantity, allow_open=False, **more)
+
+    assert [(type(error), str(error)) for error in errors] == [(ValueError, OPENING_AUTHORITY_WITHHELD)]
+    assert withheld.placed == [] and seen == [] and withheld.event_store.events == []
+    assert withheld.client.ib.cancelOrder.call_count == 0
+    withheld.client.subscribe_place_order.assert_not_awaited()
+
+    assert await _handed_to_the_executioner(handed, action, quantity, **more) == []
+    assert [(order['action'], order['quantity']) for order in _orders(handed)] == [(str(action), quantity)]
+    assert _stamps(handed) == [False]
+
+
+# (position at the executioner's look, action, quantity, limit)
+_STILL_AN_EXIT_AT_THE_LAST_LOOK = {
+    'a plain close': (100.0, Action.SELL, 100.0, None),
+    'a partial close': (100.0, Action.SELL, 40.0, None),
+    'a cover': (-50.0, Action.BUY, 50.0, None),
+    'a limit exit': (100.0, Action.SELL, 100.0, 12.0),
+    # Owner decision 3: an exit keeps the size it was asked for. The position shrank after
+    # the caller looked; what it handed over is still exit-class by its direction.
+    'a close larger than what is left of the position': (40.0, Action.SELL, 100.0, None),
+    'a cover larger than what is left of the short': (-20.0, Action.BUY, 50.0, None),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', sorted(_STILL_AN_EXIT_AT_THE_LAST_LOOK))
+async def test_an_exit_at_the_executioners_look_is_the_same_order_with_the_authority_withheld(servers, state):
+    """The withheld authority costs an exit nothing at this look either: the broker receives
+    the order it receives when the executioner is told nothing, field for field, whole,
+    stamped an exit - and no opening gate is asked about it."""
+    held, action, quantity, limit = _STILL_AN_EXIT_AT_THE_LAST_LOOK[state]
+    withheld, handed = servers(held), servers(held)
+    seen = _watched(withheld)
+
+    assert await _handed_to_the_executioner(withheld, action, quantity, limit, allow_open=False) == []
+    assert await _handed_to_the_executioner(handed, action, quantity, limit) == []
+
+    sent = _orders(withheld)
+    assert [(order['action'], order['quantity']) for order in sent] == [(str(action), quantity)]
+    assert sent == _orders(handed), 'the withheld authority changed an exit'
+    assert _stamps(withheld) == _stamps(handed) == [True]
+    assert 'margin' not in seen and 'trading filter' in seen      # the filter is only observed for an exit
+    assert withheld.client.ib.cancelOrder.call_count == handed.client.ib.cancelOrder.call_count == 0
+
+
+def _the_position_read_fails(server, times):
+    """The first ``times`` reads of the position raise; later ones answer as before."""
+    read, failures = server.get_positions, [times]
+
+    def flaky():
+        if failures[0] > 0:
+            failures[0] -= 1
+            raise ConnectionError('positions unavailable')
+        return read()
+
+    server.get_positions = flaky
+
+
+@pytest.mark.asyncio
+async def test_the_cost_a_position_read_that_fails_at_the_executioners_look_reads_no_exit(servers, caplog):
+    """THE COST OF THE RULE, by name. The executioner's look answers "no exit" when the
+    position read itself fails. A real close whose caller read the position, and whose read
+    at the executioner then raised ONCE, is refused - where, with the authority (today, and
+    the control), it goes on through the opening gates, which read the position again, and
+    is sent. Nothing runs between the caller's look and the executioner's today, so the
+    state cannot occur; a change that puts a wait between the two has to bring this test
+    back to the owner."""
+    withheld, handed = servers(100.0), servers(100.0)
+    _the_position_read_fails(withheld, 1)
+    _the_position_read_fails(handed, 1)
+
+    errors = await _handed_to_the_executioner(withheld, Action.SELL, 100.0, allow_open=False)
+
+    assert [str(error) for error in errors] == [OPENING_AUTHORITY_WITHHELD]
+    assert withheld.placed == [] and withheld.event_store.events == []
+    assert await _handed_to_the_executioner(handed, Action.SELL, 100.0) == []
+    assert [(order['action'], order['quantity']) for order in _orders(handed)] == [('SELL', 100.0)]
+    assert _stamps(handed) == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_position_that_stays_unreadable_was_never_sent_the_authority_changes_the_reason(servers, caplog):
+    """Beside the cost, its limit: while the position STAYS unreadable the order is not sent
+    with the authority either - the concentration check cannot value the holding it would
+    add to. Withheld, it is refused earlier, in the authority's sentence, and the line in the
+    log says that the position could not be read."""
+    withheld, handed = servers(100.0), servers(100.0)
+    _the_position_read_fails(withheld, 10 ** 6)
+    _the_position_read_fails(handed, 10 ** 6)
+
+    with caplog.at_level(logging.WARNING):
+        errors = await _handed_to_the_executioner(withheld, Action.SELL, 100.0, allow_open=False)
+
+    assert [str(error) for error in errors] == [OPENING_AUTHORITY_WITHHELD]
+    said = [record.getMessage() for record in caplog.records if 'carries no authority to open' in record.getMessage()]
+    assert len(said) == 1 and 'the position could not be read' in said[0]
+    refused, = await _handed_to_the_executioner(handed, Action.SELL, 100.0)
+    assert 'aggregate position could not be valued' in str(refused)
+    assert withheld.placed == handed.placed == []
+
+
+@pytest.mark.asyncio
+async def test_the_executioners_refusal_is_said_once_with_the_order_and_the_position(servers, caplog):
+    """One WARNING: the action, the quantity, the instrument and the position."""
+    server = servers(-100.0)
+    with caplog.at_level(logging.WARNING):
+        await _handed_to_the_executioner(server, Action.SELL, 100.0, allow_open=False)
+    said = [record for record in caplog.records if 'carries no authority to open' in record.getMessage()]
+    assert [record.levelno for record in said] == [logging.WARNING]
+    line = said[0].getMessage()
+    assert all(part in line for part in ('SELL', '100.0', 'AUDIT', 'conId 100', 'position -100.0')), line
+
+
+@pytest.mark.asyncio
+async def test_the_executioner_refuses_in_the_sentence_of_the_first_look(servers):
+    """One sentence for one refusal, wherever the position is looked at: what the server says
+    at its own look is, word for word, what the executioner says at the last."""
+    assert await _refusal_of(servers(0.0)) == OPENING_AUTHORITY_WITHHELD
+    lowered = OPENING_AUTHORITY_WITHHELD.lower()
+    assert not [word for word in _READ_AS_UNCERTAIN + _READ_AS_SOMETHING_ELSE if word.lower() in lowered]
