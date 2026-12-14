@@ -25,11 +25,12 @@ order paths ask the question, every opening placed in the suite asks it of
 these fixtures as well.
 """
 import asyncio
+import dataclasses
 import datetime as dt
 import math
 import time
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -334,6 +335,66 @@ def test_a_test_that_sets_its_own_side_effect_has_taken_the_read_over():
     snapshot.return_value = old
     assert asyncio.run(snapshot(CONTRACT)) is old
     assert why_not_usable(old, time.time()) == 'it is older than the bound', 'the test\'s quote, as the test made it'
+
+
+# --------------------------------------------------------------------------- a quote nothing can be written on
+class SlottedQuote:
+    """Prices, and no room for anything else."""
+    __slots__ = ('contract', 'bid', 'ask', 'last', 'close')
+
+    def __init__(self, contract: Any, bid: float, ask: float, last: float, close: float) -> None:
+        self.contract, self.bid, self.ask, self.last, self.close = contract, bid, ask, last, close
+
+
+class TupleQuote(NamedTuple):
+    contract: Any
+    bid: float
+    ask: float
+    last: float
+    close: float
+
+
+@dataclasses.dataclass(frozen=True)
+class FrozenQuote:
+    contract: Any
+    bid: float
+    ask: float
+    last: float
+    close: float
+
+
+class HalfSlottedQuote(SlottedQuote):
+    """Room for a receive time and for nothing after it."""
+    __slots__ = ('time',)
+
+
+UNWRITABLE = [SlottedQuote, TupleQuote, FrozenQuote, HalfSlottedQuote]
+unwritable = pytest.mark.parametrize('kind', UNWRITABLE, ids=lambda kind: kind.__name__)
+
+
+@unwritable
+def test_a_quote_that_takes_no_stamp_is_handed_back_as_it_is_by_every_reader(kind):
+    """A stamp never changes what a read answers. The three ways to stamp
+    stand where ``client.get_snapshot`` is, and an exception that leaves that
+    place is, to an order path, "there is no market data": an exit given as an
+    amount would be refused over a quote that holds a price. So a quote that
+    cannot be written on is answered - the same object, its prices as they
+    were - and is what it was before: a quote of unknown age."""
+    quote = kind(CONTRACT, **PRICES)
+    assert live_now(quote) is quote
+    assert asyncio.run(read_live(quote)(CONTRACT)) is quote
+    snapshot = live_at_each_read(AsyncMock(return_value=quote))
+    assert asyncio.run(snapshot(CONTRACT)) is quote and snapshot.await_count == 1
+    assert {name: getattr(quote, name) for name in PRICES} == PRICES
+    assert why_not_usable(quote, time.time()) is not None, 'nothing was stated, so nothing is claimed'
+    assert getattr(quote, 'marketDataType', None) is None
+
+
+def test_no_quote_object_is_answered_as_it_is_by_every_reader():
+    """``None`` - a harness's "the request answered nothing" - is not an
+    error of the stamp either, whichever of the three a fixture uses."""
+    assert live_now(None) is None
+    assert asyncio.run(read_live(None)(CONTRACT)) is None
 
 
 # --------------------------------------------------------------------------- across the RPC

@@ -32,7 +32,7 @@ from types import SimpleNamespace
 import pytest
 from ib_async import Ticker
 
-from test_quote_support import why_not_usable
+from test_quote_support import FrozenQuote, SlottedQuote, TupleQuote, why_not_usable
 
 PRICES = dict(bid=9.98, ask=10.02, last=10.01, close=9.90)
 
@@ -254,6 +254,48 @@ def test_the_quote_is_stamped_when_it_is_read_not_when_the_fixture_was_built(fix
                 quote.timestamp -= 61.0
         assert [why_not_usable(quote, time.time()) for quote in first] == ['it is older than the bound'] * len(first)
         _held_to_the_rule(fixture.__name__, read())
+
+
+# --------------------------------------------------------------------------- a quote nothing can be written on
+# The stamp stands where ``client.get_snapshot`` is, and an exception that leaves that place is, to an order
+# path, "there is no market data". Found by review, 2026-12-14: handed a quote that takes no new attribute
+# through ``get_snapshot.return_value``, the first version of the stamp raised - and an exit given as an
+# AMOUNT, which the unstamped harness sized and placed, was refused ("Cannot size AUDIT from an amount: no
+# market data ('SlottedQuote' object has no attribute 'time')"). A stamp never changes what a read answers.
+def _orders_placed_on(own_quote, held, action, amount):
+    """What the fake broker receives for ``action`` by ``amount`` on the
+    direct path when a test hands the review harness ``own_quote`` (prices
+    10 / 10 / 10 / 10) through ``get_snapshot.return_value``."""
+    from review.test_review_order_contract import _stock, _trader
+    from trader.messaging.trader_service_api import TraderServiceApi
+    trader = _trader(held=held)
+    try:
+        trader.client.get_snapshot.return_value = own_quote(_stock(), bid=10, ask=10, last=10, close=10)
+        result = asyncio.run(TraderServiceApi(trader).place_order_simple(
+            _stock(), action, equity_amount=amount, quantity=None, limit_price=None, market_order=True))
+        return result.is_success(), [
+            (str(trade.order.action), float(trade.order.totalQuantity), str(trade.order.orderType))
+            for trade in trader.placed]
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+def _a_namespace(contract, **prices):
+    return SimpleNamespace(contract=contract, **prices)
+
+
+@pytest.mark.parametrize('own_quote', [SlottedQuote, TupleQuote, FrozenQuote], ids=lambda kind: kind.__name__)
+@pytest.mark.parametrize('held, action, amount, sent', [
+    (100, 'SELL', 500.0, [('SELL', 50.0, 'MKT')]),            # an exit given as an amount: half the holding
+    (-40, 'BUY', 200.0, [('BUY', 20.0, 'MKT')]),              # an amount that covers half a short
+], ids=['a sell that reduces a long', 'a buy that covers a short'])
+def test_an_exit_given_as_an_amount_is_placed_on_a_quote_that_takes_no_stamp(own_quote, held, action, amount, sent):
+    """The harness's own protocol, ``trader.client.get_snapshot.return_value
+    = quote``, with a quote-shaped object nothing can be written on: the exit
+    is sized on its price and placed, exactly as with a quote that takes the
+    stamp - and exactly as before there was a stamp."""
+    assert _orders_placed_on(own_quote, held, action, amount) == (True, sent)
+    assert _orders_placed_on(_a_namespace, held, action, amount) == (True, sent), 'the same order as on a quote that is stamped'
 
 
 # --------------------------------------------------------------------------- the real quote path

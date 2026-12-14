@@ -80,17 +80,28 @@ def live_now(quote: Quote) -> Quote:
     is another Mock, which reads as the number 1 - a general halt. Where a
     Mock quote states no halt it gets the value a Ticker has until IBKR
     reports one (NaN).
+
+    A STAMP NEVER CHANGES WHAT A READ ANSWERS. A quote that takes no new
+    attribute - a class with ``__slots__``, a namedtuple, a frozen dataclass,
+    ``None`` - is handed back as it is: unstamped, a quote of unknown age, as
+    it was before this module existed. The stamp must not raise instead: an
+    exception that leaves the place where ``client.get_snapshot`` is reads, to
+    an order path, as "there is no market data", and an exit given as an
+    amount would then be refused in a test that handed it a price.
     """
     received = dt.datetime.fromtimestamp(time.time(), dt.timezone.utc)
     target: Any = quote
-    target.time = received
-    if isinstance(target, Ticker):
-        target.timestamp = received.timestamp()
-    target.marketDataType = LIVE
-    if isinstance(target, mock.NonCallableMock):
-        for halt in ('halted', 'delayedHalted'):
-            if halt not in vars(target):
-                setattr(target, halt, math.nan)
+    try:
+        target.time = received
+        if isinstance(target, Ticker):
+            target.timestamp = received.timestamp()
+        target.marketDataType = LIVE
+        if isinstance(target, mock.NonCallableMock):
+            for halt in ('halted', 'delayedHalted'):
+                if halt not in vars(target):
+                    setattr(target, halt, math.nan)
+    except (AttributeError, TypeError):
+        pass                                     # it cannot be written on: answered as it is
     return quote
 
 
@@ -111,7 +122,8 @@ def live_at_each_read(snapshot: mock.AsyncMock) -> mock.AsyncMock:
     ``trader.client.get_snapshot.return_value = quote``: that keeps working,
     and the quote handed over is stamped like the fixture's own. So do
     ``await_count`` and the ``assert_awaited...`` family. ``None`` - a test's
-    "there is no quote object" - is answered as it is.
+    "there is no quote object" - is answered as it is, and so is a quote
+    that takes no new attribute (see ``live_now``): unstamped, never an error.
 
     A test that sets ``side_effect`` on the mock has taken the read over:
     what is answered from then on is that test's to stamp, or not.
