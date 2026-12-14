@@ -2343,7 +2343,8 @@ class AutoExecutor:
             # absence of a reply is never proof that the broker did nothing:
             # UNKNOWN once approval began, REJECTED before it.
             self.intents.update(intent, status=outcome, error=error)
-            logging.exception('auto-executor: submission UNKNOWN for %s', intent['intent_id'])
+            logging.exception('auto-executor: submission UNKNOWN for %s%s', intent['intent_id'],
+                              self._unconfirmed_close_without_stop(intent))
             return
         if not result.is_success():
             error = str(result.error)
@@ -2440,6 +2441,46 @@ class AutoExecutor:
                             proposal_id, intent['strategy'], intent['conid'], line)
         self._last_exec[(intent['strategy'], intent['conid'])] = time.time()
         self._reconcile_intent(intent)
+
+    def _unconfirmed_close_without_stop(self, intent: dict) -> str:
+        """What the line of a CLOSE filed UNKNOWN adds when the holding's stop
+        is already gone (BUG-168), or '' when it has nothing to add.
+
+        A close cancels the holding's protective stop before it is proposed.
+        When its approval then gets no answer the close is filed UNKNOWN and
+        waits for the trader's proof that nothing was sent; the stop is not
+        put back while it waits. The one ERROR at that moment said
+        'submission UNKNOWN for auto-<id>' and nothing else: not which
+        strategy or instrument, and not that the holding has no stop.
+
+        Said only when it is true by the executor's own record: the intent is
+        a CLOSE on file as UNKNOWN, and a protective stop of the SAME
+        ownership epoch is on file as cancelled (the close is not submitted
+        while one is still active). Text only: it reads the intent journal and
+        never raises into the handler it is called from.
+        """
+        try:
+            payload = intent['payload']
+            epoch = payload.get('ownership_epoch')
+            if intent['kind'] != 'CLOSE' or intent['status'] != 'UNKNOWN' or epoch is None:
+                return ''
+            stops = [int(oid)
+                     for stop in self.intents.all(strategy=intent['strategy'], conid=intent['conid'], kind='PROTECTIVE')
+                     if stop['status'] == 'CANCELLED' and stop['payload'].get('ownership_epoch') == epoch
+                     for oid in stop['payload'].get('order_ids', [])]
+            if not stops:
+                return ''
+            quantity = payload.get('quantity')
+            size = f'{quantity:g}' if isinstance(quantity, (int, float)) and not isinstance(quantity, bool) else '?'
+            return (f": the CLOSE of {size} for {intent['strategy']} conId {intent['conid']} is "
+                    f"UNCONFIRMED and the holding's protective stop (order {max(stops)}) has been cancelled for it - "
+                    f"the holding may have NO stop and NO exit working, and neither is sent again until the trader "
+                    f"proves that nothing was sent or an operator resolves the intent. Look for the order at IB; "
+                    f"`mmr strategies intents --strategy {intent['strategy']} --conid {intent['conid']}` shows the "
+                    f"intent and, once IB shows no order for it, "
+                    f"`mmr strategies resolve-intent {intent['intent_id']} --reason \"...\" --attest` releases it")
+        except Exception:
+            return ''
 
     def _recorded_proposal_is_foreign(self, intent: dict, proposal_id) -> bool:
         """Does the proposal that carries this NUMBER belong to somebody else?
