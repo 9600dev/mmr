@@ -33,7 +33,7 @@ operation sequences and compares all three after every step (harms 1, 3, 5, 6
 at the journals themselves). PART II drives the real ``Trader`` - intent
 claim, gates, chokepoint, reduction coordinator, lifecycle tracker - against a
 broker that counts what reaches it, through restarts and journal outages
-(harms 1-4 end to end). PART III states three properties the code does not
+(harms 1-4 end to end). PART III states four properties the code does not
 satisfy today; each is pinned ``xfail(strict)`` and names its defect.
 
 Three limits are part of the model, because they are part of the design:
@@ -1572,7 +1572,7 @@ def test_a_reservation_the_operator_retires_while_the_journal_cannot_be_written_
 
 
 # ===========================================================================
-# PART III - three properties the code does not satisfy today
+# PART III - four properties the code does not satisfy today
 # ===========================================================================
 # Each is a counterexample to a harm stated at the top of this file, found on
 # the unmodified code and pinned here ``xfail(strict)``: the marker expires
@@ -1667,6 +1667,9 @@ def test_a_send_that_never_arrived_is_released_only_together_with_its_record():
     assert records[0]['reason'].strip()
 
 
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-38: a claim classified as a phantom is left out of the capacity sum before its audit row is '
+    'attempted, so a failed (or impossible) audit write still releases its shares for that evaluation'))
 @pytest.mark.parametrize('failure', [
     OSError('database or disk is full'), sqlite3.OperationalError('database is locked'),
     sqlite3.IntegrityError('constraint failed'), TimeoutError('journal write timed out'), None,
