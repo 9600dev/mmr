@@ -418,6 +418,10 @@ only_mutate = [
     # specification, so a mutant that survives is a rule nothing checks the
     # script against either.
     "trader/trading/gateway_recovery.py",
+    # U28 (BUG-24): which order closes a position - or none. `close` and every
+    # row of `close-all-positions` take their side and their clamp from it; a
+    # wrong side here is a close that adds to the position.
+    "trader/trading/close_order.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -1040,4 +1044,8 @@ pytest_add_cli_args_test_selection = [
     # through would pay again; what it shows about the gate's answers is
     # asserted here, at the function.
     "tests/test_executor_deferral_origin.py",
+    # U28 (BUG-24): trader/trading/close_order.py - the contract of
+    # close_order as properties (the differential against the inline
+    # arithmetic it replaced among them) and the positions-read guard.
+    "tests/invariants/test_close_order.py",
 ]

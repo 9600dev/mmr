@@ -460,6 +460,13 @@ TARGETS = [
     # the body, so "a router read as a listing venue" is held by
     # tests/test_filter_unreadable_identity.py, whose table is written out.
     "trader.trading.trading_filter.unreadable_identity",
+    # U28 (BUG-24): the order that closes a position, or none. A size that is
+    # not a finite, non-zero number plans nothing (NaN used to read as a
+    # short and pass the clamp: BUY, for any quantity); otherwise the side
+    # reduces and the quantity is never above what is held. The 3,000-case
+    # differential against the inline arithmetic it replaces, and the
+    # positions-read guard beside it, are tests/invariants/test_close_order.py.
+    "trader.trading.close_order.close_order",
 ]
 
 
