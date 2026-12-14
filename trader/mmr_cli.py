@@ -399,6 +399,26 @@ def print_json_result(data, title=None):
         console.print(str(data))
 
 
+def _print_words(message, style: str) -> None:
+    """Print ``message`` in ``style`` as TEXT: nothing in it is console markup.
+
+    Most of what a command reports is somebody else's words - the server's
+    refusal, a broker message, an exception - and a console that reads them as
+    markup drops a "[lower-case]" word as a style and raises MarkupError on a
+    "[/...]" (a path in brackets), so the reason was cut or replaced by a
+    traceback. Emoji codes and the number highlighting are applied as they
+    always were, and the colour is laid over the highlighting, which is what
+    the "[red]...[/red]" tags this replaces did. A red line is a failure the
+    command reports and sets the process exit code, as one printed with the
+    tags does (``_ExitAwareConsole``).
+    """
+    if style in ('red', 'bold red', 'red bold'):
+        _set_exit_code(1)
+    text = console.render_str(str(message), markup=False)
+    text.stylize(style)
+    console.print(text)
+
+
 def print_status(message, success=True):
     """Print a status message (or JSON if _json_mode)."""
     if not success:
@@ -4195,7 +4215,9 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     if result.is_success():
         console.print('[green]All open orders cancelled[/green]')
     else:
-        console.print(f'[yellow]Warning: cancel-all failed: {result.error}[/yellow]')
+        # The server's words, printed as text. Read as markup, a refusal with a
+        # "[/...]" in it raised here, before any close had been sent.
+        _print_words(f'Warning: cancel-all failed: {result.error}', 'yellow')
 
     # Close each position — skip_risk_gate because this is a liquidation command.
     # Pass _pos_size to avoid re-fetching portfolio for each position.
@@ -4209,7 +4231,10 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
         if result.is_success():
             console.print(f'[green]Close {symbol}: submitted[/green]')
         else:
-            console.print(f'[red]Close {symbol}: failed — {result.error}[/red]')
+            # As text: read as markup, a refusal with a "[/...]" in it raised
+            # out of this loop - the positions after it were never attempted,
+            # with every working order already cancelled.
+            _print_words(f'Close {symbol}: failed — {result.error}', 'red')
 
 
 def _handle_protect(mmr: MMR, args: argparse.Namespace):
