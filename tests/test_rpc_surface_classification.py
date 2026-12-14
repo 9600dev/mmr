@@ -232,7 +232,8 @@ TRADER_ENDPOINTS: Dict[str, Row] = {
     'get_fx_rates': _row(READ, 'fx_rates_to_base'),
     'get_account_values': _row(READ, 'client.ib.accountValues', 'client.ib.managedAccounts', 'ib_account'),
     'get_account_cash_by_currency': _row(
-        READ, 'client.ib.accountValues', 'client.ib.managedAccounts', 'ib_account'),
+        READ, 'client.ib.accountValues', 'client.ib.managedAccounts', 'ib_account',
+        'fx_rates_to_base'),                                                      # the rates the trader believes (BUG-401)
 }
 
 STRATEGY_ENDPOINTS: Dict[str, Row] = {
@@ -2756,6 +2757,7 @@ _NAMES_FROM_THE_MODULE: Dict[type, FrozenSet[str]] = {
         'asyncio', 'math', 'dt', 'logging', 'num', 'ops',           # plumbing: no reference to any service
         'Observer', 'Disposable', 'DisposableBase',                 # the observer place_order_simple waits on
         '_routed', 'Contract', 'is_inventory_listing_route',        # the routing helper and what it reads
+        'account_money',                                            # the account-row number reader: text in, a float or None out
     }),
     StrategyServiceApi: frozenset({'SuccessFail', 'StrategyConfig', 'StrategyState', 'asyncio'}),
     DataServiceApi: frozenset(),

@@ -432,6 +432,9 @@ def _api_with_account_values(configured_account, values, managed=None):
     trader.ib_account = configured_account
     trader.client.ib.accountValues = MagicMock(return_value=values)
     trader.client.ib.managedAccounts = MagicMock(return_value=managed or [])
+    # The cash-by-currency view takes its rates from the trader's own reader
+    # (BUG-401): the stand-in gets the real one, over the same rows.
+    trader.fx_rates_to_base = lambda: Trader.fx_rates_to_base(trader)
     return TraderServiceApi(trader)
 
 

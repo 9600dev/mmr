@@ -6,7 +6,7 @@ from ib_async.ticker import Ticker
 from reactivex.abc import DisposableBase
 from reactivex.disposable import Disposable
 from reactivex.observer import Observer
-from trader.common.ib_compat import is_inventory_listing_route, num
+from trader.common.ib_compat import account_money, is_inventory_listing_route, num
 from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import SuccessFail, SuccessFailEnum
 from trader.data.data_access import PortfolioSummary, SecurityDefinition
@@ -877,10 +877,24 @@ class TraderServiceApi(RPCHandler):
                 'USD': {'cash': 3100.0, 'exchange_rate': 1.36, 'base_value': 4216.0},
               },
               'total_base_value': 10106.0,
+              'total_partial': False,
             }
 
         ``exchange_rate`` / ``base_value`` are ``None`` when IB didn't supply
-        a rate for that currency.
+        a rate for that currency. Such a currency is left out of
+        ``total_base_value``, and ``total_partial`` is then True: the total is
+        the currencies that could be valued, not the account's cash.
+
+        Every rate is the one the trader itself believes
+        (``Trader.fx_rates_to_base``, the order path's reader), so this view
+        and the order path cannot disagree: a rate row that holds IBKR's "no
+        value" marker, not-a-number, a zero or a negative is no rate, and the
+        currency has the rate of its other tag form or none. Read here with a
+        bare ``float()``, the marker was an exchange rate of 2,147,483,647
+        and 5,000 USD a base value of 10,737,418,235,000 (BUG-401). The cash
+        rows are read with ``ib_compat.account_money`` for the same reason: a
+        row that carries no number gives no cash figure. A zero and a
+        negative ARE cash figures (a debit balance).
         """
         active_account = self.trader.ib_account
         if not active_account:
@@ -896,16 +910,8 @@ class TraderServiceApi(RPCHandler):
         # plus a consolidated ``BASE`` row we skip. Some non-ledger IB
         # account types instead expose plain ``CashBalance`` / ``ExchangeRate``
         # tags, so we accept both — the ledger form takes precedence.
-        def _num(x):
-            try:
-                return float(x)
-            except (TypeError, ValueError):
-                return None
-
         ledger_cash: dict = {}
         plain_cash: dict = {}
-        ledger_fx: dict = {}
-        plain_fx: dict = {}
         base_currency = None
         for v in self.trader.client.ib.accountValues():
             if not _for_account(v):
@@ -918,21 +924,20 @@ class TraderServiceApi(RPCHandler):
             cur = v.currency
             if not cur or cur == 'BASE':
                 continue
-            n = _num(v.value)
+            if v.tag not in ('$LEDGER-CashBalance', 'CashBalance'):
+                continue
+            n = account_money(v.value)
             if n is None:
                 continue
             if v.tag == '$LEDGER-CashBalance':
                 ledger_cash[cur] = n
-            elif v.tag == 'CashBalance':
+            else:
                 plain_cash[cur] = n
-            elif v.tag == '$LEDGER-ExchangeRate':
-                ledger_fx[cur] = n
-            elif v.tag == 'ExchangeRate':
-                plain_fx[cur] = n
 
         # Ledger form wins where present; plain tags fill any gaps.
         cash = {**plain_cash, **ledger_cash}
-        fx = {**plain_fx, **ledger_fx}
+        # The rates are the trader's own, never a second reading of the rows.
+        fx = {**self.trader.fx_rates_to_base()}
         # Base currency's rate is 1.0 by definition — backfill if IB omitted it.
         if base_currency and base_currency not in fx:
             fx[base_currency] = 1.0
@@ -940,6 +945,7 @@ class TraderServiceApi(RPCHandler):
         currencies: dict = {}
         total_base = 0.0
         have_total = False
+        total_partial = False
         for cur in sorted(cash):
             amt = cash[cur]
             rate = fx.get(cur)
@@ -947,6 +953,8 @@ class TraderServiceApi(RPCHandler):
             if base_value is not None:
                 total_base += base_value
                 have_total = True
+            else:
+                total_partial = True
             currencies[cur] = {
                 'cash': amt,
                 'exchange_rate': rate,
@@ -964,9 +972,8 @@ class TraderServiceApi(RPCHandler):
                 if not _for_account(v):
                     continue
                 if v.tag == 'TotalCashValue' and v.currency and v.currency != 'BASE':
-                    try:
-                        amt = float(v.value)
-                    except (TypeError, ValueError):
+                    amt = account_money(v.value)
+                    if amt is None:
                         continue
                     currencies[v.currency] = {
                         'cash': amt,
@@ -983,5 +990,6 @@ class TraderServiceApi(RPCHandler):
             'base_currency': base_currency,
             'currencies': currencies,
             'total_base_value': total_base if have_total else None,
+            'total_partial': total_partial,
             'consolidated': consolidated,
         }
