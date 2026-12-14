@@ -36,7 +36,6 @@ from gate_money_fixtures import (
     NAN, ORDER_PATHS, account_rows, base_stock, close_trader, dark, money_trader, option,
     orphan_stock, quote, sent, stock, submissions,
 )
-from quote_support import live_at_each_read, live_now
 from trader.trading.executioner import TradeExecutioner
 from trader.trading.order_math import order_notional
 from trader.trading.trading_runtime import Trader
@@ -324,7 +323,7 @@ def _what_happened(trader, call, tick, mode):
     async def snapshot(contract, *args, **kwargs):
         if mode == 'raises':
             raise RuntimeError('10197: no market data')
-        return None if mode == 'none' else live_now(tick)      # received at this read, live
+        return None if mode == 'none' else tick
 
     trader.client.get_snapshot = AsyncMock(side_effect=snapshot)
     heard = _Warnings()
@@ -1106,8 +1105,7 @@ def _server(tmp_path, threshold):
         approver_required_above_usd=threshold, approver_key=KEY)
     broker = SimpleNamespace(positions=lambda account='': [], isConnected=lambda: True)
     broker.accountValues = lambda: account_rows(server, 100_000_000.0)
-    server.client = SimpleNamespace(
-        ib=broker, get_snapshot=live_at_each_read(AsyncMock(return_value=quote(stock()))))
+    server.client = SimpleNamespace(ib=broker, get_snapshot=AsyncMock(return_value=quote(stock())))
     server._positions_synced_ib = broker
     return server
 

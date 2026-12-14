@@ -56,7 +56,6 @@ from unittest.mock import AsyncMock
 
 from ib_async import Option, Order, OrderStatus, Position, Stock, Trade
 
-from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader, _stock, _trader
 from trader.data.event_store import EventType
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -183,7 +182,7 @@ def money_trader(tmp_path=None, *, positions=None, net_liquidation=100_000.0, ba
     async def snapshot(contract, *args, **kwargs):
         if contract.conId not in book:
             raise RuntimeError(f'no market data for conId {contract.conId}')
-        return live_now(book[contract.conId])        # received at this read, live (tests/quote_support.py)
+        return book[contract.conId]
 
     trader.client.get_snapshot = AsyncMock(side_effect=snapshot)
     broker.tickers = lambda: list(book.values())

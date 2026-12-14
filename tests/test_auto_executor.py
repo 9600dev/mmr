@@ -14,7 +14,6 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from quote_support import live_at_each_read, live_now
 from trader.objects import Action
 from trader.strategy.auto_executor import (
     AutoExecState,
@@ -1111,7 +1110,7 @@ class TestAutoExecutorApproverTier:
             open_order_count=0, daily_pnl=0.0, daily_pnl_evaluable=True,
             portfolio_value=1e7, portfolio_value_evaluable=True))
         client = MagicMock()
-        client.get_snapshot = live_at_each_read(AsyncMock(return_value=_Tick()))
+        client.get_snapshot = AsyncMock(return_value=_Tick())
         t.client = client
         t.executioner = _Exec()
         return t
@@ -2147,7 +2146,7 @@ def native_submit_owner(tmp_path, monkeypatch):
         rpc = SimpleNamespace(
             place_expressive_order=place_expressive_order,
             execution_snapshot=execution_snapshot,
-            get_snapshot=lambda contract, generic: live_now(server.client.ib.tickers()[0]),
+            get_snapshot=lambda contract, generic: server.client.ib.tickers()[0],
             get_fx_rates=lambda: {'USD': 1.0},
             get_account_values=lambda: {},
             resolve_contract=lambda contract: (

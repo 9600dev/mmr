@@ -23,7 +23,6 @@ from unittest.mock import AsyncMock
 import pytest
 from ib_async import Contract, ContractDetails, Forex, Option, Position, Stock
 
-from quote_support import live_at_each_read, live_now
 from review.test_review_order_contract import _coordinated_trader, _trader
 from trader.data.data_access import SecurityDefinition
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -331,11 +330,11 @@ def _instrumented(trader, contract: Contract, held: float, portfolio_value: floa
             con_id = int(getattr(asked, 'conId', 0) or 0)
             if con_id not in quoted:
                 raise RuntimeError(f'no market data for conId {con_id}')
-            return live_now(quoted[con_id])
+            return quoted[con_id]
 
         trader.client.get_snapshot = AsyncMock(side_effect=snapshot)
     else:
-        trader.client.get_snapshot = live_at_each_read(AsyncMock(return_value=ticker))
+        trader.client.get_snapshot = AsyncMock(return_value=ticker)
     trader.client.ib.accountValues = lambda: [
         SimpleNamespace(tag='NetLiquidation', currency=ACCOUNT_CURRENCY, account=trader.ib_account,
                         value=str(portfolio_value)),

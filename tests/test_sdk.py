@@ -15,7 +15,6 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from quote_support import live_now
 from trader.sdk import MMR, Subscription
 from trader.common.reactivex import SuccessFail, SuccessFailEnum
 
@@ -1724,7 +1723,7 @@ class TestApproveAmountConversion:
         mock_client.rpc.return_value.resolve_symbol.return_value = [FakeSecurityDefinition()]
         ticker = FakeTicker()
         ticker.last = last_price
-        mock_client.rpc.return_value.get_snapshot.return_value = live_now(ticker)
+        mock_client.rpc.return_value.get_snapshot.return_value = ticker
         mock_client.rpc.return_value.get_fx_rates.return_value = {'USD': 1.0}
 
     def test_amount_below_price_fails_proposal_never_bumps_to_one(self, tmp_duckdb_path):
@@ -1778,7 +1777,7 @@ class TestApproveAmountConversion:
         mock_client.rpc.return_value.resolve_symbol.return_value = [sec]
         ticker = FakeTicker()
         ticker.last = premium
-        mock_client.rpc.return_value.get_snapshot.return_value = live_now(ticker)
+        mock_client.rpc.return_value.get_snapshot.return_value = ticker
         mock_client.rpc.return_value.get_fx_rates.return_value = {'USD': 1.0}
 
     def test_option_multiplier_prevents_100x_oversize(self, tmp_duckdb_path):
@@ -2022,7 +2021,7 @@ def native_definition_multiplier_sdk(tmp_path, monkeypatch):
         ticker = Ticker(contract=contract)
         # Native __post_init__ clears constructor prices before quotes arrive.
         ticker.last = ticker.bid = ticker.ask = ctx.price
-        return live_now(ticker)                 # received at this read, live (tests/quote_support.py)
+        return ticker
 
     def resolve_symbol(symbol, exchange='', universe='', sec_type=''):
         return asyncio.run(api.resolve_symbol(symbol, exchange, universe, sec_type))

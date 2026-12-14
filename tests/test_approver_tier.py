@@ -22,7 +22,6 @@ import pytest
 import reactivex as rx
 from ib_async.contract import Contract
 
-from quote_support import live_at_each_read
 from trader.common.reactivex import SuccessFail, SuccessFailEnum
 from trader.trading.proposal import ExecutionSpec
 from trader.trading.risk_gate import RiskGateResult, RiskInputs
@@ -96,8 +95,7 @@ def _tier_trader(threshold, key, *, tick=None, is_exit=False):
     ))
 
     client = MagicMock()
-    client.get_snapshot = live_at_each_read(
-        AsyncMock(return_value=(tick if tick is not None else _Tick(100.0))))
+    client.get_snapshot = AsyncMock(return_value=(tick if tick is not None else _Tick(100.0)))
     t.client = client
     t.executioner = _StubExecutioner()
     return t
@@ -279,7 +277,7 @@ def _direct_trader(threshold, key, *, positions=None):
         portfolio_value=1_000_000.0, portfolio_value_evaluable=True,
     ))
     client = MagicMock()
-    client.get_snapshot = live_at_each_read(AsyncMock(return_value=_Tick(100.0)))
+    client.get_snapshot = AsyncMock(return_value=_Tick(100.0))
     client.subscribe_place_order = AsyncMock(return_value=rx.from_iterable([MagicMock()]))
     t.client = client
     ex = TradeExecutioner()
@@ -348,7 +346,7 @@ def test_place_order_simple_threads_approver_key_to_executioner():
         return_value=ContractOrderPair(_contract(), _DirectOrder('BUY', 20)))
     t.executioner = ex
     client = MagicMock()
-    client.get_snapshot = live_at_each_read(AsyncMock(return_value=_Tick(100.0)))
+    client.get_snapshot = AsyncMock(return_value=_Tick(100.0))
     t.client = client
 
     from trader.objects import Action
@@ -432,7 +430,7 @@ def _flip_trader(threshold, key, held_long):
     t.approver_key = key
     t.get_positions = MagicMock(return_value=[_Position(4391, 'AMD', held_long)])
     client = MagicMock()
-    client.get_snapshot = live_at_each_read(AsyncMock(return_value=_Tick(100.0)))
+    client.get_snapshot = AsyncMock(return_value=_Tick(100.0))
     t.client = client
     return t
 

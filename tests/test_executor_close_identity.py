@@ -29,7 +29,6 @@ import pytest
 from ib_async import Position, Stock
 
 from executor_model_broker import ALPHA, BRAVO, ExecutorHarness
-from quote_support import live_now
 from review.test_review_strategy_contract import TS, make_work
 from trader.objects import Action
 from trader.strategy.auto_executor import AutoExecutor
@@ -179,7 +178,7 @@ def native(tmp_path, monkeypatch):
         rpc = SimpleNamespace(
             place_expressive_order=lambda **kwargs: asyncio.run(api.place_expressive_order(**kwargs)),
             execution_snapshot=lambda **kwargs: asyncio.run(api.execution_snapshot(**kwargs)),
-            get_snapshot=lambda contract, generic: live_now(server.client.ib.tickers()[0]),
+            get_snapshot=lambda contract, generic: server.client.ib.tickers()[0],
             get_fx_rates=lambda: {'USD': 1.0},
             get_account_values=lambda: {},
             resolve_contract=lambda contract: listings(contract.conId or contract.symbol, contract.secType,

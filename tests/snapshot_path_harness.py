@@ -229,8 +229,6 @@ class Wire:
         self.frames: list = []
         #: the outbound record of every connection this object has been the socket of, oldest first
         self.connections: list = []
-        #: (which connection, request id) of every request IBKR has reported its market-data type for
-        self._typed: set = set()
         self.attach()
 
     # ------------------------------------------------------------------ the socket
@@ -418,22 +416,10 @@ class Wire:
         return frames
 
     def quote(self, req_id: int, *, delayed: bool = False, sizes: Optional[dict] = None, **fields: float) -> None:
-        """Deliver ``fields`` for ``req_id`` in one packet (``sizes``: see ``quote_frames``).
-
-        A quote says of what type it is: IBKR reports the market-data type it
-        serves a request with (``data_type``). Where a test has staged no such
-        message for ``req_id``, its first quote brings one, at the head of
-        the same packet: LIVE, or DELAYED for a quote worded in the delayed
-        ticks. The receive time needs no help - ib_async stamps the Ticker
-        when the packet has been processed."""
-        frames = self.quote_frames(req_id, delayed=delayed, sizes=sizes, **fields)
-        if frames and (len(self.connections), req_id) not in self._typed:
-            self._typed.add((len(self.connections), req_id))
-            frames.insert(0, self.type_frame(req_id, 3 if delayed else 1))
-        self.receive(*frames)
+        """Deliver ``fields`` for ``req_id`` in one packet (``sizes``: see ``quote_frames``)."""
+        self.receive(*self.quote_frames(req_id, delayed=delayed, sizes=sizes, **fields))
 
     def data_type(self, req_id: int, kind: int) -> None:
-        self._typed.add((len(self.connections), req_id))
         self.receive(self.type_frame(req_id, kind))
 
     def error(self, req_id: int, code: int, text: str) -> None:

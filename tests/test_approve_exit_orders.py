@@ -122,7 +122,6 @@ import pandas as pd
 import pytest
 from ib_async import Option, Position, Stock
 
-from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader, _stock
 from test_auto_executor import (  # noqa: F401  (fixtures and the fixture's helpers)
     TS, _age_opening_fills, _freeze_clock, _native_open_with_protection, native_protection_owner,
@@ -252,7 +251,7 @@ class Stack:
         self.rpc = SimpleNamespace(
             place_expressive_order=place_expressive_order,
             execution_snapshot=lambda **kwargs: asyncio.run(self.api.execution_snapshot(**kwargs)),
-            get_snapshot=lambda contract, generic: live_now(server.client.ib.tickers()[0]),
+            get_snapshot=lambda contract, generic: server.client.ib.tickers()[0],
             get_fx_rates=lambda: {'USD': 1.0},
             get_account_values=lambda: {},
             get_positions=lambda: server.get_positions(),
@@ -3024,7 +3023,7 @@ def _a_second_instrument(ctx, monkeypatch) -> None:
 
     def quote(contract):
         which = first if contract.conId == first.conId else second
-        return live_now(SimpleNamespace(contract=which, last=10, close=10, ask=10, bid=10))
+        return SimpleNamespace(contract=which, last=10, close=10, ask=10, bid=10)
 
     monkeypatch.setattr(ctx.server, 'get_positions', lambda: [
         Position(ctx.server.ib_account, first, ctx.server.inventory, 10),

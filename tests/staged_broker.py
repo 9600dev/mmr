@@ -47,7 +47,6 @@ from ib_async import Option, Position, Stock, Trade
 from ib_async.objects import TradeLogEntry
 from ib_async.order import OrderStatus
 
-from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader
 from trader.common.ib_compat import num_or_none
 
@@ -183,7 +182,7 @@ class StagedBroker:
         quote = self.quotes.get(int(getattr(contract, 'conId', 0) or 0))
         if quote is None:
             raise ConnectionError(f'no market data for {getattr(contract, "symbol", "?")}')
-        return live_now(quote)        # received at this read, live (tests/quote_support.py)
+        return quote
 
     # ------------------------------------------------------------------ set-up
     def quote(self, contract, *, bid: float, ask: float, last: float, close: Optional[float] = None):

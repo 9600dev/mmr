@@ -52,7 +52,6 @@ from unittest.mock import AsyncMock
 from hypothesis import strategies as st
 from ib_async import Option, Order, OrderStatus, Position, Stock, Trade
 
-from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.proposal import ExecutionSpec
@@ -151,9 +150,7 @@ def server(held_per_read, contract=None, *, elsewhere=0.0):
         broker.tickers = lambda: list(quotes.values())
 
         async def snapshot(contract, delayed=False):
-            # ... which says, at every read, that it was received just now and is live data
-            # (tests/quote_support.py): what a Ticker filled by IBKR's ticks says of itself.
-            return live_now(quotes[contract.conId])
+            return quotes[contract.conId]
 
         trader.client.get_snapshot = snapshot
         broker.accountValues = lambda: [

@@ -35,7 +35,6 @@ from types import SimpleNamespace
 import pandas as pd
 from hypothesis import HealthCheck, Phase, settings
 
-from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader
 from review.test_review_strategy_contract import FakeResult, TS, make_work  # noqa: F401
 from test_intent_support import SnapshotSDK
@@ -445,7 +444,7 @@ def native_stack(directory, monkeypatch, *, held, first_order_id: int = 1,
         place_standalone_order=place_standalone_order,
         cancel_order=cancel_order,
         execution_snapshot=lambda **kwargs: asyncio.run(api.execution_snapshot(**kwargs)),
-        get_snapshot=lambda contract, generic: live_now(server.client.ib.tickers()[0]),
+        get_snapshot=lambda contract, generic: server.client.ib.tickers()[0],
         get_fx_rates=lambda: {'USD': 1.0},
         get_account_values=lambda: {},
         resolve_contract=lambda wanted: [contract] if wanted.symbol == contract.symbol else [])

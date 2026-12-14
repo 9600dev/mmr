@@ -55,7 +55,6 @@ from hypothesis import HealthCheck, example, given, settings, strategies as st
 from ib_async import Forex, Option, Stock, Ticker
 from ib_async.ticker import MarketDataType
 
-from quote_support import live_now
 from review.test_review_order_contract import _stock, _trader
 from snapshot_path_harness import Wire
 from trader.common.ib_compat import new_ticker
@@ -125,9 +124,7 @@ def _world(instrument: str, kinds: dict, *, nav: float, tier: float = 0.0, besid
 
     async def get_snapshot(asked, delayed=False):
         assert int(asked.conId) == int(contract.conId), 'the quote was asked for another instrument'
-        # Received at this read, and live data (tests/quote_support.py): whatever its PRICE fields
-        # hold, the quote says of itself what every Ticker IBKR fills says.
-        return live_now(quote)
+        return quote
 
     trader.client.get_snapshot = get_snapshot
     trader.client.ib.tickers = lambda: [neighbour, quote]
@@ -1161,7 +1158,7 @@ def test_approve_never_turns_an_amount_into_shares_at_a_price_the_quote_does_not
         proposal_id = store.add(TradeProposal(symbol=contract.symbol, action=side, amount=APPROVE_AMOUNT,
                                               execution=ExecutionSpec(order_type='MARKET')))
         server = MagicMock()
-        server.get_snapshot.return_value = live_now(new_ticker(contract, **fields))
+        server.get_snapshot.return_value = new_ticker(contract, **fields)
         server.get_fx_rates.return_value = {'USD': 1.0, 'JPY': JPY_TO_BASE}
         server.place_expressive_order.return_value = SuccessFail.success(obj=[])
         client = MagicMock()

@@ -86,7 +86,6 @@ from hypothesis.stateful import (
 from ib_async import Option, Order, OrderStatus, Position, Stock, Trade
 
 import trader.data.server_order_journal as journal_module
-from quote_support import live_now
 from review.test_review_order_contract import _coordinated_trader
 from trader.common.ib_compat import OrderNotSent
 from trader.data.server_order_journal import EmergencyOrderJournal, ServerOrderJournal
@@ -931,7 +930,7 @@ class _Station:
         quotes = {conid: SimpleNamespace(contract=contracts[conid], last=last, close=last, bid=bid, ask=ask)
                   for conid, (last, bid, ask) in _QUOTES.items()}
         trader.client.ib.tickers = lambda: list(quotes.values())
-        trader.client.get_snapshot = AsyncMock(side_effect=lambda contract: live_now(quotes[contract.conId]))
+        trader.client.get_snapshot = AsyncMock(side_effect=lambda contract: quotes[contract.conId])
         trader.client.ib.accountValues = lambda: [
             SimpleNamespace(account=trader.ib_account, tag='NetLiquidation', currency='USD', value='1000000'),
             SimpleNamespace(account=trader.ib_account, tag='ExchangeRate', currency='JPY', value='0.0067'),

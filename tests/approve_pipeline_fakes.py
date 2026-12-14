@@ -27,7 +27,6 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Optional
 from uuid import uuid4
 
-from quote_support import live_now
 from trader.common.reactivex import SuccessFail
 from trader.data.data_access import SecurityDefinition
 from trader.data.duckdb_store import DuckDBConnection
@@ -354,8 +353,7 @@ class RecordingRpc:
 
     def _rpc_get_snapshot(self, contract, delayed=False):
         quote = self.quotes.get(int(getattr(contract, 'conId', 0) or 0), self.quote)
-        # As it arrives from the server: received just now, live data (tests/quote_support.py).
-        return live_now(SimpleNamespace(contract=contract, last=quote.last, ask=quote.ask, bid=quote.bid))
+        return SimpleNamespace(contract=contract, last=quote.last, ask=quote.ask, bid=quote.bid)
 
     def _rpc_get_fx_rates(self):
         return dict(self.fx)

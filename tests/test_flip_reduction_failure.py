@@ -57,7 +57,6 @@ from unittest.mock import AsyncMock
 import pytest
 from ib_async import Option, Order, OrderStatus, Position, Stock, Trade
 
-from quote_support import live_at_each_read, live_now
 from review.test_review_order_contract import _coordinated_trader
 from trader.data.event_store import EventStore, EventType
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -115,7 +114,7 @@ def server(tmp_path):
         trader.get_positions = lambda: [Position(trader.ib_account, _stock(), Decimal(str(trader.inventory)),
                                                  Decimal('7'))]
         quote = SimpleNamespace(contract=_stock(), bid=8.0, ask=10.0, last=9.0, close=9.5)
-        trader.client.get_snapshot = live_at_each_read(AsyncMock(return_value=quote))
+        trader.client.get_snapshot = AsyncMock(return_value=quote)
         trader.client.ib.tickers = lambda: [quote]
         trader.client.ib.accountValues = lambda: [
             SimpleNamespace(account=trader.ib_account, tag='NetLiquidation', currency='CAD',
@@ -446,7 +445,7 @@ def option_book(server):
                   200: SimpleNamespace(contract=_option(), bid=1.5, ask=2.5, last=2.0, close=2.25)}
 
         async def snapshot(contract, delayed=False):
-            return live_now(quotes[contract.conId])
+            return quotes[contract.conId]
 
         trader.client.get_snapshot = snapshot
         broker.tickers = lambda: list(quotes.values())
