@@ -841,10 +841,19 @@ class Bridge:
             matching      a PENDING row for exactly this order, as ``mmr propose`` leaves one
                           (the instrument pinned by its conId). ``approve`` claims it, and
                           the service finds an APPROVED row that says what the wire says
-            mismatching   the row was REVIEWED for less (two fifths of the quantity), and
-                          its metadata carries ``submission_quantity``, the field ``approve``
-                          sizes its order from when it is there: so the order asks for more
-                          than the row the service reads was approved for
+            mismatching   the row the SERVICE holds under that number was approved for LESS
+                          (two fifths of the quantity: a claim that was made and never
+                          placed), and the row the caller approves is in a database of the
+                          caller's own (a host whose ``duckdb_path`` is not the container's,
+                          as for ``missing``), where the same number is a PENDING proposal
+                          for the whole quantity. ``approve`` sends what its own row was
+                          reviewed for, and the service finds an approval that says less:
+                          the order asks for more than the row the service reads was
+                          approved for. (Until BUG-06 was fixed ONE database did it:
+                          ``approve`` sized its order from the row's metadata,
+                          ``submission_quantity``, in preference to the quantity that was
+                          reviewed, which was the model's FN-AH. ``approve`` sends what was
+                          reviewed now, so a row cannot disagree with itself.)
             expired       an approval that was claimed and never placed (the row is APPROVED,
                           as an interrupted ``approve`` leaves it), an hour older than the
                           time to live. The caller RESUMES it, and the SDK does not ask a
@@ -878,22 +887,20 @@ class Bridge:
 
     def _write(self, row: str, symbol: str, conid: int, side: str, quantity: float, execution: Mapping,
                intent: str, owner: str) -> Proposed:
-        reviewed = float(quantity)
         metadata: dict = {'con_id': int(conid)}
         if intent:
             metadata['client_intent_id'] = intent
         if owner:
             metadata['strategy'] = owner
         if row == 'mismatching':
-            reviewed = float(int(quantity * 2 / 5)) or quantity / 2
-            metadata['submission_quantity'] = float(quantity)
+            return self._write_under_an_approval_for_less(symbol, side, quantity, execution, metadata)
         store = self.proposals(own=row == 'missing')
         if row == 'missing' and not self._numbered_apart:
             # (The store numbers its rows from a sequence, and this is the sequence having been drawn from.)
             store.db.execute(f"SELECT max(nextval('trade_proposals_id_seq')) FROM range({self.APART})", fetch='one')
             self._numbered_apart = True
         proposal_id = store.add(TradeProposal(
-            symbol=symbol, action=side, quantity=reviewed, execution=ExecutionSpec.from_dict(dict(execution)),
+            symbol=symbol, action=side, quantity=float(quantity), execution=ExecutionSpec.from_dict(dict(execution)),
             source='manual', metadata=metadata))
         if row == 'missing' and self.proposals().get(proposal_id) is not None:
             raise BridgeError(f'the service has a proposal {proposal_id} of its own: a row of the caller\'s with '
@@ -903,6 +910,32 @@ class Bridge:
                 raise BridgeError(f'proposal {proposal_id} could not be claimed: it was written a moment ago')
             self.age(store, proposal_id, hours=float(self.configuration['proposal_ttl_hours']) + 1.0)
         return Proposed(proposal_id, row, store.duckdb_path, resume=row == 'expired')
+
+    def _write_under_an_approval_for_less(self, symbol: str, side: str, quantity: float, execution: Mapping,
+                                          metadata: Mapping) -> Proposed:
+        """The ``mismatching`` row (see ``propose``): two rows of one number. The service's is
+        APPROVED for two fifths of the quantity; the caller's, in a database of its own that
+        holds nothing else, is PENDING for all of it. They differ in the quantity and in
+        nothing else the service compares: instrument, side, execution, intent and owner are
+        the same, so what refuses the order is that the quantity is not the approved one."""
+        less = float(int(quantity * 2 / 5)) or quantity / 2
+
+        def proposal(size: float) -> TradeProposal:
+            return TradeProposal(symbol=symbol, action=side, quantity=size, source='manual', metadata=dict(metadata),
+                                 execution=ExecutionSpec.from_dict(dict(execution)))
+        services = self.proposals()
+        proposal_id = services.add(proposal(less))
+        if not services.try_transition(proposal_id, 'PENDING', 'APPROVED'):
+            raise BridgeError(f'proposal {proposal_id} could not be claimed: it was written a moment ago')
+        callers = ProposalStore(str(self.world.data_dir / f'caller-{proposal_id}.duckdb'))
+        if proposal_id > 1:         # (the store numbers its rows from a sequence: this is it having been drawn from)
+            callers.db.execute(f"SELECT max(nextval('trade_proposals_id_seq')) FROM range({proposal_id - 1})",
+                               fetch='one')
+        own = callers.add(proposal(float(quantity)))
+        if own != proposal_id:
+            raise BridgeError(f'the caller\'s row was numbered {own} and the service\'s {proposal_id}: the two are '
+                              f'to be one number, or the service is asked about another proposal')
+        return Proposed(proposal_id, 'mismatching', callers.duckdb_path)
 
     @staticmethod
     def age(store: ProposalStore, proposal_id: int, *, hours: float) -> None:

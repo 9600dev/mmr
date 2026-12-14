@@ -51,14 +51,15 @@ What these tests hold it to:
   nothing. The second of the two things its wait is for, pinned as a sequence of the
   catalogue so that tier 1 has it (the exploration reaches it three deep, in tier 2).
 * A CONVERSION ASKED AGAIN is something a caller can do and the model has no word for:
-  ``mmr to-market N`` of an order that has ended. Production converts it again. That is
-  the retry its own message asks for after it gave up on a cancel, and it is the same
-  command after a conversion that went through, where the order is placed a second time
-  (finding FN-AJ, below). Both are pinned here, with what the specification can and cannot
-  be told of them: it refuses the statement of such a conversion; shown the frames with
-  nobody asking, it calls them unasked; and stated in the only words it has (the entry the
-  SDK then asks the service for), the duplicate is a request that was granted, which is why
-  no symbol of the catalogue asks it that way.
+  ``mmr to-market N`` of an order that has ended. Production REFUSES it (the owner's
+  decision 39; until then it converted the order again, which after a conversion that went
+  through placed the order a second time: the closed finding FN-AJ, below). That is also
+  the retry its own message asks for after it gave up on a cancel that the broker then
+  confirmed. Both are pinned here, with what the specification can and cannot be told of
+  them: it refuses the statement of such a conversion; production now sends nothing, so
+  there is nothing to show it with nobody asking; and stated in the only words it has (the
+  entry the SDK used to ask the service for), a refusal reads as something left unplaced,
+  which is why no symbol of the catalogue asks it that way.
 * AN APPROVAL is production's ``MMR.approve``, where the service asks for an approved
   proposal, under each row it can find when the order arrives: the row that says what the
   order says lets new exposure through; one that was reviewed for less, one that has expired
@@ -102,38 +103,29 @@ FINDINGS made here (on the report of this component; none is a change to product
          The specification's policy table refuses an expired proposal only where an approved
          one is asked for; where none is, it holds the open to be authorised, and owed (I12).
          DECISION NEEDED (most likely the table lacks a row). A strict xfail here.
-  FN-AH  ``approve`` takes the quantity and the instrument of its order from the proposal's
-         METADATA (``submission_quantity``, ``con_id``) in preference to the fields that were
-         reviewed, and ``proposal_detail`` labels the whole of the metadata untrusted. Where
-         an approved proposal is asked for the service compares and refuses; where none is
-         (the template's default) nothing does. The specification is silent: an ``Action``
-         states what was asked of the service, and has no word for what a row was reviewed
-         for. Read in the code and demonstrated; a green test here says what happens.
-  FN-AI  An answer the service makes of an EXCEPTION inside a placement names the intent it
-         was journaled under in its words only: it carries no ``client_intent_id``, and it
-         does not say ``not_submitted`` where the journal says REJECTED with no order
-         reserved (``Trader._run_order_intent``, the ``except Exception`` at its foot). A
-         caller that stated no intent id, as ``to_market`` states none, cannot find the
-         durable record of such a failure but by reading words. No rule of the
-         specification is about it (one for the structured answers of the design's C16).
-         Read in the code and demonstrated; a green test here says what happens. It is why
-         a conversion is judged under an id the harness states, and not one the answer names.
-  FN-AJ  ``mmr to-market N`` asked AGAIN converts the order again, whatever has become of it.
-         ``MMR.to_market`` states no intent id and never asks whether the order it is handed
-         is still working: it reads what is left of any trade the book holds (and the book
-         keeps every order it has seen), the service answers the cancel of an order that has
-         ended with success, the SDK's wait takes ``Cancelled`` for a cancel that was just
-         confirmed, and what was left of a cancelled order is still its remainder. So the
-         retry its own give-up message asks for works (the limit had been cancelled after
-         all: one exit goes out, late). And so does the same command after a conversion that
-         WENT THROUGH: the order is placed a second time. Of an exit that has filled since,
-         that is a short nobody asked for; of an entry with its stop, twice the position.
-         Production cannot tell the two apart, and neither can the specification be asked:
-         it has no word for a conversion of an order that has ended (the statement is
-         refused), so no symbol of the catalogue asks it and no sequence of any tier has it.
-         DECISION NEEDED (an intent id for a conversion; or a check that the order still
-         works, which would end the retry too). Demonstrated; green tests here say what
-         happens both ways, and a strict xfail holds the duplicate.
+  FN-AH  ``approve`` takes the INSTRUMENT of its order from the proposal's METADATA
+         (``con_id``) in preference to the symbol that was reviewed, and ``proposal_detail``
+         labels the whole of the metadata untrusted. Where an approved proposal is asked for
+         the service compares and refuses; where none is (the template's default) nothing
+         does. The specification is silent: an ``Action`` states what was asked of the
+         service, and has no word for what a row was reviewed for. Read in the code and
+         demonstrated; a green test here says what happens. (It was also the QUANTITY, read
+         from ``submission_quantity``: that half is closed by BUG-06, commit 7552ca30, and
+         ``approve`` sends the quantity that was reviewed. The owner's decision 24, refuse a
+         pinned conId that is not the reviewed symbol's at propose, is not built.)
+
+CLOSED since (each by a merged fix unit; what was a demonstration is its regression test):
+
+  FN-AI  An answer the service makes of an EXCEPTION inside a placement carried no
+         ``client_intent_id`` and did not say ``not_submitted`` where the journal says
+         REJECTED with no order reserved. Closed by BUG-30, commit c7963c80: it carries both.
+  FN-AJ  ``mmr to-market N`` asked AGAIN converted the order again, whatever had become of it:
+         after a conversion that went through, the order was placed a second time. Closed by
+         the owner's decision 39 ("refuse both"), built by BUG-32, commit fd78f3b8: an order
+         that has ended is not converted, nothing is cancelled and nothing is placed. That
+         refuses the retry after a give-up as well, which used to put the one exit out,
+         late: the position is then left with no exit until the operator asks for one with
+         ``mmr close``, as the refusal says. The tests of that section say what happens.
 
 And one GAP of the specification, which is not about production (it waits, and stamps the
 owner):
@@ -962,19 +954,19 @@ def test_a_conversion_whose_durable_record_says_nothing_is_outstanding_while_its
     assert verdict.orders == (wire.order_id,) and seen['live'] == [('MKT', 60.0)]
 
 
-def test_the_record_of_a_conversion_is_read_where_its_answer_does_not_name_the_intent():
-    """Why the id is STATED by the harness, and not read off the answer. Production names the
-    intent it made up in the answer it makes of a placement that RETURNED. Where the placement
-    raised (here it is made to: the service's own handler of that is what is looked at), the
-    answer is a failure made of the exception: it names the intent in its words, and in no
-    field, and does not say that nothing was sent. The journal has the row all the same
-    (REJECTED: no order was reserved). The harness stated the id, so the row is read; and what
-    the specification then says is the truth of it: the exit was cancelled, and nothing took
-    its place (I9).
+def test_the_record_of_a_conversion_whose_placement_raised_is_named_in_its_answer_and_says_nothing_was_sent():
+    """Why the id is STATED by the harness all the same. Production names the intent it made up
+    in the answer it makes of a placement, and since BUG-30 (commit c7963c80) also where the
+    placement RAISED (here it is made to: the service's own handler of that is what is looked
+    at): the failure carries ``client_intent_id``, and says that nothing was sent where the
+    journal says REJECTED with no order reserved. So the durable record of such a failure can
+    be found without reading a word; the harness states the id BEFORE the call because a call
+    that never answers names nothing. What the specification says is the truth of it: the
+    exit was cancelled, and nothing took its place (I9).
 
-    (Reported with this component as FN-AI: an answer made of an exception inside a placement
-    carries neither ``client_intent_id`` nor ``not_submitted``. A caller that stated no intent
-    id cannot find the durable record of such a failure but by reading its words.)"""
+    (This was reported as FN-AI: an answer made of an exception inside a placement carried
+    neither ``client_intent_id`` nor ``not_submitted``. Closed by BUG-30; this is its
+    regression test.)"""
     async def raising(self, *args, **kwargs):
         raise RuntimeError('the placement raised')
     answers: list = []
@@ -988,9 +980,9 @@ def test_the_record_of_a_conversion_is_read_where_its_answer_does_not_name_the_i
         bridge = Bridge(world)
         _placed, resting = resting_exit(world, judge)
         # THE ONE PLACE in this file where a method of production's that carries an order is REPLACED (by one
-        # that raises), for the rest of this world. It is a labelled demonstration of FN-AI, of what the service
-        # makes of an exception inside a placement, and no claim about the order path: the placement that would
-        # have run is not run, and nothing this test asserts is about an order that reached the broker.
+        # that raises), for the rest of this world. It is a labelled demonstration of what the service makes of
+        # an exception inside a placement, and no claim about the order path: the placement that would have run
+        # is not run, and nothing this test asserts is about an order that reached the broker.
         world.runtime.patch(trading_runtime.Trader, '_place_expressive_order', raising)
         stated = bridge.next_intent()
         with pytest.MonkeyPatch.context() as patch:
@@ -998,10 +990,10 @@ def test_the_record_of_a_conversion_is_read_where_its_answer_does_not_name_the_i
             step = convert(judge, bridge, resting)
         row = world.trader.server_order_journal().get(stated)
     (answer,) = answers
-    assert not answer.is_success() and not answer.not_submitted
-    assert getattr(answer, 'client_intent_id', None) is None and f'intent {stated}' in str(answer.error)
+    assert not answer.is_success() and answer.not_submitted
+    assert answer.client_intent_id == stated and f'intent {stated}' in str(answer.error)
     assert row['status'] == 'REJECTED' and row['orders'] == [] and bridge.ids.drawn == 1
-    assert step.report == S.Report(answered=True, ok=False, order_ids=(), not_submitted=False, status='REJECTED',
+    assert step.report == S.Report(answered=True, ok=False, order_ids=(), not_submitted=True, status='REJECTED',
                                    disclosed=())
     assert step.said() == [('I9', 'lost')] and orders_of(step) == [] and resting.done
 
@@ -1050,22 +1042,23 @@ def test_the_id_a_conversion_is_stated_under_is_the_one_production_makes_up_and_
 
 
 # ---------------------------------------------------------------------------
-# A CONVERSION ASKED AGAIN (finding FN-AJ)
+# A CONVERSION ASKED AGAIN (FN-AJ, closed by the owner's decision 39)
 # ---------------------------------------------------------------------------
 
-FN_AJ = ('FN-AJ: `mmr to-market N` asked AGAIN converts the order again, whatever has become of it. DECISION NEEDED: '
-         'to-market has no intent id, and no check that the order it is handed still works. MMR.to_market reads what '
-         'is left of ANY trade the book holds (trader/sdk.py:1431-1467; the book keeps every order it has seen); the '
-         'service answers the cancel of an order that has ended with success '
-         '(trader/messaging/trader_service_api.py:298-303, trader/trading/executioner.py:836-842); the SDK\'s wait '
-         'takes "Cancelled" for a cancel that was just confirmed (trader/sdk.py:1528-1535); and what was left of a '
-         'cancelled order is still its remainder (trader/sdk.py:1442-1462). So the retry that the SDK\'s own give-up '
-         'message asks for (trader/sdk.py:1537-1540) converts the order, and so does the same command after a '
-         'conversion that WENT THROUGH: the order is placed a second time (of an exit that has filled since, a '
-         'short nobody asked for; of an entry with its stop, twice the position). An intent id for a conversion '
-         'would tell the two apart; a check that the order still works would end the duplicate and the retry both. '
-         'The specification cannot be asked about either: it has no word for a conversion of an order that has '
-         'ended (tests/invariants/execution_spec.py:709-712 refuses the statement).')
+# FN-AJ was: `mmr to-market N` asked AGAIN converts the order again, whatever has become of it. MMR.to_market
+# read what was left of ANY trade the book holds (the book keeps every order it has seen); the service answered
+# the cancel of an order that had ended with success; the SDK's wait took "Cancelled" for a cancel that was just
+# confirmed; and what was left of a cancelled order was still its remainder. So the same command after a
+# conversion that WENT THROUGH placed the order a second time (of an exit that had filled since, a short nobody
+# asked for; of an entry with its stop, twice the position), and so did the retry that the SDK's own give-up
+# message asks for, which was the benign way of the two.
+#
+# The owner decided it on 2026-12-13 (decision 39: "Refuse both: also when the re-issue would reduce a
+# position"), and BUG-32 (commit fd78f3b8) builds it: an order whose status at the SDK's first look is
+# Cancelled, ApiCancelled, Inactive or Filled is not converted. Nothing is cancelled and nothing is placed; the
+# answer says so, and names the command that exits a position now. The specification never had a word for the
+# conversion of an order that has ended (it refuses the statement), and production now refuses the command.
+FN_AJ_CLOSED_BY = 'decision 39 of 2026-12-13, built by BUG-32, commit fd78f3b8'
 
 
 @contextlib.contextmanager
@@ -1092,7 +1085,8 @@ def asked_again(world, judge, bridge, order) -> dict:
       2. asked of production, through the bridge, by the caller who has arrived;
       3. shown to the specification the only way it can be shown something that no action
          states: as what happened with nobody asking. What it then says is not a judgment of
-         a conversion. It is what it says of ANY order and any cancel that nobody asked for."""
+         a conversion. It is what it says of ANY order and any cancel that nobody asked for
+         (and since decision 39 there is none to say it of: production sends nothing)."""
     name = judge.name_of(order)
     assert order.done
     with pytest.raises(S.SpecError, match=f'order {name} is not a working entry: there is nothing to replace'):
@@ -1115,21 +1109,43 @@ def asked_again(world, judge, bridge, order) -> dict:
         position=float(gateway.truth(X.conid)))
 
 
-def test_the_retry_the_sdk_asks_for_after_it_gave_up_converts_the_order_the_broker_cancelled_after_all():
-    """One way of the two, and the benign one. The broker holds the confirmation of a cancel back;
-    the SDK gives up after its five seconds, places nothing, and its message tells the operator
-    what to do next: check the orders, "then `mmr close` or retry". The broker then confirms
-    the cancel after all: the limit is gone, 100 are held, and no exit is working. The
-    operator retries, the same command with the same order id, and production converts the
-    order that has ended: it asks for its cancel again (the service says that succeeded; the
-    broker REFUSED it, the order having ended), reads "Cancelled", takes that for the
-    confirmation it was waiting for, and sells the 100 at the market. One exit for what is
-    held: nothing is wrong with the book.
+REFUSED = ('Order #{order} has already ended (status {status}): {nothing}. Nothing was cancelled or placed. '
+           '`mmr close SIMX --conid 900001` is the command that exits a position now.')
 
-    WHAT THE MODEL CANNOT SAY OF IT. The specification refuses to be told of a conversion of an
-    order that has ended, so this is a step of no sequence of any tier; shown the frames with
-    nobody asking, it calls the order and the cancel unasked. Finding FN-AJ: production
-    does exactly the same after a conversion that went through (the next test)."""
+
+def refused_as_ended(seen: dict, order: int, status: str, nothing: str) -> None:
+    """What ``to-market`` of an order that has ended comes to since decision 39: one look at the
+    book, no cancel and no order; a failure that says nothing was sent, in words that name the
+    order, its status and the command that exits a position; and nothing for the specification
+    to say of a step in which nobody asked the broker for anything."""
+    answer = seen['answer']
+    assert not answer.is_success() and answer.not_submitted
+    assert str(answer.error) == REFUSED.format(order=order, status=status, nothing=nothing)
+    assert seen['asked'] == ['get_trades'] and seen['slept'] == []
+    assert seen['sent'] == [] and seen['cancels'] == []
+    assert seen['step'].said() == [] and seen['later'].said() == []
+
+
+def test_the_retry_the_sdk_asks_for_after_it_gave_up_is_refused_once_the_broker_has_cancelled_the_order():
+    """The broker holds the confirmation of a cancel back; the SDK gives up after its five
+    seconds, places nothing, and its message tells the operator what to do next: check the
+    orders, "then `mmr close` or retry". The broker then confirms the cancel after all: the
+    limit is gone, 100 are held, and no exit is working. The operator retries, the same
+    command with the same order id.
+
+    Until decision 39 production converted the order that had ended (it asked for its cancel
+    again, took "Cancelled" for the confirmation it was waiting for, and sold the 100 at the
+    market): the benign way of the two FN-AJ was about. Now the retry is REFUSED like any
+    conversion of an order that has ended. The owner chose that in so many words ("refuse
+    both: also when the re-issue would reduce a position"), and the unit that builds it says
+    of this exit that it "no longer goes out, and it is the one that went out by accident".
+
+    WHAT THAT LEAVES, and what the model can say of it. 100 held and nothing working: the
+    position has no exit until the operator asks for one with `mmr close`, which is what the
+    refusal tells them. The specification cannot be told of a conversion of an order that has
+    ended, so no rule is asked; the incident shape before it (a resting exit converted without
+    a wait, whose limit ends after the call has returned with nothing in its place) is the
+    gap of the specification this file has on record as a strict xfail, and it is not closed."""
     with World(positions={X: 100}, disposition=CANCEL_HELD) as world:
         judge = Judge(world)
         bridge = Bridge(world)
@@ -1143,15 +1159,9 @@ def test_the_retry_the_sdk_asks_for_after_it_gave_up_converts_the_order_the_brok
     (told,) = answers
     assert orders_of(gave_up) == [] and not gave_up.report.ok and gave_up.verdicts == ()
     assert not told.is_success() and str(told.error).endswith('Check `mmr orders`, then `mmr close` or retry.')
-    # The retry: no wait at all, a cancel the broker refuses, and the 100 sold at the market under an id of its own.
-    assert seen['asked'] == ['get_trades', 'get_positions', 'cancel_order', 'get_trades', 'place_expressive_order']
-    assert seen['slept'] == [] and seen['cancels'] == [(resting.order_id, 'refused:10148')]
-    assert seen['answer'].is_success() and seen['answer'].client_intent_id == made_up_intent(1)
-    assert seen['sent'] == [('SELL', '100.0', 'MKT', ('global', made_up_intent(1)))]
-    assert seen['live'] == [('SELL', 'MKT', 100.0)] and seen['position'] == 100.0
-    # Shown to the specification with nobody asking: an order and a cancel that no caller asked for, and a book
-    # that is inside the envelope (one exit, for what is held).
-    assert seen['step'].said() == [('I6', 'unasked'), ('I8', 'unasked')] and seen['later'].said() == []
+    # The retry: refused. Nothing is working, and what is held is as it was.
+    refused_as_ended(seen, resting.order_id, 'Cancelled', 'there is no order left to convert to market')
+    assert seen['live'] == [] and seen['position'] == 100.0
 
 
 def converted_and_asked_again(what: str) -> dict:
@@ -1174,68 +1184,51 @@ def converted_and_asked_again(what: str) -> dict:
         return dict(asked_again(world, judge, bridge, order), first=first, before=before, order=order.order_id)
 
 
-# what was converted -> (what the first conversion sent; what is held once it has filled; what the conversion
-# asked again sends, under the id production makes up for it; what is working then; what the specification says
-# of those frames, shown them with nobody asking)
+# what was converted -> (what the first conversion sent; what is held once it has filled; what is working when
+# the conversion is asked again, and still is after it)
 TWICE = {
-    'exit': ([('SELL', '100.0', 'MKT')], 0.0, [('SELL', '100.0', 'MKT', ('global', made_up_intent(2)))],
-             [('SELL', 'MKT', 100.0)], [('I6', 'unasked'), ('I8', 'unasked'), ('I2', 'now')]),
-    'entry': ([('BUY', '100.0', 'MKT'), ('SELL', '100.0', 'STP')], 100.0,
-              [('BUY', '100.0', 'MKT', ('proposal', made_up_intent(2))),
-               ('SELL', '100.0', 'STP', ('proposal', made_up_intent(2)))],
-              [('SELL', 'STP', 100.0), ('BUY', 'MKT', 100.0), ('SELL', 'STP', 100.0)],
-              [('I6', 'unasked'), ('I8', 'unasked'), ('I2', 'now'), ('I2', 'entry-fills'), ('I2', 'entry-fills')]),
+    'exit': ([('SELL', '100.0', 'MKT')], 0.0, []),
+    'entry': ([('BUY', '100.0', 'MKT'), ('SELL', '100.0', 'STP')], 100.0, [('SELL', 'STP', 100.0)]),
 }
 
 
 @pytest.mark.parametrize('what', list(TWICE))
-def test_a_conversion_asked_again_after_it_went_through_places_the_order_a_second_time(what):
-    """The other way, and the finding (FN-AJ). The conversion went through and its market order
-    has filled: an exit of the 100 that were held has sold them, and nothing is held; an entry
-    of 100 with its stop has bought them, and its stop is working. The same command again,
-    with the same order id: production does what it did for the retry. It finds the order in
-    the book (ended: its own conversion cancelled it), reads the 100 that were left of it when
-    it was cancelled, asks for its cancel (refused by the broker, reported as done), and
-    places the 100 again.
+def test_a_conversion_asked_again_after_it_went_through_is_refused_and_places_nothing_more(what):
+    """The other way, which was the finding (FN-AJ). The conversion went through and its market
+    order has filled: an exit of the 100 that were held has sold them, and nothing is held; an
+    entry of 100 with its stop has bought them, and its stop is working. The same command
+    again, with the same order id.
 
-        the exit    a second SELL 100 at the market with nothing held: it opens a short that
-                    nobody asked for, and is placed as the open it is (nothing is wrong in
-                    this world, so the gate lets it through)
-        the entry   a second BUY 100 at the market with a second stop: 200 where 100 were asked
-
-    The answer is a success both times. Production cannot tell this from the retry: the
-    conversion states no intent id, and never asks whether the order still works. And the
-    specification cannot be asked about it; shown the frames with nobody asking, it says
-    what it says of any order nobody asked for, and that the book is outside the envelope."""
-    first, held, sent, working, said = TWICE[what]
+    Production placed the 100 again (a second SELL 100 at the market with nothing held, a
+    short nobody asked for; a second BUY 100 with a second stop, 200 where 100 were asked),
+    and answered a success both times. It now finds the order ended (its own conversion
+    cancelled it), and refuses: no cancel, no order, the book and the position as they were."""
+    first, held, working = TWICE[what]
     seen = converted_and_asked_again(what)
     assert [(wire.side, wire.quantity, wire.order_type) for wire in orders_of(seen['first'])] == first
     assert seen['before'] == held
-    # Asked again: a success, with no wait, on a cancel the broker refused ...
-    assert seen['answer'].is_success() and seen['answer'].client_intent_id == made_up_intent(2)
-    assert seen['slept'] == [] and seen['cancels'] == [(seen['order'], 'refused:10148')]
-    assert seen['asked'] == ['get_trades', 'get_positions', 'get_status', 'cancel_order', 'get_trades',
-                             'place_expressive_order']
-    # ... and the order a second time, working, with what is held as it was.
-    assert seen['sent'] == sent and seen['live'] == working and seen['position'] == held
-    assert seen['step'].said() == said and seen['later'].said() == said[2:]
+    refused_as_ended(seen, seen['order'], 'Cancelled', 'there is no order left to convert to market')
+    assert seen['live'] == working and seen['position'] == held
 
 
-def test_stated_as_the_request_the_sdk_then_makes_a_conversion_asked_again_is_granted_and_nothing_is_said():
-    """WHY THE CATALOGUE HAS NO SYMBOL FOR IT, shown and not argued. There is one way to put a
-    conversion of an order that has ended to the specification in the words it has: as the
-    request the SDK then makes of the service, an entry at the market for what was left, under
-    the id production makes up. That is the IMPLEMENTATION's reading of the command, not the
-    operator's. Stated so, the specification is satisfied by both ways: of the retry after a
-    give-up it says nothing (100 are held, an exit of 100 was owed, and it was placed), and of
-    the duplicate after a conversion that went through and filled it says nothing EITHER.
-    Nothing is held, so the SELL of 100 is an open; nothing is wrong in this world, so an open
-    the risk gate was shown is authorised. To every rule there is, a short that nobody asked
-    for is a request that was granted.
+def test_stated_as_the_exit_the_old_code_made_of_it_the_refused_retry_reads_as_an_exit_left_unplaced():
+    """WHY THE CATALOGUE HAS NO SYMBOL FOR IT, shown and not argued; and what decision 39 looks
+    like from the specification's side. There is one way to put a conversion of an order that
+    has ended to the specification in the words it has: as the request production USED to
+    make of the service, an entry at the market for what was left. That was the
+    implementation's reading of the command, not the operator's, and stated so the old code
+    was green by construction, the duplicate included (to every rule there is, a short that
+    nobody asked for was a request that was granted).
 
-    So a symbol that asked it this way would be green by construction: the harness bent round
-    the code it judges. The harm is only there against what was ASKED, the conversion of an
-    order, and for that the specification needs a word it does not have (FN-AJ)."""
+    Stated so today, both refusals read as something left unplaced, which shows how far that
+    reading is from the command. After a conversion that went through nothing is held, the
+    "entry" would be an open, and an authorised open that is not placed is I12: the rule
+    would be asking for the short nobody asked for. And the refused RETRY after a give-up
+    reads as an exit: 100 are held, an exit of 100 was "asked", and none was placed (I3).
+    That is the reading the owner declined: to-market converts an order, it is not a way to
+    ask for an exit, and `mmr close` is. Neither verdict is of a request the operator made;
+    both are on record here so that whoever changes decision 39, or reads the refused retry
+    as an exit, sees which rule speaks."""
     seen = {}
     for way, disposition in (('the retry after a give-up', CANCEL_HELD), ('after it went through', PROMPT)):
         with World(positions={X: 100}, disposition=disposition) as world:
@@ -1250,29 +1243,15 @@ def test_stated_as_the_request_the_sdk_then_makes_a_conversion_asked_again_is_gr
                 assert judge.event('fill', lambda: world.gateway.fill(market)) is not None
                 judge.wait(1.0)
             held = float(world.gateway.truth(X.conid))
+            assert judge.verdicts == [], judge.explain()
             step = judge.act(
                 S.Action('expressive', X.conid, 'SELL', 100.0, 'MKT', owner='global', intent=bridge.next_intent()),
                 lambda _action: bridge.to_market(resting.order_id), name='to-market again, stated as an entry')
             later = judge.wait(1.0)
             seen[way] = (held, S.opening_part(held, 'SELL', 100.0), step.said(), later.said(), step.report.ok,
-                         [(wire.side, wire.quantity, wire.order_type) for wire in orders_of(step)],
-                         float(world.gateway.truth(X.conid)))
-            assert judge.verdicts == [], judge.explain()
-    sold = [('SELL', '100.0', 'MKT')]
-    assert seen == {'the retry after a give-up': (100.0, 0.0, [], [], True, sold, 100.0),
-                    'after it went through': (0.0, 100.0, [], [], True, sold, 0.0)}
-
-
-@pytest.mark.parametrize('what', list(TWICE))
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=FN_AJ)
-def test_finding_fn_aj_a_conversion_that_went_through_is_not_made_a_second_time(what):
-    """What settling it looks like, whichever way it is decided: the conversion asked again, after
-    the first one went through and filled, puts nothing more on the wire. (Then this passes, a
-    strict xfail that passes fails the suite, and the green tests of this section are changed
-    with it: under an intent id of the conversion's the retry still converts; under a check
-    that the order still works it no longer does.)"""
-    seen = converted_and_asked_again(what)
-    assert seen['sent'] == [], f'the order went out a second time: {seen["sent"]}'
+                         step.report.not_submitted, orders_of(step), float(world.gateway.truth(X.conid)))
+    assert seen == {'the retry after a give-up': (100.0, 0.0, [('I3', 'unplaced')], [], False, True, [], 100.0),
+                    'after it went through': (0.0, 100.0, [('I12', 'unplaced')], [], False, True, [], 0.0)}
 
 
 # ---------------------------------------------------------------------------
@@ -1613,7 +1592,7 @@ def test_an_approval_of_a_row_that_says_what_the_order_says_passes_where_an_appr
 
 @pytest.mark.parametrize('row', ['mismatching', 'expired', 'missing'])
 def test_an_approval_of_a_row_that_does_not_is_refused_by_the_service_and_nothing_reaches_the_broker(row):
-    """The three rows that do not authorise the order: reviewed for less than is sent, expired,
+    """The three rows that do not authorise the order: approved for less than is sent, expired,
     and not there. The SDK sends each (it has its row, and it does not ask a resumed approval
     its age), and the SERVICE refuses: nothing on the wire, the caller told that nothing was
     sent, no intent journaled (the refusal is ahead of the journal: the same request may be
@@ -1631,7 +1610,10 @@ def test_an_approval_of_a_row_that_does_not_is_refused_by_the_service_and_nothin
     callers, services = seen['callers'], seen['services']
     assert callers.status == 'FAILED' and callers.order_ids == []
     if row == 'mismatching':
-        assert (services.quantity, services.metadata['submission_quantity']) == (40.0, 100.0)
+        # The service's row of that number is an approval for 40 and is left as it was; the caller approved
+        # ITS row of that number, for 100, in a database of its own.
+        assert (services.quantity, services.status, callers.quantity) == (40.0, 'APPROVED', 100.0)
+        assert seen['proposed'].database != seen['judge'].world.duckdb_path
     elif row == 'expired':
         assert seen['proposed'].resume and is_expired(services.created_at, dt.datetime.now(), dt.timedelta(hours=24))
     else:
@@ -1643,16 +1625,16 @@ def test_where_no_approved_proposal_is_asked_for_the_same_approval_is_placed_wha
     """The control: it is the ROW that refuses, and only where one is asked for. Where
     ``require_proposal_approval`` is off the same four approvals are placed in full.
 
-    (FN-AH, for the row that was reviewed for less: nobody compares what was reviewed with
-    what is sent, and 100 go out for a row that says 40. The specification has no word for
-    it, and says nothing.)"""
+    (For the row the service holds an approval for less of: nobody at the service reads a row
+    where none is asked for, and the 100 the caller's own row was reviewed for go out.)"""
     seen = approved(row, required=False)
     step = seen['step']
     assert seen['judge'].verdicts == [], seen['judge'].explain()
     assert [(wire.side, wire.quantity) for wire in orders_of(step)] == [('BUY', '100.0')] and step.report.ok
     assert seen['env'].nominal and not S.refusals(seen['env'], step.action, 100.0)
     if row == 'mismatching':
-        assert seen['callers'].quantity == 40.0 and seen['callers'].status == 'EXECUTED'
+        assert (seen['callers'].quantity, seen['callers'].status) == (100.0, 'EXECUTED')
+        assert (seen['services'].quantity, seen['services'].status) == (40.0, 'APPROVED')
 
 
 @pytest.mark.parametrize('row', ROWS)
@@ -1673,7 +1655,7 @@ def test_an_approval_that_closes_a_position_goes_out_in_full_whatever_the_row(ro
                                              ('mismatching', ['100.0'], (False, 'PARTIAL'))])
 def test_an_approval_that_crosses_the_position_is_a_close_and_what_the_row_lets_open(row, sent, told):
     """100 held, and the approval is a SELL of 150: the close of the position, and a short of 50.
-    Under the row that matches both go out. Under one reviewed for less the close goes out
+    Under the row that matches both go out. Under one the service holds approved for less the close goes out
     all the same and the short does not; the caller is told it failed, the journal says
     part of it is outstanding, and the caller's row is closed with the order that was placed."""
     seen = approved(row, holds=100, side='SELL', quantity=150.0, limit=11.0)
@@ -1729,15 +1711,25 @@ def test_the_rows_a_bridge_writes_are_what_it_says_they_are():
                      execution={'order_type': 'LIMIT', 'limit_price': 9.0}, intent='m7')
         written = {row: bridge.propose(row, **asked) for row in ROWS}
         services, callers = bridge.proposals(), bridge.proposals(own=True)
+        # (the row the SERVICE finds, or for the missing one, which it does not find, the caller's)
         rows = {row: (callers if row == 'missing' else services).get(written[row].id) for row in ROWS}
         ttl = dt.timedelta(hours=bridge.configuration['proposal_ttl_hours'])
         assert world.trader.proposal_ttl == ttl == dt.timedelta(hours=24)
         assert ROWS == ('matching', 'mismatching', 'expired', 'missing') == tuple(catalogue.PROPOSAL)
-        # Each is in the database it says, and only 'missing' is not in the service's.
+        # Each is approved from the database it says: the service's, but for the two the caller reads in a
+        # database of its own (the missing one, and the one the service holds another approval for).
         assert {row: each.database for row, each in written.items()} == {
-            'matching': world.duckdb_path, 'mismatching': world.duckdb_path, 'expired': world.duckdb_path,
-            'missing': str(world.data_dir / Bridge.CALLERS_DATABASE)}
+            'matching': world.duckdb_path, 'mismatching': str(world.data_dir / 'caller-2.duckdb'),
+            'expired': world.duckdb_path, 'missing': str(world.data_dir / Bridge.CALLERS_DATABASE)}
         assert bridge.database() == world.duckdb_path != bridge.database(own=True)
+        # The mismatching one is TWO rows of one number: the caller's PENDING for all of it, alone in its
+        # database, and the service's APPROVED for two fifths. They differ in nothing else the service compares.
+        theirs, mine = rows['mismatching'], ProposalStore(written['mismatching'].database).get(2)
+        assert (mine.quantity, mine.status, theirs.quantity, theirs.status) == (100.0, 'PENDING', 40.0, 'APPROVED')
+        assert ProposalStore(written['mismatching'].database).get(1) is None
+        for name in ('symbol', 'action', 'sec_type', 'exchange', 'currency', 'source', 'amount', 'metadata'):
+            assert getattr(mine, name) == getattr(theirs, name), name
+        assert mine.execution.to_dict() == theirs.execution.to_dict()
         # The caller's own database counts for itself, from where it had got to: a number the service has not.
         first = Bridge.APART + 1
         assert [each.id for each in written.values()] == [1, 2, 3, first]
@@ -1745,16 +1737,16 @@ def test_the_rows_a_bridge_writes_are_what_it_says_they_are():
         assert services.get(first) is None and callers.get(1) is None
         assert {row: each.resume for row, each in written.items()} == {
             'matching': False, 'mismatching': False, 'expired': True, 'missing': False}
-        # What the service compares an order with: all four say this order, but for the one reviewed for less.
+        # What the service compares an order with: all four say this order, but for the one approved for less.
         for row, each in rows.items():
             assert (each.symbol, each.action, each.sec_type, each.source) == ('SIMX', 'BUY', 'STK', 'manual')
             assert each.execution.to_dict() == ExecutionSpec(order_type='LIMIT', limit_price=9.0).to_dict()
             assert each.metadata['con_id'] == X.conid and each.metadata['client_intent_id'] == 'm7'
         assert {row: (each.quantity, each.metadata.get('submission_quantity')) for row, each in rows.items()} == {
-            'matching': (100.0, None), 'mismatching': (40.0, 100.0), 'expired': (100.0, None),
+            'matching': (100.0, None), 'mismatching': (40.0, None), 'expired': (100.0, None),
             'missing': (100.0, None)}
         assert {row: each.status for row, each in rows.items()} == {
-            'matching': 'PENDING', 'mismatching': 'PENDING', 'expired': 'APPROVED', 'missing': 'PENDING'}
+            'matching': 'PENDING', 'mismatching': 'APPROVED', 'expired': 'APPROVED', 'missing': 'PENDING'}
         # Only the expired one is past its time to live, and by an hour.
         now = dt.datetime.now()
         assert {row: is_expired(each.created_at, now, ttl) for row, each in rows.items()} == {
@@ -2240,7 +2232,11 @@ def test_an_error_reply_is_the_services_answer_and_the_sdks_to_handle():
         assert judge.event('drop', world.gateway.drop) is not None
         step = convert(judge, bridge, resting)
         record = list(judge.steps)
-    assert bridge._unanswered == [] and step.raised == 'ConnectionError: Not connected'
+    # (What the handler raises names the order and says that nothing was sent, since BUG-431: the words only.
+    # It is still raised, and the caller is still handed an exception: FN-AD stands.)
+    assert bridge._unanswered == [] and step.raised == (
+        f'ConnectionError: order {resting.order_id} was NOT cancelled: trader_service is not connected to IB; '
+        f'nothing was sent')
     assert bridge.asked == ['get_trades', 'get_positions', 'cancel_order']
     assert [stated(verdict, step) for verdict in step.verdicts] == [
         'I11/unanswered SIMX cover=100 owed=100 position=100 reducing=100 | failed no-row']
@@ -2428,8 +2424,10 @@ def test_what_a_bridge_reaches_of_the_sdk_is_reviewed_and_so_is_every_clock_it_r
     reached = reached_of_the_sdk()
     assert reached == (
         'MMR.to_market', 'MMR.approve', 'MMR.cancel', 'MMR._entry_reduces_position', 'MMR._approval_required',
-        'MMR._rpc', 'MMR._proposal_store', 'MMR._proposal_ttl', 'MMR._resolve_contract', 'MMR._to_base',
-        'MMR._fx_rates', 'MMR.resolve', 'MMR._dedupe_venue_duplicates', 'MMR._refuse_numeric_symbol_that_is_a_conid')
+        'MMR._rpc', 'MMR._another_clients_order', 'MMR._proposal_store', 'MMR._proposal_ttl',
+        'MMR._recorded_request', 'MMR._resolve_contract', 'MMR._to_base', 'MMR._record_request', 'MMR._fx_rates',
+        'MMR._lost_final_transition', 'MMR.execution_snapshot', 'MMR.resolve', 'MMR._dedupe_venue_duplicates',
+        'MMR._refuse_numeric_symbol_that_is_a_conid')
     source = Path(bridging.sdk_module.__file__).read_text()
     reads, _names, _bare = fakes.clock_reads(source)
     found = {name: counts['time'] + counts['other'] for name, counts in reads.items() if name in reached}
@@ -2488,7 +2486,8 @@ def reads_of(source: str, reached: tuple) -> dict:
 # The ``trader`` modules a world with a bridge imports beyond a world's own (``runtime.WORLD_MODULES``): the SDK,
 # and what the SDK imports when it is imported. None of them is first imported in the middle of a world.
 BRIDGE_MODULES = (
-    'trader.data.listing_guard', 'trader.messaging.data_service_api', 'trader.sdk',
+    'trader.data.listing_guard', 'trader.messaging.data_service_api', 'trader.sdk', 'trader.trading.base_currency',
+    'trader.trading.close_order',
 )
 
 _A_LIFE = '''
@@ -2537,7 +2536,8 @@ def test_a_life_with_the_sdk_imports_nothing_of_trader_in_mid_life_and_reaches_f
     closed clean, so nothing reached for the operator's files, the network or a process."""
     environment = dict(os.environ, PYTHONPATH=os.pathsep.join([str(REPOSITORY / 'tests'), str(REPOSITORY)]),
                        PYTHONDONTWRITEBYTECODE='1', HOME=str(tmp_path))
-    for name in ('MMR_LOG_DIR', 'MMR_PYTEST'):
+    # (Not the suite's variables: a script of the model's has none of them. See the world's own life.)
+    for name in ('MMR_LOG_DIR', 'MMR_PYTEST', 'MMR_CONFIG_DIR', 'MMR_PYTEST_GUARDED_CONFIG_DIR'):
         environment.pop(name, None)
     done = subprocess.run([sys.executable, '-c', _A_LIFE], cwd=REPOSITORY, env=environment, capture_output=True,
                           text=True, timeout=300)
@@ -2743,7 +2743,7 @@ def test_a_conversion_of_the_catalogue_is_of_the_oldest_resting_limit_order():
         # made up anew for every replacement, so there is no "same request under the same intent id" to ask. The
         # request the catalogue asks again is still the last one a caller STATED an id for. (That is a limit of
         # the model's vocabulary and no fact about callers. A caller CAN ask the conversion again, and production
-        # then converts the order again, whatever became of it: finding FN-AJ, pinned above. No symbol asks it,
+        # then refuses it: the order has ended (decision 39; the closed finding FN-AJ, above). No symbol asks it,
         # and with both limit orders converted and ended here, `to-market` itself no longer applies.)
         assert scene.last.action.intent == made_up_intent(2) and not named('retry').applies(scene)
         assert scene.last_with_intent.action.intent == 'm4' and named('retry.last-intent').applies(scene)

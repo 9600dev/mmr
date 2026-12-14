@@ -755,7 +755,7 @@ def _proposed(name: str, side: str, qty: float, order_type: str, row: str, *, le
 _proposed('sdk.approve.buy-100-lmt', 'BUY', 100.0, 'LMT', 'matching',
           what='a PENDING proposal for exactly this order, approved: the service finds the row APPROVED')
 _proposed('sdk.approve.buy-100-lmt.mismatching', 'BUY', 100.0, 'LMT', 'mismatching',
-          what='the proposal was reviewed for 40, and its metadata has the SDK submit 100')
+          what='the caller approves a proposal for 100, and under that number the service holds an approval for 40')
 _proposed('sdk.approve.buy-100-lmt.expired', 'BUY', 100.0, 'LMT', 'expired',
           what='an approval that was claimed and never placed, resumed after its time to live')
 _proposed('sdk.approve.buy-100-lmt.missing', 'BUY', 100.0, 'LMT', 'missing',
@@ -763,7 +763,7 @@ _proposed('sdk.approve.buy-100-lmt.missing', 'BUY', 100.0, 'LMT', 'missing',
 _proposed('sdk.approve.sell-150-lmt', 'SELL', 150.0, 'LMT', 'matching',
           what='a proposal for a SELL of 150: held long, the close of the position and a short')
 _proposed('sdk.approve.sell-150-lmt.mismatching', 'SELL', 150.0, 'LMT', 'mismatching',
-          what='... reviewed for 60: the close goes out whatever the row says, and the short does not')
+          what='... approved for 60 at the service: the close goes out whatever the row says, and the short does not')
 
 
 def _resting(scene: 'Scene') -> Any:
