@@ -78,9 +78,13 @@ THE DIFFERENCES, EVERY ONE (``WHAT_THE_BASE_TREE_SENT_FOR``, the third test)
 WHAT THE FAKE BROKER DOES NOT MODEL: fills. A position-crossing order shows
 its reduction and its gated remainder as two orders (the harness's risk gate
 admits the opening); a resize whose target is a numpy INTEGER inside the
-position sends its trim and then answers UNKNOWN, because the reply echoes
-the target and the intent journal cannot write a numpy integer as JSON - on
-both trees, recorded in the table, and not this unit's to change.
+position sent its trim and then answered UNKNOWN, because the reply echoed
+the target and the intent journal could not write a numpy integer as JSON - on
+both trees, and not that unit's to change. Fix unit C38 (BUG-186) changed it:
+the same trim goes out and the reply is SUBMITTED. The three records of the
+table that held that answer (``REPLY_CORRECTED_BY_BUG_186``) keep their
+orders, cancels and exit-class stamps as the base tree made them; only what
+was SAID is the corrected reply.
 """
 
 import asyncio
@@ -244,6 +248,17 @@ def record_every_exit_alone():
 
 # Recorded on the tree before the unit (191fe1bc): `record_every_exit_alone()`.
 # An order is (side, size, type, in the pinned account, conId).
+#
+# Three records were changed afterwards, in 'ok' and 'said' ONLY, by fix unit
+# C38 (BUG-186): on 191fe1bc each of these trims went out and was then
+# answered "UNKNOWN: intent the-exit: Object of type int16 / int64 / int8 is
+# not JSON serializable". The order, its size, the cancels and the exit-class
+# stamp are the base tree's, untouched.
+REPLY_CORRECTED_BY_BUG_186 = (
+    'a resize of a short stated as a numpy int16',
+    'a resize to flat stated as a numpy int64',
+    'a resize trim stated as a numpy int8',
+)
 AS_THE_BASE_TREE_SENT = {
     'a close beside our working stop': {
         'ok': True, 'orders': [('SELL', 100.0, 'MKT', True, 100)],
@@ -306,10 +321,9 @@ AS_THE_BASE_TREE_SENT = {
         'cancels': 0, 'exit_class': [True],
         'said': 'SUBMITTED'},
     'a resize of a short stated as a numpy int16': {
-        'ok': False, 'orders': [('BUY', 40.0, 'MKT', True, 100)],
+        'ok': True, 'orders': [('BUY', 40.0, 'MKT', True, 100)],
         'cancels': 0, 'exit_class': [True],
-        'said': (
-            'UNKNOWN: intent the-exit: Object of type int16 is not JSON serializable')},
+        'said': 'SUBMITTED'},
     'a resize of a short to flat': {
         'ok': True, 'orders': [('BUY', 100.0, 'MKT', True, 100)],
         'cancels': 0, 'exit_class': [True],
@@ -323,10 +337,9 @@ AS_THE_BASE_TREE_SENT = {
         'cancels': 0, 'exit_class': [True],
         'said': 'SUBMITTED'},
     'a resize to flat stated as a numpy int64': {
-        'ok': False, 'orders': [('SELL', 100.0, 'MKT', True, 100)],
+        'ok': True, 'orders': [('SELL', 100.0, 'MKT', True, 100)],
         'cancels': 0, 'exit_class': [True],
-        'said': (
-            'UNKNOWN: intent the-exit: Object of type int64 is not JSON serializable')},
+        'said': 'SUBMITTED'},
     'a resize to minus zero': {
         'ok': True, 'orders': [('SELL', 100.0, 'MKT', True, 100)],
         'cancels': 0, 'exit_class': [True],
@@ -364,9 +377,9 @@ AS_THE_BASE_TREE_SENT = {
         'cancels': 0, 'exit_class': [True],
         'said': 'SUBMITTED'},
     'a resize trim stated as a numpy int8': {
-        'ok': False, 'orders': [('SELL', 40.0, 'MKT', True, 100)],
+        'ok': True, 'orders': [('SELL', 40.0, 'MKT', True, 100)],
         'cancels': 0, 'exit_class': [True],
-        'said': 'UNKNOWN: intent the-exit: Object of type int8 is not JSON serializable'},
+        'said': 'SUBMITTED'},
     'a resize trim to a fraction': {
         'ok': True, 'orders': [('SELL', 97.5, 'MKT', True, 100)],
         'cancels': 0, 'exit_class': [True],
@@ -416,6 +429,16 @@ def test_every_exit_reaches_the_broker_as_it_did_on_the_base_tree(name):
     held, stop, exit_ = EXITS[name]
     _, record = _make(held, stop, exit_)
     assert record == AS_THE_BASE_TREE_SENT[name]
+
+
+def test_the_three_replies_bug_186_corrected_are_trims_that_went_out():
+    """The records whose reply fix unit C38 changed: each sent one order,
+    exit-class, cancelled nothing - as on the base tree - and is now answered
+    SUBMITTED where the base tree said UNKNOWN for an order that was working."""
+    for name in REPLY_CORRECTED_BY_BUG_186:
+        record = AS_THE_BASE_TREE_SENT[name]
+        assert len(record['orders']) == 1 and record['exit_class'] == [True] and record['cancels'] == 0, name
+        assert record['ok'] and record['said'] == 'SUBMITTED', name
 
 
 def test_the_table_of_the_base_tree_is_not_a_table_of_refusals():

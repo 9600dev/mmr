@@ -5951,9 +5951,14 @@ class Trader():
             trade = await asyncio.wait_for(observable.pipe(ops.take(1)), timeout=8.0)
         except Exception as ex:
             return SuccessFail.fail(error=f'UNKNOWN: resize submission requires reconciliation: {ex}')
+        # The target is echoed as a plain float: the reply crosses the RPC
+        # boundary and is written into the intent journal, and a target that
+        # arrived as a numpy integer or a 32-bit float was neither a Python
+        # number nor something the journal could write (BUG-186). It is NOT
+        # converted before the request's checksum (_run_order_intent).
         return SuccessFail.success(obj={
             'status': 'SUBMITTED', 'order_ids': [trade.order.orderId],
-            'target_quantity': target_quantity,
+            'target_quantity': float(target_quantity),
             'protection': 'NO_EXISTING_PROTECTION'})
 
     async def _place_standalone_order(

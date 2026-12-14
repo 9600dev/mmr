@@ -487,6 +487,88 @@ async def test_a_numpy_target_that_is_not_a_number_is_refused_like_any_other(res
 
 
 # ---------------------------------------------------------------------------
+# BUG-186: a trim that went out is answered SUBMITTED, whatever kind of
+# number its target was
+# ---------------------------------------------------------------------------
+#
+# The resize echoed the caller's target into its reply as it arrived, and the
+# durable intent journal wrote the reply as JSON with no fallback. A target
+# that is a numpy integer or a 32-bit float is neither a Python int nor a
+# Python float (a numpy float64 is one):
+#
+#     held 100, target np.int16(60)   SELL 40 sent once - and then
+#         'UNKNOWN: intent ...: Object of type int16 is not JSON serializable',
+#         journal UNKNOWN, for an order that is working.
+#
+# Nothing was sent twice and nothing withheld; the reply and the record were
+# wrong. The reply now carries the target as a plain float and the journal's
+# write of an outcome cannot fail on a number (tests/test_server_order_journal
+# _outcome.py). The target is NOT converted before the request's checksum: the
+# same request sent again is still the same request.
+
+NUMPY_TRIMS = [
+    (100, np.int16(60), ('SELL', 40.0, 'MKT')),
+    (100, np.float32(60.0), ('SELL', 40.0, 'MKT')),
+    (-100, np.int8(-60), ('BUY', 40.0, 'MKT')),
+]
+TRIMS_THAT_WERE_ALWAYS_ANSWERED = [                 # the controls
+    (100, np.float64(60.0), ('SELL', 40.0, 'MKT')),
+    (100, 60, ('SELL', 40.0, 'MKT')),
+    (100, 60.0, ('SELL', 40.0, 'MKT')),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'target', 'order'), NUMPY_TRIMS + TRIMS_THAT_WERE_ALWAYS_ANSWERED)
+async def test_a_trim_that_went_out_is_answered_submitted_whatever_kind_of_number_the_target_was(
+        resize_on, held, target, order):
+    result, trader = await resize_on(held, target, intent='the-trim')
+    assert _new(trader) == [order]                                   # sent once, as before
+    trim, = trader.new_orders
+    assert result.is_success(), result.error
+    assert result.obj == {'status': 'SUBMITTED', 'order_ids': [trim.order.orderId],
+                          'target_quantity': float(target), 'protection': 'NO_EXISTING_PROTECTION'}
+    assert result.client_intent_id == 'the-trim'
+
+    record = trader.server_order_journal().get('the-trim')
+    assert record['status'] == 'SUBMITTED' and record['error'] == ''
+    assert [leg['orderId'] for leg in record['orders']] == [trim.order.orderId]
+    assert record['outcome'] == {'status': 'SUBMITTED', 'order_ids': [trim.order.orderId],
+                                 'target_quantity': float(target), 'protection': 'NO_EXISTING_PROTECTION'}
+
+    # the same request again: the same checksum, so it is the claimed intent and sends nothing
+    repeat = await TraderServiceApi(trader).resize_position(stock(), target, client_intent_id='the-trim')
+    assert not repeat.is_success() and 'already claimed' in repeat.error
+    assert 'different account or payload' not in repeat.error
+    assert len(trader.placed) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'target', 'order'), NUMPY_TRIMS + TRIMS_THAT_WERE_ALWAYS_ANSWERED)
+async def test_the_reply_of_a_trim_states_its_target_as_a_plain_float(resize_on, held, target, order):
+    """The reply crosses the RPC boundary and is written into the journal: the
+    target in it is a Python float, not the object the caller sent."""
+    result, trader = await resize_on(held, target)
+    assert result.is_success(), result.error
+    assert type(result.obj['target_quantity']) is float
+    assert result.obj['target_quantity'] == float(target)
+    assert type(result.obj['order_ids'][0]) is int
+
+
+@pytest.mark.asyncio
+async def test_the_target_is_not_converted_before_the_requests_checksum(resize_on):
+    """An intent id is one request. A numpy int16 60 and a Python 60 are two
+    spellings the checksum tells apart today, and it still does: converting
+    the target before the checksum would make a request journaled by an
+    older build "a different request" when it is sent again."""
+    result, trader = await resize_on(100, np.int16(60), intent='the-trim')
+    assert result.is_success(), result.error
+    other_spelling = await TraderServiceApi(trader).resize_position(stock(), 60, client_intent_id='the-trim')
+    assert not other_spelling.is_success() and 'different account or payload' in other_spelling.error
+    assert len(trader.placed) == 1
+
+
+# ---------------------------------------------------------------------------
 # WP03-F2: a target that is a numpy integer at the least its type can hold
 # ---------------------------------------------------------------------------
 #

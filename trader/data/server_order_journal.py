@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import math
+import numbers
 import sys
 import time
+from decimal import Decimal
 
 import deal
 
@@ -116,6 +118,30 @@ def _reservation_metadata(conid, action, quantity, is_exit, broker_reference):
         raise ValueError('reservation requires exact conId, action and finite positive quantity')
     return {'conid': conid, 'action': action, 'quantity': float(quantity),
             'is_exit': int(is_exit), 'broker_reference': broker_reference}
+
+
+def _plain_outcome_value(value):
+    """What the journal writes for a value of an outcome that JSON cannot
+    encode: a number as a plain number, anything else as its text.
+
+    ``json.dumps`` calls this only for a value it does not know, so what it
+    already writes is written exactly as before. The outcome of a request is
+    recorded after its order has been sent; with no fallback, a numpy integer
+    or a 32-bit float in it (a resize echoes its target) raised there and the
+    request was filed UNKNOWN for an order that was working (BUG-186). Never
+    raises: a number that cannot be read as one is written as its text.
+    """
+    try:
+        if isinstance(value, numbers.Integral):
+            return int(value)
+        if isinstance(value, (numbers.Real, Decimal)):
+            return float(value)
+    except Exception:
+        pass
+    try:
+        return str(value)
+    except Exception:
+        return f'<{type(value).__name__}>'
 
 
 class EmergencyOrderJournal:
@@ -354,9 +380,14 @@ class ServerOrderJournal:
                          (json.dumps(orders), 'SUBMITTING', intent_id))
 
     def finish(self, intent_id: str, status: str, error: str = '', outcome=None) -> None:
+        # This write follows the placement: an order may already be at the
+        # broker. It must not fail on what the outcome HOLDS - a value JSON
+        # cannot encode is written through `_plain_outcome_value` (BUG-186).
         with self.journal.transaction() as conn:
             conn.execute('UPDATE server_order_intents SET status=?,error=?,outcome=? WHERE intent_id=?',
-                         (status, error, json.dumps(outcome) if outcome is not None else None, intent_id))
+                         (status, error,
+                          json.dumps(outcome, default=_plain_outcome_value) if outcome is not None else None,
+                          intent_id))
 
     def discard_order(self, intent_id: str, order_id: int, client_id: int) -> None:
         """Release only an ID proven not to have crossed the broker boundary."""
