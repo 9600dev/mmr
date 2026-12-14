@@ -899,6 +899,40 @@ def test_a_fill_whose_annotation_cannot_be_read_can_still_be_excluded(store):
     assert report['excluded_fills'] == 1 and report['unmatched_sells'] == 1
 
 
+def test_restoring_a_fill_that_was_never_excluded_is_not_an_error_and_changes_nothing(store):
+    """`strategies include-fill` with the id of a fill nobody excluded: a typo
+    for the one that was, or the same command run a second time. There is
+    nothing to take back - each row keeps its annotation and the ledger its
+    figures - and the row is counted among those the command went through.
+    With the flag taken off without a default this raised KeyError, and
+    nothing noticed: every restore in the tests followed an exclusion."""
+    buy_id, sell_id = _round_trip(store)
+    before = _summary(store.realized_pnl_by_strategy())
+    stored = store.db.execute('SELECT id, metadata FROM trading_events ORDER BY id', [], fetch='all')
+
+    assert store.set_fill_exclusion([sell_id, buy_id], False) == 2
+    assert store.db.execute('SELECT id, metadata FROM trading_events ORDER BY id', [], fetch='all') == stored
+    assert _summary(store.realized_pnl_by_strategy()) == before
+    assert store.set_fill_exclusion([buy_id], False) == 1                    # ... and again
+
+
+def test_a_fill_annotated_by_hand_with_the_flag_or_the_reason_alone_can_be_restored(store):
+    """The annotation is two keys and either can be there without the other:
+    a flag set by hand with no reason, a reason left behind with no flag.
+    Restoring takes off whichever is there."""
+    _raw_fill(store, 'BUY', 7, 31.5, 0, metadata='{"excluded": true}')
+    _raw_fill(store, 'SELL', 7, 33.25, 1, metadata='{"exclude_reason": "left over", "note": "kept"}')
+    buy_id, sell_id = sorted(e.id for e in store.list_fills())
+    assert store.realized_pnl_by_strategy()['excluded_fills'] == 1
+
+    assert store.set_fill_exclusion([buy_id, sell_id], False) == 2
+    assert [metadata for (metadata,) in store.db.execute(
+        'SELECT metadata FROM trading_events ORDER BY id', [], fetch='all')] == ['{}', '{"note": "kept"}']
+    report = store.realized_pnl_by_strategy()
+    assert report['excluded_fills'] == 0
+    assert report['strategies']['orb_a']['realized_total'] == pytest.approx(7 * 1.75)
+
+
 def test_a_batch_refused_on_its_first_id_changes_nothing(store):
     """The part of all-or-nothing that holds today: nothing precedes the bad id."""
     buy_id, sell_id = _round_trip(store)
