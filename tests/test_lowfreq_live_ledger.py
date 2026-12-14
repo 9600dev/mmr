@@ -251,6 +251,32 @@ def test_reconciliation_is_mandatory_and_fails_closed(world):
         L.reconcile_holdings({'AAA': -1}, {'AAA': 0})
 
 
+@pytest.mark.parametrize('size', [float('nan'), float('inf'), float('-inf')])
+def test_a_broker_size_that_is_not_a_number_covers_nothing(world, size):
+    """BUG-128: `nan + 1e-9 < 500` is False, so a size nobody could read passed
+    D13 as covering the journal and the night was written as reconciled. It is
+    refused - by `track` and by `rebuild`, with nothing appended or rewritten -
+    and the problem says the size could not be read, not that IB "shows" it."""
+    store, bars, tdir = world['store'], world['bars'], world['tdir']
+    _fill(store, 'paper_s2p', dt.date(2026, 9, 2), 'AAA', 500, 10.0)
+    L.track('paper_s2p', store, bars, {'AAA': 500.0}, targets_dir=str(tdir), through=dt.date(2026, 9, 3))
+    stored = store.ledger('paper_s2p')
+    assert len(stored) == 3                                    # control: a readable size is accepted
+    with pytest.raises(L.ReconciliationError) as refused:
+        L.track('paper_s2p', store, bars, {'AAA': size, 'ZZZ': 3.0}, targets_dir=str(tdir))
+    assert 'AAA: sleeve journal says 500' in str(refused.value) and 'could not be read' in str(refused.value)
+    assert 'IB shows' not in str(refused.value)
+    with pytest.raises(L.ReconciliationError):
+        L.rebuild('paper_s2p', store, bars, {'AAA': size}, 'a reason', targets_dir=str(tdir))
+    pd.testing.assert_frame_equal(store.ledger('paper_s2p'), stored)       # nothing appended, nothing rewritten
+    assert store.rebuilds('paper_s2p') == []
+    # A name the journal does not hold is not judged: its unreadable size refuses nothing.
+    L.reconcile_holdings({'AAA': 500.0}, {'AAA': 500.0, 'ZZZ': size})
+    # ... and a smaller readable size is still told as what IB shows.
+    with pytest.raises(L.ReconciliationError, match='IB shows 499'):
+        L.reconcile_holdings({'AAA': 500.0}, {'AAA': 499.0})
+
+
 def test_disagreement_refuses_everything_and_rebuild_is_attested(world):
     store, bars, tdir = world['store'], world['bars'], world['tdir']
     _fill(store, 'paper_s2p', dt.date(2026, 9, 2), 'AAA', 500, 10.0)

@@ -357,14 +357,20 @@ def holdings_from_fills(fills: Iterable[Fill], through: Optional[dt.date] = None
 
 def reconcile_holdings(holdings: Mapping[str, float], broker: Mapping[str, float]) -> None:
     """D13: a sleeve may never own more than IB shows. Raises on the first
-    violation; a short journaled quantity is refused outright (long-only)."""
+    violation; a short journaled quantity is refused outright (long-only).
+
+    A broker size that is not a finite number (NaN, an infinity) shows
+    nothing: `nan + 1e-9 < q` is False, so it used to pass as covering any
+    journal. It is refused, and the problem says the size could not be read."""
     problems = []
     for t, q in sorted(holdings.items()):
         if q < -1e-9:
             problems.append(f'{t}: journaled quantity {q} is negative')
             continue
         have = float(broker.get(t, 0.0))
-        if have + 1e-9 < q:
+        if not math.isfinite(have):
+            problems.append(f'{t}: sleeve journal says {q:g}, IB\'s size could not be read ({have:g})')
+        elif have + 1e-9 < q:
             problems.append(f'{t}: sleeve journal says {q:g}, IB shows {have:g}')
     if problems:
         raise ReconciliationError('holdings exceed IB positions - ' + '; '.join(problems))
