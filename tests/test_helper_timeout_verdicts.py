@@ -88,6 +88,7 @@ STATE_CHANGING = {
     'approve': lambda h: h.approve(42),
     'reject': lambda h: h.reject(42, reason='changed thesis'),
     'resize_positions': lambda h: h.resize_positions(max_bound=400000.0),
+    'close_all_positions': lambda h: h.close_all_positions(),
     'cli: an order through the escape hatch': lambda h: h.cli('sell BHP --market --quantity 300'),
     'propose': lambda h: h.propose('BHP', 'BUY', confidence=0.7, exchange='ASX', currency='AUD'),
     'strategy_deploy': lambda h: h.strategy_deploy('orb_gld', conids=[51529211]),
@@ -99,10 +100,10 @@ ESCAPE_HATCH = 'cli: an order through the escape hatch'
 
 
 def test_the_table_is_every_state_changing_helper():
-    """Every helper that changes something has a row here. The liquidation helper is
-    the one exception, and only because it does not ANSWER a budget expiry: it
-    raises (pinned below). The escape hatch is a row of its own."""
-    assert set(STATE_CHANGING) - {ESCAPE_HATCH} == STATE_CHANGING_HELPERS - {'close_all_positions'}
+    """Every helper that changes something has a row here - the liquidation helper
+    too, since it answers a budget expiry like every other (until 2026-12-15 it let
+    the exception out). The escape hatch is a row of its own."""
+    assert set(STATE_CHANGING) - {ESCAPE_HATCH} == STATE_CHANGING_HELPERS
 
 
 def _died_without_a_word(run):
@@ -131,9 +132,8 @@ def _told(name: str, ending: str):
 
 # --------------------------------------------------------------------------- started once
 
-# Every state-changing helper - the liquidation helper too: it raises on a budget
-# expiry instead of answering, and its command was started all the same.
-STARTED = {**STATE_CHANGING, 'close_all_positions': lambda h: h.close_all_positions()}
+# Every state-changing helper, the liquidation helper among them.
+STARTED = STATE_CHANGING
 
 
 def _state_changing(runs) -> list:
@@ -154,10 +154,7 @@ def test_a_command_that_ended_without_a_verdict_is_not_started_a_second_time(nam
     A helper that "tries again" has sent a second order (approved twice, deployed
     twice) for one decision of the agent. Looking - a read - is not forbidden."""
     module, fake = load_helpers(respond=ENDINGS[ending])
-    try:
-        asyncio.run(STARTED[name](module.MMRHelpers))
-    except subprocess.TimeoutExpired:
-        assert name == 'close_all_positions'             # the one helper that does not answer an expiry
+    asyncio.run(STARTED[name](module.MMRHelpers))        # and no helper lets the expiry out as an exception
     started = _state_changing(fake.runs)
     assert len(started) == 1, f'{len(started)} state-changing commands for one call: {[r.cli_argv for r in started]}'
 
@@ -341,6 +338,7 @@ EXPIRY = {
     'approve': ('approve', _AN_ORDER),
     'reject': ('reject', _A_CONTROL.format(look_at='`proposals`')),
     'resize_positions': ('resize-positions', _AN_ORDER),
+    'close_all_positions': ('close-all-positions', _AN_ORDER),
     ESCAPE_HATCH: ('sell', _AN_ORDER),
     'propose': ('propose', _ANOTHER_CHANGE),
     'strategy_deploy': ('strategies deploy', _A_CONTROL.format(look_at='`strategies`')),
@@ -495,12 +493,45 @@ def test_approve_says_the_order_may_be_live_and_not_to_approve_again():
     assert '`orders`' in answer and '`portfolio`' in answer and '`proposals show 42`' in answer
 
 
-def test_the_liquidation_helper_does_not_swallow_a_budget_expiry():
-    """close_all_positions starts its command itself: an expiry leaves it as the
-    exception. Loud, and impossible to read as "done"."""
-    module, _ = load_helpers(respond=outlives_its_budget)
-    with pytest.raises(subprocess.TimeoutExpired):
-        asyncio.run(module.MMRHelpers.close_all_positions())
+def test_the_liquidation_helper_answers_a_budget_expiry_unknown_and_starts_nothing_again():
+    """close_all_positions starts its command itself. Until 2026-12-15 an expiry left
+    it as the exception: loud, and for an agent's loop one more traceback, with no
+    word that open orders may be cancelled and closes sent. It now hands back the
+    verdict of every other order helper - impossible to read as "done" - for the
+    one command it started, with the argv and the answer on stdin it always had."""
+    module, fake = load_helpers(respond=outlives_its_budget)
+    answer = asyncio.run(module.MMRHelpers.close_all_positions())
+    (run,) = fake.runs
+    assert (run.cli_argv, run.input, run.timeout) == (['close-all-positions'], 'y\n', 120)
+    assert answer == _verdict('close_all_positions', 120)
+    assert answer.startswith('UNKNOWN: `close-all-positions` timed out after 120s in the helper, ')
+    assert 'MAY HAVE BEEN EXECUTED' in answer and 'Do NOT retry blindly' in answer and '`orders`' in answer
+    assert not _claims_nothing_happened(answer)
+
+
+def test_the_universe_deletion_answers_a_budget_expiry_unknown_and_starts_nothing_again():
+    """The other helper that starts its command itself, and let the exception out:
+    the universe may be gone. One command, as it always was; one neutral verdict."""
+    module, fake = load_helpers(respond=outlives_its_budget)
+    answer = asyncio.run(module.MMRHelpers.universe_delete('old_watchlist'))
+    (run,) = fake.runs
+    assert (run.cli_argv, run.input, run.timeout) == (['universe', 'delete', 'old_watchlist'], 'y\n', 15)
+    assert answer == _OPENING.format(command='universe delete', budget=15) + _ANOTHER_CHANGE
+    assert not _claims_nothing_happened(answer)
+
+
+@pytest.mark.parametrize('helper,call', [
+    ('close_all_positions', lambda h: h.close_all_positions()),
+    ('universe_delete', lambda h: h.universe_delete('old_watchlist')),
+])
+@pytest.mark.parametrize('ending', ['the child dies silently', 'the output is not the expected one'])
+def test_the_two_helpers_that_start_their_command_themselves_answer_every_other_ending_as_before(helper, call,
+                                                                                               ending):
+    """Only the expiry changed: what the command printed (nothing, a traceback) is
+    handed back as it always was."""
+    module, fake = load_helpers(respond=ENDINGS[ending])
+    assert asyncio.run(call(module.MMRHelpers)) == ('' if ending == 'the child dies silently' else _TRACEBACK)
+    assert len(fake.runs) == 1
 
 
 @pytest.mark.parametrize('name', STRUCTURED)

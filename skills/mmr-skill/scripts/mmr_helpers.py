@@ -1663,15 +1663,20 @@ class MMRHelpers:
         """
         # Pipe "y" to auto-confirm the deletion prompt
         cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli", "universe", "delete", name]
-        result = subprocess.run(
-            cmd,
-            input="y\n",
-            capture_output=True,
-            text=True,
-            cwd=_STARTED_IN,
-            timeout=15,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"},
-        )
+        try:
+            result = subprocess.run(
+                cmd,
+                input="y\n",
+                capture_output=True,
+                text=True,
+                cwd=_STARTED_IN,
+                timeout=15,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"},
+            )
+        except subprocess.TimeoutExpired:
+            # The deletion may have happened: the verdict every other helper gives
+            # (BUG-75), where this one let the exception out.
+            return _unknown_verdict(["universe", "delete"], 15)
         output = (result.stdout + result.stderr).strip()
         output = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', output)
         return output
@@ -3295,11 +3300,17 @@ class MMRHelpers:
         """
         # Pipe "y" to auto-confirm
         cmd = _py_prefix() + ["python", "-m", "trader.mmr_cli", "close-all-positions"]
-        result = subprocess.run(
-            cmd, input="y\n", capture_output=True, text=True,
-            cwd=_STARTED_IN, timeout=_LIQUIDATION_BUDGET_S,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"},
-        )
+        try:
+            result = subprocess.run(
+                cmd, input="y\n", capture_output=True, text=True,
+                cwd=_STARTED_IN, timeout=_LIQUIDATION_BUDGET_S,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"},
+            )
+        except subprocess.TimeoutExpired:
+            # Orders may have been cancelled and closes sent: the verdict every other
+            # order helper gives (BUG-75), where this one let the exception out. The
+            # command is not started again.
+            return _unknown_verdict(["close-all-positions"], _LIQUIDATION_BUDGET_S)
         output = (result.stdout + result.stderr).strip()
         output = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', output)
         return output
