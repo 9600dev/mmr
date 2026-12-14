@@ -1030,6 +1030,28 @@ class AutoExecState:
         return applied_delta
 
 
+def _multiplier_other_than_one(raw: Any) -> Optional[str]:
+    """What a contract's ``multiplier`` field states when that is not 1; else None.
+
+    A stock states none: IB leaves the field empty ('' - None reads the same).
+    '1', '1.0' and 1 are the number one. Everything else is returned as the
+    text that was stated - '100', '50', and also a value that is not a number
+    at all, zero, a negative or NaN: a multiplier that is stated and cannot be
+    read as one is not one.
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        if float(text) == 1.0:
+            return None
+    except ValueError:
+        pass
+    return text
+
+
 def _naive(ts):
     """Store UTC instants in DuckDB TIMESTAMP; naive feed times are UTC."""
     if ts is None:
@@ -1580,6 +1602,17 @@ class AutoExecutor:
                 f'broker holds {held:g} of conId {conid}, less than the {attributed:g} attributed to '
                 f'{strategy}; reconcile before adopting')
         if avg_cost is None:
+            # The cost basis is the PRICE the protective stop is planned from.
+            # For a contract with a multiplier IB reports the average cost per
+            # contract (price x multiplier): an option bought at 5.00 would be
+            # adopted at 500 and its SELL stop planned at 460, above the
+            # market. Only the operator can state the cost per unit.
+            multiplier = self._stated_multiplier_other_than_one(conid)
+            if multiplier is not None:
+                raise AutoExecutionError(
+                    f'{strategy}/{conid} has a contract multiplier of {multiplier}: the broker average cost '
+                    f'is per contract (price x multiplier), not the price a protective stop is planned from; '
+                    f'pass the cost per unit explicitly (--avg-cost)')
             avg_cost = self._broker_average_cost(conid)
             if avg_cost is None:
                 raise AutoExecutionError('broker average cost is unavailable; pass the cost basis explicitly')
@@ -1839,6 +1872,43 @@ class AutoExecutor:
             except (TypeError, ValueError):
                 return None
             return value if math.isfinite(value) and value > 0 else None
+        return None
+
+    def _stated_multiplier_other_than_one(self, conid: int) -> Optional[str]:
+        """The multiplier the holding's contract states, when it is not 1.
+
+        Two places state it and either is enough: the contract of the broker's
+        own position row (the trader's execution snapshot carries it) and the
+        instrument's catalogue row(s). None when neither states one other than
+        1 - a stock, and also an instrument about which nothing is stated
+        (no contract on the row, no catalogue row, a lookup that fails): this
+        asks whether the broker's average cost may stand in for a price, and a
+        stock's adoption does not depend on a catalogue being readable.
+        """
+        sdk = self._get_sdk()
+        if callable(getattr(sdk, 'execution_snapshot', None)):
+            raw = self._execution_snapshot().get('positions', [])
+            rows = raw.to_dict('records') if hasattr(raw, 'to_dict') else raw
+        else:
+            frame = sdk.positions()
+            rows = frame.to_dict('records') if frame is not None and not frame.empty else []
+        for row in rows:
+            if int(row.get('conId', 0) or 0) != conid:
+                continue
+            contract = row.get('contract')
+            stated = _multiplier_other_than_one(
+                contract.get('multiplier') if isinstance(contract, dict)
+                else getattr(contract, 'multiplier', None))
+            if stated is not None:
+                return stated
+        try:
+            definitions = list(sdk.resolve(int(conid), sec_type='') or [])
+        except Exception:
+            definitions = []
+        for definition in definitions:
+            stated = _multiplier_other_than_one(getattr(definition, 'multiplier', None))
+            if stated is not None:
+                return stated
         return None
 
     def _load_open_view(self):

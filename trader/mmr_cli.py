@@ -822,7 +822,9 @@ def build_parser() -> argparse.ArgumentParser:
     adopt_p.add_argument('name', help='Strategy name')
     adopt_p.add_argument('conid', type=int, help='Instrument conId of the attributed holding')
     adopt_p.add_argument('--avg-cost', type=float, default=None,
-                         help='Cost basis per unit; defaults to the broker average cost')
+                         help='Cost basis per unit; defaults to the broker average cost. Required for a '
+                              'contract with a multiplier other than 1 (an option, a future): the broker '
+                              'reports that cost per contract (price x multiplier)')
     adopt_p.add_argument('--attest', action='store_true',
                          help='Required: you have verified the broker position is this strategy\'s holding')
     intents_p = strat_sub.add_parser(
