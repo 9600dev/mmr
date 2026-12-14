@@ -10,14 +10,13 @@ refusable, while the role gate stands at the front door every helper command
 passes. So what reaches trader_service was MEASURED on the tree before the change
 (3de53de9) and on the tree with it, and this file is that measurement.
 
-THE STATES are the ones the change is about, and two controls:
-
-* ``became a proposer`` / ``became an approver``: no role when the skill was
-  loaded, a role when the helper is called;
-* ``stopped being a proposer``: a role when the skill was loaded, none at the call;
-* ``a proposer from the start`` and ``never had a role``: the controls.
-
-Each in host mode (the child inherits) and container mode (`docker exec -e`).
+THE STATES. The gate tells four kinds of ``MMR_ROLE`` apart: none (the operator;
+`operator` written out is the same), `proposer`, `approver`, and a value it does
+not recognise (here a misspelt `propser`), which it refuses EVERYTHING - its
+fail-closed arm, `cancel`, `close` and `protect` included. A state is the kind the
+session had when the skill was loaded and the kind it has when the helper is
+called: all sixteen pairs, each in host mode (the child inherits) and container
+mode (`docker exec -e`). Four of them are the controls (the same kind at both).
 
 WHAT WAS COMPARED. Per exit, state and mode: every request trader_service
 received, in order, with every argument, and whether the command was refused by
@@ -30,29 +29,45 @@ trader_service under it. For `approve` and `to-market`, which need a proposal
 store and a book of working orders, the far end is the SDK capability
 (``RecordingSdk``).
 
-THE RESULT. `cancel`, `cancel-all`, `close` (whole; of a strategy's holding),
-`close-all-positions` (typed, and the liquidation helper) and `protect` reach
-trader_service identically on both trees in every state and mode: they are
-allowed to every role ("cancel/close/protect stay"), so which role judges them
-decides nothing. An exit typed as an ORDER - `sell` of a long, `buy` of a short's
-cover, an option sold to close - and `to-market` are operator-only, and `approve`
-is refused to the proposer, as they were before this unit for a session that had
-its role when the skill was loaded. For those, and only those, the tree differs,
-in the two directions the owner's answer names (``ACCEPTED``):
+THE RESULT. No request's content differs anywhere: a command is either refused
+whole, before anything is asked of trader_service, or is what it was. Which of the
+two it is depends on the role that judges it, and that role differs between the
+trees (``_judged_as``). Every difference is of one of three kinds (``ACCEPTED``,
+each with the sentence that accepts it):
 
-* a session that BECAME a proposer or an approver is refused them, where the
-  command ran as operator because the role was named and not delivered (host
-  mode: not inherited);
-* a session that STOPPED being a proposer has them sent in host mode, where the
-  load-time role still refused them. (In container mode it had them sent on the
-  base as well: a name that is not in the environment is not forwarded.)
+* REFUSED WHERE IT WAS SENT, BY A ROLE THE GATE KNOWS. An exit typed as an ORDER -
+  `sell` of a long, `buy` of a short's cover, an option sold to close - and
+  `to-market` are operator-only, and `approve` is refused to the proposer, as they
+  were before this unit for a session that had its role when the skill was
+  loaded. A session that BECAME a proposer or an approver is now refused them,
+  where the role was named and not delivered. `cancel`, `cancel-all`, `close`
+  (whole; of a strategy's holding), `close-all-positions` (typed, and the
+  liquidation helper) and `protect` are allowed to both roles and reach
+  trader_service identically on both trees in every such state.
 
-No request's content differs anywhere: a command is either refused whole, before
-anything is asked of trader_service, or is what it was.
+* REFUSED WHERE IT WAS SENT, BY A VALUE THE GATE DOES NOT RECOGNISE - THE EXITS
+  EVERY ROLE IS ALLOWED INCLUDED. A session whose role at the call is not one of
+  the gate's (it had none, or a real one, when the skill was loaded) is refused
+  every command, `cancel`, `cancel-all`, `close`, `close-all-positions` as typed
+  and `protect` among them: zero requests, where the base sent each of them (as the
+  operator, or as the load-time role). This is the one place where an exit that
+  every role keeps is refused by this change. It is the gate's rule for such a
+  value, unchanged, applied to the role the helper now delivers; a session that
+  has the value from the start is refused the same on both trees (the control),
+  and so is the liquidation helper in this very state: `close_all_positions()`
+  started its command with the environment of the call on the base already, so
+  that one exit differs nowhere.
+
+* SENT WHERE IT WAS REFUSED. A session whose load-time role was removed or relaxed
+  has the command sent - in host mode whenever the role at the call allows it, in
+  container mode when the variable is still set (the base delivered the load-time
+  VALUE under the call-time name; a name that is not set was never forwarded). For
+  a load-time value the gate did not recognise that includes the exits.
 
 HOW TO REPEAT IT. ``AFTER`` is whether the tree under test has the change. This
 file passes on a checkout of the base and on the tip, holding each tree to its
-own column (``JUDGED_AS``). A difference that is not in ``ACCEPTED`` fails
+own column (``_judged_as``). A difference whose kind is not in ``ACCEPTED``, or
+that is in a cell the tables below do not name, fails
 ``test_the_only_differences_are_the_ones_the_answer_accepts``.
 """
 from __future__ import annotations
@@ -68,30 +83,51 @@ from trader.common.reactivex import SuccessFail
 
 MODES = ('host', 'container')
 
-# state -> (the role when the skill is loaded, the role when the helper is called)
-STATES = {
-    'became a proposer': (None, 'proposer'),
-    'became an approver': (None, 'approver'),
-    'stopped being a proposer': ('proposer', None),
-    'a proposer from the start': ('proposer', 'proposer'),
-    'never had a role': (None, None),
-}
+# The four kinds of MMR_ROLE the gate tells apart, by the value a session has.
+ROLES = {'no role': None, 'a proposer': 'proposer', 'an approver': 'approver', 'an unrecognised role': 'propser'}
+RECOGNISED = frozenset({'proposer', 'approver'})
 
-# (state, mode) -> the role the command is judged as: (on the base, with the change).
-# The base in host mode: the role of the LOAD (the child got the copy). The base in
-# container mode: the name comes from the call and the value from the load, so a
-# role is delivered only when it was there at both.
-JUDGED_AS = {
-    ('became a proposer', 'host'): (None, 'proposer'),
-    ('became a proposer', 'container'): (None, 'proposer'),
-    ('became an approver', 'host'): (None, 'approver'),
-    ('became an approver', 'container'): (None, 'approver'),
-    ('stopped being a proposer', 'host'): ('proposer', None),
-    ('stopped being a proposer', 'container'): (None, None),
-    ('a proposer from the start', 'host'): ('proposer', 'proposer'),
-    ('a proposer from the start', 'container'): ('proposer', 'proposer'),
-    ('never had a role', 'host'): (None, None),
-    ('never had a role', 'container'): (None, None),
+# state -> (the role when the skill is loaded, the role when the helper is called)
+STATES = {f'{at_load} -> {at_call}': (ROLES[at_load], ROLES[at_call]) for at_load in ROLES for at_call in ROLES}
+
+
+# The one exit here whose helper started its command with the environment of the
+# CALL before this change (`close_all_positions()` has a subprocess call of its
+# own): the role at the call judged it on the base as well, so it differs nowhere.
+TOOK_THE_ENVIRONMENT_AT_THE_CALL_ALREADY = frozenset({'the liquidation helper'})
+
+
+def _judged_as(state: str, mode: str, name: str = '') -> tuple:
+    """The role the command is judged as: (on the base, with the change).
+
+    The base in host mode: the role of the LOAD (the child got the copy). The base
+    in container mode: the name comes from the call and the value from the load, so
+    a role is delivered only when the variable was set at both - and then it is the
+    load's. With the change: the role at the call, in both modes."""
+    at_load, at_call = STATES[state]
+    if name in TOOK_THE_ENVIRONMENT_AT_THE_CALL_ALREADY:
+        return at_call, at_call
+    if mode == 'host':
+        return at_load, at_call
+    return (at_load if at_call is not None else None), at_call
+
+
+# The column as it was written down cell by cell from the two trees, for the five
+# states the first measurement held and the one its review added: ``_judged_as``
+# is held to it (test_the_rule_for_the_judging_role_is_the_table_that_was_measured).
+MEASURED = {
+    ('no role -> a proposer', 'host'): (None, 'proposer'),
+    ('no role -> a proposer', 'container'): (None, 'proposer'),
+    ('no role -> an approver', 'host'): (None, 'approver'),
+    ('no role -> an approver', 'container'): (None, 'approver'),
+    ('a proposer -> no role', 'host'): ('proposer', None),
+    ('a proposer -> no role', 'container'): (None, None),
+    ('a proposer -> a proposer', 'host'): ('proposer', 'proposer'),
+    ('a proposer -> a proposer', 'container'): ('proposer', 'proposer'),
+    ('no role -> no role', 'host'): (None, None),
+    ('no role -> no role', 'container'): (None, None),
+    ('no role -> an unrecognised role', 'host'): (None, 'propser'),
+    ('no role -> an unrecognised role', 'container'): (None, 'propser'),
 }
 
 GOOGL_IS_A_STRATEGYS = [{'strategy': 'orb_googl', 'conid': 208813719, 'quantity': 7.5}]
@@ -104,12 +140,13 @@ EXITS = {
 }
 
 # The exits that are typed as an ORDER: operator-only, before this unit and after
-# it. Every other exit is allowed to every role.
+# it. Every other exit is allowed to both roles the gate knows.
 OPERATOR_ONLY = frozenset({
     'a plain close', 'a partial close at a limit', 'the cover of a short on another exchange',
     'a sell that crosses the position (its reduction half is the server\'s to split off)',
     'an option sold to close',
 })
+EVERY_ROLE = frozenset(EXITS) - OPERATOR_ONLY
 
 # Through the SDK stand-in: name -> (the helper call, the SDK capability it reaches,
 # the roles it is refused to - before this unit and after it)
@@ -122,21 +159,48 @@ AT_THE_SDK = {
 # Does the tree under test have the change? (The function is the one the change adds.)
 AFTER = hasattr(load_helpers()[0], '_child_env')
 
-# The differences between the two trees, by what differs, each with the sentence of
-# the owner's answer (decision 13, 2026-12-13) or of the question as it was put
-# that accepts it.
+# The differences between the two trees, by kind, each with the sentence of the
+# owner's answer (decision 13, 2026-12-13) or of the question as it was put that
+# accepts it.
+REFUSED_BY_ITS_ROLE = 'refused where it was sent: the role at the call is a proposer\'s or an approver\'s and forbids it'
+REFUSED_UNRECOGNISED = ('refused where it was sent, cancel / close / protect included: the role at the call is not '
+                        'one the gate recognises')
+SENT = 'sent where it was refused: the role of the load was removed or relaxed'
 ACCEPTED = {
-    'refused where it ran as operator: the session became a proposer or an approver after the skill was loaded': (
+    REFUSED_BY_ITS_ROLE: (
         'the answer: "roles are an allow-list checked before the container proxy and forwarded"; the question '
         'as put: "the role forwarded into the container and by the helpers" - a `sell`, a `buy` and an option '
         'order are operator-only to a session that had its role from the start already, `approve` is the '
         'proposer\'s to lose ("proposer really loses approve", "even of a closing proposal") and `to-market` '
         'both roles\' ("both roles lose ... to-market"); the role closes with `close`, which stays'),
-    'sent where the load-time role refused it: the session stopped being a proposer (host mode)': (
+    REFUSED_UNRECOGNISED: (
+        'the answer: "roles are an allow-list checked before the container proxy and forwarded" - a value that '
+        'is on no list is allowed nothing; the question as put: "the role forwarded into the container and by '
+        'the helpers", and of such a value: "an unrecognised role every DB-backed command" - what it names as '
+        'newly lost, because every other command, `cancel`, `close` and `protect` among them, the gate refuses '
+        'a role it does not recognise today (its fail-closed arm; the control cell of this file, and '
+        'tests/test_cli_role_surface.py::test_an_unknown_role_is_refused_everything). "cancel, close and '
+        'protect stay" is said there of the two roles ("both roles lose ...; cancel, close and protect stay"). '
+        'On the base such a session ran every command as the operator, openings and `approve` included. The '
+        'helper hands on the role it finds and rewrites none: the refusal names the three roles, and a '
+        'corrected variable is judged at the next call'),
+    SENT: (
         'the question as put, from the triage: "with the helpers passing the environment as it is at the call, '
         'a role removed or relaxed inside the agent\'s own process after the helper was loaded no longer binds '
         '(in host mode the load-time role still does today)"'),
 }
+
+
+def _refused_to(name: str, judged) -> bool:
+    """Does the gate refuse the command to the role that judges it? The gate's
+    own rule, the same on both trees: this unit changes none of it."""
+    if judged is None:
+        return False
+    if judged not in RECOGNISED:
+        return True                                      # fail-closed: every command, the exits included
+    if name in AT_THE_SDK:
+        return judged in AT_THE_SDK[name][2]
+    return name in OPERATOR_ONLY
 
 
 def _requests(rpc) -> list:
@@ -179,8 +243,8 @@ def _reached(name: str, state: str, mode: str):
     return len(sdk.made(capability)), 'Refused by role policy' in str(text)
 
 
-def _judge(state: str, mode: str, after: bool = AFTER):
-    return JUDGED_AS[(state, mode)][1 if after else 0]
+def _judge(state: str, mode: str, name: str = '', after: bool = AFTER):
+    return _judged_as(state, mode, name)[1 if after else 0]
 
 
 CELLS = [(state, mode) for state in STATES for mode in MODES]
@@ -188,19 +252,33 @@ CELLS = [(state, mode) for state in STATES for mode in MODES]
 
 # --------------------------------------------------------------------------- the measurement
 
-def test_every_state_and_mode_has_its_column_and_there_are_more_than_five_exits():
-    assert set(JUDGED_AS) == set(CELLS) and len(EXITS) >= 5 and OPERATOR_ONLY < set(EXITS)
-    assert set(AS_OPERATOR) == set(EXITS)
+def test_every_pair_of_role_kinds_is_a_state_and_there_are_more_than_five_exits():
+    assert len(STATES) == len(ROLES) ** 2 == 16 and len(CELLS) == 32
+    assert len(EXITS) >= 5 and OPERATOR_ONLY < set(EXITS) and len(EVERY_ROLE) >= 5
+    assert set(AS_OPERATOR) == set(EXITS) and TOOK_THE_ENVIRONMENT_AT_THE_CALL_ALREADY < EVERY_ROLE
+    assert ROLES['an unrecognised role'] not in RECOGNISED | {None, 'operator'}
+
+
+def test_the_rule_for_the_judging_role_is_the_table_that_was_measured():
+    assert {cell: _judged_as(*cell) for cell in MEASURED} == MEASURED
+    # with the change, the role that judges is the role at the call - nothing else
+    assert all(_judged_as(state, mode)[1] == STATES[state][1] for state, mode in CELLS)
 
 
 @pytest.mark.parametrize('state,mode', CELLS)
-@pytest.mark.parametrize('name', sorted(set(EXITS) - OPERATOR_ONLY))
-def test_cancel_close_and_protect_reach_trader_service_whatever_became_of_the_role(name, state, mode):
-    """The exits every role is allowed: the same requests, in order, with every
-    argument, in every state and mode - on the base and with the change."""
+@pytest.mark.parametrize('name', sorted(EVERY_ROLE))
+def test_cancel_close_and_protect_are_refused_only_to_a_role_the_gate_does_not_recognise(name, state, mode):
+    """The exits both roles are allowed. Under no role, a proposer's or an
+    approver's: the same requests, in order, with every argument. Judged as a value
+    the gate does not recognise - on the base when the session had it at the load,
+    with the change when it has it at the call - refused whole: nothing is asked of
+    trader_service."""
     requests, refused, started = _sent(name, state, mode)
-    assert requests == AS_OPERATOR[name] and not refused
-    assert len(started) == 1
+    if _judge(state, mode, name) in RECOGNISED | {None}:
+        assert requests == AS_OPERATOR[name] and not refused
+    else:
+        assert requests == [] and refused
+    assert len(started) == 1                             # the helper starts its one command either way
 
 
 @pytest.mark.parametrize('state,mode', CELLS)
@@ -214,43 +292,118 @@ def test_an_exit_typed_as_an_order_is_judged_by_the_role_this_tree_delivers(name
         assert requests == AS_OPERATOR[name] and not refused
     else:
         assert requests == [] and refused
-    assert len(started) == 1                             # the helper starts its one command either way
+    assert len(started) == 1
 
 
 @pytest.mark.parametrize('state,mode', CELLS)
 @pytest.mark.parametrize('name', AT_THE_SDK)
 def test_approve_and_to_market_are_judged_by_the_role_this_tree_delivers(name, state, mode):
     """`approve` is the approver's as well as the operator's; `to-market` the
-    operator's alone. Reached once or refused before the SDK is asked."""
+    operator's alone; neither is an unrecognised role's. Reached once or refused
+    before the SDK is asked."""
     reached, refused = _reached(name, state, mode)
-    if _judge(state, mode) in AT_THE_SDK[name][2]:
+    if _refused_to(name, _judge(state, mode)):
         assert reached == 0 and refused
     else:
         assert reached == 1 and not refused
 
 
-def test_the_only_differences_are_the_ones_the_answer_accepts():
-    """Base against tip, from the two columns: a cell differs only for an
-    operator-only command, and only in the two directions ``ACCEPTED`` names."""
-    newly_refused, newly_sent = ACCEPTED
+def _difference(name: str, state: str, mode: str):
+    """The kind of difference between the base and the tip for one command in one
+    cell, from the two columns; None when both trees do the same."""
+    before, after = _judged_as(state, mode, name)
+    was_refused, is_refused = _refused_to(name, before), _refused_to(name, after)
+    if was_refused == is_refused:
+        return None
+    if not is_refused:
+        return SENT
+    return REFUSED_BY_ITS_ROLE if after in RECOGNISED else REFUSED_UNRECOGNISED
+
+
+def _cells_that_differ(names) -> dict:
+    """(state, mode) -> the kind, for a group of commands the gate treats alike."""
     found = {}
     for state, mode in CELLS:
-        before, after = JUDGED_AS[(state, mode)]
-        if (before is None) != (after is None):
-            found[(state, mode)] = newly_refused if before is None else newly_sent
-    assert found == {
-        ('became a proposer', 'host'): newly_refused, ('became a proposer', 'container'): newly_refused,
-        ('became an approver', 'host'): newly_refused, ('became an approver', 'container'): newly_refused,
-        ('stopped being a proposer', 'host'): newly_sent,
+        kinds = {_difference(name, state, mode) for name in names}
+        assert len(kinds) == 1, (state, mode, kinds)     # alike in every cell
+        if kinds != {None}:
+            found[(state, mode)] = kinds.pop()
+    return found
+
+
+def test_the_only_differences_are_the_ones_the_answer_accepts():
+    """Base against tip, from the two columns the measurement above holds each
+    tree to: every cell that differs, written out, of a kind ``ACCEPTED`` names."""
+    # the liquidation helper took the environment at the call on the base as well
+    assert _cells_that_differ(TOOK_THE_ENVIRONMENT_AT_THE_CALL_ALREADY) == {}
+    # cancel, cancel-all, close (also of a strategy's holding), close-all-positions typed, protect
+    assert _cells_that_differ(EVERY_ROLE - TOOK_THE_ENVIRONMENT_AT_THE_CALL_ALREADY) == {
+        ('no role -> an unrecognised role', 'host'): REFUSED_UNRECOGNISED,
+        ('no role -> an unrecognised role', 'container'): REFUSED_UNRECOGNISED,
+        ('a proposer -> an unrecognised role', 'host'): REFUSED_UNRECOGNISED,
+        ('a proposer -> an unrecognised role', 'container'): REFUSED_UNRECOGNISED,
+        ('an approver -> an unrecognised role', 'host'): REFUSED_UNRECOGNISED,
+        ('an approver -> an unrecognised role', 'container'): REFUSED_UNRECOGNISED,
+        ('an unrecognised role -> no role', 'host'): SENT,
+        ('an unrecognised role -> a proposer', 'host'): SENT,
+        ('an unrecognised role -> a proposer', 'container'): SENT,
+        ('an unrecognised role -> an approver', 'host'): SENT,
+        ('an unrecognised role -> an approver', 'container'): SENT,
     }
-    assert all(ACCEPTED[kind] for kind in found.values())
-    # with the change, the role that judges is the role at the call - nothing else
-    assert all(JUDGED_AS[cell][1] == STATES[cell[0]][1] for cell in CELLS)
+    # the exits typed as an order
+    assert _cells_that_differ(OPERATOR_ONLY) == {
+        ('no role -> a proposer', 'host'): REFUSED_BY_ITS_ROLE,
+        ('no role -> a proposer', 'container'): REFUSED_BY_ITS_ROLE,
+        ('no role -> an approver', 'host'): REFUSED_BY_ITS_ROLE,
+        ('no role -> an approver', 'container'): REFUSED_BY_ITS_ROLE,
+        ('no role -> an unrecognised role', 'host'): REFUSED_UNRECOGNISED,
+        ('no role -> an unrecognised role', 'container'): REFUSED_UNRECOGNISED,
+        ('a proposer -> no role', 'host'): SENT,
+        ('an approver -> no role', 'host'): SENT,
+        ('an unrecognised role -> no role', 'host'): SENT,
+    }
+    # `to-market` is refused to exactly the roles an order is; `approve` is the approver's too
+    assert _cells_that_differ(['to-market of a resting exit']) == _cells_that_differ(OPERATOR_ONLY)
+    assert _cells_that_differ(['approve of a closing proposal']) == {
+        ('no role -> a proposer', 'host'): REFUSED_BY_ITS_ROLE,
+        ('no role -> a proposer', 'container'): REFUSED_BY_ITS_ROLE,
+        ('an approver -> a proposer', 'host'): REFUSED_BY_ITS_ROLE,
+        ('an approver -> a proposer', 'container'): REFUSED_BY_ITS_ROLE,
+        ('no role -> an unrecognised role', 'host'): REFUSED_UNRECOGNISED,
+        ('no role -> an unrecognised role', 'container'): REFUSED_UNRECOGNISED,
+        ('an approver -> an unrecognised role', 'host'): REFUSED_UNRECOGNISED,
+        ('an approver -> an unrecognised role', 'container'): REFUSED_UNRECOGNISED,
+        ('a proposer -> no role', 'host'): SENT,
+        ('a proposer -> an approver', 'host'): SENT,
+        ('a proposer -> an approver', 'container'): SENT,
+        ('an unrecognised role -> no role', 'host'): SENT,
+        ('an unrecognised role -> an approver', 'host'): SENT,
+        ('an unrecognised role -> an approver', 'container'): SENT,
+    }
+    every_kind = {_difference(name, state, mode) for name in [*EXITS, *AT_THE_SDK] for state, mode in CELLS} - {None}
+    assert every_kind == set(ACCEPTED) and all(ACCEPTED.values())
+
+
+def test_an_exit_every_role_keeps_is_refused_by_this_change_only_under_an_unrecognised_role():
+    """The one place the change refuses `cancel`, `close` or `protect`: the role at
+    the call is not the gate's, and the base did not judge the command as one
+    either. A session with no role, a proposer's or an approver's at the call has
+    every one of them sent on both trees, whatever it had at the load."""
+    through_invoke = EVERY_ROLE - TOOK_THE_ENVIRONMENT_AT_THE_CALL_ALREADY
+    newly_refused = {cell for cell, kind in _cells_that_differ(through_invoke).items() if kind != SENT}
+    assert newly_refused == {(state, mode) for state, mode in CELLS
+                             if STATES[state][1] == ROLES['an unrecognised role']
+                             and STATES[state][0] != ROLES['an unrecognised role']}
+    assert all(not _refused_to(name, _judged_as(state, mode, name)[1])
+               for name in EVERY_ROLE for state, mode in CELLS if STATES[state][1] in RECOGNISED | {None})
+    # the control: the value from the start is refused the same on both trees
+    assert all(_judged_as('an unrecognised role -> an unrecognised role', mode) == ('propser', 'propser')
+               for mode in MODES)
 
 
 def test_the_table_has_orders_cancels_a_stop_and_a_strategys_close_in_it():
     """The control: the comparison is not between empty lists (but for the
-    liquidation helper - BUG-65, the owner's - which sends nothing on either tree)."""
+    liquidation helper - BUG-65, the owner's - which places nothing on either tree)."""
     names = {name: [request[0] for request in requests] for name, requests in AS_OPERATOR.items()}
     assert all(names[name].count('place_order_simple') == 1 for name in OPERATOR_ONLY)
     assert names['a cancel'].count('cancel_order') == 1 and names['a cancel of everything'].count('cancel_all') == 1
@@ -258,6 +411,7 @@ def test_the_table_has_orders_cancels_a_stop_and_a_strategys_close_in_it():
     assert names['a strategy\'s holding closed'].count('close_strategy_holding') == 1
     assert 'place_order_simple' not in names['a strategy\'s holding closed']
     assert len(names['a stop put beside the position']) > 1
+    assert all(AS_OPERATOR[name] for name in EXITS)      # a refused command's empty list is never the operator's
     assert {name: AS_OPERATOR[name] for name in order_entry.EXITS} == order_entry.AT_THE_ORDER_ENTRY
 
 
