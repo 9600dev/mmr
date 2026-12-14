@@ -37,8 +37,9 @@ ticker keeps its meaning. ib_async's own default is ``None``.
 
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
+import contextlib
 import dataclasses
 import math
 import sys
@@ -264,6 +265,91 @@ def forget_unanswered(ib: Any, name: str) -> bool:
             'could not withdraw the abandoned %r request from ib_async (%s: %s); its late or '
             'missing answer may be attributed to the next request', name, type(ex).__name__, ex)
         return False
+
+
+# What ib_async's connect calls the start-up requests MMR asks again itself
+# (``IB._startupRequests`` names each by what it fetches, and
+# ``IB.requestTimeoutEvent`` reports one it gave up on under that name), and
+# the fixed key each is registered under: the names ``single_flight`` and the
+# execution replay withdraw their own requests by.
+STARTUP_REQUEST_KEYS = {'positions': 'positions', 'open orders': 'openOrders', 'completed orders': 'completedOrders'}
+
+
+def forget_unanswered_startup_request(ib: Any, name: Any) -> bool:
+    """Withdraw a start-up request ib_async's own connect gave up on.
+
+    ib_async's connect asks the gateway for the positions and the open and
+    completed orders, gives each its timeout, logs the one that got no answer
+    and connects anyway - and then goes on expecting that answer as it does
+    for any abandoned request (see ``forget_unanswered``). The next request of
+    that kind is the one ``setup_subscriptions`` makes straight after the
+    connect: answered by the gateway, discarded by ib_async, timed out after
+    MMR's own bound. MMR withdrew the requests IT gives up on and not these.
+
+    ``name`` is what ib_async reported as timed out. Anything that is not one
+    of the three start-up requests above is left alone (returns False), and so
+    is a request another caller is still waiting on: one that shared the
+    start-up request keeps it, with its own bound, and withdraws it itself if
+    it gives up (withdrawing it here would end that caller's wait with a
+    cancellation). A start-up request that WAS answered is never reported, so
+    it is never withdrawn. Never raises: it is called from inside ib_async's
+    connect.
+    """
+    try:
+        key = STARTUP_REQUEST_KEYS.get(name) if isinstance(name, str) else None
+        if key is None:
+            return False
+        from ib_async._requests import SingletonKey
+        if SingletonKey(key) in ib.wrapper.requests:
+            return False
+    except Exception as ex:
+        import logging
+        logging.getLogger('ib_compat').warning(
+            'could not tell whether the start-up %r request ib_async gave up on is still awaited (%s: %s); it is '
+            'not withdrawn, and its late or missing answer may be attributed to the next request',
+            name, type(ex).__name__, ex)
+        return False
+    return forget_unanswered(ib, key)
+
+
+@contextlib.contextmanager
+def withdrawing_unanswered_startup_requests(ib: Any) -> Iterator[None]:
+    """For the block that runs ib_async's connect on ``ib``: every start-up
+    request that connect gives up on is withdrawn at the moment ib_async says
+    so (``forget_unanswered_startup_request``).
+
+    That moment is inside the connect, before ``connectedEvent``: nothing of
+    MMR's set-up has asked yet, so the withdrawal cannot reach a request
+    set-up made. It is not left until the connect has returned because the
+    synchronous ``IB.connect`` runs the event loop: the first step of a
+    ``connectedEvent`` listener - set-up as far as the replay's
+    completed-orders request - runs before it returns, and a withdrawal made
+    then would take set-up's own request with it. The listener is removed
+    when the block ends, however it ends; a request that times out later is
+    its caller's to withdraw.
+
+    If the event cannot be listened to (an ib_async change), that is said
+    once and the connect goes ahead as it did before this existed.
+    """
+    def given_up_on(request: Any) -> None:
+        forget_unanswered_startup_request(ib, getattr(request, 'name', None))
+
+    try:
+        event = ib.requestTimeoutEvent
+        event.connect(given_up_on)
+    except Exception as ex:
+        import logging
+        logging.getLogger('ib_compat').warning(
+            'could not listen for the start-up requests ib_async gives up on (%s: %s); one that goes unanswered '
+            'is not withdrawn, and the answer to the next request of its kind may be discarded',
+            type(ex).__name__, ex)
+        event = None
+    try:
+        yield
+    finally:
+        if event is not None:
+            with contextlib.suppress(Exception):
+                event.disconnect(given_up_on)
 
 
 # ---------------------------------------------------------------------------

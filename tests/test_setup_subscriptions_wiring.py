@@ -1018,15 +1018,6 @@ def give_up_on_mmr_s_own_request_after(monkeypatch, own: str, seconds: float) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('startup_fetch', list(OWN_REQUEST_AFTER))
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'decision needed: with BUG-69 (owner decision 21, the reconnect contract) - WP-22\'s open question whether MMR '
-    'should withdraw the start-up request ib_async\'s own connect abandons, as it withdraws its own, so that '
-    'setup\'s request is heard. A REGISTERED defect, not a new one: nothing withdraws a startup fetch ib_async gave '
-    'up on, so ib_async takes the answer to MMR\'s own next request of that key for the abandoned fetch\'s and '
-    'discards it. Pinned by name for the positions key in tests/test_connect_async_replacement.py and '
-    'tests/test_reconnect_loop_retry.py. What this file adds (NEW-WP-07-2): the open-orders and the '
-    'completed-orders keys lose their answer the same way - the open orders the book is primed with wait out 30 s '
-    'and fail setup_subscriptions as the positions read does, the replay waits out 5 s and fails'))
 async def test_mmr_s_own_request_is_answered_although_the_startup_fetch_of_its_kind_never_was(
         tmp_path, monkeypatch, startup_fetch):
     """The gateway drops ONE request of ib_async's startup sync (it never
@@ -1038,20 +1029,20 @@ async def test_mmr_s_own_request_is_answered_although_the_startup_fetch_of_its_k
     ib_async keeps expecting the answer it gave up on for a minute, and takes
     the next answer of that key for it. MMR withdraws every request it
     abandons ITSELF for exactly this reason (ib_compat.forget_unanswered);
-    nobody withdraws the ones the startup sync abandoned. So the answer MMR
-    asked for is thrown away, and its request waits out its own bound.
+    until BUG-436 was repaired nobody withdrew the ones the startup sync
+    abandoned, so the answer MMR asked for was thrown away and its request
+    waited out its own bound. The connect now withdraws a startup fetch
+    ib_async gave up on (ib_compat.withdrawing_unanswered_startup_requests).
 
-    This is not a new defect. For the positions key it is registered, pinned
-    by name where the reconnect path is tested
-    (tests/test_connect_async_replacement.py::test_today_the_answer_to_the_
-    next_request_is_taken_for_the_abandoned_start_up_one,
-    tests/test_reconnect_loop_retry.py::test_today_a_start_up_request_the_
-    gateway_never_answers_costs_the_first_setup_as_well), and waits for the
-    owner: withdraw the abandoned request or not, to be decided with BUG-69.
-    What this file adds is the reach of it: the open orders and the completed
-    orders share a key with a startup fetch too, and lose their answer the
-    same way. The statement is the one the decision is about - the request
-    MMR makes is heard - for each of the three.
+    The positions key is also pinned where the reconnect path is tested
+    (tests/test_connect_async_replacement.py::test_the_answer_to_the_next_
+    request_is_kept_although_the_start_up_one_was_never_answered,
+    tests/test_reconnect_loop_retry.py::test_a_start_up_request_the_gateway_
+    never_answers_does_not_cost_the_first_setup_as_well). What this file adds
+    is the reach of it (NEW-WP-07-2): the open orders and the completed
+    orders share a key with a startup fetch too, and lost their answer the
+    same way. The statement - the request MMR makes is heard - is made for
+    each of the three.
 
     The test waits for the connect attempt to END, not for a number of turns
     of the event loop: once the replay's requests are answered it hands a

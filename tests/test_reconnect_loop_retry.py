@@ -35,7 +35,7 @@ import pytest
 from hypothesis import Phase, example, given, settings
 from hypothesis import strategies as st
 
-from reconnect_harness import CLIENT_ID, CLIENT_ID_IN_USE, LinkWorld, stock
+from reconnect_harness import CLIENT_ID, CLIENT_ID_IN_USE, LinkWorld, collector_off, stock
 
 AAPL = stock(265598, 'AAPL')
 BHP = stock(4036818, 'BHP', exchange='ASX', currency='AUD')
@@ -288,27 +288,60 @@ def test_a_setup_that_fails_four_times_running_is_tried_a_fifth_each_try_on_the_
     assert world.set_up()
 
 
-def test_today_a_start_up_request_the_gateway_never_answers_costs_the_first_setup_as_well(world):
-    """Pinned by name, not endorsed. ib_async's own connect asks for positions
-    and gives up after ten seconds; it then expects that answer for another
-    minute and takes the NEXT positions answer for it. Nothing withdraws the
-    request ib_async abandoned (MMR withdraws only its own), so the positions
-    request setup_subscriptions makes straight after the connect loses its
-    reply, times out after 30 s, and only the loop's retry gets through. On a
-    reconnect that is 40 s of delay; at the FIRST connect it is the same 40 s
-    and one forced reconnect, with every opening refused meanwhile (owner
-    decision 17a - until it was built a failed first setup was not retried,
-    BUG-69, and this cost the whole setup: tests/test_first_connect_setup.py)."""
+def test_a_start_up_request_the_gateway_never_answers_does_not_cost_the_first_setup_as_well(world):
+    """BUG-436. ib_async's own connect asks for positions and gives up after
+    ten seconds; it then expects that answer for another minute and takes the
+    NEXT positions answer for it. Nothing withdrew the request ib_async
+    abandoned (MMR withdrew only its own), so the positions request
+    setup_subscriptions makes straight after the connect lost its reply,
+    timed out after 30 s, and only the loop's retry got through: positions
+    asked at +2, +12 (answered and discarded) and +46 s. The connect now
+    withdraws the start-up request it got no answer to: setup's own request at
+    +12 is answered and KEPT, the first setup completes, and there is no third
+    request."""
     world.start()
     world.gateway.unanswered['positions'] = 1               # the reconnect's start-up request: never answered
     dropped = _drop(world)
     world.reconnected()
     session = world.gateway.session
     assert len(world.gateway.sessions) == 2 and world.set_up()
-    assert session.outcomes_of('positions') == ['silent', 'answered', 'answered']
-    # connect at +2 (10 s for the start-up request), setup's own request at +12 is
-    # answered and discarded (30 s), the backoff's next wait (4 s), then it works
-    assert [at - dropped for at in session.times('positions')] == [2, 12, 46]
+    assert session.outcomes_of('positions') == ['silent', 'answered']
+    # connect at +2 (10 s for the start-up request), setup's own request at +12 is answered and kept
+    assert [at - dropped for at in session.times('positions')] == [2, 12]
+    assert session.outcomes_of('allOpenOrders') == ['answered']             # one setup, not two
+    assert world.errors == []
+    world.advance(120)
+    assert len(session.asked('positions')) == 2 and len(world.gateway.sessions) == 2
+
+
+def test_the_first_connects_own_setup_keeps_its_replies_when_a_start_up_request_went_unanswered(world):
+    """The same at the FIRST connect, which is the synchronous
+    ``IBAIORx.connect()``: ib_async's ``connect`` drives the event loop
+    itself, and the first step of setup - as far as the replay's
+    completed-orders request - has run by the time it returns. So a start-up
+    request is withdrawn when ib_async says it gave up on it, before setup has
+    asked anything, and not after the connect has returned (where the
+    withdrawal would take setup's own request with it). With all three
+    start-up requests unanswered, the first setup completes on the first
+    connection, each of its own requests asked once and heard."""
+    for startup_request in ('completedOrders', 'openOrders', 'positions'):
+        world.gateway.unanswered[startup_request] = 1
+    with collector_off():
+        world.client.connect()                              # what start() begins with
+    session = world.gateway.session
+    assert session.outcomes_of('completedOrders') == ['silent', 'answered']     # setup has asked already
+    world.start()                                           # (connected: its connect() returns at once)
+    world.settle()
+    trader = world.trader
+    assert len(world.gateway.sessions) == 1 and world.set_up() and not world.reconnecting()
+    assert session.outcomes_of('completedOrders') == ['silent', 'answered']
+    assert trader._execution_history_ready is True and trader.order_tracker.health['replay_required'] is False
+    assert session.outcomes_of('openOrders') == ['silent'] and session.outcomes_of('allOpenOrders') == ['answered']
+    assert session.outcomes_of('positions') == ['silent', 'answered']
+    assert world.errors == []
+    world.advance(120)
+    assert len(world.gateway.sessions) == 1
+    assert [len(session.asked(name)) for name in ('completedOrders', 'allOpenOrders', 'positions')] == [2, 1, 2]
 
 
 def test_a_replay_that_times_out_during_setup_does_not_fail_it_and_is_retried_until_it_completes(world):

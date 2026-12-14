@@ -13,7 +13,9 @@ from reactivex.abc import DisposableBase, ObserverBase
 from reactivex.observable import Observable
 from reactivex.observer import AutoDetachObserver, Observer
 from reactivex.subject import Subject
-from trader.common.ib_compat import forget_unanswered, new_ib, num, place_order_checked
+from trader.common.ib_compat import (
+    forget_unanswered, new_ib, num, place_order_checked, withdrawing_unanswered_startup_requests,
+)
 from trader.common.listener_helpers import Helpers
 from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import EventSubject
@@ -673,14 +675,17 @@ class IBAIORx():
             self.ib_server_address, self.ib_server_port, self.ib_client_id, self.ib_account
         ))
 
-        self.ib.connect(
-            host=self.ib_server_address,
-            port=self.ib_server_port,
-            clientId=self.ib_client_id,
-            timeout=10,
-            readonly=self.read_only,
-            account=self.ib_account,
-        )
+        # A start-up request ib_async's connect gives up on is withdrawn, so
+        # that setup's own request of that kind keeps its reply (ib_compat).
+        with withdrawing_unanswered_startup_requests(self.ib):
+            self.ib.connect(
+                host=self.ib_server_address,
+                port=self.ib_server_port,
+                clientId=self.ib_client_id,
+                timeout=10,
+                readonly=self.read_only,
+                account=self.ib_account,
+            )
 
         net_client.conn.disconnected -= __handle_socket_closed
 
@@ -741,14 +746,17 @@ class IBAIORx():
             self.ib_client_id, self.ib_account,
         )
 
-        await self.ib.connectAsync(
-            host=self.ib_server_address,
-            port=self.ib_server_port,
-            clientId=self.ib_client_id,
-            timeout=10,
-            readonly=self.read_only,
-            account=self.ib_account,
-        )
+        # As in the sync connect(): a start-up request ib_async gives up on is
+        # withdrawn, so that setup's own request keeps its reply.
+        with withdrawing_unanswered_startup_requests(self.ib):
+            await self.ib.connectAsync(
+                host=self.ib_server_address,
+                port=self.ib_server_port,
+                clientId=self.ib_client_id,
+                timeout=10,
+                readonly=self.read_only,
+                account=self.ib_account,
+            )
 
         # See long note in sync connect() — do NOT add an explicit
         # reqAccountUpdates here. It's synchronous-blocking and deadlocks

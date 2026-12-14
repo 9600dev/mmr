@@ -18,9 +18,10 @@ from ib_async import IB, AccountValue, Contract, IBDefaults, Order, OrderStatus,
 from trader.common import ib_compat
 from trader.common.ib_compat import (
     DEFAULT_TIF, IB_DEFAULTS, UNSET_DOUBLE, OrderNotSent, account_money, ensure_tif, forget_unanswered,
-    is_inventory_listing_route, is_unset, new_ib,
+    forget_unanswered_startup_request, is_inventory_listing_route, is_unset, new_ib,
     new_limit_order, new_market_order, new_order, new_stop_limit_order, new_stop_order, new_ticker,
     num, num_or_none, place_order_checked, plain, reported, set_order_number,
+    withdrawing_unanswered_startup_requests,
 )
 from trader.trading.order_structure import rejection_for_order
 
@@ -884,6 +885,153 @@ class TestForgetUnanswered:
         caplog.set_level(logging.WARNING, logger='ib_compat')
         assert forget_unanswered(SimpleNamespace(wrapper=None), 'currentTime') is False
         assert 'could not withdraw' in caplog.text
+
+
+def _ib_that_sends_nothing():
+    ib = IB()
+    for request in ('reqPositions', 'reqOpenOrders', 'reqAllOpenOrders', 'reqCompletedOrders', 'reqCurrentTime'):
+        setattr(ib.client, request, lambda *args: None)
+    return ib
+
+
+# What ib_async's connect calls a start-up request, the request setup makes
+# under the same key, and the gateway's end-of-answer message for it.
+STARTUP_REQUESTS = {
+    'positions': (lambda ib: ib.reqPositionsAsync(), lambda ib: ib.wrapper.positionEnd()),
+    'open orders': (lambda ib: ib.reqAllOpenOrdersAsync(), lambda ib: ib.wrapper.openOrderEnd()),
+    'completed orders': (lambda ib: ib.reqCompletedOrdersAsync(False), lambda ib: ib.wrapper.completedOrdersEnd()),
+}
+STARTUP_REQUEST_OF_THE_CONNECT = {
+    'positions': lambda ib: ib.reqPositionsAsync(),
+    'open orders': lambda ib: ib.reqOpenOrdersAsync(),
+    'completed orders': lambda ib: ib.reqCompletedOrdersAsync(False),
+}
+
+
+class TestStartupRequestsIbAsyncGaveUpOn:
+    """BUG-436: the requests ib_async's own connect gives up on are withdrawn
+    as MMR's own are, so that the next request of the kind keeps its reply."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('name', list(STARTUP_REQUESTS))
+    async def test_one_ib_async_reports_as_timed_out_during_the_connect_is_withdrawn(self, name):
+        ask, answer = STARTUP_REQUESTS[name]
+        ib = _ib_that_sends_nothing()
+        with withdrawing_unanswered_startup_requests(ib):
+            assert len(ib.requestTimeoutEvent) == 1
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(STARTUP_REQUEST_OF_THE_CONNECT[name](ib), 0.05)
+            await asyncio.sleep(0)
+            ib._timedOut(name, 0.05)                    # what ib_async's connect does about it
+        assert len(ib.requestTimeoutEvent) == 0
+        assert ib.wrapper.tally.requestsWithdrawn == 0  # (nothing live was ended: only the owed answer was dropped)
+        again = ask(ib)
+        answer(ib)
+        assert await asyncio.wait_for(again, 0.5) == []
+
+    @pytest.mark.asyncio
+    async def test_without_it_the_next_answer_is_discarded(self):
+        # The control of the test above: the same sequence with nobody listening.
+        ib = _ib_that_sends_nothing()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(ib.reqOpenOrdersAsync(), 0.05)
+        await asyncio.sleep(0)
+        ib._timedOut('open orders', 0.05)
+        again = ib.reqAllOpenOrdersAsync()
+        ib.wrapper.openOrderEnd()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(again, 0.05)
+
+    @pytest.mark.asyncio
+    async def test_a_request_another_caller_is_still_waiting_on_is_left_to_that_caller(self):
+        # A caller that shared the start-up request (ib_async gives each
+        # caller of one fixed-key request its own future) keeps it when the
+        # connect gives up: its wait is not ended by a cancellation, and a
+        # late answer still reaches it.
+        ib = _ib_that_sends_nothing()
+        of_the_connect, of_another_caller = ib.reqPositionsAsync(), ib.reqPositionsAsync()
+        with withdrawing_unanswered_startup_requests(ib):
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(of_the_connect, 0.05)
+            await asyncio.sleep(0)
+            ib._timedOut('positions', 0.05)
+        await asyncio.sleep(0)
+        assert not of_another_caller.done() and ib.wrapper.tally.requestsWithdrawn == 0
+        assert forget_unanswered_startup_request(ib, 'positions') is False
+        ib.wrapper.positionEnd()
+        assert await asyncio.wait_for(of_another_caller, 0.5) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('name', ['currentTime', 'executions', 'account updates', 'reqHistoricalDataAsync',
+                                      'openOrders', 'Positions', '', None, 7])
+    async def test_anything_that_is_not_one_of_the_three_start_up_requests_is_left_alone(self, name):
+        # A request abandoned under another name stays owed: ib_async discards
+        # the next answer for it, exactly as it did (pinned above).
+        ib, sent = _ib_with_recorded_clock()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(ib.reqCurrentTimeAsync(), 0.05)
+        await asyncio.sleep(0)
+        with withdrawing_unanswered_startup_requests(ib):
+            ib._timedOut(name, 0.05)
+        assert forget_unanswered_startup_request(ib, name) is False
+        second = ib.reqCurrentTimeAsync()
+        ib.wrapper.currentTime(1_800_000_002)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(second, 0.05)
+
+    @pytest.mark.asyncio
+    async def test_the_listener_is_gone_when_the_connect_ends_however_it_ends(self):
+        ib = _ib_that_sends_nothing()
+        with pytest.raises(ConnectionRefusedError):
+            with withdrawing_unanswered_startup_requests(ib):
+                raise ConnectionRefusedError('the gateway is down')
+        assert len(ib.requestTimeoutEvent) == 0
+        # ... so a request that times out later is its caller's to withdraw
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(ib.reqPositionsAsync(), 0.05)
+        await asyncio.sleep(0)
+        ib._timedOut('positions', 0.05)
+        again = ib.reqPositionsAsync()
+        ib.wrapper.positionEnd()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(again, 0.05)
+
+    def test_a_registry_or_an_event_that_cannot_be_reached_is_reported_and_never_raised(self, caplog):
+        import logging
+        from types import SimpleNamespace
+        caplog.set_level(logging.WARNING, logger='ib_compat')
+        assert forget_unanswered_startup_request(SimpleNamespace(wrapper=None), 'positions') is False
+        assert 'could not tell whether the start-up' in caplog.text
+        caplog.clear()
+        ran = []
+        with withdrawing_unanswered_startup_requests(SimpleNamespace()):
+            ran.append('the connect')
+        assert ran == ['the connect'] and 'could not listen for the start-up requests' in caplog.text
+
+    def test_the_names_are_the_ones_ib_asyncs_connect_uses_and_the_keys_the_ones_its_requests_use(self):
+        # ib_async names its start-up requests in IB._startupRequests and
+        # registers each under a fixed key; both are read off the library here.
+        from ib_async._requests import SingletonKey
+        from ib_async.ib import StartupFetchALL
+        from trader.common.ib_compat import STARTUP_REQUEST_KEYS
+        async def keys_of_the_three():
+            ib = _ib_that_sends_nothing()
+            ib.reqConfigAsync = lambda: asyncio.sleep(0)        # TWS's config: none, so this client's open orders
+            named = ib._startupRequests(StartupFetchALL, False, 'DU_FAKE', ['DU_FAKE'])
+            assert set(named) - set(STARTUP_REQUEST_KEYS) == {'account updates', 'account updates for DU_FAKE'}
+            found = {}
+            for name in STARTUP_REQUEST_KEYS:
+                request = asyncio.ensure_future(named[name]())
+                for _ in range(3):
+                    await asyncio.sleep(0)
+                found[name] = [key for key in ('positions', 'openOrders', 'completedOrders', 'currentTime')
+                               if SingletonKey(key) in ib.wrapper.requests]
+                request.cancel()
+                for _ in range(3):
+                    await asyncio.sleep(0)
+            return found
+
+        assert asyncio.run(keys_of_the_three()) == {name: [key] for name, key in STARTUP_REQUEST_KEYS.items()}
 
 
 def test_the_module_is_the_only_place_that_needs_ib_asyncs_private_registry():
