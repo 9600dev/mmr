@@ -7,11 +7,15 @@ two ways that inventory goes wrong (gap register G67):
 
   P12  plan and propose create nothing unless every execution of the sleeve is in the journal. For ALL
        histories of EXECUTED proposals, broker fills and journaled subsets: the journal check refuses
-       when some NAME's executions exceed its journal sum - name by name, by any amount, however much
-       surplus another name carries - and when the broker's evidence cannot settle what filled; and
-       then no proposal and no journal row is created. A sell-funds-buy batch that was never
-       journaled is short in one name and long in another: "short in total" lets it through and the
-       buy side is proposed again.
+       when some EXECUTION of the sleeve is not a row of its journal - a purchase or a sale, whatever
+       the per-name sums say and however much surplus another name carries - and when the broker's
+       evidence cannot settle what filled; and then no proposal and no journal row is created. A
+       sell-funds-buy batch that was never journaled is short in one name and long in another:
+       "short in total" lets it through and the buy side is proposed again. (Restated 2026-12-14,
+       decision 70 / BUG-124: until then the check was "some NAME's executions exceed its journal
+       sum". A sale that is missing never exceeds anything, and a purchase and a sale of one name
+       that are both missing cancel: the sleeve then sold shares it had already sold, out of the
+       account's other holding of the name.)
   P13  reconcile writes every execution of the sleeve's orders exactly once, in whatever order the
        evidence arrives, or - when any one order cannot be resolved - writes nothing for ANY order.
        Journaling the orders that resolve and skipping the one that does not leaves a filled order
@@ -177,8 +181,10 @@ class History:
         return {name: quantity for name, quantity in short.items() if quantity > 1e-9}
 
     def exact(self) -> bool:
-        """The journal holds every execution of every name: nothing is missing and nothing is extra."""
-        return all(abs(self.executed(name) - self.journal(name)) <= 1e-9 for name in NAMES)
+        """Every execution of the sleeve is a row of its journal: `reconcile` would add nothing. By
+        execution id, not by sum - two missing executions of one name can cancel in a sum."""
+        in_the_journal = {fill.exec_id for fill in self.gateway.recorded if fill.sleeve == 's2p'}
+        return all(row.exec_id in in_the_journal for row in self.rows)
 
     def settled(self) -> bool:
         """Every order is finished at the broker: nothing more can execute."""
@@ -249,6 +255,10 @@ SOLD_IN_TWO = [('AAA', 'BUY', 40.0, 'filled'), ('AAA', 'SELL', 40.0, 'filled', (
 @example(orders=[('CCC', 'BUY', 25.0, 'filled in two')], journaled=ONLY_THE_FIRST)        # one of two receipts
 @example(orders=[('AAA', 'BUY', 7.0, 'filled'), ('BBB', 'BUY', 7.0, 'filled'), ('CCC', 'BUY', 7.0, 'filled')],
          journaled=[True, True, False] + [False] * 7)                                     # the LAST name is short
+# no name is short and two executions are missing: a purchase and a sale of one name that cancel
+@example(orders=[('AAA', 'BUY', 7.0, 'filled'), ('AAA', 'SELL', 7.0, 'filled')], journaled=[False] * 10)
+# ... and one: last month's purchase is journaled, the sale is not (BUG-124)
+@example(orders=[('AAA', 'BUY', 40.0, 'filled'), ('AAA', 'SELL', 25.0, 'filled')], journaled=ONLY_THE_FIRST)
 @given(orders=histories, journaled=flags)
 def test_p12_a_journal_that_is_behind_in_any_name_refuses_and_nothing_is_created(orders, journaled, targets_file):
     history = History(orders, journaled)
@@ -268,12 +278,19 @@ def test_p12_a_journal_that_is_behind_in_any_name_refuses_and_nothing_is_created
         code, created = _propose_as_of(_priced_elsewhere(gateway), _a_decision_in_none_of(behind), '2026-09-29')
         assert code == 1 and created == [], f'proposed {created} in other names on a journal behind by {behind}'
         assert _snapshot(gateway) == before
-    elif history.exact() and history.settled():
-        # Every order is finished and the journal holds exactly what executed: nothing to refuse for.
+    elif not history.exact():
+        # No name is short and an execution is missing all the same: a sale (the journal is AHEAD of the
+        # broker in that name), or a purchase and a sale that cancel. `reconcile` would add a row, so
+        # nothing is planned (decision 70; BUG-124 is what the sum rule let through).
+        event('an execution is missing and no name is short')
+        assert refused, 'an execution of the sleeve is not in its journal'
+        code, created = _propose(gateway, targets_file)
+        assert code != 0 and created == [], f'proposed {created} on a journal that lacks an execution'
+        assert _snapshot(gateway) == before
+    elif history.settled():
+        # Every order is finished and every execution is a journal row: nothing to refuse for.
         # Deliberately not answered here: what a sleeve may do while orders are still WORKING (BUG-09,
-        # pinned in tests/test_rebalance_machine.py), and whether a journal that is AHEAD of the broker -
-        # an unjournaled sale - should refuse too (today it does not; WP16-F3 in the same file shows
-        # that is not always harmless).
+        # pinned in tests/test_rebalance_machine.py).
         event('current')
         assert not refused
 
@@ -1017,7 +1034,13 @@ def _nothing_is_planned_while_any_batch_is_behind(history: History, targets_file
         code, created = _propose_sells_only_as_of(gateway, _a_decision_in_none_of(behind), '2026-09-29')
         assert code == 1 and created == [], f'proposed the sales {created} on a journal behind by {behind}'
         assert _snapshot(gateway) == before
-    elif history.exact() and history.settled():
+    elif not history.exact():
+        assert refused, 'an execution of the sleeve is not in its journal'       # a missing sale, or a pair that cancels
+        for path, today in ((targets_file, '2026-09-29'), (next_decision_file, '2026-09-29')):
+            code, created = _propose_as_of(gateway, path, today)
+            assert code != 0 and created == [], f'proposed {created} on a journal that lacks an execution'
+            assert _snapshot(gateway) == before
+    elif history.settled():
         assert not refused
 
 
