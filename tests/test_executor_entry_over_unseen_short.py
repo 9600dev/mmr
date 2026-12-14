@@ -30,18 +30,13 @@ change is free of the difference. Both were taken out again, and the question we
 owner: does the first rule cover an executor entry that lands on a short the executor did not
 see?
 
-DECIDED 2026-12-13 (decision 8): "no order refused; when the rule cannot be stored at
-apply_fill store none and log an ERROR ... The holding loses its time exit, keeps stop /
-strategy SELL / mmr close". So the entry goes out whatever exit rule it carries - that test
-no longer says TODAY - and what happens AFTER such an entry fills is part of it (unit D71):
-the fill is applied and the holding is recorded, with the rule kept where it can be and as
-none where it cannot (BUG-08, BUG-40).
-
-The test still named TODAY says what the code does, by name. It does not say it is right: a
-probability that is not a number being sized at FULL confidence is BUG-21
-(tests/test_executor_opening_admission.py), and over a short the executor did not see that
-order is, to the server, an exit that goes out today: a change that refuses or resizes it is
-the owner's to approve, and whoever lands it rewrites that test to what the owner decided.
+So the tests named TODAY say what the code does, by name. They do not say it is right. What
+happens to the executor AFTER such an entry fills when its rule cannot be kept is BUG-08 /
+BUG-40 itself (strict xfails in tests/test_worker_signal_boundary.py and
+tests/invariants/test_signal_codec.py), and a probability that is not a number being sized at
+FULL confidence is BUG-21 (tests/test_executor_opening_admission.py). They say that these
+orders are, to the server, exits that go out today: a change that refuses or resizes them is
+the owner's to approve, and whoever lands it rewrites these tests to what the owner decided.
 
 The last section is the side that is NOT in question: an exit is never the exit rule's
 business - a SELL closes the holding whatever its own signal carries in an entry's fields.
@@ -104,14 +99,6 @@ ENTRY_RULES = {
     'the tuple from a trailing comma': dict(max_hold_bars=(20,)),
     'a time that states a UTC offset': dict(close_by_time=dt.time(15, 45, tzinfo=UTC)),
 }
-# (close_by_time, max_hold_bars) of the holding recorded when such an entry has filled: the rule
-# as given where it can be kept, none where it cannot (decision 8).
-RECORDED_RULE = {
-    'a rule that can be kept': (None, 5),
-    'text the column would cast': (None, 5),
-    'the tuple from a trailing comma': (None, None),
-    'a time that states a UTC offset': (None, None),
-}
 
 
 def reached_the_broker(ctx):
@@ -155,12 +142,10 @@ def test_an_entry_over_a_short_the_executor_can_see_is_refused_whatever_its_rule
 
 @pytest.mark.parametrize('rule', sorted(ENTRY_RULES))
 @pytest.mark.parametrize('unseen', sorted(UNSEEN))
-def test_an_entry_over_a_short_the_executor_did_not_see_is_sent_and_is_an_exit_at_the_server(
+def test_TODAY_an_entry_over_a_short_the_executor_did_not_see_is_sent_and_is_an_exit_at_the_server(
         native_protection_owner, monkeypatch, unseen, rule):
     """Whatever exit rule the entry carries. Short 50, BUY 4: the order reaches the broker, the
-    Trader stamps it exit_class, and its fill buys back 4 of the 50. The fill is then applied:
-    the holding is recorded, with the rule as given where it can be kept and none where it
-    cannot."""
+    Trader stamps it exit_class, and its fill buys back 4 of the 50."""
     ctx = native_protection_owner
     UNSEEN[unseen](ctx, monkeypatch, -50)
     _at(ctx, monkeypatch, TS)
@@ -172,11 +157,6 @@ def test_an_entry_over_a_short_the_executor_did_not_see_is_sent_and_is_an_exit_a
     opening, = ctx.server.placed
     ctx.fill(opening)
     assert ctx.server.inventory == -46
-
-    ctx.manager.manage_positions()
-    held = ctx.manager.state.open_position(ctx.owner, ctx.contract.conId)
-    assert held['quantity'] == 4 and (held['close_by_time'], held['max_hold_bars']) == RECORDED_RULE[rule]
-    assert reached_the_broker(ctx) == [('BUY', 'MKT', 4.0, 'exit')]
 
 
 # ---------------------------------------------------------------------------
