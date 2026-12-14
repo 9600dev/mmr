@@ -17,7 +17,7 @@ from trader.listeners.twelvedata_history import TwelveDataHistoryWorker
 from trader.messaging.clientserver import RPCServer
 from trader.messaging.data_service_api import DataServiceApi
 from trader.objects import BarSize, WhatToShow
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import argparse
 import asyncio
@@ -84,33 +84,64 @@ class DataService:
         symbols: Optional[list[str]],
         universe: Optional[str],
     ) -> List[SecurityDefinition]:
+        """Every catalogue row the request names, in stored order.
+
+        A whole universe: its members. Names: EVERY stored row of each name
+        (inside ``universe`` when one is given), not the first. Which of a
+        name's listings is downloaded is ``_resolve_request``'s to say - it
+        knows the source - and is never "the first one stored".
+        """
         accessor = UniverseAccessor(self.duckdb_path, self.universe_library)
 
         if symbols and universe:
             u = accessor.get(universe)
-            defs = []
-            for sym in symbols:
-                sec_def = u.find_symbol(sym)
-                if sec_def:
-                    defs.append(sec_def)
-                else:
-                    logging.warning('symbol {} not found in universe {}'.format(sym, universe))
-            return defs
+            # A str is a ticker and is matched exactly, as Universe.find_symbol
+            # matches it.
+            return [definition for sym in symbols
+                    for definition in u.security_definitions if definition.symbol == sym]
         elif universe:
             u = accessor.get(universe)
             return u.security_definitions
         elif symbols:
-            # Try to find symbols across all universes
-            defs = []
+            # Every listing of each name across all universes
+            # (`X.EXCHANGE` names the listing on that exchange).
+            defs: List[SecurityDefinition] = []
             for sym in symbols:
-                results = accessor.resolve_symbol(sym)
-                if results:
-                    defs.append(results[0])
-                else:
-                    logging.warning('symbol {} not found in any universe'.format(sym))
+                defs.extend(accessor.resolve_symbol(sym))
             return defs
         else:
             return []
+
+    def _resolve_request(
+        self,
+        source: str,
+        symbols: Optional[list[str]],
+        universe: Optional[str],
+    ) -> Tuple[List[SecurityDefinition], List[str]]:
+        """``(securities, errors)``: what a pull from ``source`` downloads.
+
+        A whole-universe pull downloads its members. A NAME must come down to
+        exactly one listing in the market the source serves - the rule
+        `mmr data download` has (``listing_guard.source_listings``): with IB
+        every stored listing of the ticker is a candidate, with a US vendor
+        only the stored US listings. A name with several candidates, or with
+        none, is an error entry of the result naming it; the other names of
+        the request are still downloaded.
+        """
+        if not symbols:
+            return self._resolve_symbols(symbols, universe), []
+        from trader.data.listing_guard import stored_listing_for
+        securities: List[SecurityDefinition] = []
+        errors: List[str] = []
+        for sym in symbols:
+            chosen, why = stored_listing_for(
+                sym, source, self._resolve_symbols([sym], universe), universe or '')
+            if chosen is not None:
+                securities.append(chosen)
+            else:
+                logging.warning('{} history: {}'.format(source, why))
+                errors.append(why)
+        return securities, errors
 
     @staticmethod
     def _fetch_checked(source: str, security: SecurityDefinition, date_range: DateRange,
@@ -374,23 +405,27 @@ class DataService:
 
     async def _pull(self, source: str, symbols, universe, bar_size: str, prev_days: int,
                     max_concurrent: int, make_task, force: bool = False) -> dict:
-        securities = self._resolve_symbols(symbols, universe)
+        # A name that did not come down to one listing is an error entry of the
+        # result (it was a line in this service's log, and the request said
+        # success); the names that did are downloaded.
+        securities, unresolved = self._resolve_request(source, symbols, universe)
         if not securities:
             return {'enqueued': 0, 'completed': 0, 'failed': 0,
-                    'errors': ['no securities resolved'], 'symbols': [], 'tasks': []}
+                    'errors': unresolved or ['no securities resolved'], 'symbols': [], 'tasks': []}
 
         bs = BarSize.parse_str(bar_size)
         tick_data = TickStorage(self.history_duckdb_path).get_tickdata(bar_size=bs)
         plan = self._plan_downloads(securities, tick_data, prev_days, force=force)
-        if not plan:
-            return self._summarize(securities, [])
-
-        sem = asyncio.Semaphore(max_concurrent)
-        tasks = [make_task(i, sem, security, dr, bs, tick_data)
-                 for i, (security, dr) in enumerate(plan)]
-        logging.info('enqueued {} {} download tasks'.format(len(tasks), source))
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        return self._summarize(securities, list(results))
+        results: list = []
+        if plan:
+            sem = asyncio.Semaphore(max_concurrent)
+            tasks = [make_task(i, sem, security, dr, bs, tick_data)
+                     for i, (security, dr) in enumerate(plan)]
+            logging.info('enqueued {} {} download tasks'.format(len(tasks), source))
+            results = list(await asyncio.gather(*tasks, return_exceptions=True))
+        summary = self._summarize(securities, results)
+        summary['errors'] = unresolved + summary['errors']
+        return summary
 
     async def pull_massive(
         self,

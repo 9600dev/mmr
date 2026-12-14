@@ -89,3 +89,97 @@ def listing_source_mismatch(security, source: str) -> str:
             f'{getattr(security, "currency", "?")} listing. Storing US bars under that conId '
             f'would mislabel them. Fix the universe entry (re-add the US listing), or fetch '
             f'this listing with --source ib.')
+
+
+def source_listings(definitions, source: str, exchange: str = '', currency: str = '') -> list:
+    """The listings among ``definitions`` that ``source`` can be asked for
+    under one name: one per conId, first kept, order preserved.
+
+    This is the candidate set of the one-listing rule that every ad-hoc
+    download applies (`mmr data download`, and `mmr history --symbol` in the
+    data service): exactly one candidate is downloaded; several are an
+    ambiguity the operator resolves, never a pick.
+
+    * ``exchange`` / ``currency``, when given, must match the listing;
+    * a US-ticker vendor asked for a bare name (neither given) serves the US
+      listing, so only the US listings are candidates;
+    * a row without a positive conId is no listing: there is nothing to
+      store its bars under;
+    * records of ONE conId (the same instrument in several universes,
+      differing at most in routing) are one listing.
+    """
+    def wanted(definition) -> bool:
+        if exchange and exchange.upper() not in {
+                str(getattr(definition, name, '') or '').upper()
+                for name in ('primaryExchange', 'exchange')}:
+            return False
+        if currency and str(getattr(definition, 'currency', '') or '').upper() != currency.upper():
+            return False
+        if source in US_TICKER_SOURCES and not (exchange or currency):
+            return is_us_listing(definition)
+        return True
+
+    by_conid: dict = {}
+    for definition in definitions or []:
+        if wanted(definition) and int(getattr(definition, 'conId', 0) or 0) > 0:
+            by_conid.setdefault(int(definition.conId), definition)
+    return list(by_conid.values())
+
+
+def describe_listings(definitions) -> str:
+    """``conId (venue/currency), ...`` - how a refusal names the listings."""
+    return ', '.join(
+        f'{d.conId} ({getattr(d, "primaryExchange", "") or getattr(d, "exchange", "")}/'
+        f'{getattr(d, "currency", "")})' for d in definitions)
+
+
+def _exchange_spellings(definitions) -> str:
+    """``--symbol X.VENUE or --symbol X.VENUE``: the spelling that selects each."""
+    return ' or '.join(
+        f'--symbol {getattr(d, "symbol", "?")}.'
+        f'{getattr(d, "primaryExchange", "") or getattr(d, "exchange", "")}' for d in definitions)
+
+
+def stored_listing_for(symbol: str, source: str, stored, universe: str = '') -> tuple:
+    """``(definition | None, why)``: the ONE stored listing that
+    `mmr history <source> --symbol <symbol>` downloads, or why it downloads none.
+
+    ``stored`` is every catalogue row the name answers to (inside ``universe``
+    when one was named), in stored order. The data service used to take the
+    first of them: with BHP stored as the Sydney listing and as the New York
+    ADR, the documented repair command rewrote one of the two series without
+    saying which.
+
+    * no stored listing: an error that names the symbol (it used to be a line
+      in the service's log, and the request reported success without it);
+    * a US-ticker vendor and a foreign listing stored FIRST: not downloaded,
+      exactly as the listing guard answers that request today - the US
+      listing stored beside it is named with the spelling that selects it,
+      and is not downloaded in its place;
+    * exactly one candidate (``source_listings``): that one;
+    * several: named, with how to choose. Never a pick.
+    """
+    listings = source_listings(stored, '')
+    if not listings:
+        if universe:
+            return None, (f'{symbol!r} is not in universe {universe!r}: nothing was downloaded '
+                          f'for it.')
+        return None, (f'{symbol!r} is in no universe, so there is no conId to store its bars '
+                      f'under: nothing was downloaded for it. Add it first: '
+                      f'`mmr universe add NAME {symbol}`.')
+    candidates = source_listings(stored, source)
+    if source in US_TICKER_SOURCES and not is_us_listing(listings[0]):
+        why = listing_source_mismatch(listings[0], source)
+        if candidates:
+            why += (f' A US listing of the name is stored beside it: '
+                    f'{describe_listings(candidates)}. To download that one, name it: '
+                    f'{_exchange_spellings(candidates)}.')
+        return None, why
+    if len(candidates) == 1:
+        return candidates[0], ''
+    where = f' in universe {universe!r}' if universe else ''
+    how = (' (without --universe).' if universe
+           else ', or give --universe NAME for a universe that holds only one of them.')
+    return None, (f'{symbol!r} is stored for {len(candidates)} instruments{where}: '
+                  f'{describe_listings(candidates)}. Nothing was downloaded. Name one: '
+                  f'{_exchange_spellings(candidates)}{how}')

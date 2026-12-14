@@ -11938,29 +11938,17 @@ def _resolve_download_listing(symbol: str, source: str, accessor, rpc_mmr,
     failing that, the first row IB returned — which is how a US ticker became
     a Mexican or Australian conId (see ``_listing_source_mismatch``). Several
     candidates is an ambiguity the operator resolves; it is never a pick.
+
+    Which listings are candidates is ``listing_guard.source_listings`` - the
+    one function the data service asks too (`mmr history --symbol`), so the
+    two download commands cannot count differently.
     """
-    def wanted(definition) -> bool:
-        if exchange and exchange.upper() not in {
-                str(getattr(definition, name, '') or '').upper()
-                for name in ('primaryExchange', 'exchange')}:
-            return False
-        if currency and str(getattr(definition, 'currency', '') or '').upper() != currency.upper():
-            return False
-        if source in _US_TICKER_SOURCES and not (exchange or currency):
-            return _is_us_listing(definition)
-        return True
+    from trader.data import listing_guard
 
     def unique(definitions) -> list:
-        by_conid = {}
-        for definition in definitions or []:
-            if wanted(definition) and int(getattr(definition, 'conId', 0) or 0) > 0:
-                by_conid.setdefault(int(definition.conId), definition)
-        return list(by_conid.values())
+        return listing_guard.source_listings(definitions, source, exchange, currency)
 
-    def describe(definitions) -> str:
-        return ', '.join(
-            f'{d.conId} ({getattr(d, "primaryExchange", "") or getattr(d, "exchange", "")}/'
-            f'{getattr(d, "currency", "")})' for d in definitions)
+    describe = listing_guard.describe_listings
 
     local = unique(accessor.resolve_symbol(symbol))
     if len(local) == 1:
