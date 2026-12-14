@@ -55,6 +55,15 @@ holding; the liquidation over a book with such a row - is the same on both
 trees. No scenario cancels an order on one tree that stays working on the
 other.
 
+That includes who is ASKED. A full close of a size that can be read asks the
+strategy service who holds the instrument and hands each holding to its
+executor (which cancels its protective stop first). A close whose size came
+from the positions read never did - against NaN no quantity is "all of it" -
+and still does not: the cover of a reported short goes out whole and no
+executor is handed anything, whatever the strategy service would have
+answered (``unreadable: a short a strategy is said to hold ...``; the first
+cut of the repair sent BUY 30 there and handed the holding over).
+
 ``liquidation:`` scenarios are BUG-76's: a close of `close-all-positions`
 that is not answered. ``before`` there is what the old tree sent - the first
 closes of the same list, and never an order the new tree does not send: the
@@ -189,6 +198,13 @@ class Floor:
         except Exception as error:
             self.raised.append(error)
 
+    def tell(self, call):
+        """A call made of the SDK itself, as a program makes it."""
+        try:
+            call()
+        except Exception as error:
+            self.raised.append(error)
+
     def stop(self, contract, action, quantity, price, **kwargs):
         reply = asyncio.run(self.api.place_standalone_order(contract, action, quantity, 'STP', aux_price=price,
                                                             **kwargs))
@@ -280,6 +296,13 @@ def _(floor):
     floor.type('close', 'AUDIT', '--yes')
 
 
+@scenario('readable: a short a strategy is said to hold, covered whole - handed over, the rest directly',
+          other_held=-40, handed=[('orb_other', 200)], sent=[MKT('OTHER', 'BUY', 30)])
+def _(floor):
+    floor.service.holders = [{'strategy': 'orb_other', 'conid': 200, 'quantity': 10.0}]
+    floor.type('close', 'OTHER', '--quantity', '40', '--yes')
+
+
 @scenario('readable: the liquidation - the stop cancelled, the long sold, the short covered', held=100,
           other_held=-40, cancels=[1],
           sent=[STP('AUDIT', 'SELL', 100, 8.25), MKT('AUDIT', 'SELL', 100), MKT('OTHER', 'BUY', 40)])
@@ -356,6 +379,22 @@ def _(floor):
     floor.service.holders = [{'strategy': 'orb_audit', 'conid': 100, 'quantity': 100.0}]
     floor.service.cache_says[100] = NAN
     floor.type('close', 'AUDIT', '--yes')
+
+
+@scenario('unreadable: a short a strategy is said to hold, all of it asked by number - '
+          'the cover whole, nothing handed over, as before', other_held=-40, sent=[MKT('OTHER', 'BUY', 40)])
+def _(floor):
+    floor.service.holders = [{'strategy': 'orb_other', 'conid': 200, 'quantity': 10.0}]
+    floor.service.cache_says[200] = NAN
+    floor.type('close', 'OTHER', '--quantity', '40', '--yes')
+
+
+@scenario('unreadable: a short a strategy is said to hold, all of it asked of the SDK - '
+          'the cover whole, nothing handed over, as before', other_held=-40, sent=[MKT('OTHER', 'BUY', 40)])
+def _(floor):
+    floor.service.holders = [{'strategy': 'orb_other', 'conid': 200, 'quantity': 10.0}]
+    floor.service.cache_says[200] = NAN
+    floor.tell(lambda: floor.mmr.close_position('OTHER', quantity=40))      # no size handed over: the SDK reads
 
 
 @scenario('unreadable: a position-crossing sell does not read the row - both halves, as before', held=100,
@@ -488,5 +527,5 @@ def test_where_the_old_tree_differed_is_stated_and_is_never_a_cancel():
 
 def test_every_readable_scenario_is_the_same_on_both_trees():
     assert not [name for name, row in SCENARIOS.items() if name.startswith('readable: ') and row.before]
-    assert sum(1 for name in SCENARIOS if name.startswith('readable: ')) == 9
-    assert len(SCENARIOS) == 26
+    assert sum(1 for name in SCENARIOS if name.startswith('readable: ')) == 10
+    assert len(SCENARIOS) == 29

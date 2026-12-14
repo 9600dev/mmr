@@ -21,6 +21,13 @@ What holds now, for ``MMR.close_position`` and for the command line alike:
    states no number either, a read that failed.
 4. The command line and the SDK send the same order for the same two reads.
 5. A positions read that raises does not end the command in a traceback.
+6. That one BUY goes out WHOLE, and no strategy's executor is asked or handed
+   anything, by every route - as before the repair, when no quantity was "all
+   of" a NaN. (A full close of a size that CAN be read still asks, and hands
+   over what a strategy holds.) The first cut of the repair put the reported
+   short where the NaN stood, so `close --quantity 40` on a short of 40 was
+   cut to BUY 30 by a strategy said to hold 10, and that holding handed to
+   its executor - which cancels its protective stop first.
 
 Why a reported LONG is not closed with a SELL, and a reported short not closed
 whole, from the positions read: either would be an order MMR does not send
@@ -134,6 +141,66 @@ def test_a_size_that_can_be_read_decides_alone_and_the_positions_read_is_not_ask
 
         assert _sent(rpc) == [(AMD.con_id, expected[0], expected[1], True, None, None)]
         assert rpc.sent('get_positions') == []
+
+
+def _held_by_a_strategy(desk, quantity=10.0):
+    desk.strategy_holdings = [{'strategy': 'orb_amd', 'conid': AMD.con_id, 'quantity': quantity}]
+    return desk
+
+
+@pytest.mark.parametrize('route', ROUTES)
+@pytest.mark.parametrize('requested', [40.0, 250.0, -40.0, math.inf])
+def test_the_cover_planned_from_the_positions_read_is_sent_whole_and_no_strategy_is_asked(route, requested):
+    """Rule 6. All of the reported short is asked for (or more), and the strategy
+    service would say a strategy holds 10 of the instrument."""
+    mmr, rpc = sdk_over(_held_by_a_strategy(_desk(NAN, -40.0)))
+
+    ROUTES[route](mmr, NAN, requested)
+
+    assert _sent(rpc) == [(AMD.con_id, 'BUY', 40.0, True, None, None)]     # not BUY 30, and nothing handed over
+    assert rpc.sent('list_strategy_holdings', 'close_strategy_holding') == []
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_a_full_close_of_a_size_that_can_be_read_still_hands_a_strategys_holding_to_its_executor(route):
+    """The control for rule 6, and what must not have moved: the same book with a
+    portfolio row that states its size."""
+    mmr, rpc = sdk_over(_held_by_a_strategy(_desk(-40.0, -40.0)))
+
+    ROUTES[route](mmr, -40.0, 40.0)
+
+    assert [call.method for call in rpc.changes()] == ['close_strategy_holding', 'place_order_simple']
+    handed = rpc.only('close_strategy_holding')
+    assert (handed['strategy'], handed['conid']) == ('orb_amd', AMD.con_id)
+    order = rpc.only('place_order_simple')
+    assert (order['action'], order['quantity']) == ('BUY', 30.0)
+
+
+def test_a_size_the_caller_says_it_took_from_the_positions_read_is_sent_whole_and_no_strategy_is_asked():
+    """What `mmr close` hands over when the portfolio row stated no size: the
+    reported short, and that it is one."""
+    mmr, rpc = sdk_over(_held_by_a_strategy(_desk(NAN, -40.0)))
+
+    result = mmr.close_position('AMD', quantity=40.0, con_id=AMD.con_id, _pos_size=-40.0,
+                                _from_positions_report=True)
+
+    assert result.is_success()
+    assert _sent(rpc) == [(AMD.con_id, 'BUY', 40.0, True, None, None)]
+    assert rpc.sent('list_strategy_holdings', 'close_strategy_holding', 'get_positions') == []
+
+
+@pytest.mark.parametrize(('size', 'requested'), [(11.0, 5.0), (11.0, None), (-40.0, None), (0.0, 5.0)])
+def test_a_size_said_to_be_from_the_positions_read_is_held_to_the_rule_of_that_read(size, requested):
+    """The marker cannot be used to sell a long, or to close a short whole, past
+    the strategy that holds it: a reported size plans that one BUY or nothing."""
+    mmr, rpc = sdk_over(_held_by_a_strategy(_desk(NAN, size), quantity=abs(size)))
+
+    result = mmr.close_position('AMD', quantity=requested, con_id=AMD.con_id, _pos_size=size,
+                                _from_positions_report=True)
+
+    assert not result.is_success()
+    assert size == 0.0 or (result.not_submitted is True and 'Nothing was sent' in result.error)
+    assert rpc.changes() == [] and rpc.sent('list_strategy_holdings') == []
 
 
 def test_a_reported_long_is_not_sold_from_the_report_and_the_reply_names_the_command_that_sells():

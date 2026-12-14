@@ -4314,7 +4314,12 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
         console.print('[dim]Cancelled[/dim]')
         return
 
-    result = mmr.close_position(symbol, quantity=close_qty, con_id=con_id, _pos_size=pos_size)
+    # A size the positions read supplied because the portfolio row stated none
+    # is handed over AS one: the SDK then sends the cover whole and asks no
+    # strategy's executor, as it does when it makes the two reads itself (and
+    # as this command did while the NaN was what it handed over).
+    from_report = {'_from_positions_report': True} if unreadable is not None else {}
+    result = mmr.close_position(symbol, quantity=close_qty, con_id=con_id, _pos_size=pos_size, **from_report)
     info = _trade_summary(result)
     # Holdings a strategy's executor owns are closed BY that executor (its
     # stop cancelled first, the order attributed to it): one report each.

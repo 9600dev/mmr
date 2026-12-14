@@ -24,7 +24,8 @@ from trader.messaging.clientserver import consume, RPCClient, TopicPubSub, pack,
 from trader.messaging.data_service_api import DataServiceApi
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.base_currency import to_base
-from trader.trading.close_order import close_order, finite_size, unreadable_size_refusal
+from trader.trading.close_order import (close_order, finite_size, may_close_from_positions_report,
+                                        unreadable_size_refusal)
 from trader.trading.strategy import StrategyConfig, StrategyState
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -3015,7 +3016,8 @@ class MMR:
     def close_position(self, symbol: str, quantity: Optional[float] = None,
                        con_id: Optional[int] = None,
                        skip_risk_gate: bool = False,
-                       _pos_size: Optional[float] = None) -> SuccessFail:
+                       _pos_size: Optional[float] = None,
+                       _from_positions_report: bool = False) -> SuccessFail:
         """Close (or reduce) a position.
 
         If *quantity* is None, sells the entire position at market.
@@ -3035,6 +3037,17 @@ class MMR:
         out is that BUY where the read confirms it reduces: a stated quantity
         against a reported short, clamped to it. Anything else sends nothing
         and says what each read answered.
+
+        That BUY goes to the broker whole, as it did: a close whose size came
+        from the positions read does not ask the strategy service who holds
+        the instrument. It never did - against a size of NaN no quantity was
+        "the whole position" - and with the reported short standing where the
+        NaN stood, a cover of all of it would otherwise be cut down by what a
+        strategy is said to hold, and that holding handed to its executor,
+        which cancels its protective stop first. *_from_positions_report* is
+        how `mmr close`, which makes the two reads itself, says that the
+        *_pos_size* it hands over is such a size; it is then held to the same
+        rule (a short, a stated quantity) or nothing is sent.
 
         A close whose order is not answered (the RPC raises) is a failure
         that starts ``UNKNOWN:`` - the order may be working - as for buy and
@@ -3063,6 +3076,7 @@ class MMR:
         if pos_size == 0:
             return SuccessFail.fail(error=f"Position for {symbol} is zero")
 
+        from_report = bool(_from_positions_report)
         if finite_size(pos_size) is None:
             # No side and no bound can be read off this size. Ask the positions
             # read; only today's BUY, where that read confirms it reduces a
@@ -3072,6 +3086,13 @@ class MMR:
             if refusal or reported is None:         # no report is always a refusal
                 return SuccessFail.never_sent(error=refusal)
             pos_size = reported
+            from_report = True
+        elif from_report and not may_close_from_positions_report(pos_size, quantity):
+            # The caller made the second read itself. What it may plan from it
+            # is what this method may: nothing but that BUY.
+            return SuccessFail.never_sent(error=(
+                f'close {symbol}: a size taken from the positions report ({pos_size!r}) closes only a '
+                f'short, and only for a stated quantity. Nothing was sent.'))
 
         plan = close_order(pos_size, quantity)
         if plan.refusal:
@@ -3124,8 +3145,12 @@ class MMR:
         # get through is not the strategy's — its ledger keeps a phantom open
         # lot (AUDIT B5.11 / B5.12, found live 2026-11-16). Only a FULL close
         # is routed: which lot a partial close means is not ours to guess.
+        #
+        # Not for a size taken from the positions read: that close is the BUY
+        # that was already sent in this state, and it was sent whole, with no
+        # executor asked (the docstring).
         strategy_closes: list = []
-        if close_qty >= abs(pos_size):
+        if close_qty >= abs(pos_size) and not from_report:
             closed = self._close_strategy_holdings(symbol, int(getattr(contract, 'conId', 0) or 0))
             if isinstance(closed, SuccessFail):
                 return closed
