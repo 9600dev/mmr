@@ -13327,14 +13327,44 @@ def _handle_data_audit(args: argparse.Namespace):
     from trader.data.session_guard import calendar_for
     from trader.data.universe import UniverseAccessor
     definitions: dict = {}
+    # Advisories: said in the output and in the JSON document, never a finding
+    # and never the exit status (unlike `_note`).
+    advisories: list = []
+    # (universe, symbol, conId as stored) of every catalogue row left out
+    # because `int()` cannot read its conId. `universe import` stores every
+    # field as text, so a file with no conId column leaves rows whose conId is
+    # ''. The conversion used to stand unguarded inside the one `try` below,
+    # so ONE such row ended the read: "universes unreadable" (a failing note),
+    # no calendar for any instrument after it, and every weekend and holiday
+    # marker of those series counted as a finding - the nightly gate red for a
+    # reason that has nothing to do with the data. A series is found by its
+    # conId, so a row without a readable one answers for no series: leaving it
+    # out takes nothing from what the audit can judge.
+    unreadable_rows: list = []
     try:
         accessor = UniverseAccessor(cfg.get('duckdb_path', ''), cfg.get('universe_library', 'Universes'))
         for universe in accessor.get_all():
             for sd in universe.security_definitions:
-                definitions.setdefault(str(int(sd.conId)), sd)
+                stored = sd.conId
+                try:
+                    con_id = int(stored)
+                except (TypeError, ValueError, OverflowError):
+                    unreadable_rows.append((universe.name, getattr(sd, 'symbol', ''), stored))
+                    continue
+                definitions.setdefault(str(con_id), sd)
     except Exception as ex:
         _note(f'universes unreadable ({ex}); closed-day markers cannot be told '
               f'from missing sessions on this run')
+    if unreadable_rows:
+        named = ', '.join(f'{name}: {symbol!r} (conId {stored!r})'
+                          for name, symbol, stored in unreadable_rows[:10])
+        more = f', and {len(unreadable_rows) - 10} more' if len(unreadable_rows) > 10 else ''
+        advisories.append(
+            f'catalogue: {len(unreadable_rows)} row(s) have a conId that is not a number and are '
+            f'left out - {named}{more}. They answer for no stored series; every other instrument '
+            f'keeps its venue calendar (not a finding)')
+        if not _json_mode:
+            console.print(f'[yellow]{escape(advisories[-1])}[/yellow]')
     calendars: dict = {}
 
     def _closed_day(symbol: str, stamp) -> bool:
@@ -13498,6 +13528,7 @@ def _handle_data_audit(args: argparse.Namespace):
                                     'recent': {k: v for k, v in examples.items()
                                                if k in regressions},
                                     'notes': notes,
+                                    'advisories': advisories,
                                     'store': store,
                                     'series_scanned': scanned},
                            'title': 'Data Quality Audit'}))

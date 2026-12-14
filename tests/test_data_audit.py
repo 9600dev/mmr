@@ -147,8 +147,22 @@ class TestPassThrough:
 # 2026-11-14: the gate was permanently red, for weeks, with nothing wrong
 # --------------------------------------------------------------------------
 
-def _audit(tmp_path, monkeypatch, capsys, frames, baseline):
+def _audit(tmp_path, monkeypatch, capsys, frames, baseline, **how):
     """Run the real handler on a temp store; return (document, exit_code)."""
+    import json as _json
+
+    out, code = _run_audit(tmp_path, monkeypatch, capsys, frames, baseline, **how)
+    return _json.loads(out), code            # json.loads fails on more than one document
+
+
+def _run_audit(tmp_path, monkeypatch, capsys, frames, baseline, catalogue=None, json_mode=True,
+               splits=False):
+    """Run the real handler on a temp store; return (what it printed, exit_code).
+
+    ``catalogue(accessor)`` writes the universes itself; without it one
+    universe 'us' holds an ordinary row per stored series. ``splits`` gives
+    the store the (empty) split table a store the nightly jobs run on has, so
+    the run has no failing note of its own about that table missing."""
     import argparse
     import json as _json
     import sys as _sys
@@ -163,8 +177,17 @@ def _audit(tmp_path, monkeypatch, capsys, frames, baseline):
     store = DuckDBDataStore(history)
     for key, frame in frames.items():
         store.write(key, frame)
-    UniverseAccessor(main, 'Universes').update(
-        Universe('us', [_definition(int(key), f'S{key}') for key in frames]))
+    if splits:
+        import duckdb
+        con = duckdb.connect(history)
+        con.execute('CREATE TABLE corporate_splits (ticker VARCHAR, conid VARCHAR, execution_date DATE, '
+                    'split_to DOUBLE, split_from DOUBLE, fetched_at TIMESTAMPTZ)')
+        con.close()
+    accessor = UniverseAccessor(main, 'Universes')
+    if catalogue is None:
+        accessor.update(Universe('us', [_definition(int(key), f'S{key}') for key in frames]))
+    else:
+        catalogue(accessor)
     monkeypatch.setattr(Container, 'instance', classmethod(
         lambda cls: SimpleNamespace(config=lambda: {
             'duckdb_path': main, 'history_duckdb_path': history,
@@ -172,15 +195,15 @@ def _audit(tmp_path, monkeypatch, capsys, frames, baseline):
     recorded = tmp_path / 'baseline.json'
     recorded.write_text(_json.dumps({'counts': baseline}))
     monkeypatch.setattr(cli, 'DATA_QUALITY_BASELINE', recorded)
-    monkeypatch.setattr(cli, '_json_mode', True)
+    monkeypatch.setattr(cli, '_json_mode', json_mode)
     monkeypatch.setattr(_sys, 'argv', ['mmr', 'data', 'audit'])
+    capsys.readouterr()
     code = 0
     try:
         cli._handle_data_audit(argparse.Namespace(bar_size=None, update_baseline=False, limit_symbols=0))
     except SystemExit as stop:
         code = int(stop.code or 0)
-    out = capsys.readouterr().out
-    return _json.loads(out), code            # json.loads fails on more than one document
+    return capsys.readouterr().out, code
 
 
 def _daily(days, empty=()):
@@ -257,3 +280,203 @@ class TestStoreUsageAdvisory:
         assert code == 0 and document['success'] is True
         assert document['data']['store'] == {
             'error': 'RuntimeError: storage report unavailable', 'worth_compacting': False}
+
+
+# --------------------------------------------------------------------------
+# BUG-372: one catalogue row with no readable conId lost the rest of the catalogue
+# --------------------------------------------------------------------------
+#
+# The audit reads the catalogue to learn which days each series' venue was
+# closed. That read was ONE loop inside ONE guard: `int(sd.conId)` on a row
+# whose conId is blank or not a number (what `universe import` stores from a
+# file with no conId column) ended it. The run said "universes unreadable"
+# (which sets the exit status), carried on without every instrument it had not
+# reached, and counted their weekend and holiday markers as findings: a gate
+# red every night for a reason that has nothing to do with the data.
+
+WEEK = ['2026-11-05', '2026-11-06', '2026-11-07', '2026-11-08', '2026-11-09']
+WEEKEND = ['2026-11-07', '2026-11-08']                      # Saturday, Sunday
+UNREADABLE = 'universes unreadable'
+
+
+def _row(con_id, symbol):
+    """A catalogue row carrying exactly this conId, whatever it is."""
+    from ib_async import Contract, ContractDetails
+    from trader.data.data_access import SecurityDefinition
+
+    return SecurityDefinition.from_contract_details(ContractDetails(contract=Contract(
+        conId=con_id, exchange='SMART', primaryExchange='NYSE', secType='STK',
+        symbol=symbol, currency='USD')))
+
+
+def _before_in_the_same_universe(accessor):
+    from trader.data.universe import Universe
+    accessor.update(Universe('us', [_row('', 'ZZZ'), _row(1, 'S1')]))
+
+
+def _in_the_universes_around(accessor):
+    """One bad row in a universe on either side of 'us' in any listing order."""
+    from trader.data.universe import Universe
+    accessor.update(Universe('aaa', [_row('', 'ZZZ')]))
+    accessor.update(Universe('us', [_row(1, 'S1')]))
+    accessor.update(Universe('zzz', [_row('', 'ZZZ')]))
+
+
+def _as_universe_import_stores_it(accessor):
+    """The production writer: a file with no conId column, read before 'us'."""
+    from trader.data.universe import Universe
+    assert accessor.update_from_csv_str(
+        'imported', 'symbol,exchange,primaryExchange,secType,currency\nZZZ,SMART,NYSE,STK,USD\n') == 1
+    assert [row.conId for row in accessor.get('imported').security_definitions] == ['']
+    accessor.update(Universe('us', [_row(1, 'S1')]))
+
+
+def _last_in_the_same_universe(accessor):
+    from trader.data.universe import Universe
+    accessor.update(Universe('us', [_row(1, 'S1'), _row('', 'ZZZ')]))
+
+
+# arrangement -> (the writer, the rows the advisory must name)
+ARRANGEMENTS = {
+    'before, same universe': (_before_in_the_same_universe, ["us: 'ZZZ' (conId '')"]),
+    'before and after, other universes': (_in_the_universes_around,
+                                          ["aaa: 'ZZZ' (conId '')", "zzz: 'ZZZ' (conId '')"]),
+    'before, as universe import stores it': (_as_universe_import_stores_it, ["imported: 'ZZZ' (conId '')"]),
+    'last, same universe': (_last_in_the_same_universe, ["us: 'ZZZ' (conId '')"]),
+}
+
+
+class TestACatalogueRowWithNoReadableConId:
+    @pytest.mark.parametrize('arrangement', sorted(ARRANGEMENTS))
+    def test_every_other_instrument_keeps_its_venue_calendar(self, tmp_path, monkeypatch, capsys, arrangement):
+        """The weekend markers of instrument 1 are closed-day markers wherever
+        the bad row stands. (With the bad row LAST this held before the repair:
+        the rows read before it kept their calendars.)"""
+        catalogue, _named = ARRANGEMENTS[arrangement]
+        document, _code = _audit(tmp_path, monkeypatch, capsys, {'1': _daily(WEEK, empty=WEEKEND)},
+                                 baseline={}, splits=True, catalogue=catalogue)
+        assert document['data']['info'] == {'1 day|closed_day_marker': 2}
+        assert document['data']['counts'] == {} and document['data']['regressions'] == {}
+
+    @pytest.mark.parametrize('arrangement', sorted(ARRANGEMENTS))
+    def test_the_row_is_named_in_one_advisory_and_the_run_does_not_fail(
+            self, tmp_path, monkeypatch, capsys, arrangement):
+        """One note names every row left out - universe, ticker, the conId as
+        stored - as an ADVISORY: not among the failing notes, not a finding, and
+        the exit status of a run over clean data is 0."""
+        catalogue, named = ARRANGEMENTS[arrangement]
+        monkeypatch.setattr(cli, '_exit_code', 0)
+        document, code = _audit(tmp_path, monkeypatch, capsys, {'1': _daily(WEEK, empty=WEEKEND)},
+                                baseline={}, splits=True, catalogue=catalogue)
+        (advisory,) = document['data']['advisories']
+        assert advisory.startswith(f'catalogue: {len(named)} row(s) have a conId that is not a number'), advisory
+        for row in named:
+            assert row in advisory, advisory
+        assert 'S1' not in advisory, 'a row that was read is reported as left out'
+        assert document['data']['notes'] == [], 'the advisory is among the notes that fail the run'
+        assert UNREADABLE not in str(document)
+        assert code == 0 and document['success'] is True and cli._exit_code == 0
+
+    @pytest.mark.parametrize('stored', ['', None, 'n/a', float('inf'), float('nan')], ids=repr)
+    def test_each_conid_that_cannot_be_read_as_a_number(self, tmp_path, monkeypatch, capsys, stored):
+        """Blank, missing, text that is no number, and the two floats `int()`
+        refuses: each is left out and named by what is stored, as text."""
+        from trader.data.universe import Universe
+
+        monkeypatch.setattr(cli, '_exit_code', 0)
+        document, code = _audit(
+            tmp_path, monkeypatch, capsys, {'1': _daily(WEEK, empty=WEEKEND)}, baseline={}, splits=True,
+            catalogue=lambda accessor: accessor.update(Universe('us', [_row(stored, 'ZZZ'), _row(1, 'S1')])))
+        assert document['data']['info'] == {'1 day|closed_day_marker': 2} and document['data']['counts'] == {}
+        (advisory,) = document['data']['advisories']
+        assert f"us: 'ZZZ' (conId {stored!r})" in advisory, advisory
+        assert document['data']['notes'] == [] and code == 0 and cli._exit_code == 0
+
+    def test_a_conid_stored_as_digit_text_still_answers_for_its_series(self, tmp_path, monkeypatch, capsys):
+        """Control (held before the repair): an import WITH a conId column
+        stores '1', which `int()` reads - that row is the series' instrument,
+        and nothing is said about it."""
+        from trader.data.universe import Universe
+
+        monkeypatch.setattr(cli, '_exit_code', 0)
+        document, code = _audit(
+            tmp_path, monkeypatch, capsys, {'1': _daily(WEEK, empty=WEEKEND)}, baseline={}, splits=True,
+            catalogue=lambda accessor: accessor.update(Universe('us', [_row('1', 'S1')])))
+        assert document['data']['info'] == {'1 day|closed_day_marker': 2} and document['data']['counts'] == {}
+        assert document['data']['notes'] == [] and document['data'].get('advisories', []) == []
+        assert code == 0 and cli._exit_code == 0
+
+    def test_the_row_left_out_answers_for_no_series(self, tmp_path, monkeypatch, capsys):
+        """Control (held before the repair): the audit finds a series'
+        instrument by its conId, so a row without a readable one answers for no
+        series - not for one stored under the text of its conId, and not for
+        one stored under its ticker. Their markers stay findings and their
+        label stays the bare key."""
+        from trader.data.universe import Universe
+
+        frames = {'ZZZ': _daily(WEEK, empty=WEEKEND), 'YYY': _daily(WEEK, empty=WEEKEND)}
+        document, code = _audit(
+            tmp_path, monkeypatch, capsys, frames, baseline={}, splits=True,
+            catalogue=lambda accessor: accessor.update(Universe('us', [_row('ZZZ', 'XXX'), _row('', 'YYY')])))
+        assert document['data']['counts'] == {'1 day|empty_bar': 4, '1 day|ticker_keyed_series': 2}
+        assert document['data']['info'] == {}
+        assert {example['series'] for example in document['data']['recent']['1 day|empty_bar']} == {'ZZZ', 'YYY'}
+        assert code == 1 and document['success'] is False
+
+    def test_more_rows_than_the_note_names_are_counted(self, tmp_path, monkeypatch, capsys):
+        from trader.data.universe import Universe
+
+        rows = [_row('', f'Z{index:02d}') for index in range(13)] + [_row(1, 'S1')]
+        document, code = _audit(tmp_path, monkeypatch, capsys, {'1': _daily(WEEK, empty=WEEKEND)}, baseline={}, splits=True,
+                                catalogue=lambda accessor: accessor.update(Universe('us', rows)))
+        (advisory,) = document['data']['advisories']
+        assert advisory.startswith('catalogue: 13 row(s) have a conId that is not a number'), advisory
+        assert "us: 'Z09' (conId '')" in advisory and 'Z10' not in advisory and ', and 3 more' in advisory
+        assert document['data']['info'] == {'1 day|closed_day_marker': 2} and code == 0
+
+    def test_for_people_the_advisory_is_printed_once_and_is_not_a_failure_line(
+            self, tmp_path, monkeypatch, capsys):
+        """Without --json: said once, in words, and not in red (a red line sets
+        the exit status); the closed-day markers are reported as expected."""
+        monkeypatch.setattr(cli, '_exit_code', 0)
+        out, code = _run_audit(tmp_path, monkeypatch, capsys, {'1': _daily(WEEK, empty=WEEKEND)}, baseline={}, splits=True,
+                               catalogue=_before_in_the_same_universe, json_mode=False)
+        said = ' '.join(out.split())
+        assert said.count('have a conId that is not a number') == 1, said
+        assert "catalogue: 1 row(s) have a conId that is not a number" in said and "us: 'ZZZ' (conId '')" in said
+        assert '1 day|closed_day_marker: 2' in said and UNREADABLE not in said
+        assert code == 0 and cli._exit_code == 0
+
+    def test_a_catalogue_that_cannot_be_opened_still_fails_the_run(self, tmp_path, monkeypatch, capsys):
+        """Control (held before the repair): this is not a row left out. The
+        run says the universes are unreadable among its failing notes, exits
+        non-zero, and - having no calendar - counts the markers as findings."""
+        from trader.data.universe import UniverseAccessor
+
+        def locked(self):
+            raise RuntimeError('catalogue locked')
+
+        monkeypatch.setattr(UniverseAccessor, 'get_all', locked)
+        monkeypatch.setattr(cli, '_exit_code', 0)
+        document, code = _audit(tmp_path, monkeypatch, capsys, {'1': _daily(WEEK, empty=WEEKEND)}, baseline={}, splits=True)
+        assert document['data']['notes'] == [
+            'universes unreadable (catalogue locked); closed-day markers cannot be told '
+            'from missing sessions on this run']
+        assert document['data'].get('advisories', []) == []
+        assert document['data']['counts'] == {'1 day|empty_bar': 2} and document['data']['info'] == {}
+        assert code == 1 and cli._exit_code == 1
+
+    def test_a_row_that_is_no_definition_at_all_still_fails_the_run(self, tmp_path, monkeypatch, capsys):
+        """Control (held before the repair): only the conversion of a row's
+        conId is guarded. A catalogue whose content is not rows of definitions
+        is still 'universes unreadable', never an advisory."""
+        from types import SimpleNamespace
+        from trader.data.universe import UniverseAccessor
+
+        monkeypatch.setattr(UniverseAccessor, 'get_all', lambda self: [
+            SimpleNamespace(name='us', security_definitions=[object(), _row(1, 'S1')])])
+        monkeypatch.setattr(cli, '_exit_code', 0)
+        document, _code = _audit(tmp_path, monkeypatch, capsys, {'1': _daily(WEEK, empty=WEEKEND)}, baseline={}, splits=True)
+        (note,) = document['data']['notes']
+        assert note.startswith(UNREADABLE) and document['data'].get('advisories', []) == []
+        assert cli._exit_code == 1
