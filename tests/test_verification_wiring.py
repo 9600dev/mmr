@@ -295,6 +295,19 @@ _CROSSHAIR_EXCLUSIONS = {
     # None, so the contract is evaluated for all of it at run time instead
     # (tests/test_signal_contracts.py), and wrong bodies are held to it there.
     'trader.strategy.signal_handoff.bar_interval_seconds',
+    # D71 (decision 8). Not the bar above - CrossHair reports nothing at all:
+    # it cannot IMPORT trader.strategy.auto_executor ("Could not import your
+    # code ... SideEffectDetected: We've blocked a file writing operation":
+    # the module imports duckdb_store, whose import of dill probes the
+    # temporary directory), so as a target it is NOT-CLEAN whatever its body
+    # is. The function is where its unit's brief puts it, beside the one
+    # caller (AutoExecState.apply_fill). Its contract runs at every call, and
+    # its domain is held by tests/test_exit_rule_kept_or_none.py: the table,
+    # the property over generated values, and the property that what is kept
+    # is read back by both readers of a holding and compared with any bar.
+    # Moving it to a module the checker can import (as WP-11 did for the
+    # executor's other pure decisions) makes it a target and ends this entry.
+    'trader.strategy.auto_executor.kept_close_by_time',
 }
 
 
