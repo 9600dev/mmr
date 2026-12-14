@@ -2258,7 +2258,9 @@ def test_an_opening_at_the_open_order_limit_is_refused_only_while_a_stop_of_the_
 # that is UNKNOWN because its proposal was gone or expired. After a close
 # the TRADER refused it goes out - once - and what it does with the stop
 # that was put back is what that route does with any stop: sold beside it
-# where the account has room (and the stop is left working afterwards),
+# where the account has room (and the stop is cancelled once that SELL is
+# seen filled - the owner's answer of 2026-12-15, "Cancel after the fill";
+# until then it was left working afterwards),
 # cancelled first where it has none. With the repair as built that is what
 # it does after a close whose proposal was gone or expired, too.
 #
@@ -2289,8 +2291,10 @@ def test_an_emergency_exit_after_a_close_that_was_refused_goes_out_once_unless_t
 
       refused once (the stop cancelled, not yet back)   SELL MKT 40, order 3; flat
       refused twice, room beside the stop (140 held)    SELL MKT 40, order 4, BESIDE the stop that was
-                                                        put back - which is still working afterwards,
-                                                        over the account's other 100 shares
+                                                        put back; once it is seen filled, CANCEL 3 -
+                                                        the stop is not left over the account's other
+                                                        100 shares (the owner's answer of 2026-12-15,
+                                                        "Cancel after the fill"; it was left working)
       refused twice, no room (40 held)                  CANCEL 3, then SELL MKT 40, order 4; flat
 
     Where the closing proposal was gone or expired, nothing is attempted in
@@ -2303,7 +2307,7 @@ def test_an_emergency_exit_after_a_close_that_was_refused_goes_out_once_unless_t
 
     BUG-51 is with the owner; with the repair as built - branch
     held/u05-with-bug51 - those six cases would be the control's trace,
-    the stop left working over the account's other shares included."""
+    the stop's cancel after the fill included."""
     ctx = native_protection_owner
     passes, account = BEFORE_THE_EMERGENCY[state]
     wire = _a_protected_holding(ctx)
@@ -2338,13 +2342,14 @@ def test_an_emergency_exit_after_a_close_that_was_refused_goes_out_once_unless_t
     assert before['wire'] == waiting and before['working_stops'] == ([[3, 40.0]] if passes else [])
     assert emergency is True, 'the emergency exit was not attempted'
     if account == 140:
-        assert attempted == waiting + [the_exit]
-        left_working = [[3, 40.0]] if passes else []
+        assert attempted == waiting + [the_exit], 'the stop was touched before the exit had filled'
+        # Sent BESIDE the stop that was put back; that stop is cancelled once the exit is seen filled.
+        after_the_fill = [cancelled(3)] if passes else []
     else:
         assert attempted == waiting + [cancelled(3), the_exit]
-        left_working = []
-    assert wire == attempted, 'a second exit went out, or the stop was touched again'
-    assert _holding(ctx) == dict(holding=None, lots=None, tracked_stop=None, working_stops=left_working,
+        after_the_fill = []
+    assert wire == attempted + after_the_fill, 'a second exit went out, or the stop was touched again'
+    assert _holding(ctx) == dict(holding=None, lots=None, tracked_stop=None, working_stops=[],
                                  inventory=account - 40.0)
     assert _emergency_exit(ctx) is None, 'the emergency request was not released'
 
@@ -2947,8 +2952,11 @@ def test_an_emergency_exit_behind_a_refused_add_the_record(
     The control, behind an add the TRADER refused: it goes out - SELL MKT
     40, order 3 - WITHOUT cancelling the stop: the account holds 140, so
     there is room beside it. When it has filled the holding is closed, and
-    SELL STP 40 (order 2) is still working three passes later - over the
-    account's other 100 shares. That is what the emergency route does.
+    SELL STP 40 (order 2) is cancelled - CANCEL 2, after the fill and not
+    before - so that it is not left working over the account's other 100
+    shares (the owner's answer of 2026-12-15, "Cancel after the fill";
+    until then it was still working three passes later). That is what the
+    emergency route does.
 
     Behind an add whose proposal was gone or expired it is not attempted:
     the emergency sizing refuses ("unresolved broker execution" - the add
@@ -2957,7 +2965,7 @@ def test_an_emergency_exit_behind_a_refused_add_the_record(
 
     BUG-51 is with the owner; with the repair as built - branch
     held/u05-with-bug51 - the first two cases would be the control's
-    trace: sold beside the stop, which is left working."""
+    trace: sold beside the stop, which is cancelled after the fill."""
     ctx = native_protection_owner
     wire = _a_protected_holding_and_an_add_that_is_refused(ctx, monkeypatch, how)
     _passes(ctx, 2)
@@ -2979,10 +2987,12 @@ def test_an_emergency_exit_behind_a_refused_add_the_record(
     sold_beside_the_stop = PROTECTED + [placed(3, 'SELL', 'MKT', 40, owner=EMERGENCY)]
     assert attempted == dict(wire=sold_beside_the_stop, intents=held, holding=40.0, lots=1, tracked_stop=2,
                              working_stops=[[2, 40.0]], inventory=140.0, emergency=True)
-    assert wire == sold_beside_the_stop, 'the stop was cancelled, or more than the one exit went out'
-    assert _holding(ctx) == dict(holding=None, lots=None, tracked_stop=None, working_stops=[[2, 40.0]],
-                                 inventory=100.0), 'the holding is not closed, or its stop is not working any more'
-    assert _intents(ctx) == _in_that_order(*held, ['CLOSE', 'FILLED', None, [3]])
+    assert wire == sold_beside_the_stop + [cancelled(2)], (
+        'the stop was not cancelled after the fill, or more than the one exit went out')
+    assert _holding(ctx) == dict(holding=None, lots=None, tracked_stop=None, working_stops=[],
+                                 inventory=100.0), 'the holding is not closed, or its stop is still working'
+    assert _intents(ctx) == _in_that_order(*HELD_AND_THE_ADD_REFUSED, ['PROTECTIVE', 'CANCELLED', None, [2]],
+                                           ['CLOSE', 'FILLED', None, [3]])
     assert _emergency_exit(ctx) is None, 'the emergency request was not released'
 
 

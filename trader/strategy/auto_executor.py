@@ -2187,6 +2187,18 @@ class AutoExecutor:
         # an unresolved opening still leaves owned inventory to reduce.
         for intent in self.intents.all(kind='CLOSE'):
             self._isolated('finish close request', intent, self._finish_close_request)
+        # An emergency SELL that was seen filled: the stop of the holding it
+        # sold out. After every close has been advanced, and unable to stop
+        # the repair of the other holdings' stops below.
+        try:
+            marked = [intent for intent in self.intents.all(kind='CLOSE')
+                      if intent['payload'].get('stop_after_fill') in ('due', 'part')]
+        except Exception:
+            logging.exception('auto-executor: the stops of filled emergency SELLs could not be looked up; '
+                              'asked again at the next management pass')
+            marked = []
+        for intent in marked:
+            self._isolated('stop after emergency fill', intent, self._stop_after_emergency_fill)
         for strategy, conid, _qty, _entry, _protective in self.state.all_open():
             self._ensure_protective(strategy, int(conid))
         self._load_open_view()
@@ -4116,6 +4128,145 @@ class AutoExecutor:
             except Exception:
                 logging.exception('auto-executor: emergency reduction pending; no local durability claim')
 
+    def _stop_after_emergency_fill(self, intent: dict) -> None:
+        """An emergency SELL that sold its holding out cancels that holding's stop.
+
+        The emergency SELL is sent while the executor cannot write its
+        journal, at once and BESIDE the holding's working protective stop: a
+        close cancels the stop first, and a stop cancelled for a SELL that
+        then cannot be sent leaves the holding with neither. Nothing cancelled
+        the stop afterwards either (measured: SELL 40 MKT and SELL 40 STP
+        working for a holding of 40, the stop still working after the SELL had
+        filled and the journal was back; triggered later it sells other shares
+        of the instrument in the account, or opens a short). The owner's
+        answer (2026-12-15): the SELL goes out as it does, and once it is seen
+        filled the executor cancels that holding's stop and waits for the
+        cancel.
+
+        ``intent`` is the emergency SELL as restored in the journal, marked
+        ``stop_after_fill='due'`` by the reconciliation that first saw it
+        ended with a fill; an emergency SELL that ended before that mark
+        existed is not looked at.
+
+        - FILLED, and the holding it was sent for (the same ownership epoch)
+          is no longer open: every protective order ON RECORD for that holding
+          - the order numbers of the PROTECTIVE intents of that epoch, never
+          an order found by its reference - that is still working is
+          cancelled, and the cancel is awaited as a close awaits it
+          (``_cancel_order``). Not confirmed, or refused: said, and asked
+          again at the next management pass. A stop that has itself FILLED
+          since the SELL was made has nothing to cancel, and that is an ERROR
+          naming both quantities.
+        - Ended with the holding still open (Cancelled after a part fill, or
+          Filled for less than the holding): the stop is left as it is and one
+          ERROR says so. A Filled SELL is looked at again when its holding is
+          gone.
+
+        Nothing here sends, sizes, delays or refuses an order, and a stop is
+        cancelled only for a holding this journal records as sold out.
+        """
+        payload = intent['payload']
+        mark = payload.get('stop_after_fill')
+        if (mark not in ('due', 'part') or intent['kind'] != 'CLOSE' or not payload.get('emergency')
+                or intent['status'] not in ('FILLED', 'CANCELLED')):
+            return
+        epoch = payload.get('ownership_epoch')
+        if epoch is None or payload.get('attribution_unresolved'):
+            return
+        strategy, conid, identity = intent['strategy'], int(intent['conid']), intent['intent_id']
+        sold = float(payload.get('cumulative_filled') or 0.0)
+        orders = ', '.join(str(oid) for oid in payload.get('order_ids') or []) or 'not on record'
+        position = self.state.open_position(strategy, conid)
+        held = position is not None and position.get('ownership_epoch') == epoch
+        stops = [stop for stop in self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE')
+                 if stop['payload'].get('ownership_epoch') == epoch]
+        if intent['status'] != 'FILLED' or held:
+            if held and mark == 'due':
+                working = sorted({int(oid) for stop in stops if stop['status'] not in TERMINAL
+                                  for oid in stop['payload'].get('order_ids') or []})
+                self._warn_once(('stop-after-emergency', identity, 'part'), logging.error,
+                                'auto-executor: the emergency SELL of %s conId %s (order(s) %s) ended %s having sold '
+                                '%s, and the holding it was sent for still has %s: its protective stop (order(s) %s) '
+                                'is NOT cancelled on account of that SELL and is left as it is - it may cover another '
+                                'quantity than the holding does now. `mmr orders` shows what is working for the '
+                                'instrument, `mmr strategies intents --strategy %s` what the executor has on file',
+                                strategy, conid, orders, intent['status'], f'{sold:g}',
+                                f"{float(position['quantity']):g}",
+                                ', '.join(str(oid) for oid in working) or 'none on record as working', strategy)
+            closing = 'part' if intent['status'] == 'FILLED' and held else 'left'
+            if closing != mark:
+                self.intents.update(intent, stop_after_fill=closing)
+            return
+        try:
+            made = int(identity.split('-')[1], 16) / 1000.0 if identity.startswith('emergency-') else None
+        except (ValueError, IndexError):
+            made = None
+        refused = self._volatile('_cancel_refused', dict)
+        waiting, cancelled, filled = False, [], []
+        for stop in stops:
+            ids = stop['payload'].get('order_ids') or []
+            was_working = stop['status'] not in TERMINAL
+            if was_working:
+                if (stop['payload'].get('attribution_unresolved') or not ids
+                        or not all(isinstance(oid, int) and not isinstance(oid, bool) and oid > 0 for oid in ids)):
+                    # No order number to cancel by, or fills whose owner is not
+                    # proven: it is not cancelled by guess.
+                    waiting = True
+                    self._warn_once(('stop-after-emergency', identity, 'unidentified', stop['intent_id']),
+                                    logging.error,
+                                    'auto-executor: the emergency SELL of %s conId %s (order(s) %s) sold the holding '
+                                    'out, and the protective stop attempt %s (%s) of that holding cannot be cancelled '
+                                    'by number (%s): a stop may be working at the broker with no holding behind it. '
+                                    '`mmr orders` shows it; `mmr cancel <id>` removes it',
+                                    strategy, conid, orders, stop['intent_id'], stop['status'],
+                                    'its fills are not attributed yet' if ids else 'no order number is on record')
+                    continue
+                unconfirmed = [oid for oid in ids if not self._cancel_order(oid)]
+                if unconfirmed:
+                    waiting = True
+                    for oid in unconfirmed:
+                        reason = refused.get(int(oid))
+                        self._warn_once(('stop-after-emergency', identity, 'cancel', int(oid), reason),
+                                        logging.warning if reason is None else logging.error,
+                                        'auto-executor: the emergency SELL of %s conId %s (order(s) %s) sold the '
+                                        'holding out; the cancel of its protective stop %s %s. Until the cancel is '
+                                        'confirmed that stop is working with no holding behind it; it is asked again '
+                                        'on every management pass',
+                                        strategy, conid, orders, oid,
+                                        'is not confirmed yet' if reason is None
+                                        else f'was REFUSED by the trader: {reason}')
+                    continue
+                self._snapshot_cache = None     # a terminal-only probe can reveal a newer fill too
+                self._reconcile_intent(stop)
+                if stop['status'] not in ('FILLED', 'CANCELLED'):
+                    waiting = True              # the terminal probe did not checkpoint its fills yet
+                    continue
+            ended = stop['payload'].get('terminal_observed_at')
+            meanwhile = was_working or made is None or (
+                isinstance(ended, (int, float)) and not isinstance(ended, bool) and ended >= made)
+            stop_sold = float(stop['payload'].get('cumulative_filled') or 0.0)
+            if stop['status'] == 'FILLED' and stop_sold > 0 and meanwhile:
+                filled.append((ids, stop_sold))
+            elif was_working:
+                cancelled.append((ids, stop_sold))
+        if waiting:
+            return
+        for ids, stop_sold in filled:
+            self._warn_once(('stop-after-emergency', identity, 'stop-filled', tuple(ids)), logging.error,
+                            'auto-executor: the emergency SELL of %s conId %s (order(s) %s) sold %s, and the '
+                            "holding's protective stop (order(s) %s) has itself FILLED, selling %s: there is nothing "
+                            'to cancel. Both were working for one holding; what the two sold beyond it came out of '
+                            'other shares of this instrument in the account or opened a short. `mmr portfolio` shows '
+                            'the position, `mmr strategies fills --strategy %s` the fills',
+                            strategy, conid, orders, f'{sold:g}', ', '.join(str(oid) for oid in ids),
+                            f'{stop_sold:g}', strategy)
+        for ids, stop_sold in cancelled:
+            logging.info("auto-executor: the emergency SELL of %s conId %s (order(s) %s) sold the holding out (%s): "
+                         "the holding's protective stop (order(s) %s) is cancelled%s",
+                         strategy, conid, orders, f'{sold:g}', ', '.join(str(oid) for oid in ids),
+                         f' (it had sold {stop_sold:g} itself)' if stop_sold > 0 else '')
+        self.intents.update(intent, stop_after_fill='done')
+
     def _confirmed_absent(self, conid: int) -> bool:
         """True only when a FRESH, complete broker read shows no long holding.
 
@@ -4343,7 +4494,14 @@ class AutoExecutor:
                 # trails its execution report, so "absent" is not believed
                 # for a while after this (_confirmed_absent).
                 stamp['last_fill_at'] = now
-            self.intents.update(intent, status=status, cumulative_filled=cumulative, **stamp)
+            mark = {}
+            if (status in ('FILLED', 'CANCELLED') and cumulative > 0 and intent['kind'] == 'CLOSE'
+                    and intent['payload'].get('emergency') and intent['payload'].get('stop_after_fill') is None):
+                # An emergency SELL is sent beside its holding's working stop.
+                # This is where it is first seen ended with a fill: recorded
+                # with the status itself, for _stop_after_emergency_fill.
+                mark = dict(stop_after_fill='due')
+            self.intents.update(intent, status=status, cumulative_filled=cumulative, **stamp, **mark)
             self._log_terminal(intent, status, cumulative, quote_notional if cost_evaluable else None)
         elif status == 'CANCELLED' and not intent['payload'].get('reconciled_terminal'):
             # IB can report Cancelled and then a late fill, so a cancelled
