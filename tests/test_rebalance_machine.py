@@ -1096,6 +1096,7 @@ def test_a_plan_of_the_next_decision_made_while_the_previous_batch_is_working_do
                 twice[name] = f'{action} {shares:g} beside {sleeve.working(name):+g} working: would end at {asking:g}'
         assert twice == {}
         assert sleeve.exit_code == 1 and sleeve.refusal.startswith('refused (ORDERS_WORKING)')    # of that dry run
+        assert sleeve.plan() == 1 and sleeve.refusal.startswith('refused (ORDERS_WORKING)')       # ... and without --json
     finally:
         sleeve.close()
 
@@ -1353,6 +1354,7 @@ def test_a_plan_made_while_an_order_typed_by_hand_is_working_does_not_size_its_s
     try:
         assert _sized_twice(sleeve) == {}
         assert sleeve.exit_code == 1 and sleeve.refusal.startswith('refused (ORDERS_WORKING)')    # of that dry run
+        assert sleeve.plan() == 1 and sleeve.refusal.startswith('refused (ORDERS_WORKING)')       # ... and without --json
     finally:
         sleeve.close()
 
