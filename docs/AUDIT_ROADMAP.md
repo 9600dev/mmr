@@ -672,10 +672,15 @@ the paper gateway, several should be answered before a live gateway is armed.
   mutation scope and scored 98.8% on a targeted pass (seven derived
   equivalents); `scripts/mutation_baseline.json` does not list it yet. Recording
   it needs a FULL pass and a person (`scripts/run_mutation.sh baseline`).
-- **J11. The older kernel's `deal.pure` / `deal.has()` contracts run at order
+- ~~**J11. The older kernel's `deal.pure` / `deal.has()` contracts run at order
   time** and patch `socket.socket` / `sys.stdout` process-wide around every
   call. `gateway_recovery` was written to avoid that; the existing modules were
-  not changed.
+  not changed.~~ — **FIXED 2026-12-10** (`4b463ed0`, during the execution
+  verification; it is not one of the remediation's fix units): `@deal.has()` is
+  removed and `@deal.pure` became `@deal.safe` on the 38 production functions
+  that carried them, every pre / post / ensure contract is still evaluated, and
+  purity is checked in the source by `tests/test_kernel_purity.py`
+  (`docs/VERIFICATION_2026-12.md`).
 - **J12. The login server is probed only while a statement counts.** A missing
   `Peer` in `jts.ini`, a probe that cannot run in the image, or a port that is
   out of reach is first discovered at the third check of an incident. The
