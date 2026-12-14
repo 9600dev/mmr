@@ -10,7 +10,9 @@ from trader.common.ib_compat import num
 from trader.common.logging_helper import setup_logging
 from trader.data.bar_quality import impossible_mask
 from trader.data.store import DateRange
-from trader.data.duckdb_store import DuckDBDataStore, DuckDBObjectStore, _default_db_path
+from trader.data.duckdb_store import (
+    DuckDBDataStore, DuckDBObjectStore, _default_db_path, _say_default_db_path_used,
+)
 from trader.objects import BarSize
 from typing import Any, cast, Dict, Generic, List, NamedTuple, Optional, Set, Tuple, TypeVar, Union, TYPE_CHECKING
 
@@ -425,6 +427,7 @@ class Data():
             db_path = duckdb_path
         else:
             db_path = _default_db_path()
+            _say_default_db_path_used(type(self).__name__, duckdb_path, db_path)
         self.library = DuckDBDataStore(db_path)
         self.zone: tzfile = gettz(timezone)  # type: ignore
 
@@ -579,6 +582,7 @@ class DictData(Data, Generic[T]):
             db_path = duckdb_path
         else:
             db_path = _default_db_path()
+            _say_default_db_path_used(type(self).__name__, duckdb_path, db_path)
         self.zone: tzfile = gettz('America/New_York')  # type: ignore
         self.object_store = DuckDBObjectStore(db_path)
 
@@ -920,12 +924,17 @@ class TickData(Data):
             data_frame.to_csv(csv_file_location + '/' + symbol + '.csv', header=True)
 
 
+#: `TickStorage._default_path_said_for` before it has said anything (a path can be None or '').
+_NOTHING_SAID = object()
+
+
 class TickStorage():
     def __init__(
         self,
         duckdb_path: str
     ):
         self.duckdb_path = duckdb_path
+        self._default_path_said_for: object = _NOTHING_SAID
 
     def _store(self) -> DuckDBDataStore:
         if self.duckdb_path and (
@@ -936,6 +945,12 @@ class TickStorage():
             db_path = self.duckdb_path
         else:
             db_path = _default_db_path()
+            # The choice is made again at every query: said once per path this
+            # store replaced, not once per query. `getattr`, because a store
+            # built without __init__ has no such attribute yet.
+            if getattr(self, '_default_path_said_for', _NOTHING_SAID) != self.duckdb_path:
+                self._default_path_said_for = self.duckdb_path
+                _say_default_db_path_used(type(self).__name__, self.duckdb_path, db_path)
         return DuckDBDataStore(db_path)
 
     def series_summary(self) -> pd.DataFrame:

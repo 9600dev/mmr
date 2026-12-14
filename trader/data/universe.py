@@ -1,7 +1,7 @@
 from dataclasses import fields
 from ib_async.contract import Contract
 from trader.data.data_access import SecurityDefinition
-from trader.data.duckdb_store import DuckDBObjectStore, _default_db_path
+from trader.data.duckdb_store import DuckDBObjectStore, _default_db_path, _say_default_db_path_used
 from typing import cast, Dict, List, Optional, Tuple, Union
 
 import csv
@@ -50,6 +50,7 @@ class UniverseAccessor():
             db_path = duckdb_path
         else:
             db_path = _default_db_path()
+            _say_default_db_path_used(type(self).__name__, duckdb_path, db_path)
         self.library = DuckDBObjectStore(db_path)
         # reverse order
         self.sorted_names = ['LSE', 'ASX', 'NYSE', 'NASDAQ']

@@ -207,6 +207,25 @@ def _default_db_path() -> str:
     return os.path.join(os.path.expanduser('~'), '.mmr', 'data.duckdb')
 
 
+def _say_default_db_path_used(store: str, given: object, default: str) -> None:
+    """The one line a store logs when it opens the default file in place of its path.
+
+    The stores built on a ``duckdb_path`` (the catalogue accessor, the tick and
+    object stores) use it as given only when it ends in ``.duckdb`` or starts
+    with ``/`` or ``~``; anything else - an empty path, ``data/mmr.db`` -
+    selects ``_default_db_path()``. Until 2026-12-15 nothing said so: a service
+    configured with such a path read an empty catalogue from the default file
+    while its journals used the path as typed. This REPORTS the replacement and
+    changes nothing about it (which file is opened is the caller's, before and
+    after; whether such a path should be refused is an open owner decision).
+    """
+    logging.error(
+        '%s was given the database path %r, which it does not use (a path is used as given '
+        'only when it ends in .duckdb or starts with / or ~): it is using the default file '
+        '%s in its place. Nothing is read from or written to the path it was given.',
+        store, given, default)
+
+
 class DuckDBDataStore(DataStore):
     """Time-series data storage backed by DuckDB.
 
