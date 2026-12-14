@@ -52,6 +52,7 @@ from hypothesis import example, given, settings, strategies as st
 from ib_async import Contract, Order, OrderStatus, Position, Trade
 
 from trader.trading.gate_valuation import _added_in_order, _same_number, aggregate_exposure, opening_position
+from trader.trading.executioner import WorkingOrdersUnreadableError
 from trader.trading.trading_runtime import Trader
 
 ACCOUNT = 'DU1'
@@ -90,6 +91,14 @@ def runtime(sizes=(), *, rows=None, working=()):
     answered = list(rows) if rows is not None else [Position(ACCOUNT, AMD, size, 10.0) for size in sizes]
     trader.get_positions = lambda: list(answered)
     trader.client = SimpleNamespace(ib=SimpleNamespace(openTrades=lambda: list(working)))
+    return trader
+
+
+def the_classifiers_reader_put_back(trader):
+    """The tree before this change, on one trader: the concentration check
+    read the exit classifier's figure, for the number and for whether the
+    working-order book is read."""
+    trader._opening_position_read = lambda conid: (trader._signed_position(conid),) * 2
     return trader
 
 
@@ -478,16 +487,127 @@ class TestTheExposureTheGateIsHanded:
     def test_a_size_less_row_makes_the_exposure_nan_on_either_side(self, sizes, action):
         assert math.isnan(runtime(sizes).aggregate_position_value(AMD, action, 10, 100.0))
 
-    def test_with_the_position_unknown_the_working_order_book_is_not_read(self):
-        """As for a read that fails: the book is not consulted for a number
-        that cannot be produced, so an unreadable book cannot turn "the
-        position is unknown" into another refusal."""
+    def test_with_the_position_read_failed_the_working_order_book_is_not_read(self):
+        """As it was: the book is not consulted when the position could not
+        be READ, so an unreadable book cannot turn that into another refusal."""
         def not_read():
-            raise AssertionError('the working-order book was read for an exposure that cannot be computed')
+            raise AssertionError('the working-order book was read although the position read failed')
 
-        trader = runtime([None])
+        def failed():
+            raise ConnectionError('positions unavailable')
+
+        trader = runtime()
+        trader.get_positions = failed
         trader.client.ib = SimpleNamespace(openTrades=not_read)
         assert math.isnan(trader.aggregate_position_value(AMD, 'BUY', 10, 100.0))
+        assert math.isnan(the_classifiers_reader_put_back(trader).aggregate_position_value(AMD, 'BUY', 10, 100.0))
+
+    @pytest.mark.parametrize('sizes', [[None], [100, None], [None, -40], [None, None]])
+    def test_beside_a_size_less_row_an_unreadable_book_is_still_raised(self, sizes):
+        """The decision changed the number, not the book. While a size-less
+        row counted as nothing held the working orders were read beside it,
+        and a book that could not be read refused the order on both paths.
+        For an order whose concentration is not looked at - a currency pair -
+        that is the ONLY refusal there is: with the book left unread beside
+        such a row, BUY 20,000 EUR.USD at market was sent where it had been
+        refused. (The review of this unit measured it; the paths are
+        tests/test_opening_position_order_paths.py.)"""
+        def unreadable():
+            raise ConnectionError('socket closed')
+
+        outcomes = []
+        for before in (True, False):
+            trader = runtime(sizes)
+            trader.client.ib = SimpleNamespace(openTrades=unreadable)
+            if before:
+                the_classifiers_reader_put_back(trader)
+            with pytest.raises(WorkingOrdersUnreadableError) as raised:
+                trader.aggregate_position_value(AMD, 'BUY', 10, 100.0)
+            outcomes.append(str(raised.value))
+        assert outcomes[0] == outcomes[1] and 'working orders unreadable' in outcomes[0]
+
+    def test_beside_a_size_less_row_a_working_order_of_unreadable_quantity_is_still_the_coordinators_unknown(self):
+        """The other error the book can raise: an order the coordinator's list
+        holds whose quantity cannot be read. As it was beside such a row."""
+        unread = working('BUY', 30, 901)
+        unread.order.totalQuantity = None
+        for before in (True, False):
+            trader = runtime([None], working=[unread])
+            if before:
+                the_classifiers_reader_put_back(trader)
+            with pytest.raises(RuntimeError, match='UNKNOWN: competing reduction quantity is unreadable'):
+                trader.aggregate_position_value(AMD, 'BUY', 10, 100.0)
+
+    def test_beside_a_size_less_row_a_book_that_can_be_read_changes_nothing_the_answer_is_nan(self):
+        read = []
+        trader = runtime([None])
+        trader.client.ib = SimpleNamespace(openTrades=lambda: read.append(1) or [working('BUY', 30, 901)])
+        assert math.isnan(trader.aggregate_position_value(AMD, 'BUY', 10, 100.0))
+        assert read                                                     # ... and the book was read for it
+
+    @pytest.mark.parametrize(('sizes', 'quantity'), [
+        ([NAN, None], 10),          # the classifier's figure is not a number: the book was not read
+        ([INF, None], 10),
+        ([None], 0),                # an order with no size: nor then
+        ([None], -5),
+    ])
+    def test_the_book_is_read_beside_a_size_less_row_exactly_when_it_was(self, sizes, quantity):
+        def not_read():
+            raise AssertionError('the working-order book was read where it was not read before')
+
+        for before in (True, False):
+            trader = runtime(sizes)
+            trader.client.ib = SimpleNamespace(openTrades=not_read)
+            if before:
+                the_classifiers_reader_put_back(trader)
+            assert math.isnan(trader.aggregate_position_value(AMD, 'BUY', quantity, 100.0))
+
+    @pytest.mark.parametrize('sizes', [[], [100], [None], [100, None]])
+    def test_the_position_is_read_once_for_both_answers(self, sizes):
+        """One read decides the number and whether the book is read. Two could
+        disagree, and a read that fails once must stay the failed read it was:
+        no book, NaN."""
+        trader = runtime(sizes)
+        answer, reads = trader.get_positions, []
+        trader.get_positions = lambda: reads.append(1) or answer()
+        trader.aggregate_position_value(AMD, 'BUY', 10, 100.0)
+        assert len(reads) == 1
+
+        def fails_once():
+            reads.append(1)
+            if len(reads) == 2:
+                raise ConnectionError('positions unavailable')
+            return answer()
+
+        def not_read():
+            raise AssertionError('the working-order book was read although the position read failed')
+
+        trader.get_positions = fails_once
+        trader.client.ib = SimpleNamespace(openTrades=not_read)
+        assert math.isnan(trader.aggregate_position_value(AMD, 'BUY', 10, 100.0))
+        assert len(reads) == 2
+
+    @pytest.mark.parametrize(('sizes', 'both'), [
+        ([], (0.0, 0.0)),
+        ([100, -40], (60.0, 60.0)),
+        ([None], (None, 0.0)),
+        ([100, None], (None, 100.0)),
+        ([None, Decimal('-40')], (None, -40.0)),
+        ([1e16, None, 1.0, -1e16], (None, 0.0)),        # added in order, as the classifier adds
+    ])
+    def test_the_second_answer_of_the_read_is_the_classifiers_figure_of_the_same_rows(self, sizes, both):
+        trader = runtime(sizes)
+        assert trader._opening_position_read(AMD.conId) == both
+        assert trader._opening_position_read(AMD.conId)[1] == trader._signed_position(AMD.conId)
+        assert trader._opening_position(AMD.conId) == both[0]
+
+    def test_a_failed_read_is_unknown_in_both_answers(self):
+        def failed():
+            raise ConnectionError('positions unavailable')
+
+        trader = runtime()
+        trader.get_positions = failed
+        assert trader._opening_position_read(AMD.conId) == (None, None)
 
     @pytest.mark.parametrize(('sizes', 'action', 'expected'), [
         ([], 'BUY', (10 + 30) * 10.0),                      # flat: the order and what is working on its side
@@ -576,7 +696,7 @@ class TestTheClassifierIsNotAsked:
         def not_asked(conid):
             raise AssertionError('the opening side\'s reader was asked to classify an order')
 
-        trader._opening_position = not_asked
+        trader._opening_position = trader._opening_position_read = not_asked
         assert trader.order_reduces_exposure(AMD, 'SELL', 60) is True
         assert trader.split_for_order(AMD, 'SELL', 60).reduce_qty == 60.0
 

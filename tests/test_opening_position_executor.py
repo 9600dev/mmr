@@ -90,7 +90,7 @@ def _the_servers_read_fails(ctx):
 
 def _the_classifiers_reader_put_back(ctx):
     """The tree before this change (tests/test_opening_position_order_paths.py)."""
-    ctx.server._opening_position = ctx.server._signed_position
+    ctx.server._opening_position_read = lambda conid: (ctx.server._signed_position(conid),) * 2
 
 
 def _exit_stamps(ctx) -> dict:

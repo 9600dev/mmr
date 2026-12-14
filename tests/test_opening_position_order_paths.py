@@ -46,11 +46,24 @@ first positions sync"), and it is pinned here by name so that it cannot be
 mistaken for an accident. It ends when the position read states a size: the
 same SELL is then an exit and no gate is asked.
 
-THE DIFFERENTIAL. ``Trader._opening_position`` is the only thing this change
-gave the order path. Putting the classifier's reader back in its place on one
-trader is the tree before the change (checked against that tree itself: 3,444
-scenarios, identical), so section 6 runs every scenario of a table both ways
-and holds the difference to exactly the sentence above.
+THE DIFFERENTIAL. ``Trader._opening_position_read`` is the only thing this
+change gave the order path: one position read, answering the position an
+opening is valued against (``Trader._opening_position``) and the classifier's
+figure of the same rows, which decides whether the working-order book is read.
+Putting the classifier's reader back for both on one trader is the tree before
+the change (checked against that tree itself: 3,444 scenarios, identical), so
+section 6 runs every scenario of a table both ways and holds the difference to
+exactly the sentence above.
+
+THE BOOK IS READ AS IT WAS. The first build of this change stopped reading the
+working-order book beside a size-less row ("the answer is NaN anyway"). For a
+stock that only changed the words of the refusal. For a currency pair, whose
+concentration is not looked at, an unreadable book had been the ONLY refusal:
+BUY 20,000 EUR.USD at market beside a size-less row, ``openTrades`` raising,
+was refused on both paths before and SENT after (found by the review of the
+unit). The book is read beside such a row exactly when it was read before, and
+sections 3 and 6 hold that: with the book unreadable, nothing at all differs
+from the tree before the change.
 """
 import ast
 import asyncio
@@ -109,9 +122,15 @@ def _remembered(trader, rows):
         trader.portfolio.add_position(Position(account or trader.ib_account, contract, size, 10.0))
 
 
-def book(live=(), cache=(), synced=True, fails=False, hand_built=None, unreadable=False):
-    """A position book, as a function that arranges a trader's read of it."""
+def book(live=(), cache=(), synced=True, fails=False, hand_built=None, unreadable=False, no_orders_listed=False):
+    """A position book, as a function that arranges a trader's read of it.
+    ``no_orders_listed``: and the session cannot list its open orders - the
+    working-order book is unreadable."""
     def arrange(trader):
+        if no_orders_listed:
+            def unlisted():
+                raise ConnectionError('socket closed')
+            trader.client.ib.openTrades = unlisted
         _the_brokers_table(trader, live, synced)
         _remembered(trader, cache)
         if fails:
@@ -131,6 +150,8 @@ def book(live=(), cache=(), synced=True, fails=False, hand_built=None, unreadabl
 # The state of the defect: the connection has not synced and the cache's last
 # word on the instrument is a message without a size.
 NO_SIZE = book(synced=False, cache=[(None, S, None)])
+# ... and the working-order book cannot be read.
+NO_SIZE_AND_NO_BOOK = book(synced=False, cache=[(None, S, None)], no_orders_listed=True)
 
 
 def _as_the_real_store_selects(store):
@@ -188,7 +209,7 @@ def the_classifiers_reader_put_back(trader):
     """The tree before this change: the concentration check read the exit
     classifier's figure. (Measured against that tree: identical in all 3,444
     scenarios of the unit's differential.)"""
-    trader._opening_position = trader._signed_position
+    trader._opening_position_read = lambda conid: (trader._signed_position(conid),) * 2
     return trader
 
 
@@ -314,8 +335,8 @@ async def test_a_hand_built_size_that_is_not_a_number_never_reaches_the_valuatio
     words and the opening side's reader is not asked at all."""
     trader = desk(book(hand_built=[(S, size)]))
     asked = []
-    reader = trader._opening_position
-    trader._opening_position = lambda conid: asked.append(conid) or reader(conid)
+    reader = trader._opening_position_read
+    trader._opening_position_read = lambda conid: asked.append(conid) or reader(conid)
 
     result = await ORDER_PATHS[path](trader, S, 'BUY', 10, 9.00)
 
@@ -377,14 +398,11 @@ async def test_an_option_opening_beside_a_size_less_option_row_is_refused(desk, 
     assert at_the_broker(trader) == ['LMT BUY 10 AUDIT limit 9 [open]']
 
 
-@pytest.mark.parametrize('path', ['direct', 'expressive'])
-@pytest.mark.parametrize('unknown', ['a row with no size', 'the read fails'])
-def test_a_currency_pair_is_placed_as_it_is_when_the_position_read_fails(path, unknown):
-    """A pair's concentration is not checked (owner decision 18 pins that
-    exemption), so the exposure - a number or not - is never looked at: an
-    opening pair order beside a size-less row goes out, exactly as it does
-    when the position cannot be read at all. This change gives a size-less
-    row the meaning of a failed read; it adds no check of its own."""
+def _a_pair_beside(unknown, book_unreadable=False, before=False):
+    """The non-stock harness's trader for EUR.USD (1,000,000 account), its
+    position read answering a row with no size or failing, and - when asked -
+    a session whose open orders cannot be listed. ``before``: with the
+    classifier's reader put back."""
     contract = pair()
     trader = started_trader(contract, held=0, portfolio_value=1_000_000)
     if unknown == 'a row with no size':
@@ -393,9 +411,79 @@ def test_a_currency_pair_is_placed_as_it_is_when_the_position_read_fails(path, u
         def failed():
             raise ConnectionError('positions unavailable')
         trader.get_positions = failed
+    if book_unreadable:
+        def unlisted():
+            raise ConnectionError('socket closed')
+        trader.client.ib.openTrades = unlisted
+    return (the_classifiers_reader_put_back(trader) if before else trader), contract
+
+
+@pytest.mark.parametrize('path', ['direct', 'expressive'])
+@pytest.mark.parametrize('unknown', ['a row with no size', 'the read fails'])
+def test_a_currency_pair_is_placed_as_it_is_when_the_position_read_fails(path, unknown):
+    """A pair's concentration is not checked (owner decision 18 pins that
+    exemption), so the exposure - a number or not - is never looked at: an
+    opening pair order beside a size-less row goes out, exactly as it does
+    when the position cannot be read at all. This change gives a size-less
+    row the meaning of a failed read; it adds no check of its own."""
+    trader, contract = _a_pair_beside(unknown)
     result = run(send(trader, path, contract, 'BUY', 20_000))
     assert result.is_success(), result.error
     assert placed_orders(trader) == [('BUY', 20_000.0, 'MKT')]
+
+
+@pytest.mark.parametrize('path', ['direct', 'expressive'])
+def test_a_currency_pair_beside_a_size_less_row_is_still_refused_when_the_working_orders_cannot_be_read(path):
+    """... and it takes no check away. The exposure of a pair is never looked
+    at, but computing it reads the working-order book, and a book that cannot
+    be read refuses the order - beside a size-less row as beside any position
+    that was read. The first build of this change left the book unread there
+    ("the answer is NaN anyway") and this order was SENT. Refused, in the
+    words it was refused in before, and nothing at the broker."""
+    replies = []
+    for before in (True, False):
+        trader, contract = _a_pair_beside('a row with no size', book_unreadable=True, before=before)
+        result = run(send(trader, path, contract, 'BUY', 20_000))
+        assert not result.is_success(), 'a pair order was sent with the working-order book unreadable'
+        assert placed_orders(trader) == []
+        assert 'concentration unevaluable' in str(result.error), result.error
+        assert 'UNKNOWN: working orders unreadable' in str(result.error), result.error
+        replies.append((str(result.error).splitlines()[0], getattr(result, 'not_submitted', None)))
+    assert replies[0] == replies[1]
+
+
+@pytest.mark.parametrize('path', ['direct', 'expressive'])
+def test_a_currency_pair_whose_position_read_fails_is_placed_whatever_the_book_as_it_was(path):
+    """The neighbouring cell, left exactly as it was: with the position read
+    FAILED the book is not consulted, before this change or after it, so an
+    unreadable book refuses nothing there."""
+    for before in (True, False):
+        trader, contract = _a_pair_beside('the read fails', book_unreadable=True, before=before)
+        result = run(send(trader, path, contract, 'BUY', 20_000))
+        assert result.is_success(), result.error
+        assert placed_orders(trader) == [('BUY', 20_000.0, 'MKT')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize(('action', 'quantity', 'limit'), OPENINGS)
+async def test_a_stock_opening_beside_a_size_less_row_and_an_unreadable_book_is_refused_for_the_book_as_it_was(
+        desk, path, action, quantity, limit):
+    """Refused before for the book, refused now for the book: the same first
+    line, nothing sent, and the gate is not asked (the read of the book comes
+    before it)."""
+    replies = []
+    for before in (True, False):
+        trader = desk(NO_SIZE_AND_NO_BOOK)
+        if before:
+            the_classifiers_reader_put_back(trader)
+        seen = judged(trader)
+        result = await ORDER_PATHS[path](trader, S, action, quantity, limit)
+        assert not result.is_success() and 'working orders unreadable' in str(result.error), result.error
+        assert trader.placed == [] and submissions(trader) == [] and seen == []
+        replies.append((_INTENT_ID.sub('*', str(result.error)).splitlines()[0],
+                        getattr(result, 'not_submitted', None)))
+    assert replies[0] == replies[1]
 
 
 # ---------------------------------------------------------------------------
@@ -717,8 +805,10 @@ async def _observe(directory, arrange, order, beside, old_reader):
             assert (await beside(trader)).is_success()
             seen.clear()
         arrange(trader)
-        reader = trader._signed_position if old_reader else trader._opening_position
-        trader._opening_position = lambda conid: asked.append(conid) or reader(conid)
+        if old_reader:
+            the_classifiers_reader_put_back(trader)
+        reader = trader._opening_position_read
+        trader._opening_position_read = lambda conid: asked.append(conid) or reader(conid)
         try:
             reply = _reply(await order(trader))
         except Exception as ex:                      # an RPC handler that raises: the same on both readers
@@ -792,6 +882,41 @@ def test_putting_the_classifiers_reader_back_changes_nothing_but_an_opening_besi
         assert differences == [], f'{book_name}: no row of this book states no size, yet these differ: {differences}'
     else:
         assert differences, f'{book_name}: an opening beside a size-less row was not refused'
+
+
+UNREADABLE_BOOKS = {
+    'not synced: remembers a size-less row': NO_SIZE_AND_NO_BOOK,
+    'hand-built: [100, no size]': book(hand_built=[(S, 100), (S, None)], no_orders_listed=True),
+    'hand-built: [no size, -40]': book(hand_built=[(S, None), (S, -40)], no_orders_listed=True),
+    'the read raises and so does the cache': book(unreadable=True, no_orders_listed=True),
+    'synced: long 100': book(live=[(S, 100)], no_orders_listed=True),
+}
+
+
+@pytest.mark.parametrize('book_name', sorted(UNREADABLE_BOOKS))
+def test_with_the_working_order_book_unreadable_nothing_differs_from_before(book_name):
+    """Every order of the table, in a book whose position rows are as named
+    and whose working orders cannot be listed: what reaches the broker, every
+    cancel, the reply and what the gate is handed are what they were with the
+    classifier's reader in the concentration check - the size-less row
+    included. (There the first build of this change no longer read the book,
+    and what an unreadable book had refused went on to the gate: a refusal in
+    other words for a stock, and for an order whose concentration is not
+    looked at, a send.)"""
+    arrange = UNREADABLE_BOOKS[book_name]
+    compared = 0
+    with tempfile.TemporaryDirectory() as scratch:
+        for number, (order_name, beside) in enumerate(SCENARIOS):
+            name = order_name + (f' | beside: {beside}' if beside else '')
+            order, before_it = ORDERS[order_name], BESIDE.get(beside)
+            now, asked = asyncio.run(_observe(Path(scratch) / f'now{number}', arrange, order, before_it, False))
+            if not asked:
+                assert _openings(now) == [], name
+                continue
+            before, _ = asyncio.run(_observe(Path(scratch) / f'before{number}', arrange, order, before_it, True))
+            assert now == before, f'{name}: {now} / {before}'
+            compared += 1
+    assert compared, f'{book_name}: no order of the table asked for a valuation'
 
 
 def test_the_books_named_as_holding_a_size_less_row_are_the_ones_that_do():
@@ -1005,9 +1130,12 @@ class TestWhoReadsWhichReader:
         coordinates a reduction or places a protective order can have started
         to read it - there it would answer "unknown" for an order already
         classified as an exit."""
-        assert _scopes_that_name('_opening_position') == {(RUNTIME, 'Trader.aggregate_position_value'): 1}
-        # ... and the pure rule under it is called by that reader alone.
-        assert _scopes_that_name('opening_position') == {(RUNTIME, 'Trader._opening_position'): 1}
+        assert _scopes_that_name('_opening_position_read') == {
+            (RUNTIME, 'Trader.aggregate_position_value'): 1,
+            (RUNTIME, 'Trader._opening_position'): 1}        # the first answer of the same read, by name
+        assert _scopes_that_name('_opening_position') == {}
+        # ... and the pure rule under it is called by that read alone.
+        assert _scopes_that_name('opening_position') == {(RUNTIME, 'Trader._opening_position_read'): 1}
 
     def test_the_concentration_check_no_longer_reads_the_classifiers_reader(self):
         readers = _scopes_that_name('_signed_position')

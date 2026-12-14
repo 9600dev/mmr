@@ -1896,19 +1896,28 @@ class Trader():
         ``WorkingOrdersUnreadableError``, the unreadable book both order
         paths refuse an open on.
 
-        The position is read by ``_opening_position``, not by the exit
+        The position is read by ``_opening_position_read``, not by the exit
         classifier's ``_signed_position``: a position row of the instrument
         that states no size makes the position unknown here - NaN, which the
         gate refuses - where the classifier's reader counts it as nothing
         held (owner decision 72; BUG-155). Every other row is read as the
         classifier reads it.
+
+        That decision changed the NUMBER and nothing about the book. Beside
+        a size-less row the working orders are read exactly when they were
+        read while such a row counted as nothing held, so a book that cannot
+        be read is still raised there. For an order whose concentration is
+        not looked at (a currency pair) that is the only refusal there is in
+        that state. The answer is NaN either way.
         """
-        held = self._opening_position(int(contract.conId or 0))
+        held, as_classified = self._opening_position_read(int(contract.conId or 0))
         pending = 0.0
         every = 0.0
-        # The book is only read for an exposure that can be computed: with the
-        # position unreadable the answer is NaN whatever is working.
-        if exposure_readable(held, quantity):
+        # The book is only read when the position was READ (and the order has
+        # a size): with the read failed the answer is NaN whatever is working.
+        # ``as_classified``, not ``held``: a size-less row makes ``held``
+        # unknown, and the book was read beside one before it did.
+        if exposure_readable(as_classified, quantity):
             for trade in self.working_trades(contract):
                 order = trade.order
                 if str(order.action).upper() == str(action).upper():
@@ -2107,25 +2116,58 @@ class Trader():
         for concentration on the add alone (BUG-155; owner decision 72: "a
         row with no size is unknown for opens").
 
-        ONLY ``aggregate_position_value`` reads this, for an order - or the
-        half of one - the server has already classified as opening exposure.
-        ``order_reduces_exposure``, ``split_for_order`` and reduction
-        coordination keep ``_signed_position``: answering None there would
-        raise the coordinator's UNKNOWN for an order already classified as an
-        exit, and the decision is for the opening side only.
+        ONLY ``aggregate_position_value`` takes this answer (with a second
+        one from the same read: ``_opening_position_read``), for an order -
+        or the half of one - the server has already classified as opening
+        exposure. ``order_reduces_exposure``, ``split_for_order`` and
+        reduction coordination keep ``_signed_position``: answering None
+        there would raise the coordinator's UNKNOWN for an order already
+        classified as an exit, and the decision is for the opening side only.
+        """
+        return self._opening_position_read(conid)[0]
+
+    def _opening_position_read(self, conid: int) -> Tuple[Optional[float], Optional[float]]:
+        """One position read, two answers for ``aggregate_position_value``:
+        ``(the position an opening is valued against, the same rows as the
+        exit classifier adds them)``.
+
+        The first is ``_opening_position``'s answer: None when a row of the
+        instrument states no size, or when the read fails.
+
+        The second is None ONLY when the read fails. It is what
+        ``_signed_position`` makes of the rows this read returned - a
+        size-less row counted as 0.0 - and it decides one thing: whether the
+        working-order book is read. That figure decided it before the opening
+        side had a reader of its own, and a book that could not be read
+        beside a size-less row refused the order. Decided on the first
+        answer, the book is not read there, and an order whose concentration
+        is not looked at - a currency pair - is SENT where it was refused
+        (measured on both order paths: size-less row, ``openTrades`` raising,
+        BUY 20,000 EUR.USD at market). Where every row states a size the two
+        answers are one number.
+
+        One read for both, never two: a second read can disagree with the
+        first, and a failed read must stay exactly the state it was (no
+        book read, NaN).
         """
         try:
             positions = self.get_positions()
         except Exception as ex:
             logging.warning('could not read broker positions to value an opening order: %s', ex)
-            return None
+            return None, None
         sizes: list = []
         for p in positions or []:
             c = getattr(p, 'contract', None)
             # get_positions owns account filtering at the broker/cache boundary.
             if c is not None and int(getattr(c, 'conId', 0) or 0) == conid:
                 sizes.append(getattr(p, 'position', 0.0))
-        return opening_position(sizes)
+        held = opening_position(sizes)
+        if held is not None:
+            return held, held
+        as_classified = 0.0
+        for size in sizes:
+            as_classified += float(size or 0.0)        # _signed_position's own line
+        return None, as_classified
 
     def order_reduces_exposure(self, contract: Contract, action: str, quantity: float) -> bool:
         """The single server-side EXIT-CLASS predicate: True iff placing
