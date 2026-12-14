@@ -89,13 +89,28 @@ def at_the_prompt(mmr):
     logging.getLogger('trading_runtime').error('TRADER-NAMED')
 
 
+def when_the_interpreter_exits():
+    logging.getLogger('trader.sdk').error('FROM-AN-ATEXIT-HOOK')
+    logging.getLogger('trading_runtime').error('FROM-AN-ATEXIT-HOOK')
+
+
 cli.MMR = Sdk
 cli.repl = at_the_prompt
 sys.argv = ['mmr'] + %(argv)r
 cli.main()
+# The command is over and the process is not: a thread still running, an atexit
+# hook, asyncio's 'Task was destroyed' at shutdown all log from here on. (The
+# hook is registered after logging's own, so it runs BEFORE the handlers are
+# closed: a record that is let through is written.)
+import atexit
+atexit.register(when_the_interpreter_exits)
+logging.getLogger('trader.sdk').error('AFTER-MAIN-RETURNED')
+logging.getLogger('trading_runtime').error('AFTER-MAIN-RETURNED')
+logging.getLogger().critical('AFTER-MAIN-RETURNED')
 '''
 EVERY_LINE = [LEDGER_LINE, 'TRADER-NAMED', 'STRATEGY-NAMED', 'DATA-NAMED', 'AFTER-A-LATE-IMPORT', 'VENDOR-LINE',
               'NO-HANDLER-OF-ITS-OWN']
+AFTER_THE_COMMAND = ['AFTER-MAIN-RETURNED', 'FROM-AN-ATEXIT-HOOK']
 
 
 class Ran:
@@ -112,7 +127,8 @@ class Ran:
     def no_record_on_standard_error(self) -> None:
         """Not `== ''`: an interpreter may say something of its own there (a
         deprecation warning of a library). No record, and no traceback."""
-        for text in EVERY_LINE + ['AN-INFO-LINE', 'AT-THE-PROMPT', 'Traceback', '--- Logging error ---']:
+        for text in EVERY_LINE + AFTER_THE_COMMAND + ['AN-INFO-LINE', 'AT-THE-PROMPT', 'Traceback',
+                                                      '--- Logging error ---']:
             assert text not in self.err, self.err[-2000:]
 
     def files(self) -> dict:
@@ -173,6 +189,32 @@ def test_the_prompt_keeps_its_records_too(tmp_path):
     lines = ran.command_line_log()
     assert len(lines) == 2 and all(f'[mmr (interactive) pid={ran.pid}]' in line for line in lines)
     assert 'AT-THE-PROMPT' in lines[0] and 'TRADER-NAMED' in lines[1]
+    assert list(ran.files()) == ['cli.log']
+
+
+@pytest.mark.parametrize('argv', [['--json', 'status'], ['status'], []], ids=['json', 'table', 'the prompt'])
+def test_what_is_logged_once_the_command_is_over_reaches_no_screen_and_no_file(tmp_path, argv):
+    """main() has returned and the process lives on for a moment: a thread that
+    is still running, an atexit hook, asyncio's 'Task was destroyed' at
+    shutdown. Logging used to be OFF for the whole process, so none of that
+    was ever on the screen. It still is not: an ERROR logged after main()
+    returned and one from an atexit hook are on neither stream, and `--json`
+    is still ONE document. It is not put in a file either: the command line's
+    file holds what the command logged, and what came after it makes no
+    service-named file."""
+    ran = Ran(argv, tmp_path)
+
+    for text in AFTER_THE_COMMAND:
+        assert text not in ran.out, ran.out[-2000:]
+    ran.no_record_on_standard_error()
+    if argv == ['--json', 'status']:
+        assert json.loads(ran.out) == {'data': {'ok': True}, 'title': 'Status'}
+    if not argv:
+        assert ran.out == ''
+
+    lines = ran.command_line_log()
+    assert len(lines) == (len(EVERY_LINE) if argv else 2)
+    assert [line for line in lines if any(text in line for text in AFTER_THE_COMMAND)] == []
     assert list(ran.files()) == ['cli.log']
 
 
@@ -300,6 +342,8 @@ def test_main_leaves_this_process_as_it_found_it(entry_point):
         assert [line for line in run_log(entry_point) if 'AFTERWARDS' in line] == []
     finally:
         root.removeHandler(hears)
+        if logging_helper._command_line_restore is not None:             # a failure here is not the next test's
+            logging_helper._command_line_restore()
 
 
 def test_the_prompt_leaves_this_process_as_it_found_it(entry_point, monkeypatch):
