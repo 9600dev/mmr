@@ -35,13 +35,14 @@ For every cell of that table:
      held back for a record (H2).
   6. A caller does not know when an outage ends. Sent again WHILE storage is
      still down, the same intent never puts an order at the broker twice
-     either. For an order that only opens this holds. For every order that
-     reduces it is FALSE today (NEW-WP24-A, a strict xfail): the journal that
-     would answer "already sent" is the thing that is down, and a reduction is
-     let through without it. What does hold for such a resend, and is pinned:
-     it adds no opening order, and what it leaves working never exceeds the
-     position plus the opening half that was asked for - a second reduction,
-     not an oversell.
+     either - an order that only opens, and every order that reduces. The
+     journal that would answer "already sent" is the thing that is down, and a
+     reduction is let through without it; what refuses the resend is the
+     process itself, which remembers the intent ids under which it reserved
+     an order (owner decision 62; until then the reduction went out a second
+     time - NEW-WP24-A). Also pinned for such a resend: it adds no opening
+     order, and what it leaves working never exceeds the position plus the
+     opening half that was asked for.
   7. A reply that says the order is placed - a success that says neither
      UNKNOWN nor PARTIAL - means the WHOLE order is at the broker. An order
      through zero of which only the reduction is there says so, and a reply
@@ -469,15 +470,6 @@ def _order_ids_in(reply):
 # storage as it was left.
 # ---------------------------------------------------------------------------
 
-_NEW_WP24_A = (
-    'NEW-WP24-A (found in the review of WP-24; in neither gap register; it belongs with G19): the same EXIT '
-    'intent sent again while the journal is still down is placed a second time and answered success. The '
-    'resend\'s durable claim, or its read of the row, raises; the order reduces exposure; and the in-memory '
-    'emergency journal has never seen an intent whose first send was claimed durably '
-    '(trading_runtime.py:2326-2351; the arm that answers the first send is 2383-2392). Measured: SELL 60 of 100 '
-    'long - the first order cancelled and a second placed; SELL 40 of 100 - two working orders, 80 shares on '
-    'offer where 40 were asked for once. Never more than the position')
-
 #: conId -> the size of the position held in it (the book of ``_trader``).
 _HELD = {_LONG.conId: 100.0, _SHORT.conId: 40.0, _CALLS.conId: 3.0}
 _NOT_WORKING = ('Cancelled', 'ApiCancelled', 'Inactive', 'Filled')
@@ -549,9 +541,7 @@ class TestTheSameIntentSentAgainWhileStorageIsStillDown:
         assert any(cell.at_broker_when_storage_failed for cell in cells)
         assert any(cell.at_broker for cell in cells), 'no cell had an order at the broker before its resend'
 
-    @pytest.mark.parametrize('scenario', [
-        pytest.param(name, marks=[pytest.mark.xfail(strict=True, raises=AssertionError, reason=_NEW_WP24_A)]
-                     if spec[4] else []) for name, spec in SCENARIOS.items()])
+    @_SCENARIOS
     @pytest.mark.asyncio
     async def test_it_never_puts_an_order_at_the_broker_twice(self, scenario, tmp_path_factory):
         cells = await _resends(scenario, tmp_path_factory)
