@@ -12590,8 +12590,10 @@ def _handle_data_backup(args: argparse.Namespace):
     cfg = Container.instance().config()
     duckdb_path = _os.path.expanduser(cfg.get('duckdb_path', '') or '')
     if not duckdb_path:
-        msg = 'duckdb_path not configured — nothing to back up'
-        print(_json_dumps({'success': False, 'message': msg}) if _json_mode else msg)
+        # Through the helper `data compact` uses on its twin of this branch: a
+        # night on which nothing was backed up is a failed job. In text mode -
+        # how the nightly job runs - it was a bare print and exit status 0.
+        print_status('duckdb_path not configured — nothing to back up', success=False)
         return
     data_dir = _Path(duckdb_path).parent
     backup_dir = data_dir.parent / 'backups'

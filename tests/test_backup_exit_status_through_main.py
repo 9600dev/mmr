@@ -12,6 +12,8 @@ file runs the command line itself and reads the status the process ends with.
     the link still names the previous snapshot, nothing is pruned, and an
     empty database volume would be seeded from the older one. The process
     ended 0 and printed "latest → <backups>/latest".
+  * BUG-378 - no database path configured: the job, which runs in text mode,
+    printed that there is nothing to back up and the process ended 0.
 """
 from __future__ import annotations
 
@@ -138,3 +140,29 @@ def test_what_is_copied_linked_and_pruned_on_a_healthy_night_is_what_it_was(inst
         assert written == 'before_upgrade' and data['pruned'] == []
         assert (install.backups / 'latest').resolve().name == LAST_NIGHT
     assert sorted(path.name for path in Path(data['dir']).iterdir()) == ['manifest.json', 'mmr.duckdb']
+
+
+# ── BUG-378 ──────────────────────────────────────────────────────────────────
+
+def _everything_under(top: Path) -> list:
+    return sorted(str(path.relative_to(top)) for path in top.rglob('*'))
+
+
+@pytest.mark.parametrize('output', ['json', 'text'])
+@pytest.mark.parametrize('flags', [('--keep', '7'), ('--name', 'before_upgrade')], ids=['automatic', 'named'])
+def test_the_job_ends_non_zero_when_no_database_path_is_configured_and_creates_nothing(install, flags, output):
+    """A trader.yaml that has lost its `duckdb_path` line. In text mode - how
+    pycron runs the job - the process ended 0; with --json it ended 1 before
+    the repair too (control)."""
+    install.config.clear()
+    before = _everything_under(install.backups.parent)
+
+    result = _run((['--json'] if output == 'json' else []) + ['data', 'backup', *flags])
+
+    assert result.returncode == 1, 'the scheduler records a night with no backup as backed up'
+    assert _everything_under(install.backups.parent) == before, 'something was created or removed'
+    if output == 'json':
+        assert json.loads(result.stdout) == {
+            'success': False, 'message': 'duckdb_path not configured — nothing to back up'}
+    else:
+        assert _words(result.stdout) == _words('duckdb_path not configured — nothing to back up')

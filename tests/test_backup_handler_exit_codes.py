@@ -40,6 +40,9 @@ Fixed with its tests written first (seen failing on the tree before it):
     names. The --name half (a named backup prints that line too) is pinned
     as a strict expected failure and handed back: two landed tests of
     decision 52 require the line for --name.
+  * BUG-378 - with no database path configured the handler, in text mode,
+    printed that there is nothing to back up and ended 0. It reports through
+    the helper `data compact` uses: exit status 1.
 """
 import argparse
 import ast
@@ -471,16 +474,62 @@ def test_latest_as_a_directory_is_a_real_night_on_which_the_link_cannot_be_moved
     assert f'{backups}/latest is not a link' in db_backup.latest_not_moved(summary, backups, None)
 
 
-def test_today_an_unconfigured_database_path_is_a_message_and_exit_status_zero(install, monkeypatch):
-    """PIN of today's behaviour (WP-25 finding), not a requirement: with no
-    `duckdb_path` the nightly job backs up nothing and still exits 0."""
-    monkeypatch.setattr(Container, 'instance', classmethod(lambda cls: SimpleNamespace(config=lambda: {})))
+# ── BUG-378: no database path configured ─────────────────────────────────────
 
+UNCONFIGURED = {'no key': {}, 'an empty value': {'duckdb_path': ''}, 'null': {'duckdb_path': None}}
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+@pytest.mark.parametrize('how', sorted(UNCONFIGURED))
+def test_an_unconfigured_database_path_is_a_failed_backup_not_exit_status_zero(install, monkeypatch, how, json_mode):
+    """BUG-378. A trader.yaml that has lost its `duckdb_path` line: the nightly
+    job - which runs in text mode - backed up nothing, said so with a bare
+    print, and ended 0, every night. `data compact` always ended 1 on the
+    same branch. (With --json the exit status was 1 before the repair as
+    well: a `success: false` document records it as it is serialised. Those
+    cases are controls; the test that stood here pinned only that the handler
+    returns, as "today's behaviour, not a requirement".)"""
+    monkeypatch.setattr(Container, 'instance', classmethod(
+        lambda cls: SimpleNamespace(config=lambda: UNCONFIGURED[how])))
+
+    status, output = install.backup(json_mode=json_mode)
+
+    assert _exit_status(status) == 1, 'pycron records a night with no backup as backed up'
+    if json_mode:
+        assert json.loads(output) == {'success': False, 'message': 'duckdb_path not configured — nothing to back up'}
+    else:
+        assert _words(output) == _words('duckdb_path not configured — nothing to back up')
+    assert not install.backups.exists(), 'something was created under the backup directory'
+    assert sorted(path.name for path in install.root.iterdir()) == ['data']
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_an_unconfigured_database_path_does_not_end_the_operators_interactive_session(install, monkeypatch,
+                                                                                    json_mode):
+    """U16's rule for this handler: the failure is recorded, never raised."""
+    monkeypatch.setattr(Container, 'instance', classmethod(lambda cls: SimpleNamespace(config=lambda: {})))
+    monkeypatch.setattr(cli, '_interactive', True)
+
+    status, output = install.backup(json_mode=json_mode)
+
+    assert status is None, f'the handler raised SystemExit({status}) inside the REPL'
+    assert cli._exit_code == 1 and 'nothing to back up' in output
+
+
+def test_the_backup_and_the_compaction_report_an_unconfigured_path_the_same_way(install, monkeypatch, capsys):
+    """The twin branch of `data compact` is the reference: one document shape,
+    one exit status."""
+    monkeypatch.setattr(Container, 'instance', classmethod(lambda cls: SimpleNamespace(config=lambda: {})))
+    monkeypatch.setattr(cli, '_json_mode', True)
+
+    cli._handle_data_compact(argparse.Namespace(db=None, apply=False, discard_old=False))
+    compact, compact_status = json.loads(capsys.readouterr().out), cli._exit_code
+    monkeypatch.setattr(cli, '_exit_code', 0)
     status, output = install.backup()
 
-    assert status is None and json.loads(output) == {
-        'success': False, 'message': 'duckdb_path not configured — nothing to back up'}
-    assert not install.backups.exists()
+    backup = json.loads(output)
+    assert (compact_status, _exit_status(status)) == (1, 1)
+    assert sorted(compact) == sorted(backup) == ['message', 'success'] and compact['success'] is backup['success']
 
 
 # ── BUG-108: the host's shadow of the container volume ───────────────────────
