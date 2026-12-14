@@ -173,3 +173,43 @@ def test_exact_integer_budget_cannot_round_up_to_one_share(price):
         whole_shares_for_notional(10**18 - 1, price)
 
     assert whole_shares_for_notional(10**18, price) == 1
+
+
+# ---------------------------------------------------------------------------
+# order_notional: a number too large to hold is "not evaluable" (BUG-415)
+# ---------------------------------------------------------------------------
+#
+# float() of a whole number no double can hold raises OverflowError, which is
+# neither of the two exceptions order_notional caught around its conversions;
+# the function is deal.safe, so each of these ended in a contract error where
+# it promises (notional, evaluable).
+
+_TOO_LARGE = 10 ** 400
+
+
+class TestANumberTooLargeToHold:
+    def test_the_only_price_candidate_is_not_a_price(self):
+        from trader.trading.order_math import order_notional
+        assert order_notional((_TOO_LARGE,), 1.0) == (0.0, False)
+
+    def test_such_a_candidate_is_skipped_and_the_next_one_is_tried(self):
+        from trader.trading.order_math import order_notional
+        assert order_notional((_TOO_LARGE, 7.0), 2.0) == (14.0, True)
+        assert order_notional((None, _TOO_LARGE, 'abc', 7.0, 9.0), 2.0, 100.0) == (1400.0, True)
+
+    def test_such_a_quantity_is_not_evaluable(self):
+        from trader.trading.order_math import order_notional
+        assert order_notional((7.0,), _TOO_LARGE) == (0.0, False)
+        assert order_notional((7.0,), -_TOO_LARGE) == (0.0, False)
+
+    def test_such_a_multiplier_is_not_evaluable(self):
+        from trader.trading.order_math import order_notional
+        assert order_notional((7.0,), 1.0, _TOO_LARGE) == (0.0, False)
+
+    def test_what_was_evaluable_still_is(self):
+        """The controls beside them: the clauses are about OverflowError only."""
+        from trader.trading.order_math import order_notional
+        assert order_notional((7.0,), 2.0) == (14.0, True)
+        assert order_notional((7.0,), 2.0, 100.0) == (1400.0, True)
+        assert order_notional((7.0,), 10 ** 300) == (7e300, True)       # a whole number a double CAN hold
+        assert order_notional((1e308,), 10.0) == (0.0, False)           # the product overflows: unchanged
