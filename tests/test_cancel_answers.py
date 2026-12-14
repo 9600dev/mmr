@@ -277,3 +277,130 @@ def test_a_connection_error_while_the_client_says_it_is_connected_is_not_reworde
         desk.api.cancel_order(11)
 
     assert raised.value is error
+
+
+# ---------------------------------------------------------------------------
+# BUG-235: the command reads what happened to the order
+# ---------------------------------------------------------------------------
+#
+# As found (b983833c), for every one of the six cases below: "Cancelled order
+# 11", success true, exit status 0 - and one cancel request written to IB,
+# which is as it stays.
+
+def _filled(desk):
+    desk.report(desk.rest(11), 'Filled', 50)
+    return dict(success=False, status='Filled', filled=50.0,
+                words=('Order 11 had already FILLED 50', 'nothing was cancelled', '`mmr portfolio`'))
+
+
+def _part_filled_then_cancelled(desk):
+    desk.report(desk.rest(11), 'Cancelled', 20)
+    return dict(success=False, status='Cancelled', filled=20.0,
+                words=('Order 11 had already FILLED 20 of 50 before it ended (Cancelled)', 'nothing was cancelled',
+                       '`mmr portfolio`'))
+
+
+def _cancelled(desk):
+    desk.report(desk.rest(11), 'Cancelled', 0)
+    return dict(success=True, status='Cancelled', filled=0.0,
+                words=('Order 11 had already ended (Cancelled) with nothing filled', 'nothing was cancelled'))
+
+
+def _inactive(desk):
+    desk.report(desk.rest(11), 'Inactive', 0)               # ended by the venue, nothing filled
+    return dict(success=True, status='Inactive', filled=0.0,
+                words=('Order 11 had already ended (Inactive) with nothing filled', 'nothing was cancelled'))
+
+
+def _working(desk):
+    desk.rest(11)
+    return dict(success=True, status='PendingCancel', filled=0.0,
+                words=('Cancel requested for order 11', '`mmr orders` shows when the broker confirms'))
+
+
+def _working_and_part_filled(desk):
+    desk.report(desk.rest(11), 'Submitted', 20)
+    return dict(success=True, status='PendingCancel', filled=20.0,
+                words=('Cancel requested for order 11', '20 of 50 had already filled',
+                       '`mmr orders` shows when the broker confirms'))
+
+
+WHAT_HAPPENED = [_filled, _part_filled_then_cancelled, _cancelled, _inactive, _working, _working_and_part_filled]
+
+
+@pytest.mark.parametrize('case', WHAT_HAPPENED, ids=lambda case: case.__name__.strip('_'))
+def test_cancel_says_what_happened_to_the_order(case, capsys, monkeypatch):
+    desk = Desk()
+    expected = case(desk)
+
+    printed, exit_status = _cancel(desk, 11, capsys, monkeypatch)
+
+    assert all(word in printed['message'] for word in expected['words']), printed['message']
+    assert printed == {'success': expected['success'], 'message': printed['message'], 'order_id': 11,
+                       'status': expected['status'], 'filled': expected['filled']}
+    assert exit_status == (0 if expected['success'] else 1)
+    assert 'Cancelled order' not in printed['message']          # the bare word is never the answer
+    assert desk.written == [11], 'the cancel request is still written, once, whatever the order was'
+    assert [(call.method, call.arguments) for call in desk.rpc.changes()] == [('cancel_order', {'order_id': 11})]
+
+
+@pytest.mark.parametrize('case', WHAT_HAPPENED, ids=lambda case: case.__name__.strip('_'))
+def test_the_same_answer_in_words_for_a_person(case, capsys, monkeypatch):
+    desk = Desk()
+    expected = case(desk)
+
+    printed, exit_status = _cancel(desk, 11, capsys, monkeypatch, as_json=False)
+
+    assert all(word in printed for word in expected['words']), printed
+    assert exit_status == (0 if expected['success'] else 1)
+
+
+def test_an_order_that_filled_with_no_figures_reported_is_still_a_failure_for_its_size(capsys, monkeypatch):
+    """IB can send the Filled status without quantities. The order filled all
+    the same: the answer is the failure, for the order's size."""
+    desk = Desk()
+    desk.report(desk.rest(11), 'Filled', 0, quantities=False)
+
+    printed, exit_status = _cancel(desk, 11, capsys, monkeypatch)
+
+    assert (printed['success'], exit_status, printed['status'], printed['filled']) == (False, 1, 'Filled', 50.0)
+    assert 'Order 11 had already FILLED 50' in printed['message']
+
+
+@pytest.mark.parametrize('figure', ['NaN', 'Infinity', '-1'])
+def test_an_ended_order_whose_fills_cannot_be_read_is_not_said_to_have_filled_nothing(figure, capsys, monkeypatch):
+    desk = Desk()
+    trade = desk.rest(11)
+    desk.report(trade, 'Cancelled', 0)
+    trade.orderStatus.filled = Decimal(figure)
+
+    printed, exit_status = _cancel(desk, 11, capsys, monkeypatch)
+
+    assert (printed['success'], exit_status, printed['filled']) == (False, 1, None)
+    assert 'what it filled could not be read' in printed['message'] and '`mmr portfolio`' in printed['message']
+    assert 'nothing filled' not in printed['message']
+
+
+def test_a_reply_with_no_order_in_it_is_a_request_and_nothing_more(capsys, monkeypatch):
+    """A service that answers success without the Trade (no production service
+    does; the SDK's fakes do): the command claims no more than that it asked."""
+    from trader.common.reactivex import SuccessFail
+    desk = Desk()
+    desk.cancel_order = lambda order_id: SuccessFail.success()
+
+    printed, exit_status = _cancel(desk, 42, capsys, monkeypatch)
+
+    assert printed == {'success': True, 'order_id': 42, 'status': None, 'filled': None,
+                       'message': 'Cancel requested for order 42; `mmr orders` shows when the broker confirms'}
+    assert exit_status == 0
+
+
+def test_control_the_servers_answer_for_a_finished_order_stays_a_success():
+    """What the command reads is the Trade; the endpoint's own answer is not
+    changed (`mmr to-market` requires it - tests/test_to_market_machine.py)."""
+    for status, filled in (('Filled', 50), ('Cancelled', 20), ('Cancelled', 0), ('Inactive', 0)):
+        desk = Desk()
+        desk.report(desk.rest(11), status, filled)
+        reply = desk.cancel_order(11)
+        assert reply.is_success() and reply.error is None, (status, reply.error)
+        assert desk.written == [11]

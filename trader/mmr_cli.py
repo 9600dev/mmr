@@ -2870,7 +2870,10 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
         elif cmd == 'cancel':
             result = mmr.cancel(args.order_id)
             if result.is_success():
-                print_status(f'Cancelled order {args.order_id}')
+                # The service answers success for every order of ours a cancel
+                # request was written for - one that had already filled
+                # included. What happened is in the Trade it returns.
+                _print_cancel_answer(cancel_answer(args.order_id, result.obj))
             else:
                 print_status(f'Cancel failed: {result.error}', success=False)
 
@@ -3190,6 +3193,96 @@ def _order_status(trade) -> tuple:
     purely informational notice (ib_informational.order_status_and_warnings)."""
     from trader.listeners.ib_informational import order_status_and_warnings
     return order_status_and_warnings(trade)
+
+
+def _quantity_or_none(value) -> Optional[float]:
+    """A broker-reported quantity as a float, or None when it cannot be
+    believed (not a number, NaN, an infinity, negative). None for "nothing
+    reported yet" is 0.0, as ib_async 2 held it."""
+    import math
+    from trader.common.ib_compat import reported
+    try:
+        number = reported(value)
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def cancel_answer(order_id, trade) -> dict:
+    """What `mmr cancel N` says for a cancel the service reports as made.
+
+    ``trade`` is the Trade the service returned: the order as the broker
+    session holds it after the request was written. The service answers
+    success for ANY order of ours it wrote a request for, and until 2026-12-14
+    the command printed "Cancelled order N" for all of them - also for an
+    order that had filled before the cancel was typed, whose position the
+    operator then believed they did not have (BUG-235). The service's answer
+    is left as it is (`mmr to-market` requires it, and a locally finished
+    status is not always the broker's last word); the command reads the status:
+
+    * FILLED, wholly or in part before it ended: a FAILURE - what the
+      operator wanted does not hold - that says how much filled;
+    * ended with nothing filled (Cancelled, ApiCancelled, Inactive): said in
+      those words, a success;
+    * ended, and what it filled cannot be read: a failure that says so (an
+      unreadable figure is never "nothing filled");
+    * anything else - the order is working, or the reply carries no order:
+      the cancel is REQUESTED, and `mmr orders` shows when the broker
+      confirms it.
+
+    One case the reply cannot tell apart: ib_async marks a STAGED order
+    (PendingSubmit, not yet transmitted - a bracket's entry for the instant
+    before its last leg goes out) Cancelled inside the very cancel call, so it
+    reads "had already ended (Cancelled)" here, like one cancelled earlier.
+
+    Returns ``{'success', 'message', 'order_id', 'status', 'filled'}`` -
+    ``status`` / ``filled`` None when the reply does not carry them.
+    """
+    order_status = getattr(trade, 'orderStatus', None)
+    status = str(getattr(order_status, 'status', '') or '')
+    filled = _quantity_or_none(getattr(order_status, 'filled', None)) if order_status is not None else None
+    total = _quantity_or_none(getattr(getattr(trade, 'order', None), 'totalQuantity', None)) if trade else None
+    if status == 'Filled' and not filled and total:
+        filled = total              # IB can report Filled with no figures: the order filled all the same
+    answer = {'success': True, 'message': '', 'order_id': order_id, 'status': status or None, 'filled': filled}
+
+    def amount(quantity) -> str:
+        return f'{quantity:g}'
+
+    # The SDK's one list of the statuses that mean an order has ended (the
+    # one `to-market` reads); Filled is taken first.
+    ended = status in MMR._ENDED_ORDER_STATUSES
+    if status == 'Filled':
+        how_much = f' {amount(filled)}' if filled else ''
+        answer.update(success=False, message=(
+            f'Order {order_id} had already FILLED{how_much} - nothing was cancelled; check `mmr portfolio`'))
+    elif ended and filled is None:
+        answer.update(success=False, message=(
+            f'Order {order_id} had already ended ({status}) and what it filled could not be read - '
+            f'nothing was cancelled; check `mmr portfolio`'))
+    elif ended and filled:
+        of_total = f' of {amount(total)}' if total else ''
+        answer.update(success=False, message=(
+            f'Order {order_id} had already FILLED {amount(filled)}{of_total} before it ended ({status}) - '
+            f'nothing was cancelled; check `mmr portfolio`'))
+    elif ended:
+        answer['message'] = f'Order {order_id} had already ended ({status}) with nothing filled: nothing was cancelled'
+    else:
+        part = ''
+        if filled:
+            part = f' ({amount(filled)}{f" of {amount(total)}" if total else ""} had already filled)'
+        answer['message'] = (f'Cancel requested for order {order_id}{part}; '
+                             f'`mmr orders` shows when the broker confirms')
+    return answer
+
+
+def _print_cancel_answer(answer: dict) -> None:
+    if not _json_mode:
+        print_status(answer['message'], success=answer['success'])
+        return
+    if not answer['success']:
+        _set_exit_code(1)
+    print(_json_dumps(answer))
 
 
 def _print_trade_result(result, action: str, symbol: str):
