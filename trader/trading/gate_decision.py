@@ -53,6 +53,8 @@ from typing import Dict, Optional, Tuple, Union
 
 import deal
 
+from trader.trading.gate_evidence import disqualifies
+
 
 @dataclass
 class GateLimits:
@@ -388,8 +390,18 @@ def approval_is_justified(limits: GateLimits, inputs: GateInputs) -> bool:
 
 def check_refuses(record: str) -> bool:
     """One check's record refuses when the check failed or its input could not
-    be read. 'pass', 'skipped:<why>' and no record at all do not."""
-    return str(record) == 'fail' or str(record).startswith('unevaluable:')
+    be read. 'pass', 'skipped:<why>' and no record at all do not.
+
+    This is ``gate_evidence.disqualifies`` — the reading of the last check
+    before the send, and the one the owner's specification pins: the state is
+    the text before the FIRST colon, compared exactly, and ``fail`` and
+    ``unevaluable`` refuse. It is called, not written again. Written twice
+    (here: exactly 'fail', or a text that starts with 'unevaluable:') the two
+    disagreed on ``fail:<detail>`` and on a bare ``unevaluable``: the gate did
+    not call them refusing and the placement chokepoint did (BUG-407). No
+    check writes either text, so every record written today reads as it did.
+    """
+    return disqualifies(record)
 
 
 def record_refuses(checks: Dict[str, str]) -> bool:

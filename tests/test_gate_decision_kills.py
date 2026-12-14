@@ -138,7 +138,11 @@ def test_the_two_turnover_caps_are_read_as_floats_and_absent_is_off(account, own
     ({'a': 'unevaluable:daily-pnl'}, True),
     ({'a': 'pass', 'b': 'unevaluable:'}, True),
     ({'a': 'failed'}, False),
-    ({'a': 'unevaluable'}, False),
+    # BUG-407: the state is the text before the first colon, as the last check
+    # before the send reads it (gate_evidence.disqualifies). A bare
+    # 'unevaluable' and 'fail:<detail>' were not refusing here and were there.
+    ({'a': 'unevaluable'}, True),
+    ({'a': 'pass', 'b': 'fail:cap exceeded'}, True),
     ({'a': 'FAIL'}, False),
     ({'a': 'skipped:fail'}, False),
 ])
@@ -516,7 +520,10 @@ def test_the_decision_is_the_first_check_that_refuses(limits, change):
 @pytest.mark.parametrize('record, refuses', [
     ('pass', False), ('', False), ('skipped:forex-cash', False), ('skipped:zero-notional', False),
     ('fail', True), ('unevaluable:daily-pnl', True), ('unevaluable:', True),
-    ('failed', False), ('FAIL', False), ('unevaluable', False), ('skipped:fail', False), (None, False),
+    ('failed', False), ('FAIL', False), ('skipped:fail', False), (None, False),
+    # BUG-407: one reading with gate_evidence.disqualifies - the state is the
+    # text before the first colon. These two were not refusing here.
+    ('unevaluable', True), ('fail:cap exceeded', True),
 ])
 def test_one_checks_record_refuses_on_fail_or_unevaluable_and_on_nothing_else(record, refuses):
     assert check_refuses(record) is refuses
