@@ -708,6 +708,238 @@ def test_every_unpriced_trade_closed_today_is_counted_among_today_s(store, today
     assert report['unevaluable_trades'] == closed_today + 4
 
 
+# ---------------------------------------------------------------------------
+# D23: an unpriced trade is ONE trade, whatever its fill rows and unknown prices
+# ---------------------------------------------------------------------------
+#
+# Every unpriced trade above is one BUY row and one SELL row with one of its
+# two prices unproven, and so is every one the property over round trips
+# draws further down. Counted per fill ROW of its exit order
+# (`+= trade['fills']` for `+= 1`), or per unknown PRICE, such a trade is
+# still one. Only the older property over ledgers could notice, when it
+# happened to draw one order id twice or no proven price on either side:
+# with the first on today's count the ledger files passed under six
+# Hypothesis seeds of eight, with the second under two. One exit order
+# filled 5 + 7 against a lot with no proven basis then read as two unpriced
+# trades closed today, and one filled in three partials as three.
+
+# What ONE trade with no PnL can look like in the journal: its BUY row, then
+# the fill rows of its one exit order. (side, shares, price, has price evidence)
+ONE_UNPRICED_TRADE = {
+    'two partials against an unproven lot': [                               # 2 rows, 1 unknown price
+        ('BUY', 12, 41.1, False), ('SELL', 5, 43.7, True), ('SELL', 7, 43.9, True)],
+    'three partials, the middle one unpriced': [                            # 3 rows, 1 unknown price
+        ('BUY', 9, 31.5, True), ('SELL', 4, 33.25, True), ('SELL', 3, 0.0, False), ('SELL', 2, 33.5, True)],
+    'neither price proven': [                                               # 1 row, 2 unknown prices
+        ('BUY', 6, 0.0, False), ('SELL', 6, 27.3, False)],
+    'neither price proven, in three partials': [                            # 3 rows, 2 unknown prices
+        ('BUY', 11, 19.8, False), ('SELL', 4, 0.0, False), ('SELL', 5, 20.4, True), ('SELL', 2, 0.0, False)],
+}
+# A trade that differs from those in its evidence only: an exit in three partials, every price proven.
+ONE_PRICED_TRADE = [('BUY', 10, 31.5, True), ('SELL', 4, 31.75, True), ('SELL', 3, 32.0, True),
+                    ('SELL', 3, 32.25, True)]                               # +1.00 +1.50 +2.25
+
+
+def _one_trade(store, rows, seconds, order_id, *, strategy, conid):
+    """The BUY under one order, every SELL row under the next: one exit order
+    against one lot, which it leaves flat."""
+    assert sum(shares for side, shares, _px, _proven in rows if side == 'SELL') == rows[0][1]
+    for offset, (side, shares, price, proven) in enumerate(rows):
+        store.append(_fill(side, shares, price, seconds + offset, order_id=order_id + (side == 'SELL'),
+                           strategy=strategy, conid=conid, price_evaluable=proven))
+
+
+@pytest.mark.parametrize('day', ['yesterday', 'today'])
+@pytest.mark.parametrize('shape', sorted(ONE_UNPRICED_TRADE))
+def test_one_unpriced_trade_is_counted_once_whatever_its_fill_rows_and_unknown_prices(
+        store, today_is, shape, day):
+    """One exit order against one lot is one trade. With no PnL it is one
+    unpriced trade - in its strategy's count, in the report's and, when its
+    last share was sold today, among today's - whether its exit was filled in
+    one row or in three, and whether one of its prices is unknown or both.
+    Beside it the strategy closes a priced trade in three partials on the
+    same day, in another instrument: a trade, and in neither count."""
+    today_is(dt.date(2026, 11, 13))
+    at = {'yesterday': -86_400, 'today': 0}[day]
+    rows = ONE_UNPRICED_TRADE[shape]
+    _one_trade(store, rows, at, 1, strategy='vwap_b', conid=2)
+    _one_trade(store, ONE_PRICED_TRADE, at + 30, 3, strategy='vwap_b', conid=3)
+
+    report = store.realized_pnl_by_strategy()
+    unpriced, priced = report['closed_trades']
+    assert (unpriced['quantity'], unpriced['fills'], unpriced['pnl']) == (rows[0][1], len(rows) - 1, None)
+    assert (priced['quantity'], priced['fills'], priced['pnl']) == (10.0, 3, pytest.approx(4.75))
+    bucket = report['strategies']['vwap_b']
+    assert bucket['closed_trades'] == 2
+    assert bucket['unevaluable_trades'] == 1
+    assert bucket['unevaluable_trades_today'] == (1 if day == 'today' else 0)
+    assert report['unevaluable_trades'] == 1
+    assert bucket['realized_total'] is None and bucket['wins'] is None
+    assert bucket['realized_today'] == (None if day == 'today' else 0.0)
+
+
+def test_unpriced_trades_of_every_shape_are_one_each_in_three_strategies_over_two_days(store, today_is):
+    """The four shapes yesterday and the four again today in one strategy,
+    the four today in a second, the four yesterday in a third, and a priced
+    trade in partials on each day. Four trades are four: not the nine fill
+    rows of their exits, and not their six unknown prices."""
+    today_is(dt.date(2026, 11, 13))
+    yesterday = -86_400
+    shapes = [ONE_UNPRICED_TRADE[name] for name in sorted(ONE_UNPRICED_TRADE)]
+    assert sum(len(rows) - 1 for rows in shapes) == 9
+    assert sum((not rows[0][3]) + (not all(proven for _side, _shares, _px, proven in rows[1:]))
+               for rows in shapes) == 6
+
+    def the_four(seconds, order_id, **book):
+        for index, rows in enumerate(shapes):
+            _one_trade(store, rows, seconds + 10 * index, order_id + 2 * index, **book)
+
+    the_four(yesterday, 1, strategy='orb_a', conid=1)
+    _one_trade(store, ONE_PRICED_TRADE, yesterday + 50, 9, strategy='orb_a', conid=1)
+    the_four(yesterday + 100, 11, strategy='gap_c', conid=3)
+    the_four(0, 21, strategy='orb_a', conid=1)
+    _one_trade(store, ONE_PRICED_TRADE, 50, 29, strategy='orb_a', conid=2)
+    the_four(100, 31, strategy='vwap_b', conid=2)
+
+    report = store.realized_pnl_by_strategy()
+    unpriced = [(float(rows[0][1]), len(rows) - 1, True) for rows in shapes]
+    in_partials = [(10.0, 3, False)]
+    assert [(trade['quantity'], trade['fills'], trade['pnl'] is None) for trade in report['closed_trades']] == (
+        unpriced + in_partials + unpriced + unpriced + in_partials + unpriced)
+    figures = {name: (bucket['closed_trades'], bucket['unevaluable_trades'], bucket['unevaluable_trades_today'])
+               for name, bucket in report['strategies'].items()}
+    assert figures == {'orb_a': (10, 8, 4), 'gap_c': (4, 4, 0), 'vwap_b': (4, 4, 4)}
+    assert report['unevaluable_trades'] == 16
+    assert report['strategies']['orb_a']['realized_today'] is None
+    assert report['strategies']['gap_c']['realized_today'] == 0.0           # none of its trades closed today
+    assert all(bucket['realized_total'] is None and bucket['wins'] is None
+               for bucket in report['strategies'].values())
+
+
+@pytest.mark.parametrize('unpriced', ['the partial before midnight', 'the partial after midnight'])
+def test_an_unpriced_exit_filled_across_midnight_is_one_unpriced_trade_of_today(store, today_is, unpriced):
+    """One exit order in two partial fills, a second either side of midnight,
+    one of them with no price evidence: one trade with no PnL, closed when
+    its last share was sold - today's, whichever partial lacks the price.
+    Dated by its last PRICED partial, or left where it was once its PnL is
+    unknown, it would be yesterday's, and today's column would show 0.00 - a
+    figure - for a day on which a trade closed that nobody can value."""
+    today_is(dt.date(2026, 11, 13))
+    midnight = int((dt.datetime(2026, 11, 13) - T0).total_seconds())         # negative offset
+    first_proven = unpriced == 'the partial after midnight'
+    book = dict(strategy='vwap_b', conid=2)
+    store.append(_fill('BUY', 12, 41.1, midnight - 60, order_id=1, **book))
+    store.append(_fill('SELL', 5, 43.7, midnight - 1, order_id=2, price_evaluable=first_proven, **book))
+    store.append(_fill('SELL', 7, 43.9, midnight + 1, order_id=2, price_evaluable=not first_proven, **book))
+
+    report = store.realized_pnl_by_strategy()
+    trade, = report['closed_trades']
+    assert (trade['quantity'], trade['fills'], trade['pnl']) == (12.0, 2, None)
+    assert trade['closed_at'] == T0 + dt.timedelta(seconds=midnight + 1)
+    bucket = report['strategies']['vwap_b']
+    assert (bucket['closed_trades'], bucket['unevaluable_trades'], bucket['unevaluable_trades_today']) == (1, 1, 1)
+    assert bucket['realized_today'] is None and bucket['realized_total'] is None
+
+
+@pytest.mark.parametrize('unpriced', ['the first partial', 'the last partial'])
+def test_an_unpriced_exit_whose_last_share_was_sold_yesterday_is_not_among_today_s(store, today_is, unpriced):
+    today_is(dt.date(2026, 11, 13))
+    midnight = int((dt.datetime(2026, 11, 13) - T0).total_seconds())
+    first_proven = unpriced == 'the last partial'
+    book = dict(strategy='vwap_b', conid=2)
+    store.append(_fill('BUY', 12, 41.1, midnight - 60, order_id=1, **book))
+    store.append(_fill('SELL', 5, 43.7, midnight - 2, order_id=2, price_evaluable=first_proven, **book))
+    store.append(_fill('SELL', 7, 43.9, midnight - 1, order_id=2, price_evaluable=not first_proven, **book))
+
+    bucket = store.realized_pnl_by_strategy()['strategies']['vwap_b']
+    assert (bucket['closed_trades'], bucket['unevaluable_trades'], bucket['unevaluable_trades_today']) == (1, 1, 0)
+    assert bucket['realized_today'] == 0.0 and bucket['realized_total'] is None
+
+
+# A ledger of exits in partials: each trip buys once and sells the same shares
+# under ONE exit order of its own, in one to five partial fills, and its book
+# is flat before the next - so each is exactly one closed trade, whatever the
+# number of its fill rows. Its partials are all above, all at or all below the
+# entry, so whether it won is read off that side without doing the ledger's
+# arithmetic. One entry in three has no proven price and so has one partial
+# in four: a trade with no PnL has one unknown price or two, in one row or in
+# several, and most are closed today.
+_PARTIAL = st.tuples(st.integers(1, 9),                                      # shares
+                     st.integers(1, 6),                                      # ticks away from the entry
+                     st.sampled_from([True, True, True, False]))             # has price evidence
+_EXIT_IN_PARTIALS = st.tuples(
+    st.sampled_from(['orb_a', 'vwap_b']), st.sampled_from([1, 2]),
+    st.integers(100, 5_000).map(lambda cents: cents / 100.0),               # bought at
+    st.sampled_from([True, True, False]),                                   # the entry has price evidence
+    st.sampled_from([-1, 0, 1]), st.sampled_from([0.0025, 0.01, 0.125]),    # sold below, at or above; the tick
+    st.lists(_PARTIAL, min_size=1, max_size=5),
+    st.sampled_from([0, 0, 0, -86_400, 86_400]))                            # closed today, yesterday, tomorrow
+
+
+@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(trips=st.lists(_EXIT_IN_PARTIALS, max_size=6))
+@example(trips=[('vwap_b', 2, 41.1, False, 1, 0.01, [(5, 2, True), (7, 3, True)], 0)])      # 5 + 7, lot unproven
+@example(trips=[('orb_a', 1, 31.5, True, 1, 0.125, [(4, 1, True), (3, 2, False), (2, 3, True)], 0)])
+@example(trips=[('orb_a', 2, 27.3, False, -1, 0.0025, [(6, 1, False)], 0)])                 # neither price proven
+@example(trips=[('vwap_b', 1, 12.5, False, 1, 0.01,                                         # five rows, no price at all
+                 [(2, 1, False), (1, 2, False), (3, 1, False), (2, 4, False), (1, 1, False)], 0),
+                ('vwap_b', 1, 12.5, True, 1, 0.01,                                          # four priced rows: +0.18
+                 [(1, 1, True), (2, 2, True), (3, 3, True), (1, 4, True)], 0),
+                ('orb_a', 1, 20.25, True, -1, 0.01,                                         # four rows, one unpriced,
+                 [(1, 1, True), (1, 2, False), (1, 3, True), (1, 1, True)], -86_400)])      # yesterday
+def test_for_every_ledger_of_exits_in_partials_a_trade_is_counted_once_whatever_its_rows(
+        tmp_path_factory, today_is, trips):
+    """Whatever was traded, and in however many partial fills: a strategy's
+    trades are its exit orders; those with no proven price on either side or
+    in any partial are counted once each, in the total and among today's when
+    closed today; its wins are withheld exactly when it has one, and are
+    otherwise its trades that sold above their entry. The expectation is
+    taken from the fills, not from the trades the report lists."""
+    today_is(dt.date(2026, 11, 13))
+    store = EventStore(str(tmp_path_factory.mktemp('partials') / 'ledger.duckdb'))
+    for index, (strategy, conid, bought_at, proven, side, tick, partials, day) in enumerate(trips):
+        book = dict(strategy=strategy, conid=conid)
+        store.append(_fill('BUY', sum(shares for shares, _ticks, _priced in partials), bought_at,
+                           day + 10 * index, order_id=2 * index + 1, price_evaluable=proven, **book))
+        for offset, (shares, ticks, priced) in enumerate(partials, start=1):
+            store.append(_fill('SELL', shares, bought_at + side * ticks * tick if priced else 0.0,
+                               day + 10 * index + offset, order_id=2 * index + 2, price_evaluable=priced, **book))
+    report = store.realized_pnl_by_strategy()
+
+    def unknown(trip):
+        return not trip[3] or not all(priced for _shares, _ticks, priced in trip[6])
+
+    def made(some):
+        return sum(shares * side * ticks * tick
+                   for _s, _c, _p, _proven, side, tick, partials, _d in some for shares, ticks, _priced in partials)
+
+    # One trade per trip, in the order they happened, each holding every row of its exit order.
+    in_time = sorted(range(len(trips)), key=lambda index: (trips[index][7], index))
+    assert [(trade['strategy'], trade['conid'], trade['quantity'], trade['fills'], trade['pnl'] is None)
+            for trade in report['closed_trades']] == [
+        (trips[index][0], trips[index][1], float(sum(shares for shares, _t, _p in trips[index][6])),
+         len(trips[index][6]), unknown(trips[index])) for index in in_time]
+    assert report['unmatched_sells'] == 0
+    assert set(report['strategies']) == {trip[0] for trip in trips}
+    for name, bucket in report['strategies'].items():
+        mine = [trip for trip in trips if trip[0] == name]
+        todays = [trip for trip in mine if trip[7] == 0]
+        assert bucket['closed_trades'] == len(mine)
+        assert bucket['unevaluable_trades'] == sum(1 for trip in mine if unknown(trip))
+        assert bucket['unevaluable_trades_today'] == sum(1 for trip in todays if unknown(trip))
+        if any(unknown(trip) for trip in mine):
+            assert bucket['wins'] is None and bucket['realized_total'] is None
+        else:
+            assert bucket['wins'] == sum(1 for trip in mine if trip[4] > 0)
+            assert bucket['realized_total'] == pytest.approx(made(mine), abs=1e-9)
+        if any(unknown(trip) for trip in todays):
+            assert bucket['realized_today'] is None
+        else:
+            assert bucket['realized_today'] == pytest.approx(made(todays), abs=1e-9)
+        assert bucket['open_lots'] == []
+    assert report['unevaluable_trades'] == sum(1 for trip in trips if unknown(trip))
+
+
 # A ledger of round trips: each buys and then sells the same shares of one
 # book under two orders of its own, so each is exactly one closed trade and
 # its book is flat before the next. The exit is a few ticks above, at or below
@@ -1165,6 +1397,100 @@ def test_the_command_says_how_many_sells_found_nothing_to_sell(ledger_cli, monke
     assert rendered[-1]['rows'][0]['realized_total'] == 100.0
     line, = table()
     assert line.startswith('[dim]2 SELL fill(s) had no matching attributed BUY')
+
+
+def test_the_command_says_how_many_closes_have_no_pnl_in_trades_not_in_fill_rows(
+        ledger_cli, today_is, monkeypatch):
+    """Where a person reads the count: the strategy's column, the report's
+    figure in the JSON output, and the line under the table - "N matched
+    close(s) lack a usable fill price or cost basis". N is trades. One
+    strategy closes the four shapes of ONE_UNPRICED_TRADE (nine fill rows,
+    six unknown prices) and a priced trade in three partials; another closes
+    a priced trade in partials and nothing else. The line is under the table
+    only when there is such a close."""
+    today_is(dt.date(2026, 11, 13))
+    ledger, rendered, _said, cli = ledger_cli
+    printed = []
+
+    def table():
+        monkeypatch.setattr(cli, '_json_mode', False)
+        monkeypatch.setattr(cli, 'print_df', lambda frame, **kwargs: None)
+        monkeypatch.setattr(cli.console, 'print',
+                            lambda *args, **kwargs: printed.append(' '.join(map(str, args))))
+        del printed[:]
+        cli._handle_strategy_pnl(SimpleNamespace(all=False))
+        monkeypatch.setattr(cli, '_json_mode', True)
+        return [line for line in printed if 'matched close(s) lack' in line]
+
+    _one_trade(ledger, ONE_PRICED_TRADE, 0, 1, strategy='orb_a', conid=1)
+    cli._handle_strategy_pnl(SimpleNamespace(all=False))
+    assert rendered[-1]['unevaluable_trades'] == 0
+    assert table() == []
+
+    for index, shape in enumerate(sorted(ONE_UNPRICED_TRADE)):
+        _one_trade(ledger, ONE_UNPRICED_TRADE[shape], 100 + 10 * index, 11 + 2 * index,
+                   strategy='vwap_b', conid=2)
+    _one_trade(ledger, ONE_PRICED_TRADE, 200, 21, strategy='vwap_b', conid=3)
+    cli._handle_strategy_pnl(SimpleNamespace(all=False))
+    assert [(row['strategy'], row['trades'], row['unevaluable_trades'], row['win_rate'], row['realized_total'])
+            for row in rendered[-1]['rows']] == [('orb_a', 1, 0, '100%', 4.75), ('vwap_b', 5, 4, None, None)]
+    assert rendered[-1]['unevaluable_trades'] == 4
+    line, = table()
+    assert line.startswith('[dim]4 matched close(s) lack a usable fill price or cost basis')
+
+
+def _a_strategy_and_an_unpriced_manual_close(ledger):
+    """A strategy whose only trade is priced, and one close with no price
+    evidence under a manual order tag - which `strategies pnl` shows with
+    --all only."""
+    _one_trade(ledger, ONE_PRICED_TRADE, 0, 1, strategy='orb_a', conid=1)
+    _one_trade(ledger, ONE_UNPRICED_TRADE['neither price proven'], 100, 11, strategy='proposal', conid=2)
+
+
+def test_with_all_the_count_of_closes_with_no_pnl_is_that_of_the_rows_shown(ledger_cli, today_is):
+    today_is(dt.date(2026, 11, 13))
+    ledger, rendered, _said, cli = ledger_cli
+    _a_strategy_and_an_unpriced_manual_close(ledger)
+
+    cli._handle_strategy_pnl(SimpleNamespace(all=True))
+    assert [(row['strategy'], row['trades'], row['unevaluable_trades'], row['realized_total'])
+            for row in rendered[-1]['rows']] == [('orb_a', 1, 0, 4.75), ('proposal', 1, 1, None)]
+    assert rendered[-1]['unevaluable_trades'] == 1
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'NEW-WP-17-3: without --all `strategies pnl` leaves the manual order tags out of its rows and still '
+    'counts their unpriced closes: beside one strategy row with a realized total, a win rate and no unpriced '
+    'trade, the JSON says unevaluable_trades 1, and the table is followed by "1 matched close(s) lack a '
+    'usable fill price or cost basis" and the words that affected PnL and win rates are unavailable'))
+def test_the_count_of_closes_with_no_pnl_is_that_of_the_rows_shown_or_says_where_the_others_are(
+        ledger_cli, today_is, monkeypatch):
+    """What the command says about unpriced closes is about the rows it
+    shows: no row lacks a PnL or a win rate here, so nothing says that one
+    does. Either the figure and the line are the rows' own - none, and no
+    line - or they say where the close is (--all, which shows its row)."""
+    import json
+    today_is(dt.date(2026, 11, 13))
+    ledger, rendered, _said, cli = ledger_cli
+    _a_strategy_and_an_unpriced_manual_close(ledger)
+
+    cli._handle_strategy_pnl(SimpleNamespace(all=False))
+    payload = rendered[-1]
+    assert [(row['strategy'], row['realized_total'], row['win_rate'], row['unevaluable_trades'])
+            for row in payload['rows']] == [('orb_a', 4.75, '100%', 0)]
+    assert set(payload['strategies']) == {'orb_a'}
+
+    printed = []
+    monkeypatch.setattr(cli, '_json_mode', False)
+    monkeypatch.setattr(cli, 'print_df', lambda frame, **kwargs: None)
+    monkeypatch.setattr(cli.console, 'print', lambda *args, **kwargs: printed.append(' '.join(map(str, args))))
+    cli._handle_strategy_pnl(SimpleNamespace(all=False))
+    about_unpriced = [line for line in printed if 'matched close(s) lack' in line]
+
+    said_of_no_row = [line for line in about_unpriced if '--all' not in line]
+    if payload['unevaluable_trades'] != 0 and '--all' not in json.dumps(payload):
+        said_of_no_row.append(f"JSON: unevaluable_trades {payload['unevaluable_trades']} beside rows that hold none")
+    assert said_of_no_row == []
 
 
 def test_a_ledger_of_manual_orders_only_says_there_is_nothing_attributed(ledger_cli):
