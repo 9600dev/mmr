@@ -206,6 +206,47 @@ def _signal_from_dict(values):
     return signal_from_wire(values)
 
 
+def _signal_note(signal, frame, params):
+    """Child side: what the wire form of an entry's exit rule loses, or ``None``.
+
+    ``_signal_dict`` writes ``close_by_time`` as text, or as none when the
+    value is empty or zero. The parent cannot tell what was there, so it is
+    said here, where the value is still whole, and travels BESIDE the signal
+    in the response - never inside it: the signal's shape is unchanged. The
+    rule is ``signal_codec.close_by_time_note``, asked with the bar on the
+    session clock the hand-off will put it on. Only an entry reads the rule, so
+    only a BUY is examined. Never raises: a note is a report, and a report
+    that failed must not cost the strategy its worker.
+    """
+    try:
+        from trader.objects import Action
+        if signal is None or getattr(signal, 'action', None) != Action.BUY:
+            return None
+        from trader.strategy.parameters import session_bar_ts
+        from trader.strategy.signal_handoff import DEFAULT_SESSION_TZ
+        from trader.trading.signal_codec import close_by_time_note
+        session_bar = session_bar_ts(frame.index[-1], params, default_tz=DEFAULT_SESSION_TZ, naive_is_utc=True)
+        return close_by_time_note(getattr(signal, 'close_by_time', None), session_bar)
+    except Exception:
+        return None
+
+
+def _result_response(signal, frame, params) -> dict:
+    """Child side: the response for one callback - the signal, and a note
+    beside it only when there is one to make."""
+    response = {'kind': 'result', 'signal': _signal_dict(signal)}
+    note = _signal_note(signal, frame, params)
+    if note is not None:
+        response['note'] = note
+    return response
+
+
+#: How many different notes one worker says before it stops saying new ones.
+_MAX_NOTES_SAID = 32
+#: The longest a note's sentence is shown.
+_MAX_NOTE_TEXT = 600
+
+
 def _apply_memory_limit(limit: int | None) -> None:
     if limit is None:
         return
@@ -272,7 +313,7 @@ def _child_main(conn: Connection, source_path: str, source_hash: str,
             data = conn.recv_bytes(max_frame_bytes + 1024 * 1024)
             frame = pa.ipc.open_stream(pa.BufferReader(data)).read_pandas()
             signal = instance.on_prices(frame)
-            _send_json(conn, {'kind': 'result', 'signal': _signal_dict(signal)})
+            _send_json(conn, _result_response(signal, frame, context.params))
     except (EOFError, BrokenPipeError):
         pass
     except BaseException as exc:
@@ -336,6 +377,9 @@ class StrategyCallbackWorker:
         self._last_work: _Work | None = None
         self.ready_metadata: dict = {}
         self._generation = str(getattr(context, 'deployment_generation', ''))
+        self._name = str(getattr(context, 'name', '') or 'unknown')
+        # (conid, level, value) of every note about a signal already said.
+        self._notes_said: set = set()
         # Fired exactly once, on the FIRST recorded failure, whether or not a
         # callback was in flight. ``on_error`` is per submitted work; a child
         # that exits while idle has no work to report through, and before this
@@ -448,6 +492,39 @@ class StrategyCallbackWorker:
             except Exception:
                 logging.exception('strategy worker fatal-error reporter raised')
 
+    def _say_note(self, conid, note) -> None:
+        """Parent side: log what the strategy's process said BESIDE a signal it
+        delivered - today, that the wire form of an entry's ``close_by_time``
+        is not what the strategy wrote (``_signal_note``).
+
+        Once per instrument, level and value for this worker, not once per bar.
+        It decides nothing: the signal was accepted before this is read and is
+        delivered whatever the note holds, and a note that is not one - or one
+        that cannot be logged - is dropped. Never raises.
+        """
+        try:
+            if note is None:
+                return
+            if not isinstance(note, dict):
+                return
+            level, value, text = note.get('level'), note.get('value'), note.get('text')
+            if level not in ('ERROR', 'WARNING') or not isinstance(value, str) or not isinstance(text, str):
+                return
+            key = (conid, level, value)
+            if key in self._notes_said or len(self._notes_said) > _MAX_NOTES_SAID:
+                return
+            self._notes_said.add(key)
+            log = logging.getLogger('strategy_runtime')
+            if len(self._notes_said) > _MAX_NOTES_SAID:
+                log.warning('strategy %s: %d different notes about its signals have been said; '
+                            'no further ones are logged for this worker', self._name, _MAX_NOTES_SAID)
+                return
+            log.log(logging.ERROR if level == 'ERROR' else logging.WARNING,
+                    "strategy %s conId %s: %s (said by the strategy's process, where the value was whole; "
+                    'once for this value)', self._name, conid, text[:_MAX_NOTE_TEXT])
+        except Exception:
+            pass
+
     def _exchange(self, work, timeout):
         """Bound both pipe writes and reads, including a peer halted mid-frame."""
         finished = threading.Event()
@@ -516,6 +593,7 @@ class StrategyCallbackWorker:
                         raise CallbackWorkerError(f"{response.get('error_type', 'CallbackError')}: {response.get('message', response)}")
                     signal = _signal_from_dict(response['signal'])
                     result = CallbackResult(work.conid, work.bar_ts, work.generation, signal)
+                    self._say_note(work.conid, response.get('note'))
                 except BaseException as exc:
                     self._fail(type(exc).__name__, str(exc), work)
                 finally:

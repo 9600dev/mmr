@@ -156,6 +156,51 @@ def signal_to_wire(signal: Any) -> Optional[Dict[str, Any]]:
     return values
 
 
+#: The longest a strategy-supplied value is shown in a note about it.
+NOTE_VALUE_LIMIT = 120
+
+
+def close_by_time_note(close_by_time: Any, session_bar: Any) -> Optional[Dict[str, str]]:
+    """What an entry's ``close_by_time`` loses on its way to the holding's
+    record, or ``None`` when it loses nothing that is not reported elsewhere.
+
+    The wire form above and the executor's record of an entry both write the
+    rule with ``value.isoformat() if value else None``. Nothing is refused by
+    that; a value that is no time and is empty or zero is changed by it into
+    "no rule" without a word. This says the word, and decides
+    nothing: the caller logs the note and goes on exactly as before. It is
+    asked where the value is still whole - in the strategy's own process
+    before the signal is flattened, and in the executor for a strategy run
+    in-process - with the bar the signal was computed on, on the session clock
+    (``session_bar``: the clock the kept time of day will be compared on).
+
+    A note is ``{'level', 'value', 'text'}``, all text: ``level`` is ``ERROR``
+    or ``WARNING``, ``value`` is what the note is about (callers say a note
+    once per strategy, instrument, level and value), ``text`` is the sentence.
+
+    * A value that is not a time and is empty or zero (``''``, ``0``,
+      ``False``) is read as "no time rule": ERROR.
+
+    Not said here: ``None`` and a time of day (midnight is a time); any other
+    value (``isoformat`` fails on it, or the reader of its text does).
+
+    Never raises: a value whose truth, text or zone cannot be read gets no
+    note, and the conversion that follows fails on it as it always did.
+    """
+    try:
+        if close_by_time is None:
+            return None
+        if not isinstance(close_by_time, dt.time):
+            if close_by_time:
+                return None
+            shown = repr(close_by_time)[:NOTE_VALUE_LIMIT]
+            return {'level': 'ERROR', 'value': shown,
+                    'text': f'close_by_time={shown} is not a time of day: the holding has no time exit'}
+        return None
+    except Exception:
+        return None
+
+
 def signal_from_wire(values: Any) -> Optional[Signal]:
     """Parent side: the ``Signal`` for a decoded response, or a refusal.
 

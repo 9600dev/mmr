@@ -80,6 +80,7 @@ from trader.objects import Action
 from trader.trading.emergency_quantity import OnDemand, emergency_inventory_as_reached, emergency_reduction_quantity
 from trader.trading.order_math import reducible_quantity
 from trader.trading.protective_stop import protective_stop_plan
+from trader.trading.signal_codec import close_by_time_note
 from trader.trading.signal_decision import decide, opening_rules
 from trader.trading.order_reference import split_order_reference
 from trader.trading.submission_outcome import (
@@ -3018,6 +3019,7 @@ class AutoExecutor:
                                         ident['exchange'], sec_type=ident['sec_type'])
         if outside is not None:
             raise OutsideRegularSession(outside)
+        self._say_exit_rule_note(work)
         payload = dict(bar_ts=timestamp_text(work.bar_ts), quantity=directive.quantity,
                        amount=work.trade_amount if not directive.quantity and work.trade_amount > 0 else None,
                        probability=max(0.0, min(1.0, work.probability)), risk=work.risk,
@@ -3030,6 +3032,29 @@ class AutoExecutor:
         # propose/approve cannot make a restart mistake this instrument for flat.
         self._submit_intent(intent)
         self._ensure_protective(work.strategy_name, work.conid)
+
+    def _say_exit_rule_note(self, work: SignalWork) -> None:
+        """Say what the entry's record is about to lose of its ``close_by_time``.
+
+        The record below writes the rule as ``value.isoformat() if value else
+        None``: a value that is no time and is empty or zero becomes "no time
+        rule". It is not refused and not changed here;
+        ``signal_codec.close_by_time_note`` words what happens, and it is
+        logged once per strategy, instrument, level and value. A strategy run
+        in its own process had this said by that process: what crosses from
+        there is already none, and gets no second line. A report must not cost
+        the entry, so nothing raised here leaves this method.
+        """
+        try:
+            note = close_by_time_note(work.close_by_time, work.bar_ts)
+            if note is None:
+                return
+            self._warn_once(('exit_rule_note', work.strategy_name, work.conid, note['level'], note['value']),
+                            logging.error if note['level'] == 'ERROR' else logging.warning,
+                            'auto-executor: %s conId %s: %s (once for this value)',
+                            work.strategy_name, work.conid, note['text'])
+        except Exception:
+            pass
 
     def _submit_intent(self, intent):
         sdk = self._get_sdk()
