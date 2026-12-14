@@ -1704,6 +1704,15 @@ class TestWhatTheVerdictDoesWhenNothingWasDisplaced:
 
         assert _working(ib) == [('STP', 137.0)]                 # the broker has it (this part held before the fix)
         assert result.is_success(), result.error
+        # Written as an expected failure, the test stopped at the statement the defect broke. As an ordinary
+        # test it says of this order what the class says of every other first order that is reported
+        # placed: it is handed back with the status it really has (the marker ib_async sets for the
+        # notice, until IB's next status); nothing was replaced and nothing says so; a notice is not the
+        # broker's word, so the wait ran to its deadline; one order went out, and no cancel behind it.
+        assert result.obj is not None and result.obj.orderStatus.status == 'ValidationError'
+        assert result.warnings == []
+        assert 0.3 - 1e-6 <= clock.waited < 0.3 + 0.05 + 1e-6
+        assert len(gateway.place_requests()) == 1 and gateway.cancel_requests() == []
 
     @pytest.mark.parametrize('code, text', _REJECTIONS, ids=[str(code) for code, _ in _REJECTIONS])
     @pytest.mark.asyncio
