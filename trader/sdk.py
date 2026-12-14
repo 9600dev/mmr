@@ -3124,6 +3124,18 @@ class MMR:
         A close whose order is not answered (the RPC raises) is a failure
         that starts ``UNKNOWN:`` - the order may be working - as for buy and
         sell. It used to leave here as the exception.
+
+        A close may only REDUCE (the owner's decision 25, BUG-03): the order
+        is sent ``reduce_only``, and the server - which reads the position
+        again under its order lock - places what reduces the position it
+        finds there and nothing else, whatever ``require_proposal_approval``
+        says. All of it placed: the reply as it always was. Part placed (the
+        position had shrunk): success, with a note that leads ``notes``.
+        Nothing placed (the position is gone, on the other side, or the
+        server could not read it): a failure with ``not_submitted``. A
+        trader_service that does not know the argument is answered for in the
+        same way - nothing was sent - and is never asked again without it.
+        ``sell`` / ``buy`` send no such argument and keep their meaning.
         """
         if _pos_size is not None:
             pos_size = _pos_size
@@ -3244,9 +3256,32 @@ class MMR:
                     stop_loss_percentage=0.0,
                     debug=False,
                     skip_risk_gate=skip_risk_gate,
+                    # A close may only reduce (the owner's decision 25): the
+                    # server places what reduces the position it reads under
+                    # its order lock and sends no opening part, in every
+                    # configuration. `buy` / `sell` do not send this.
+                    reduce_only=True,
                 )
             )
         except Exception as ex:
+            if self._service_does_not_know_reduce_only(ex):
+                # A trader_service older than this client: the call failed
+                # when its arguments were bound, the handler was never
+                # entered, nothing was sent. Said as that - not as the
+                # UNKNOWN below, which would leave every `mmr close` behind
+                # "the order MAY have been placed" between a pull on the host
+                # and the restart of the service - and NOT sent again without
+                # the argument: that is the close which may open.
+                import shlex
+                name, size = shlex.quote(str(symbol)), f'{close_qty:g}'
+                by_hand = (f'`mmr sell {name} --quantity {size} --market`' if action == 'SELL'
+                           else f'`mmr buy {name} --quantity {size} --market`')
+                unknown_argument = SuccessFail.never_sent(error=(
+                    f'close {symbol}: this trader_service does not know reduce-only close; restart it '
+                    f'on the current code, or use {by_hand}. Nothing was sent.'), exception=ex)
+                if strategy_closes:
+                    setattr(unknown_argument, 'strategy_closes', strategy_closes)
+                return unknown_argument
             # Not answered is not "failed": the request may be with the server,
             # which places what it received whether or not this client is
             # still listening. ONE attempt, and the caller is told what the
@@ -3257,11 +3292,64 @@ class MMR:
                 error=(f'UNKNOWN: close {action} {close_qty:g} {symbol}: {ex}; the order MAY have been '
                        f'placed - check `mmr orders` before closing again'),
                 exception=ex)
+        self._reduce_only_close_outcome(result, symbol, close_qty)
         if strategy_closes:
             result.strategy_closes = strategy_closes
         if result.is_success():
-            result.notes = self._market_order_notes(contract)
+            only_part = getattr(result, 'close_only_reduces', None)
+            result.notes = ([only_part] if isinstance(only_part, str) and only_part else []) \
+                + self._market_order_notes(contract)
         return result
+
+    # What trader_service answers a direct order with when no share of it
+    # reduces the position it read: the handler's early refusal under
+    # require_proposal_approval, and the refusal at the split under the order
+    # lock (in every configuration, for a request that may not open). The
+    # server keeps its words; `close` says what they mean for a close.
+    _NO_SHARE_REDUCES = ('Direct order rejected: require_proposal_approval is true',
+                         'no share of this order reduces the position held now')
+
+    @staticmethod
+    def _service_does_not_know_reduce_only(ex: BaseException) -> bool:
+        """Is ``ex`` a trader_service refusing the ``reduce_only`` argument
+        itself - one that runs code older than this client? Exactly that
+        error, which is raised when the call's arguments are bound, before
+        the handler is entered: any other failure of the call keeps meaning
+        that the order may have been placed."""
+        return isinstance(ex, TypeError) and "unexpected keyword argument 'reduce_only'" in str(ex)
+
+    @classmethod
+    def _reduce_only_close_outcome(cls, result: SuccessFail, symbol: str, requested: float) -> None:
+        """What the server's reply to a reduce-only close MEANS (decision 25),
+        written onto the reply itself.
+
+        All of it placed: the reply as it came. Part of it placed - the
+        position was smaller than the close when the server read it under its
+        order lock - is a success, as it was, that now says so:
+        ``close_only_reduces`` holds the sentence and it leads ``notes``.
+        Nothing placed because no share reduced the position the server read
+        (it is flat, on the other side, or could not be read) is a failure
+        that states that nothing was sent (``not_submitted``), in a close's
+        own words, followed by the server's. Any other reply - a deferral, an
+        unknown outcome, a structural refusal - is left as it came.
+        """
+        if result.is_success():
+            outcome = getattr(result, 'execution_outcome', None)
+            if isinstance(outcome, dict) and isinstance(outcome.get('opening'), dict) \
+                    and outcome['opening'].get('status') == 'REJECTED':
+                try:
+                    placed = f"{float(outcome['reduction']['quantity']):g}"
+                except Exception:
+                    placed = 'part'
+                setattr(result, 'close_only_reduces', (
+                    f'{placed} of {requested:g} were still held and are being closed; '
+                    f'the rest was not sent: close only reduces'))
+            return
+        said = str(result.error or '')
+        if any(sentence in said for sentence in cls._NO_SHARE_REDUCES):
+            result.error = (f'{symbol} is no longer held (or the trader could not read the position): '
+                            f'nothing was sent. The trader answered: {said}')
+            result.not_submitted = True
 
     def _position_size_from_positions(self, symbol: str, con_id: Optional[int]) -> Optional[float]:
         """The signed size the positions read reports for one holding, or None.

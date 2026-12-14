@@ -107,6 +107,7 @@ class TraderServiceApi(RPCHandler):
         approver_key: str = '',
         client_intent_id: str = '',
         allow_overnight: bool = False,
+        reduce_only: bool = False,
     ) -> SuccessFail[Trade]:
         # Position records carry exchange=''; IB rejects market-data and order
         # requests on that shape (321). Supply the routing venue at the boundary.
@@ -208,6 +209,28 @@ class TraderServiceApi(RPCHandler):
                             '(closes, resize trims) are exempt automatically.'
                         ),
                     )
+
+        # `reduce_only` (what `mmr close` sends; the owner's decision 25 of
+        # 2026-12-13): the request carries no authority to open, whatever
+        # require_proposal_approval says. With the requirement off a close
+        # was handed on free to open, so one whose position had gone by the
+        # time the server read it under the order lock (its stop filled, a
+        # second close landed) went on through the opening gates and, passing
+        # them, opened the other side; one whose position had shrunk sent the
+        # rest as an opening order (BUG-03). The server splits the order
+        # under the lock as it splits every direct order: what reduces the
+        # position it reads THERE is placed, an opening part is not sent, and
+        # when no share reduces - flat, the other side, a position it cannot
+        # read - nothing is sent.
+        #
+        # It can only WITHHOLD: any truthy value does, nothing here hands the
+        # authority back, and with the requirement on it changes nothing (the
+        # block above has withheld it already). No position is read for it
+        # here - the split under the lock decides - and it is NOT passed on:
+        # the Trader's signatures, and with them the fingerprint of every
+        # intent, are what they were.
+        if reduce_only:
+            allow_open = False
 
         task = asyncio.Event()
         disposable: DisposableBase = Disposable()

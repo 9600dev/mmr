@@ -4512,6 +4512,12 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
             )
             if result.is_success():
                 console.print(f'[green]Close {symbol}: submitted[/green]')
+                # A close only reduces: when the server found less held than
+                # this row said, it placed that much and did not send the
+                # rest. The SDK says so; so does this line.
+                only_part = getattr(result, 'close_only_reduces', None)
+                if isinstance(only_part, str) and only_part:
+                    _print_words(f'  note: {only_part}', 'yellow')
             else:
                 not_confirmed.append(str(symbol))
                 # As text: read as markup, a refusal with a "[/...]" in it raised

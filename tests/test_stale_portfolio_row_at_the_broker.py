@@ -65,6 +65,15 @@ configuration; the shipped default is off) the short that gives BUG-23 its name 
 refused at the RPC gate, the exit of the race is not, and among what the stale row still costs
 there is the stop that `close-all-positions` cancels.
 
+DECISION 25 (2026-12-13, built as fix unit D34) is that answer for the short: `mmr close` and
+`close-all-positions` tell the server the order may only reduce (``reduce_only``), in every
+configuration. The six cases of this file in which a close went out as an opening order, or
+with an opening order beside its reduction, were rewritten to that: the part that reduces the
+position the server finds is placed, the rest is not sent, and when nothing reduces nothing is
+sent and the command says so. Everything else the row does - the exit of the race, the stop
+`close-all-positions` cancels, the resize total, the sizer - is as it was and waits for
+decision 11's units.
+
 WHAT IS REAL. The CLI parser and dispatcher, ``MMR``, the binding of every RPC call against
 ``TraderServiceApi``, the RPC handlers, ``Trader`` (durable intent journal, risk gate, splitter,
 chokepoint, reduction coordination, ``get_positions`` and the summary itself), the event store
@@ -362,12 +371,19 @@ class TestTheDefectWhereItStandsStill:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('command', ['close AIG --yes', 'close-all-positions --yes'])
-    async def test_TODAY_a_close_of_the_remembered_row_is_a_short_the_server_calls_an_opening(
-            self, tmp_path, command):
+    async def test_a_close_of_the_remembered_row_is_asked_for_and_sends_nothing(self, tmp_path, command):
+        """Decision 25: a close only reduces. The SELL 11 of the row is still asked for - the
+        row is still listed - and the server, which finds nothing held, sends nothing. (Until
+        fix unit D34 it went out, with the proposal requirement off: 'MKT SELL 11 AIG DAY for
+        global [opening]', a short of 11 working at the broker.)"""
         seen = await _observe(tmp_path, FLAT_WITH_A_STALE_ROW, [command])
         assert seen.listed == [(ME, 'AIG', 11.0)] and seen.held == []
-        assert seen.sent == ['MKT SELL 11 AIG DAY for global [opening]']
-        assert seen.working == [('AIG', 'MKT', 'SELL', 11.0, 'Submitted')]
+        assert seen.calls[-1] == ('place_order_simple', 'SELL', 11.0)
+        assert seen.sent == [] and seen.working == []
+        if command.startswith('close AIG'):                 # (close-all prints its lines for people only)
+            assert seen.replies[-1]['success'] is False
+            assert 'AIG is no longer held' in seen.replies[-1]['message']
+            assert 'nothing was sent' in seen.replies[-1]['message']
 
     @pytest.mark.asyncio
     async def test_TODAY_a_stop_for_the_remembered_row_is_asked_for_and_refused_by_the_server(self, tmp_path):
@@ -381,15 +397,17 @@ class TestTheDefectWhereItStandsStill:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('requirement', 'after_the_cancel'), [
-        (False, ['MKT SELL 11 AIG DAY for global [opening]']),
+        (False, []),                                        # the short is not sent: a close only reduces (decision 25)
         (True, []),                                         # the short is refused at the proposal gate
     ], ids=['proposal requirement off', 'proposal requirement on'])
     async def test_TODAY_close_all_cancels_the_stop_of_a_held_position_and_does_not_close_it(
             self, tmp_path, requirement, after_the_cancel):
         """What the stale row costs a PROTECTIVE order, in a state that stands still and in both
         configurations. 100 AUDIT are held under a working stop and have no row of their own; the
-        summary lists only the 11 AIG nobody has. `close-all-positions` cancels every order, sends
-        the SELL of the row - and never looks at AUDIT, which stays open without its stop."""
+        summary lists only the 11 AIG nobody has. `close-all-positions` cancels every order, asks
+        for the SELL of the row - which is no longer sent in either configuration (decision 25;
+        with the requirement off it went out as an opening order until fix unit D34) - and never
+        looks at AUDIT, which stays open without its stop."""
         state = dict(held=100, cache=[STALE_AIG], requirement=requirement)
         # (--quantity and --force: with no row for AUDIT, `protect` has neither a size nor a mark)
         the_stop = 'protect AUDIT --stop 8 --quantity 100 --force'
@@ -424,14 +442,19 @@ class TestAPositionReportedBetweenTheClientsReadAndTheServers:
         assert seen.replies[-1]['success'] is True
 
     @pytest.mark.asyncio
-    async def test_TODAY_close_of_a_smaller_position_is_an_exit_and_a_short_for_the_rest(self, tmp_path):
+    async def test_close_of_a_smaller_position_is_an_exit_and_the_rest_is_not_sent(self, tmp_path):
         """5 are reported, 11 are remembered: the server splits the SELL 11 it is handed into the
-        reduction of what is there and an opening order for the rest (a remembered size that is
-        no longer true: decision 6)."""
+        reduction of what is there and an opening part for the rest (a remembered size that is
+        no longer true: decision 6). Decision 25: the reduction is placed, the rest is not sent,
+        and the command says so. (Until fix unit D34 the rest went out beside it: 'MKT SELL 6
+        AIG DAY for global [opening]'.)"""
         seen = await _observe(tmp_path, FLAT_WITH_A_STALE_ROW, ['close AIG --yes'], moment=reported(AIG, '5'))
         assert seen.calls == [('place_order_simple', 'SELL', 11.0)]
-        assert seen.sent == ['MKT SELL 5 AIG DAY for global [exit]', 'MKT SELL 6 AIG DAY for global [opening]']
+        assert seen.sent == ['MKT SELL 5 AIG DAY for global [exit]']
         assert seen.held == [('AIG', 5.0)]
+        assert seen.replies[-1]['success'] is True
+        assert seen.replies[-1]['notes'] == [
+            '5 of 11 were still held and are being closed; the rest was not sent: close only reduces']
 
     @pytest.mark.asyncio
     async def test_TODAY_close_all_sells_what_was_reported_and_the_server_calls_it_an_exit(self, tmp_path):
@@ -717,13 +740,15 @@ class TestARowThatIsNotHeldSizesTheExitOfTheRowBesideIt:
     @pytest.mark.asyncio
     async def test_TODAY_another_accounts_row_for_what_we_hold_is_how_close_all_finds_it(self, tmp_path):
         """The held 100 AUDIT have no row of their own; the only row is another account's 500 of
-        the same instrument. `close-all-positions` sends SELL 500 from it: the server places 100
-        as the reduction of what we hold and the other 400 as an opening order. Without that
-        row `close-all-positions` finds no position at all (the summary is empty)."""
+        the same instrument. `close-all-positions` asks for SELL 500 from it: the server places
+        100 as the reduction of what we hold and does not send the other 400 (decision 25: a
+        close only reduces; until fix unit D34 they went out as 'MKT SELL 400 AUDIT DAY for
+        global [opening]'). Without that row `close-all-positions` finds no position at all
+        (the summary is empty)."""
         seen = await _observe(tmp_path, dict(held=100, cache=[THEIR_AUDIT]), ['close-all-positions --yes'])
         assert seen.listed == [(THEM, 'AUDIT', 500.0)]
         assert seen.calls == [('cancel_all', None, None), ('place_order_simple', 'SELL', 500.0)]
-        assert seen.sent == ['MKT SELL 100 AUDIT DAY for global [exit]', 'MKT SELL 400 AUDIT DAY for global [opening]']
+        assert seen.sent == ['MKT SELL 100 AUDIT DAY for global [exit]']
 
 
 # --------------------------------------------------------------------------
@@ -732,16 +757,20 @@ class TestARowThatIsNotHeldSizesTheExitOfTheRowBesideIt:
 
 class TestWhatElseTheRowDecides:
     @pytest.mark.asyncio
-    async def test_TODAY_close_sells_the_other_listing_short_and_leaves_the_held_one_open(self, tmp_path):
+    async def test_TODAY_close_asks_for_the_other_listing_and_leaves_the_held_one_open(self, tmp_path):
         """100 AUDIT (NASDAQ, conId 100) are held and have no row; the cache remembers 11 of the
-        NYSE listing under the same ticker. `close AUDIT` matches the row by ticker: SELL 11 of
-        conId 101, an opening order, and the held 100 are not touched. With the row left out
-        `close` reads the positions and sends SELL 100 of conId 100 - an exit this tree does NOT
-        send. (BUG-23's twin: the stale row is of another instrument than the one typed.)"""
+        NYSE listing under the same ticker. `close AUDIT` matches the row by ticker and asks for
+        SELL 11 of conId 101, of which nothing is held: nothing is sent (decision 25: a close
+        only reduces; until fix unit D34 it went out, 'MKT SELL 11 AUDIT(NYSE) DAY for global
+        [opening]') - and the held 100 are not touched. With the row left out `close` reads the
+        positions and sends SELL 100 of conId 100 - an exit this tree does NOT send. (BUG-23's
+        twin: the stale row is of another instrument than the one typed.)"""
         seen = await _observe(tmp_path, dict(held=100, cache=[STALE_AUDIT_NYSE]), ['close AUDIT --yes'],
                               listings=TWO_LISTINGS_OF_AUDIT)
         assert seen.listed == [(ME, 'AUDIT(NYSE)', 11.0)] and seen.held == [('AUDIT', 100.0)]
-        assert seen.sent == ['MKT SELL 11 AUDIT(NYSE) DAY for global [opening]']
+        assert seen.calls == [('place_order_simple', 'SELL', 11.0)]
+        assert seen.sent == [] and seen.working == []
+        assert seen.replies[-1]['success'] is False and 'is no longer held' in seen.replies[-1]['message']
 
     @pytest.mark.asyncio
     async def test_TODAY_close_reaches_the_strategy_that_still_attributes_the_row(self, tmp_path):
