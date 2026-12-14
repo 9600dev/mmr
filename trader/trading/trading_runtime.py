@@ -1391,6 +1391,21 @@ class Trader():
                 # hand awaits this itself and is told, as it always was.)
                 if getattr(self, '_reconnecting', False) or not getattr(self, '_setup_retry_owned', False):
                     raise
+                if getattr(self, '_shutdown_requested', False):
+                    # The service's own stop closed the socket under the read
+                    # (shutdown() says so before it closes it). "Retry, never
+                    # exit" is about a service that is meant to keep running:
+                    # one that was told to stop reconnects nothing - a forced
+                    # reconnect would in fact start nothing, shutdown() having
+                    # taken the disconnect handler off, so the ERROR below
+                    # would only say that one is under way. Said once, by
+                    # name, and ended here: nothing is left for asyncio to
+                    # report when the process exits.
+                    logging.warning(
+                        'start-up read interrupted by shutdown: %s. The setup is not run again: '
+                        'trader_service is shutting down.',
+                        ('%s: %s' % (type(ex).__name__, ex)).rstrip(': '))
+                    return
                 # Anywhere else - the first connect, where this coroutine is a
                 # task of ib_async's connectedEvent that nobody awaits - nothing
                 # would run it again: the service stayed up half-wired, with no
