@@ -88,7 +88,7 @@ def account_trader(risk_gate):
     trader = object.__new__(Trader)
     trader.ib_account = ACCOUNT
     trader.client = SimpleNamespace(ib=AccountIB())
-    trader.book = SimpleNamespace(get_open_order_count=lambda: 0)
+    trader.book = SimpleNamespace(get_open_order_count=lambda *_: 0)
     trader.get_positions = lambda: []
     trader.get_pnl = lambda: []
     trader.event_store = SimpleNamespace(count_since=lambda *args, **kwargs: 0)

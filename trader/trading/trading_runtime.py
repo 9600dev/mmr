@@ -3567,7 +3567,13 @@ class Trader():
         NetLiquidation row carries a number (``ib_compat.account_money``): an
         unset sentinel in that row is "could not read", not a balance.
         """
-        open_order_count = self.book.get_open_order_count() if hasattr(self, 'book') else 0
+        # The pinned account's working orders, each counted once whoever
+        # placed it (owner decision 12): the all-clients read fills the book
+        # with the orders of every account the login manages, and an order of
+        # another client that has ended at the broker keeps its last status
+        # here (ended_elsewhere).
+        open_order_count = (self.book.get_open_order_count(getattr(self, 'ib_account', None), self.ended_elsewhere)
+                            if hasattr(self, 'book') else 0)
 
         daily_pnl, daily_pnl_evaluable = self._read_account_daily_pnl()
 
@@ -7468,7 +7474,9 @@ class Trader():
                 'replay_required=%s unsettled_reservations=%s ib_answering=%s%s',
                 ib_connected,
                 bool(ib_connected and self._ib_upstream_connected),
-                book.get_open_order_count() if book is not None else 0,
+                # The count the risk gate reads (gather_risk_inputs).
+                (book.get_open_order_count(getattr(self, 'ib_account', None), self.ended_elsewhere)
+                 if book is not None else 0),
                 # Ticks the bounded publisher refused; a rising count is a
                 # degraded feed (subscribers see gaps), MONITORING.md.
                 getattr(self, 'zmq_pubsub_dropped_ticks', 0),

@@ -249,7 +249,7 @@ def use_real_account_reader(trader, daily_pnl=(0.0, True), open_orders: int = 0)
     has its own reader and its own tests."""
     if 'gather_risk_inputs' in vars(trader):
         del trader.gather_risk_inputs
-    trader.book = SimpleNamespace(get_open_order_count=lambda: open_orders)
+    trader.book = SimpleNamespace(get_open_order_count=lambda *_: open_orders)
     trader._read_account_daily_pnl = lambda: daily_pnl
 
 

@@ -163,7 +163,7 @@ def money_trader(tmp_path=None, *, positions=None, net_liquidation=100_000.0, ba
     broker.accountValues = lambda: rows
     # The login manages two accounts and the pinned one is not the first.
     broker.managedAccounts = lambda: [OTHER_ACCOUNT, trader.ib_account]
-    trader.book.get_open_order_count = lambda: 0
+    trader.book.get_open_order_count = lambda *_: 0
     # The account PnL feed is I/O; "read, and flat on the day" is its value here.
     trader._read_account_daily_pnl = lambda: (0.0, True)
     trader.gather_risk_inputs = Trader.gather_risk_inputs.__get__(trader)

@@ -361,7 +361,7 @@ def _the_strategys_account_rows(ctx, ledger_usd=None):
     # The order book the server is asked about: nothing open to count, and an
     # order looked up among those placed (the executor's cancel of its stop).
     server.book = SimpleNamespace(
-        get_open_order_count=lambda: 0,
+        get_open_order_count=lambda *_: 0,
         get_order=lambda order_id: next(
             (trade.order for trade in server.placed if trade.order.orderId == order_id), None))
     ctx.sdk._client.rpc().get_fx_rates = lambda: ctx.api.get_fx_rates()

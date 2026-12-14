@@ -62,7 +62,7 @@ class AccountPnLFeed(RuleBasedStateMachine):
         trader = object.__new__(Trader)
         trader.ib_account = ACCOUNT
         trader.client = SimpleNamespace(ib=AccountIB())
-        trader.book = SimpleNamespace(get_open_order_count=lambda: 0)
+        trader.book = SimpleNamespace(get_open_order_count=lambda *_: 0)
         trader.get_positions = lambda: []
         trader.get_pnl = lambda: []
         trader.risk_gate = RiskGate(RiskLimits(max_daily_loss=MAX_DAILY_LOSS), _NoEvents())

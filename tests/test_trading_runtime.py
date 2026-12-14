@@ -210,7 +210,7 @@ async def test_bracket_rolls_back_when_tp_fails(monkeypatch):
         def get_orders(self):
             return []
 
-        def get_open_order_count(self):
+        def get_open_order_count(self, *_):
             return 0
     trader.book = _Book()
 

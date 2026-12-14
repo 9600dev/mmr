@@ -445,14 +445,12 @@ class TestTheOpenOrderCount:
         assert [t.order.orderId for t in new.openTrades()] == [survivor.order.orderId]
         assert book.get_open_order_count() == 1
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_46_KEY)
     def test_two_working_orders_of_different_clients_with_one_number_are_two(self):
         book = BookSubject()
         book.add_update_trade(_trade(17, 'Submitted', client_id=7, perm_id=11))
         book.add_update_trade(_trade(17, 'Submitted', client_id=9, perm_id=12, contract=OTHER))
         assert book.get_open_order_count() == 2
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_46_KEY)
     def test_two_manual_orders_are_two(self):
         # Orders placed in TWS carry order id 0 and differ only by permanent id.
         book = BookSubject()

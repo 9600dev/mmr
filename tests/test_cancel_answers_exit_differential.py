@@ -88,7 +88,7 @@ def _decline_a_cancel(server, api, state, *, placed_orders=False) -> int:
             return held_under_it
         return book.get_order(order_id) if placed_orders else None
 
-    server.book = SimpleNamespace(get_open_order_count=lambda: 0, get_order=get_order)
+    server.book = SimpleNamespace(get_open_order_count=lambda *_: 0, get_order=get_order)
     before = server.client.ib.cancelOrder.call_count
     replies = [api.cancel_order(number) for _ in range(ASKED)]
     assert not any(reply.is_success() for reply in replies), 'the trader made a cancel this state says it declines'
@@ -200,7 +200,7 @@ def test_a_close_that_waits_on_its_stops_cancel_asks_every_pass_and_goes_out_whe
     stop = ctx.server.placed[1]
     book = ctx.server.book
     ctx.server.book = SimpleNamespace(
-        get_open_order_count=lambda: 0,
+        get_open_order_count=lambda *_: 0,
         get_order=lambda order_id: (STOP_HIDDEN_BY[hidden_by](stop) if order_id == stop.order.orderId
                                     else book.get_order(order_id)))
 
@@ -282,7 +282,7 @@ def test_a_close_that_waits_on_its_entry_orders_cancel_asks_every_pass_and_goes_
     entry = ctx.server.placed[0]
     book = ctx.server.book
     ctx.server.book = SimpleNamespace(
-        get_open_order_count=lambda: 0,
+        get_open_order_count=lambda *_: 0,
         get_order=lambda order_id: (STOP_HIDDEN_BY[hidden_by](entry) if order_id == entry.order.orderId
                                     else book.get_order(order_id)))
 
