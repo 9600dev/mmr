@@ -4215,6 +4215,32 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
         print_status(f'Close {symbol}: failed — {result.error}', success=False)
 
 
+def _size_in_full(position) -> str:
+    """The size of ``position`` (its absolute value) with every digit it has and
+    no exponent: 100.0 -> '100', 7.5 -> '7.5', 0.4 -> '0.4', 12345.67 ->
+    '12345.67', 1e22 -> '10000000000000000000000'.
+
+    For the list `close-all-positions` shows before it asks: read back as a
+    number, what is listed is the quantity the close is then sent for. Not
+    ``:.0f`` (7.5 was listed as 8, 2.5 as 2 and 0.4 as 0) and not ``:g``
+    (12345.67 -> 12345.7, 1234567 -> 1.23457e+06). It runs before the
+    cancel-all and the closes, so it never raises where ``:.0f`` did not: a
+    size that is not a finite number, or that cannot be written this way, is
+    printed as it was before.
+    """
+    size = abs(position)
+    try:
+        import math
+        from decimal import Decimal
+        number = float(size)
+        if not math.isfinite(number):
+            return f'{size:.0f}'
+        text = format(Decimal(repr(number)), 'f')
+        return text.rstrip('0').rstrip('.') if '.' in text else text
+    except Exception:
+        return f'{size:.0f}'
+
+
 def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     assume_yes = bool(getattr(args, 'yes', False))
     dry_run = bool(getattr(args, 'dry_run', False))
@@ -4233,7 +4259,7 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     for _, row in df.iterrows():
         pos = row['position']
         direction = 'LONG' if pos > 0 else 'SHORT'
-        console.print(f'  {row["symbol"]}: {abs(pos):.0f} shares ({direction})')
+        console.print(f'  {row["symbol"]}: {_size_in_full(pos)} shares ({direction})')
 
     if dry_run:
         console.print('[dim]--dry-run: nothing placed[/dim]')

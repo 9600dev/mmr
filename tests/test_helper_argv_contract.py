@@ -31,10 +31,14 @@ import functools
 import inspect
 import io
 import json
+import math
 import re
 import subprocess
+from decimal import Decimal
+from fractions import Fraction
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -519,21 +523,61 @@ def test_the_liquidation_lists_a_whole_size_as_the_size_it_will_close(held):
     assert _size_listed_for('WDS', held) == abs(held)
 
 
-NEW_WP_29_2 = pytest.mark.xfail(strict=True, reason=(
-    "NEW-WP-29-2: the list close-all-positions prints before it asks for consent rounds every size to a whole "
-    "number of shares (f'{abs(pos):.0f}', half to even) - 7.5 held is listed as '8 shares', 2.5 as '2 shares' and "
-    "0.4 as '0 shares' - while the orders it then sends are for 7.5, 2.5 and 0.4"))
-
-
-@NEW_WP_29_2
+# NEW-WP-29-2 (registered as BUG-135, repaired): the list close-all-positions prints before it asks for
+# consent rounded every size to a whole number of shares (f'{abs(pos):.0f}', half to even) - 7.5 held was
+# listed as '8 shares', 2.5 as '2 shares' and 0.4 as '0 shares' - while the orders it then sent were for
+# 7.5, 2.5 and 0.4.
 @pytest.mark.parametrize('held', [7.5, 2.5, -0.4])
 def test_the_liquidation_lists_a_fractional_size_as_the_size_it_will_close(held):
     """What the operator is shown, and asked to say yes to, is what is then sent. For
-    a whole number of shares it is (above); a fractional holding is listed
-    rounded - to the nearest even on a half - and one of less than half a share
-    as "0 shares". (`close` asks with the size as it is: its prompt formats the
-    quantity with ``:g``.)"""
+    a whole number of shares it always was (above); a fractional holding was
+    listed rounded - to the nearest even on a half - and one of less than half a
+    share as "0 shares"."""
     assert _size_listed_for('WDS', held) == abs(held)
+
+
+@pytest.mark.parametrize('held, listed', [
+    (12345.67, '12345.67'), (1234567.0, '1234567'), (-1e22, '10000000000000000000000'),
+    (0.30000000000000004, '0.30000000000000004'), (33.333333333333336, '33.333333333333336'),
+    (2e-9, '0.000000002'), (100.0, '100'), (1200.0, '1200')])
+def test_the_liquidation_lists_a_size_with_every_digit_and_no_exponent(held, listed):
+    """Not the six significant digits of ``:g`` (12345.67 would read 12345.7 and
+    1,234,567 would read 1.23457e+06), and not a fixed number of places (two
+    billionths of a coin would read 0): the digits of the number itself."""
+    rpc = AccountRpc([Holding('WDS', 500001, held, currency='AUD', exchange='ASX', primary='ASX', price=24.1)])
+    result = run_mmr(['close-all-positions', '--dry-run'], sdk_over(rpc))
+    assert f'WDS: {listed} shares ({"LONG" if held > 0 else "SHORT"})' in result.flat
+
+
+@settings(max_examples=150, deadline=None)
+@given(held=st.floats(allow_nan=False, allow_infinity=False).filter(lambda size: size != 0))
+def test_whatever_is_held_the_size_the_liquidation_lists_is_the_size_it_sends(held):
+    """For ALL finite sizes: the list, read back as a number, is the quantity of
+    the order `close-all-positions --yes` then sends for that position - the
+    same digits, never an exponent."""
+    listed = cli._size_in_full(held)
+    assert re.fullmatch(r'[0-9]+(\.[0-9]*[1-9])?', listed), listed
+    rpc = AccountRpc([Holding('WDS', 500001, held, currency='AUD', exchange='ASX', primary='ASX', price=24.1)])
+    result = run_mmr(['close-all-positions', '--yes'], sdk_over(rpc))
+    assert f'WDS: {listed} shares' in result.flat
+    assert [order.quantity for order in rpc.orders] == [float(listed)] == [abs(held)]
+
+
+@pytest.mark.parametrize('size', [float('nan'), float('inf'), float('-inf'), 7, True, Decimal('7.5'),
+                                  Decimal('NaN'), Fraction(15, 2), np.float64(7.5), np.float32(0.5), np.int64(-3),
+                                  Decimal('1e400')],
+                         ids=repr)
+def test_listing_a_size_never_raises_where_the_old_rounding_did_not(size):
+    """The list is printed before the cancel-all and the closes: a size the old
+    ``:.0f`` could print must not end the liquidation there. One that is not a
+    finite number, or cannot be read as one, is printed as it always was."""
+    before = f'{abs(size):.0f}'
+    listed = cli._size_in_full(size)
+    try:
+        readable = math.isfinite(float(abs(size)))
+    except (OverflowError, ValueError):
+        readable = False
+    assert (float(listed) == float(abs(size))) if readable else (listed == before)
 
 
 PLAN = {'current_total': 5293.0, 'target_total': 4000.0, 'scale_factor': 0.7557,
