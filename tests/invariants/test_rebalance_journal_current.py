@@ -264,8 +264,9 @@ def test_p12_a_journal_that_is_behind_in_any_name_refuses_and_nothing_is_created
         assert code != 0 and created == [], f'proposed {created} on a journal behind by {behind}'
         assert _snapshot(gateway) == before                               # no proposal, no journal row, no group
         # ... whatever is being planned: nor for the decision that weighs NONE of the names it is behind in
+        # (exit 1: refused - not 2, a targets file that would not load)
         code, created = _propose_as_of(_priced_elsewhere(gateway), _a_decision_in_none_of(behind), '2026-09-29')
-        assert code != 0 and created == [], f'proposed {created} in other names on a journal behind by {behind}'
+        assert code == 1 and created == [], f'proposed {created} in other names on a journal behind by {behind}'
         assert _snapshot(gateway) == before
     elif history.exact() and history.settled():
         # Every order is finished and the journal holds exactly what executed: nothing to refuse for.
@@ -1006,14 +1007,15 @@ def _nothing_is_planned_while_any_batch_is_behind(history: History, targets_file
             assert _snapshot(gateway) == before                           # no proposal, no journal row, no group
         # ... and for the next decision when it weighs NONE of the names the journal is behind in: the
         # two files above weigh all three names of these histories, so that a check which looks only
-        # at the names being planned always found the one that is behind among them
+        # at the names being planned always found the one that is behind among them (exit 1: refused -
+        # not 2, a targets file that would not load)
         code, created = _propose_as_of(_priced_elsewhere(gateway), _a_decision_in_none_of(behind), '2026-09-29')
-        assert code != 0 and created == [], f'proposed {created} in other names on a journal behind by {behind}'
+        assert code == 1 and created == [], f'proposed {created} in other names on a journal behind by {behind}'
         assert _snapshot(gateway) == before
         # ... and as a --sells-only run, which "cannot buy anything twice" and sells the wrong number of
         # shares of a name it has left: what the journal holds of it, not what the sleeve does
         code, created = _propose_sells_only_as_of(gateway, _a_decision_in_none_of(behind), '2026-09-29')
-        assert code != 0 and created == [], f'proposed the sales {created} on a journal behind by {behind}'
+        assert code == 1 and created == [], f'proposed the sales {created} on a journal behind by {behind}'
         assert _snapshot(gateway) == before
     elif history.exact() and history.settled():
         assert not refused
@@ -1243,9 +1245,11 @@ def test_p14_two_sleeves_of_several_batches_each_are_judged_and_reconciled_on_th
 # P12 is about the journal, not about the plan. The statement added to both P12 helpers above is: for
 # ALL histories that are behind, the decision that weighs NONE of the names they are behind in (and
 # one more name that no history trades, so that there is always something to buy) creates nothing.
-# The pinned cases below say it of `plan` and `propose` by name and quantity - and show, as their
-# control, that the very same decision IS proposed once `reconcile` has run: what refused it was the
-# journal, not the targets file, the prices or the calendar.
+# The pinned cases below say it of `plan` and `propose`, by name - and show, as their control, that
+# the very same decision IS proposed once `reconcile` has run: what refused it was the journal, not
+# the targets file, the prices or the calendar. They state the harm (nothing is created; the operator
+# is told which names), not the words of one refusal: a history in which an order is still working
+# may be refused for THAT first once BUG-09 is fixed, and a fix must not need this file revised.
 
 import atexit                                                    # noqa: E402 - added with the cases below
 
@@ -1330,8 +1334,13 @@ def _typed(gateway, command: str, path, capsys) -> tuple[int, str]:
 
 @pytest.mark.parametrize('case', list(ROTATES_OUT))
 def test_p12_pinned_a_decision_that_holds_none_of_the_names_that_are_behind_plans_nothing(case, capsys):
-    """`plan` and `propose` are each refused BY NAME AND QUANTITY for executions in names the decision
-    does not hold, and create nothing. Then the control: after `reconcile` the same decision is
+    """`plan` and `propose` are each refused (exit 1: a refusal, not a targets file that would not
+    load) for executions in names the decision does not hold, and create nothing. Where no order of
+    the sleeve is still working, what refuses is the journal, and it says for WHICH names: the operator
+    is told what to reconcile. (With an order working - the fifth case - another refusal may come
+    first: a fix of BUG-09 is free to refuse for the working order, and this case must not be in its
+    way. The words and the quantities of the journal's refusal are pinned outside the spec, in
+    tests/test_rebalance_machine.py.) Then the control: after `reconcile` the same decision is
     proposed - the sales of what the sleeve turned out to hold first, then the purchases."""
     batches, journaled, short, afterwards = ROTATES_OUT[case]
     history = SleeveOfBatches(batches, journaled)
@@ -1340,13 +1349,12 @@ def test_p12_pinned_a_decision_that_holds_none_of_the_names_that_are_behind_plan
     assert not set(load_targets(decision).weights) & set(short)
     gateway = _priced_elsewhere(history.gateway)
     before = _snapshot(gateway)
-    named = ', '.join(f'{name} {quantity:+g}' for name, quantity in sorted(short.items()))
     for command in ('plan', 'propose'):
         code, said = _typed(gateway, command, decision, capsys)
         assert code == 1, f'{command}: planned in other names on a journal behind by {short}'
-        assert said.startswith(f'refused (UNRECONCILED_EXECUTIONS): broker executions of sleeve s2p are not in the '
-                               f'sleeve_fills journal for {len(short)} ticker(s): {named}.'), said
         assert _snapshot(gateway) == before and 'record_fills' not in gateway.method_names
+        if history.settled():
+            assert all(name in said for name in short), f'{command} did not say which names: {said}'
     if afterwards is None:
         return
     reconcile_sleeve('s2p', gateway, now=NOW)
@@ -1392,5 +1400,5 @@ def test_p12_pinned_the_name_that_is_behind_is_named_even_when_the_account_no_lo
     before = _snapshot(gateway)
     for command in ('plan', 'propose'):
         code, said = _typed(gateway, command, _a_decision_in_none_of({'CCC'}), capsys)
-        assert code == 1 and 'UNRECONCILED_EXECUTIONS' in said and 'CCC +40' in said, said
+        assert code == 1 and 'CCC' in said, f'{command}: {said}'
         assert _snapshot(gateway) == before
