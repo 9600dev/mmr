@@ -51,6 +51,28 @@ INFORMATIONAL_ORDER_CODES = frozenset({
     10349,  # Order TIF was set to DAY based on order preset
 })
 
+# Notices about an order IB ACCEPTED: by IBKR's own text the order is held or
+# was adjusted, not refused. ib_async keeps the order live for each of them
+# and marks it ``ValidationError`` until IB's next status; MMR read that
+# marker on a just-placed protective order as a rejection, cancelled the live
+# replacement and put the displaced stop back. The owner's decision of
+# 2026-12-13 (48): these five are notices, whatever their text.
+# ``is_live_order_notice`` reads this table, and so does ``ib_log_level``:
+# they are logged at WARNING. A notice about a live order is not a failure,
+# and for 404 (held) and 481 (size reduced) that line is the only trace MMR
+# leaves that the order is not working yet, or is smaller than it was asked
+# for - nothing compares the size that works with the size requested.
+LIVE_ORDER_NOTICE_CODES = frozenset({
+    404,    # Shares for this order are not immediately available for short sale. The order
+            # will be held while we attempt to locate the shares.  (a hold)
+    481,    # Order size was reduced.  (IB kept the order, smaller than it was asked for)
+    10233,  # Defaults were inherited from CASH preset during the creation of this order.
+            # (a preset default was applied)
+    131,    # The sweep-to-fill flag and display size are only valid for US stocks routed
+            # through SMART, and will be ignored.  (an attribute was ignored)
+    10018,  # Orders use EV warning.  (a pricing warning)
+})
+
 # ---------------------------------------------------------------------------
 # Log-level policy for IB errorEvent messages.
 # ---------------------------------------------------------------------------
@@ -134,6 +156,9 @@ def is_live_order_notice(code: Any, message: Any = '') -> bool:
     * the 2100-2199 warning range (2109 on every MARKET / STOP order);
     * ``INFO_CODES``: 2109, and 10349 "Order TIF was set to DAY based on
       order preset";
+    * ``LIVE_ORDER_NOTICE_CODES``: 404, 481, 10233, 131 and 10018, whatever
+      the text - a hold while shares are located, a reduced size, a preset
+      default, an ignored attribute, a pricing warning;
     * a ``_WARNING_MESSAGES`` pair whose text is in the message - today 399
       with "will not be placed at the exchange until": the order was accepted
       and is held until the venue opens.
@@ -146,15 +171,20 @@ def is_live_order_notice(code: Any, message: Any = '') -> bool:
     number are NOT known to be notices: the answer is False and the caller
     keeps the conclusion it would have reached without this function
     (``order_acceptance.classify``: rejected, if the order never worked).
-    Which of the remaining warning codes ib_async keeps live (404, 481,
-    10233, ...) leave a NEW order alive is not written down anywhere in MMR
-    and is not decided here.
+    Which of the warning codes ib_async keeps live leave a NEW order alive
+    was decided by the owner on 2026-12-13 (decision 48), and this function
+    is that decision: 404, 481, 10233, 131 and 10018 are notices; 110 and 321
+    stay rejections when the order never worked (they are on no table here);
+    105, 329, 434, 492 and a 399 with any other text keep the verdict they
+    had - a rejection of an order that never worked - until someone has seen
+    what the order does. A code joins a table here by a decision about what
+    the ORDER does, never by a change to how its message is logged.
     """
     try:
         number = int(code)
     except (TypeError, ValueError, OverflowError):
         return False
-    if 2100 <= number < 2200 or number in INFO_CODES:
+    if 2100 <= number < 2200 or number in INFO_CODES or number in LIVE_ORDER_NOTICE_CODES:
         return True
     text = str(message or '')
     return any(number == notice and needle in text for notice, needle in _WARNING_MESSAGES)
@@ -171,8 +201,10 @@ def ib_log_level(code: int, message: str = '') -> int:
         ``logging.DEBUG`` / ``INFO`` / ``WARNING`` / ``ERROR``. Anything not
         classified here is a real failure: ERROR — except the rest of IB's
         documented 2100-2199 warning range, which is WARNING (ib_async treats
-        that range as warnings too), and 399's "held until the venue opens"
-        notice (``_WARNING_MESSAGES``).
+        that range as warnings too), the five notices about an order IB
+        accepted (``LIVE_ORDER_NOTICE_CODES``: a notice about a live order is
+        not logged as a failure, and is not quiet either) and 399's "held
+        until the venue opens" notice (``_WARNING_MESSAGES``).
     """
     if code in FARM_OK_CODES or code in DEBUG_CODES:
         return logging.DEBUG
@@ -181,7 +213,7 @@ def ib_log_level(code: int, message: str = '') -> int:
     for info_code, needle in _INFO_MESSAGES:
         if code == info_code and needle in (message or ''):
             return logging.INFO
-    if code in WARNING_CODES or 2100 <= code < 2200:
+    if code in WARNING_CODES or code in LIVE_ORDER_NOTICE_CODES or 2100 <= code < 2200:
         return logging.WARNING
     for warning_code, needle in _WARNING_MESSAGES:
         if code == warning_code and needle in (message or ''):

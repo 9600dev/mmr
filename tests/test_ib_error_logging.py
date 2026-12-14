@@ -88,6 +88,45 @@ def test_rest_of_ib_warning_range_is_warning():
     assert ib_log_level(2110, 'Connectivity between TWS and server is broken') == logging.WARNING
 
 
+def test_the_warning_range_is_2100_to_2199_and_its_neighbours_are_errors():
+    # The ends of the range, and the first code on either side of it (a code no table names).
+    assert ib_log_level(2100, 'x') == logging.WARNING and ib_log_level(2199, 'x') == logging.WARNING
+    assert ib_log_level(2099, 'x') == logging.ERROR and ib_log_level(2200, 'x') == logging.ERROR
+
+
+# IBKR's own text for the five order messages the owner decided are notices
+# about an order IB accepted (decision 48, 2026-12-13).
+NOTICES_ABOUT_A_LIVE_ORDER = {
+    404: 'Shares for this order are not immediately available for short sale. The order will be held while '
+         'we attempt to locate the shares.',
+    481: 'Order size was reduced.',
+    10233: 'Defaults were inherited from CASH preset during the creation of this order.',
+    131: 'The sweep-to-fill flag and display size are only valid for US stocks routed through SMART, and '
+         'will be ignored.',
+    10018: 'Orders use EV warning.',
+}
+
+
+@pytest.mark.parametrize('code', sorted(NOTICES_ABOUT_A_LIVE_ORDER))
+def test_a_notice_about_an_order_ib_accepted_is_a_warning_not_an_error(code):
+    """Until decision 48 each of these was an ERROR line (and an
+    errors_<ts>.log entry the health monitor escalates) for an order IB had
+    taken: held while shares are located, reduced in size, given a preset
+    default, an attribute ignored, a pricing warning. WARNING, not INFO: a
+    held or a reduced protective order has to be seen."""
+    assert ib_log_level(code, NOTICES_ABOUT_A_LIVE_ORDER[code]) == logging.WARNING
+    assert ib_log_level(code, 'x') == logging.WARNING           # whatever the text
+    assert ib_log_level(code, '') == logging.WARNING
+    assert ib_log_level(code) == logging.WARNING
+
+
+@pytest.mark.parametrize('code', [105, 329, 434, 492, 110, 130, 132, 403, 405, 480, 482, 10017, 10019, 10232, 10234])
+def test_the_warning_codes_the_decision_did_not_name_and_the_neighbours_of_the_five_stay_error(code):
+    # 105, 329, 434, 492 "keep today's verdict"; 110 (and 321, below) stay rejections.
+    for text in ('anything', '', *NOTICES_ABOUT_A_LIVE_ORDER.values()):
+        assert ib_log_level(code, text) == logging.ERROR
+
+
 @pytest.mark.parametrize('code', [200, 201, 354, 1100, 10197, 504, 321])
 def test_real_failures_stay_error(code):
     assert ib_log_level(code, 'anything') == logging.ERROR
@@ -125,6 +164,16 @@ def _ibrx_records(caplog):
     (162, 'Historical Market Data Service error message:API scanner subscription cancelled: 9', logging.INFO),
     (2103, 'Market data farm connection is broken:usfarm', logging.INFO),
     (200, 'No security definition has been found for the request', logging.ERROR),
+    # decision 48: the five notices about an order IB accepted - one WARNING line each, still forwarded
+    (404, NOTICES_ABOUT_A_LIVE_ORDER[404], logging.WARNING),
+    (481, NOTICES_ABOUT_A_LIVE_ORDER[481], logging.WARNING),
+    (10233, NOTICES_ABOUT_A_LIVE_ORDER[10233], logging.WARNING),
+    (131, NOTICES_ABOUT_A_LIVE_ORDER[131], logging.WARNING),
+    (10018, NOTICES_ABOUT_A_LIVE_ORDER[10018], logging.WARNING),
+    # ... and the ones it left as they are
+    (434, 'The order size cannot be zero.', logging.ERROR),
+    (110, 'The price does not conform to the minimum price variation for this contract.', logging.ERROR),
+    (321, "Error validating request.-'bN' : cause - Missing order exchange", logging.ERROR),
 ])
 def test_handler_logs_once_at_mapped_level_and_forwards(rx, caplog, code, msg, level):
     caplog.set_level(logging.DEBUG, logger='ibreactivex')
@@ -284,6 +333,26 @@ def test_history_worker_uses_central_levels(caplog):
     levels = [r.levelno for r in caplog.records if r.name == 'ib_history']
     assert levels == [logging.INFO, logging.ERROR]
     assert isinstance(worker.ib_client.wrapper._logger, ib_informational._HandledErrorLogger)
+
+
+@pytest.mark.parametrize('code', sorted(NOTICES_ABOUT_A_LIVE_ORDER))
+def test_what_the_new_level_of_the_five_means_on_the_history_connection(caplog, code):
+    """The history worker records a message as the failure of the request it
+    is running exactly when the message is logged at ERROR (the level is all
+    that rule reads). The five are ORDER messages - IB sends them to the
+    client that placed the order, and the history worker places none - so
+    none of them is expected there. Should one arrive, it is logged at
+    WARNING and, like every other message below ERROR, not held against the
+    request; until decision 48 it was. A failure of the request itself (200)
+    is recorded as before."""
+    from trader.listeners.ib_history_worker import IBHistoryWorker
+    worker = IBHistoryWorker('127.0.0.1', 1, 2)
+    caplog.set_level(logging.DEBUG, logger='ib_history')
+    worker._IBHistoryWorker__handle_error(9, code, NOTICES_ABOUT_A_LIVE_ORDER[code], None)
+    assert [r.levelno for r in caplog.records if r.name == 'ib_history'] == [logging.WARNING]
+    assert worker.error_code == 0 and worker.error_string == ''
+    worker._IBHistoryWorker__handle_error(9, 200, 'No security definition', None)
+    assert (worker.error_code, worker.error_string) == (200, 'No security definition')
 
 
 # --------------------------------------------------------------------------

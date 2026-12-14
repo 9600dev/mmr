@@ -70,6 +70,31 @@ def test_one_real_failure_among_notices_keeps_the_marker():
     assert order_status_and_warnings(trade)[0] == 'ValidationError'
 
 
+@pytest.mark.parametrize('code, text', [
+    (404, 'Warning 404, reqId 2467: Shares for this order are not immediately available for short sale. The '
+          'order will be held while we attempt to locate the shares.'),
+    (481, 'Warning 481, reqId 2467: Order size was reduced.'),
+    (10233, 'Warning 10233, reqId 2467: Defaults were inherited from CASH preset during the creation of this order.'),
+    (131, 'Warning 131, reqId 2467: The sweep-to-fill flag and display size are only valid for US stocks routed '
+          'through SMART, and will be ignored.'),
+    (10018, 'Warning 10018, reqId 2467: Orders use EV warning.'),
+])
+def test_an_order_held_or_adjusted_by_ib_still_shows_the_marker_and_the_message(code, text):
+    """Decision 48 (2026-12-13) made these five notices for the VERDICT on a
+    protective order, and moved them from ERROR to WARNING in the log. The
+    status a reply SHOWS is not part of it: only a marker whose every message
+    is informational (INFO or quieter) is replaced by the broker's last
+    status, and "held while shares are located" or "size was reduced" is not
+    that - the order is shown as flagged, with IB's words, as it was."""
+    trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('PreSubmitted'),
+                   _entry('ValidationError', text, code))
+    assert order_status_and_warnings(trade) == ('ValidationError', [text])
+    # ... also beside the 2109 every MARKET / STOP order draws
+    trade = _trade('ValidationError', _entry('PendingSubmit'), _entry('ValidationError', OUTSIDE_RTH, 2109),
+                   _entry('ValidationError', text, code))
+    assert order_status_and_warnings(trade) == ('ValidationError', [OUTSIDE_RTH, text])
+
+
 def test_a_marker_with_nothing_behind_it_is_not_explained_away():
     assert order_status_and_warnings(_trade('ValidationError')) == ('ValidationError', [])
     assert order_status_and_warnings(_trade('ValidationError', _entry('PendingSubmit'))) == ('ValidationError', [])

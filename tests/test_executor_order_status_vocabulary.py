@@ -19,7 +19,9 @@ Two changes to the order-status vocabulary are followed up to the executor:
   10349 - before its first status used to come back "IB REJECTED" while the
   stop was live at the broker, and the executor filed the protective intent
   UNKNOWN. It is WORKING now, no second stop is placed, and the close that
-  follows cancels that stop and sells.
+  follows cancels that stop and sells. Since the owner's decision 48
+  (2026-12-13) the same holds for 404, 481, 10233, 131 and 10018, alone and
+  behind the 2109 every stop draws.
 """
 import datetime as dt
 
@@ -158,6 +160,32 @@ NOTICES = {
                "Hours' is ignored based on the order type and destination."),
         (10349, 'Info 10349: Order TIF was set to DAY based on order preset.')],
 }
+
+# The five order messages the owner decided are notices about an order IB
+# accepted (decision 48, 2026-12-13), in IBKR's own words.
+DECIDED_NOTICES = {
+    404: 'Shares for this order are not immediately available for short sale. The order will be held while '
+         'we attempt to locate the shares.',
+    481: 'Order size was reduced.',
+    10233: 'Defaults were inherited from CASH preset during the creation of this order.',
+    131: 'The sweep-to-fill flag and display size are only valid for US stocks routed through SMART, and '
+         'will be ignored.',
+    10018: 'Orders use EV warning.',
+}
+
+
+def _one_of_the_five(code, *, after_2109=False):
+    def entries(order):
+        outside = [(2109, f"Warning 2109, reqId {order.orderId}: Order Event Warning:Attribute 'Outside Regular "
+                          "Trading Hours' is ignored based on the order type and destination.")]
+        return (outside if after_2109 else []) + [
+            (code, f'Warning {code}, reqId {order.orderId}: {DECIDED_NOTICES[code]}')]
+    return entries
+
+
+# Each of the five alone, and the two a stop is likeliest to draw (held; size reduced) behind its 2109.
+NOTICES.update({f'{code}': _one_of_the_five(code) for code in DECIDED_NOTICES})
+NOTICES.update({f'2109 then {code}': _one_of_the_five(code, after_2109=True) for code in (404, 481)})
 
 
 class TestANoticeOnTheExecutorsStop:

@@ -18,15 +18,19 @@ What is here:
   concludes from it is checked against an expected verdict written out here.
 * THE DEFECT the table exposes (BUG-43): a warning that arrives before the
   order's first status leaves the order live and MMR calls it REJECTED. For
-  the two messages MMR's own table calls notices about an accepted order -
+  the two messages MMR's own table called notices about an accepted order -
   10349 behind an earlier marker, and the 399 "will not be placed at the
-  exchange until" hold - it is fixed (``TestANoticeAboutALiveOrder``, and the
-  end-to-end tests at the bottom). For every other warning code ib_async keeps
-  live it stays pinned as strict xfails: which of them leave a NEW order alive
-  is the owner's decision N3.
+  exchange until" hold - it was fixed first (``TestANoticeAboutALiveOrder``,
+  and the end-to-end tests at the bottom). Which of the other warning codes
+  ib_async keeps live leave a NEW order alive was the owner's decision N3,
+  answered 2026-12-13 (decision 48): "404, 481, 10233, 131, 10018 are
+  notices; 110 and 321 stay rejections when the order never worked; 105, 329,
+  434, 492 and other 399 texts keep today's verdict". The five are fixed
+  (``TestTheFiveNoticesOfDecision48``); the cells of every other warning code
+  stay pinned as strict xfails, by that decision.
 * A property over arbitrary sequences of broker messages.
-* The verdict against the one given before that fix, over arbitrary logs: it
-  changed for exactly one state.
+* The verdict against the one given before each of the two fixes, over
+  arbitrary logs: each changed exactly one state.
 * The wait itself, on a virtual clock (no wall clock in any assertion).
 * The verdict's consequence, end to end on the real stack: a rejection that
   arrives after the receipt restores the displaced stop; an acceptance that
@@ -147,14 +151,37 @@ ALL_CODES = tuple(sorted(set(WARNING_CODES + ENDS_UNLESS_MODIFIED_CODES + REFUSE
                              + REFUSED_REQUEST_CODES + INFORMATIONAL_CODES + UNLISTED_CODES)))
 CELLS = [(code, phase) for code in ALL_CODES for phase in PHASES]
 
-BUG_43 = ('decision needed: N3 (the part of BUG-43 that is not fixed) - a warning that arrives before the '
-          'order\'s first status leaves the order live at the broker (ValidationError) and classify calls it '
-          'REJECTED. Fixed for 10349 and for 399 with the "will not be placed at the exchange until" text; '
-          'which of the other warning codes, and of the other 399 texts, leave a new order alive is undecided')
+# Decision 48 (N3, the owner, 2026-12-13): "The five known notices: 404, 481,
+# 10233, 131, 10018 are notices; 110 and 321 stay rejections when the order
+# never worked; 105, 329, 434, 492 and other 399 texts keep today's verdict".
+# With IBKR's own text for each (as ib_async's wrapper quotes it).
+DECIDED_NOTICE_TEXT = {
+    404: 'Shares for this order are not immediately available for short sale. The order will be held while '
+         'we attempt to locate the shares.',
+    481: 'Order size was reduced.',
+    10233: 'Defaults were inherited from CASH preset during the creation of this order.',
+    131: 'The sweep-to-fill flag and display size are only valid for US stocks routed through SMART, and '
+         'will be ignored.',
+    10018: 'Orders use EV warning.',
+}
+DECIDED_NOTICES = tuple(sorted(DECIDED_NOTICE_TEXT))
+# The warning codes whose cell 'new' stays as it is: the four the decision names (and 399 with any text but
+# the hold's, which is what the table sends), and the seven it does not name - none of them is said about
+# an order (165 is a historical-data message, 1100-1102 the gateway's connectivity, 10090 / 10091 / 10167
+# market data), so "every other code" of the decision's brief: today's verdict.
+KEPT_AS_TODAY = (105, 165, 329, 399, 434, 492, 1100, 1101, 1102, 10090, 10091, 10167)
+
+BUG_43 = ('decision 48 (N3) keeps today\'s verdict here - a warning that arrives before the order\'s first '
+          'status leaves the order live at the broker (ValidationError) and classify calls it REJECTED. '
+          'Fixed for 10349, for 399 with the "will not be placed at the exchange until" text and, by that '
+          'decision, for 404, 481, 10233, 131 and 10018. The owner left 105, 329, 434, 492 and every other '
+          '399 text as they are "until someone has seen what the order does", and named no other code '
+          '(165, 1100-1102, 10090, 10091, 10167 are not said about an order): this cell is the part of '
+          'BUG-43 that stays, and a change to it is a new decision')
 
 
 def _is_bug_43_cell(code, phase):
-    return _class_of(code) == 'warning' and phase == 'new'
+    return _class_of(code) == 'warning' and phase == 'new' and code not in DECIDED_NOTICES
 
 
 def _stop():
@@ -194,6 +221,16 @@ class TestTheTable:
     def test_every_class_states_every_phase(self):
         assert all(tuple(row) == PHASES for row in EXPECTED.values())
         assert {_class_of(code) for code in ALL_CODES} == set(EXPECTED)
+
+    def test_the_cells_still_marked_are_the_twelve_the_decision_leaves_as_they_are(self):
+        # Seventeen warning codes had their cell 'new' marked. Decision 48 made five of them notices; the
+        # other twelve keep the verdict they had, and nothing else in the table is marked.
+        marked = [(code, phase) for code, phase in CELLS if _is_bug_43_cell(code, phase)]
+        assert marked == [(code, 'new') for code in KEPT_AS_TODAY]
+        assert DECIDED_NOTICES == (131, 404, 481, 10018, 10233)
+        assert sorted((*DECIDED_NOTICES, *KEPT_AS_TODAY)) == sorted(
+            code for code in ALL_CODES if _class_of(code) == 'warning')
+        assert not set(DECIDED_NOTICES) & set(REFUSED_REQUEST_CODES)              # 110 and 321 stay rejections
 
     @pytest.mark.parametrize('code, phase', CELLS)
     def test_what_the_wrapper_makes_of_the_message(self, code, phase):
@@ -343,7 +380,7 @@ class TestTheReasonGiven:
 # attribute); 10349 says the time in force came from the account preset; the
 # 399 text says the order was taken outside trading hours and waits for the
 # open. (The table above sends 399 with another text: that is a different
-# message and stays with decision N3.)
+# message, and by decision 48 it keeps the verdict it had.)
 NOTICE_TEXT = {
     2109: "Order Event Warning:Attribute 'Outside Regular Trading Hours' is ignored based on the order type and "
           'destination.',
@@ -354,11 +391,13 @@ NOTICE_TEXT = {
 # Every order the three can arrive in: alone, in pairs, all together.
 NOTICE_SEQUENCES = [codes for size in (1, 2, 3) for codes in itertools.permutations(NOTICE_TEXT, size)]
 _sequence_id = lambda codes: '-then-'.join(str(code) for code in codes)
+# ... and with the five of decision 48: every message MMR calls a notice about a live order, as worded.
+ALL_NOTICE_TEXT = {**NOTICE_TEXT, **DECIDED_NOTICE_TEXT}
 
 
 def _notify_order(gateway, order_id, codes):
     for code in codes:
-        gateway.error(order_id, code, NOTICE_TEXT[code])
+        gateway.error(order_id, code, ALL_NOTICE_TEXT[code])
 
 
 def _notify(gateway, trade, codes):
@@ -452,6 +491,195 @@ class TestANoticeAboutALiveOrder:
 
 
 # ---------------------------------------------------------------------------
+# The five notices of decision 48 (BUG-43, the part the owner decided)
+# ---------------------------------------------------------------------------
+
+# Each of the five alone; each beside each notice MMR already knew, in both
+# orders (every STOP / TRAIL draws 2109 first, and a 10349 that follows a
+# marker is logged with the marker status); every ordered pair of the five;
+# all five, in both directions.
+DECIDED_SEQUENCES = (
+    [(code,) for code in DECIDED_NOTICES]
+    + [pair for code in DECIDED_NOTICES for known in NOTICE_TEXT for pair in ((known, code), (code, known))]
+    + list(itertools.permutations(DECIDED_NOTICES, 2))
+    + [DECIDED_NOTICES, DECIDED_NOTICES[::-1]])
+
+
+def _marker(code, text):
+    """One log entry behind ib_async's warning marker, built by hand."""
+    import datetime as dt
+    from ib_async.objects import TradeLogEntry
+    return TradeLogEntry(dt.datetime(2026, 12, 13, tzinfo=dt.timezone.utc), 'ValidationError', text, code)
+
+
+def _marked(*entries):
+    """A never-worked order carrying the marker with ``entries`` behind it."""
+    from ib_async.order import OrderStatus, Trade
+    trade = Trade(AAA, _stop(), OrderStatus(status='ValidationError'))
+    trade.log = list(entries)
+    return trade
+
+
+class TestTheFiveNoticesOfDecision48:
+    """404 (held while shares are located), 481 (the size was reduced), 10233
+    (a preset default was applied), 131 (an attribute was ignored) and 10018
+    (a pricing warning) say that IB TOOK the order. ib_async keeps it live
+    and marks it; MMR called a just-placed protective order carrying that
+    marker rejected, put the displaced stop back, and the restore cancelled
+    the live replacement. The owner decided they are notices: such an order
+    has no verdict until IB reports it working or the wait ends, and is then
+    kept. Nothing else moved: 110 and 321 behind the marker of an order that
+    never worked are still a rejection, and so are 105, 329, 434, 492 and a
+    399 with any text but the hold's."""
+
+    def test_the_sequences_cover_each_of_the_five_alone_beside_every_known_notice_and_beside_each_other(self):
+        assert len(DECIDED_SEQUENCES) == 5 + 5 * 3 * 2 + 5 * 4 + 2 == len(set(DECIDED_SEQUENCES))
+        assert all(set(codes) & set(DECIDED_NOTICES) for codes in DECIDED_SEQUENCES)
+        assert (2109, 404) in DECIDED_SEQUENCES and (481,) in DECIDED_SEQUENCES and (10233, 10349) in DECIDED_SEQUENCES
+
+    @pytest.mark.parametrize('code', DECIDED_NOTICES)
+    def test_what_the_wrapper_leaves_and_what_mmr_makes_of_it(self, code):
+        # ib_async's half and MMR's, for one of the five alone on a new order.
+        ib, gateway, trade = _in_phase('new')
+        gateway.error(trade.order.orderId, code, DECIDED_NOTICE_TEXT[code])
+        assert [(entry.status, entry.errorCode, entry.message) for entry in trade.log] == [
+            ('PendingSubmit', 0, ''),
+            ('ValidationError', code, f'Warning {code}, reqId 100: {DECIDED_NOTICE_TEXT[code]}')]
+        assert trade.orderStatus.status == 'ValidationError' and trade.isActive() and trade in ib.openTrades()
+        assert oa.classify(trade) == (UNCONFIRMED, 'ValidationError')
+
+    @pytest.mark.parametrize('codes', DECIDED_SEQUENCES, ids=_sequence_id)
+    def test_before_the_first_status_it_is_no_verdict(self, codes):
+        ib, gateway, trade = _in_phase('new')
+        _notify(gateway, trade, codes)
+        assert trade.isActive() and not trade.isDone() and trade in ib.openTrades()
+        assert trade.orderStatus.status == 'ValidationError'
+        assert oa.classify(trade) == (UNCONFIRMED, 'ValidationError')
+
+    @pytest.mark.parametrize('codes', DECIDED_SEQUENCES, ids=_sequence_id)
+    @pytest.mark.parametrize('status, verdict', [
+        ('PreSubmitted', ACCEPTED), ('Submitted', ACCEPTED), ('Filled', ACCEPTED),
+        ('Inactive', REJECTED), ('Cancelled', REJECTED), ('ApiCancelled', REJECTED),
+        ('PendingSubmit', UNCONFIRMED), ('ApiPending', UNCONFIRMED), ('PendingCancel', UNCONFIRMED)])
+    def test_then_the_brokers_status_decides(self, codes, status, verdict):
+        ib, gateway, trade = _in_phase('new')
+        _notify(gateway, trade, codes)
+        gateway.status(trade.order.orderId, status)
+        assert trade.orderStatus.status == status
+        assert oa.classify(trade)[0] == verdict
+
+    @pytest.mark.parametrize('codes', DECIDED_SEQUENCES, ids=_sequence_id)
+    @pytest.mark.parametrize('refusal', [321, 110, 201, 135])
+    def test_then_a_refusal_is_still_a_rejection_and_names_itself(self, codes, refusal):
+        # 321 / 110 refuse a new order, 201 rejects it, 135 is on none of ib_async's lists.
+        ib, gateway, trade = _in_phase('new')
+        _notify(gateway, trade, codes)
+        gateway.error(trade.order.orderId, refusal, f'refused with {refusal}')
+        assert trade.orderStatus.status == 'Cancelled' and trade.isDone()
+        assert oa.classify(trade) == (REJECTED, f'Cancelled: Error {refusal}, reqId 100: refused with {refusal}')
+
+    @pytest.mark.parametrize('codes', DECIDED_SEQUENCES, ids=_sequence_id)
+    @pytest.mark.parametrize('phase', ['accepted', 'cancelling', 'modified'])
+    def test_after_a_working_status_the_order_is_accepted_as_it_always_was(self, codes, phase):
+        # K2: the same codes on an order that has already worked - before the decision and after it.
+        ib, gateway, trade = _in_phase(phase)
+        _notify(gateway, trade, codes)
+        assert trade.isActive()
+        assert oa.classify(trade) == (ACCEPTED, 'ValidationError')
+        assert _classify_before_decision_48(trade) == (ACCEPTED, 'ValidationError')
+
+    @pytest.mark.parametrize('hard', [110, 321])
+    def test_110_and_321_stay_rejections_when_the_order_never_worked(self, hard):
+        # K3. Through the real wrapper a NEW order ends for them (the table: Cancelled). The other shape -
+        # the code behind the marker of an order that never reported a working status - is ib_async 2's,
+        # the broker fake's in tests/test_protect_acceptance.py, and ib_async 3's for an order TWS has
+        # numbered but not yet reported working. A rejection in every one, wherever the five stand.
+        ib, gateway, trade = _in_phase('new')
+        gateway.error(trade.order.orderId, hard, f'refused with {hard}')
+        assert trade.orderStatus.status == 'Cancelled' and oa.classify(trade)[0] == REJECTED
+
+        ib, gateway, trade = _in_phase('new')
+        _notify(gateway, trade, DECIDED_NOTICES)
+        gateway.status(trade.order.orderId, 'PendingSubmit')          # TWS has numbered it: no working status yet
+        gateway.error(trade.order.orderId, hard, f'refused with {hard}')
+        assert trade.orderStatus.status == 'ValidationError' and trade.log[-1].errorCode == hard
+        assert oa.classify(trade) == (
+            REJECTED, f'ValidationError: Warning {hard}, reqId 100: refused with {hard}')
+
+        notices = [_marker(code, f'Warning {code}, reqId 100: {text}') for code, text in DECIDED_NOTICE_TEXT.items()]
+        refusal = _marker(hard, f'Warning {hard}, reqId 100: refused with {hard}')
+        for position in range(len(notices) + 1):
+            assert oa.classify(_marked(*notices[:position], refusal, *notices[position:]))[0] == REJECTED, position
+        assert oa.classify(_marked(refusal))[0] == REJECTED
+        assert oa.classify(_marked(*notices)) == (UNCONFIRMED, 'ValidationError')
+
+    @pytest.mark.parametrize('code, text', [
+        pytest.param(105, 'Order being modified does not match the original order.', id='105'),
+        pytest.param(329, 'Order modify failed. Cannot change to the new order type.', id='329'),
+        pytest.param(434, 'The order size cannot be zero.', id='434'),
+        pytest.param(492, 'text of 492', id='492'),
+        pytest.param(399, 'Order Message: something IB has never been seen to say', id='399, another text'),
+        pytest.param(399, 'Order Message:\nSELL 10 AAA NYSE\nWarning: Your order will be placed at the exchange '
+                          'at 04:00:00', id='399, nearly the hold text'),
+        pytest.param(399, '', id='399, no text'),
+    ])
+    def test_the_warning_codes_the_decision_leaves_alone_keep_their_verdict(self, code, text):
+        # K4: "105, 329, 434, 492 and other 399 texts keep today's verdict". The order is live at the broker
+        # and MMR calls it rejected (the table's strict xfails): the same answer as before the decision,
+        # alone and beside any of the five.
+        ib, gateway, trade = _in_phase('new')
+        gateway.error(trade.order.orderId, code, text)
+        assert trade.orderStatus.status == 'ValidationError' and trade.isActive()
+        assert oa.classify(trade)[0] == REJECTED == _classify_before_decision_48(trade)[0]
+        assert oa.classify(trade) == _classify_before_decision_48(trade)
+        for notice in DECIDED_NOTICES:
+            for first, second in (((code, text), (notice, DECIDED_NOTICE_TEXT[notice])),
+                                  ((notice, DECIDED_NOTICE_TEXT[notice]), (code, text))):
+                ib, gateway, trade = _in_phase('new')
+                gateway.error(trade.order.orderId, *first)
+                gateway.error(trade.order.orderId, *second)
+                assert oa.classify(trade)[0] == REJECTED, (first[0], second[0])
+                assert oa.classify(trade) == _classify_before_decision_48(trade)
+
+    @pytest.mark.parametrize('code', DECIDED_NOTICES)
+    def test_the_text_does_not_matter_the_code_does(self, code):
+        # Unlike 399, where one wording is a hold and every other is unknown.
+        for text in ('', 'x', DECIDED_NOTICE_TEXT[code], NOTICE_TEXT[399], 'Order rejected - reason: anything'):
+            assert oa.classify(_marked(_marker(code, text))) == (UNCONFIRMED, 'ValidationError'), text
+        # ... and the neighbouring codes are not notices under the same texts
+        for neighbour in (code - 1, code + 1):
+            assert oa.classify(_marked(_marker(neighbour, DECIDED_NOTICE_TEXT[code])))[0] == REJECTED, neighbour
+
+    @pytest.mark.parametrize('code', DECIDED_NOTICES)
+    def test_the_wait_goes_on_past_the_notice_and_ends_on_the_brokers_word_or_at_the_deadline(self, code):
+        # Rule 2 of the decision's brief: UNCONFIRMED until IB reports the order working or the
+        # acceptance wait (4 s) ends - on a virtual clock.
+        def notice_at(clock, gateway, trade, seconds):
+            clock.at(seconds, lambda: gateway.error(trade.order.orderId, code, DECIDED_NOTICE_TEXT[code]))
+
+        gateway, trade = _pending()                              # nothing more: the whole wait, then no verdict
+        clock = _Clock()
+        notice_at(clock, gateway, trade, 0.02)
+        assert clock.run(oa.await_acceptance(trade)) == (UNCONFIRMED, 'ValidationError')
+        assert 4.0 - 1e-6 <= clock.now - 1000.0 < 4.05 + 1e-6 and trade.isActive()
+
+        gateway, trade = _pending()                              # the acceptance follows: reported at once
+        clock = _Clock()
+        notice_at(clock, gateway, trade, 0.02)
+        clock.at(1.0, lambda: gateway.status(trade.order.orderId, 'PreSubmitted'))
+        assert clock.run(oa.await_acceptance(trade)) == (ACCEPTED, 'PreSubmitted')
+        assert 1.0 - 1e-6 <= clock.now - 1000.0 < 1.05 + 1e-6
+
+        gateway, trade = _pending()                              # a refusal follows: a rejection, at once
+        clock = _Clock()
+        notice_at(clock, gateway, trade, 0.02)
+        clock.at(1.0, lambda: gateway.error(trade.order.orderId, 321, 'Missing order exchange'))
+        verdict, reason = clock.run(oa.await_acceptance(trade))
+        assert verdict == REJECTED and 'Missing order exchange' in reason
+        assert 1.0 - 1e-6 <= clock.now - 1000.0 < 1.05 + 1e-6
+
+
+# ---------------------------------------------------------------------------
 # Any sequence of broker messages
 # ---------------------------------------------------------------------------
 
@@ -462,6 +690,21 @@ _EVENT = st.one_of(
         ('PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel', 'Filled',
          'Cancelled', 'ApiCancelled', 'Inactive'))),
     st.tuples(st.just('error'), st.sampled_from(ALL_CODES)),
+    st.tuples(st.just('cancel'), st.none()),
+    st.tuples(st.just('modify'), st.none()),
+)
+# The same, for a broker whose every warning is one MMR calls a notice about a
+# live order: the statuses, cancels and modifications above, and - in place of
+# "any code" - the notices as IB words them (2109, 10349, the 399 hold, the
+# five of decision 48), the five and 10349 under any other text, and the ends
+# of the 2100-2199 range.
+_NOTICE_EVENT = st.one_of(
+    st.tuples(st.just('accept'), st.sampled_from(('PreSubmitted', 'Submitted'))),
+    st.tuples(st.just('status'), st.sampled_from(
+        ('PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel', 'Filled',
+         'Cancelled', 'ApiCancelled', 'Inactive'))),
+    st.tuples(st.just('notice'), st.sampled_from(sorted(ALL_NOTICE_TEXT))),
+    st.tuples(st.just('error'), st.sampled_from((*DECIDED_NOTICES, 10349, *INFORMATIONAL_CODES))),
     st.tuples(st.just('cancel'), st.none()),
     st.tuples(st.just('modify'), st.none()),
 )
@@ -482,11 +725,24 @@ def _play(events):
             worked = worked or argument in _WORKING_WORDS
         elif kind == 'error':
             gateway.error(trade.order.orderId, argument, f'text of {argument}')
+        elif kind == 'notice':
+            gateway.error(trade.order.orderId, argument, ALL_NOTICE_TEXT[argument])
         elif kind == 'cancel':
             ib.cancelOrder(trade.order)
         else:
             ib.placeOrder(trade.contract, trade.order)
         yield trade, worked
+
+
+def _not_modified_before_it_worked(events):
+    """No 'modify' before the broker has reported the order working (the
+    same ``worked`` that ``_play`` tracks)."""
+    worked = False
+    for kind, argument in events:
+        if kind == 'modify' and not worked:
+            return False
+        worked = worked or kind == 'accept' or (kind == 'status' and argument in _WORKING_WORDS)
+    return True
 
 
 def _check(trade, worked):
@@ -511,32 +767,92 @@ class TestAnySequenceOfBrokerMessages:
         for trade, worked in _play([('accept', first), *events]):
             _check(trade, worked)
 
-    # raises=: the two pinned examples run first and fail on one line, so what Hypothesis raises is that
+    # raises=: the pinned example runs first and fails on one line, so what Hypothesis raises is that
     # AssertionError itself (several DISTINCT failures would arrive as an exception group, and read as a failure).
     @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_43)
     @settings(max_examples=300, deadline=None)
     @example(events=[('error', 399)])
-    @example(events=[('error', 404), ('accept', 'PreSubmitted')])
     @given(events=st.lists(_EVENT, max_size=8))
     def test_from_the_moment_of_the_receipt(self, events):
         for trade, worked in _play(events):
             _check(trade, worked)
 
+    @pytest.mark.parametrize('code', DECIDED_NOTICES)
+    @pytest.mark.parametrize('acceptance', ['PreSubmitted', 'Submitted'])
+    def test_one_of_the_five_and_then_the_acceptance(self, code, acceptance):
+        # ('error', 404), ('accept', 'PreSubmitted') was a pinned failure of the property above until
+        # decision 48: the notice made a live order REJECTED before its acceptance could arrive.
+        verdicts = []
+        for trade, worked in _play([('error', code), ('accept', acceptance)]):
+            _check(trade, worked)
+            verdicts.append(oa.classify(trade))
+        assert verdicts == [(UNCONFIRMED, 'ValidationError'), (ACCEPTED, acceptance)]
+
+    # Decision 48, as a property: from the receipt on, a live order whose warnings are all notices is
+    # never called rejected, a finished one never accepted, and a finished one always has a verdict.
+    # The order is not modified before the broker has reported it working: MMR modifies no order, and what
+    # such a modification does to the verdict is stated by the test after this one.
+    @settings(max_examples=400, deadline=None)
+    @example(events=[('error', 404), ('accept', 'PreSubmitted')])
+    @example(events=[('notice', 399), ('notice', 404)])
+    @example(events=[('error', 2109), ('notice', 10349), ('notice', 481)])
+    @example(events=[('notice', 10233), ('status', 'PendingSubmit'), ('notice', 131), ('cancel', None)])
+    @example(events=[('notice', 10018), ('accept', 'Submitted'), ('modify', None), ('notice', 404),
+                     ('status', 'Inactive')])
+    @given(events=st.lists(_NOTICE_EVENT, max_size=8).filter(lambda events: _not_modified_before_it_worked(events)))
+    def test_from_the_moment_of_the_receipt_when_every_warning_is_a_notice(self, events):
+        for trade, worked in _play(events):
+            _check(trade, worked)
+
+    @pytest.mark.parametrize('notice', [2109, *DECIDED_NOTICES])
+    def test_a_modification_logged_under_the_marker_of_an_order_that_never_worked_reads_as_a_rejection(self, notice):
+        # TODAY'S BEHAVIOUR, older than decision 48 and not changed by it (found by the property above; with
+        # 2109 it has stood since the verdict was written). ib_async logs a second placeOrder as a 'Modify'
+        # entry under the order's CURRENT status; under the marker that entry is a marker with no code, which
+        # is no notice - so the live, modified order reads REJECTED. No production path reaches it: MMR
+        # modifies no order (CLAUDE.md, "Portfolio resizing"). A path that starts to must not read this verdict.
+        (trade, _), (modified, _) = [(t, w) for t, w in _play([('notice', notice), ('modify', None)])]
+        assert modified is trade and trade.isActive()
+        assert [(entry.status, entry.message, entry.errorCode) for entry in trade.log][-1] == (
+            'ValidationError', 'Modify', 0)
+        assert oa.classify(trade)[0] == REJECTED == _classify_before_decision_48(trade)[0]
+
 
 # ---------------------------------------------------------------------------
-# The verdict against the one given before BUG-43's fix
+# The verdict against the one given before each of BUG-43's two fixes
 # ---------------------------------------------------------------------------
 
-def _classify_before_the_fix(trade):
-    """``order_acceptance.classify`` as it stood before BUG-43's fix: behind
-    the warning marker only a code in 2100-2199 was harmless. Kept so that
-    what the fix changed is a difference between two functions, checked over
-    every log, and not a list of examples."""
+def _range_only(code, message):
+    """Which message behind the marker was harmless BEFORE BUG-43's first
+    fix: a code in 2100-2199, and nothing else (``order_acceptance.
+    _is_informational`` as ``classify`` then read it)."""
+    return code is not None and 2100 <= int(code) < 2200
+
+
+def _notice_before_decision_48(code, message):
+    """``ib_informational.is_live_order_notice`` as it stood after that first
+    fix and before decision 48, its tables written out: the 2100-2199 range,
+    2109 and 10349, and 399 with the hold text."""
+    try:
+        number = int(code)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if 2100 <= number < 2200 or number in (2109, 10349):
+        return True
+    return number == 399 and 'will not be placed at the exchange until' in str(message or '')
+
+
+def _classify_as_it_stood(trade, harmless):
+    """``order_acceptance.classify`` with ``harmless(code, message)`` saying
+    which messages behind the warning marker are no verdict - the one thing
+    each fix of BUG-43 changed. Kept so that what a fix changed is a
+    difference between two functions, checked over every log, and not a list
+    of examples."""
     working, dead = ('Submitted', 'PreSubmitted', 'Filled'), ('Cancelled', 'ApiCancelled', 'Inactive')
     status = str(getattr(getattr(trade, 'orderStatus', None), 'status', '') or '')
     log = list(getattr(trade, 'log', ()) or ())
 
-    def informational(code):
+    def informational(code):                    # what the REASON skips: neither fix touched it
         return code is not None and 2100 <= int(code) < 2200
 
     def reason():
@@ -552,7 +868,8 @@ def _classify_before_the_fix(trade):
         return REJECTED, reason()
     if status == 'ValidationError':
         hard = any(getattr(entry, 'status', '') == 'ValidationError'
-                   and not informational(getattr(entry, 'errorCode', None)) for entry in log)
+                   and not harmless(getattr(entry, 'errorCode', None), getattr(entry, 'message', None))
+                   for entry in log)
         if hard and not ever_working:
             return REJECTED, reason()
         if ever_working:
@@ -560,30 +877,51 @@ def _classify_before_the_fix(trade):
     return UNCONFIRMED, status
 
 
+def _classify_before_the_fix(trade):
+    """``order_acceptance.classify`` as it stood before BUG-43's first fix:
+    behind the warning marker only a code in 2100-2199 was harmless."""
+    return _classify_as_it_stood(trade, _range_only)
+
+
+def _classify_before_decision_48(trade):
+    """``order_acceptance.classify`` as it stood before decision 48: 10349
+    and the 399 hold were notices already, 404 / 481 / 10233 / 131 / 10018
+    were not."""
+    return _classify_as_it_stood(trade, _notice_before_decision_48)
+
+
 def _a_notice(code, message):
-    """The notices, written out: the 2100-2199 range, 2109 and 10349, and 399
-    with the hold text."""
+    """The notices, written out: the 2100-2199 range, 2109 and 10349, the
+    five of decision 48 whatever their text, and 399 with the hold text."""
     return code is not None and (2100 <= code < 2200 or code in (2109, 10349)
+                                 or code in (131, 404, 481, 10018, 10233)
                                  or (code == 399 and 'will not be placed at the exchange until' in message))
 
 
-def _newly_no_verdict(status, log):
-    """THE state the fix changed: the order carries the warning marker, the
+def _newly_no_verdict(status, log, was_harmless=_range_only):
+    """THE state a fix changed: the order carries the warning marker, the
     broker never reported it working, and every message behind the marker is
-    a notice - at least one of them one that used to be a rejection."""
+    a notice - at least one of them one that was a rejection before that fix
+    (``was_harmless`` is what the function it replaced let through)."""
     markers = [entry for entry in log if entry.status == 'ValidationError']
     return (status == 'ValidationError'
             and not any(entry.status in ('PreSubmitted', 'Submitted', 'Filled') for entry in log)
-            and any(entry.errorCode is None or not 2100 <= entry.errorCode < 2200 for entry in markers)
+            and any(not was_harmless(entry.errorCode, entry.message) for entry in markers)
             and all(_a_notice(entry.errorCode, entry.message) for entry in markers))
 
 
 _HOLD_AS_LOGGED = f'Warning 399, reqId 100: {NOTICE_TEXT[399]}'
 _EVERY_STATUS = ('PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel', 'ValidationError',
                  'ApiUpdate', 'Filled', 'Cancelled', 'ApiCancelled', 'Inactive', 'Disconnected', '')
-_LOG_CODES = (0, None, 110, 201, 202, 321, 399, 404, 481, 2099, 2100, 2109, 2199, 2200, 10148, 10233, 10349)
+_LOG_CODES = (0, None, 110, 201, 202, 321, 399, 404, 481, 2099, 2100, 2109, 2199, 2200, 10148, 10233, 10349,
+              # decision 48: the other two of the five, a neighbour of each, and the four it leaves alone
+              131, 10018, 130, 405, 482, 10017, 10234, 105, 329, 434, 492)
 _LOG_TEXTS = ('', 'text', _HOLD_AS_LOGGED, NOTICE_TEXT[399], f'Info 10349: {NOTICE_TEXT[10349]}',
-              'Warning 399, reqId 100: Order Message: something else', 'will not be placed at the exchange')
+              'Warning 399, reqId 100: Order Message: something else', 'will not be placed at the exchange',
+              f'Warning 404, reqId 100: {DECIDED_NOTICE_TEXT[404]}', DECIDED_NOTICE_TEXT[481])
+# The two comparisons: (the function a fix replaced, what that function let through behind the marker).
+BEFORE_THE_FIRST_FIX = (_classify_before_the_fix, _range_only)
+BEFORE_DECISION_48 = (_classify_before_decision_48, _notice_before_decision_48)
 
 
 def _entry(status, code, text):
@@ -595,37 +933,78 @@ def _order(status, log):
 
 
 class TestTheVerdictChangedForExactlyOneState:
-    """Before the fix and after it, over every log: the two verdicts (and the
+    """Before a fix and after it, over every log: the two verdicts (and the
     text given with them) are the same, except that a never-worked order whose
-    marker stands for notices only is no longer called rejected."""
+    marker stands for notices only is no longer called rejected. Held against
+    BOTH earlier functions: the one before BUG-43's first fix (10349 and the
+    399 hold became notices), and the one before decision 48 (404, 481, 10233,
+    131 and 10018 became notices) - so "exactly these states changed" is
+    checked for the five by themselves, not only for the two fixes together."""
 
     @staticmethod
-    def _compare(status, log):
-        before, after = _classify_before_the_fix(_order(status, log)), oa.classify(_order(status, log))
-        if _newly_no_verdict(status, log):
+    def _compare(status, log, earlier=BEFORE_THE_FIRST_FIX):
+        classify_then, was_harmless = earlier
+        before, after = classify_then(_order(status, log)), oa.classify(_order(status, log))
+        if _newly_no_verdict(status, log, was_harmless):
             assert before[0] == REJECTED
             assert after == (UNCONFIRMED, 'ValidationError')
             return True
         assert after == before, (status, [(entry.status, entry.errorCode, entry.message) for entry in log])
         return False
 
-    def test_over_every_log_of_up_to_two_entries(self):
+    # Every code of the log space below: the five, 399 (a notice with one text only), a 2100-range notice,
+    # 10349, and five that are no notice (0, None, 321, 2200 - and 105, one the decision leaves alone).
+    _CODES = (0, None, 321, 399, 404, 2109, 2200, 10349, 131, 481, 10018, 10233, 105)
+
+    def _logs(self):
         entries = [_entry(status, code, text)
                    for status in ('PendingSubmit', 'PreSubmitted', 'ValidationError')
-                   for code in (0, None, 321, 399, 404, 2109, 2200, 10349)
+                   for code in self._CODES
                    for text in ('', _HOLD_AS_LOGGED)]
-        logs = [()] + [(one,) for one in entries] + list(itertools.product(entries, repeat=2))
+        return entries, [()] + [(one,) for one in entries] + list(itertools.product(entries, repeat=2))
+
+    @staticmethod
+    def _expected(entries, was_a_rejection):
+        """How many logs of up to two entries are in the changed state, counted
+        by hand: one of ``was_a_rejection`` alone, or beside an entry that is
+        harmless next to it (not a marker, or a marker that is a notice)."""
+        marker_notices = [entry for entry in entries if entry.status == 'ValidationError'
+                          and _a_notice(entry.errorCode, entry.message)]
+        harmless_beside = [entry for entry in entries if entry.status == 'PendingSubmit'] + marker_notices
+        assert all(entry in marker_notices for entry in was_a_rejection)
+        return len(was_a_rejection) + sum(1 for first, second in itertools.product(harmless_beside, repeat=2)
+                                          if first in was_a_rejection or second in was_a_rejection)
+
+    def test_over_every_log_of_up_to_two_entries(self):
+        entries, logs = self._logs()
         changed = sum(self._compare(status, log) for status in _EVERY_STATUS for log in logs)
         # counted by hand below, so that the comparison cannot pass by never meeting the state
         marker_notices = [entry for entry in entries if entry.status == 'ValidationError'
                           and _a_notice(entry.errorCode, entry.message)]
         was_a_rejection = [entry for entry in marker_notices if entry.errorCode != 2109]
-        harmless_beside = [entry for entry in entries if entry.status == 'PendingSubmit'] + marker_notices
-        assert (len(marker_notices), len(was_a_rejection)) == (5, 3)       # 399 held, 2109 x2, 10349 x2
-        expected = len(was_a_rejection)                                    # alone
-        expected += sum(1 for first, second in itertools.product(harmless_beside, repeat=2)
-                        if first in was_a_rejection or second in was_a_rejection)
-        assert changed == expected and changed > 0
+        # 399 held, 2109 x2, 10349 x2, and each of the five x2 (their text does not matter)
+        assert (len(marker_notices), len(was_a_rejection)) == (5 + 10, 3 + 10)
+        assert changed == self._expected(entries, was_a_rejection) and changed > 0
+
+    def test_over_every_log_of_up_to_two_entries_decision_48_changed_exactly_the_five(self):
+        # The same log space against the function decision 48 replaced: the verdict moved where one of the
+        # five stands behind the marker of a never-worked order beside nothing but notices - and nowhere else.
+        entries, logs = self._logs()
+        changed = [(status, log) for status in _EVERY_STATUS for log in logs
+                   if self._compare(status, log, BEFORE_DECISION_48)]
+        the_five = [entry for entry in entries if entry.status == 'ValidationError'
+                    and entry.errorCode in DECIDED_NOTICES]
+        assert len(the_five) == 10
+        assert len(changed) == self._expected(entries, the_five) and changed
+        # ... and said without the counting: every changed log holds one of the five behind the marker,
+        # the order's status is the marker, and no log without one of the five changed
+        assert all(status == 'ValidationError' and any(entry in the_five for entry in log)
+                   for status, log in changed)
+        # the first fix's own states (the 399 hold, 10349 behind a marker) did not move again
+        assert not self._compare('ValidationError', (_entry('ValidationError', 399, _HOLD_AS_LOGGED),),
+                                 BEFORE_DECISION_48)
+        assert not self._compare('ValidationError', (_entry('ValidationError', 2109, ''),
+                                                     _entry('ValidationError', 10349, '')), BEFORE_DECISION_48)
 
     @settings(max_examples=3000, deadline=None)
     @example(status='ValidationError', log=[_entry('ValidationError', 399, _HOLD_AS_LOGGED)])
@@ -636,11 +1015,18 @@ class TestTheVerdictChangedForExactlyOneState:
     @example(status='ValidationError', log=[_entry('PreSubmitted', 0, ''),
                                             _entry('ValidationError', 399, _HOLD_AS_LOGGED)])
     @example(status='Cancelled', log=[_entry('ValidationError', 399, _HOLD_AS_LOGGED)])
+    @example(status='ValidationError', log=[_entry('ValidationError', 481, 'Order size was reduced.')])
+    @example(status='ValidationError', log=[_entry('ValidationError', 2109, 'x'), _entry('ValidationError', 10233, '')])
+    @example(status='ValidationError', log=[_entry('ValidationError', 131, ''), _entry('ValidationError', 321, 'no')])
+    @example(status='ValidationError', log=[_entry('ValidationError', 10018, ''), _entry('ValidationError', 434, '')])
+    @example(status='ValidationError', log=[_entry('Submitted', 0, ''), _entry('ValidationError', 404, '')])
+    @example(status='Inactive', log=[_entry('ValidationError', 404, 'held for locate')])
     @given(status=st.sampled_from(_EVERY_STATUS),
            log=st.lists(st.builds(_entry, st.sampled_from(_EVERY_STATUS), st.sampled_from(_LOG_CODES),
                                   st.sampled_from(_LOG_TEXTS)), max_size=6))
     def test_over_arbitrary_logs(self, status, log):
         self._compare(status, log)
+        self._compare(status, log, BEFORE_DECISION_48)
 
     def test_the_copy_above_gives_the_verdicts_the_old_function_was_pinned_to(self):
         # The copy is only worth comparing with if it IS the old function: the
@@ -659,6 +1045,33 @@ class TestTheVerdictChangedForExactlyOneState:
             _entry('ValidationError', 399, _HOLD_AS_LOGGED)]))[0] == REJECTED
         assert _classify_before_the_fix(_order('ValidationError', [
             _entry('ValidationError', 2109, 'x'), _entry('ValidationError', 10349, 'x')]))[0] == REJECTED
+
+    def test_the_second_copy_gives_the_verdicts_the_function_before_decision_48_was_pinned_to(self):
+        # ... and the function decision 48 replaced: the first fix's two states had no verdict already,
+        # the table's seventeen warning cells were rejections (its strict xfails), 321 was a rejection.
+        then = _classify_before_decision_48
+        assert then(_order('ValidationError', [_entry('ValidationError', 399, _HOLD_AS_LOGGED)])) == (
+            UNCONFIRMED, 'ValidationError')
+        assert then(_order('ValidationError', [
+            _entry('ValidationError', 2109, 'x'), _entry('ValidationError', 10349, 'x')])) == (
+            UNCONFIRMED, 'ValidationError')
+        assert then(_order('ValidationError', [_entry('ValidationError', 321, 'm')])) == (
+            REJECTED, 'ValidationError: m')
+        assert then(_order('ValidationError', [
+            _entry('PreSubmitted', 0, ''), _entry('ValidationError', 404, 'm')])) == (ACCEPTED, 'ValidationError')
+        assert then(_order('Cancelled', [_entry('ValidationError', 404, 'held')])) == (REJECTED, 'Cancelled: held')
+        for code in (*DECIDED_NOTICES, *KEPT_AS_TODAY):
+            assert then(_order('ValidationError', [_entry('ValidationError', code, f'text of {code}')])) == (
+                REJECTED, f'ValidationError: text of {code}'), code
+        # against the real wrapper: every cell of the table, as the function before the decision judged it -
+        # the marked cells and the five were rejections of a live order, everything else was as expected
+        for code, phase in CELLS:
+            trade = _after(code, phase)
+            _, live, verdict = EXPECTED[_class_of(code)][phase]
+            was_wrong = _class_of(code) == 'warning' and phase == 'new'
+            assert then(trade)[0] == (REJECTED if was_wrong else verdict), (code, phase)
+            # and today: only the five moved
+            assert (oa.classify(trade) != then(trade)) is (was_wrong and code in DECIDED_NOTICES), (code, phase)
 
 
 # ---------------------------------------------------------------------------
@@ -1309,3 +1722,257 @@ class TestWhatTheVerdictDoesWhenNothingWasDisplaced:
         assert f'IB REJECTED protective STP SELL 59 AUDIT (order {sent.orderId}): ' in result.error
         assert result.error.endswith(f'{text}.')
         assert _working(ib) == [] and gateway.cancel_requests() == []
+
+
+# ---------------------------------------------------------------------------
+# What the verdict does for the five notices of decision 48, end to end
+# ---------------------------------------------------------------------------
+
+async def _stop_then_trail(trader):
+    """A working stop for the whole position, then the trailing stop that
+    replaces it (coordination cancels the stop to make room)."""
+    stop = await trader.place_standalone_order(_stock(), 'SELL', 100, 'STP', aux_price=8, order_ref='proposal')
+    assert stop.is_success(), stop.error
+    result = await trader.place_standalone_order(_stock(), 'SELL', 100, 'TRAIL', trailing_percent=5)
+    return stop, result
+
+
+def _sent(gateway):
+    return [request.order.orderType for request in gateway.place_requests()]
+
+
+# The warning codes decision 48 leaves as they are, as the gateway words them.
+KEPT_TEXT = {
+    105: 'Order being modified does not match the original order.',
+    329: 'Order modify failed. Cannot change to the new order type.',
+    434: 'The order size cannot be zero.',
+    492: 'text of 492',
+    399: 'Order Message: something IB has never been seen to say',
+}
+
+
+class TestWhatTheVerdictDoesForTheFive:
+    """A position of 100 with a working stop; the operator replaces the stop
+    with a trailing stop, and IB answers the replacement with one of the five
+    notices before its first status. Until decision 48 that read as a
+    rejection: the reply said "IB REJECTED", the old stop was put back, and
+    putting it back cancelled the live replacement. Now the replacement is
+    kept; a real refusal - 110, 321, the broker ending the order - still puts
+    the old stop back, and the warnings the decision left alone do what they
+    did."""
+
+    @pytest.mark.parametrize('code', DECIDED_NOTICES)
+    @pytest.mark.asyncio
+    async def test_a_replacement_that_draws_the_notice_and_is_then_taken_is_the_one_order_working(self, stack, code):
+        trader, ib, gateway = stack(held=100)
+
+        def noticed_then_taken(request):
+            gateway.error(request.orderId, code, DECIDED_NOTICE_TEXT[code])
+            _later(lambda: gateway.accept(request.orderId, 'PreSubmitted'))
+        _gateway_that(gateway, noticed_then_taken)
+
+        stop, result = await _stop_then_trail(trader)
+
+        assert result.is_success(), result.error
+        assert result.obj.orderStatus.status == 'PreSubmitted'              # the wait ended on the acceptance
+        assert any('cancelled working STP SELL 100 AUDIT' in line for line in result.warnings)
+        assert _sent(gateway) == ['STP', 'TRAIL']                           # nothing was put back
+        assert gateway.cancel_requests() == [stop.obj.order.orderId]        # the displaced stop, and only it
+        assert _working(ib) == [('TRAIL', 100.0)]                           # one order working: the new one
+
+    @pytest.mark.parametrize('code', DECIDED_NOTICES)
+    @pytest.mark.asyncio
+    async def test_a_replacement_that_draws_the_notice_and_nothing_more_is_kept(self, stack, code):
+        # IB says nothing more inside the wait (a held order says nothing for hours): unconfirmed at the
+        # deadline, and kept.
+        trader, ib, gateway = stack(held=100)
+        trader.ACCEPTANCE_TIMEOUT_S = 0.3
+        _gateway_that(gateway, lambda request: gateway.error(request.orderId, code, DECIDED_NOTICE_TEXT[code]))
+
+        stop, result = await _stop_then_trail(trader)
+
+        assert result.is_success(), result.error
+        assert [(entry.status, entry.errorCode) for entry in result.obj.log if entry.errorCode] == [
+            ('ValidationError', code)]
+        assert _sent(gateway) == ['STP', 'TRAIL']
+        assert gateway.cancel_requests() == [stop.obj.order.orderId]
+        assert _working(ib) == [('TRAIL', 100.0)]
+        assert [t.orderStatus.status for t in ib.openTrades()] == ['ValidationError']
+
+    @pytest.mark.parametrize('code', DECIDED_NOTICES)
+    @pytest.mark.asyncio
+    async def test_the_notice_after_a_2109_as_every_stop_draws_it_is_kept_too(self, stack, code):
+        trader, ib, gateway = stack(held=100)
+        trader.ACCEPTANCE_TIMEOUT_S = 0.3
+
+        def outside_hours_then_noticed(request):
+            gateway.error(request.orderId, 2109, NOTICE_TEXT[2109])
+            gateway.error(request.orderId, code, DECIDED_NOTICE_TEXT[code])
+        _gateway_that(gateway, outside_hours_then_noticed)
+
+        stop, result = await _stop_then_trail(trader)
+
+        assert result.is_success(), result.error
+        assert _sent(gateway) == ['STP', 'TRAIL'] and gateway.cancel_requests() == [stop.obj.order.orderId]
+        assert _working(ib) == [('TRAIL', 100.0)]
+
+    @pytest.mark.parametrize('code', DECIDED_NOTICES)
+    @pytest.mark.asyncio
+    async def test_a_first_stop_that_draws_the_notice_is_reported_placed(self, stack, code):
+        # Nothing to displace: the order was live at the broker either way. The reply said "IB REJECTED"
+        # about a stop that was working, and the executor filed its own stop UNKNOWN on that reply.
+        trader, ib, gateway = stack(held=100)
+        trader.ACCEPTANCE_TIMEOUT_S = 0.3
+        gateway.on_place = lambda request: gateway.error(request.orderId, code, DECIDED_NOTICE_TEXT[code])
+
+        result = await trader.place_standalone_order(_stock(), 'SELL', 100, 'STP', aux_price=8, order_ref='orb_x')
+
+        assert result.is_success(), result.error
+        assert not result.warnings
+        assert _sent(gateway) == ['STP'] and gateway.cancel_requests() == []
+        assert _working(ib) == [('STP', 100.0)]
+
+    @pytest.mark.parametrize('code', DECIDED_NOTICES)
+    @pytest.mark.asyncio
+    async def test_the_notice_on_a_replacement_the_broker_had_taken_is_accepted_as_before(self, stack, code):
+        # K2: the same message after a working status - accepted before the decision and after it.
+        trader, ib, gateway = stack(held=100)
+
+        def taken_then_noticed(request):
+            gateway.accept(request.orderId, 'PreSubmitted')
+            gateway.error(request.orderId, code, DECIDED_NOTICE_TEXT[code])
+        _gateway_that(gateway, taken_then_noticed)
+
+        stop, result = await _stop_then_trail(trader)
+
+        assert result.is_success(), result.error
+        assert _sent(gateway) == ['STP', 'TRAIL'] and gateway.cancel_requests() == [stop.obj.order.orderId]
+        assert _working(ib) == [('TRAIL', 100.0)]
+
+    @pytest.mark.parametrize('code', DECIDED_NOTICES)
+    @pytest.mark.parametrize('ending', ['refused with 321', 'refused with 110', 'cancelled by the broker'])
+    @pytest.mark.asyncio
+    async def test_a_noticed_replacement_the_broker_then_ends_still_restores_the_displaced_stop(
+            self, stack, code, ending):
+        # The notice is no verdict; a real refusal after it is, and the position gets its old stop back
+        # exactly as when no notice came first.
+        trader, ib, gateway = stack(held=100)
+
+        def noticed_then_ended(request):
+            gateway.error(request.orderId, code, DECIDED_NOTICE_TEXT[code])
+            if ending == 'refused with 321':
+                _later(lambda: gateway.error(
+                    request.orderId, 321, "Error validating request.-'bN' : cause - Missing order exchange"))
+            elif ending == 'refused with 110':
+                _later(lambda: gateway.error(request.orderId, 110, 'The price does not conform to the minimum '
+                                                                   'price variation for this contract.'))
+            else:
+                _later(lambda: gateway.status(request.orderId, 'Cancelled'))
+        _gateway_that(gateway, noticed_then_ended)
+
+        stop, result = await _stop_then_trail(trader)
+
+        assert not result.is_success()
+        assert 'IB REJECTED protective TRAIL SELL 100 AUDIT' in result.error
+        assert 're-placed' in result.error and 'UNPROTECTED' not in result.error
+        if ending == 'refused with 321':
+            assert 'Missing order exchange' in result.error
+        if ending == 'refused with 110':
+            assert 'minimum price variation' in result.error
+        sent = gateway.place_requests()
+        assert [request.order.orderType for request in sent] == ['STP', 'TRAIL', 'STP']
+        assert (sent[2].order.auxPrice, Decimal(sent[2].order.totalQuantity), sent[2].order.tif) == (8.0, 100, 'GTC')
+        assert gateway.cancel_requests() == [stop.obj.order.orderId]       # the broker ended the TRAIL itself
+        assert _working(ib) == [('STP', 100.0)]
+
+    @pytest.mark.parametrize('refusal, text', [
+        (110, 'The price does not conform to the minimum price variation for this contract.'),
+        (321, "Error validating request.-'bN' : cause - Missing order exchange")])
+    @pytest.mark.asyncio
+    async def test_a_replacement_refused_with_110_or_321_restores_the_displaced_stop_as_it_always_did(
+            self, stack, refusal, text):
+        # K3, "110 and 321 stay rejections when the order never worked": the refusal arrives where the five
+        # arrive, before the order's first status, and ib_async ends the new order for it.
+        trader, ib, gateway = stack(held=100)
+        _gateway_that(gateway, lambda request: gateway.error(request.orderId, refusal, text))
+
+        stop, result = await _stop_then_trail(trader)
+
+        assert not result.is_success()
+        assert 'IB REJECTED protective TRAIL SELL 100 AUDIT' in result.error and text in result.error
+        assert 're-placed' in result.error and 'UNPROTECTED' not in result.error
+        sent = gateway.place_requests()
+        assert [request.order.orderType for request in sent] == ['STP', 'TRAIL', 'STP']
+        assert (sent[2].order.auxPrice, Decimal(sent[2].order.totalQuantity), sent[2].order.tif) == (8.0, 100, 'GTC')
+        assert gateway.cancel_requests() == [stop.obj.order.orderId]
+        assert _working(ib) == [('STP', 100.0)]
+
+    @pytest.mark.parametrize('refusal', [110, 321])
+    @pytest.mark.asyncio
+    async def test_110_or_321_on_a_replacement_tws_has_numbered_but_not_reported_working_is_a_rejection(
+            self, stack, refusal):
+        # K3, the other shape: TWS has given the order its number (a status that is not a working one), so
+        # ib_async keeps it live and marks it; the order never worked, and MMR calls it rejected. The restore's
+        # own coordination then cancels the marked order to make room for the stop it puts back. Today's
+        # behaviour, kept by the decision - with one of the five in front of the refusal as well.
+        trader, ib, gateway = stack(held=100)
+
+        def numbered_then_refused(request):
+            gateway.error(request.orderId, 404, DECIDED_NOTICE_TEXT[404])
+            gateway.status(request.orderId, 'PendingSubmit')
+            gateway.error(request.orderId, refusal, f'refused with {refusal}')
+        _gateway_that(gateway, numbered_then_refused)
+
+        stop, result = await _stop_then_trail(trader)
+
+        assert not result.is_success()
+        assert 'IB REJECTED protective TRAIL SELL 100 AUDIT' in result.error
+        assert f'ValidationError: Warning {refusal}' in result.error and f'refused with {refusal}' in result.error
+        assert 're-placed' in result.error and 'UNPROTECTED' not in result.error
+        sent = gateway.place_requests()
+        assert [request.order.orderType for request in sent] == ['STP', 'TRAIL', 'STP']
+        assert gateway.cancel_requests() == [stop.obj.order.orderId, sent[1].orderId]
+        assert _working(ib) == [('STP', 100.0)]
+
+    @pytest.mark.parametrize('code', sorted(KEPT_TEXT))
+    @pytest.mark.asyncio
+    async def test_a_warning_the_decision_left_alone_is_still_called_a_rejection(self, stack, code):
+        # K4, "105, 329, 434, 492 and other 399 texts keep today's verdict": the replacement is live at the
+        # broker, MMR calls it rejected, puts the old stop back, and putting it back cancels the replacement.
+        # Pinned as it is until someone has seen what the order does; the table's strict xfails say the same.
+        trader, ib, gateway = stack(held=100)
+        _gateway_that(gateway, lambda request: gateway.error(request.orderId, code, KEPT_TEXT[code]))
+
+        stop, result = await _stop_then_trail(trader)
+
+        assert not result.is_success()
+        assert 'IB REJECTED protective TRAIL SELL 100 AUDIT' in result.error and KEPT_TEXT[code] in result.error
+        assert 're-placed' in result.error and 'UNPROTECTED' not in result.error
+        sent = gateway.place_requests()
+        assert [request.order.orderType for request in sent] == ['STP', 'TRAIL', 'STP']
+        assert (sent[2].order.auxPrice, Decimal(sent[2].order.totalQuantity), sent[2].order.tif) == (8.0, 100, 'GTC')
+        assert gateway.cancel_requests() == [stop.obj.order.orderId, sent[1].orderId]
+        assert _working(ib) == [('STP', 100.0)]
+
+    @pytest.mark.parametrize('notices', [(code,) for code in DECIDED_NOTICES] + [(2109, 404), (2109, 481)],
+                             ids=_sequence_id)
+    @pytest.mark.asyncio
+    async def test_a_re_placed_stop_that_draws_the_notice_is_reported_re_placed_not_lost(self, stack, notices):
+        # The restored exit: the replacement is refused for real (321), and the stop MMR puts back draws one
+        # of the five. The reply used to say the old protection "COULD NOT BE RESTORED ... UNPROTECTED"
+        # while the re-placed stop was live at the broker.
+        trader, ib, gateway = stack(held=100)
+        trader.ACCEPTANCE_TIMEOUT_S = 1.0
+        TestWhatTheVerdictDoes._gateway_that_rejects_the_trail(
+            gateway, restored=lambda request: _notify_order(gateway, request.orderId, notices))
+
+        stop, result = await _stop_then_trail(trader)
+
+        assert not result.is_success() and 'IB REJECTED protective TRAIL SELL 100 AUDIT' in result.error
+        sent = gateway.place_requests()
+        assert [request.order.orderType for request in sent] == ['STP', 'TRAIL', 'STP']
+        assert f're-placed as [{sent[2].orderId}]' in result.error
+        assert 'UNPROTECTED' not in result.error and 'COULD NOT BE RESTORED' not in result.error
+        assert gateway.cancel_requests() == [stop.obj.order.orderId]
+        assert _working(ib) == [('STP', 100.0)]
+        assert [t.orderStatus.status for t in ib.openTrades()] == ['ValidationError']
