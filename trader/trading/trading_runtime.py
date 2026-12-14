@@ -82,6 +82,10 @@ logging = setup_logging(module_name='trading_runtime')
 # every strategy blind for 30 minutes with both services reporting healthy.
 _BOOT_ID = uuid.uuid4().hex
 
+# "The replay's IB object was never assigned on this object" - distinct from
+# None, which Trader.__init__ assigns (Trader._history_replayed).
+_HISTORY_IB_NEVER_ASSIGNED = object()
+
 # Order-path parameters that carry a credential rather than describe the
 # order. They are excluded from the durable intent fingerprint.
 _SECRET_ARGUMENT_NAMES = frozenset({'approver_key'})
@@ -315,6 +319,10 @@ class Trader():
         from trader.trading.order_lifecycle import OrderLifecycleTracker
         self.order_tracker = OrderLifecycleTracker(None)
         self._execution_history_ready = False
+        # The IB object whose replay set the flag above. Every reconnect
+        # installs a fresh IB(), and a replay is a fact of the connection that
+        # made it (_history_replayed).
+        self._execution_history_ib: Optional[object] = None
         self._execution_replay_lock = asyncio.Lock()
         # Wall-clock instant the CURRENT session's broker replay completed;
         # None until it has. Reservations claimed after this instant, under
@@ -732,6 +740,7 @@ class Trader():
                 pass
             exec_event.connect(self.order_tracker.on_execution, keep_ref=True)
             self._execution_history_ready = False
+            self._execution_history_ib = None
             await self._replay_broker_executions()
 
 
@@ -3001,7 +3010,7 @@ class Trader():
         # client id's working orders are reported with orderId 0 and can never
         # be matched by identity, so those claims keep deferring.
         broker_view_complete = bool(
-            getattr(self, '_execution_history_ready', False) and tracker is not None
+            self._history_replayed() and tracker is not None
             and not tracker.health['replay_required'] and self.client.ib.isConnected())
         topology: dict[str, set[tuple]] = {}
         topology_counts: dict[str, list[int]] = {}
@@ -3570,6 +3579,25 @@ class Trader():
                 cached[1][:] = [row for row in cached[1] if (row['intent_id'], row['client_id'], row['order_id'])
                                 != (intent_id, self.trading_runtime_ib_client_id, order.orderId)]
 
+    def _history_replayed(self) -> bool:
+        """Has IB's execution history been replayed on the CURRENT connection?
+
+        The flag alone says that some connection of this process replayed.
+        Every reconnect installs a fresh IB(), and what an earlier one was
+        told says nothing about what this one would report: an order that
+        ended while the socket was down is still 'working' in the tracker
+        until this connection's own replay has read it. So a replay counts
+        only for the IB object it completed on.
+
+        An object on which the binding was never assigned (a test harness
+        built without __init__ that sets the bare flag) reads as bound to its
+        current IB. Trader.__init__ assigns it, so no real Trader takes that
+        default."""
+        if not getattr(self, '_execution_history_ready', False):
+            return False
+        bound = getattr(self, '_execution_history_ib', _HISTORY_IB_NEVER_ASSIGNED)
+        return bound is _HISTORY_IB_NEVER_ASSIGNED or bound is self.client.ib
+
     async def _replay_broker_executions(self) -> bool:
         from trader.trading.execution_replay import replay_execution_history
         tracker = getattr(self, 'order_tracker', None)
@@ -3578,13 +3606,24 @@ class Trader():
         if not hasattr(self, '_execution_replay_lock'):
             self._execution_replay_lock = asyncio.Lock()
         async with self._execution_replay_lock:
-            if getattr(self, '_execution_history_ready', False) and not tracker.health['replay_required']:
+            if self._history_replayed() and not tracker.health['replay_required']:
                 return True
             self._execution_replay_started_at = dt.datetime.now(dt.timezone.utc).isoformat()
             self._execution_replay_completed_at = None
+            ib = self.client.ib
             try:
-                await replay_execution_history(self.client.ib, tracker)
+                await replay_execution_history(ib, tracker)
+                if self.client.ib is not ib:
+                    # The connection was replaced while its answer was awaited:
+                    # what was read is the old connection's, and it marks
+                    # nothing ready. The new connection replays for itself.
+                    self._execution_history_ready = False
+                    self._execution_history_ib = None
+                    logging.info('broker execution replay finished on a connection that has since been '
+                                 'replaced; it marks nothing ready (the current connection replays for itself)')
+                    return False
                 self._execution_history_ready = True
+                self._execution_history_ib = ib
                 self._execution_replay_completed_at = dt.datetime.now(dt.timezone.utc).isoformat()
                 self._execution_replay_completed_epoch = time.time()
                 # Broker completeness and journal durability are distinct.
@@ -3599,6 +3638,7 @@ class Trader():
                 return True
             except Exception as ex:
                 self._execution_history_ready = False
+                self._execution_history_ib = None
                 self._execution_replay_failed = True
                 logging.warning('broker execution replay incomplete: %s: %s (new exposure stays disabled; '
                                 'retrying every %ss while replay is required)',
@@ -3631,7 +3671,7 @@ class Trader():
             tracker = getattr(self, 'order_tracker', None)
             if tracker is None:
                 return None
-            if getattr(self, '_execution_history_ready', False) and not tracker.health['replay_required']:
+            if self._history_replayed() and not tracker.health['replay_required']:
                 return None
             if not self.client.ib.isConnected():
                 return None  # the reconnect path replays when the socket is back
@@ -3687,7 +3727,7 @@ class Trader():
         account_confirmed = False
         positions = []
         tracker = getattr(self, 'order_tracker', None)
-        if (not getattr(self, '_execution_history_ready', False)
+        if (not self._history_replayed()
                 or tracker is not None and tracker.health['replay_required']):
             await self._replay_broker_executions()
         try:
@@ -3750,7 +3790,7 @@ class Trader():
                 # Multiple legs or a provisional scoped alias require more
                 # replay evidence. Preserve orderId=0, never mint a cancel ID.
                 known.update(expected)
-        history_ready = bool(getattr(self, '_execution_history_ready', False))
+        history_ready = bool(self._history_replayed())
         complete = (orders_complete and history_ready and account_confirmed and expected <= known
                     and not any(row.get('identityAmbiguous', False) for row in orders))
         if provenance_rows:

@@ -1276,9 +1276,6 @@ async def test_after_a_reconnect_one_broker_message_is_still_one_book_update(tmp
 # BUG-53
 # ---------------------------------------------------------------------------------------------
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-53: _execution_history_ready is a bare flag, not bound to the IB instance - a snapshot served on a '
-    'fresh connection before setup_subscriptions clears it reports complete on the OLD connection\'s replay'))
 async def test_a_snapshot_never_vouches_for_history_this_connection_has_not_replayed(tmp_path):
     """The stop fills while the socket is down. The reconnect has reached the
     point where the API is up and ib_async's startup sync is waiting for its
