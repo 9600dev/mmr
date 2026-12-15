@@ -4813,6 +4813,13 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
     table.add_column('Action')
     table.add_column('Curr Value', justify='right')
     table.add_column('Target Value', justify='right')
+    # A row of the plan that the positions read does not report for its
+    # account is marked (BUG-295). The column is there only when there is
+    # such a row.
+    mark_unconfirmed = any(adj.get('broker_confirmed') is False for adj in plan['adjustments'])
+    if mark_unconfirmed:
+        table.add_column('Positions read')
+
 
     deferred = 0
     for adj in plan['adjustments']:
@@ -4827,6 +4834,8 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
         # not offered for execution, for such a size.
         int(adj['current_qty'])
         int(adj['target_qty'])
+        confirmation = (() if not mark_unconfirmed
+                        else ('[yellow]not confirmed[/yellow]',) if adj.get('broker_confirmed') is False else ('',))
         if adj.get('will_defer'):
             # The server will leave this position exactly as it is (a working
             # order on the side the trim would trade; a grow). The row used
@@ -4842,6 +4851,7 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
                 f'[yellow]will be DEFERRED - {escape(str(adj.get("defer_reason") or "nothing will change"))}[/yellow]',
                 f'${adj["current_value"]:,.0f}',
                 '-',
+                *confirmation,
             )
             continue
         action_style = 'green' if adj['action'] == 'BUY' else 'red'
@@ -4853,6 +4863,7 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
             f'[{action_style}]{escape(str(adj["action"]))}[/{action_style}]',
             f'${adj["current_value"]:,.0f}',
             f'${adj["target_value"]:,.0f}',
+            *confirmation,
         )
     console.print(table)
     if deferred:
@@ -4908,6 +4919,22 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
                     f' → {escape(str(o["orderType"]))} {escape(str(o["action"]))} {new_qty} {escape(str(price_str))}'
                 )
 
+    # Said BEFORE the command asks: the total the trims are worked out
+    # against includes rows the broker does not confirm (BUG-295). The plan
+    # is not changed by it - whether such rows should count is the owner's.
+    unconfirmed = plan.get('unconfirmed_rows') or []
+    if unconfirmed:
+        named = ', '.join(
+            f'{row.get("symbol")} ({figure_in_full(row.get("position"))}'
+            f'{", account " + str(row.get("account")) if row.get("account") else ""})'
+            for row in unconfirmed)
+        _print_words(
+            f'\nThe total of ${current:,.0f} includes {len(unconfirmed)} row(s) the positions read does not report '
+            f'for the trading account: {named}. The trims above are worked out against that total. '
+            f'`mmr positions` is what the server judges orders against.', 'yellow')
+    elif plan.get('positions_read') is False:
+        console.print('\n[dim]the positions could not be read: no row of this plan was checked against them.[/dim]')
+
     if dry_run:
         console.print('\n[dim]Dry run — no orders placed.[/dim]')
         return
@@ -4948,6 +4975,11 @@ def _resize_json(mmr: MMR, plan: dict, dry_run: bool, assume_yes: bool) -> None:
         'scale_factor': plan.get('scale_factor'),
         'adjustments': adjustments,
     }
+    # Additive: which rows of the total the positions read does not report
+    # for their account, when the plan says (BUG-295).
+    for key in ('positions_read', 'unconfirmed_rows'):
+        if key in plan:
+            document[key] = plan[key]
     if not adjustments:
         document['message'] = 'Portfolio already within bounds. No adjustments needed.'
     elif dry_run:

@@ -3779,12 +3779,73 @@ class MMR:
             adj['associated_orders'] = associated
             self._mark_resize_deferral(adj, trades_raw)
 
-        return {
+        plan = {
             'scale_factor': scale_factor,
             'current_total': total_value,
             'target_total': target_total,
             'adjustments': adjustments,
         }
+        self._mark_unconfirmed_resize_rows(plan, positions)
+        return plan
+
+    def _mark_unconfirmed_resize_rows(self, plan: dict, positions: list) -> None:
+        """Say which rows of the plan's total the positions read does not
+        report (BUG-295): ``broker_confirmed`` on each adjustment (None when
+        the positions could not be read), and on the plan ``positions_read``
+        and ``unconfirmed_rows`` - every row with a size that counts toward
+        ``current_total`` and that the read does not list for its account.
+
+        The plan's rows are the portfolio summary's. When IB's own portfolio
+        list is empty the server answers that from a memory that never
+        forgets a row and has no account filter, so the total can include a
+        position sold while MMR was not listening, or another account's
+        (tests/test_stale_portfolio_row_at_the_broker.py, family 3) - and the
+        trims of the real holdings are worked out against it. REPORT ONLY:
+        no row is left out, the total, the targets and the orders are
+        unchanged. Whether such rows should count is the owner's (decision
+        166). The mark says what the positions read reported; it can itself
+        be a moment behind after a fill.
+
+        The read is the RAW one: ``MMR.positions()`` rewrites the row numbers
+        the interactive ``close N`` uses. Never raises.
+        """
+        for adj in plan['adjustments']:
+            adj['broker_confirmed'] = None
+        plan['positions_read'], plan['unconfirmed_rows'] = False, []
+        try:
+            reported_rows = self._rpc.rpc(return_type=list[Position]).get_positions()
+            confirmed = set()
+            for p in reported_rows or []:
+                if isinstance(p, (list, tuple)) and not hasattr(p, 'account'):
+                    account, contract, size = p[0], p[1], p[2]
+                else:
+                    account, contract, size = p.account, p.contract, p.position
+                if num(size) != 0:                      # a size that cannot be read is still a report
+                    confirmed.add((int(self._extract_contract(contract)['conId']), str(account or '')))
+        except Exception as ex:
+            logging.warning('resize plan: the positions could not be read, so no row of the plan was '
+                            'checked against them: %s', ex)
+            plan['positions_read'] = False
+            return
+        plan['positions_read'] = True
+
+        def is_confirmed(row: dict) -> bool:
+            try:
+                return (int(row['conId']), str(row['account'] or '')) in confirmed
+            except (KeyError, TypeError, ValueError):
+                return False
+
+        for adj in plan['adjustments']:
+            adj['broker_confirmed'] = is_confirmed(adj)
+        for row in positions:
+            if (row.get('position', 0) or 0) != 0 and not is_confirmed(row):
+                plan['unconfirmed_rows'].append({
+                    'symbol': row.get('symbol', ''),
+                    'conId': row.get('conId', 0),
+                    'account': row.get('account', '') or '',
+                    'position': row.get('position'),
+                    'value': row.get('marketValueBase', row.get('marketValue')),
+                })
 
     @staticmethod
     def _mark_resize_deferral(adj: dict, trades_raw: dict) -> None:

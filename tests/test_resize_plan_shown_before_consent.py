@@ -40,10 +40,10 @@ from command_harness import a_wide_screen
 from ib_boundary_harness import close_trader
 from test_open_order_count_and_exits import _traffic
 from test_stale_portfolio_row_at_the_broker import (
-    AIG, AUDIT, LISTINGS, ME, OUR_AUDIT, STALE_AIG, THEIR_XOM, THEM, XOM, _LoopRpc, _sdk, _sent, _Service,
-    _the_world,
+    AIG, AUDIT, LISTINGS, ME, OUR_AUDIT, STALE_AIG, THEIR_AUDIT, THEIR_XOM, THEM, XOM, _LoopRpc, _sdk, _sent,
+    _Service, _the_world,
 )
-from trader.sdk import MMR, compute_resize_deltas
+from trader.sdk import compute_resize_deltas
 
 OUR_XOM = (ME, XOM, '50', 50.0)                     # a second holding: 50 XOM at 50 = 2,500
 
@@ -346,3 +346,92 @@ class TestABoundThatIsNotAnAmountIsRefused:
         assert math.isclose(factor, 0.9) and (row['action'], row['target_qty']) == ('SELL', 90)
         factor, (row,) = compute_resize_deltas(self.POSITIONS, None, 2000)
         assert factor == 2.0 and (row['action'], row['target_qty']) == ('BUY', 200)
+
+
+# --------------------------------------------------------------------------
+# BUG-295: rows of the plan's total that the broker does not confirm are marked
+# --------------------------------------------------------------------------
+
+BOUND_900 = 'resize-positions --max-bound 900'
+
+
+class TestRowsTheBrokerDoesNotConfirmAreMarked:
+    """100 AUDIT are held (1,000 at 10). The orders are those of
+    tests/test_stale_portfolio_row_at_the_broker.py, family 3: SELL 10, SELL 52, SELL 100."""
+
+    @pytest.mark.asyncio
+    async def test_a_book_the_broker_confirms_has_no_mark(self, tmp_path):
+        async with _stage(tmp_path) as stage:
+            document, _ = await stage.run(BOUND_900 + ' --dry-run')
+            assert document['positions_read'] is True and document['unconfirmed_rows'] == []
+            assert _row(document, 'AUDIT')['broker_confirmed'] is True
+            text, _ = await stage.run(BOUND_900 + ' --dry-run', json_mode=False)
+            assert 'does not report' not in text and 'not confirmed' not in text
+            await stage.run(BOUND_900 + ' --yes')
+            assert stage.sent() == ['MKT SELL 10 AUDIT DAY [exit]']
+
+    @pytest.mark.asyncio
+    async def test_a_remembered_row_is_marked_and_the_order_is_the_same(self, tmp_path):
+        async with _stage(tmp_path, cache=[OUR_AUDIT, STALE_AIG]) as stage:
+            document, _ = await stage.run(BOUND_900 + ' --dry-run')
+            assert _row(document, 'AUDIT')['broker_confirmed'] is True
+            assert _row(document, 'AIG')['broker_confirmed'] is False
+            assert document['unconfirmed_rows'] == [
+                {'symbol': 'AIG', 'conId': AIG.conId, 'account': ME, 'position': 11.0, 'value': 869.0}]
+            assert (document['current_total'], document['target_total']) == (1869.0, 900.0)     # unchanged
+            text, status = await stage.run(BOUND_900, json_mode=False)       # no --yes: it cannot ask
+            assert status == 1 and 'pass --yes' in text
+            said = text.index('the positions read does not report')
+            assert said < text.index('pass --yes')                           # ... before it asks
+            assert 'AIG' in text[said:] and 'not confirmed' in _table_line(text, 'AIG')
+            assert 'not confirmed' not in _table_line(text, 'AUDIT')
+            assert stage.sent() == []
+            await stage.run(BOUND_900 + ' --yes')
+            assert stage.sent() == ['MKT SELL 52 AUDIT DAY [exit]']
+
+    @pytest.mark.asyncio
+    async def test_another_accounts_row_is_marked_and_the_order_is_the_same(self, tmp_path):
+        async with _stage(tmp_path, cache=[OUR_AUDIT, THEIR_XOM]) as stage:
+            document, _ = await stage.run(BOUND_900 + ' --dry-run')
+            assert [(row['symbol'], row['account']) for row in document['unconfirmed_rows']] == [('XOM', THEM)]
+            assert _row(document, 'XOM')['broker_confirmed'] is False
+            assert _row(document, 'AUDIT')['broker_confirmed'] is True
+            await stage.run(BOUND_900 + ' --yes')
+            assert stage.sent() == ['MKT SELL 100 AUDIT DAY [exit]']
+
+    @pytest.mark.asyncio
+    async def test_another_accounts_row_of_an_instrument_we_hold_is_marked_and_ours_is_not(self, tmp_path):
+        """The positions read reports AUDIT - for the trading account. The other account's row
+        of the same instrument is not confirmed by that."""
+        async with _stage(tmp_path, cache=[OUR_AUDIT, THEIR_AUDIT]) as stage:
+            document, _ = await stage.run(BOUND_900 + ' --dry-run')
+            assert sorted((adj['account'], adj['broker_confirmed']) for adj in document['adjustments']) == [
+                (ME, True), (THEM, False)]
+            assert [(row['symbol'], row['account'], row['position']) for row in document['unconfirmed_rows']] == [
+                ('AUDIT', THEM, 500.0)]
+
+    @pytest.mark.asyncio
+    async def test_the_second_read_is_the_raw_one_and_keeps_the_row_numbers(self, tmp_path):
+        """``MMR.positions()`` rewrites the numbers the interactive `close N` uses; the plan asks
+        the positions read itself and leaves the map as the portfolio read made it."""
+        async with _stage(tmp_path, cache=[OUR_AUDIT, STALE_AIG]) as stage:
+            await asyncio.to_thread(stage.mmr.portfolio)
+            numbers = dict(stage.mmr._position_map)
+            assert sorted(numbers.values()) == ['AIG', 'AUDIT']
+            await stage.run(BOUND_900 + ' --dry-run')
+            assert stage.mmr._position_map == numbers
+            assert len(stage.asked('get_positions')) == 1
+
+    @pytest.mark.asyncio
+    async def test_positions_that_cannot_be_read_mark_nothing_and_the_plan_stands(self, tmp_path):
+        async with _stage(tmp_path, cache=[OUR_AUDIT, STALE_AIG]) as stage:
+            def unreadable():
+                raise ConnectionError('positions unavailable')
+            stage.rpc.server.get_positions = unreadable
+            document, status = await stage.run(BOUND_900 + ' --dry-run')
+            assert status == 0 and document['positions_read'] is False and document['unconfirmed_rows'] == []
+            assert [adj['broker_confirmed'] for adj in document['adjustments']] == [None, None]
+            text, _ = await stage.run(BOUND_900 + ' --dry-run', json_mode=False)
+            assert 'the positions could not be read' in text and 'not confirmed' not in _table_line(text, 'AIG')
+            await stage.run(BOUND_900 + ' --yes')
+            assert stage.sent() == ['MKT SELL 52 AUDIT DAY [exit]']
