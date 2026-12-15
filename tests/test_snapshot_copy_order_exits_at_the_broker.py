@@ -64,6 +64,7 @@ from pathlib import Path
 import pytest
 
 from stale_state_support import Clock, executor_environment, native_stack
+from test_intent_support import inline_worker
 from trader.data import db_backup
 from trader.data.db_backup import RESTORE_MARKER, restore_snapshot, run_backup
 from trader.objects import Action
@@ -403,10 +404,14 @@ def test_in_that_state_the_attested_adopt_ties_the_recorded_stop_and_the_strateg
     for the strategy's close in this state."""
     def the_strategys_close_then_the_adopt(stack, clock):
         said = []
+        # This thread stands in for the executor's worker: the adoption is
+        # worker-owned work and ends by asking for a management pass, which
+        # would otherwise start the real worker beside the passes below.
+        inline_worker(stack.executor)
         stack.executor._process_signal(stack.work(action=Action.SELL, bar_ts=clock.next_bar()))
         stack.executor.manage_positions()
         said.append(("the strategy's close", len(stack.server.placed) > 1, None))
-        adopted = stack.executor._adopt_legacy_holding_on_worker(stack.owner, stack.contract.conId, None)
+        adopted = stack.executor.adopt_legacy_holding(stack.owner, stack.contract.conId)
         shown = dict(adopted['adopted_stop'])
         assert shown.pop('order_id') == stack.server.placed[0].order.orderId
         said.append(('the attested adopt', shown))

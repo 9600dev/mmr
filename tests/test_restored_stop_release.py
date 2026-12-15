@@ -49,7 +49,7 @@ import pytest
 
 from stale_state_support import AMD, WDS, AccountBroker, Clock, FakeResult, executor_environment, signal, \
     start_executor, stop_executor
-from test_intent_support import age_opening_fills
+from test_intent_support import age_opening_fills, inline_worker
 from trader.data import db_backup
 from trader.data.db_backup import (
     ACKNOWLEDGED_MARKER_PREFIX, RESTORE_MARKER, acknowledge_restore_marker, restore_snapshot, run_backup)
@@ -116,7 +116,14 @@ class Restored:
         self.executor = None
 
     def start(self):
-        self.executor = start_executor(self.data / INVENTORY, self.broker)
+        """The test's thread IS the executor's worker (``inline_worker``), as
+        in every test of an operator act: the adoption and the operator's
+        close are worker-owned work, and the adoption ends by asking for a
+        management pass. Driven from another thread, that request starts the
+        real worker beside the test's own passes - two threads advancing one
+        close, which is two SELLs. In the service every one of these runs on
+        the one worker, one after the other."""
+        self.executor = inline_worker(start_executor(self.data / INVENTORY, self.broker))
         age_opening_fills(self.executor)
         self.executor.manage_positions()
         return self.executor
@@ -206,7 +213,7 @@ def test_the_strategys_close_waits_and_the_attested_adopt_ties_the_recorded_stop
     assert restored.blocks()['CLOSE'] == ('WAITING', 'blocks opens; exit pending')
     assert sorted(restored.broker.active_stops) == [900], 'the stop goes on working meanwhile'
 
-    adopted = executor._adopt_legacy_holding_on_worker(*ALPHA, None)
+    adopted = executor.adopt_legacy_holding(*ALPHA, None)
 
     assert adopted['adopted_stop'] == dict(order_id=900, quantity=LOT, filled=0.0, status='Submitted',
                                            trigger=TRIGGER), 'the reply shows the recorded stop'
@@ -232,7 +239,7 @@ def test_the_strategys_close_waits_and_the_attested_adopt_ties_the_recorded_stop
 def test_the_adopt_alone_sends_nothing_and_leaves_the_stop_working_as_the_holdings_own(restored):
     executor, _holding = _the_state(restored)
 
-    executor._adopt_legacy_holding_on_worker(*ALPHA, None)
+    executor.adopt_legacy_holding(*ALPHA, None)
     restored.manage(3)
 
     assert restored.sent == [] and sorted(restored.broker.active_stops) == [900]
@@ -248,7 +255,7 @@ def test_the_adopt_ties_a_recorded_stop_that_already_filled_and_its_fill_is_book
     assert executor.state.open_position(*ALPHA)['quantity'] == LOT, 'before the adopt the holding is stuck OPEN'
     assert restored.broker.broker.get(WDS.conId, 0.0) == 0.0 and restored.sent == [], 'and no stop is placed over it'
 
-    adopted = executor._adopt_legacy_holding_on_worker(*ALPHA, None)
+    adopted = executor.adopt_legacy_holding(*ALPHA, None)
 
     assert adopted['adopted_stop'] == dict(order_id=900, quantity=LOT, filled=LOT, status='Filled', trigger=None)
     assert executor.state.open_position(*ALPHA) is None, "the stop's fill is booked: the holding is closed"
@@ -279,7 +286,7 @@ def _refused(restored, match, avg_cost=None):
 
     before = written()
     with pytest.raises(AutoExecutionError, match=match):
-        executor._adopt_legacy_holding_on_worker(*ALPHA, avg_cost)
+        executor.adopt_legacy_holding(*ALPHA, avg_cost)
     assert written() == before, 'a refused adoption wrote or sent something'
     assert restored.protective()['payload']['attribution_unresolved'] is True
 
@@ -327,7 +334,7 @@ def test_the_adopt_is_refused_for_a_stop_the_holdings_row_does_not_record(restor
     executor.state.set_protective(*ALPHA, 777)
     before = restored.protective()['payload']
     with pytest.raises(AutoExecutionError, match='already has ownership epoch'):
-        executor._adopt_legacy_holding_on_worker(*ALPHA, None)
+        executor.adopt_legacy_holding(*ALPHA, None)
     assert restored.protective()['payload'] == before and before['attribution_unresolved'] is True
 
 
@@ -340,7 +347,7 @@ def test_with_no_restore_record_beside_the_database_every_refusal_of_today_stand
     assert 'attribution unresolved' in restored.blocks()['PROTECTIVE'][1]
 
     with pytest.raises(AutoExecutionError) as refusal:
-        executor._adopt_legacy_holding_on_worker(*ALPHA, None)
+        executor.adopt_legacy_holding(*ALPHA, None)
     assert str(refusal.value) == f'alpha/{WDS.conId} already has ownership epoch {holding["ownership_epoch"]}'
 
     report = executor._operator_close_on_worker(*ALPHA, 'mmr close')
@@ -359,7 +366,7 @@ def test_an_acknowledged_restore_is_still_a_restore_record(restored):
     assert [path.name for path in restored.data.iterdir() if path.name.startswith(ACKNOWLEDGED_MARKER_PREFIX)]
     executor = restored.start()
 
-    adopted = executor._adopt_legacy_holding_on_worker(*ALPHA, None)
+    adopted = executor.adopt_legacy_holding(*ALPHA, None)
 
     assert adopted['adopted_stop']['order_id'] == 900 and restored.blocks() == {'PROTECTIVE': ('WORKING', 'none')}
 
