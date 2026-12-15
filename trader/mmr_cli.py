@@ -5111,6 +5111,122 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
                    f'cancelled the working orders is unknown; {how_many}.', success=False)
 
 
+def _whole_con_ids(values) -> set:
+    """The conIds among ``values``: positive whole numbers; whatever is not one
+    (None, '', 0, nan) names no instrument and is left out. Never raises."""
+    found = set()
+    for value in values:
+        try:
+            number = int(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if number > 0:
+            found.add(number)
+    return found
+
+
+def _protect_placed_nothing(mmr: MMR, args: argparse.Namespace, order_type: str, value: float,
+                            pos_size: Optional[float], row_con_id: Optional[int], mark: Optional[float],
+                            portfolio) -> str:
+    """What `protect` says when the portfolio summary gave it no size to place
+    (no row for the symbol, or a row of size zero) and no --quantity was typed.
+
+    It used to say "no open position found" whatever was held (BUG-288): a
+    position IB has reported and not yet valued is in the positions read and
+    not in the summary, and the operator was told there was none - while
+    `protect X --stop P --quantity N --force` would have placed the stop.
+
+    So, on this path only, the positions are asked ONCE - the raw read:
+    ``MMR.positions()`` rewrites the row numbers `close N` uses - and the
+    reply says what that read LISTS. Not "what the broker holds": before a
+    connection's first positions read the list is MMR's memory. Nothing is
+    sized from it and nothing is placed; the reply names the command that
+    places the stop - when the two reads show ONE listing under the ticker,
+    because `protect` finds a position by its ticker and beside a second
+    listing the command could act on the other one. A read that lists
+    nothing leaves the old sentence; one that cannot be made is said to be
+    that. ``pos_size`` / ``row_con_id`` / ``mark`` are what the handler took
+    from the summary's row (None: no row, or the row did not say).
+    """
+    import math
+    symbol = str(args.symbol)
+    row = (f'the portfolio has no row for {symbol} yet' if pos_size is None
+           else f"the portfolio's row for {symbol}{f' (conId {row_con_id})' if row_con_id else ''} "
+                f'shows a size of {figure_in_full(pos_size)}')
+
+    def is_held(size) -> bool:
+        return isinstance(size, float) and math.isfinite(size) and size != 0
+
+    listed: Dict[Any, list] = {}        # the positions read, under the ticker as typed: conId -> [currency, size]
+    in_summary = set()                  # the conIds of the summary's rows under the ticker as typed
+    unread = ''                         # why the positions read gave no answer
+    try:
+        if not portfolio.empty and {'symbol', 'conId'} <= set(portfolio.columns):
+            for name, con_id in zip(portfolio['symbol'], portfolio['conId']):
+                if str(name) == symbol:
+                    in_summary.add(con_id)
+    except Exception:
+        pass                            # the handler has read the summary; this is for the words only
+    try:
+        from ib_async import Position
+        from trader.common.ib_compat import num
+        for position in mmr._rpc.rpc(return_type=list[Position]).get_positions():
+            if isinstance(position, (list, tuple)) and not hasattr(position, 'account'):
+                contract, size = position[1], position[2]
+            else:
+                contract, size = position.contract, position.position
+            con, size = mmr._extract_contract(contract), num(size)
+            if str(con['symbol']) == symbol:
+                entry = listed.setdefault(con['conId'], [str(con.get('currency') or ''), 0.0])
+                entry[1] += size
+    except Exception as ex:
+        listed = {}
+        unread = f'the positions read could not be made ({type(ex).__name__}: {ex})'
+    not_a_size = [(con_id, size) for con_id, (_currency, size) in listed.items() if not math.isfinite(size)]
+    if not unread and not_a_size:
+        unread = (f'the positions read lists conId {not_a_size[0][0]} with a size that is not a number '
+                  f'({figure_in_full(not_a_size[0][1])})')
+    held = {} if unread else {con_id: entry for con_id, entry in listed.items() if is_held(entry[1])}
+
+    if len(held) > 1:
+        listings = ', '.join(f'conId {con_id} ({currency or "?"}, {figure_in_full(size)})'
+                             for con_id, (currency, size) in held.items())
+        return (f'{symbol}: the positions read lists more than one position under {symbol}: {listings}; '
+                f'{row}. Nothing was placed.')
+    if held:
+        (con_id, (_currency, size)), = held.items()
+        found = (f'{symbol}: the positions read lists {figure_in_full(abs(size))} {symbol} '
+                 f'{"long" if size > 0 else "short"} (conId {con_id}), and {row}. Nothing was placed')
+        others = sorted(_whole_con_ids(list(listed) + list(in_summary)) - _whole_con_ids([con_id]))
+        if others:
+            return (f'{found}: {symbol} is also the ticker of {", ".join(f"conId {other}" for other in others)}, '
+                    f'and protect finds a position by its ticker.')
+        words = [symbol, {'STP': '--stop', 'TRAIL': '--trail', 'LMT': '--take-profit'}[order_type],
+                 figure_in_full(value)]
+        if size < 0:
+            words += ['--action', 'BUY']            # a short is protected by a BUY
+        words += ['--quantity', figure_in_full(abs(size))]
+        if str(args.tif) != 'GTC':
+            words += ['--tif', str(args.tif)]
+        for flag, typed in (('--exchange', args.exchange), ('--currency', args.currency)):
+            if typed:
+                words += [flag, str(typed)]
+        # A stop or a take-profit is judged against the portfolio row's price,
+        # and without one it is not placed unless --force says so.
+        no_price = order_type != 'TRAIL' and not (isinstance(mark, float) and math.isfinite(mark) and mark > 0)
+        forced = bool(getattr(args, 'force', False)) or no_price
+        tail = ' '.join(shlex.quote(word) for word in words + (['--force'] if forced else []))
+        why = (f' (--force: there is no portfolio price to judge the trigger against, so which side of '
+               f'the market {figure_in_full(value)} is on is not checked - on the wrong side it executes '
+               f'at once)' if no_price else '')
+        return f'{found}: protect takes its size from the portfolio row. To place it: `mmr protect {tail}`{why}'
+
+    if unread:
+        return (f'{symbol}: no open position found in the portfolio summary, and whether the positions read '
+                f'lists one could not be checked - {unread}. Nothing was placed.')
+    return f'{symbol}: no open position found — protect only applies to existing positions'
+
+
 def _handle_protect(mmr: MMR, args: argparse.Namespace):
     symbol = args.symbol
     # Exactly one protection type.
@@ -5147,11 +5263,15 @@ def _handle_protect(mmr: MMR, args: argparse.Namespace):
 
     qty = abs(args.quantity) if args.quantity else (abs(pos_size) if pos_size else None)
     if not qty:
-        msg = f'{symbol}: no open position found — protect only applies to existing positions'
+        # Nothing is placed from here on. What is SAID is what the positions
+        # read lists (BUG-288), and the command did not succeed: status 1 in
+        # both output modes, as for `close`.
+        msg = _protect_placed_nothing(mmr, args, order_type, value, pos_size, con_id, mark, df)
         if _json_mode:
             print(_json_dumps({'success': False, 'message': msg}))
         else:
             console.print(f'[yellow]{escape(str(msg))}[/yellow]')
+        _set_exit_code(1)
         return
     if pos_size and args.quantity and abs(args.quantity) > abs(pos_size):
         msg = f'{symbol}: requested {_size_in_full(args.quantity)} exceeds position size {_size_in_full(pos_size)}'

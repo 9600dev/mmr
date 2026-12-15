@@ -1853,7 +1853,9 @@ class TestWhatElseHappensTodayToAPositionOnlyThePositionsReadLists:
                                and nothing is said of the other
         close-all-positions    closes what the summary lists; of the rest it
                                says nothing, or "No positions to close"
-        protect                "no open position found"
+        protect                places nothing; says what the positions read
+                               lists (it said "no open position found"
+                               until fix unit C72, BUG-288)
         MMR.close_position     "No position for ...": the second read is the
                                command line's, not the SDK's
     """
@@ -1933,13 +1935,23 @@ class TestWhatElseHappensTodayToAPositionOnlyThePositionsReadLists:
         assert 'No positions to close' in capsys.readouterr().out
 
     def test_protect_does_not_find_it(self, capsys):
+        """`protect` still places nothing for it: whether it should take its
+        size from the positions read is the owner's (decision 178). What it
+        SAYS changed with fix unit C72 (BUG-288): it asks the positions once
+        and names what they list and the command that places the stop,
+        where it said "no open position found"
+        (tests/test_protect_says_what_the_positions_read_lists.py)."""
         mmr, rpc = sdk_over(_half_reported_book())
 
         run_cli(mmr, 'protect SHOP --stop 99 --action BUY'.split())
 
         assert rpc.changes() == []
+        assert [call.method for call in rpc.sent('get_portfolio_summary', 'get_positions')] == [
+            'get_portfolio_summary', 'get_positions']
         reply = json.loads(capsys.readouterr().out)
-        assert reply['success'] is False and 'no open position found' in reply['message']
+        assert reply['success'] is False and 'no open position found' not in reply['message']
+        assert 'the positions read lists 40 SHOP short (conId 100003)' in reply['message']
+        assert 'Nothing was placed' in reply['message']
 
     @pytest.mark.parametrize('how', ['by ticker', 'by conId'])
     def test_the_sdk_by_itself_does_not_find_it(self, how):

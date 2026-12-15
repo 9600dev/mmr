@@ -508,9 +508,12 @@ class TestAPositionReportedBetweenTheClientsReadAndTheServers:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('remembered', [[], [ZERO_AIG]], ids=['nothing remembered', 'its last zero mark'])
     async def test_the_same_moment_without_a_remembered_size_protect_places_nothing(self, tmp_path, remembered):
+        """Since fix unit C72 (BUG-288) a `protect` that found no size in the summary asks the
+        positions once, to say what they list. The position is reported AFTER that read (the
+        moment of ``_LoopRpc``), so the read lists nothing and the sentence is the old one."""
         seen = await _observe(tmp_path, dict(held=0, cache=remembered), ['protect AIG --stop 70'],
                               moment=reported(AIG, '11'))
-        assert seen.read == ['get_portfolio_summary'] and seen.held == [('AIG', 11.0)]
+        assert seen.read == ['get_portfolio_summary', 'get_positions'] and seen.held == [('AIG', 11.0)]
         assert seen.calls == [] and seen.sent == [] and seen.working == []
         assert seen.replies[-1]['success'] is False and 'no open position' in seen.replies[-1]['message']
 

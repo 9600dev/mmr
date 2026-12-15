@@ -43,8 +43,9 @@ NEW_WP_10_4_SDK = ('NEW-WP-10-4: (the same defect in the SDK) ``MMR.close_positi
                    'open: the refusal names the ticker passed beside the conId, not the conId')
 NEW_WP_10_5 = ('NEW-WP-10-5: `mmr protect BHP` takes the FIRST row of the portfolio table that carries the ticker '
                '(the root of BUG-33) also when that row is FLAT - the other listing, closed earlier and still '
-               'reported: with --quantity the stop is sent for the flat listing, without it the answer is "no '
-               'open position found", and the listing that is open gets no stop')
+               'reported: with --quantity the stop is sent for the flat listing, and the listing that is open '
+               'gets no stop (without --quantity nothing is placed either; the answer was "no open position '
+               'found" until fix unit C72 made it say what the positions read lists, BUG-288)')
 
 ASX, ADR = BHP_ASX.con_id, BHP_ADR.con_id
 
@@ -637,22 +638,27 @@ class TestProtect:
         sent = [(call.method, call.con_id, call.arguments.get('quantity')) for call in rpc.changes()]
         assert ASX not in [con_id for _, con_id, _ in sent], f'a stop for the flat listing: {sent}'
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NEW_WP_10_5)
     @pytest.mark.parametrize('argv', ['protect BHP --stop 70 --action BUY',
                                       'protect BHP --stop 70 --action BUY --force',
                                       'protect BHP --stop 70 --action BUY --currency USD'])
     def test_a_flat_row_does_not_make_protect_say_that_there_is_no_position(self, argv, capsys):
-        """Without a size the same row answers for the ticker: "BHP: no open
-        position found — protect only applies to existing positions". The
-        position is there - short 20 of the ADR - and gets no stop. Whether
-        the answer should be that stop (BHP names one open position) or a
-        refusal that names both listings, as `close` gives, is the owner's;
-        that BHP has no open position is neither."""
-        mmr, _ = sdk_over(self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day=10.0))
+        """Without a size the same row answers for the ticker, and the answer
+        was "BHP: no open position found — protect only applies to existing
+        positions". The position is there - short 20 of the ADR - and gets no
+        stop. Whether the answer should be that stop (BHP names one open
+        position) or a refusal that names both listings, as `close` gives, is
+        the owner's; that BHP has no open position is neither.
+
+        (A strict xfail of NEW-WP-10-5 until fix unit C72, BUG-288: with no
+        size from the summary `protect` now asks the positions once and says
+        what they list - here the short of 20 and the conId of the flat
+        listing. It still places nothing, and the owner's question stands.)"""
+        mmr, rpc = sdk_over(self._the_adr_is_short_and_the_asx_listing_was_closed_earlier(its_day=10.0))
 
         run_cli(mmr, argv.split())
 
         assert 'no open position' not in json.loads(capsys.readouterr().out)['message']
+        assert rpc.changes() == []
 
     PROTECT_THE_SHORT = [('protect BHP --stop 70 --action BUY', 20.0),
                          ('protect BHP --stop 70 --action BUY --quantity 5', 5.0),
