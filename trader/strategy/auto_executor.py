@@ -1849,9 +1849,11 @@ class AutoExecutor:
         pass (the service submits one every second) - on the worker, past the
         account gate - writes them into the holding's row, once
         (``_record_exit_policies``). From the next start of the service the
-        holding is one WITH a recorded policy, whether or not its strategy
-        loads then; this process goes on reading it as it found it
-        (``_load_open_view``).
+        record is what the holding's time exits are evaluated on when NO
+        strategy is loaded under its name - where they were deferred; a
+        strategy that is loaded is what they are evaluated on, as before,
+        whatever was recorded. This process goes on reading the holding as it
+        found it (``_load_open_view``).
         """
         if self._account_frozen() is not None:
             return          # another account's holdings: nothing of them is written
@@ -2940,10 +2942,14 @@ class AutoExecutor:
             payload = history[-1]['payload'] if history else {}
             # The interval and session recorded with the holding itself
             # (record_exit_policy), for a holding whose OPEN intent states
-            # none. Those this process wrote are read from its next start on:
-            # while it runs the holding stays what it was found as - its
-            # policy the loaded strategy's, its time exits deferred (and said
-            # so) when none is loaded, carried by the retired deployment.
+            # none. Published under keys of their OWN: the runtime reads them
+            # only where it would otherwise defer the holding's time exits -
+            # with no strategy loaded under its name - and never in place of
+            # what a loaded strategy declares. Those this process wrote are
+            # read from its next start on: while it runs the holding stays
+            # what it was found as - its policy the loaded strategy's, its
+            # time exits deferred (and said so) when none is loaded, carried
+            # by the retired deployment.
             written = {} if (strategy, conid, position.get('ownership_epoch')) in recorded_here else position
             managed.append(dict(strategy_name=strategy, conid=conid,
                                 quantity=position['quantity'],
@@ -2957,11 +2963,10 @@ class AutoExecutor:
                                 # here ran a daily strategy's max_hold_bars as
                                 # minutes and close_by_time in UTC; the runtime
                                 # now falls back to the loaded strategy or defers.
-                                bar_size_seconds=(payload.get('bar_size_seconds')
-                                                  if payload.get('bar_size_seconds') is not None
-                                                  else written.get('bar_size_seconds')),
-                                session_tz=(payload.get('session_tz') if payload.get('session_tz') is not None
-                                            else written.get('session_tz')),
+                                bar_size_seconds=payload.get('bar_size_seconds'),
+                                session_tz=payload.get('session_tz'),
+                                recorded_bar_size_seconds=written.get('bar_size_seconds'),
+                                recorded_session_tz=written.get('session_tz'),
                                 close_by_time=position['close_by_time'],
                                 max_hold_bars=position['max_hold_bars'],
                                 fill_checkpoints={row['intent_id']: checkpoints.get(row['intent_id'], 0.0)
@@ -3050,8 +3055,8 @@ class AutoExecutor:
                     logging.info(
                         'auto-executor: the exit policy of %s conId %s is recorded with the holding: %gs bars, '
                         'session %s (the interval and session of the strategy loaded under its name). From the '
-                        'next start of the strategy service its time exits are evaluated on them, whether or '
-                        'not that strategy loads then', strategy, conid, seconds, session_tz)
+                        'next start of the strategy service its time exits are evaluated on them when no '
+                        'strategy is loaded under its name', strategy, conid, seconds, session_tz)
                 failed.discard((strategy, conid))
             except Exception:
                 if (strategy, conid) not in failed:     # the runtime hands it over again every second

@@ -15,9 +15,12 @@ The rules, one test (or more) each:
    session the management pass USED for it are written into the holding's
    record, once - by the executor's worker, never by the runtime's pass.
    Nothing is evaluated differently in that pass.
-2. A later start of the service reads them: the holding is one WITH a recorded
-   policy, whether or not its strategy loads then, and whatever a strategy
-   loaded under its name then declares.
+2. A later start of the service reads them where the holding's time exits were
+   deferred: with NO strategy loaded under its name. A strategy that does load
+   is what they are evaluated on, exactly as before the unit - the record is
+   never read in place of what a loaded strategy declares, nor in a process
+   that had one loaded (the deployment it retired carries the rule), nor
+   before the start-up load of strategy_runtime.yaml has returned.
 3. Nothing is ever recorded from an entry that did not load, from a default,
    or without a strategy: such a holding stays deferred, with the ERROR.
 4. The record is written under the executor's account gate: a holding of
@@ -150,31 +153,169 @@ def test_after_a_restart_in_which_its_strategy_does_not_load_the_record_is_what_
     stack.write()
     with caplog.at_level(logging.ERROR):
         _the_service_restarts(stack)
-        _tick_of_the_service(stack)
+        for _ in range(3):                       # a load that fails inside the loader is tried three times
+            _tick_of_the_service(stack)
 
     assert stack.runtime.get_strategy('beta') is None, 'nothing is loaded under its name'
+    assert stack.runtime._load_retry_pending() == [], 'and no load is still to be tried'
     assert _context(stack) == (BarSize.Mins5, SYDNEY)
     assert _said(caplog, DEFERRED) == [], caplog.text
     record, = [row for row in stack.executor.managed_positions() if row['strategy_name'] == 'beta']
-    assert (record['bar_size_seconds'], record['session_tz']) == (FIVE_MINUTES, SYDNEY)
+    # Under keys of its own: the holding's OPEN intent still states none.
+    assert (record['bar_size_seconds'], record['session_tz']) == (None, None)
+    assert (record['recorded_bar_size_seconds'], record['recorded_session_tz']) == (FIVE_MINUTES, SYDNEY)
 
 
-def test_after_a_restart_the_record_is_used_whatever_the_strategy_loaded_then_declares(running):
-    """Exactly as for a holding the executor opened: what was recorded with
-    the holding, not what is deployed under its name today."""
-    stack, trader = running(numeric_ticker=True)
+def _restarted_on_fifteen_minute_bars_and_the_london_session(stack):
     _adopted_beside_its_strategy(stack)
     _manage(stack)
     _manage(stack)
-
+    assert _on_record(stack.executor.state) == (FIVE_MINUTES, SYDNEY)
     stack.entries['beta'] = _beta(stack, bar_size='15 mins', session='Europe/London')
     stack.write()
     _the_service_restarts(stack)
     for _ in range(3):
         _tick_of_the_service(stack)
+    assert stack.runtime.get_strategy('beta').bar_size == BarSize.Mins15
+
+
+def test_after_a_restart_in_which_its_strategy_loads_the_loaded_strategy_is_used_and_not_the_record(running):
+    """As before the unit: a holding whose OPEN intent states no policy is
+    evaluated on what the strategy loaded under its name declares. Reading the
+    record here sent a time exit at another minute than the base tree
+    (tests/test_exit_policy_recorded_once_exits.py). The record stays what was
+    written first, and is not asked for again."""
+    stack, trader = running(numeric_ticker=True)
+    _restarted_on_fifteen_minute_bars_and_the_london_session(stack)
+
+    assert _context(stack) == (BarSize.Mins15, 'Europe/London')
+    assert _on_record(stack.executor.state) == (FIVE_MINUTES, SYDNEY)
+    assert not stack.executor._exit_policies_handed, 'a holding with a record is not handed over again'
+
+
+def test_a_process_that_had_its_strategy_loaded_does_not_read_the_record_once_the_entry_is_removed(
+        running, caplog):
+    """As before the unit: the deployment that process retired carries the
+    holding's rule, on what IT declared, and the deferral is said. The record
+    (five minutes, Sydney) would replace it."""
+    stack, trader = running(numeric_ticker=True)
+    _restarted_on_fifteen_minute_bars_and_the_london_session(stack)
+
+    stack.entries.pop('beta')
+    with caplog.at_level(logging.ERROR):
+        stack.apply()
+        for _ in range(3):
+            _tick_of_the_service(stack)
+
+    assert stack.runtime.get_strategy('beta') is None
+    assert ('beta', NUMERIC) not in stack.runtime._managed_contexts
+    assert len(_said(caplog, DEFERRED)) == 1, caplog.text
+    assert [retired.bar_size for retired in stack.runtime._retired_strategies
+            if retired.name == 'beta'] == [BarSize.Mins15]
+
+
+def test_the_record_made_first_is_what_a_later_start_without_the_strategy_runs_on(running, caplog):
+    """Recorded on five-minute bars; restarted with the strategy on fifteen;
+    restarted again with its entry removed. The record was written once - by
+    the first process - and is what the third evaluates on."""
+    stack, trader = running(numeric_ticker=True)
+    _restarted_on_fifteen_minute_bars_and_the_london_session(stack)
+
+    stack.entries.pop('beta')
+    stack.write()
+    with caplog.at_level(logging.ERROR):
+        _the_service_restarts(stack)
+        _tick_of_the_service(stack)
+
+    assert stack.runtime.get_strategy('beta') is None
+    assert _context(stack) == (BarSize.Mins5, SYDNEY)
+    assert _said(caplog, DEFERRED) == [], caplog.text
+
+
+def test_the_record_is_not_read_before_the_start_up_load_has_returned(running, caplog):
+    """A service start runs its management passes before strategy_runtime.yaml
+    is loaded: no strategy is loaded for any holding yet, and the one of this
+    holding may be about to load on other bars. The holding waits, silently,
+    as before; once the load has returned with nothing under its name the
+    record is what its exits run on."""
+    stack, trader = running(numeric_ticker=True)
+    _adopted_beside_its_strategy(stack)
+    _manage(stack)
+    _manage(stack)
+    stack.entries.pop('beta')
+    stack.write()
+    _the_service_restarts(stack)
+    assert _context(stack) == (BarSize.Mins5, SYDNEY), 'the control: this harness has no start-up window'
+
+    with caplog.at_level(logging.ERROR):
+        stack.runtime._configuration_loaded_once = False      # _run_services, before its start-up load
+        _manage(stack)
+        assert ('beta', NUMERIC) not in stack.runtime._managed_contexts
+        stack.runtime._configuration_loaded_once = True       # the load has returned: nothing under its name
+        _manage(stack)
+    assert _context(stack) == (BarSize.Mins5, SYDNEY)
+    assert _said(caplog, DEFERRED) == [], caplog.text
+
+
+def test_the_record_is_not_read_while_a_load_under_its_name_is_still_to_be_tried_again(running, caplog):
+    """A load that fails is tried again by the next reconcile passes, three
+    attempts in all. Until they are spent the strategy may still load - on
+    other bars than the record's - so the holding waits, without a word; then
+    the record is what its exits run on."""
+    stack, trader = running(numeric_ticker=True)
+    _adopted_beside_its_strategy(stack)
+    _manage(stack)
+    _manage(stack)
+    stack.entries['beta'] = _beta(stack, bar_size='1 week')      # fails inside the loader
+    stack.write()
+
+    with caplog.at_level(logging.ERROR):
+        stack.start()                                            # the first attempt
+        assert stack.runtime._load_retry_pending() == ['beta']
+        _manage(stack)
+        assert ('beta', NUMERIC) not in stack.runtime._managed_contexts, 'read while a load is still to be tried'
+        for _ in range(4):
+            _tick_of_the_service(stack)
+        assert stack.runtime._load_retry_pending() == []
+
+    assert stack.runtime.get_strategy('beta') is None
+    assert _context(stack) == (BarSize.Mins5, SYDNEY)
+    assert _said(caplog, DEFERRED) == [], caplog.text
+
+
+def test_a_load_that_fails_once_and_succeeds_when_tried_again_is_what_the_holding_runs_on(
+        running, caplog, monkeypatch):
+    """The restart finds the entry sound, on fifteen-minute bars; its first
+    load fails for a passing reason (a busy host) and the next reconcile pass
+    loads it. The record (five minutes, Sydney) is never what a context is
+    built on meanwhile."""
+    stack, trader = running(numeric_ticker=True)
+    _adopted_beside_its_strategy(stack)
+    _manage(stack)
+    _manage(stack)
+    stack.entries['beta'] = _beta(stack, bar_size='15 mins', session='Europe/London')
+    stack.write()
+    load, failed = type(stack.runtime).load_strategy, []
+
+    def fails_once(runtime, **entry):
+        if entry['name'] == 'beta' and not failed:
+            failed.append('beta')
+            runtime._note_load_failure('beta', 'V1', None, TimeoutError('the child missed its start deadline'))
+            return None
+        return load(runtime, **entry)
+    monkeypatch.setattr(type(stack.runtime), 'load_strategy', fails_once)
+
+    with caplog.at_level(logging.ERROR):
+        stack.start()
+        assert failed == ['beta'] and stack.runtime.get_strategy('beta') is None
+        _manage(stack)
+        assert ('beta', NUMERIC) not in stack.runtime._managed_contexts, 'read while a load is still to be tried'
+        _tick_of_the_service(stack)                              # the reconcile pass tries again: it loads
+        _manage(stack)
 
     assert stack.runtime.get_strategy('beta').bar_size == BarSize.Mins15
-    assert _context(stack) == (BarSize.Mins5, SYDNEY)
+    assert _context(stack) == (BarSize.Mins15, 'Europe/London')
+    assert _said(caplog, DEFERRED) == [], caplog.text
     assert _on_record(stack.executor.state) == (FIVE_MINUTES, SYDNEY)
 
 

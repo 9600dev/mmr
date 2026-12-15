@@ -1995,8 +1995,19 @@ class StrategyRuntime():
                 # wrong time. Use the loaded strategy's context, else defer.
                 loaded = self.get_strategy(name)
                 if loaded is None:
-                    self._note_policy_unknown(name, conid)
-                    continue
+                    # Nothing is loaded under its name: its time exits are
+                    # deferred - unless an EARLIER process wrote the interval
+                    # and session it used into the holding's own record while
+                    # its strategy was loaded (owner decision 58). A strategy
+                    # that IS loaded is never overridden by that record.
+                    recorded = self._policy_recorded_with(record, name)
+                    if not recorded:
+                        if recorded is None:    # () = on record, and a load under its name is still being tried
+                            self._note_policy_unknown(name, conid)
+                        continue
+                    unrecorded = False
+                    seconds = recorded[0] if seconds is None else seconds
+                    session_tz = recorded[1] if session_tz is None else session_tz
                 if seconds is None:
                     seconds = pd.Timedelta(BarSize.to_pandas_freq(loaded.bar_size)).total_seconds()
                 if session_tz is None:
@@ -2018,7 +2029,8 @@ class StrategyRuntime():
             ))
             context.disable()
             contexts[(name, conid)] = context
-            if unrecorded:
+            if (unrecorded and record.get('recorded_bar_size_seconds') is None
+                    and record.get('recorded_session_tz') is None):     # one on record is never written again
                 taken_from_loaded.append((name, conid, record.get('ownership_epoch'), seconds, session_tz))
             if (name, conid) not in getattr(self, '_managed_contexts', {}):
                 self._invalidate_history(conid, bar_size)
@@ -2035,6 +2047,46 @@ class StrategyRuntime():
         if callable(record_exit_policy):        # an executor double that records nothing has none
             for handed in taken_from_loaded:
                 record_exit_policy(*handed)
+
+    def _policy_recorded_with(self, record, name: str):
+        """(interval in seconds, session zone) written into the holding's own
+        record by an EARLIER process while its strategy was loaded (owner
+        decision 58) - or None, and the caller defers as it always did - or
+        (), and the caller waits without a word for a load that is still being
+        tried.
+
+        Read ONLY where a pass would otherwise leave the holding with no time
+        exit at all: the caller has found no strategy loaded under its name,
+        and
+        * the start-up load of strategy_runtime.yaml has returned (until then
+          no strategy is loaded for ANY holding and nobody knows which will
+          be: the holding waits, as before, for what loads);
+        * this process has retired no deployment of that name (one it retired
+          carries the rule of a holding on an instrument it declared itself,
+          on ITS interval and session, and the deferral is said - as before);
+        * no load under that name is in progress or still to be retried (a
+          load that failed is tried again by the next reconcile passes, three
+          attempts in all: the holding waits for the strategy that may load
+          on them, as before, and the record is read once they are spent).
+        So what a strategy loaded in this process declares, or declared, is
+        never replaced by the record: used beside a loaded strategy, a record
+        made on five-minute bars sent a time exit twelve minutes later than a
+        strategy since redeployed on one-minute bars does.
+        """
+        seconds, session_tz = record.get('recorded_bar_size_seconds'), record.get('recorded_session_tz')
+        if seconds is None or session_tz is None:
+            return None
+        if self.__dict__.get('_configuration_loaded_once') is False:
+            return None
+        for retired in list(getattr(self, '_retired_strategies', [])):
+            try:
+                if retired.name == name:
+                    return None
+            except Exception:
+                return None     # a retired deployment that cannot be asked its name: defer, as before
+        if name in getattr(self, '_loading_strategies', {}) or name in self._load_retry_pending():
+            return ()
+        return seconds, session_tz
 
     def _note_policy_unknown(self, name: str, conid: int) -> None:
         """Say, once per deferral, that a holding's time exits are deferred.

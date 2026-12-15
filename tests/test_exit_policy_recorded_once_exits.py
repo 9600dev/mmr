@@ -9,7 +9,11 @@ the loader - the holding therefore had no time exit at all.
 
 The unit writes the interval and session the runtime used into the holding's
 own record, once, while its strategy is loaded, and a later START of the
-service reads them. This file is the differential of exits for it. It RUNS ON
+service reads them where it would otherwise defer: with no strategy loaded
+under the holding's name. (A strategy that does load again is what the time
+exits are evaluated on, as before, whatever was recorded: the last section of
+this file, compared by WHEN the SELL goes out.)
+This file is the differential of exits for it. It RUNS ON
 BOTH TREES: ``WITH_THE_UNIT`` says which one it is running on, and what
 reaches the broker - orders, quantities, stops placed and cancelled - is
 compared with a table for each. Six exits:
@@ -47,6 +51,8 @@ The harness is that of tests/test_runtime_conid_exits.py: the real
 ``StrategyRuntime`` and the real ``AutoExecutor`` on one database; a restart
 is a new runtime and a new executor on it.
 """
+import datetime as dt
+
 import pytest
 
 from test_intent_support import inline_worker
@@ -225,3 +231,74 @@ def test_every_accepted_row_is_a_time_exit_that_did_not_go_out_and_now_does():
         assert after['orders'] == [('SELL', 'RIO', 5.0)] and after['held'] == 0.0 and after['flat']
         assert after['stops_placed'] == before['stops_placed'], 'no stop is placed that was not'
         assert after['stops_cancelled'] == len(after['stops_placed']), 'cancelled only by the exit that replaces it'
+
+
+# -- a restart in which its strategy loads AGAIN, on other bars or another session -----------
+#
+# The record is read only where the base tree defers: with NO strategy loaded
+# under the holding's name. A strategy that does load is what the holding's
+# time exits are evaluated on, exactly as before the unit - whatever an earlier
+# process recorded with the holding. These rows are compared by WHEN the SELL
+# goes out (one-minute bars fed until it does), and that is the same on both
+# trees. Reading the record beside a loaded strategy sent the first row's SELL
+# twelve minutes LATER than the base tree and the second's twelve minutes
+# earlier.
+
+SYDNEY = {'THRESHOLD': 5, 'SESSION_TZ': 'Australia/Sydney'}
+#: name -> (the entry beside which the holding is adopted, the entry the service restarts on, the holding's
+#: rule, the one-minute bar at which the SELL goes out - measured on the base tree, and the same on this one)
+LOADED_AGAIN_OTHERWISE = {
+    'recorded on five-minute bars, restarted on one-minute bars':
+        (dict(bar_size='5 mins'), dict(bar_size='1 min'), dict(max_hold_bars=HOLD_BARS), 4),
+    'recorded on one-minute bars, restarted on five-minute bars':
+        (dict(bar_size='1 min'), dict(bar_size='5 mins'), dict(max_hold_bars=HOLD_BARS), 16),
+    # The harness starts at 00:39 UTC: 20:39 on the New York clock (the session
+    # of an entry that states none), 10:39 in Sydney.
+    'recorded on the New York clock, restarted on the Sydney clock':
+        (dict(), dict(params=SYDNEY), dict(close_by_time=dt.time(10, 44)), 6),
+    'recorded on the Sydney clock, restarted on the New York clock':
+        (dict(params=SYDNEY), dict(), dict(close_by_time=dt.time(10, 44)), 2),
+}
+STAYS_LOADED = 'and it stays loaded'
+# The deployment that process retired carries the rule, on what IT declared - as
+# before the unit: the record is not read in a process that had a strategy
+# loaded under the holding's name.
+THEN_REMOVED_IN_THAT_PROCESS = 'and its entry is then removed in that process'
+MOST_BARS = 24
+
+
+def _bars_until_sold(stack, trader):
+    for bar in range(1, MOST_BARS + 1):
+        _bars(stack, trader, 1, NUMERIC)
+        if _orders(stack):
+            return bar
+    return None
+
+
+@pytest.mark.parametrize('and_then', [STAYS_LOADED, THEN_REMOVED_IN_THAT_PROCESS])
+@pytest.mark.parametrize('case', sorted(LOADED_AGAIN_OTHERWISE))
+def test_when_the_time_exit_goes_out_after_a_restart_on_other_bars_or_another_session(running, case, and_then):
+    beside, restarted_on, rule, sold_at_bar = LOADED_AGAIN_OTHERWISE[case]
+    stack, trader = running(numeric_ticker=True)
+    _armed_and_running(stack)
+    stack.entries['beta'] = _beta(stack, **beside)
+    stack.apply()
+    assert stack.runtime.enable_strategy('beta') == StrategyState.RUNNING
+    _adopted(stack, name='beta', conid=NUMERIC, quantity=5, **rule)
+    _tick_of_the_service(stack)
+    _tick_of_the_service(stack)
+
+    stack.entries['beta'] = _beta(stack, **restarted_on)
+    stack.write()                                        # the operator's edit while the service is down
+    _the_service_restarts(stack)
+    assert stack.runtime.get_strategy('beta') is not None, 'its entry is sound: it loads'
+    if and_then == THEN_REMOVED_IN_THAT_PROCESS:
+        stack.entries.pop('beta')
+        stack.apply()
+        _tick_of_the_service(stack)
+
+    sold_at = _bars_until_sold(stack, trader)
+
+    assert sold_at == sold_at_bar, 'the SELL went out at bar {}, on the base tree at bar {}'.format(
+        sold_at, sold_at_bar)
+    assert [order[:3] for order in _orders(stack)] == [('SELL', 'RIO', 5.0)]
