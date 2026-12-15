@@ -70,6 +70,24 @@ SELF_CHECKS = {
     'trader/trading/base_amount.py': ('local_amount', 'shares_for_base_amount'),
     'trader/trading/config_findings.py': ('usable_threshold', 'config_findings', 'held_findings', 'refusal_text'),
     'trader/trading/emergency_quantity.py': ('emergency_inventory', 'emergency_reduction_quantity'),
+    # Integration, batch 18 (D24; owner decision 2, BUG-63): whose the executor's holdings are - the
+    # account its two stores were written under against the one the trader states. Pure functions of
+    # markers, flags and sets of account ids (deal.safe; one precondition: the three tuples are one
+    # length, and the executor always hands over two stores). ON THE PATH OF AN EXIT: the executor
+    # asks them inside AutoExecutor._snapshot_read, the one place the trader's execution snapshot is
+    # read - readable_account at every read; account_verdict (which asks journal_record and
+    # store_verdict), journal_record and store_account until a verdict stands for the stated account
+    # and at each re-read while the executor is frozen; names_one_other only in account_verdict's
+    # postconditions. A failure is raised out of that read like a snapshot that could not be read: at
+    # the head of a pass (AutoExecutor._account_refusal) it is caught and reads "the trader cannot be
+    # asked", which refuses nothing; at a later read of the same pass it reaches the reader, and a
+    # close, a stop placement or repair, or the emergency retry that needs the snapshot waits for the
+    # next pass - an exit included (seen by the unit's own engineer with the body made to disagree
+    # with its contract: "protection repair deferred" / "reconciliation pending"). No verdict is kept
+    # from a failed call, so the next read asks again. Held by the unit's table of every cell
+    # (tests/test_executor_account_verdict.py) and six CrossHair targets.
+    'trader/trading/executor_account.py': ('readable_account', 'store_account', 'journal_record',
+                                           'names_one_other', 'store_verdict', 'account_verdict'),
     'trader/trading/exit_class.py': ('reduces_exposure',),
     'trader/trading/gate_decision.py': ('coerce_limit', 'open_orders_check', 'daily_loss_check',
                                         'concentration_check', 'order_rate_check', 'account_order_rate_check',
