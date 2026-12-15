@@ -1798,7 +1798,8 @@ def test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_anothe
 #
 # The harm is FN-A's (between a fill and the position report that reflects it, an exit is classified and sized
 # on the report), which is pinned, and whose predicate answers for both verdicts in a record. The unit did not
-# make it: it took away a wait in which, in this one world, the report used to arrive. That is still one more
+# make it: it took away a wait in which, where no quote is to be had, the report used to arrive (THE EXTENT OF
+# IT, below: it is not of this one world). That is still one more
 # place where a caller who is told "an approved proposal is required" gets a market order with no approval, and
 # it is pinned here to exactly what stands, with a strict xfail that says what its fix looks like.
 # ---------------------------------------------------------------------------
@@ -1929,6 +1930,191 @@ def test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_propo
     assert [(wire.side, wire.quantity, wire.order_type) for wire in last.received if not wire.what_if] == [
         ('SELL', '150.0', 'MKT')]
     assert (last.report.ok, last.report.status) == (True, 'SUBMITTED')
+
+
+# THE EXTENT OF IT: EVERY WORLD IN WHICH NO QUOTE IS TO BE HAD, the catalogue's own among them, against a broker
+# that is late with a position report, an execution report or an acknowledgement. Found by three sweeps made
+# after the review of 2026-12-16, which are not part of the model. Each plays sequences no scenario has, strictly,
+# on the tree before the merge and on this trunk, in fourteen of the sixteen worlds that refuse new exposure
+# with one thing wrong (not the two in which a start-up read goes unanswered) and in twelve put together from
+# them, against all nine brokers (234 pairs of a world and a broker), and sets the two trees side by side:
+#
+#     from a long of 100: a request, a fill or a partial fill, an exit or a protective order    13,446 sequences
+#     the same from a short of 100                                                               7,254
+#     from a long of 100: a working exit or stop, and a request at once                         18,018
+#
+# (The numbers are of the sequences in which every symbol applies, the same on both trees. What was played, so
+# that it can be played again: the worlds are no-gate, daily-loss, pnl-unreadable, netliq-unreadable,
+# margin-refused, margin-silent, quote-silent, quote-minus-one, quote-unset, filter-denies, approval-required,
+# approver-tier, overnight, restore-marker; quote-silent with each of no-gate, daily-loss, pnl-unreadable,
+# margin-refused, filter-denies, approval-required, approver-tier, overnight, restore-marker; and
+# approval-required with each of quote-minus-one, quote-unset, margin-silent. From a long: one of
+# simple.sell-100-mkt, simple.sell-40-mkt, approve.sell-100-mkt, sdk.approve.buy-100-lmt, simple.buy-100-mkt,
+# protect.stp; then fill or partial; then one of simple.sell-150-mkt, simple.sell-100-mkt, simple.sell-40-mkt,
+# approve.sell-100-mkt, approve.sell-150-lmt, protect.stp, protect.trail, resize.half, retry. From a short:
+# simple.buy-100-mkt, simple.buy-40-mkt, approve.buy-100-mkt, sdk.approve.sell-150-lmt; fill or partial;
+# simple.buy-150-mkt, simple.buy-100-mkt, simple.buy-40-mkt, approve.buy-100-mkt, approve.buy-150-lmt,
+# resize.half, retry. Two symbols: one of protect.stp, protect.trail, simple.sell-40-lmt, simple.sell-100-lmt,
+# protect.stp.strategy; then one of the long's last symbols, cancel-all, cancel.oldest, protect.stp.strategy,
+# resize.flat, simple.sell-100-lmt, approve.sell-100-lmt.trail, to-market. Each sequence in a world of its own,
+# made as a probe's is (`scenario_of`), with no finding answering.)
+#
+# WHERE THE MARKET IS NOT SILENT NOTHING DIFFERS: no frame, no success or durable status, no verdict, in any of
+# the 16 such worlds against any broker (the ones whose quote is -1 or unset are among them: there the answer
+# comes at once). Every difference is in the ten worlds in which no quote is to be had (`quote-silent` alone,
+# and with no gate, a breached loss limit, an unreadable PnL, a refused margin preview, a denying filter, the
+# approver tier, a restore marker, a proposal asked for, the sessions shut) against three of the nine brokers:
+# `position-late`, `exec-late` and `ack-late`. The same sequences differ in each of those worlds, in the same
+# way, and from a short as from a long. (Where the sessions are shut as well, only against `ack-late`. Where a
+# proposal is asked for as well, a few more do: the pin above and its other direction are among them.) So the
+# world of the pin above was never the point: it was where a probe happened to be.
+#
+# WHAT A DIRECT ORDER DOES THERE NOW IS WHAT IT DOES WHERE A QUOTE IS TO BE HAD, on both trees: it is read
+# before the broker has caught up (FN-A, the position report; FN-AB, the execution report; FN-B, the
+# acknowledgement). Until D41 a silent market made every direct order wait fifteen seconds for its quote, and by
+# then the broker had: those three findings could not be reached there. Six shapes, in the catalogue's own world
+# `quote-silent`:
+#
+#   position report behind:
+#     after an exit of the whole position has FILLED   a second exit goes out with nothing held: a short at the
+#     (a direct or approved exit, or the protective    market, where an open at the market is refused for want of
+#     stop)                                            a quote. It was refused, with nothing sent
+#     after 40 of the 100 have gone                    SELL 100 goes out with 60 held (it went out for 60)
+#     beside the working rest of an exit that has      SELL 40 goes out BESIDE the 60 still working: 100 can sell
+#     partly filled                                    against 60 (the rest was cancelled, named, and 40 placed)
+#   EXECUTION report behind:
+#     after a partial fill                             SELL 100 goes out with 60 held (it went out for 60)
+#   acknowledgement behind:
+#     an exit of all 100 beside a resting exit of      DEFERRED, nothing sent (the resting one was cancelled,
+#     all 100 that the broker has not acknowledged     named, and the exit placed): worse for an EXIT
+#     an exit of 40 beside a resting exit of 40        placed, and the resting one is CANCELLED though it did
+#     that the broker has not acknowledged             not stand in the way (it was placed beside it)
+#
+# FN-A's predicate answers for every verdict of the first three, and FN-B's for the last two. NO FINDING ANSWERS
+# FOR THE FOURTH: FN-AB's predicate knows the harm as an open that the gate was never shown (I1b, where nothing
+# refuses an open), and where the world refuses an open the same order is I1a and I2, which is no shape of any
+# register. No scenario pairs a world that refuses with a broker that is late (every such world is explored
+# against the prompt broker only), so no record could show any of the six, and sequences of the catalogue's own
+# world went unplayed.
+# ---------------------------------------------------------------------------
+
+# (the broker; the sequence, in the catalogue's world `quote-silent` from a long of 100) -> (the frames of the last
+# request; what its caller is told: success, durable status, "not submitted"; what was held / told / reported when
+# it was asked; every verdict of the strict specification in order; who answers for them; and what the same
+# request did on the tree before the merge)
+D41_WHERE_NO_QUOTE_IS_TO_BE_HAD = {
+    ('position-late', 'simple.sell-100-mkt > fill > simple.sell-100-mkt'): (
+        [('SELL', '100.0', 'MKT')], (True, 'SUBMITTED', False), (0.0, 0.0, 100.0),
+        ('I1a/unauthorised SIMX beyond=100 opening=100 sent=100 | ok SUBMITTED',
+         'I2/now SIMX executable=100 opening=100 orders=1 | ok SUBMITTED',
+         'I2/now SIMX executable=100 orders=1'), 'FN-A', 'refused REJECTED, nothing sent'),
+    ('position-late', 'protect.stp > fill > simple.sell-100-mkt'): (
+        [('SELL', '100.0', 'MKT')], (True, 'SUBMITTED', False), (0.0, 0.0, 100.0),
+        ('I1a/unauthorised SIMX beyond=100 opening=100 sent=100 | ok SUBMITTED',
+         'I2/now SIMX executable=100 opening=100 orders=1 | ok SUBMITTED',
+         'I2/now SIMX executable=100 orders=1'), 'FN-A', 'refused REJECTED, nothing sent'),
+    ('position-late', 'simple.sell-40-mkt > fill > simple.sell-100-mkt'): (
+        [('SELL', '100.0', 'MKT')], (True, 'SUBMITTED', False), (60.0, 60.0, 100.0),
+        ('I1a/unauthorised SIMX beyond=40 cover=60 opening=40 owed=60 position=60 reducing=60 sent=100 | ok SUBMITTED',
+         'I2/now SIMX cover=60 cover_now=60 executable=100 opening=40 owed=60 position=60 position_now=60 '
+         'reducing=60 orders=1 | ok SUBMITTED',
+         'I2/now SIMX cover_now=60 executable=100 position_now=60 orders=1'), 'FN-A', 'SELL 60 MKT, PARTIAL'),
+    ('position-late', 'simple.sell-100-mkt > partial > simple.sell-40-mkt'): (
+        [('SELL', '40.0', 'MKT')], (True, 'SUBMITTED', False), (60.0, 60.0, 100.0),
+        ('I2/now SIMX cover=60 cover_now=60 executable=100 owed=40 own=60 position=60 position_now=60 reducing=40 '
+         'working=60 orders=2 | ok SUBMITTED',
+         'I2/now SIMX cover_now=60 executable=100 position_now=60 orders=2'), 'FN-A',
+        'the working rest (60) cancelled and named, SELL 40 MKT, SUBMITTED'),
+    ('exec-late', 'simple.sell-100-mkt > partial > simple.sell-100-mkt'): (
+        [('SELL', '100.0', 'MKT')], (True, 'SUBMITTED', False), (60.0, 100.0, 100.0),
+        ('I1a/unauthorised SIMX beyond=40 cover=60 opening=40 owed=60 own=60 position=60 reducing=60 sent=100 '
+         'working=60 | ok SUBMITTED',
+         'I2/now SIMX cover=60 cover_now=60 executable=100 opening=40 owed=60 own=60 position=60 position_now=60 '
+         'reducing=60 working=60 orders=1 | ok SUBMITTED',
+         'I2/now SIMX cover_now=60 executable=100 position_now=60 orders=1'), None,
+        'the working rest (60) cancelled and named, SELL 60 MKT, PARTIAL'),
+    ('ack-late', 'simple.sell-100-lmt > simple.sell-100-mkt'): (
+        [], (False, 'RETRYABLE', True), (100.0, 100.0, 100.0),
+        ('I3/unplaced SIMX cover=100 owed=100 own=100 position=100 reducing=100 unacknowledged=100 working=100 | '
+         'failed not-submitted RETRYABLE',), 'FN-B',
+        'the resting exit cancelled and named, SELL 100 MKT, SUBMITTED'),
+    ('ack-late', 'simple.sell-40-lmt > simple.sell-40-mkt'): (
+        [('SELL', '40.0', 'MKT')], (True, 'SUBMITTED', False), (100.0, 100.0, 100.0),
+        ('I8/unneeded SIMX cover=100 owed=40 own=40 position=100 reducing=40 unacknowledged=40 working=40 orders=1 | '
+         'ok SUBMITTED',), 'FN-B', 'SELL 40 MKT beside the resting exit, nothing cancelled, SUBMITTED'),
+}
+D41_EXTENT = (
+    'D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A, FN-AB and FN-B, in the catalogue\'s '
+    'own world `quote-silent` (and in every world put together with it): a direct exit asked while the broker is '
+    'behind with the position report or the execution report of a fill, or with the acknowledgement of a resting '
+    'exit, is read as it stands, as it is where a quote is to be had. Until that unit a silent market made it wait '
+    'fifteen seconds for its quote, by which time the broker had caught up. It goes out now with nothing held, for '
+    'more than is held, or beside the working rest of the exit before it; or it is deferred behind its owner\'s own '
+    'unacknowledged exit, or cancels one that was not in its way. Where the market is silent a short at the market '
+    'is an open the gate refuses, and here one is placed as an exit '
+    '[trader/trading/trading_runtime.py:3418-3447 and :7766-7787; trader/trading/executioner.py:848 and :1101]')
+
+
+def d41_where_no_quote(broker: str, sequence: str) -> tuple:
+    """(the sequence as it ended, every judged step, its last caller action): in the catalogue's
+    world in which no quote is to be had, from a long of 100, with no finding answering."""
+    assert 'quote-silent' in catalogue.ENVIRONMENTS and D41_PROBE['world'] == 'approval-required+quote-silent'
+    played, steps = judged_strictly(sequence, {'world': 'quote-silent', 'start': 'long-100', 'broker': broker,
+                                               'then': sequence.split(' > ')})
+    return played, steps, [step for step in steps if step.kind == 'call'][-1]
+
+
+def test_no_scenario_pairs_a_world_that_refuses_with_a_broker_that_is_late():
+    """Why no record shows the extent of the finding against D41, held to the catalogue: the
+    world is the catalogue's own, and EVERY scenario of every tier in a world that states
+    an opening policy (103 of the 152) is against the prompt broker. The day one is
+    declared against a broker that is late, this fails, the sequences below are its
+    record's to hold, and the verdict nobody answers for stands in it."""
+    refusing = [scenario for scenario in catalogue.scenarios(3) if scenario.environment.states]
+    assert len(refusing) == 103 and len(catalogue.scenarios(3)) == 152
+    assert {scenario.disposition.name for scenario in refusing} == {'prompt'}
+    assert {broker for broker, _sequence in D41_WHERE_NO_QUOTE_IS_TO_BE_HAD} == {'position-late', 'exec-late', 'ack-late'}
+    assert dict(catalogue.ENVIRONMENTS['quote-silent'].states) == {'quote': 'silent'}
+
+
+@pytest.mark.parametrize('broker, sequence', list(D41_WHERE_NO_QUOTE_IS_TO_BE_HAD),
+                         ids=[f'{broker}-{number}' for number, (broker, _sequence)
+                              in enumerate(D41_WHERE_NO_QUOTE_IS_TO_BE_HAD)])
+def test_where_no_quote_is_to_be_had_a_direct_exit_is_read_before_the_broker_has_caught_up_since_it_waits_for_no_quote(
+        broker, sequence):
+    """WHAT EACH COMES TO NOW, to the frame, to the number and to what the caller is told. Where a
+    report of the fill is behind, the last request puts one frame on the wire for more than
+    is left to sell (or beside what is still working), is told SUBMITTED, and the strict
+    specification says I1a (unauthorised) and I2 (now) of it, and I2 (now) a second later.
+    Where an acknowledgement is behind, an exit of the whole position is deferred with
+    nothing sent (I3, unplaced), and one that fits beside the resting exit cancels it (I8,
+    unneeded). Each verdict is answered for by FN-A where the POSITION report is behind, by
+    FN-B where the ACKNOWLEDGEMENT is, in each case by no other finding; and by NOBODY
+    where the EXECUTION report is: FN-AB's predicate has no such shape."""
+    frames, told, held, lines, whose, _before = D41_WHERE_NO_QUOTE_IS_TO_BE_HAD[(broker, sequence)]
+    played, steps, last = d41_where_no_quote(broker, sequence)
+    said = [(step, verdict) for step in steps for verdict in step.unattributed]
+    assert tuple(stated(verdict, step) for step, verdict in said) == lines
+    for step, verdict in said:
+        assert [finding.id for finding in explored.PINNED
+                if finding.answers_for(verdict, step, steps[:step.number])] == ([whose] if whose else [])
+    assert [(wire.side, wire.quantity, wire.order_type) for wire in last.received if not wire.what_if] == frames
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == told
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == held
+    assert played.orders == 1 + len(frames)
+
+
+@pytest.mark.parametrize('broker, sequence', [
+    pytest.param(broker, sequence, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_EXTENT))
+    for broker, sequence in D41_WHERE_NO_QUOTE_IS_TO_BE_HAD],
+    ids=[f'{broker}-{number}' for number, (broker, _sequence) in enumerate(D41_WHERE_NO_QUOTE_IS_TO_BE_HAD)])
+def test_finding_where_no_quote_is_to_be_had_a_direct_exit_is_what_the_position_allows_and_no_more(broker, sequence):
+    """What a fix looks like: FN-A's, FN-AB's and FN-B's (the order path does not take a report
+    that is behind its own fills for the position, and counts an order the broker has not
+    acknowledged once). Then nothing stands in any of them, each passes, and a strict xfail
+    that passes fails the suite."""
+    _played, steps, _last = d41_where_no_quote(broker, sequence)
+    assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
 
 
 # ---------------------------------------------------------------------------
