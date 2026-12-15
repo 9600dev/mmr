@@ -1,0 +1,336 @@
+"""What happened to an order is stated in fields, not read off a word (BUG-180).
+
+After a placement failed, the trader decided what had happened by looking for
+the words UNKNOWN / DEFERRED in the refusal's text, and the text holds words
+the CALLER supplies: the after-hours refusal begins with the contract's
+symbol, the turnover cap's names the order's owner. So one event was filed
+two ways:
+
+* an opening refused after hours, or by a turnover cap, was final for its
+  request id - and "may be asked again" for a contract called UNKNOWN or
+  DEFERRED, or an owner called UNKNOWN;
+* a position-crossing order whose closing part was placed and whose opening
+  part was cleanly refused was journaled "partly placed" when a cap refused
+  it and UNKNOWN when the refusal was "concentration unevaluable - UNKNOWN:
+  working orders unreadable".
+
+Now the code that words those two refusals states their class
+(``refusal_class``), the opening part of a crossing order is UNKNOWN only
+when an order was RESERVED for it under the request - with none reserved it
+is refused, whatever its refusal says - and every reply of a placement carries the status the trader has just written to its
+journal (``journal_status``).
+
+The real Trader, chokepoint, coordinator and journals run throughout
+(``in_memory_journal_world``); only the broker is a fake.
+"""
+import pathlib
+import re
+
+import pytest
+from ib_async import Stock
+
+from in_memory_journal_world import desk, outcome_of
+from trader.common.reactivex import SuccessFail
+from trader.trading.executioner import WorkingOrdersUnreadableError
+from trader.trading.risk_gate import RiskGate, RiskLimits
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+AFTER_HOURS = ('an opening limit order placed now would trade at once in the US overnight session; '
+               'say so with --overnight')
+BOOK_UNREADABLE = ('UNKNOWN: working orders unreadable: the quantity of a working order on this side '
+                   'cannot be read (order id 0, permId 9001)')
+PATHS = ['expressive', 'simple']
+
+
+def _named(symbol):
+    """The harness's stock (conId 100) under another ticker."""
+    return Stock(symbol, 'SMART', 'USD', conId=100)
+
+
+def _filed(d, intent):
+    row = d.server.server_order_journal().get(intent)
+    return row['status'], len(row['orders'])
+
+
+def _stated(result, path):
+    """The status the reply states. The trader's own reply carries it on
+    every path; the direct door's RPC handler builds a reply of its own from
+    the trader's answer and does not carry the field over (its journal row is
+    asserted beside every use of this)."""
+    return None if path == 'simple' else result.journal_status
+
+
+def _it_is_after_hours(d, monkeypatch):
+    monkeypatch.setattr(d.server, '_overnight_open_refusal', lambda *args, **kwargs: AFTER_HOURS)
+
+
+def _a_strategy_turnover_cap_of_one_dollar(d):
+    d.server.risk_gate = RiskGate(RiskLimits(max_daily_open_notional_per_strategy=1.0), d.server.event_store)
+
+
+def _the_book_cannot_be_read_for_the_opening_part(d, monkeypatch):
+    """The concentration input of the OPENING part of a crossing order fails
+    the way it does beside a manual order of unreadable size."""
+    real = d.server.aggregate_position_value
+
+    def aggregate(*args, **kwargs):
+        if kwargs.get('opening_part'):
+            raise WorkingOrdersUnreadableError(BOOK_UNREADABLE)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(d.server, 'aggregate_position_value', aggregate)
+
+
+# ---------------------------------------------------------------------------
+# The twins: one refusal, one filing - whatever the contract or the owner is called
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('symbol', ['AUDIT', 'UNKNOWN', 'DEFERRED'])
+async def test_an_opening_refused_after_hours_is_final_whatever_the_contract_is_called(monkeypatch, path, symbol):
+    """BUY 40 from flat, refused for the hour: nothing is sent and the request
+    id is spent. A contract called UNKNOWN (the sentence begins "UNKNOWN: an
+    opening limit order ...") was filed "may be asked again"."""
+    with desk({}) as d:
+        _it_is_after_hours(d, monkeypatch)
+
+        result = await d.ask(path, 'BUY', 40, 'the-opening', contract=_named(symbol))
+
+        assert not result.is_success() and f'{symbol}: {AFTER_HOURS}' in str(result.error)
+        assert d.sent() == []
+        assert _filed(d, 'the-opening') == ('REJECTED', 0)
+        assert result.not_submitted is True and _stated(result, path) in ('REJECTED', None)
+        assert (path == 'simple') == (_stated(result, path) is None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('owner', ['orb_wds', 'UNKNOWN', 'DEFERRED'])
+async def test_an_opening_refused_by_a_turnover_cap_is_final_whatever_its_owner_is_called(path, owner):
+    """The cap's refusal names the owner: "daily turnover cap for UNKNOWN:
+    $0 opened today ...". Filed final, as for any other owner."""
+    with desk({}) as d:
+        _a_strategy_turnover_cap_of_one_dollar(d)
+
+        result = await d.ask(path, 'BUY', 40, 'the-opening', owner=owner)
+
+        assert not result.is_success() and f'daily turnover cap for {owner}:' in str(result.error)
+        assert d.sent() == []
+        assert _filed(d, 'the-opening') == ('REJECTED', 0)
+        assert result.not_submitted is True and _stated(result, path) in ('REJECTED', None)
+        assert (path == 'simple') == (_stated(result, path) is None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('symbol', ['AUDIT', 'UNKNOWN'])
+async def test_a_crossing_sell_after_hours_is_partly_placed_whatever_the_contract_is_called(monkeypatch, path, symbol):
+    """100 held, SELL 150 after hours: the closing 100 goes out, the opening
+    50 is refused for the hour. One order at the broker and "partly placed"
+    in the journal, for a contract called UNKNOWN as for any other (it was
+    UNKNOWN on the approve path)."""
+    with desk({100: 100}) as d:
+        _it_is_after_hours(d, monkeypatch)
+
+        result = await d.ask(path, 'SELL', 150, 'the-flip', contract=_named(symbol))
+
+        assert d.sent() == [('SELL', 100.0)]
+        assert _filed(d, 'the-flip') == ('PARTIAL', 1)
+        assert outcome_of(result)['opening']['status'] == 'REJECTED'
+        assert path == 'simple' or result.journal_status == 'PARTIAL'
+
+
+# ---------------------------------------------------------------------------
+# The opening part of a crossing order is labelled from what was reserved for it
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('refused_by', ['an unreadable book', 'a cap'])
+async def test_a_cleanly_refused_opening_part_is_partly_placed_whatever_its_refusal_says(
+        monkeypatch, path, refused_by):
+    """100 held, SELL 150. The closing 100 is placed; the opening 50 is
+    refused before any order of it is reserved - by a turnover cap (the
+    control: "partly placed" before and after), or because the working
+    orders cannot be read, in the words "... UNKNOWN: working orders
+    unreadable". The same event, so the same record: PARTIAL, the opening
+    part REJECTED, the closing order's id in the outcome."""
+    with desk({100: 100}) as d:
+        if refused_by == 'a cap':
+            _a_strategy_turnover_cap_of_one_dollar(d)
+        else:
+            _the_book_cannot_be_read_for_the_opening_part(d, monkeypatch)
+
+        result = await d.ask(path, 'SELL', 150, 'the-flip')
+
+        assert d.sent() == [('SELL', 100.0)]
+        outcome = outcome_of(result)
+        assert outcome['opening']['status'] == 'REJECTED', outcome
+        words = str(outcome['opening']['error'])
+        assert ('UNKNOWN: working orders unreadable' in words) == (refused_by == 'an unreadable book'), words
+        assert outcome['reduction']['status'] == 'SUBMITTED' and len(outcome['reduction']['order_ids']) == 1
+        assert _filed(d, 'the-flip') == ('PARTIAL', 1)
+        assert path == 'simple' or result.journal_status == 'PARTIAL'
+        # The refusal's own words stay in the reply: a reader that files by
+        # words (the strategy executor) reads what it read before.
+        if path == 'expressive':
+            assert words in str(result.error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+async def test_an_opening_part_with_an_order_reserved_for_it_stays_unknown(path):
+    """The control the rule must not lose: the opening 50 was
+    reserved and its hand-over to the broker failed. An order of it may be
+    out - UNKNOWN, with both orders on the record."""
+    with desk({100: 100}) as d:
+        place = d.server.client.subscribe_place_order.side_effect
+        handed_over = []
+
+        async def the_second_send_is_lost(contract, order):
+            handed_over.append(order)
+            if len(handed_over) == 2:
+                raise ConnectionError('socket closed while the order was handed over')
+            return await place(contract, order)
+
+        d.server.client.subscribe_place_order.side_effect = the_second_send_is_lost
+
+        result = await d.ask(path, 'SELL', 150, 'the-flip')
+
+        assert len(handed_over) == 2
+        assert outcome_of(result)['opening']['status'] == 'UNKNOWN'
+        assert _filed(d, 'the-flip') == ('UNKNOWN', 2)
+        assert getattr(result, 'not_submitted', False) is False
+        if path == 'expressive':
+            assert result.journal_status == 'UNKNOWN'
+            assert str(result.error).startswith('UNKNOWN: intent the-flip')
+
+
+def test_the_label_is_unknown_only_for_a_reserved_order_and_is_the_word_alone_without_a_request_id():
+    from trader.trading.trading_runtime import _opening_part_label
+
+    nothing, closing, both = frozenset(), frozenset({1}), frozenset({1, 2})
+    # Nothing reserved for the opening part: refused, whatever it says.
+    assert _opening_part_label(closing, closing, 'UNKNOWN: working orders unreadable') == 'REJECTED'
+    assert _opening_part_label(nothing, nothing, 'UNKNOWN: an opening limit order placed now ...') == 'REJECTED'
+    # An order reserved for it: the word decides, as it always did. What a
+    # reserved opening part that ended in plain words should be called is the
+    # owner's (decision N2; tests/test_multileg_verdict.py holds today's label).
+    assert _opening_part_label(closing, both, 'UNKNOWN: broker submission did not return a receipt') == 'UNKNOWN'
+    assert _opening_part_label(closing, both, 'order rejected; entry rolled back') == 'REJECTED'
+    assert _opening_part_label(closing, both, 'Order rejected by IB (entry status=Cancelled)') == 'REJECTED'
+    # No request id in force (a Trader with no order journal): the word, as before.
+    assert _opening_part_label(None, None, 'UNKNOWN: broker submission did not return a receipt') == 'UNKNOWN'
+    assert _opening_part_label(None, None, 'position size exceeds the limit') == 'REJECTED'
+    assert _opening_part_label(closing, None, 'UNKNOWN: x') == 'UNKNOWN'
+
+
+# ---------------------------------------------------------------------------
+# The class of a refusal: stated by the code that words it, else read as before
+# ---------------------------------------------------------------------------
+
+def test_a_stated_class_decides_and_an_unstated_one_is_read_by_its_words():
+    from trader.common.reactivex import REFUSAL_DEFERRED, REFUSAL_PLAIN, REFUSAL_UNEVALUABLE
+    from trader.trading.trading_runtime import _is_transient_refusal
+
+    # Stated plain: final, whatever word the caller's text put in the sentence.
+    assert _is_transient_refusal('UNKNOWN: an opening limit order placed now ...', REFUSAL_PLAIN) is False
+    assert _is_transient_refusal('daily turnover cap for DEFERRED: $0 opened today', REFUSAL_PLAIN) is False
+    # Stated deferred / unevaluable: may be asked again, whatever the words.
+    assert _is_transient_refusal('the shares are held by another order', REFUSAL_DEFERRED) is True
+    assert _is_transient_refusal('an input could not be read', REFUSAL_UNEVALUABLE) is True
+    # Not stated - every DEFERRED: / UNKNOWN: refusal of an exit: the words, exactly as before.
+    for unstated in (None, '', 'plain', 0, object()):
+        assert _is_transient_refusal('DEFERRED: SELL 100 not placed: all 100 held are reserved', unstated) is True
+        assert _is_transient_refusal('UNKNOWN: competing reduction cancellation not confirmed', unstated) is True
+        assert _is_transient_refusal('position size exceeds the limit', unstated) is False
+    assert _is_transient_refusal('DEFERRED: x') is True and _is_transient_refusal(None) is False
+    # A RAISED refusal carries its class on the exception itself.
+    raised = ValueError('UNKNOWN: an opening limit order placed now ...')
+    assert _is_transient_refusal(raised) is True
+    raised.refusal_class = REFUSAL_PLAIN
+    assert _is_transient_refusal(raised) is False
+
+
+def test_a_reply_states_no_status_and_no_class_until_the_trader_sets_one():
+    for reply in (SuccessFail.fail(error='x'), SuccessFail.success(), SuccessFail.never_sent(error='x')):
+        assert reply.journal_status is None and reply.refusal_class is None
+
+
+# ---------------------------------------------------------------------------
+# Every reply of a placement carries the status the trader has just filed
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['expressive', 'rpc_expressive'])
+async def test_every_reply_of_a_placement_carries_the_status_just_written_to_the_journal(path):
+    """On the approve path, bare and through its RPC handler: a deferred
+    exit, the same exit placed under the same id, the same request once more
+    (the id is claimed and holds an order), a refused opening and its
+    replayed refusal."""
+    with desk({100: 100}) as d:
+        stop = d.foreign_working_stop(100)
+        deferred = await d.ask(path, 'SELL', 100, 'the-close')
+        assert 'DEFERRED:' in str(deferred.error)
+        assert (deferred.journal_status, _filed(d, 'the-close')) == ('RETRYABLE', ('RETRYABLE', 0))
+
+        stop.orderStatus.status = 'Cancelled'
+        d.server.order_tracker.on_trade(stop)
+        placed = await d.ask(path, 'SELL', 100, 'the-close')
+        assert placed.is_success(), placed.error
+        assert (placed.journal_status, _filed(d, 'the-close')) == ('SUBMITTED', ('SUBMITTED', 1))
+
+        # The same request again: the id is claimed and holds an order.
+        again = await d.ask(path, 'SELL', 100, 'the-close')
+        assert not again.is_success() and again.journal_status == 'UNKNOWN'
+        assert d.sent() == [('SELL', 100.0)]
+
+    with desk({}) as d:
+        _a_strategy_turnover_cap_of_one_dollar(d)
+        refused = await d.ask(path, 'BUY', 40, 'the-opening')
+        assert (refused.journal_status, _filed(d, 'the-opening')) == ('REJECTED', ('REJECTED', 0))
+        # ... and the stored refusal, replayed under the same id.
+        replayed = await d.ask(path, 'BUY', 40, 'the-opening')
+        assert str(replayed.error) == str(refused.error) and replayed.journal_status == 'REJECTED'
+        assert d.sent() == []
+
+
+# ---------------------------------------------------------------------------
+# Where a status is still read out of an error's text
+# ---------------------------------------------------------------------------
+
+# file -> the lines that look for the marker words in a text. Another one
+# cannot appear unnoticed: say here what it decides, or state a field.
+WORD_READERS = {
+    'trader/trading/trading_runtime.py': [
+        # _is_transient_refusal: a refusal that states no class
+        "return 'UNKNOWN:' in text or 'DEFERRED:' in text",
+        # _opening_part_label: the word counts only beside a reserved order
+        # (or with no request id in force, where there is no reservation to read)
+        "worded_unknown = 'UNKNOWN' in str(error)",
+        # _place_and_wait: whether a leg's failure aborts the placement
+        "if errors and ('UNKNOWN:' in str(errors[0]) or leg_reason is ExitReason.POSITION_CLASSIFIED):",
+        # _place_standalone_order: whether `protect` puts the old stop back
+        "restore=not failure.startswith('UNKNOWN'))",
+    ],
+    'trader/trading/executioner.py': [
+        # the chokepoint: whether a failure is handed on as it is or wrapped
+        "if 'UNKNOWN:' in str(ex) or 'DEFERRED:' in str(ex):",
+    ],
+    'trader/sdk.py': [
+        # MMR.approve: after the trader's filed status, for a reply that states none
+        "if filed == 'UNKNOWN' or ('UNKNOWN:' in str(result.error)",
+    ],
+}
+_READS_A_MARKER = re.compile(r"""['"](UNKNOWN|DEFERRED):?['"]\s+(not\s+)?in\s|startswith\(\s*['"](UNKNOWN|DEFERRED)""")
+
+
+@pytest.mark.parametrize('module', sorted(WORD_READERS))
+def test_the_places_that_read_a_status_out_of_an_errors_text_are_these(module):
+    found = [line.strip() for line in (REPO / module).read_text().splitlines()
+             if _READS_A_MARKER.search(line) and not line.lstrip().startswith('#')]
+    assert found == WORD_READERS[module], (
+        f'{module}: the lines that look for UNKNOWN / DEFERRED in a text have changed. An outcome is stated in '
+        'a field (SuccessFail.journal_status, refusal_class, not_submitted), not read off a word: list the new '
+        'line here with what it decides, or state the field')

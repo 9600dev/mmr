@@ -3420,9 +3420,32 @@ class MMR:
                     reply.cut = cuts
                 return reply
             else:
-                if 'UNKNOWN:' in str(result.error):
+                # The trader's own statements are read BEFORE any word of the
+                # refusal (BUG-180): the status it filed for the request
+                # (``journal_status``).
+                #
+                # * Filed UNKNOWN: an order may be working. The proposal
+                #   stays APPROVED and the reply is the trader's - never
+                #   "never sent" against it, however the text is worded.
+                # * Filed PARTIAL with the closing part's receipt: FAILED
+                #   with that order's ids, below, whatever the refusal of the
+                #   opening part says (it used to stay APPROVED, with no ids,
+                #   when that refusal held the word).
+                #
+                # Any other reply is read by its words, exactly as before -
+                # one that states no status (a trader that sets none), a
+                # refusal raised in UNKNOWN / DEFERRED words on this path,
+                # and also a refusal the trader MARKS "nothing was sent"
+                # whose words hold UNKNOWN: (it stays APPROVED; decision
+                # needed: BUG-180 part (c), the marked refusal -
+                # tests/test_executor_raised_refusal_filing.py pins that
+                # proposal APPROVED).
+                filed = getattr(result, 'journal_status', None)
+                partly_placed = isinstance(result.obj, dict) and 'reduction' in result.obj
+                if filed == 'UNKNOWN' or ('UNKNOWN:' in str(result.error)
+                                          and not (filed == 'PARTIAL' and partly_placed)):
                     return result
-                if isinstance(result.obj, dict) and 'reduction' in result.obj:
+                if partly_placed:
                     # A refused opening half does not erase the already
                     # submitted reduction or misrepresent its fill status.
                     store.update_metadata(proposal_id, {'submission_outcome': result.obj})

@@ -16,6 +16,7 @@ from trader.common.ib_compat import (
     new_ticker, num, num_or_none, reported, set_order_number,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging
+from trader.common.reactivex import REFUSAL_PLAIN
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.universe import Universe, UniverseAccessor
 from trader.objects import Action, Basket, ContractOrderPair, ExecutorCondition
@@ -1998,13 +1999,19 @@ class TradeExecutioner():
                     except Exception as ex:
                         unrecorded = _refusal_not_recorded(self.trader, ex, contract, order)
                 logging.warning(f'risk gate rejected order: {result.reason}')
-                return rx.throw(
-                    trader_exception(
-                        trader=self.trader,
-                        exception_type=TraderException,
-                        message=f'risk gate rejected: {result.reason}{unrecorded}'
-                    )
+                # The gate's reason can name the order's owner (the turnover
+                # cap: "daily turnover cap for <owner>: ..."), which the
+                # caller supplies, and holds no marker of its own. Its class
+                # is stated on the refusal, as on the approve path, so that
+                # an owner called UNKNOWN is refused as finally as any other
+                # (BUG-180; read by Trader._run_order_intent).
+                gate_refusal = trader_exception(
+                    trader=self.trader,
+                    exception_type=TraderException,
+                    message=f'risk gate rejected: {result.reason}{unrecorded}'
                 )
+                setattr(gate_refusal, 'refusal_class', REFUSAL_PLAIN)
+                return rx.throw(gate_refusal)
             gate_checks = {**result.checks, **margin_result.checks}
 
         if condition == condition.SANITY_CHECK:

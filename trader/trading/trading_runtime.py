@@ -20,7 +20,7 @@ from trader.common.ib_compat import (
     set_order_number,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging, TRACE
-from trader.common.reactivex import AnonymousObserver, SuccessFail
+from trader.common.reactivex import AnonymousObserver, REFUSAL_CLASSES, REFUSAL_PLAIN, SuccessFail
 
 from trader.data.data_access import PortfolioSummary, SecurityDefinition, TickStorage
 from trader.data.event_store import EventStore, EventType, TradingEvent
@@ -244,7 +244,7 @@ def _named(ex: BaseException) -> str:
     return f'{name}: {text}' if text else f'{name} (no reply within the request deadline)'
 
 
-def _is_transient_refusal(error: Any) -> bool:
+def _is_transient_refusal(error: Any, refusal_class: Any = None) -> bool:
     """A refusal that sent nothing and describes a condition that can CHANGE.
 
     ``UNKNOWN:`` (could not evaluate) and ``DEFERRED:`` (a competing order or
@@ -255,9 +255,59 @@ def _is_transient_refusal(error: Any) -> bool:
     every retry: the executor keeps one close request and one intent id, so a
     deferred exit kept receiving the original refusal after the blocker was
     gone — cancelling its own stop before each attempt (review 2026-11-14).
+
+    ``refusal_class`` is the class the code that WORDED the refusal stated
+    for it (``SuccessFail.refusal_class``); for a RAISED refusal it is the
+    attribute of that name on the exception, read here from ``error`` itself.
+    A stated class decides, whatever the words: a sentence
+    that holds text the caller supplied - "<symbol>: an opening limit order
+    placed now ...", "daily turnover cap for <owner>: ..." - read the marker
+    out of a contract called UNKNOWN or an owner called DEFERRED, and the
+    same refused opening was filed "may be asked again" for that name and
+    final for any other (BUG-180). A refusal that states no class (None, or
+    a value that is not one) is read by its words, exactly as before: every
+    DEFERRED: / UNKNOWN: refusal an EXIT receives is one of those.
     """
+    if refusal_class is None:
+        refusal_class = getattr(error, 'refusal_class', None)
+    if refusal_class in REFUSAL_CLASSES:
+        return refusal_class != REFUSAL_PLAIN
     text = str(error or '')
     return 'UNKNOWN:' in text or 'DEFERRED:' in text
+
+
+def _opening_part_label(reserved_before: Optional[frozenset], reserved_after: Optional[frozenset],
+                        error: Any) -> str:
+    """'UNKNOWN' or 'REJECTED': what became of the opening part of a
+    position-crossing order that did not answer with a placed order.
+
+    EVIDENCE comes first: the order numbers reserved under the request
+    before the opening part was asked for and after it. None reserved for
+    it: nothing of it was sent, so it is REJECTED whatever its refusal says
+    (the whole order is then journaled "partly placed"). The label used to be
+    read off the word UNKNOWN anywhere in the refusal alone, so an opening
+    part refused for "concentration unevaluable - UNKNOWN: working orders
+    unreadable", or for a contract whose symbol is that word, turned a
+    placed closing part and a cleanly refused opening part into an order of
+    unknown outcome (BUG-180).
+
+    An order WAS reserved for it and not released: the word decides, exactly
+    as before - UNKNOWN for a lost receipt or an entry working beside a
+    protective leg that ended, REJECTED for a refusal in plain words (the
+    broker rejected the entry; a leg failed and the entry was rolled back).
+    What a reserved opening part that ended in plain words should be CALLED
+    is the owner's (decision N2; tests/test_multileg_verdict.py holds
+    today's label), and this function does not decide it.
+
+    ``None`` on either side: no request id is in force (a Trader with no
+    order journal), so nothing is reserved anywhere and there is no evidence
+    to read. The word decides, as it did.
+    """
+    worded_unknown = 'UNKNOWN' in str(error)
+    if reserved_before is None or reserved_after is None:
+        return 'UNKNOWN' if worded_unknown else 'REJECTED'
+    reserved_for_it = bool(reserved_after - reserved_before)
+    return 'UNKNOWN' if worded_unknown and reserved_for_it else 'REJECTED'
 
 
 def _broker_quantity(value: Any, unreported: float) -> Optional[float]:
@@ -3936,6 +3986,17 @@ class Trader():
             portfolio_value_evaluable=portfolio_value_evaluable,
         )
 
+    def _reserved_under_the_request(self) -> Optional[frozenset]:
+        """The order numbers this process has reserved, and not released,
+        under the request it is serving now; None when no request id is in
+        force (then nothing is reserved anywhere: reserve_broker_order
+        returns at once). The record reserve_broker_order keeps and
+        unreserve_broker_order takes from - a read of memory, no storage."""
+        intent_id = _CURRENT_INTENT.get()
+        if not intent_id:
+            return None
+        return frozenset((getattr(self, '_intents_with_reserved_orders', None) or {}).get(intent_id, ()))
+
     @log_method
     async def _place_flip_split(
         self,
@@ -3987,6 +4048,11 @@ class Trader():
                       f'({reduce_result.error}); the opening remainder of '
                       f'{plan.open_qty:g} was NOT attempted')
 
+        # The closing part is at the broker from here on. What is reserved
+        # under the request now is the closing part's; what is reserved after
+        # the opening part was asked for and was not there before is the
+        # opening part's (None: no request id is in force).
+        reserved_before = self._reserved_under_the_request()
         if allow_open:
             open_result = await self.place_expressive_order(
                 contract, action, plan.open_qty, execution_spec,
@@ -4000,9 +4066,11 @@ class Trader():
         if not open_result.is_success():
             # An UNKNOWN opening half was not refused: an order of it may be
             # at the broker (a lost receipt, an entry working beside a
-            # protective leg the broker ended). The words say so; the status
-            # label is read off the same word as before.
-            opening_unknown = 'UNKNOWN' in str(open_result.error)
+            # protective leg the broker ended). The word of its refusal
+            # says so only when an order was RESERVED for it under the
+            # request (_opening_part_label, BUG-180).
+            opening_unknown = _opening_part_label(
+                reserved_before, self._reserved_under_the_request(), open_result.error) == 'UNKNOWN'
             if opening_unknown:
                 logging.warning(
                     'flip split: reduction of %s placed; what became of the opening remainder of %s '
@@ -4233,7 +4301,8 @@ class Trader():
                 malformed.not_submitted = True
                 return malformed
 
-            def answered_before_any_placement(error, nothing_was_sent: bool = False) -> SuccessFail:
+            def answered_before_any_placement(error, nothing_was_sent: bool = False,
+                                              filed: Optional[str] = None) -> SuccessFail:
                 # The answers given before any placement runs carry the
                 # request id as a field, as every answer given after one does
                 # (BUG-181): a caller that repeats a request under its id is
@@ -4241,6 +4310,12 @@ class Trader():
                 reply = SuccessFail.fail(error=error)
                 reply.client_intent_id = intent_id
                 reply.not_submitted = nothing_was_sent
+                # What the journal holds for this request, where the answer
+                # states it (BUG-180): 'REJECTED' for the replayed refusal,
+                # 'UNKNOWN' for an id that is already claimed and has to be
+                # reconciled. None for the other refusals made here: nothing
+                # was filed for them, and they are read as before.
+                reply.journal_status = filed
                 return reply
 
             try:
@@ -4296,7 +4371,8 @@ class Trader():
                         if prior is not None and prior['orders']:
                             return answered_before_any_placement(
                                 f'UNKNOWN: intent {intent_id} is already claimed; reconcile reserved broker '
-                                f"orders {[leg.get('orderId') for leg in prior['orders']]} ({taken})")
+                                f"orders {[leg.get('orderId') for leg in prior['orders']]} ({taken})",
+                                filed='UNKNOWN')
                         return answered_before_any_placement(str(taken))
                     if prior and prior['status'] == 'REJECTED':
                         # The stored refusal, replayed. It repeats "nothing was
@@ -4311,9 +4387,10 @@ class Trader():
                         # reserved: told "nothing was sent", a caller is free
                         # to send again.
                         return answered_before_any_placement(
-                            prior['error'], not prior['orders'] and journal is not emergency)
+                            prior['error'], not prior['orders'] and journal is not emergency, filed='REJECTED')
                     return answered_before_any_placement(
-                        f'UNKNOWN: intent {intent_id} already claimed; reconcile reserved broker orders {prior}')
+                        f'UNKNOWN: intent {intent_id} already claimed; reconcile reserved broker orders {prior}',
+                        filed='UNKNOWN')
             except ValueError as ex:
                 return answered_before_any_placement(str(ex))
             except Exception as ex:
@@ -4336,6 +4413,7 @@ class Trader():
                         f'the order journal cannot be asked ({ex}); reconcile reserved broker orders '
                         'before retrying'))
                     already_out.client_intent_id = intent_id
+                    already_out.journal_status = 'UNKNOWN'
                     return already_out
                 contract = bound.arguments.get('contract')
                 action = str(bound.arguments.get('action', ''))
@@ -4350,7 +4428,8 @@ class Trader():
                     self._emergency_order_journal = journal
                 if not journal.claim(intent_id, fingerprint, self.ib_account):
                     return answered_before_any_placement(
-                        f'UNKNOWN: emergency intent {intent_id} already claimed; reconcile broker orders')
+                        f'UNKNOWN: emergency intent {intent_id} already claimed; reconcile broker orders',
+                        filed='UNKNOWN')
                 if operation in {'expressive', 'simple'}:
                     kwargs['allow_open'] = False
                 logging.error('DURABILITY DEGRADED: submitting only the reduction for intent %s: %s', intent_id, ex)
@@ -4389,9 +4468,13 @@ class Trader():
                 status = ('UNKNOWN' if unknown_opening else 'PARTIAL' if partial else
                           'SUBMITTED' if result.is_success() else
                           'UNKNOWN' if reserved and reserved['orders'] else
-                          'RETRYABLE' if _is_transient_refusal(result.error) else 'REJECTED')
+                          'RETRYABLE' if _is_transient_refusal(
+                              result.error, getattr(result, 'refusal_class', None)) else 'REJECTED')
                 await asyncio.to_thread(journal.finish, intent_id, status, str(result.error or ''), outcome)
                 result.client_intent_id = intent_id
+                # The status just written, on the reply: its readers take the
+                # outcome from here and not from a word of the text (BUG-180).
+                result.journal_status = status
                 if status == 'UNKNOWN':
                     result.error = f'UNKNOWN: intent {intent_id}: {result.error}'
                 elif status in ('REJECTED', 'RETRYABLE') and not (reserved and reserved['orders']):
@@ -4431,6 +4514,7 @@ class Trader():
                     status = 'UNKNOWN'
                 failure = SuccessFail.fail(error=f'{status}: intent {intent_id}: {ex}')
                 failure.client_intent_id = intent_id
+                failure.journal_status = status
                 if status == 'UNKNOWN' and isinstance(result, SuccessFail):
                     # The placement had RETURNED: what raised is the journal
                     # read or write that follows the send. The order numbers
@@ -6331,7 +6415,13 @@ class Trader():
             overnight = self._overnight_open_refusal(
                 contract, spec.order_type, spec.outside_rth, spec.allow_overnight)
             if overnight:
-                return SuccessFail.fail(error=f'{contract.symbol}: {overnight}')
+                # The sentence begins with the contract's symbol, which the
+                # caller supplies: its class is stated, so that a contract
+                # called UNKNOWN or DEFERRED is refused as finally as any
+                # other (BUG-180).
+                after_hours = SuccessFail.fail(error=f'{contract.symbol}: {overnight}')
+                after_hours.refusal_class = REFUSAL_PLAIN
+                return after_hours
 
         # Tri-state gate record carried into the entry leg's minted token
         # (empty for exit-class entries and for protective children).
@@ -6525,7 +6615,14 @@ class Trader():
                     aggregate_position_value=aggregate_value,
                 )
             if not gate_result.approved:
-                return SuccessFail.fail(error=f'Risk gate: {gate_result.reason}')
+                # The gate's reason can name the order's owner (the turnover
+                # cap: "daily turnover cap for <owner>: ..."), which the
+                # caller supplies, and holds no marker of its own: its class
+                # is stated, so that an owner called UNKNOWN is refused as
+                # finally as any other (BUG-180).
+                gate_refusal = SuccessFail.fail(error=f'Risk gate: {gate_result.reason}')
+                gate_refusal.refusal_class = REFUSAL_PLAIN
+                return gate_refusal
             # New dict, not gate_result.checks by reference — mutating that would
             # rewrite the gate's own record. The leverage entries ride along so
             # the token minted below carries the full picture, including any
@@ -7794,6 +7891,9 @@ class Trader():
                 # The reduction above stands; only the opening half is refused.
                 outcome['opening'] = {'status': 'REJECTED', 'quantity': plan.open_qty, 'error': overnight}
             elif allow_open:
+                # The closing part is reserved; anything reserved from here
+                # on is the opening part's.
+                reserved_before = self._reserved_under_the_request()
                 try:
                     open_order = self.executioner.helper_create_order(
                         contract, action, latest_tick, None, plan.open_qty,
@@ -7824,8 +7924,13 @@ class Trader():
                     outcome['opening'] = {'status': 'SUBMITTED', 'quantity': num(opening.order.totalQuantity),
                                           'order_ids': [opening.order.orderId]}
                 except Exception as ex:
-                    outcome['opening'] = {'status': 'UNKNOWN' if 'UNKNOWN' in str(ex) else 'REJECTED',
-                                          'quantity': plan.open_qty, 'error': str(ex)}
+                    # Labelled as on the approve path: UNKNOWN only when
+                    # an order was reserved for the opening part under the
+                    # request (_opening_part_label, BUG-180).
+                    outcome['opening'] = {
+                        'status': _opening_part_label(
+                            reserved_before, self._reserved_under_the_request(), ex),
+                        'quantity': plan.open_qty, 'error': str(ex)}
             result_obs = rx.of(reduction)
             setattr(result_obs, 'execution_outcome', outcome)
             return result_obs
@@ -7870,7 +7975,12 @@ class Trader():
             overnight = self._overnight_open_refusal(
                 contract, 'MARKET' if market_order else 'LIMIT', True, allow_overnight)
             if overnight:
-                return rx.throw(ValueError(f'{contract.symbol}: {overnight}'))
+                # The sentence begins with the contract's symbol, which the
+                # caller supplies: its class is stated on the refusal, as on
+                # the approve path (BUG-180).
+                after_hours = ValueError(f'{contract.symbol}: {overnight}')
+                setattr(after_hours, 'refusal_class', REFUSAL_PLAIN)
+                return rx.throw(after_hours)
             if position_value_hint is None and not quote_asked:
                 # The WHOLE order opens, and only under the lock: it stated
                 # its quantity and only reduced at the look taken before the
