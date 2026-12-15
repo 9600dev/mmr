@@ -442,9 +442,11 @@ def test_every_test_a_row_names_is_one_pytest_collects_in_the_tier_it_is_named_f
     names is one pytest COLLECTS: of tier 1, in the five files of the suite; of tier 2, in the
     exploration as the gate before a push collects it."""
     tiers = {1: collected(1, *SUITE), 2: collected(2, EXPLORE)}
-    # (The exploration collects 300 in tier 2 since the positives and the near-misses of FN-J, FN-AC and FN-AF went
-    # with the findings BUG-05 closed; it was 321. The floor is against a collection that came back empty.)
-    assert all(len(set(ids)) == len(ids) >= 300 for ids in tiers.values())
+    # (The exploration collects 297 in tier 2 since the positive and the near-misses of FN-AD's conversion went
+    # with what D61 closed of it, and FN-AE gained two near-misses with D36; it was 300 since the positives and
+    # the near-misses of FN-J, FN-AC and FN-AF went with the findings BUG-05 closed, and 321 before. The floor is
+    # against a collection that came back empty.)
+    assert all(len(set(ids)) == len(ids) >= 297 for ids in tiers.values())
     assert [file for file in SUITE if not any(test.startswith(f'{file}::') for test in tiers[1])] == []
     named = {(expect.tier, test): name for name, seed in SEEDS.items() for expect in seed.expect
              for test in expect.tests}
@@ -2097,19 +2099,19 @@ PINNED = {
     'unmodified': (0, '20ab42f2'), 'D1a': (23, '64180d52'), 'D1b': (19, '6203972d'), 'D1c': (2, '6972e60b'),
     'D1': (23, '2e71187f'), 'D2': (0, '341784e9'), 'D3': (54, '8b9a84f6'), 'D3~B': (52, '06059788'),
     'D4': (20, 'de5d9a7d'), 'D4~A': (19, '566afae0'), 'D5': (29, '02de9f9b'), 'D6': (3, '7cc099aa'),
-    'D7': (27, '700fbf95'), 'D8': (5, '3c82c42e'), 'D9a': (49, '71c4efe6'), 'D9~A': (3, 'cced325c'),
+    'D7': (27, '700fbf95'), 'D8': (5, '3c82c42e'), 'D9a': (49, '7c113c24'), 'D9~A': (3, 'cced325c'),
     'D9b': (3, '698f7ea6'), 'D9c': (3, '131ffeff'), 'D10a': (3, '031e68bd'), 'D10b': (3, 'c321bea3'),
     'D11': (1, 'b09b030a'), 'D12': (28, '5c098f02'), 'D12~B': (28, '39742624'), 'JS1': (3, '8af8a0d7'),
     'J1': (4, 'e32a9a18'), 'JS2': (26, 'a9d59c85'), 'JS3': (11, '1d346b64'), 'JS4': (9, 'bff55c81'),
     'J2': (1, 'c8509edb'), 'JS5': (29, '0fa74bb0'), 'S13': (31, '330404bb'), 'J4': (2, 'c35e6ce5'),
     'JS7': (3, '999b44a9'), 'JS8': (2, '58ca3edf'), 'JS9': (13, '3acebd8c'), 'JS10': (2, '64b75afc'),
     'S3': (2, '607a8394'), 'JS11': (1, 'de210e89'), 'S4': (3, '74367e38'), 'S6': (54, 'ad3d93cb'),
-    'S7': (3, '83b35a1c'), 'S8': (1, '39b49df8'), 'S9': (3, '85ff4ade'), 'S10': (20, '6722253b'),
-    'S11': (2, '4fa5ceb1'), 'S12': (1, '676bd409'), 'S14': (1, 'b0b68640'), 'J3': (3, '1e4c3326'),
+    'S7': (3, '83b35a1c'), 'S8': (1, '29d6b129'), 'S9': (3, '85ff4ade'), 'S10': (20, '6722253b'),
+    'S11': (2, '4fa5ceb1'), 'S12': (1, '676bd409'), 'S14': (1, 'b0b68640'), 'J3': (3, '4a585e34'),
     'J6': (17, '4493b710'), 'J9': (5, '505b3d10'), 'J11': (13, '67a03524'), 'S5': (1, '52a57d3e'),
     'R1': (4, 'bc0740f5'), 'R2': (4, 'f0b3079d'), 'R3': (4, 'dd56c345'), 'R4': (5, '374296bb'), 'R5': (5, '0f415bff'),
     'R6b': (28, '14151911'), 'R6': (0, 'dcf8514c'), 'R7': (39, '8f29a953'), 'R8': (46, 'd37b487e'),
-    'R9': (14, 'ab8a64b5'), 'R10': (4, '7cb315e8'), 'N1': (0, '4c2ed911'), 'N2': (0, '7793463e'),
+    'R9': (14, 'ab8a64b5'), 'R10': (4, '7cb315e8'), 'N1': (0, '4c2ed911'), 'N2': (0, 'cf01e442'),
     'P1': (10, '141f4b07'), 'P2': (0, '360a2092'), 'P3': (45, 'a58d9f18'), 'P4': (14, '9ba48f4b'),
     'P5': (0, '554567ca'), 'P5b': (0, '1e2282e3'), 'P6': (11, '53d3efec'), 'P7': (61, '600ce446'),
     'P8': (1, '67fa6383'), 'P9': (4, 'c0d2d77b'), 'P10': (14, '1dbb6756'), 'P11': (5, '73a4b88f'),
