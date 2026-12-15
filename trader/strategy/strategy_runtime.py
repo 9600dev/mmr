@@ -2903,6 +2903,9 @@ class StrategyRuntime():
                         for conId in strategy.conids:
                             security_definitions = self.trader_client.rpc().resolve_symbol(conId)
                             self._say_declared_conid(strategy, conId, security_definitions, reconciling=True)
+                            # Only the row whose conId is the one declared
+                            # (owner decision 58): never whatever answered.
+                            security_definitions = self._exact_definitions(security_definitions, conId)
                             if security_definitions:
                                 self.subscribe(strategy, SecurityDefinition.to_contract(security_definitions[0]))
 
@@ -2919,6 +2922,35 @@ class StrategyRuntime():
                 self._restore_exit_feeds()
         finally:
             self._retry_pending_disables()
+
+    @staticmethod
+    def _exact_definitions(rows, conid) -> list:
+        """The rows of a resolver's answer whose conId IS ``conid``, and no
+        others (owner decision 58, 2026-12-13: "... and a row that is not the
+        conId asked").
+
+        The reconcile pass and the service's start used to subscribe a
+        strategy to the FIRST row of the answer without comparing its conId
+        with the one declared: a quoted conId is looked up as a TICKER, so
+        ``conids: ["4391"]`` subscribed the strategy to - and with
+        ``auto_execute`` let it buy - the Tokyo listing whose ticker is 4391
+        instead of AMD (BUG-22). They subscribe what this returns, wherever
+        the row stands in the answer; an answer holding no such row is "no
+        definition" to them, and ``_say_declared_conid`` says what answered.
+
+        A ``conid`` that is not an integer matches no row: only an integer is
+        a conId (a ``bool`` is not one, and ``True == 1``).
+
+        NOT used by the history backfill, deliberately: a holding has an exit
+        feed of its own (``_restore_exit_feeds``) but no history backfill of
+        its own, so the bars that formed while the service was down reach a
+        holding on the row that answered only through the fetch its strategy
+        makes for it, and ``max_hold_bars`` counts them
+        (tests/test_runtime_conid_exits.py, part 2). Nothing trades on that
+        fetch: no bar of the row reaches the strategy's code."""
+        if type(conid) is not int:
+            return []
+        return [row for row in rows or [] if getattr(row, 'conId', None) == conid]
 
     def _say_declared_conid(self, strategy, declared, definitions, reconciling: bool = False) -> None:
         """Say, in THIS service's log, what the resolver answered for a conId a
@@ -2940,13 +2972,15 @@ class StrategyRuntime():
 
         ANOTHER INSTRUMENT ANSWERS, or the value is not an integer. The
         resolver decides what a value means by its type - a quoted conId is
-        looked up as a TICKER - and all three places take the first row of the
-        answer without comparing its conId with the one asked. ERROR once per
-        (strategy, declared value, conId that answered) per process, whichever
-        place sees it first. The row is still subscribed and backfilled
-        exactly as before: time exits depend on that feed today
-        (tests/test_runtime_conid_exits.py). An interim, until the strict
-        loader of the owner's decision 58 refuses such an entry.
+        looked up as a TICKER - so the answer may hold no row whose conId is
+        the one declared (``_exact_definitions``). ERROR once per (strategy,
+        declared value, conId that answered) per process, whichever place
+        sees it first. The strategy is NOT subscribed to such a row (owner
+        decision 58): it is handed none of its bars. The history backfill
+        still fetches it, as before - the bars of a downtime reach a holding
+        on that row through that fetch alone - and the loader still loads
+        the entry: refusing it, and the same rule in the backfill, wait for a
+        holding's own history backfill.
 
         The spellings that read as "no conIds at all" (0, false, an empty text,
         an empty mapping) never get here: nothing is asked for them."""
@@ -2975,22 +3009,23 @@ class StrategyRuntime():
                     logging.error('strategy %s declares conId %s and the resolver answered with nothing '
                                   '(said once)', name, written)
                 return
-            if key in unanswered:
-                unanswered.discard(key)
-                logging.warning(
-                    'strategy %s declares conId %s and the local catalogue answers for it again: it is '
-                    'subscribed from this pass on', name, written)
+            if self._exact_definitions(definitions, declared):
+                if key in unanswered:
+                    unanswered.discard(key)
+                    logging.warning(
+                        'strategy %s declares conId %s and the local catalogue answers for it again: it is '
+                        'subscribed from this pass on', name, written)
+                return
             row = definitions[0]
             answered = getattr(row, 'conId', None)
-            if integer and answered == declared:
-                return
             if key + (repr(answered),) in misanswered:
                 return
             misanswered.add(key + (repr(answered),))
             same_number = isinstance(declared, float) and answered == declared
             logging.error(
-                'strategy %s declares conId %s and the resolver answered with (conId %s, %s, %s): %s. This line '
-                'changes nothing: that row is subscribed and its history backfilled as before (said once)',
+                'strategy %s declares conId %s and the resolver answered with (conId %s, %s, %s): %s. The '
+                'strategy is NOT subscribed to that row and is handed none of its bars; the history backfill '
+                'still fetches it, as before (said once)',
                 name, written, answered, getattr(row, 'symbol', '?'),
                 getattr(row, 'primaryExchange', '') or getattr(row, 'exchange', '') or '?',
                 'the same number, but a conId is written as an integer' if same_number else 'not that instrument')
@@ -3689,8 +3724,20 @@ class StrategyRuntime():
                 for conId in strategy.conids:
                     security_definitions = self.trader_client.rpc().resolve_symbol(conId)
                     self._say_declared_conid(strategy, conId, security_definitions)
-                    if security_definitions:
-                        self.subscribe(strategy, SecurityDefinition.to_contract(security_definitions[0]))
+                    # Only the row whose conId is the one declared (owner
+                    # decision 58): never whatever answered. An answer that
+                    # holds only OTHER rows is said above and is not
+                    # subscribed, and the strategy carries on with its other
+                    # instruments, as in a reconcile pass. It is NOT put in
+                    # ERROR for it: that stays what the start does when
+                    # NOTHING answers - a strategy in ERROR is handed no bars
+                    # at all, so its own SELL of what it holds would stop
+                    # where it goes out today.
+                    exact_definitions = self._exact_definitions(security_definitions, conId)
+                    if exact_definitions:
+                        self.subscribe(strategy, SecurityDefinition.to_contract(exact_definitions[0]))
+                    elif security_definitions:
+                        pass
                     else:
                         logging.error('could not find security definition for conId {} for strategy {}. Disabling strategy.'
                                       .format(conId, strategy))
