@@ -1658,6 +1658,12 @@ tests of `tests/test_execution_reach.py` that hold the ledger to the source are 
 `record` has measured tier 2 again and every branch that is new has its line. Nothing
 else of that file is red: its pins against D41 and BUG-182 hold, and FN-AO's is closed.
 Which branches of this trunk's code no sequence takes is therefore NOT written down.
+(It was MEASURED once, at the end, and not recorded: `record` on this trunk reaches 583 of
+1,104 branches, where the ledger on file says 496 of 912; it carries the lines whose
+decisions are the decisions they were, and names 158 things that are not whole: branches
+that no sequence takes and that have no line, among them 10 that tier 2 took on the trunk
+before and does not take under the identity they had, and probes that no longer take their
+branch. Nobody has read those 158, so the ledger that `record` wrote is not in the tree.)
 
 **What the model cannot say of these units.** A green model on this trunk says nothing of
 the states most of them act in. Everything the strategy executor does is outside the loop:
