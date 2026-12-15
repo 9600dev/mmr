@@ -467,6 +467,49 @@ class TestThePassGoesOn:
             stack.close()
 
 
+UNPUBLISHABLE = 1111                                     # WDS: the first instrument 'alpha' declares
+
+
+class _TraderThatFailsOnePublish(_Trader):
+    """Its answer for one instrument a loaded strategy declares is an error
+    that is neither a timeout nor a lost connection: the strategies' own
+    re-subscription raises at it, before it has reached the held one."""
+
+    def publish_contract(self, contract, delayed=False):
+        if int(contract.conId) == UNPUBLISHABLE:
+            raise RuntimeError('cannot publish {}'.format(contract.conId))
+        super().publish_contract(contract, delayed)
+
+
+@pytest.mark.parametrize('shape', REFUSALS + ['the strategies key holding a number', 'a sound file'])
+def test_a_holdings_exit_feed_is_asked_for_again_when_the_strategies_own_resubscription_raises(tmp_path, shape):
+    """The branch that returned after a refused configuration asked for the
+    holdings' exit feeds before it returned, whatever the re-subscription of
+    the loaded strategies would have done. The pass that goes on asks for them
+    after that re-subscription - also when it raises, at every pass, for as
+    long as the file is refused. (A sound file is the control: a holding's
+    exit feed does not depend on the strategies' subscriptions there either.)"""
+    assert UNPUBLISHABLE != HELD and sorted(LISTINGS).index(UNPUBLISHABLE) < sorted(LISTINGS).index(HELD)
+    stack = Stack(tmp_path)
+    try:
+        _holding(stack, max_hold_bars=30)
+        if shape == 'the strategies key holding a number':
+            _write_text(stack, 'strategies: 5\n')
+        elif shape != 'a sound file':
+            _refuse(stack, shape)
+        stack.runtime._reconcile_sync()
+        assert stack.runtime.get_strategy('alpha') is not None
+
+        trader = stack.runtime.trader_client = _TraderThatFailsOnePublish()
+        for _ in range(3):
+            trader.restarts()                            # trader_service starts again: it publishes nothing
+            with pytest.raises(RuntimeError, match='cannot publish'):
+                stack.runtime._reconcile_sync()          # the pass leaves with the error, as a clean pass does
+            assert trader.published == [HELD], 'the holding has its bars back, and so its time exit'
+    finally:
+        stack.close()
+
+
 def test_a_strategy_behind_a_refused_entry_is_subscribed_in_the_pass_that_loads_it(tmp_path):
     """Loaded and deaf is what an early return after the refusal would leave."""
     stack = Stack(tmp_path)

@@ -32,9 +32,33 @@ the rows the answer accepts, and in no other:
    service did not start at all). After: the same holding, the same time exit.
    No difference in what reaches the broker - listed because the state exists
    only since the change.
+3. A trader restart after which the re-subscription of a LOADED strategy
+   raises (the trader cannot publish another instrument it declares; neither
+   a timeout nor a lost connection), with the file EMPTIED. Before: an emptied
+   file was accepted, the pass left at that error before it had asked for the
+   holdings' exit feeds, and the time exit had no bars. After: the file is
+   refused, and the holding's exit feed is asked for however the
+   re-subscription ends - as the pass that refused an unparseable file always
+   did before it returned. "a file with no strategies list refused like an
+   unparseable one". An exit that did not go out and now does.
+4. The same restart with a SOUND file. Before: no exit feed, as in 3. After:
+   the exit feed is asked for. This is not a state decision 22 is about. The
+   branch that returned after a refused file was the one place where a
+   holding's exit feed did not depend on the strategies' own re-subscription;
+   with the pass going on, that place is the end of the pass, which every pass
+   reaches. Narrowing it to refused files would keep this row as it was and
+   need a condition whose only effect is a holding without bars. The owner's
+   decision 58 ("every attributed holding gets its own exit feed"), on which
+   decision 22's "time exits ... remain" rests, is the sentence it is listed
+   under. An exit that did not go out and now does.
 
-Every time exit, every operator close and every broker stop is the same on
-both trees in every state: ``test_no_other_row_differs`` holds that for the
+In the states in between - another entry or its own refused, its own failing
+inside the loader - that row is the same on both trees: the unit as first
+built LOST the exit there (another entry refused: the pass no longer returned
+before the re-subscription that raises), which is what the row is for.
+
+Every other time exit, every operator close and every broker stop is the same
+on both trees in every state: ``test_no_other_row_differs`` holds that for the
 tables themselves.
 """
 import os
@@ -205,6 +229,40 @@ def _a_trader_restart_then_the_time_exit(run):
     return run.seen(exit_feed_asked_again=HELD in trader.published)
 
 
+UNPUBLISHABLE = 1111                                     # WDS: 'alpha' declares it ahead of the held BHP
+
+
+class _TraderThatFailsOnePublish(_Trader):
+    """Restarted, and its answer for ANOTHER instrument the strategy declares
+    is an error that is neither a timeout nor a lost connection."""
+
+    def publish_contract(self, contract, delayed=False):
+        if int(contract.conId) == UNPUBLISHABLE:
+            raise RuntimeError('cannot publish {}'.format(contract.conId))
+        super().publish_contract(contract, delayed)
+
+
+def _a_trader_restart_that_fails_another_feed_then_the_time_exit(run):
+    """The re-subscription of a LOADED strategy raises at the other instrument
+    at every pass (the service's loop logs it and goes on to the next pass).
+    The holding gets a bar only once the restarted trader has been asked to
+    publish its instrument: a time exit is evaluated on bars."""
+    _holding(run.stack, max_hold_bars=3)
+    run.the_file_changes()
+    trader = run.stack.runtime.trader_client = _TraderThatFailsOnePublish()
+    for _ in range(5):
+        try:
+            run.a_pass()
+        except RuntimeError:
+            pass
+        run.stack.runtime._refresh_management_contexts()
+        if HELD in trader.published:
+            run.stack.bar(HELD)
+        _EXECUTOR_NOW[0] = BASE + pd.Timedelta(minutes=run.stack.minute, seconds=70)
+        run.stack.run_executor()
+    return run.seen(exit_feed_asked_again=HELD in trader.published)
+
+
 SCENARIOS = {
     'the time exit': _the_time_exit,
     'an operator close': _an_operator_close,
@@ -213,6 +271,8 @@ SCENARIOS = {
     'its own SELL on a later bar': _its_own_sell_on_a_later_bar,
     'a service restart, then the time exit': _a_service_restart_then_the_time_exit,
     'a trader restart, then the time exit': _a_trader_restart_then_the_time_exit,
+    'a trader restart that fails another feed, then the time exit':
+        _a_trader_restart_that_fails_another_feed_then_the_time_exit,
 }
 
 _EXITED = dict(orders=[OPENED, CLOSED], broker={HELD: 0.0}, stops_placed=[], stops_cancelled=0, stops_working=0,
@@ -232,6 +292,17 @@ def _expected(scenario, state, with_the_decision):
         return dict(_STOPPED_OUT_OF)
     if scenario == 'a trader restart, then the time exit':
         return dict(_EXITED, exit_feed_asked_again=True)
+    if scenario == 'a trader restart that fails another feed, then the time exit':
+        # The holdings' exit feeds are asked for AFTER the re-subscription of
+        # the loaded strategies, and that one raises here. Before the
+        # decision, only a pass that refused the file asked for them first
+        # (and returned): with the strategy loaded from a file that pass
+        # ACCEPTED - a sound one, and an emptied one - the holding had no
+        # bars. Since it, they are asked for however the re-subscription ends.
+        accepted_with_it_loaded = state in (SOUND, EMPTIED)
+        if accepted_with_it_loaded and not with_the_decision:
+            return dict(_HELD_ON, exit_feed_asked_again=False)
+        return dict(_EXITED, exit_feed_asked_again=True)
     # The strategy's own SELL: it closes the holding while its deployment is
     # the one that is loaded. A deployment that failed inside the loader was
     # always retired; one whose entry is refused is retired since decision 22.
@@ -248,6 +319,11 @@ def _expected(scenario, state, with_the_decision):
 ACCEPTED = {
     ('a SELL its code had already computed', OWN_REFUSED): 'retired (no more signals; time exits and stop remain)',
     ('its own SELL on a later bar', OWN_REFUSED): 'retired (no more signals; time exits and stop remain)',
+    # Two time exits that did NOT go out and now do.
+    ('a trader restart that fails another feed, then the time exit', EMPTIED):
+        'a file with no strategies list refused like an unparseable one',
+    ('a trader restart that fails another feed, then the time exit', SOUND):
+        'every attributed holding gets its own exit feed (decision 58, on which "time exits ... remain" rests)',
 }
 
 
@@ -276,6 +352,13 @@ def test_no_other_row_differs():
         for state in STATES:
             assert _expected(scenario, state, True) == _expected(scenario, state, False) == _expected(
                 scenario, SOUND, True), 'a time exit, an operator close and a stop are the same in every state'
+    # The exit that depends on the holding's own feed: since the decision it
+    # goes out in every state, and no state lost it.
+    for state in STATES:
+        row = 'a trader restart that fails another feed, then the time exit'
+        assert _expected(row, state, True) == dict(_EXITED, exit_feed_asked_again=True)
+        assert _expected(row, state, False) in (_expected(row, state, True),
+                                                dict(_HELD_ON, exit_feed_asked_again=False))
 
 
 def test_the_states_are_the_ones_the_change_is_about(directory, monkeypatch):

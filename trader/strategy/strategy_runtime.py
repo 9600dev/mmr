@@ -2751,7 +2751,13 @@ class StrategyRuntime():
                         self.subscribe_universe(strategy, strategy.universe)
             except (TimeoutError, ConnectionError) as ex:
                 logging.debug('reconciliation RPC failed (trader_service may be restarting): %s', ex)
-            self._restore_exit_feeds()
+            finally:
+                # Also when the re-subscription above raised something else
+                # (it still leaves the pass): a holding's exit feed does not
+                # depend on the strategies' own subscriptions. The branch that
+                # returned after a refused configuration asked for it before
+                # it returned; without that branch this is the one place.
+                self._restore_exit_feeds()
         finally:
             self._retry_pending_disables()
 
