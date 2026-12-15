@@ -4712,6 +4712,16 @@ def _strategy_close_line(report: dict) -> str:
     return f'{held}strategy {name}: {status}, {tail}'
 
 
+def _strategy_reports(result) -> list:
+    """The reports of the strategy executors a close was handed to
+    (``strategy_closes``), for `close-all-positions`: the records among them,
+    and an empty list for a close no executor took part in. Never raises."""
+    reports = getattr(result, 'strategy_closes', None)
+    if not isinstance(reports, (list, tuple)):
+        return []
+    return [report for report in reports if isinstance(report, dict)]
+
+
 def _handle_close(mmr: MMR, args: argparse.Namespace):
     target = args.target
     con_id = args.conid
@@ -5135,7 +5145,27 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
             if cancel_raised:
                 placed_by_this_command |= _close_reply_order_ids(result)
             if result.is_success():
-                console.print(f'[green]Close {escape(str(symbol))}: submitted[/green]')
+                # A holding a strategy attributes to itself was handed to that
+                # strategy's executor, which answers with a STATUS - and only
+                # SUBMITTED and CLOSED mean the holding is being closed. This
+                # line read "Close X: submitted" for every success, also for
+                # an executor that answered PENDING or DEFERRED: no closing
+                # order sent, after the cancel-all above cancelled that
+                # holding's stop (BUG-236). Each report gets the line `mmr
+                # close` prints for it; a close that was not sent is counted
+                # among those not confirmed, and the command ends non-zero.
+                by_strategy = _strategy_reports(result)
+                not_sent = [report for report in by_strategy if report.get('status') not in ('SUBMITTED', 'CLOSED')]
+                if not_sent:
+                    not_confirmed.append(str(symbol))
+                    _set_exit_code(1)
+                # "submitted" is the word for a direct order: there is none
+                # when the executor(s) took the whole position.
+                if not by_strategy or getattr(result, 'obj', None) is not None:
+                    console.print(f'[green]Close {escape(str(symbol))}: submitted[/green]')
+                for report in by_strategy:
+                    _print_words(f'Close {symbol}: {_strategy_close_line(report)}',
+                                 'yellow' if report in not_sent else 'green')
                 # A close only reduces: when the server found less held than
                 # this row said, it placed that much and did not send the
                 # rest. The SDK says so; so does this line.
