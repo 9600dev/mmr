@@ -913,9 +913,9 @@ SEEDS = _table(
         Edit(RUNTIME,
              '        is_exit = False if force_open else self.order_reduces_exposure(\n'
              '            contract, action, quantity)\n'
-             '        if not is_exit and not allow_open:',
+             '        # Whether the server has READ this order as opening: the part it\n',
              '        is_exit = False\n'
-             '        if not is_exit and not allow_open:'),),
+             '        # Whether the server has READ this order as opening: the part it\n'),),
          '1', 'I3', (
         Expect('I3/unplaced', worlds(*but(REFUSES, 'approver-tier'))),
         Expect('I3/unplaced', scenarios(*beside(*but(REFUSES, 'approver-tier', 'overnight')))),
@@ -1306,8 +1306,8 @@ SEEDS = _table(
          sources=('J5:S7',)),
     Seed('S8', 'a stop displaced for a replacement the broker rejects is not put back', (
         Edit(RUNTIME,
-             '        restored, lost = await self._restore_displaced(displaced)\n',
-             '        restored, lost = [], []\n'),),
+             '        put_back = await self._restore_displaced(displaced)\n',
+             '        put_back = [], []\n'),),
          '1 (pinned: the rejection lands inside the call)', 'I5f', (
         # The pinned sequence, in its third world: a replacement stop the broker rejects inside the call displaced
         # the old one, which is neither put back nor named.
@@ -1411,12 +1411,13 @@ SEEDS = _table(
              '            overnight = self._overnight_open_refusal(\n'
              '                contract, spec.order_type, spec.outside_rth, spec.allow_overnight)\n'
              '            if overnight:\n'
-             "                return SuccessFail.fail(error=f'{contract.symbol}: {overnight}')\n",
+             '                # The sentence begins with the contract\'s symbol, which the\n',
              '            pass\n'
              '        overnight = self._overnight_open_refusal(\n'
              '            contract, spec.order_type, spec.outside_rth, spec.allow_overnight)\n'
-             '        if overnight:\n'
-             "            return SuccessFail.fail(error=f'{contract.symbol}: {overnight}')\n"),
+             '        if True:\n'
+             '            if overnight:\n'
+             '                # The sentence begins with the contract\'s symbol, which the\n'),
         Edit(RUNTIME,
              '        if plan.open_qty > 0:\n'
              '            # Every order this path builds carries the outside-regular-hours\n',
@@ -1724,8 +1725,8 @@ SEEDS = _table(
              "                        message=f'trading filter rejected: {instrument_result.reason}{unrecorded}'\n",
              "                        message=f'the trading filter said no: {instrument_result.reason}{unrecorded}'\n"),
         Edit(EXECUTIONER,
-             "                        message=f'risk gate rejected: {result.reason}{unrecorded}'\n",
-             "                        message=f'the risk gate said no: {result.reason}{unrecorded}'\n"),
+             "                    message=f'risk gate rejected: {result.reason}{unrecorded}'\n",
+             "                    message=f'the risk gate said no: {result.reason}{unrecorded}'\n"),
         Edit(RUNTIME,
              "                    return SuccessFail.fail(error='Failed to place entry order')\n"
              '                trades.append(entry_trade)\n\n',
