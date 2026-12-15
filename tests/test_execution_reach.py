@@ -287,6 +287,56 @@ def test_the_ledger_is_of_the_ten_placement_functions_as_the_source_has_them_tod
     assert LEDGER['measured']['tier'] == 2 and LEDGER['measured']['events'] == 'duckdb'
 
 
+# The decisions of the ledger as it was first taken that are in a KERNEL now, and so in no placement function:
+# the placement function -> how many of its decisions went. (22 decisions, 44 branches: 30 were on record as
+# reached and 14 had a line. Counted against the ledger of 2026-12-12 when the ledger of the trunk was taken.)
+LEFT_FOR_A_KERNEL = {'Trader._place_expressive_order': 6, 'Trader._place_order_simple': 4,
+                     'Trader._resize_position': 5, 'TradeExecutioner.subscribe_place_order_direct': 6,
+                     'TradeExecutioner._coordinate_reduction': 1}
+
+
+def test_what_left_the_ten_functions_for_a_kernel_is_named_and_is_held_by_what_the_script_says_holds_it():
+    """THE LEDGER IS OF THE TEN FUNCTIONS, and the verification packages took rules out of them:
+    what a placement function used to decide inline, it now asks a pure kernel. Those decisions
+    are not measured any more, and the script says so (WHAT LEFT THE TEN FUNCTIONS) instead of
+    letting a smaller ledger pass for the same one. What it says is held here to the tree:
+    every kernel it names is CALLED by the placement function it is listed for (so it is on
+    the order path, and what the function decides about its answer is in the ledger); it
+    states contracts; CrossHair's scope names it; its module has a property file under
+    ``tests/invariants/`` and a seed of the kill matrix made inside it. And the paragraph's
+    own figures are the table above. (A rule that leaves a placement function for a kernel
+    that is not on this list fails the ledger's own check, as any changed decision does:
+    whoever takes the ledger again adds the kernel here, or says why not.)"""
+    import ast
+    assert sum(LEFT_FOR_A_KERNEL.values()) == 22
+    where = {function: path for path, function in reach.PLACEMENT}
+    callers = [caller for kernels in reach.KERNELS.values() for caller in kernels.values()]
+    assert sorted(callers) == sorted(LEFT_FOR_A_KERNEL) and len(set(callers)) == len(callers) == 5
+    crosshair = (REPOSITORY / 'scripts' / 'crosshair_check.py').read_text()
+    seeded = (REPOSITORY / 'tests' / 'execution_model' / 'seeds.py').read_text()
+    for path, kernels in reach.KERNELS.items():
+        module = ast.parse((REPOSITORY / path).read_text())
+        assert (REPOSITORY / 'tests' / 'invariants' / f'test_{Path(path).name}').is_file(), path
+        assert f"'{path}'" in seeded, path
+        for kernel, caller in kernels.items():
+            (stated,) = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == kernel]
+            contracts = [ast.unparse(each) for each in stated.decorator_list]
+            assert contracts and all(each.startswith('deal.') for each in contracts), kernel
+            assert f'"{path[:-3].replace("/", ".")}.{kernel}"' in crosshair, kernel
+            source = reach.Source(where[caller], (REPOSITORY / where[caller]).read_text())
+            calls = [node for node in ast.walk(source.functions[caller]) if isinstance(node, ast.Call)
+                     and kernel in (getattr(node.func, 'id', None), getattr(node.func, 'attr', None))]
+            assert len(calls) == 1, (caller, kernel)
+    told = ' '.join(reach.__doc__.split())
+    for function, gone in LEFT_FOR_A_KERNEL.items():
+        assert f'{function.replace("TradeExecutioner.", "")} ({gone})' in told, function
+    assert ('Twenty-two decisions of the ledger as it was first taken (44 branches: 30 on record as reached, 14 '
+            'with a line) went that way, and the ledger does NOT follow them') in told
+    assert 'none of the four modules is in ``scripts/mutation_baseline.json``' in told
+    baseline = json.loads((REPOSITORY / 'scripts' / 'mutation_baseline.json').read_text())['modules']
+    assert not set(reach.KERNELS) & set(baseline)
+
+
 def test_the_ledger_is_of_the_exploration_that_is_on_record():
     """What was measured is tier 2 as ``expected_counts.json`` pins it: every scenario of it,
     its sequences, and one digest over the digests the scenarios are held to. (A record taken

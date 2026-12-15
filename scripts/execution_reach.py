@@ -164,6 +164,44 @@ code outside the ten functions: the direct path's gate decisions are in
 ``TradeExecutioner.place_order``, which is not one of them. And nothing about exceptions
 that pass through a function without meeting an ``except`` clause that names a type.
 
+WHAT LEFT THE TEN FUNCTIONS, AND IS NOT MEASURED ANY MORE (2026-12-15, the ledger of the
+trunk). The verification packages took rules out of the placement functions and made pure,
+contracted kernels of them, which the functions now CALL where they used to decide inline
+(``KERNELS``). Twenty-two decisions of the ledger as it was first taken (44 branches: 30 on
+record as reached, 14 with a line) went that way, and the ledger does NOT follow them: it is
+of the ten functions, and a decision inside a kernel is no decision of theirs.
+
+    Trader._place_expressive_order (6)   what an opening order is valued at for the concentration check: the
+                                         limit of a BUY limit, else the live price, else not evaluable
+                                         -> gate_valuation.opening_valuation (and the one line that asks its
+                                         first question before a snapshot is fetched, opening_needs_live_price)
+    Trader._place_order_simple (4)       the direct path's walk over the prices it could value an order at
+                                         -> gate_valuation.direct_opening_valuation
+    Trader._resize_position (5)          what a resize may send: unchanged, deferred, a trim and its side
+                                         -> resize_plan.resize_plan
+    subscribe_place_order_direct (6)     whether a gate record authorises an opening order
+                                         -> gate_evidence.record_refusal
+    _coordinate_reduction (1)            which working orders are alternatives of one another
+                                         -> reduction_capacity.reserved_capacity
+
+What a placement function still decides about a kernel's ANSWER is in the ledger (``if
+plan.verdict != resize_rule.TRIM``, ``if why is not None``, ``if evaluable``), so whether the
+exploration is ever handed each answer is measured. WHICH WAY a kernel went inside is not, and
+measuring it here would not say what the rest of the ledger says: a kernel's contract clauses
+restate its rule by calling the same helpers (``_usable_price``, ``opening_valuation``), so a
+branch of one would be on record as taken when only a postcondition had taken it. What holds
+those decisions is another kind of evidence than reach: ``deal`` contracts that run on every
+call (in every world of this model too), CrossHair over them (``scripts/crosshair_check.py``
+names each of these functions), a property file of each module under ``tests/invariants/``,
+and the rows of the kill matrix whose seeds are made inside those modules
+(``tests/execution_model/seeds.py``). (Not the mutation floor: none of the four modules is in
+``scripts/mutation_baseline.json``.) ``tests/test_execution_reach.py`` holds this paragraph
+to the tree: every function of ``KERNELS`` is called by the placement function it is listed
+for, is contracted, is in CrossHair's scope, and its module has its property file and a seed.
+(``gate_decision`` and ``proposal_authorization`` are kernels of the same packages and were
+never the ledger's: the risk gate's own decisions and the approval gate of the RPC layer are
+in functions that are not among the ten.)
+
 It is tied to CPython 3.12 (the project's interpreter, ``.python-version``): what a branching
 instruction is and where its position points are that compiler's. Under another minor
 version it refuses to run until its self-test has been made to pass there.
@@ -210,6 +248,17 @@ PLACEMENT = (
     ('trader/trading/executioner.py', 'TradeExecutioner.subscribe_place_order_direct'),
     ('trader/trading/executioner.py', 'TradeExecutioner._coordinate_reduction'),
 )
+# The kernels a placement function calls where it used to decide inline (WHAT LEFT THE TEN FUNCTIONS, in the
+# module docstring): path -> {the kernel: the placement function that calls it}. NOT measured: the ledger is
+# of ``PLACEMENT``. Named here so that what the ledger does not cover is data, and is held to the tree
+# (``tests/test_execution_reach.py``).
+KERNELS = {
+    'trader/trading/gate_valuation.py': {'opening_valuation': 'Trader._place_expressive_order',
+                                         'direct_opening_valuation': 'Trader._place_order_simple'},
+    'trader/trading/gate_evidence.py': {'record_refusal': 'TradeExecutioner.subscribe_place_order_direct'},
+    'trader/trading/reduction_capacity.py': {'reserved_capacity': 'TradeExecutioner._coordinate_reduction'},
+    'trader/trading/resize_plan.py': {'resize_plan': 'Trader._resize_position'},
+}
 TIER = 2                            # the tier the ledger is of: what the gate before a push explores
 MOST_JOBS = 4                       # processes at a time: the machine is shared
 TAGS = ('needs: ', 'out of scope: ')
