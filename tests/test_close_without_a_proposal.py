@@ -26,8 +26,9 @@ import logging
 import pandas as pd
 
 from review.test_review_strategy_contract import TS, make_work
-from test_close_without_a_proposal_exits import _Broker, _open, _passes, _seen, _sell, clock  # noqa: F401
-from test_intent_support import CONID, OWNER, FakeResult, build_executor
+from test_close_without_a_proposal_exits import (  # noqa: F401
+    _Broker, _open, _passes, _refuse_the_next_sell_once, _seen, _sell, clock)
+from test_intent_support import CONID, OWNER, FakeResult, age_opening_fills, build_executor
 from trader.objects import Action
 from trader.strategy.auto_executor import EMERGENCY_HANDOFF_SECONDS
 
@@ -285,6 +286,67 @@ def test_an_opening_that_cannot_read_the_holding_is_sent_and_does_not_keep_the_s
     assert sdk.propose_calls[-1]['action'] == 'BUY' and executor.state.open_position(OWNER, CONID)['quantity'] == 60
     assert executor._retry_blocked('close', OWNER, CONID) is False
     assert ('close', OWNER, CONID) not in executor._volatile('_retry_backoff', dict)
+
+
+def test_a_close_of_another_holding_that_no_opening_announced_starts_without_the_spacing(
+        tmp_path, monkeypatch, clock):
+    """The spacing also ends where a CLOSE of ANOTHER holding comes through ``_submit_intent``.
+    The opening of the next holding (the two tests above) is not always there to end it first: an
+    add submitted while the first holding was open, and before any close of it failed, can be
+    over at the broker with a quantity that cannot be read yet. When the first holding has ended
+    and the fill is read, those shares are a NEW holding - and no OPEN for the pair has come
+    through since the spacing was armed. Its first close, refused cleanly by the trader, is a
+    first failure and is retried at the next pass, as before the unit: not ten seconds on, as
+    the third failure of a holding that is gone."""
+    executor, sdk = _executor(tmp_path, monkeypatch)
+    executor._process_signal(make_work(quantity=140, pyramid_max_adds=1))
+    first = executor.state.open_position(OWNER, CONID)
+    sdk.fill_next = 0                           # the add: accepted, no fill known ...
+    executor._process_signal(make_work(quantity=20, pyramid_max_adds=1, bar_ts=TS + pd.Timedelta(minutes=2)))
+    sdk.fill_next = None
+    add = sdk.accepted[-1]
+    assert (add['action'], add['totalQuantity']) == ('BUY', 20)
+    add.update(status='Filled', filled=float('nan'))    # ... then over at the broker, quantity unreadable
+    assert executor.state.open_position(OWNER, CONID)['quantity'] == 140
+
+    # The first holding's time exit: a proposal each time, its number never written. Spaced.
+    update = executor.intents.update
+    _number_never_written(executor)
+    executor._execute_close(OWNER, CONID, executor._now_utc(), 140.0, reason='time exit: max_hold_bars',
+                            entry_bar_ts=first['entry_bar_ts'], explicit=False)
+    _passes(executor, clock, 1)                 # the immediate retry: five seconds to the next
+    assert sdk.sell_attempts == 2 and executor._retry_blocked('close', OWNER, CONID) is True
+
+    # Its shares are sold outside MMR: the holding ends with no accepted SELL of its own, and
+    # the exit that was bound to it ends with it.
+    sdk.broker[CONID] = 0.0
+    age_opening_fills(executor)
+    _passes(executor, clock, 5)
+    executor.intents.update = update
+    assert executor.state.open_position(OWNER, CONID) is None and sdk.sell_attempts == 2
+
+    # The add's fill can be read: the next holding, begun by no OPEN that came after the spacing.
+    add.update(filled=20.0)
+    sdk.broker[CONID] = 20.0
+    _passes(executor, clock, 1)
+    second = executor.state.open_position(OWNER, CONID)
+    assert second['quantity'] == 20 and second['ownership_epoch'] != first['ownership_epoch']
+    assert [call['action'] for call in sdk.propose_calls].count('BUY') == 2, 'the entry and the add: no OPEN since'
+    assert executor._volatile('_close_spacing_epoch', dict) == {(OWNER, CONID): first['ownership_epoch']}
+    assert executor._volatile('_retry_backoff', dict)[('close', OWNER, CONID)][0] == 2, (
+        'the two failures of the holding that is gone are still counted when the close below comes through')
+
+    _refuse_the_next_sell_once(sdk)
+    approvals = len(sdk.approve_calls)
+    executor._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=5)))
+    assert len(sdk.approve_calls) == approvals + 1 and sdk.broker[CONID] == 20, 'refused: nothing sold'
+    assert executor._volatile('_retry_backoff', dict)[('close', OWNER, CONID)][0] == 1, 'a first failure'
+    assert not executor._volatile('_close_spacing_epoch', dict)
+
+    _passes(executor, clock, 1)                 # the immediate retry
+    assert len(sdk.approve_calls) == approvals + 2 and sdk.propose_calls[-1]['quantity'] == 20
+    assert sdk.broker[CONID] == 0 and executor.state.open_position(OWNER, CONID) is None
+    assert sdk.emergency_calls == []
 
 
 def test_the_count_is_one_strategys_for_one_instrument(tmp_path, monkeypatch, clock, caplog):
