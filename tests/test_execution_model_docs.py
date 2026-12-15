@@ -312,9 +312,12 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
     table = [row for row in rows(worse) if len(row) == 4 and row[0] != 'Sequence']
     # Two exits a unit refuses that were placed (BUG-69); one opening a unit places that was refused, and one exit
     # the same unit cuts in the same world (D41); and what a third unit makes the service say of an exit that is
-    # asked again (BUG-182).
-    assert len(table) == 5 and all('placed' in before and 'I3/final' in since for _seq, before, since, _pin in table[:2])
-    opening, cut, told = table[2:]
+    # asked again (BUG-182); and the stop an operator had asked to cancel, brought back on two doors (D57, D36).
+    assert len(table) == 7 and all('placed' in before and 'I3/final' in since for _seq, before, since, _pin in table[:2])
+    opening, cut, told, direct, approve = table[2:]
+    assert '`protect.stp > cancel.oldest > reject-next-201 > simple.sell-100-mkt`' in direct[0]
+    assert 'No verdict' in direct[1] and 'No verdict' in approve[1] and '`I6/type`, `I6/more`, `I1b/value`' in direct[2]
+    assert len(re.findall(r'`(test_\w+)`', direct[3])) == 2 and '`tests/test_execution_reach.py`' in direct[3]
     table = table[:2]
     (_sequence, before, since, pinned) = opening
     assert 'it was refused: REJECTED, "nothing was sent", no frame' in before and 'I1a/unauthorised' in since
@@ -374,9 +377,16 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
                                                    ('18,018', '10 of 234')]
     extent = [row for row in rows(worse) if len(row) == 3 and row not in sweeps
               and row[0] not in ('Sweep', 'In `quote-silent`, from a long of 100')]
+    # (Six rows of the three sweeps, and the two that the second review of that pass found: a stop that was kept
+    # is cancelled, and a fourth broker.)
     assert [row[0].split(';')[0] for row in extent] == [
         'position report behind', 'position report behind', 'position report behind', 'EXECUTION report behind',
-        'acknowledgement behind', 'acknowledgement behind']
+        'acknowledgement behind', 'acknowledgement behind', 'position report OR execution report behind',
+        'a CANCEL the broker has not confirmed (`cancel-late`): a strategy\'s stop over all 100, the operator\'s '
+        'cancel of it, and a direct SELL of 100, or of 40, at once']
+    assert '**the STOP IS CANCELLED**' in extent[6][2] and '**No finding answers**' in extent[6][2]
+    assert '**DEFERRED, nothing sent**' in extent[7][2] and 'No verdict on either tree' in extent[7][2]
+    extent = extent[:6]
     assert all('FN-A answers' in since for _what, _before, since in extent[:3])
     assert all('FN-B answers' in since for _what, _before, since in extent[4:])
     assert '**No finding answers**' in extent[3][2] and '**SELL 100 MKT goes out with nothing held**' in extent[0][2]
@@ -534,6 +544,72 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
     says(11, '**A second client in the catalogue, and the specification\'s rule of whose an order is.**',
          'a `View` does not say which client placed an order')
     assert not any(field.name in ('client', 'client_id', 'placed_here') for field in dataclasses.fields(S.BrokerOrder))
+
+
+def test_what_the_reviews_of_the_last_two_passes_found_is_said_and_what_it_names_is_in_the_tree():
+    """Two adversarial reviews (2026-12-16) found what the accounts of the second and the third
+    trunk had left out or said too widely. The document says each where the account was: the
+    extent of the finding against D41 is against four brokers and has a cancelled stop in it;
+    D57 and D36 carry FN-E to two more doors, which is a finding against them; "nothing that
+    a rule names" was true of the catalogue only; the specification is behind decision 4 in
+    two places; FN-AE is held to the approve path; and one row of the kill matrix was not as
+    declared on the final trunk. What it names is held to the tree."""
+    reach = (REPOSITORY / 'tests' / 'test_execution_reach.py').read_text()
+    worse = section(10).split('### Made worse by a merged unit')[1].split('### ')[0]
+    third = section(10).split('### What the third trunk changed')[1]
+    # The second review of the second pass: D41, a seventh and an eighth shape, a fourth broker.
+    says(10, '**Two more shapes and a fourth broker: the three sweeps had no entry with attached legs and no '
+             'cancel.**',
+         '**the STOP IS CANCELLED** and named',
+         'So what D41 changed is against FOUR of the nine brokers, in eight shapes, and TWO verdicts of the extent '
+         'are of no finding\'s shape',
+         '**The cancelled stop is worse for a protective order**')
+    assert 'D41_AGAINST_A_STOP)' in reach and "D41_BEHIND_A_CANCEL_BROKER = 'cancel-late'" in reach
+    assert reach.count("'approve.buy-100-lmt.stop > ") == 6 + 1
+    # The review of the third pass: FN-E on two more doors, pinned strictly against the two units.
+    says(10, '**D57, commit `33a29257`, and D36, commit `1a8aa2d7`**', '**against FN-E, on two more doors.**',
+         '**re-places the stop the operator had asked to cancel**', '**The owner has not decided it**',
+         '**And FN-AE\'s harm at the direct door (D57).**')
+    assert "'direct': ('protect.stp > cancel.oldest > reject-next-201 > simple.sell-100-mkt', 'D57', '33a29257')" in reach
+    assert "'approve': ('protect.stp > cancel.oldest > reject-next-201 > approve.sell-100-mkt', 'D36', '1a8aa2d7')" in reach
+    assert 'marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=fn_e_worse(door))' in reach
+    assert '@pytest.mark.xfail(strict=True, raises=AssertionError, reason=D57_AT_THE_DIRECT_DOOR)' in reach
+    for test in re.findall(r'`(test_\w+)`', worse + third):
+        assert f'def {test}(' in reach + (REPOSITORY / 'tests' / 'invariants' / 'test_execution_path.py').read_text() + (
+            REPOSITORY / 'tests' / 'test_execution_model_soak.py').read_text() + (
+            REPOSITORY / 'tests' / 'test_execution_model.py').read_text(), test
+    # FN-AE is held to the approve path, in the register the gate judges with.
+    explored_text = (REPOSITORY / 'tests' / 'execution_model' / 'explored.py').read_text()
+    assert "and step.action.kind != 'simple'\n           and _its_one_order_was_rejected_by_the_broker(step)," in (
+        explored_text)
+    # What the account of the third trunk said too widely is said of the catalogue, and of what is outside it.
+    says(10, 'None of them moved a verdict against a rule IN ANY SEQUENCE OF THE CATALOGUE',
+         '**Made worse on it, IN THE CATALOGUE: nothing that a rule names; and one walk in which two pinned findings '
+         'answer for more. OUTSIDE IT: FN-E on two more doors**',
+         '**What a put-back brings back, where the catalogue does not look.**',
+         '**In 450 a verdict stands on this trunk where nothing stood on the trunk of `fast-batch-17`, and in none '
+         'the other way.**',
+         '**The rule is NOT revised here**',
+         '**But the shape of its 25th symbol was on record before D36, and that is a measurement**')
+    put_back = [row for row in rows(third) if len(row) == 5 and row[0] != 'What']
+    assert len(put_back) == 4 and all('`reject-next-201' in row[1] or 'reject-next-201 >' in row[1] for row in put_back)
+    assert 'THE_SPECIFICATION_IS_BEHIND_DECISION_4 = {' in reach
+    # (The specification itself is as it was: the rule that reads a put-back still takes only the order again.)
+    spec = (REPOSITORY / 'tests' / 'invariants' / 'execution_spec.py').read_text()
+    assert 'and not more(abs(shares(w) - o.left)):' in spec and 'need -= shares(w)           # it serves the request' in spec
+    says(2, '**The specification is behind the owner\'s decision 4 in two places, and the catalogue reaches '
+            'neither.**')
+    says(11, '**The rule that reads a put-back, restated to decision 4; and put-backs beyond the prompt broker.**',
+         '**And a second verdict, and a fourth broker**',
+         '**A direct order that contradicts itself (D79, decision 6), judged.**', '**What that hides for an EXIT**')
+    # The kill matrix: P6 is declared without the world in which D60 refuses first, and pinned so.
+    says(10, '**The whole matrix was then run on this trunk by the review of this pass, and ONE ROW WAS NOT AS '
+             'DECLARED: P6**')
+    wiring = (REPOSITORY / 'tests' / 'test_execution_kill_matrix_wiring.py').read_text()
+    assert "'P6': (8, '5d537ce3')" in wiring
+    p6 = seeds.SEEDS['P6']
+    assert sum(len(expect.tests) for expect in p6.expect) == 8
+    assert not [test for expect in p6.expect for test in expect.tests if 'quote-unset' in test]
 
 
 def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree():
@@ -1377,6 +1453,11 @@ LIMITS = {
     '**I1b observes the implementation\'s own gate.**': (
         'It can say the gate was shown too little.',
         'It cannot say the gate\'s arithmetic is right: that is the kernel properties\' job.'),
+    '**The specification is behind the owner\'s decision 4 in two places, and the catalogue reaches neither.**': (
+        'a put-back with the request\'s own side, type and price is counted as part of the request, and one that '
+        'is cut to the position is a new order.',
+        'The catalogue\'s 20 sequences with a put-back have neither, so the gate is green',
+        'Held as exact observations and not revised'),
     '**Tier 1 runs on an in-memory event table.**': (
         'Its claim rests on tier 2 exploring the same scenarios on DuckDB and coming to the same record, to the '
         'digest.',),
@@ -1439,7 +1520,7 @@ def test_every_limit_of_the_document_is_held_and_every_limit_of_the_design_is_am
     held from the day it is added, and none can go unseen), each bullet opens with what it
     is, in bold, and the nine limits the design names are all there."""
     bullets = limits_of_the_document()
-    assert len(bullets) == 14 and len(LIMITS) == 15         # (the AutoExecutor is in the bullet of what is not
+    assert len(bullets) == 15 and len(LIMITS) == 16         # (the AutoExecutor is in the bullet of what is not
     #                                                          in the loop, and is held by its own words)
     held = {limit: [each for each in bullets if limit in each] for limit in LIMITS}
     assert all(len(found) == 1 for found in held.values()), {limit: len(found) for limit, found in held.items()}

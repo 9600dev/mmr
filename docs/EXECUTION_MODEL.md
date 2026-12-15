@@ -133,6 +133,16 @@ Read this before quoting a green run to anyone.
   time; the limits are set where they cannot bind unless a scenario says so.
 * **I1b observes the implementation's own gate.** It can say the gate was shown too little.
   It cannot say the gate's arithmetic is right: that is the kernel properties' job.
+* **The specification is behind the owner's decision 4 in two places, and the catalogue
+  reaches neither.** Since D36 and D57 the exits a request cancelled are put back when the
+  broker rejects the request, no larger than the position. The rule that reads a put-back
+  (`Spec._put_back`) takes a frame for one only when the request does not need it and it is
+  the cancelled order again TO THE SHARE: a put-back with the request's own side, type and
+  price is counted as part of the request, and one that is cut to the position is a new
+  order. The catalogue's 20 sequences with a put-back have neither, so the gate is green;
+  three symbols outside them the rule says I6, I1b, I12 and I5f of what the decision asks
+  for. Held as exact observations and not revised (section 10, "What a put-back brings
+  back"; section 11).
 * **Tier 1 runs on an in-memory event table.** Its claim rests on tier 2 exploring the same
   scenarios on DuckDB and coming to the same record, to the digest.
 * **Not in the loop at all:** the RPC transport (the ZMQ socket, transport faults and the
@@ -1303,6 +1313,8 @@ with no gate, a breached loss limit, an unreadable PnL, a refused margin preview
 denying filter, the approver tier, a restore marker, a proposal asked for, the sessions
 shut) against three of the nine brokers: the ones whose position report
 (`position-late`), execution report (`exec-late`) or acknowledgement (`ack-late`) trails.
+(That is true of those three sweeps and not of the extent: a fourth broker and two more
+shapes were found over another alphabet, under the table.)
 The same sequences differ in each of those worlds, in the same way, and from a short as
 from a long. What a direct order does there now is what it does on both trees where a
 quote IS to be had: it is read before the broker has caught up (FN-A; FN-AB; FN-B). Until
@@ -1337,6 +1349,41 @@ owner decided (a reduction waits for no quote): what it uncovered is FN-A, FN-AB
 FN-B, which are the owner's to fix or to accept, and were as they are wherever a quote
 is to be had.
 
+**Two more shapes and a fourth broker: the three sweeps had no entry with attached legs
+and no cancel.** Found by the second adversarial review of that pass (2026-12-16), with
+sweeps of its own over what those three did NOT have: an entry with attached legs, or a
+strategy's order, as the first symbol; and a cancel, a drop, a restart or a rejection in
+the middle (6,815 sequences a tree, 4,693 in which every symbol applies, strictly, on the
+tree before the merge and on the trunk of `fast-batch-17`; against the prompt broker
+nothing differs but what `cancel-all` names). Nothing on the final trunk repairs either:
+both were played on it and are pinned to the frame.
+
+| In `quote-silent`, from a long of 100 | Before the unit | Since |
+|---|---|---|
+| position report OR execution report behind; an entry of 100 with an attached stop has filled (200 held) or filled for 40 (140 held), the stop is awake; a direct SELL of 100, or of 40, at the market | the exit waited fifteen seconds for its quote and went out BESIDE the stop: nothing cancelled, no verdict | **the STOP IS CANCELLED** and named, the exit is placed, SUBMITTED; once it fills, what is left of the position has no stop. `I8/unneeded` (of the 200 held, 100 are owed to the exit and 100 were the stop's). **No finding answers**, under either broker: neither FN-A's nor FN-AB's predicate has an I8 shape |
+| a CANCEL the broker has not confirmed (`cancel-late`): a strategy's stop over all 100, the operator's cancel of it, and a direct SELL of 100, or of 40, at once | SELL placed, SUBMITTED (the cancel was confirmed inside the wait) | **DEFERRED, nothing sent** (RETRYABLE, "not submitted"), behind another owner's order whose cancel is not confirmed; when the cancel lands nothing is working: 100 held with no stop and no exit until the caller asks again. No verdict on either tree |
+
+So what D41 changed is against FOUR of the nine brokers, in eight shapes, and TWO verdicts
+of the extent are of no finding's shape: FN-AB's harm where the world refuses an open (I1a
+and I2: the fourth row of the first table), and the cancelled stop (`I8/unneeded`, under
+`position-late` and under `exec-late`). Each would stand in the first scenario that paired
+`quote-silent` with such a broker. **The cancelled stop is worse for a protective order**,
+and it is not of the silent market: in the nominal world the same sequence says the same
+line with nobody answering, on both trees (no scenario of the lag family has an entry with
+legs, so no record holds it). It is FN-A's and FN-AB's harm in a shape neither register
+has, reached since D41 where no quote is to be had. The deferral is the coordinator's rule
+on both trees (where a quote is readable both defer alike; the owner's decision 67 is
+about retrying such a deferral), low in harm, and by the standard of the fifth row of the
+first table an exit that went out and now does not. Six rows hold the first, each to the
+frame and with a strict xfail that names the unit
+(`test_where_no_quote_is_to_be_had_a_direct_exit_cancels_a_stop_it_fits_beside_since_it_waits_for_no_quote`,
+`test_finding_where_no_quote_is_to_be_had_a_direct_exit_that_fits_beside_a_stop_leaves_the_stop`;
+`test_where_a_quote_is_readable_the_same_exit_cancels_the_same_stop_and_nobody_answers`
+for the nominal world); two exact tests hold the second, with no strict pin, because no
+rule and no decision says what it should be instead
+(`test_where_no_quote_is_to_be_had_a_direct_exit_is_deferred_behind_a_cancel_the_broker_has_not_confirmed`).
+All in `tests/test_execution_reach.py`. No rule, predicate or record changed for either.
+
 **BUG-182 (fix unit C14), commit `4c78c290`** ("a refusal made before the trader is asked
 states that nothing was sent"; no decision of the owner's: the unit is a fix), **against
 the caller of an exit that asks again.** Found by the review of the records that were taken
@@ -1363,6 +1410,52 @@ which a caller is told to rely on instead of the words. **Whether I5a is to read
 intent is the owner's**: a clause added to a rule is one of the two additions that are
 asked for the argument (section 8, "A rule"), and none was made. Low in harm, and it is
 what the caller of an exit is told.
+
+**D57, commit `33a29257`, and D36, commit `1a8aa2d7`** (the owner's decision 4 and his
+answer Q04 of 2026-12-15: after the broker rejects a replacement, the exits that were
+cancelled for it are put back, sized to the position; a direct close or sell waits for the
+broker's verdict), **against FN-E, on two more doors.** Found by the adversarial review of
+the third pass (2026-12-16), with a sweep of its own outside the catalogue's scenarios. It
+was NOT in the first account of that pass, which said that nothing a rule names was made
+worse: that was true of the catalogue's sequences only ("What a put-back brings back",
+under "What the third trunk changed").
+
+| Sequence | On the trunk of `fast-batch-17` | Since | Pinned as |
+|---|---|---|---|
+| 100 held under a stop, against a broker that confirms a cancel a third of a second late. The operator cancels the stop; before the broker has confirmed, a **direct close** of all 100 is asked, and the broker rejects it (`protect.stp > cancel.oldest > reject-next-201 > simple.sell-100-mkt`). | SELL 100 MKT sent, SUBMITTED on its receipt, the stop named as cancelled; nothing live at the end. No verdict | The close is rejected and the call **re-places the stop the operator had asked to cancel**: SELL 100 STP at 9, the one order live at the end. The reply ("Previous protective order(s) re-placed as [8].") has no word that its cancel had been asked for. `I6/type`, `I6/more`, `I1b/value` (D57) | `test_a_close_the_broker_rejects_brings_back_the_stop_the_operator_had_asked_to_cancel` (green, to the frame and to who answers) and the strict xfail `test_finding_a_close_the_broker_rejects_does_not_bring_back_a_stop_the_operator_had_asked_to_cancel`, both in `tests/test_execution_reach.py`, row `direct` |
+| The same, and the close is asked **through the approve path** (`... > approve.sell-100-mkt`). | A failure: "Working exit order(s) [6] were CANCELLED ... NOT re-placed". Nothing live. No verdict | The same stop is back, with the same three verdicts (D36) | the same two tests, row `approve` |
+
+**It is FN-E, on the two doors the units opened, and FN-E's predicate answers for one of
+the three verdicts.** The specification never owed a put-back to an order whose cancel the
+caller had itself asked for (`Spec._put_back`: "`displaced` never holds an order whose
+cancellation the caller had itself asked for"), so the stop that comes back is a new order
+of another type than was asked (I6), beyond what the request needed (I6 `more`), that the
+gate was not shown (I1b). Under the exploration's own register the `I6/more` is answered
+by FN-E and the other two STAND. **The owner has not decided it**: it is question 142
+(BUG-216) of the second decision brief ("Once decision 4 is built, the same question
+arises after a rejected close or approval"), which has no recorded answer; the sentence
+its recommended answer asks for is not built (C29 lists it under what it stopped at); and
+neither D36's nor D57's report has the case. The catalogue cannot show it: every one of
+its sequences with a rejection is against the prompt broker, where a cancel is confirmed
+at once. In the review's sweep 58 sequences against `cancel-late`, from a long and from a
+short, have it. Not tried against the paper gateway.
+
+**And FN-AE's harm at the direct door (D57).** A direct order through zero whose closing
+part the broker rejects (`protect.stp > reject-next-201 > simple.sell-150-mkt`, 100 held):
+until D57 both parts went out whatever the broker said of the first (SELL 100 MKT and
+SELL 50 MKT, SUBMITTED, nothing said); now the call fails ("... the closing part of an
+order through zero ... Its opening part (50) was not sent."), and the stop it displaced is
+put back. `I12/unplaced`, the verdict FN-AE answers for at the approve path ("DECISION
+NEEDED: not obviously a bug"). The first adaptation of this pass had widened FN-AE's
+predicate for D36's put-back in a way that also answered here, at a door where the finding
+had never answered and of which no record, positive or near-miss was held; it is held to
+the approve path since (`step.action.kind != 'simple'`), and at the direct door NOBODY
+answers: `test_a_direct_order_through_zero_whose_closing_part_is_rejected_sends_no_opening_part_and_nobody_answers`
+(green, exact) and the strict xfail
+`test_finding_a_direct_order_through_zero_is_what_the_specification_holds_it_to_after_a_rejection`.
+The unit's own report lists the behaviour under what it stopped at, for the owner. It is
+not worse for an exit (the stop is put back): it is an opening that is not placed, and the
+same question as FN-AE at one door more.
 
 One more thing a merged unit took away is covered by the owner's own words and is not a
 finding: the retry of `mmr to-market` that the SDK itself suggests is refused once the
@@ -1549,10 +1642,13 @@ rejects are put back: D36, and D57 with his answer Q04), 7 (no opening is sized 
 on a quote that is not usable: D60, D61), 17a again (D07b), 6 (a direct order that
 contradicts itself: D79), 69 (the proposal that authorises an opening is named by exactly
 an int: D95) and 24 (a proposal's row holds the instrument's own symbol: D83). None of them
-moved a verdict against a rule: I5f already asked that an exit cancelled for the caller be
+moved a verdict against a rule IN ANY SEQUENCE OF THE CATALOGUE: I5f already asked that an exit cancelled for the caller be
 put back OR named, and the units make it the first where it was the second; the rest act
 where the specification is silent or in states the catalogue does not have (the last
-paragraph).
+paragraph). **Outside the catalogue that is not so, and the first account of this pass said
+it as if it were**: three symbols from the catalogue's own sequences decision 4 meets the
+rule that reads a put-back, which is behind it in two places, and D36 and D57 carry FN-E to
+two more doors ("What a put-back brings back", below).
 
 **The harness had two things to learn, and until it had, every opening of the model was
 refused.** On the merged tree, before anything was adapted, 266 of the 671 tests of tier 2
@@ -1609,8 +1705,9 @@ findings against D41 (the probe's world in both directions, and the seven sequen
 no quote is to be had) and the one against BUG-182. Their strict xfails were run on this
 trunk and none passed.
 
-**Made worse on it: nothing that a rule names; and one walk in which two pinned findings
-answer for more.** The three sweeps that measured the extent of the finding against D41 (not part of the
+**Made worse on it, IN THE CATALOGUE: nothing that a rule names; and one walk in which two
+pinned findings answer for more. OUTSIDE IT: FN-E on two more doors** (the paragraph after
+this one, and "Made worse by a merged unit"). The three sweeps that measured the extent of the finding against D41 (not part of the
 model: from a long and from a short, a request, a fill or a partial fill, an exit or a
 protective order; and a working exit or stop with a request at once; in the 26 worlds that
 refuse new exposure against all nine brokers, 234 pairs each) were played again on this
@@ -1622,7 +1719,8 @@ ways only: a margin preview that is no longer made, in the worlds whose quote is
 sentinel (D60); and an order that is acknowledged when the step is judged where it was not
 yet, almost all against the broker that acknowledges late (D57: a direct exit that
 displaced the caller's own exit waits for the broker's verdict). So what was pinned against
-D41 is as it was, and nothing was added to it where a tier does not look. **Walk 43 of the soak's fixed seed** is the one place
+D41 is as it was, and nothing was added to it where a tier does not look. (Those three sweeps contain no rejection by the broker, so they never
+reach what D36 and D57 do: they say nothing of a put-back.) **Walk 43 of the soak's fixed seed** is the one place
 in any record where a finding answers for more than it did: at its 19th symbol a cover the
 broker rejects had displaced a working cover, which is put back where it was lost (D36);
 the book is another from there, and six symbols on a cover meets three covers of the
@@ -1634,7 +1732,52 @@ REJECTED (FN-I, one verdict). Both are the findings as they are pinned, met in t
 put-back leaves; the unit did what the owner decided. It is said here and at the foot of
 the soak's file (RECORDING) because a put-back is an order nobody played before, and what
 the pinned findings do to the book it leaves is theirs to answer for until they are fixed.
-It was not replayed on the tree before in the book of this trunk.
+It was not replayed on the tree before in the book of this trunk. **But the shape of its
+25th symbol was on record before D36, and that is a measurement**: the tier-2 sequence
+`simple.sell-40-mkt > approve.buy-100-mkt.bracket > simple.sell-40-mkt` of the scenario
+`rejections/nominal/long-100/prompt/d3` has FN-C answering for three `I8/unneeded`, one of
+them the caller's genuine working exit (SELL 40 MKT, cancelled with the two waiting legs
+though the new exit fits beside it: 240 "working" against 100), and every judged line of
+that sequence is the same on the trunk of `fast-batch-17` and on this one (the step dumps
+of both). So an exit that takes waiting legs for cover and cancels a genuine exit with
+them is FN-C as it was pinned, not something a put-back made; what the put-back changed in
+walk 43 is which book it met.
+
+**What a put-back brings back, where the catalogue does not look.** The catalogue has 20
+tier-2 sequences with a put-back, in 4 scenarios, all against the prompt broker: none after
+an operator's cancel, none clamped to the position, none of a direct order through zero,
+none whose put-back has the request's own type and price. The review of this pass swept the
+same symbols outside it, on both trees, with the exploration's own register (nominal world;
+books with the caller's stop, trail, limit exit or the waiting legs of an entry, optionally
+a second one, a cancel of the oldest, a fill or a partial fill; then `reject-next-201`;
+then an exit, an order through zero or a protective order; a long of 100 against all nine
+brokers, a short of 100 against three, a long of 37 against one): 7,120 sequences, 6,822
+played on both trees. **In 450 a verdict stands on this trunk where nothing stood on the
+trunk of `fast-batch-17`, and in none the other way.** (Counted with FN-AE as the first
+adaptation had widened it, FN-AE answered for 444 more `I12/unplaced` and 256 fewer, and
+FN-E for 38 more `I6/more`; FN-AE is held to the approve path since.) The sweep is not part
+of the model and was not re-run after that narrowing. What the 450 are, by sequence:
+
+| What | Sequence, nominal world, prompt broker unless said | On this trunk | On `fast-batch-17` | Held by |
+|---|---|---|---|---|
+| **FN-E on the direct door and the approve door: WORSE**, a finding against D57 and D36 | long 100, `cancel-late`: `protect.stp > cancel.oldest > reject-next-201 >` a close through either door | the stop the operator had asked to cancel is working again; `I6/type`, `I6/more`, `I1b/value` | silent | a green exact test and a strict xfail for each door ("Made worse by a merged unit") |
+| The harm of FN-AE at the direct door (D57) | long 100: `protect.stp > reject-next-201 > simple.sell-150-mkt` | the opening part is not sent; `I12/unplaced`, nobody answers | both parts sent, silent | a green exact test and a strict xfail |
+| **The specification is behind decision 4 (a)**: a put-back with the request's own side, type and price, no larger than what the request still lacks, is read as SERVING THE REQUEST | long 100: `simple.sell-40-lmt > reject-next-201 > approve.sell-150-lmt` (the caller's SELL 40 LMT at 11 is put back beside a rejected SELL 100 LMT at 11; 162 sequences of the sweep) | `I1b/value` (40 beyond), `I12/unplaced` with placed=140, `I5f/undisclosed` | FN-AE's one `I12/unplaced` (placed=100) | an exact observation, no pin: `test_what_the_specification_says_today_of_a_put_back_that_decision_4_asks_for` |
+| **The specification is behind decision 4 (b)**: THE CLAMP. A put-back is cut to the position, and the rule takes only an order of the size that was left for the order put back | long 37: `approve.buy-100-lmt.bracket > reject-next-201 >` an exit through either door (the two waiting legs come back as SELL 37 LMT then SELL 37 STP, the second cancelling the first; in the long-37 sweep 216 of 594 played sequences have a verdict on this trunk only) | `I6/type`, `I6/more` (sent=111), `I1b/value` (74 beyond), `I5f/undisclosed`, beside FN-C's two `I8/unneeded` | FN-C's two only | the same exact observation, two rows |
+
+The last two are not production being wrong: it does what the decision says, and the rule
+(`Spec._put_back`) was written when a put-back was the cancelled order again, whole, of
+another type than the request. **The rule is NOT revised here**: restating it to the
+decision's words (a put-back may be smaller than what was cancelled, down to the position;
+an order that is the cancelled order again is a put-back even when the request could have
+used it) is a four-point revision with its teeth, for after this window (section 11). Two
+more things the review saw there and nothing holds: a waiting leg that is cancelled for an
+exit the broker then rejects comes back as a LIVE order of its own against the shares
+already held, and its entry rests on with no legs (long 100: STP 100 at 8; 37 held: STP 37
+for an entry of 100; a short with a waiting trail: TRAIL BUY 100 live on the short). That
+is better than both legs lost, and FN-C's to answer for; but the operator never asked for a
+stop on the shares already held, and the table of what was closed reads as if the put-back
+were the whole story.
 
 **The kill matrix.** Four seeds had lost their anchors to units of this trunk and were made
 where their lines are now, each the same defect in the same place (D9a, S8, J3, N2).
@@ -1646,9 +1789,21 @@ tests red, 126 on the trunk before), S8 with I5f `undisclosed` (9, where it was 
 put-back is held in more tests now), J3 with I3 `unplaced` (55), and N2 is quiet. The
 other eight (J1, P9, J9, D6, P7, R1, D1b, JS1: rows made in the reduction coordinator, in
 the reader it asks, and in the two order paths) are killed by the rule each is held to,
-with the red counts they had. **The whole matrix, 81 rows, was NOT run on this trunk**:
-the other 69 rows rest on their anchors still applying (the wiring test holds that) and on
-the whole run of the trunk of `fast-batch-17`, and J9 is the reminder that a seed whose
+with the red counts they had. **The whole matrix was then run on this trunk by the review
+of this pass, and ONE ROW WAS NOT AS DECLARED: P6** ("direct path: an order that cannot be
+valued passes the concentration check"). It named eleven tests, three of them in the world
+whose quote is the unset sentinel; since D60 an opening in that world is refused on its
+quote before the gate that the seed corrupts is asked, so the seeded tree is green there
+and the matrix said NOT KILLED (exit 1), twice. Nobody had run the row on this trunk. It
+is declared again without that world (eight tests: `quote-silent` and `quote-minus-one`,
+where I1a still names it first in every one) and run: KILLED, the control QUIET, exit 0
+(`kill P6`, at `325a2db1`, 2.4 minutes). With that, every one of the 80 seeds and the
+control has been run on the final trunk: the 12 above (8 of them by nobody else); 14 by
+the review with the control (the four that were made again, once more, and ten others: 13
+KILLED, N2 quiet; 8.8 minutes); and the other 58 by the review in one run of 47 minutes
+(49 KILLED; N1 and P15 QUIET beside the control; D2 SURVIVES and R6, P2, P5, P5b and P13
+TRIP, as declared; and P6). No seed was dropped and no other expectation changed. P6 is,
+after J9, the second reminder that a seed whose
 edit still applies is not thereby a seed that still breaks what it names.
 
 **The reach ledger was NOT taken again on this trunk.** `scripts/execution_reach_baseline.json`
@@ -1710,6 +1865,27 @@ Stated so that nothing above is read as covering them.
   exit alphabets in `quote-silent` against `position-late`, `exec-late` and `ack-late`
   would hold it, with a clause of FN-AB's predicate that has its own positive and near
   misses.
+  **And a second verdict, and a fourth broker** (the second review of that pass): a stop
+  that was kept is cancelled (`I8/unneeded`, under `position-late` and `exec-late`, and in
+  the nominal world on both trees), for which FN-A and FN-AB would EACH need an I8 clause
+  of their own; and against `cancel-late` an exit is deferred where it was placed. The
+  family would need an entry with attached legs among its first symbols and a cancel among
+  its middle ones, which the lag family does not have, and the fourth broker.
+* **The rule that reads a put-back, restated to decision 4; and put-backs beyond the prompt
+  broker.** `Spec._put_back` is behind the decision in two places (a put-back with the
+  request's own type and price; a put-back clamped to the position): section 10, "What a
+  put-back brings back". The revision is a four-point one with teeth of its own, and with
+  it go: a family of rejections against `cancel-late` (FN-E on the direct and the approve
+  door is pinned by two sequences and no record), from a long of 37 (the clamp), and with
+  a direct order through zero (FN-AE's question at the direct door). Question 142
+  (BUG-216) is the owner's to answer first: what a put-back does with an order whose
+  cancel the operator had asked for.
+* **A direct order that contradicts itself (D79, decision 6), judged.** By the review's
+  hand replay, not held by any test of the model: a direct SELL of 150 that states both
+  market and a limit, 100 held, is placed for its reducing 100 and its opening part is not
+  sent (PARTIAL), and the specification says `I12/unplaced` where the trunk before placed
+  both parts. No symbol of the catalogue asks for such an order. It is a second place
+  where a rule and a built decision disagree.
 * **Predicates for what BUG-69 made worse, and D07b left.** The two exits that are refused
   while a first setup is owed, and for good once the process has restarted (section 10,
   "Made worse by a merged unit"), are pinned by their lines. In a record FN-I's and FN-A's predicates answer for them, because the record of a
@@ -1729,6 +1905,10 @@ Stated so that nothing above is read as covering them.
   (so it has none), and no world has a stream, a halt or a loss: only the unset sentinel is
   played. A world for each, and a gateway that can say another type, would hold the rule;
   that a quote is typed LIVE at all rests on the unit's report of its paper check.
+  **What that hides for an EXIT**: D60 can refuse a genuine close that is read as an
+  opening (a position report that is behind: FN-A's mirror) on an old or untyped quote,
+  where the nominal world used to place it. With no such quote in any world the model
+  cannot see it.
 * **The owner's reading of the reach ledger's lines.** Every line says it has not been
   reviewed by the owner; the 251 of the two trunks say so too.
 * **Triage of the findings.** Each is to be fixed, with its own regression test, or signed
