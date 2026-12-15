@@ -156,7 +156,13 @@ CATALOGUE = {
     ('trader/sdk.py', 'MMR.reject'): ['dead'],
     ('trader/sdk.py', 'MMR.compute_resize_plan'): ['finished'],
     ('trader/sdk.py', 'MMR.status'): ['finished'],
-    ('trader/strategy/auto_executor.py', '<module>'): ['working'],            # _WORKING_STATUSES
+    # Integration, batch 12 (unit D117, BUG-81: `strategies adopt` shows the stop it would tie): the
+    # trigger of a working order is read off trades that have not ended.
+    ('trader/sdk.py', 'MMR.working_order_trigger'): ['finished'],
+    # _WORKING_STATUSES; and, integration, batch 12 (unit D117, BUG-81: a restored holding whose stop is on
+    # record but not tied to it), _ENDED_STATUSES and _CANCELLED_STATUSES - a stop that is over, and one
+    # that ended without filling (the one a full close is sent for and a new stop replaces).
+    ('trader/strategy/auto_executor.py', '<module>'): ['working', 'finished', 'dead'],
     ('trader/strategy/auto_executor.py', 'AutoExecutor._reconcile_intent'): ['finished', 'filled'],
     ('trader/strategy/auto_executor.py', 'AutoExecutor._adopt_observed_protectives'): ['finished', 'finished'],
     ('trader/strategy/auto_executor.py', 'AutoExecutor._protective_rows'): ['working'],
