@@ -1982,10 +1982,12 @@ class StrategyRuntime():
     def _refresh_management_contexts(self):
         records = self.auto_executor.managed_positions()
         contexts = {}
+        taken_from_loaded = []
         for record in records:
             name, conid = record['strategy_name'], record['conid']
             seconds = record.get('bar_size_seconds')
             session_tz = record.get('session_tz')
+            unrecorded = seconds is None or session_tz is None
             if seconds is None or session_tz is None:
                 # The holding predates recorded exit policy. Its rule can only
                 # run with the deployed strategy's real interval and session:
@@ -2016,11 +2018,23 @@ class StrategyRuntime():
             ))
             context.disable()
             contexts[(name, conid)] = context
+            if unrecorded:
+                taken_from_loaded.append((name, conid, record.get('ownership_epoch'), seconds, session_tz))
             if (name, conid) not in getattr(self, '_managed_contexts', {}):
                 self._invalidate_history(conid, bar_size)
         self._managed_contexts = contexts
         # Last, after the contexts are in place: it only reports.
         self._note_policy_known(records)
+        # And after that: the interval and session this pass USED for a holding
+        # that records none are the loaded strategy's, and are handed to the
+        # executor to be written into the holding's record once (owner decision
+        # 58), on ITS worker. Only values a context was built on get here -
+        # never a default, never an entry that did not load. A later START in
+        # which the strategy does not load then finds them recorded.
+        record_exit_policy = getattr(self.auto_executor, 'record_exit_policy', None)
+        if callable(record_exit_policy):        # an executor double that records nothing has none
+            for handed in taken_from_loaded:
+                record_exit_policy(*handed)
 
     def _note_policy_unknown(self, name: str, conid: int) -> None:
         """Say, once per deferral, that a holding's time exits are deferred.

@@ -696,6 +696,12 @@ class AutoExecState:
             # migrated rows intentionally have no invented creation proof.
             conn.execute("ALTER TABLE auto_exec_positions ADD COLUMN IF NOT EXISTS ownership_epoch VARCHAR")
             conn.execute("ALTER TABLE auto_exec_positions ADD COLUMN IF NOT EXISTS ownership_started_at DOUBLE")
+            # The interval and session a holding's time exits are evaluated on,
+            # for a holding whose OPEN intent does not record them (adopted, or
+            # older than recorded policies). Written once, while its strategy
+            # is loaded (record_exit_policy); NULL = nothing recorded here.
+            conn.execute("ALTER TABLE auto_exec_positions ADD COLUMN IF NOT EXISTS exit_bar_size_seconds DOUBLE")
+            conn.execute("ALTER TABLE auto_exec_positions ADD COLUMN IF NOT EXISTS exit_session_tz VARCHAR")
             conn.execute("CREATE TABLE IF NOT EXISTS auto_exec_fill_progress "
                          "(intent_id VARCHAR PRIMARY KEY, quantity DOUBLE NOT NULL)")
             # Cost follows the exact inventory deltas and holding lifetime.
@@ -976,6 +982,31 @@ class AutoExecState:
                     'ownership_epoch': epoch, 'ownership_started_at': started}
         return self.db.execute_atomic(_adopt)
 
+    def record_exit_policy(self, strategy: str, conid: int, ownership_epoch: Optional[str],
+                           bar_size_seconds: float, session_tz: str) -> bool:
+        """Write the interval and session of an OPEN holding's time exits into
+        its row, ONCE (owner decision 58). True when this call wrote them.
+
+        Never an overwrite: a row that carries either field is left as it is.
+        Never another holding: the row must be the ownership epoch the caller
+        saw (a holding closed and opened again since is not that holding).
+        """
+        seconds, zone = float(bar_size_seconds), str(session_tz or '')
+        if not math.isfinite(seconds) or seconds <= 0 or not zone:
+            raise ValueError(f'not an exit policy: interval {bar_size_seconds!r}, session {session_tz!r}')
+
+        def _record(conn):
+            row = conn.execute(
+                "SELECT ownership_epoch, exit_bar_size_seconds, exit_session_tz FROM auto_exec_positions "
+                "WHERE strategy=? AND conid=? AND status='OPEN' LIMIT 1", [strategy, conid]).fetchone()
+            if row is None or row[0] != ownership_epoch or row[1] is not None or row[2] is not None:
+                return False
+            conn.execute(
+                "UPDATE auto_exec_positions SET exit_bar_size_seconds=?, exit_session_tz=? "
+                "WHERE strategy=? AND conid=? AND status='OPEN'", [seconds, zone, strategy, conid])
+            return True
+        return self.db.execute_atomic(_record)
+
     def record_add(self, strategy: str, conid: int, quantity_delta: float, bar_ts,
                    proposal_id: Optional[int],
                    close_by_time: Optional[dt.time], max_hold_bars: Optional[int]):
@@ -1017,13 +1048,15 @@ class AutoExecState:
         def _read(conn):
             rows = conn.execute(
                 "SELECT strategy, conid, quantity, entry_bar_ts, protective_order_id, "
-                "close_by_time, max_hold_bars, proposal_id, ownership_epoch, ownership_started_at "
+                "close_by_time, max_hold_bars, proposal_id, ownership_epoch, ownership_started_at, "
+                "exit_bar_size_seconds, exit_session_tz "
                 "FROM auto_exec_positions WHERE status='OPEN'").fetchall()
             positions = [dict(strategy=row[0], conid=int(row[1]), quantity=float(row[2]),
                               entry_bar_ts=row[3], protective_order_id=row[4],
                               close_by_time=dt.time.fromisoformat(row[5]) if row[5] else None,
                               max_hold_bars=row[6], proposal_id=row[7],
-                              ownership_epoch=row[8], ownership_started_at=row[9]) for row in rows]
+                              ownership_epoch=row[8], ownership_started_at=row[9],
+                              bar_size_seconds=row[10], session_tz=row[11]) for row in rows]
             owners = {(row['strategy'], row['conid']) for row in positions}
             ids = [intent['intent_id'] for intent in intents
                    if (intent['strategy'], intent['conid']) in owners]
@@ -1806,6 +1839,27 @@ class AutoExecutor:
             self._management_queued = True
         self.start()
         self._queue.put(ManagementWork())
+
+    def record_exit_policy(self, strategy_name: str, conid: int, ownership_epoch: Optional[str],
+                           bar_size_seconds: float, session_tz: str) -> None:
+        """Loop-safe: hand the worker the interval and session the runtime has
+        just used for a holding that records none (owner decision 58).
+
+        Nothing is written here and no work is queued: the next management
+        pass (the service submits one every second) - on the worker, past the
+        account gate - writes them into the holding's row, once
+        (``_record_exit_policies``). From the next start of the service the
+        holding is one WITH a recorded policy, whether or not its strategy
+        loads then; this process goes on reading it as it found it
+        (``_load_open_view``).
+        """
+        if self._account_frozen() is not None:
+            return          # another account's holdings: nothing of them is written
+        key = (strategy_name, int(conid))
+        with self._view_lock:
+            if key + (ownership_epoch,) in self._volatile('_exit_policies_recorded_here', set):
+                return      # this process has written it: the runtime asks every second until a restart
+            self._volatile('_exit_policies_handed', dict)[key] = (ownership_epoch, bar_size_seconds, session_tz)
 
     def managed_positions(self) -> list[dict]:
         """Loop-safe management metadata for active and retired deployments."""
@@ -2874,6 +2928,8 @@ class AutoExecutor:
         positions, checkpoints = self.state.ownership_snapshot(intents)
         view = {}
         managed = []
+        with self._view_lock:
+            recorded_here = set(self._volatile('_exit_policies_recorded_here', set))
         for position in positions:
             strategy, conid = position['strategy'], position['conid']
             entry_bar_ts = position['entry_bar_ts']
@@ -2882,6 +2938,13 @@ class AutoExecutor:
                              if (row['strategy'], row['conid']) == (strategy, conid)]
             history = [row for row in owned_intents if row['kind'] == 'OPEN']
             payload = history[-1]['payload'] if history else {}
+            # The interval and session recorded with the holding itself
+            # (record_exit_policy), for a holding whose OPEN intent states
+            # none. Those this process wrote are read from its next start on:
+            # while it runs the holding stays what it was found as - its
+            # policy the loaded strategy's, its time exits deferred (and said
+            # so) when none is loaded, carried by the retired deployment.
+            written = {} if (strategy, conid, position.get('ownership_epoch')) in recorded_here else position
             managed.append(dict(strategy_name=strategy, conid=conid,
                                 quantity=position['quantity'],
                                 proposal_id=position['proposal_id'],
@@ -2894,8 +2957,11 @@ class AutoExecutor:
                                 # here ran a daily strategy's max_hold_bars as
                                 # minutes and close_by_time in UTC; the runtime
                                 # now falls back to the loaded strategy or defers.
-                                bar_size_seconds=payload.get('bar_size_seconds'),
-                                session_tz=payload.get('session_tz'),
+                                bar_size_seconds=(payload.get('bar_size_seconds')
+                                                  if payload.get('bar_size_seconds') is not None
+                                                  else written.get('bar_size_seconds')),
+                                session_tz=(payload.get('session_tz') if payload.get('session_tz') is not None
+                                            else written.get('session_tz')),
                                 close_by_time=position['close_by_time'],
                                 max_hold_bars=position['max_hold_bars'],
                                 fill_checkpoints={row['intent_id']: checkpoints.get(row['intent_id'], 0.0)
@@ -2957,7 +3023,42 @@ class AutoExecutor:
             except Exception:
                 logging.exception('auto-executor: stop repair failed for %s/%s; other holdings continue',
                                   strategy, conid)
+        self._record_exit_policies()
         self._load_open_view()
+
+    def _record_exit_policies(self) -> None:
+        """Write the exit policies the runtime handed over into their
+        holdings' rows, once each (``record_exit_policy``).
+
+        On the worker, at the end of a management pass that passed the account
+        gate, after every close and stop of the pass. It only records: nothing
+        in this pass is evaluated on it, and a write that fails is said and
+        asked for again by the runtime's next hand-over.
+        """
+        with self._view_lock:
+            handed = self._volatile('_exit_policies_handed', dict)
+            pending = list(handed.items())
+            handed.clear()
+        if self._account_frozen() is not None:
+            return
+        failed = self._volatile('_exit_policy_failures_said', set)
+        for (strategy, conid), (epoch, seconds, session_tz) in pending:
+            try:
+                if self.state.record_exit_policy(strategy, conid, epoch, seconds, session_tz):
+                    with self._view_lock:
+                        self._volatile('_exit_policies_recorded_here', set).add((strategy, conid, epoch))
+                    logging.info(
+                        'auto-executor: the exit policy of %s conId %s is recorded with the holding: %gs bars, '
+                        'session %s (the interval and session of the strategy loaded under its name). From the '
+                        'next start of the strategy service its time exits are evaluated on them, whether or '
+                        'not that strategy loads then', strategy, conid, seconds, session_tz)
+                failed.discard((strategy, conid))
+            except Exception:
+                if (strategy, conid) not in failed:     # the runtime hands it over again every second
+                    failed.add((strategy, conid))
+                    logging.warning('auto-executor: the exit policy of %s conId %s could not be recorded with the '
+                                    'holding; it is asked for again while its strategy is loaded', strategy, conid,
+                                    exc_info=True)
 
     def _isolated(self, what: str, intent: dict, step: Callable[[dict], Any]) -> None:
         try:
