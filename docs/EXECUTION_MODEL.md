@@ -382,7 +382,21 @@ and the soak's walks (two to five minutes); the kill matrix is 81 rows (71 kills
 declared gaps and 4 controls) and 91 runs. On the trunk the whole matrix took 163 minutes
 with four runs at a time, at a load of 30 to 100 (2026-12-15): every row was what it is
 declared to be but one, S11, whose seed had been re-anchored in a function the risk gate
-reads as well; made at the chokepoint's own rule, it is killed.
+reads as well; made at the chokepoint's own rule, it is killed. It was run whole a second
+time that day, with S11 made there and the two sequences that are pinned against BUG-69
+among the 513 tests of tier 1 that every seed is run against: 115 minutes with four runs
+at a time, at a load of 22 to 83, and **every one of the 81 rows was what it is declared
+to be** (71 killed; the six declared gaps as they are declared, five red with the rule
+unnamed and one that nothing sees; the 4 controls quiet). It ran on a copy of the tree as it was eight commits before the one that put this
+sentence here; none of the seven between them touches a file a run of the matrix reads
+(they are the reach ledger and its tests, the soak, and this manual and its tests).
+
+**The reach ledger's check on the trunk** (`scripts/execution_reach.py check`: the whole
+of tier 2 measured again, branch by branch, and each of the ledger's 38 probes played) took
+69 minutes in two processes that afternoon, at a load of 25 to 75, and ended with "tier 2
+of the exploration is its ledger, and each of the ledger's 38 probes takes its branch":
+431 of 750, to the digest. The 24 minutes of the table of commands are four processes on
+the machine as it was on 2026-12-12.
 
 ---
 
