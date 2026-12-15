@@ -183,7 +183,7 @@ this trunk: two said that the status of a flip's opening half is read off the wo
 refusal (BUG-180 closed that, and the three requests that used to take those branches by
 a NAME are held to not taking them), found by those requests; one said that a close
 refused while a setup is owed is refused "for good", found by reading the unit that
-remembers it (decision 17a). 36 lines of the kind that names a request rest on reading
+remembers it (decision 17a). 37 lines of the kind that names a request rest on reading
 alone, and are a list (``test_the_lines_that_nothing_plays_are_counted_by_what_holds_them``).
 One of the probes that came with this ledger, judged strictly as every probe that nobody
 else plays is, shows a verdict: a pinned finding's own (FN-AE), on the direct path.
@@ -570,14 +570,14 @@ COMES_TO = [
 # catalogue can spell (played); what a later component is to bring (the line says which, in a field); a symbol
 # nobody has planned (a request no symbol makes, a broker the simulated gateway is not); a cell of the chokepoint
 # table (played); out of scope, and taken by nothing in the model.
-LINES = (39, 170, 133, 15, 164)
+LINES = (39, 169, 134, 15, 164)
 # ... and, of those, the 100 that were written (or written again) when the ledger was taken on the first trunk
 # and still stand (they were 130, and 119 on the second), the 118 that were written (or written again) when it
 # was taken on the trunk of fast-batch-17 and still stand (they were 132), and the 156 that were written (153) or
 # written again (3) when it was taken on the trunk of fast-batch-26.
 TRUNK_LINES = (2, 53, 21, 1, 23)
 SECOND_TRUNK_LINES = (10, 54, 26, 0, 28)
-THIRD_TRUNK_LINES = (17, 34, 58, 0, 47)
+THIRD_TRUNK_LINES = (17, 33, 59, 0, 47)
 # One number for the reached half: every branch that ran, in how many scenarios, first in which sequence
 # (``reach.reach_digest``). It is what `check` prints of a whole measurement, and what the whole measurement of
 # 2026-12-16 on the trunk of fast-batch-26 came to: so a count or a first sequence that is edited in the file,
@@ -3576,8 +3576,8 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     """Every branch that did not run, by the kind of line it has; and of the two kinds that carry
     no probe, what holds each line.
 
-    WHAT A LATER COMPONENT IS TO BRING: 170 lines, each of which says so in a field (``waits``)
-    and not only in its words: 158 name the faults component (a storage fault, a kill point
+    WHAT A LATER COMPONENT IS TO BRING: 169 lines, each of which says so in a field (``waits``)
+    and not only in its words: 157 name the faults component (a storage fault, a kill point
     inside a call, a second caller) and 18 the executor component (six name both). Nothing
     can hold them to what they name before it exists. What CAN be held is that nothing which
     is played takes one: no request here (above: a request takes nothing but what is listed
@@ -3609,8 +3609,8 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     left is what the ledger first said of those branches, the link dying inside the call
     (each of the requests is held to NOT taking them now).
 
-    They are 170 on the trunk of fast-batch-26 (158 name the faults component, 18 the
-    executor's, six both), and 34 of them were written when the ledger was taken there:
+    They are 169 on the trunk of fast-batch-26 (157 name the faults component, 18 the
+    executor's, six both), and 33 of them were written when the ledger was taken there:
     the kill points and the storage faults of the clauses that trunk's units added (a row
     claimed again for an exit, decision 17a; the quote of a part that arose under the lock;
     a protective order that raises after it read what it had displaced, BUG-223), and seven
@@ -3618,18 +3618,18 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     failed read is left as it was (decisions 6, 7 and 69: a position that is no number is
     the executor component's to inject).
 
-    A SYMBOL NOBODY HAS PLANNED: 133 lines. 97 are held to the request they name, by the
+    A SYMBOL NOBODY HAS PLANNED: 134 lines. 97 are held to the request they name, by the
     tests above; fifteen of those are the reduction coordinator's, of an order this client
     did not place (the owner's decision 12, D37 and D38), and are held to a second client
     connected by hand; sixteen are of a direct order that contradicts itself (decision 6),
     held to five requests made for the ledger of the trunk of fast-batch-26; one is the
-    reach that trunk LOST, held again by BUG-44's own example. THIRTY-SIX rest on reading
+    reach that trunk LOST, held again by BUG-44's own example. THIRTY-SEVEN rest on reading
     alone, and are named here so that they are a list and not a feeling. Eight were there
     before: each needs something the simulated gateway does not have (a second account, an
     order it reports in an OCA group, an order that has ended in its open-orders answer, a
     leg it ends inside the call while the entry stands, a read of every client's orders
     that it answers at the boot and not later), a database the code under test did not make,
-    or a configuration the service does not understand (no World has one). Twenty-eight
+    or a configuration the service does not understand (no World has one). Twenty-nine
     came with the trunk of fast-batch-26, and nobody has made what they name: an opening
     half that RAISES after its reducing half was placed (BUG-184: ten lines, of which one
     is the journal's; no request that raises with no fault was found); a proposal named by
@@ -3640,8 +3640,11 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     direct order that contradicts itself before any connection has completed its positions
     sync, or whose judging raises (three); the bookkeeping after an accepted stop raising
     (BUG-224: two); a login that does not manage the account (decision 66), a service
-    whose start left a finding (decision 15), a refusal remembered for ANOTHER intent, and
-    the second branch whose reach that trunk lost (a value no rate converts).
+    whose start left a finding (decision 15), a refusal remembered for ANOTHER intent, an
+    order the gate refuses whose position the broker reports during the waits before the
+    refusal (the catalogue has a broker whose report is late; the sequences that were tried
+    with it do not get there), and the second branch whose reach that trunk lost (a value
+    no rate converts).
 
     OUT OF SCOPE, with no cell of the table to show for it: 164 lines. 20 are held to the
     request they name (what the design leaves out of the loop, made by hand above, which
@@ -3653,7 +3656,7 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     _spelt, waiting, unplanned, table, apart, none = (of[kind] for kind in reach.KINDS)
     assert tuple(len(of[kind]) for kind in reach.KINDS[:5]) == LINES and none == set()
     assert {component: sum(1 for name in waiting if component in lines[name]['waits'])
-            for component in reach.LATER} == {'C17': 18, 'C18': 158}
+            for component in reach.LATER} == {'C17': 18, 'C18': 157}
     by_request = {branch for request in REQUESTS.values() for branch in request.takes}
     by_hand = {branch for request in OUT_OF_THE_LOOP.values() for branch in request.takes}
     assert not (by_request | by_hand) & waiting
@@ -3672,6 +3675,7 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
         'Trader._place_expressive_order :: if self._read_as_opening(contract, action, quantity) #1 -> true',
         'Trader._place_expressive_order :: if self._read_as_opening(contract, action, quantity) #1 -> false',
         'Trader._place_expressive_order :: if converted is not None #1 -> false',
+        'Trader._place_expressive_order :: if self._read_as_opening(contract, action, quantity) #3 -> false',
         'Trader._place_expressive_order :: if dead_legs #1 -> true',
         'Trader._place_flip_split :: except Exception #1 -> caught',
         'Trader._place_flip_split :: if str(ex) #1 -> true',
