@@ -7873,6 +7873,7 @@ class Trader():
         # belt-and-braces for the reverse failure.
         if not portfolio_items and self.portfolio.portfolio_items:
             portfolio_items = self.portfolio.get_portfolio_items()
+            self._say_summary_from_memory(portfolio_items)
 
         summary: List[PortfolioSummary] = []
         for portfolio_item in portfolio_items:
@@ -7890,6 +7891,54 @@ class Trader():
                 dailyPNL=find_pnl_or_nan(portfolio_item.account, portfolio_item.contract)
             ))
         return summary
+
+    def _say_summary_from_memory(self, remembered: list) -> None:
+        """One WARNING when the portfolio summary is answered from MMR's memory
+        and a remembered row claims a size (BUG-295).
+
+        ``ib.portfolio()`` listed nothing, and the cache answered in its
+        place: it never removes an entry and has no account filter, so its
+        rows can be shares sold while MMR was not listening, or another
+        account's. The rows are LISTED exactly as before (owner decision 11:
+        exits keep them); until this line the log said nothing about it - only
+        a read that RAISED was logged.
+
+        Named: every remembered row whose size is not zero, a row that states
+        no size included - symbol, conId, size, account. Rows of size zero are
+        the ordinary last marks of closed positions and are not named, so a
+        flat account says nothing. Said once per distinct set of such rows per
+        process: this runs on every reconcile of strategy_service (30 s) and
+        on every `mmr portfolio`.
+
+        A report only: it changes no row, and whatever goes wrong while the
+        line is composed is logged at DEBUG and costs the summary nothing.
+        """
+        try:
+            claimed = []
+            for item in remembered:
+                size = num(item.position)
+                if size == 0:
+                    continue
+                contract = item.contract
+                symbol = str(getattr(contract, 'localSymbol', '') or getattr(contract, 'symbol', '') or '?')
+                stated = 'no size stated' if size != size else f'size {size:.12g}'
+                claimed.append(f'{symbol} (conId {getattr(contract, "conId", "?")}, {stated}, '
+                               f'account {str(item.account)})')
+            if not claimed:
+                return
+            said = self.__dict__.setdefault('_summary_from_memory_said', set())
+            rows = frozenset(claimed)
+            if rows in said:
+                return
+            said.add(rows)
+            logging.warning(
+                'portfolio summary answered from memory: ib.portfolio() listed nothing, and %d remembered '
+                'row(s) claim a size the broker has not confirmed on this read: %s. They are listed as '
+                'before (`mmr portfolio`, `close` and `resize-positions` read them); `mmr positions` is '
+                'what an order is judged against. Said once for this set of rows.',
+                len(claimed), '; '.join(sorted(claimed)))
+        except Exception as ex:
+            logging.debug('the rows a portfolio summary took from memory could not be named: %s', ex)
 
     @staticmethod
     def routable_contract(contract: Contract) -> Contract:

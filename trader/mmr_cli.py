@@ -155,18 +155,27 @@ def _helper_cell(value):
     return value if isinstance(value, _Markup) else _cell(str(value))
 
 
-def print_df(df, title=None):
-    """Render a pandas DataFrame as a rich table (or JSON if _json_mode)."""
+def print_df(df, title=None, notes=None):
+    """Render a pandas DataFrame as a rich table (or JSON if _json_mode).
+
+    ``notes``: lines the command has to say about the rows (`mmr portfolio`:
+    which rows the positions read does not report). In JSON they are the
+    additive key ``notes`` of the one document, present only when there is
+    something to say; on the screen they are printed under the table, as text.
+    """
     if _json_mode:
-        if df is None or df.empty:
-            print(_json_dumps({"data": [], "title": title}))
-        else:
-            records = json.loads(df.to_json(orient='records', date_format='iso'))
-            print(_json_dumps({"data": records, "title": title}))
+        document = {"data": [], "title": title}
+        if df is not None and not df.empty:
+            document["data"] = json.loads(df.to_json(orient='records', date_format='iso'))
+        if notes:
+            document["notes"] = [str(note) for note in notes]
+        print(_json_dumps(document))
         return
 
     if df is None or df.empty:
         console.print("[dim]No data[/dim]")
+        for note in notes or ():
+            _print_words(note, 'yellow')
         return
 
     # Columns that benefit from wrapping (long text)
@@ -215,6 +224,8 @@ def print_df(df, title=None):
             console.print(table)
     else:
         console.print(table)
+    for note in notes or ():
+        _print_words(note, 'yellow')
 
 
 def print_dict(d, title=None):
@@ -267,8 +278,73 @@ def _position_return_pct(df):
     return pct.where(~short, 0 - pct)           # 0 - x, not -x: a short at its cost shows 0.00
 
 
-def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
-    """Build a renderable Group of portfolio cards from a DataFrame."""
+def _mark_unconfirmed_rows(mmr, df) -> list:
+    """`mmr portfolio`: mark the rows the positions read does not report (BUG-295).
+
+    The portfolio summary is answered from trader_service's memory when IB's
+    portfolio list is empty: shares sold while MMR was not listening, and
+    another account's rows, were shown exactly like holdings. Asks the SDK
+    which rows of ``df`` the server's positions read does not report
+    (``MMR.unconfirmed_portfolio_rows``: the raw read, which leaves the
+    prompt's row numbers alone) and writes the answer into ``df`` as the
+    column ``unconfirmed`` - a key of every row in ``--json``.
+
+    Returns the lines to print (``notes``): one when a row is marked, saying
+    that ``mmr positions`` is what the server judges an order against; one
+    when the positions could not be read, in which case NO row is marked and
+    ``df`` gets no column. No row is ever left out, and nothing is sent.
+    """
+    if df is None or df.empty or 'account' not in df.columns or 'conId' not in df.columns:
+        return []
+    try:
+        marks = mmr.unconfirmed_portfolio_rows(df)
+        if not isinstance(marks, list) or len(marks) != len(df) or not all(type(mark) is bool for mark in marks):
+            raise TypeError('the positions read gave no answer for each row')
+    except Exception as ex:
+        return [f'The positions could not be read ({type(ex).__name__}: {ex}), so no row is marked: any row '
+                f'here can be one the broker does not confirm. `mmr positions` is what the server judges an '
+                f'order against.']
+    df['unconfirmed'] = marks
+    marked = sum(marks)
+    if not marked:
+        return []
+    return [f'{marked} row{"" if marked == 1 else "s"} marked "not confirmed": the positions read does not report '
+            f'{"it" if marked == 1 else "them"} for the trading account (remembered from before - sold while MMR '
+            f'was not listening, perhaps - or another account\'s). `mmr positions` is what the server judges an '
+            f'order against.']
+
+
+def _is_marked(value) -> bool:
+    """Whether a cell of the column ``unconfirmed`` is a True: the mark, and
+    nothing that merely reads as true (a missing cell is NaN, and NaN does)."""
+    import numpy as np
+    return isinstance(value, (bool, np.bool_)) and bool(value)
+
+
+def _portfolio_table_frame(df):
+    """The frame `mmr portfolio --table` draws: ``df`` with the mark as words.
+
+    The column ``unconfirmed`` is drawn only when a row is marked ("not
+    confirmed" on that row, nothing on the others): a table with nothing to
+    mark is the table it always was. ``df`` itself - what ``--json`` prints -
+    is not changed.
+    """
+    if df is None or df.empty or 'unconfirmed' not in df.columns:
+        return df
+    shown = df.drop(columns=['unconfirmed'])
+    marks = [_is_marked(mark) for mark in df['unconfirmed']]
+    if any(marks):
+        shown['unconfirmed'] = ['not confirmed' if mark else '' for mark in marks]
+    return shown
+
+
+def _build_portfolio_cards(df, title='Portfolio', account_summary=None, notes=None):
+    """Build a renderable Group of portfolio cards from a DataFrame.
+
+    A row whose ``unconfirmed`` is True (`mmr portfolio`: the positions read
+    does not report it) says so on its card; ``notes`` are printed under the
+    cards, as text.
+    """
     from rich.console import Group
     import math
 
@@ -320,6 +396,8 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
         lines.append(f'\n  Return: ')
         lines.append(f'{pct_sign}{_fmt(pct)}%', style=pnl_color)
         lines.append(f'    cId: {con_id}', style='dim')
+        if _is_marked(row.get('unconfirmed')):
+            lines.append('\n  not confirmed by the positions read', style='yellow')
 
         border_color = 'green' if unrealized >= 0 else 'red'
         panel = Panel(lines, title=f'[bold]{escape(str(symbol))}[/bold]', border_style=border_color, width=40)
@@ -356,15 +434,19 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None):
         Text(''),
         Columns(panels, padding=(0, 1)),
         Text(''),
+        *[Text(str(note), style='yellow') for note in notes or ()],
     )
 
 
-def print_portfolio_cards(df, title='Portfolio'):
-    """Render portfolio as cards — one panel per position, readable in narrow terminals."""
+def print_portfolio_cards(df, title='Portfolio', notes=None):
+    """Render portfolio as cards — one panel per position, readable in narrow terminals.
+
+    ``notes``: see ``print_df`` (the key ``notes`` of the JSON document; lines
+    under the cards on the screen)."""
     if _json_mode:
-        print_df(df, title=title)
+        print_df(df, title=title, notes=notes)
         return
-    console.print(_build_portfolio_cards(df, title=title))
+    console.print(_build_portfolio_cards(df, title=title, notes=notes))
 
 
 def print_list(items, title=None):
@@ -2691,16 +2773,20 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
     try:
         if cmd in ('portfolio', 'p'):
             df = mmr.portfolio()
+            notes = []
             if not df.empty:
                 if 'position' in df.columns:
                     df = df[df['position'] != 0].reset_index(drop=True)
                 if 'avgCost' in df.columns and 'mktPrice' in df.columns:
                     df['%'] = _position_return_pct(df)
                 df.insert(0, '#', range(1, len(df) + 1))
+                # Which of these rows the broker does not confirm: a report
+                # beside the rows, never a filter (every row stays listed).
+                notes = _mark_unconfirmed_rows(mmr, df)
             if getattr(args, 'table', False):
-                print_df(df, title='Portfolio')
+                print_df(df if _json_mode else _portfolio_table_frame(df), title='Portfolio', notes=notes)
             else:
-                print_portfolio_cards(df, title='Portfolio')
+                print_portfolio_cards(df, title='Portfolio', notes=notes)
 
         elif cmd in ('positions', 'pos'):
             df = mmr.positions()

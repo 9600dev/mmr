@@ -941,6 +941,43 @@ class MMR:
             }
         return df
 
+    def unconfirmed_portfolio_rows(self, portfolio: pd.DataFrame) -> List[bool]:
+        """For each row of a ``portfolio()`` frame, in its order: True when the
+        server's positions read does NOT report that row (BUG-295).
+
+        The portfolio summary is answered from trader_service's memory when
+        IB's portfolio list is empty, and that memory never removes an entry
+        and has no account filter: a row can be shares sold while MMR was not
+        listening, or another account's. The positions read
+        (``get_positions``: the trading account's rows, and empty once the
+        connection has synced and the account is flat) is what the server
+        judges an order against. A row is reported when that read carries
+        its account and conId with a size other than zero.
+
+        A REPORT, never a filter: no row is dropped here or anywhere (owner
+        decision 11 keeps the remembered rows for exits), and a mark says
+        what the positions read reported, not that the row is wrong - it can
+        itself be behind for a moment after a fill.
+
+        This is the RAW read. ``positions()`` rewrites the row numbers of the
+        interactive prompt (``_position_map``); this leaves them alone, so
+        ``close N`` goes on meaning row N of the table that was shown.
+        Raises what the read raises: positions that cannot be read mark
+        nothing, and the caller says so.
+        """
+        reported = set()
+        for p in self._rpc.rpc(return_type=list[Position]).get_positions():
+            # Position is a NamedTuple; msgpack may deserialize as a plain list
+            if isinstance(p, (list, tuple)) and not hasattr(p, 'account'):
+                account, contract, position = p[0], p[1], p[2]
+            else:
+                account, contract, position = p.account, p.contract, p.position
+            if num(position) == 0:
+                continue        # a row that says "none held" confirms no holding
+            reported.add((str(account), str(self._extract_contract(contract)['conId'])))
+        return [(str(account), str(con_id)) not in reported
+                for account, con_id in zip(portfolio['account'], portfolio['conId'])]
+
     def _approval_required(self) -> bool:
         """Whether the running trader_service gates opens behind an approved
         proposal. Asked of the service (its effective value, env overrides
