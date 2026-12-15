@@ -873,23 +873,35 @@ class MMR:
 
     @staticmethod
     def _extract_contract(contract) -> dict:
-        """Extract contract fields whether it's a Contract object or a dict."""
+        """Extract contract fields whether it's a Contract object or a dict.
+
+        ``multiplier`` is the text the contract states ('' for a stock, '100'
+        for an equity option): what one unit of the contract controls."""
         if isinstance(contract, dict):
             return {
                 'conId': contract.get('conId', ''),
                 'symbol': contract.get('localSymbol') or contract.get('symbol', ''),
                 'secType': contract.get('secType', ''),
                 'currency': contract.get('currency', ''),
+                'multiplier': str(contract.get('multiplier', '') or '').strip(),
             }
         return {
             'conId': contract.conId,
             'symbol': contract.localSymbol or contract.symbol,
             'secType': contract.secType,
             'currency': contract.currency,
+            'multiplier': str(getattr(contract, 'multiplier', '') or '').strip(),
         }
 
     def portfolio(self) -> pd.DataFrame:
-        """Portfolio with P&L (matches the old ``portfolio`` CLI command)."""
+        """Portfolio with P&L (matches the old ``portfolio`` CLI command).
+
+        The last two columns say what kind of holding a row is: ``secType``
+        and ``multiplier``, the contract's own text ('' for a stock, '100'
+        for an equity option). For a contract with a multiplier IB reports
+        ``avgCost`` per CONTRACT and ``mktPrice`` per UNIT, so the two are
+        not in one unit and no return can be read off them (BUG-405: the
+        command line prints "n/a" for such a row)."""
         summaries = self._rpc.rpc(
             return_type=list[PortfolioSummary]
         ).get_portfolio_summary()
@@ -918,6 +930,8 @@ class MMR:
                 'unrealizedPNL': unrealized,
                 'realizedPNL': realized,
                 'dailyPNL': daily,
+                'secType': con.get('secType', ''),
+                'multiplier': con.get('multiplier', ''),
             })
 
             # Cache the raw contract for close_position (avoids re-resolution

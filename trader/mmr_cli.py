@@ -183,7 +183,9 @@ def print_df(df, title=None, notes=None):
 
     table = Table(title=title, show_lines=False, expand=True)
     for col in df.columns:
-        justify = 'right' if df[col].dtype in ('float64', 'int64', 'float32', 'int32') else 'left'
+        # ('%': the portfolio's Return % holds "n/a" beside its numbers for a
+        # contract with a multiplier, and stays a column of numbers on screen)
+        justify = 'right' if df[col].dtype in ('float64', 'int64', 'float32', 'int32') or str(col) == '%' else 'left'
         if col in wrap_cols:
             table.add_column(str(col), justify=justify, no_wrap=False, ratio=2, min_width=20)
         else:
@@ -262,20 +264,86 @@ def _position_return_pct(df):
     never the size of the figure, and a short at its cost shows 0.00, never
     -0.00.
 
-    The sign is asserted for rows whose cost and price are in one unit: stock
+    The figure is given for rows whose cost and price are in one unit: stock
     and forex. For an option or a future IB's average cost includes the
-    multiplier and the market price does not, so the figure is meaningless
-    there on either side, before and after this (a short option reads about
-    +99% where it read about -99%).
+    multiplier and the market price does not, so the expression read about
+    -99% for every such position bought and about +99% for every one written
+    (BUG-405). Such a row (``_return_not_shown``) has NO figure - NaN here,
+    null in ``--json``, "n/a" on the screen - until the unit of IB's average
+    cost for a derivative has been measured and the figure can be computed on
+    one unit. A frame that carries neither ``secType`` nor ``multiplier`` is
+    read as it always was.
     """
     import pandas as pd
 
     pct = ((df['mktPrice'] - df['avgCost']) / df['avgCost'] * 100).round(2)
     try:
         short = (pd.to_numeric(df['position'], errors='coerce') < 0).fillna(False).to_numpy(dtype=bool)
+        pct = pct.where(~short, 0 - pct)        # 0 - x, not -x: a short at its cost shows 0.00
     except Exception:       # no position column, or one no number can be read from: no row is known to be short
-        return pct
-    return pct.where(~short, 0 - pct)           # 0 - x, not -x: a short at its cost shows 0.00
+        pass
+    not_shown = _return_not_shown(df)
+    if any(not_shown):
+        pct = pct.where([not row for row in not_shown])
+    return pct
+
+
+def _cost_is_per_contract(multiplier, sec_type) -> bool:
+    """Whether a holding's cost and price are in different units, from what its
+    contract states.
+
+    IB reports the average cost of a contract with a multiplier per CONTRACT
+    and its market price per UNIT. A multiplier that is stated and is not the
+    number one says so ('100', '50' - and also text that is no number, zero
+    or a negative: a multiplier that cannot be read as one is not one, the
+    rule of ``auto_executor._multiplier_other_than_one``). A contract that
+    states none is one unit - a stock, a forex pair - unless it is an option
+    or a future, whose size is then not known to be one (the rule of
+    ``TradeExecutioner._multiplier``).
+    """
+    blank = multiplier is None or (isinstance(multiplier, float) and multiplier != multiplier)
+    text = '' if blank else str(multiplier).strip()
+    if not text:
+        return str(sec_type or '').strip().upper() in ('OPT', 'FUT', 'FOP')
+    try:
+        return float(text) != 1.0
+    except ValueError:
+        return True
+
+
+def _return_not_shown(df) -> list:
+    """Per row of a portfolio frame: True when no Return % can be read off its
+    cost and price (``_cost_is_per_contract``).
+
+    Reads the columns ``multiplier`` and ``secType`` the SDK's frame carries.
+    A frame with neither, or one whose columns cannot be read row by row,
+    marks no row: reading them cannot raise - the column is display, and an
+    exception here would cost the operator the whole `portfolio` and end
+    `watch`.
+    """
+    rows = 0 if df is None else len(df)
+    try:
+        columns = []
+        for name in ('multiplier', 'secType'):
+            column = df[name] if name in df.columns else None
+            cells = [None] * rows if column is None else list(column) if getattr(column, 'ndim', 0) == 1 else None
+            if cells is None or len(cells) != rows:
+                return [False] * rows
+            columns.append(cells)
+        return [_cost_is_per_contract(multiplier, kind) for multiplier, kind in zip(*columns)]
+    except Exception:
+        return [False] * rows
+
+
+def _return_notes(df) -> list:
+    """The line `portfolio` and `watch` print when a row has no Return %."""
+    if df is None or df.empty or '%' not in df.columns:
+        return []
+    rows = sum(_return_not_shown(df))
+    if not rows:
+        return []
+    return [f'Return % is n/a for {rows} row{"" if rows == 1 else "s"}: a contract with a multiplier (an option, a '
+            f'future). IB reports its cost per contract and its price per unit, and the two give no return.']
 
 
 def _mark_unconfirmed_rows(mmr, df) -> list:
@@ -322,19 +390,26 @@ def _is_marked(value) -> bool:
 
 
 def _portfolio_table_frame(df):
-    """The frame `mmr portfolio --table` draws: ``df`` with the mark as words.
+    """The frame `mmr portfolio --table` draws: ``df`` with its marks as words.
 
     The column ``unconfirmed`` is drawn only when a row is marked ("not
-    confirmed" on that row, nothing on the others): a table with nothing to
-    mark is the table it always was. ``df`` itself - what ``--json`` prints -
-    is not changed.
+    confirmed" on that row, nothing on the others), and the Return % of a
+    row that has none (``_return_not_shown``) is drawn as "n/a": a table with
+    nothing to mark is the table it always was. ``df`` itself - what
+    ``--json`` prints - is not changed.
     """
-    if df is None or df.empty or 'unconfirmed' not in df.columns:
+    if df is None or df.empty:
         return df
-    shown = df.drop(columns=['unconfirmed'])
-    marks = [_is_marked(mark) for mark in df['unconfirmed']]
-    if any(marks):
-        shown['unconfirmed'] = ['not confirmed' if mark else '' for mark in marks]
+    # The kind of holding and the multiplier are what "n/a" is decided from;
+    # the table keeps the columns it had.
+    shown = df.drop(columns=[name for name in ('unconfirmed', 'secType', 'multiplier') if name in df.columns])
+    not_shown = _return_not_shown(df)
+    if '%' in shown.columns and any(not_shown):
+        shown['%'] = ['n/a' if no_figure else figure for no_figure, figure in zip(not_shown, shown['%'])]
+    if 'unconfirmed' in df.columns:
+        marks = [_is_marked(mark) for mark in df['unconfirmed']]
+        if any(marks):
+            shown['unconfirmed'] = ['not confirmed' if mark else '' for mark in marks]
     return shown
 
 
@@ -342,7 +417,8 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None, notes=No
     """Build a renderable Group of portfolio cards from a DataFrame.
 
     A row whose ``unconfirmed`` is True (`mmr portfolio`: the positions read
-    does not report it) says so on its card; ``notes`` are printed under the
+    does not report it) says so on its card; a row with no Return %
+    (``_return_not_shown``) shows "n/a"; ``notes`` are printed under the
     cards, as text.
     """
     from rich.console import Group
@@ -365,7 +441,9 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None, notes=No
     if 'symbol' in df.columns:
         df = df.sort_values('symbol', key=lambda s: s.str.upper()).reset_index(drop=True)
 
-    for _, row in df.iterrows():
+    not_shown = _return_not_shown(df)       # after the sort: one answer per card, in the cards' order
+
+    for index, (_, row) in enumerate(df.iterrows()):
         symbol = row.get('symbol', '?')
         position = row.get('position', 0)
         mkt_price = row.get('mktPrice', 0)
@@ -394,7 +472,10 @@ def _build_portfolio_cards(df, title='Portfolio', account_summary=None, notes=No
         lines.append(f'  Daily: ')
         lines.append(f'{_fmt(daily):>9}', style=daily_color)
         lines.append(f'\n  Return: ')
-        lines.append(f'{pct_sign}{_fmt(pct)}%', style=pnl_color)
+        if not_shown[index]:
+            lines.append('n/a', style='dim')    # cost per contract, price per unit: no return to read off them
+        else:
+            lines.append(f'{pct_sign}{_fmt(pct)}%', style=pnl_color)
         lines.append(f'    cId: {con_id}', style='dim')
         if _is_marked(row.get('unconfirmed')):
             lines.append('\n  not confirmed by the positions read', style='yellow')
@@ -2782,7 +2863,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 df.insert(0, '#', range(1, len(df) + 1))
                 # Which of these rows the broker does not confirm: a report
                 # beside the rows, never a filter (every row stays listed).
-                notes = _mark_unconfirmed_rows(mmr, df)
+                notes = _mark_unconfirmed_rows(mmr, df) + _return_notes(df)
             if getattr(args, 'table', False):
                 print_df(df if _json_mode else _portfolio_table_frame(df), title='Portfolio', notes=notes)
             else:
@@ -16361,7 +16442,8 @@ def _handle_watch(mmr: MMR, args: argparse.Namespace | None = None):
                 except Exception:
                     pass
 
-                live.update(_build_portfolio_cards(df, title='Portfolio (live)', account_summary=account_summary))
+                live.update(_build_portfolio_cards(df, title='Portfolio (live)', account_summary=account_summary,
+                                                   notes=_return_notes(df)))
                 time.sleep(1)
     except KeyboardInterrupt:
         pass

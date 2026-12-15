@@ -28,13 +28,13 @@ What is held here:
     placed from the view, through the real order stack - run once more, with
     the figure every view showed (the last section).
 
-NOT fixed, and not asserted to be right: the figure of a contract with a
-multiplier. IB's average cost of an option or a future includes the multiplier
-and its market price does not, so the figure is no return on either side - a
-long call that has gained a quarter reads -98.75%. The sign of a SHORT row of
-that kind is turned like any other (it read about -99% and reads about +99%):
-disclosed, pinned at the end so that the decision about non-stock instruments
-(18) is a visible change, and nothing more.
+A contract with a multiplier has NO figure (BUG-405, the record at the end
+rewritten). IB's average cost of an option or a future includes the multiplier
+and its market price does not, so the expression was no return on either
+side - a long call that had gained a quarter read -98.75%, and with the sign of
+a short turned a written one read +98.75%. That was pinned here "as it is"
+when the sign was repaired; both commands now show "n/a" for such a row
+(tests/test_return_pct_cost_and_price_units.py), and the record says so.
 """
 import decimal
 import io
@@ -395,24 +395,31 @@ def test_the_column_is_made_by_one_function_for_both_commands(operator, monkeypa
 
 
 # ---------------------------------------------------------------------------
-# Not fixed: a contract with a multiplier
+# A contract with a multiplier has no figure
 # ---------------------------------------------------------------------------
 
 def test_what_the_figure_reads_for_an_option_on_either_side_is_not_a_return():
     """A call bought (or written) at 2.00 and marked at 2.50. IB's average cost is per
-    CONTRACT, 200.00; the market price is per share. The long has gained a quarter and reads
-    -98.75%; the short has lost a quarter and reads +98.75% (it read -98.75% before the sign
-    of a short was fixed). Neither is the position's return: pinned as it is, for decision 18."""
+    CONTRACT, 200.00; the market price is per share. The long has gained a quarter and the
+    expression gives -98.75%; the short has lost a quarter and it gives +98.75% (-98.75%
+    before the sign of a short was fixed). Neither is the position's return. This test
+    recorded those two figures as what both commands showed ("pinned as it is"); since
+    BUG-405 a row the SDK's frame calls an option has no figure - "n/a" on the screen."""
     option = _book([(3.0, 200.0, 2.5), (-3.0, 200.0, 2.5)])
+    assert list(_as_it_was(option)) == [-98.75, -98.75]               # the expression, as it was
+    # A frame that says nothing about the kind of holding is read as it always was ...
     assert list(_return_pct(option)) == [-98.75, 98.75]
-    assert list(_as_it_was(option)) == [-98.75, -98.75]
+    # ... and the frame the SDK builds says it: the option row has no figure, on either side.
+    told = option.assign(secType='OPT', multiplier='100')
+    assert all(math.isnan(figure) for figure in _return_pct(told))
 
     desk = Desk(holdings=[Marked(AMD_CALL, -3.0, 2.5, cost=200.0, unrealized=-150.0)])
     with no_role_and_no_key():
         mmr, _rpc = sdk_over(desk)
         frame = mmr.portfolio()
+    assert list(frame['secType']) == ['OPT'] and list(frame['multiplier']) == ['100']
     frame['%'] = _return_pct(frame)
-    assert list(frame['%']) == [98.75] and list(frame['unrealizedPNL']) == [-150.0]
+    assert math.isnan(frame['%'].iloc[0]) and list(frame['unrealizedPNL']) == [-150.0]
 
 
 # ---------------------------------------------------------------------------
@@ -443,13 +450,21 @@ def test_the_view_the_operator_closed_from_showed_each_position_its_own_return(t
 
 
 def test_the_view_of_a_short_option_changed_too_and_its_close_did_not(tmp_path, monkeypatch, capsys):
-    """Disclosed with the repair: the figure of a contract with a multiplier is no return on
-    either side, and the sign of a SHORT option row is turned like any other (-98.75 before,
-    +98.75 now, for a call written at 2.00 and marked 2.50). The close is the same BUY 2."""
+    """The figure of a contract with a multiplier is no return on either side: for a call
+    written at 2.00 and marked 2.50 every view read -98.75, then +98.75 when the sign of a
+    short was turned (the record this test carried), and since BUG-405 shows no figure - NaN
+    in the frame of the cards, of --json and of `watch`, "n/a" in the frame --table draws.
+    The close is the same BUY 2."""
     floor, *_ = _run('view: a short option position, closed by conId', tmp_path, monkeypatch)
-    capsys.readouterr()
+    printed = capsys.readouterr().out
 
     assert len(floor.shown) == 4
     for frame in floor.shown:
-        assert list(frame['position']) == [-2.0] and list(frame['%']) == [98.75]
+        figure, = frame['%']
+        assert list(frame['position']) == [-2.0]
+        assert figure == 'n/a' or math.isnan(figure)
+    assert sorted(str(frame['%'].iloc[0]) for frame in floor.shown) == ['n/a', 'nan', 'nan', 'nan']
+    assert '98.75' not in printed
+    as_json = next(json.loads(line) for line in printed.splitlines() if line.startswith('{"data"'))
+    assert [row['%'] for row in as_json['data']] == [None]
     assert floor.sent() == [MKT('AUDIT', 'BUY', 2)]
