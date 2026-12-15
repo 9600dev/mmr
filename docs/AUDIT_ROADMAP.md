@@ -635,6 +635,12 @@ the paper gateway, several should be answered before a live gateway is armed.
   **2026-12-12, paper, gateway logged out AND its network cut:** the handshake
   timed out (`connected: false`, no farms, no events). A trader started then has
   no socket and states `down`. Still open for the state with the network up.
+  *2026-12-16 (remediation unit D29, `docs/REMEDIATION_2026-12.md`):* a part
+  of this is settled for a RECONNECT, not measured: the login is judged again
+  on every new connection, an empty account list is never taken for a wrong
+  login (it is asked again at each pulse), and a list that lacks the account
+  refuses every opening and says so at ERROR. What a logged-out gateway hands
+  a new connection is still not known.
 - **J2. Does a 1100 arrive DURING an internet cut longer than five minutes, and
   does the gateway then end behind the dialog?** The 2026-12-09 cut produced no
   1100 until the network returned. A longer one decides how often the
