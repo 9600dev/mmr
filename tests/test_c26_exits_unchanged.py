@@ -349,3 +349,57 @@ async def test_an_own_stop_is_put_back_after_a_rejected_replacement_beside_anoth
     assert cancels == [stop.order.orderId]
     assert placed == [('SELL', Decimal(60), 'TRAIL'), ('SELL', Decimal(60), 'STP')], placed
     assert 'Previous protective order(s) re-placed as' in result.error
+
+
+# ---------------------------------------------------------------------------
+# State 3 (the words of decision 158): the owner's own order, not yet acknowledged
+# ---------------------------------------------------------------------------
+
+def _ib_does_not_acknowledge(d, kind):
+    forward = d.ib.client.conn.sendMsg
+
+    def answering(frame):
+        message_id, payload = _decode(frame)
+        if message_id == PLACE_ORDER:
+            request = PlaceOrderRequest_pb2.PlaceOrderRequest.FromString(payload)
+            if request.order.orderType == kind:
+                d.gateway.frames.append(frame)
+                d.gateway.requests.append(message_id)
+                d.gateway.placed.append(request)
+                return None
+        return forward(frame)
+
+    d.ib.client.conn.sendMsg = answering
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('exit_', ['a plain close', 'a partial close', 'a position-crossing order', 'the direct door',
+                                   'a strategy\'s close', 'a protective stop'])
+async def test_an_exit_behind_its_owners_own_unacknowledged_order_is_deferred_as_before(desk, exit_):
+    """The owner's SELL 100 limit has been written and IB has said nothing
+    about it yet. The journal entry and the working order are both counted
+    (decision 158 is the owner's), so every exit of that owner is DEFERRED
+    and nothing reaches the broker. The unit changes the words of that
+    deferral and nothing else."""
+    d = desk()
+    owner = 'orb_aaa' if exit_ == 'a strategy\'s close' else ''
+    _ib_does_not_acknowledge(d, 'LMT')
+    sent = await d.trader.place_standalone_order(AAA, 'SELL', 100, 'LMT', limit_price=12.5, order_ref=owner)
+    _require(sent.is_success() and sent.obj.orderStatus.status == 'PendingSubmit',
+             f'premise: the limit was written and has no status yet ({sent.error})')
+    before = len(d.gateway.placed)
+
+    if exit_ == 'the direct door':
+        result = await _direct(d, 100)
+    elif exit_ == 'a protective stop':
+        result = await d.exit(AAA, 100, owner, kind='STP')
+    else:
+        quantity = {'a partial close': 40, 'a position-crossing order': 150}.get(exit_, 100)
+        result = await _approve(d, quantity, owner=owner or 'global')
+
+    error = str(result.error)
+    assert not result.is_success() and 'DEFERRED: SELL' in error and 'not placed: all 100 held are reserved by' in error
+    assert _wire(d, before) == ([], [])
+    assert sent.obj.orderStatus.status == 'PendingSubmit'
+    assert _filed(d) == ('RETRYABLE', 0)
+    assert getattr(result, 'not_submitted', False) is True
