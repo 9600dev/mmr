@@ -996,7 +996,13 @@ went out whole, and a third unit makes the service say "nothing was sent" of an 
 was sent and has filled, when it is asked again** (BUG-182, commit `4c78c290`). The
 specification has no verdict on either of those two: each is pinned to what is sent and
 what the caller is told, with a strict xfail, in the same section. Both were found by the
-review of the first account of that trunk, not by a run.
+review of the first account of that trunk, not by a run. **And what D41 lets through is
+not of one world: wherever no quote is to be had, a direct exit asked while a report of
+the fill before it is behind goes out for more than is left, where it waited; and one
+asked beside a resting exit the broker has not acknowledged is deferred, where it was
+placed** (the same
+section, "The extent of it": found by setting the two trees side by side over what no
+tier plays).
 
 `tests/test_execution_model_docs.py` holds this list to the tree: every finding id that
 appears in the harness is a row here, and every row is an id that appears there.
@@ -1181,8 +1187,10 @@ trees and differ in 76 caller actions, of which 74 say less with the same orders
 reduction left unplaced.
 
 **D41 (BUG-66), commit `34e9dbdb`** ("a reduction waits for no quote"; the owner's decision
-16a), **against FN-A.** Found by the reach ledger on the trunk of `fast-batch-17`: the
+16a), **against FN-A and FN-AB.** Found by the reach ledger on the trunk of `fast-batch-17`: the
 sequence was a probe of two of its lines, stopped taking their branch, and was looked at.
+It is of every world in which no quote is to be had, and not only of the probe's ("The
+extent of it", under the table).
 
 | Sequence | Before the unit | Since | Pinned as |
 |---|---|---|---|
@@ -1192,14 +1200,71 @@ sequence was a probe of two of its lines, stopped taking their branch, and was l
 **So the unit cuts an exit in that world as well as placing an opening.** The harm is
 FN-A's both times (its first row and its mirror: "refuses a genuine close as an open"),
 and of the first sequence FN-A's predicate answers for all three verdicts: the unit did
-not make the defect, it took away a wait in which, in this one world, the report used to
-arrive. Where a quote is to be had, both trees cut the exit to 100 alike. The decision
+not make the defect, it took away a wait in which, where no quote is to be had, the report
+used to arrive. Where a quote is to be had, both trees cut the exit to 100 alike. The decision
 that backs the unit is about what a reduction waits for, and says nothing of an order that
 has nothing left to reduce, nor of one that is a reduction by more than the report shows.
 No tier's record carries either (no world of the catalogue has both conditions; a record
 would show FN-A answering for the first and nothing at all of the second): the pins are
 the only place they are said. The second was not in the first account of this trunk: the
 review of the first found it, by turning the sequence round.
+
+**The extent of it: every world in which no quote is to be had, the catalogue's own among
+them, against a broker that is late.** The probe's world was where a probe happened to
+be. After the review the two trees were set side by side over what no tier plays, in
+three sweeps that are not part of the model. Each plays its sequences strictly, on the
+tree before the merge and on this trunk, in fourteen of the sixteen worlds that refuse
+new exposure with one thing wrong (not the two in which a start-up read goes unanswered)
+and in twelve put together from them, against all nine brokers (234 pairs of a world and
+a broker):
+
+| Sweep | Sequences in which every symbol applies, on each tree | Pairs in which a frame, a success or durable status, or a verdict differs |
+|---|---|---|
+| from a long of 100: a request; a fill or a partial fill; an exit or a protective order | 13,446 | 18 of 234 |
+| the same from a short of 100 | 7,254 | 18 of 234 |
+| from a long of 100: a working exit or stop, and a request at once | 18,018 | 10 of 234 |
+
+**Where the market is not silent, nothing differs**: no frame, no success or durable
+status and no verdict, in any of the sixteen such worlds against any broker (the worlds
+whose quote is -1 or unset are among them: there the answer comes at once). Every
+difference is in the ten worlds in which no quote is to be had (`quote-silent` alone, and
+with no gate, a breached loss limit, an unreadable PnL, a refused margin preview, a
+denying filter, the approver tier, a restore marker, a proposal asked for, the sessions
+shut) against three of the nine brokers: the ones whose position report
+(`position-late`), execution report (`exec-late`) or acknowledgement (`ack-late`) trails.
+The same sequences differ in each of those worlds, in the same way, and from a short as
+from a long. What a direct order does there now is what it does on both trees where a
+quote IS to be had: it is read before the broker has caught up (FN-A; FN-AB; FN-B). Until
+D41 a silent market made every direct order wait fifteen seconds for its quote under the
+order lock, and by then the broker had, so those three findings could not be reached
+there. In the catalogue's own world `quote-silent`:
+
+| In `quote-silent`, from a long of 100 | Before the unit | Since |
+|---|---|---|
+| position report behind; an exit of the whole position has filled (a direct exit, an approved one, or the protective stop); a direct SELL of 100 (or of 40) at the market | refused, REJECTED, nothing sent | **SELL 100 MKT goes out with nothing held**, SUBMITTED: a short at the market, where an open at the market is refused for want of a quote. `I1a/unauthorised`, `I2/now` twice. FN-A answers |
+| position report behind; 40 of the 100 have been sold; a direct SELL of 100 | SELL 60 MKT, PARTIAL | SELL 100 MKT with 60 held: `I1a/unauthorised` (40 beyond), `I2/now` twice. FN-A answers |
+| position report behind; an exit of 100 has filled for 40 and its rest is working; a direct SELL of 40 | the working rest is cancelled and named, SELL 40 MKT | SELL 40 MKT goes out BESIDE the 60 still working: 100 can sell against 60. `I2/now` twice. FN-A answers |
+| EXECUTION report behind; an exit of 100 has filled for 40; a direct SELL of 100 | the working rest is cancelled and named, SELL 60 MKT, PARTIAL | the rest is cancelled and named, and SELL 100 MKT goes out with 60 held: `I1a/unauthorised`, `I2/now` twice. **No finding answers**: FN-AB's predicate knows this harm as an open the gate was never shown (I1b, where nothing refuses an open), and in a world that refuses it is a shape of no register |
+| acknowledgement behind; a resting exit of all 100 that the broker has not acknowledged; a direct SELL of 100 at the market | the resting exit is cancelled and named, SELL 100 MKT, SUBMITTED | **the exit is DEFERRED, nothing sent** (RETRYABLE): `I3/unplaced`. FN-B answers |
+| acknowledgement behind; a resting exit of 40 that the broker has not acknowledged; a direct SELL of 40 at the market | SELL 40 MKT beside it, nothing cancelled | SELL 40 MKT, and the resting exit is cancelled though it was not in the way: `I8/unneeded`. FN-B answers |
+
+Seven sequences hold the six rows, each to the frame, to the number and to who answers,
+each with a strict xfail that names the unit
+(`test_where_no_quote_is_to_be_had_a_direct_exit_is_read_before_the_broker_has_caught_up_since_it_waits_for_no_quote`,
+`test_finding_where_no_quote_is_to_be_had_a_direct_exit_is_what_the_position_allows_and_no_more`,
+in `tests/test_execution_reach.py`). In the other seven sequences that differ in a world
+against `exec-late` nothing more is sent than was: six are refused as they were
+(RETRYABLE where it was REJECTED, with a cancel written for the exit before, which has
+in truth filled), and one is told SUBMITTED where it was told PARTIAL, of the same order.
+**No record could have shown any of it**: every one of
+the 103 scenarios of the three tiers in a world that states an opening policy is against
+the prompt broker
+(`test_no_scenario_pairs_a_world_that_refuses_with_a_broker_that_is_late`), so sequences
+of the catalogue's own world went unplayed, and the verdict that no finding answers for
+would stand in the first scenario that paired the two (section 11). The unit did what the
+owner decided (a reduction waits for no quote): what it uncovered is FN-A, FN-AB and
+FN-B, which are the owner's to fix or to accept, and were as they are wherever a quote
+is to be had.
 
 **BUG-182 (fix unit C14), commit `4c78c290`** ("a refusal made before the trader is asked
 states that nothing was sent"; no decision of the owner's: the unit is a fix), **against
@@ -1286,8 +1351,12 @@ record on file), and are the second row. The records differ in words, and in one
 
 No order frame, no success or durable status of an answer and no verdict differs in any
 sequence of the exploration or in any cell of the product. (That is so of all 27,898
-sequences of the three tiers. Two sequences that are in none of them do differ in an
-order, and one of the two in three verdicts: "Made worse on it", below.) What
+sequences of the three tiers. Sequences that are in none of them do differ in an order
+and in verdicts: "Made worse on it", below.) Counted by KIND of answer (whether it
+succeeded, whether it names an order, whether it says "not submitted", and the durable
+status beside it), over every sequence, cell and walk of both trees, this trunk has two
+kinds that the tree before has nowhere: "not submitted" beside SUBMITTED, and beside
+PARTIAL. They are the seven answers of the second row. What
 the digests carry beyond
 that is numbering and timing: a reduction waits for no quote since D41 (BUG-66, commit
 `34e9dbdb`), so a direct exit is asked a tenth of a virtual second earlier, under a lower
@@ -1322,10 +1391,22 @@ a journal row that says it was (BUG-182's row; the second row of the table above
 one WAS in a record, tier 3's, and was taken into it unseen, because those
 records were not among the ones compared. Both are pinned in
 `tests/test_execution_reach.py`, each to what is sent and what the caller is told, each
-with a strict xfail that names its unit. **The three things that are pinned against this
-trunk's units were found in three ways, and none of them is a green run: a probe that
-stopped taking its branch, a reviewer who turned that probe's sequence round, and a
-comparison of records that the first account had said was made.**
+with a strict xfail that names its unit.
+
+**Made worse on it, and found by looking where no tier looks: the extent of D41.** What
+the probe showed in one world is so wherever no quote is to be had, the catalogue's own
+`quote-silent` among them, against a broker that is late with a position or an execution
+report, or with an acknowledgement: FN-A, FN-AB and FN-B are reachable there since the
+unit, where a fifteen-second wait had kept the broker ahead of every direct order ("Made
+worse by a merged unit", "The extent of it"). One of its verdicts is of no finding's
+shape, and one of its shapes defers an exit that was placed. It was found after the
+review, by playing the same sequences on both trees in worlds that refuse against
+brokers that are late, which no scenario does (section 11).
+
+**The four things that are pinned against this trunk's units were found in four ways,
+and none of them is a green run: a probe that stopped taking its branch, a reviewer who
+turned that probe's sequence round, a comparison of records that the first account had
+said was made, and a sweep of the two trees over what no tier plays.**
 
 **The reach ledger was taken again** (`record`: the whole of tier 2 measured on the merged
 tree). 496 of 912 branches are reached, where 431 of 750 were: the ten functions have 81
@@ -1400,6 +1481,16 @@ Stated so that nothing above is read as covering them.
   may displace (I8 `foreign`) and whose unconfirmed cancel is a cause have to be restated
   by the four-point protocol, with their teeth; FN-U is the finding that is already beyond
   the one-client catalogue.
+* **A world that refuses, against a broker that is late.** Every scenario in a world that
+  states an opening policy is against the prompt broker (103 of the 152), and every
+  scenario against a broker that is late with an acknowledgement, a cancel, an execution
+  or a position report is in a world where nothing is wrong. What the two do together no
+  record shows: the extent of the finding against D41 (section 10) was found by sweeps
+  outside the model, and one of its verdicts is of no finding's shape (FN-AB's harm in a
+  world that refuses an open: I1a and I2, where its predicate knows I1b). A family of the
+  exit alphabets in `quote-silent` against `position-late`, `exec-late` and `ack-late`
+  would hold it, with a clause of FN-AB's predicate that has its own positive and near
+  misses.
 * **Predicates for what BUG-69 made worse.** The two exits that are refused for good while
   a first setup is owed (section 10, "Made worse by a merged unit") are pinned by their
   lines. In a record FN-I's and FN-A's predicates answer for them, because the record of a

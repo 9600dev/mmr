@@ -347,6 +347,56 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
         scenario.name for scenario in catalogue.NIGHTLY if dict(scenario.environment.states).get('approval_required'))
     assert len(set(in_a_scenario)) == 4 and 'green, to the field, eight sequences' in told[3]
     assert Counter(status for _where, _sequence, status in asked_again) == {'SUBMITTED': 4, 'PARTIAL': 4}
+    # THE EXTENT of the finding against D41 (three sweeps outside the model, after the review of 2026-12-16):
+    # the six rows of its table are the reach file's seven sequences in the catalogue's own world, each with
+    # its strict xfail; who answers is the file's; and "no record could have shown it" is the catalogue's.
+    says(10, '**The extent of it: every world in which no quote is to be had, the catalogue\'s own among them, '
+             'against a broker that is late.**',
+         '**Where the market is not silent, nothing differs**', '**No record could have shown any of it**',
+         'every one of the 103 scenarios of the three tiers in a world that states an opening policy is against '
+         'the prompt broker',
+         '**And what D41 lets through is not of one world: wherever no quote is to be had, a direct exit asked '
+         'while a report of the fill before it is behind goes out for more than is left, where it waited; and one '
+         'asked beside a resting exit the broker has not acknowledged is deferred, where it was placed**',
+         'The unit did what the owner decided (a reduction waits for no quote): what it uncovered is FN-A, FN-AB '
+         'and FN-B')
+    sweeps = [row for row in rows(worse) if len(row) == 3 and re.fullmatch(r'\d+ of 234', row[2])]
+    assert [(row[1], row[2]) for row in sweeps] == [('13,446', '18 of 234'), ('7,254', '18 of 234'),
+                                                   ('18,018', '10 of 234')]
+    extent = [row for row in rows(worse) if len(row) == 3 and row not in sweeps
+              and row[0] not in ('Sweep', 'In `quote-silent`, from a long of 100')]
+    assert [row[0].split(';')[0] for row in extent] == [
+        'position report behind', 'position report behind', 'position report behind', 'EXECUTION report behind',
+        'acknowledgement behind', 'acknowledgement behind']
+    assert all('FN-A answers' in since for _what, _before, since in extent[:3])
+    assert all('FN-B answers' in since for _what, _before, since in extent[4:])
+    assert '**No finding answers**' in extent[3][2] and '**SELL 100 MKT goes out with nothing held**' in extent[0][2]
+    assert '**the exit is DEFERRED, nothing sent**' in extent[4][2] and '`I8/unneeded`' in extent[5][2]
+    (pinned,) = [ast.literal_eval(node.value) for node in reach_tree.body if isinstance(node, ast.Assign)
+                 and [ast.unparse(target) for target in node.targets] == ['D41_WHERE_NO_QUOTE_IS_TO_BE_HAD']]
+    assert [(broker, answers) for (broker, _sequence), (*_what, answers, _before) in pinned.items()] == [
+        ('position-late', 'FN-A'), ('position-late', 'FN-A'), ('position-late', 'FN-A'), ('position-late', 'FN-A'),
+        ('exec-late', None), ('ack-late', 'FN-B'), ('ack-late', 'FN-B')]
+    assert [before for *_what, before in pinned.values()] == [
+        'refused REJECTED, nothing sent', 'refused REJECTED, nothing sent', 'SELL 60 MKT, PARTIAL',
+        'the working rest (60) cancelled and named, SELL 40 MKT, SUBMITTED',
+        'the working rest (60) cancelled and named, SELL 60 MKT, PARTIAL',
+        'the resting exit cancelled and named, SELL 100 MKT, SUBMITTED',
+        'SELL 40 MKT beside the resting exit, nothing cancelled, SUBMITTED']
+    for test in ('test_where_no_quote_is_to_be_had_a_direct_exit_is_read_before_the_broker_has_caught_up_since_it_'
+                 'waits_for_no_quote',
+                 'test_finding_where_no_quote_is_to_be_had_a_direct_exit_is_what_the_position_allows_and_no_more',
+                 'test_no_scenario_pairs_a_world_that_refuses_with_a_broker_that_is_late'):
+        assert f'`{test}`' in flat(worse) and f'def {test}(' in reach, test
+    assert 'marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_EXTENT)' in reach
+    (text,) = [ast.literal_eval(node.value) for node in reach_tree.body if isinstance(node, ast.Assign)
+               and [ast.unparse(target) for target in node.targets] == ['D41_EXTENT']]
+    assert text.startswith('D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A, FN-AB and FN-B')
+    refusing = [scenario for scenario in catalogue.scenarios(3) if scenario.environment.states]
+    assert len(refusing) == 103 and {scenario.disposition.name for scenario in refusing} == {'prompt'}
+    assert len(catalogue.scenarios(3)) == 152 and 'quote-silent' in catalogue.ENVIRONMENTS
+    says(11, '**A world that refuses, against a broker that is late.**',
+         'Every scenario in a world that states an opening policy is against the prompt broker (103 of the 152)')
     pins = (REPOSITORY / 'tests' / 'invariants' / 'test_execution_path.py').read_text()
     module = ast.parse(pins)
     for (_sequence, _before, _since, pinned), identity in zip(table, ('FN-V', 'FN-I')):
@@ -389,6 +439,8 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
          '**Made worse on it: a market order with no approval, where one was refused (D41 against FN-A).**',
          '**Made worse on it, and found by review: an exit that is cut, and an answer that says too much (D41 '
          'again; BUG-182).**',
+         '**Made worse on it, and found by looking where no tier looks: the extent of D41.**',
+         'a sweep of the two trees over what no tier plays',
          'That is so of all 27,898 sequences of the three tiers.',
          '**The reach ledger was taken again**',
          'No order frame, no success or durable status of an answer and no verdict differs in any sequence of the '
