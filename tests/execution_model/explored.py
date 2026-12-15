@@ -582,10 +582,17 @@ FN_AE = Finding(
     (Shape('I12', 'unplaced',
            lambda v, step, record: findings._crosses(v.numbers) and same(v.numbers['sent'], v.numbers['reducing'])
            and same(v.numbers['placed'], v.numbers['sent']) and not step.report.ok
+           and step.action.kind != 'simple'
            and _its_one_order_was_rejected_by_the_broker(step),
-           'a request that crosses the position; what reached the broker is its reducing half, to the share, in '
-           'one order, which the broker ended unfilled of its own accord (and, since D36, the working exits the '
-           'call had cancelled for it, put back as they were); and the call failed'),))
+           'a request that crosses the position, NOT through the direct door; what reached the broker is its '
+           'reducing half, to the share, in one order, which the broker ended unfilled of its own accord (and, '
+           'since D36, the working exits the call had cancelled for it, put back as they were); and the call '
+           'failed. (The direct door is held out since the review of 2026-12-16: until D57, commit 33a29257, a '
+           'direct order through zero sent both its parts whatever the broker said of the first, and this finding '
+           'never answered there. Since that unit the direct door stops as the approve path does, and the '
+           'allowance for a put-back, which D36 forces for the approve path, would have answered for it with no '
+           'record, positive or near-miss of the direct door behind it. That sequence is pinned on its own, '
+           'against D57: tests/test_execution_reach.py.)'),))
 
 
 # ---------------------------------------------------------------------------
