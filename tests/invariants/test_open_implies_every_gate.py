@@ -654,8 +654,6 @@ class TestAStrategysOwnExitIsNotGatedLikeAnOpen:
     all protection. The execution contract calls both gates OPENING gates.
     """
 
-    @pytest.mark.xfail(strict=True, reason='BUG-39: a strategy\'s own SELL for a held position is skipped when '
-                                           'the strategy is not RUNNING (or is paper_only on a live service)')
     @settings(max_examples=300, deadline=None)
     @given(held=st.floats(min_value=0.01, max_value=1e6, allow_nan=False, allow_infinity=False),
            running=st.booleans(), paper_only=st.booleans(), paper=st.booleans(), armed=st.booleans(),
