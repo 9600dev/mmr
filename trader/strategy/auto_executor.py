@@ -122,6 +122,13 @@ class OutsideRegularSession(AutoExecutionError):
     logged at WARNING, where the other deliberate refusals are ERROR."""
 
 
+class PositionReadGap(AutoExecutionError):
+    """An entry refused because the position read behind it says it is
+    incomplete, or lists a row with no readable size (owner decision 59).
+    Refused on every bar while the gap lasts and SAID once per (strategy,
+    conId) until an entry is judged on a read without it."""
+
+
 # Management runs at 1 Hz (the runtime pulse) plus every idle worker wake, and
 # every non-terminal intent used to cost one intent-scoped broker round-trip
 # per cycle, forever. A non-terminal intent is now re-read on this schedule
@@ -390,6 +397,34 @@ def accept_holding_absent(
     if not math.isfinite(age) or not math.isfinite(grace):
         return False
     return age >= grace
+
+
+@deal.safe
+@deal.ensure(lambda _: (_.result is None) == (_.stated_complete is not False
+                                              and all(math.isfinite(size) for size in _.rows.values())),
+             message='a gap exactly when the read says it is incomplete or a row has no finite size')
+def position_read_gap(rows: Dict[int, float], stated_complete: Optional[bool]) -> Optional[str]:
+    """Why an ENTRY may not be judged on this position read, or None.
+
+    The executor is long-only: before an entry it reads the account's
+    positions and refuses a BUY over a short. That check reads the rows it was
+    given. On a read that lists no row for the instrument because it is
+    INCOMPLETE, the check passed, and over a short the executor could not see
+    the trader placed the BUY as a cover of the size the entry's sizing gave
+    (owner decision 59: "Refuse the open (recommended); closes unaffected").
+
+    ``rows`` is conId -> size as read; ``stated_complete`` is what the read
+    SAID about itself: True, False, or None for an adapter that states nothing
+    (the legacy positions frame, which answers an empty frame for a flat
+    account - read as it always was). A size that is not a finite number is a
+    row that cannot be judged, whatever the read says of itself. Asked for an
+    entry and for nothing else: no close reads it.
+    """
+    if not all(math.isfinite(size) for size in rows.values()):
+        return 'a position row has no size that can be read'
+    if stated_complete is False:
+        return 'the position read is incomplete'
+    return None
 
 
 def check_time_exit(
@@ -3444,8 +3479,15 @@ class AutoExecutor:
             # Deliberate refusal (stale conId, precision round-trip failure) —
             # no order was placed. Log the decision so the refusal is auditable.
             log = logging.warning if isinstance(ex, OutsideRegularSession) else logging.error
-            log('auto-executor: refused %s conId %s: %s',
-                work.strategy_name, work.conid, ex)
+            if isinstance(ex, PositionReadGap):
+                # Refused on every bar while the gap lasts (the row below);
+                # said once, until _execute_open sees a read without it.
+                self._warn_once(('position-read', work.strategy_name, work.conid), log,
+                                'auto-executor: refused %s conId %s: %s (said once until a position read '
+                                'without the gap)', work.strategy_name, work.conid, ex)
+            else:
+                log('auto-executor: refused %s conId %s: %s',
+                    work.strategy_name, work.conid, ex)
             self.state.log_decision(work.strategy_name, work.conid, work.bar_ts,
                                     str(work.action), 'refused', str(ex))
 
@@ -3491,7 +3533,15 @@ class AutoExecutor:
         if position is not None and position.get('ownership_epoch') is None:
             raise AutoExecutionError(
                 'cannot add exposure while strategy ownership requires reconciliation')
+        # OPENS ONLY (owner decision 59). What the read below says about
+        # itself is asked for: set by _position_snapshot, and None - "states
+        # nothing", read as it always was - for a read that does not say.
+        self._position_read_stated = None
         broker, _complete = self._position_snapshot()
+        gap = position_read_gap(broker, self._position_read_stated)
+        if gap is not None:
+            raise PositionReadGap(f'{gap}: an automated entry is not sent on it')
+        self._volatile('_env_warned', set).discard(('position-read', work.strategy_name, work.conid))
         observed = broker.get(work.conid)
         if observed is not None and observed < 0:
             raise AutoExecutionError('long-only automated entry cannot overlap an existing broker short position')
@@ -5676,12 +5726,18 @@ class AutoExecutor:
             rows = raw.to_dict('records') if hasattr(raw, 'to_dict') else raw
             broker = {int(row['conId']): float(row['position']) for row in rows}
             complete = bool(snapshot.get('positions_complete', False))
+            # What this read SAID of itself, for the one reader that asks
+            # (_execute_open, decision 59): an absent key is incomplete.
+            self._position_read_stated = complete
             return broker, complete and all(math.isfinite(qty) for qty in broker.values())
         frame = sdk.positions()
         broker = ({int(row['conId']): float(row['position']) for _, row in frame.iterrows()}
                   if frame is not None and not frame.empty else {})
         if frame is not None and 'complete' in frame.attrs:
+            self._position_read_stated = bool(frame.attrs['complete'])
             return broker, bool(frame.attrs['complete']) and all(math.isfinite(qty) for qty in broker.values())
+        # The legacy frame states nothing about completeness.
+        self._position_read_stated = None
         if broker:
             self._first_empty_broker_read = None
             return broker, all(math.isfinite(qty) for qty in broker.values())
