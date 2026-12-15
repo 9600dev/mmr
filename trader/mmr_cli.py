@@ -4902,8 +4902,19 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
             for line in close_notes:
                 console.print(f'[yellow]  note: {escape(str(line))}[/yellow]')
     else:
-        print_status(f'Close {symbol}: failed — {result.error}'
+        print_status(f'Close {symbol}: failed — {_close_failure_words(result)}'
                      + (f' ({size_note})' if size_note and _json_mode else ''), success=False)
+
+
+def _close_failure_words(result) -> str:
+    """What `close` and `close-all-positions` print for a close that failed:
+    the reply's error - except for a close that sent nothing because no share
+    of it reduces a position the trader holds. That one is said in a close's
+    own terms (the SDK's ``nothing_to_close``), without the trader's advice
+    for a NEW trade, "use propose -> approve": followed by an operator who
+    wanted to close, it approves a short (BUG-238)."""
+    words = getattr(result, 'nothing_to_close', None)
+    return words if isinstance(words, str) and words else str(result.error)
 
 
 def _close_size_sent(result) -> Optional[float]:
@@ -5140,7 +5151,7 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
                 # As text: read as markup, a refusal with a "[/...]" in it raised
                 # out of this loop - the positions after it were never attempted,
                 # with every working order already cancelled.
-                _print_words(f'Close {symbol}: failed — {result.error}', 'red')
+                _print_words(f'Close {symbol}: failed — {_close_failure_words(result)}', 'red')
         except Exception as ex:
             # A close that RAISED - a reply that is no answer, an executor that
             # could not be asked - is not a reason to leave the positions after

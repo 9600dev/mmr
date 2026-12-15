@@ -3781,7 +3781,7 @@ class MMR:
                 error=(f'UNKNOWN: close {action} {close_qty:g} {symbol}: {ex}; the order MAY have been '
                        f'placed - check `mmr orders` before closing again'),
                 exception=ex)
-        self._reduce_only_close_outcome(result, symbol, close_qty)
+        self._reduce_only_close_outcome(result, symbol, close_qty, listed=pos_size)
         # How many shares went out, when the reply says it was fewer than the
         # close asked for (BUG-239): the caller printed the size ASKED as
         # "submitted". A report: the verdict and the order are what they were.
@@ -3804,6 +3804,12 @@ class MMR:
     # server keeps its words; `close` says what they mean for a close.
     _NO_SHARE_REDUCES = ('Direct order rejected: require_proposal_approval is true',
                          'no share of this order reduces the position held now')
+    # ... and the two sentences of the first that are advice for a NEW trade.
+    # They are right for a `buy` / `sell` and wrong for a close of something
+    # that is not held: the command line leaves them out there (BUG-238).
+    _ADVICE_FOR_A_NEW_TRADE = ('New trades must go through propose → approve (see `mmr propose` and `mmr approve`). '
+                               'Orders that reduce an existing position (closes, resize trims) are exempt '
+                               'automatically.')
 
     @staticmethod
     def _service_does_not_know_reduce_only(ex: BaseException) -> bool:
@@ -3815,9 +3821,11 @@ class MMR:
         return isinstance(ex, TypeError) and "unexpected keyword argument 'reduce_only'" in str(ex)
 
     @classmethod
-    def _reduce_only_close_outcome(cls, result: SuccessFail, symbol: str, requested: float) -> None:
+    def _reduce_only_close_outcome(cls, result: SuccessFail, symbol: str, requested: float,
+                                   listed: Optional[float] = None) -> None:
         """What the server's reply to a reduce-only close MEANS (decision 25),
-        written onto the reply itself.
+        written onto the reply itself. ``listed`` is the size of the position
+        as the close's caller read it.
 
         All of it placed: the reply as it came. Part of it placed - the
         position was smaller than the close when the server read it under its
@@ -3826,8 +3834,10 @@ class MMR:
         Nothing placed because no share reduced the position the server read
         (it is flat, on the other side, or could not be read) is a failure
         that states that nothing was sent (``not_submitted``), in a close's
-        own words, followed by the server's. Any other reply - a deferral, an
-        unknown outcome, a structural refusal - is left as it came.
+        own words, followed by the server's; ``nothing_to_close`` holds the
+        sentence the command line prints for it (BUG-238). Any other reply -
+        a deferral, an unknown outcome, a structural refusal - is left as it
+        came.
         """
         if result.is_success():
             outcome = getattr(result, 'execution_outcome', None)
@@ -3843,9 +3853,23 @@ class MMR:
             return
         said = str(result.error or '')
         if any(sentence in said for sentence in cls._NO_SHARE_REDUCES):
-            result.error = (f'{symbol} is no longer held (or the trader could not read the position): '
-                            f'nothing was sent. The trader answered: {said}')
+            not_held = f'{symbol} is no longer held (or the trader could not read the position): nothing was sent.'
+            result.error = f'{not_held} The trader answered: {said}'
             result.not_submitted = True
+            # The same in a CLOSE's own terms, for the command line (BUG-238).
+            # The door's refusal ends with its advice for a new trade - "New
+            # trades must go through propose -> approve" - and an operator who
+            # wanted to close and follows it approves a SELL of shares the
+            # account does not hold: a short. This sentence says what was
+            # listed and is not confirmed, where to compare, and what an order
+            # for it would be; the trader's reason follows without that
+            # advice. ``error`` above keeps the trader's words whole.
+            was_listed = figure_in_full(abs(listed)) if isinstance(listed, (int, float)) else 'shares'
+            reason = said.replace(f' {cls._ADVICE_FOR_A_NEW_TRADE}', '')
+            setattr(result, 'nothing_to_close', (
+                f"{not_held} The {was_listed} that were listed are not confirmed by the trader's own read of "
+                f"the position (compare `mmr positions`); with nothing held, an order for them would open the "
+                f"other side - it is not a trade to put through a proposal. The trader answered: {reason}"))
 
     @classmethod
     def _close_quantity_sent(cls, result: SuccessFail) -> Optional[float]:
