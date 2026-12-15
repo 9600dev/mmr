@@ -48,6 +48,7 @@ duration of every call, and these functions run on the executor's worker thread
 beside the strategy runtime's event loop.
 """
 
+import math
 from typing import Optional, Tuple
 
 import deal
@@ -469,3 +470,123 @@ def claim_never_sent(
     if answering is None:
         return False
     return answering[0] in CLAIM_ENDED_UNSENT
+
+
+# -- the operator's release of a stop the broker has not reported -----------
+
+# Which rule refuses the release. Names, not messages: the executor says each
+# in words where the operator reads it.
+RELEASE_NOT_A_STOP = 'not-a-protective-intent'       # an OPEN or a CLOSE: the act is built for the stop only
+RELEASE_SNAPSHOT_INCOMPLETE = 'snapshot-incomplete'  # the intent-scoped snapshot is not complete
+RELEASE_VIEW_INCOMPLETE = 'broker-view-incomplete'   # no replay of this connection, or one is owed
+RELEASE_ROW_OBSERVED = 'row-observed'                # the broker has reported a matching order on this connection
+RELEASE_ROW_UNMARKED = 'row-unmarked'                # a row that does not say (an older trader_service)
+RELEASE_OTHER_CLIENT = 'other-client'                # a row placed under another API client id
+RELEASE_FILL_NOT_STATED = 'fill-not-stated'          # the operator did not say what the stop sold
+RELEASE_FILL_NOT_A_QUANTITY = 'fill-not-a-quantity'  # NaN, an infinity, a negative number
+RELEASE_FILL_ABOVE_HOLDING = 'fill-above-holding'    # more than the holding the fill is booked to
+RELEASE_NO_ROW = 'no-matching-row'                   # nothing to release: that case keeps the rule it had
+RELEASE_REFUSALS = (
+    RELEASE_NOT_A_STOP, RELEASE_SNAPSHOT_INCOMPLETE, RELEASE_VIEW_INCOMPLETE, RELEASE_ROW_OBSERVED,
+    RELEASE_ROW_UNMARKED, RELEASE_OTHER_CLIENT, RELEASE_FILL_NOT_STATED, RELEASE_FILL_NOT_A_QUANTITY,
+    RELEASE_FILL_ABOVE_HOLDING, RELEASE_NO_ROW)
+
+
+@deal.safe
+@deal.ensure(lambda _: _.result is None or _.result in RELEASE_REFUSALS)
+@deal.ensure(
+    lambda _: _.result is not None or _.kind == PROTECTIVE,
+    message='only the release of a protective stop is accepted: never an OPEN, a CLOSE or a kind unheard of')
+@deal.ensure(
+    lambda _: _.result is not None or (_.snapshot_complete is True and _.broker_view_complete is True),
+    message='accepted only on a complete intent-scoped snapshot AND a complete broker view of this connection')
+@deal.ensure(
+    lambda _: _.result is not None or (len(_.row_marks) > 0 and all(mark is False for mark in _.row_marks)),
+    message='accepted only when there is a matching row and EVERY one is marked as not reported on this '
+            'connection: one observed row, or one that carries no mark, refuses')
+@deal.ensure(
+    lambda _: _.result is not None or _.rows_own_client is True,
+    message="accepted only for rows placed under the trader's own client id")
+@deal.ensure(
+    lambda _: _.result is not None or (
+        _.stated_fill is not None and 0 <= _.stated_fill <= _.holding_quantity < math.inf),
+    message='accepted only with a stated fill that is a quantity between nothing and the whole holding')
+@deal.ensure(
+    lambda _: _.result is None or not (
+        _.kind == PROTECTIVE and _.snapshot_complete is True and _.broker_view_complete is True
+        and len(_.row_marks) > 0 and all(mark is False for mark in _.row_marks) and _.rows_own_client is True
+        and _.stated_fill is not None and 0 <= _.stated_fill <= _.holding_quantity < math.inf),
+    message='a release that has all of its evidence and a stated fill the holding can take is always accepted')
+def stop_release_refusal(
+    kind: str,
+    snapshot_complete: bool,
+    broker_view_complete: bool,
+    row_marks: Tuple[Optional[bool], ...],
+    rows_own_client: bool,
+    stated_fill: Optional[float],
+    holding_quantity: float,
+) -> Optional[str]:
+    """May the operator release a protective stop the broker has not reported? None, or which rule refuses.
+
+    Owner decision 1 (2026-12-13, BUG-62, the executor's half): "the executor
+    gets the same attested act", "nothing automatic". A strategy's stop is on
+    record; after a restart the trader's snapshot lists it from its journal
+    alone and the broker of this connection has not reported it. The executor
+    counts the row as the holding's stop, a close waits for a cancel that can
+    never be confirmed, and `mmr strategies resolve-intent` refused because
+    "the broker snapshot still shows matching orders".
+
+    The owner's answer to what the operator must state (2026-12-15): the
+    filled quantity - "refused unless he says how many shares the stop sold
+    while MMR was down (0 if it was cancelled)". That stop may have FILLED,
+    and the account may hold other shares of the instrument: released on the
+    attestation alone, the holding would keep its old size and the executor
+    would place a stop over, and later sell, shares that are not the
+    strategy's.
+
+    ``kind``                  the intent's kind.
+    ``snapshot_complete``     the intent-scoped execution snapshot is complete.
+    ``broker_view_complete``  the trader states that this connection has
+                              replayed and no replay is owed (the evidence
+                              its own release rests on).
+    ``row_marks``             ``observedSinceReplay`` of each matching row:
+                              True (reported on this connection), False
+                              (known from the journal alone), None (the row
+                              does not say).
+    ``rows_own_client``       every matching row was placed under the
+                              trader's own client id.
+    ``stated_fill``           what the operator states the stop sold while
+                              nobody was listening; None when not stated.
+    ``holding_quantity``      what of the strategy's holding that fill can be
+                              booked to.
+
+    Accepted exactly when the intent is PROTECTIVE, both views are complete,
+    every row is marked False and is the trader's own client's, and the stated
+    fill is a number from 0 to the holding. The order of the refusals is the
+    order an operator can act on them: what the act is not for, what cannot be
+    read now, what the broker says, and last what he has to state.
+
+    With no matching row there is nothing to release, and the answer is a
+    refusal: the executor does not ask then - that case keeps the rule it had.
+    """
+    if kind != PROTECTIVE:
+        return RELEASE_NOT_A_STOP
+    if len(row_marks) == 0:
+        return RELEASE_NO_ROW
+    if snapshot_complete is not True:
+        return RELEASE_SNAPSHOT_INCOMPLETE
+    if broker_view_complete is not True:
+        return RELEASE_VIEW_INCOMPLETE
+    if any(mark is True for mark in row_marks):
+        return RELEASE_ROW_OBSERVED
+    if not all(mark is False for mark in row_marks):
+        return RELEASE_ROW_UNMARKED
+    if rows_own_client is not True:
+        return RELEASE_OTHER_CLIENT
+    if stated_fill is None:
+        return RELEASE_FILL_NOT_STATED
+    if not math.isfinite(stated_fill) or stated_fill < 0:
+        return RELEASE_FILL_NOT_A_QUANTITY
+    if not stated_fill <= holding_quantity < math.inf:
+        return RELEASE_FILL_ABOVE_HOLDING
+    return None

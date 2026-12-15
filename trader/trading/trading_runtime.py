@@ -1790,11 +1790,17 @@ class Trader():
                 exception=ex)
 
     @log_method
-    async def resolve_execution_intent(self, intent_id: str, reason: str) -> SuccessFail[dict]:
-        """Forward an operator's intent resolution to strategy_service (like adopt)."""
+    async def resolve_execution_intent(self, intent_id: str, reason: str,
+                                       stop_filled: Optional[float] = None) -> SuccessFail[dict]:
+        """Forward an operator's intent resolution to strategy_service (like adopt).
+
+        ``stop_filled`` is sent only when it was stated, so a strategy_service
+        that does not know the argument is asked exactly as before."""
         try:
+            stated = () if stop_filled is None else (stop_filled,)
             return await asyncio.to_thread(
-                self.zmq_strategy_client.rpc(timeout=60).resolve_execution_intent, str(intent_id), str(reason))
+                self.zmq_strategy_client.rpc(timeout=60).resolve_execution_intent, str(intent_id), str(reason),
+                *stated)
         except Exception as ex:
             logging.error('resolve_execution_intent: {}'.format(ex))
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)

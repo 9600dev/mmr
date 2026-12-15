@@ -123,13 +123,20 @@ class StrategyServiceApi(RPCHandler):
                                        None if conid is None else int(conid), bool(active_only))
 
     @rpcmethod
-    async def resolve_execution_intent(self, intent_id: str, reason: str) -> SuccessFail[dict]:
+    async def resolve_execution_intent(self, intent_id: str, reason: str,
+                                       stop_filled: Optional[float] = None) -> SuccessFail[dict]:
         """Operator resolution of an intent that has no broker evidence.
 
         An explicit human act, never invoked automatically. Runs on the
         executor worker; refused (success False, reason in ``error``) when the
         intent recorded order ids not proven terminal or the intent-scoped
         broker snapshot still shows matching orders.
+
+        ``stop_filled`` (owner decision 1) is stated for one case only: a
+        protective stop the trader lists from its journal alone, which the
+        broker has not reported on this connection. It is the shares of that
+        stop that filled while nobody was listening (0: cancelled unfilled).
+        Left out, the call is what it always was.
         """
         executor = getattr(self.strategy, 'auto_executor', None)
         if executor is None:
@@ -137,7 +144,11 @@ class StrategyServiceApi(RPCHandler):
         if not str(reason or '').strip():
             return SuccessFail.fail(error='operator resolution requires a non-empty reason')
         try:
-            resolved = await asyncio.to_thread(executor.resolve_execution_intent, str(intent_id), str(reason))
+            if stop_filled is None:
+                resolved = await asyncio.to_thread(executor.resolve_execution_intent, str(intent_id), str(reason))
+            else:
+                resolved = await asyncio.to_thread(executor.resolve_execution_intent, str(intent_id), str(reason),
+                                                   stop_filled)
             return SuccessFail.success(obj=resolved)
         except Exception as ex:
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)

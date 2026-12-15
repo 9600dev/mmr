@@ -4450,15 +4450,25 @@ class MMR:
         return consume(self._rpc.rpc(return_type=SuccessFail[dict]).close_strategy_holding(
             str(strategy), int(conid), str(reason or '')))
 
-    def resolve_execution_intent(self, intent_id: str, reason: str) -> SuccessFail:
+    def resolve_execution_intent(self, intent_id: str, reason: str,
+                                 stop_filled: Optional[float] = None) -> SuccessFail:
         """Operator resolution of an intent that has NO broker evidence.
 
         Refused server-side when the intent has order ids with a live status or
         the intent-scoped broker snapshot shows matching orders — resolving
         those would hide real exposure. Never automatic.
+
+        ``stop_filled`` releases a PROTECTIVE intent whose order the trader
+        lists from its journal alone (the broker has not reported it on the
+        current connection): the shares of that stop that filled while MMR was
+        not listening, 0 when it was cancelled unfilled. The fill is booked to
+        the strategy's holding first. Sent only when stated.
         """
+        if stop_filled is None:
+            return consume(self._rpc.rpc(return_type=SuccessFail[dict]).resolve_execution_intent(
+                str(intent_id), str(reason)))
         return consume(self._rpc.rpc(return_type=SuccessFail[dict]).resolve_execution_intent(
-            str(intent_id), str(reason)))
+            str(intent_id), str(reason), float(stop_filled)))
 
     def list_order_reservations(self, account: Optional[str] = None,
                                 include_settled: bool = False) -> list[dict]:

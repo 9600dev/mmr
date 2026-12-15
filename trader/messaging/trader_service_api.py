@@ -582,10 +582,15 @@ class TraderServiceApi(RPCHandler):
         return await self.trader.close_strategy_holding(str(strategy), int(conid), str(reason or ''))
 
     @rpcmethod
-    async def resolve_execution_intent(self, intent_id: str, reason: str) -> SuccessFail[dict]:
+    async def resolve_execution_intent(self, intent_id: str, reason: str,
+                                       stop_filled: Optional[float] = None) -> SuccessFail[dict]:
         """Operator resolution of an executor intent with no broker evidence;
-        forwarded to strategy_service like adopt_legacy_holding."""
-        return await self.trader.resolve_execution_intent(str(intent_id), str(reason))
+        forwarded to strategy_service like adopt_legacy_holding. ``stop_filled``
+        (the release of a stop the broker has not reported on this connection)
+        is forwarded only when it was stated."""
+        if stop_filled is None:
+            return await self.trader.resolve_execution_intent(str(intent_id), str(reason))
+        return await self.trader.resolve_execution_intent(str(intent_id), str(reason), stop_filled=stop_filled)
 
     # -- operator reconciliation tools -----------------------------------------
     # Every DEFERRED exit and every refused open needs a human path out. None

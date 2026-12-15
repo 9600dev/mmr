@@ -1039,6 +1039,12 @@ def build_parser() -> argparse.ArgumentParser:
                                   help='Why this intent is known to have produced no broker order')
     resolve_intent_p.add_argument('--attest', action='store_true',
                                   help='Required: you have checked `mmr orders`/`mmr trades` and the intent has no live order')
+    resolve_intent_p.add_argument('--stop-filled', dest='stop_filled', type=float, default=None, metavar='QTY',
+                                  help='Only to release a protective stop the trader still lists from its '
+                                       'journal although the broker has not reported it since the restart: '
+                                       'the shares of that stop that FILLED while MMR was not listening '
+                                       '(0 when it was cancelled unfilled; look the order up in TWS first). '
+                                       'The fill is booked to the strategy\'s holding before the stop is released')
 
     # strategies available — scan the strategies directory for Strategy
     # subclasses. Shows what's on disk vs what's deployed.
@@ -4469,11 +4475,25 @@ def _handle_strategy_resolve_intent(mmr: MMR, args: argparse.Namespace):
         print_status('resolve-intent requires --attest: confirm `mmr orders`/`mmr trades` show no live order '
                      f'for intent {args.intent_id}', success=False)
         return
-    result = mmr.resolve_execution_intent(args.intent_id, args.reason)
+    stop_filled = getattr(args, 'stop_filled', None)
+    if stop_filled is None:
+        result = mmr.resolve_execution_intent(args.intent_id, args.reason)
+    else:
+        # Sent only when stated. A service that does not know the argument
+        # refuses the call; that is a refusal - nothing was resolved.
+        try:
+            result = mmr.resolve_execution_intent(args.intent_id, args.reason, stop_filled=stop_filled)
+        except Exception as e:
+            print_status(f'Resolve refused: the service did not take --stop-filled ({str(e) or type(e).__name__}); '
+                         'nothing was resolved and nothing was sent', success=False)
+            return
     if result.is_success():
         detail = result.obj or {}
+        released = detail.get('released_order_ids')
         print_status(f'Resolved intent {args.intent_id}: {detail.get("status", "RESOLVED")} '
-                     f'({detail.get("kind", "?")} {detail.get("strategy", "?")}/{detail.get("conid", "?")})')
+                     f'({detail.get("kind", "?")} {detail.get("strategy", "?")}/{detail.get("conid", "?")})'
+                     + (f'; released stop order(s) {", ".join(str(oid) for oid in released)}, '
+                        f'{detail.get("stated_fill", 0):g} share(s) booked as filled' if released else ''))
     else:
         print_status(f'Resolve refused: {result.error}', success=False)
 
