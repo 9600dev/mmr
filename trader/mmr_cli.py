@@ -6226,7 +6226,11 @@ def _handle_strategies(mmr: MMR, args: argparse.Namespace):
         else:
             print_status(f'Disable failed: {result.error}', success=False)
     elif action == 'reload':
-        result = mmr.reload_strategies()
+        # The operator's own reload (owner decision 49): it also re-examines a
+        # strategy that was loaded DISARMED for want of a gauntlet PASS. The
+        # reload a deploy / undeploy confirms itself with
+        # (`_ack_strategy_config`) does not say this, and arms nothing.
+        result = mmr.reload_strategies(recheck_arming=True)
         if result.is_success():
             from trader.trading.strategy import refused_entries_in
             refused = refused_entries_in(getattr(result, 'warnings', None))

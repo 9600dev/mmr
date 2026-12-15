@@ -336,7 +336,7 @@ class TestTheAcknowledgmentJudgesItsOwnEntry:
 class TestStrategiesReloadPrintsThem:
     def _reload(self, warnings):
         reply = SimpleNamespace(is_success=lambda: True, warnings=warnings, obj=[])
-        mmr_cli._handle_strategies(SimpleNamespace(reload_strategies=lambda: reply),
+        mmr_cli._handle_strategies(SimpleNamespace(reload_strategies=lambda **keywords: reply),
                                    argparse.Namespace(strat_action='reload'))
 
     def test_as_text(self, capsys, monkeypatch):

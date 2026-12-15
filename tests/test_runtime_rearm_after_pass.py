@@ -12,8 +12,8 @@ only for a strategy that was armed already.
 The rules, one section each:
 
 1. ``enable_strategy`` and a reload that carries ``recheck_arming=True`` (the
-   operator's reload: the argument is there from the SDK's ``reload_strategies``
-   down; the CLI's `strategies reload` does not send it yet) ask the gate FIRST. On a yes the deployment
+   operator's reload: `mmr strategies reload` sends it, and with it the helper
+   that runs that command) ask the gate FIRST. On a yes the deployment
    is replaced - retired, loaded again, armed, under a new generation. On a no
    nothing is retired: the same disarmed deployment goes on.
 1a. A reload that does not carry the argument - the one a `strategies deploy`
@@ -27,6 +27,7 @@ trader_service and at strategy_service, sent only when it is True.
 
 What an exit does through these acts is tests/test_runtime_rearm_exits.py.
 """
+import argparse
 import asyncio
 from types import SimpleNamespace
 
@@ -389,6 +390,89 @@ class TestAReloadThatDoesNotCarryTheArgument:
 
         assert mmr_cli._ack_strategy_config(SimpleNamespace(reload_strategies=reload_strategies), 'another', present)
         assert sent == [((), {})]
+
+
+# ---------------------------------------------------------------------------
+# The CLI: `strategies reload` is the operator's reload; the acknowledgment of
+# a deploy / undeploy is not.
+# ---------------------------------------------------------------------------
+
+class _SdkOver:
+    """The SDK's ``reload_strategies`` as the CLI calls it, answered by the
+    real endpoint of a real runtime; what it was called with is kept."""
+
+    def __init__(self, runtime):
+        self.runtime, self.sent = runtime, []
+
+    def reload_strategies(self, *args, **keywords):
+        self.sent.append((args, keywords))
+        return asyncio.run(StrategyServiceApi(self.runtime).reload_strategies(*args, **keywords))
+
+
+def _strategies_reload(sdk):
+    mmr_cli._handle_strategies(sdk, argparse.Namespace(strat_action='reload'))
+
+
+class TestTheCli:
+    def test_strategies_reload_says_that_it_is_the_operators(self, capsys, monkeypatch):
+        monkeypatch.setattr(mmr_cli, '_json_mode', False)
+        sent = []
+
+        def reload_strategies(*args, **keywords):
+            sent.append((args, keywords))
+            return SimpleNamespace(is_success=lambda: True, warnings=[], obj=[])
+
+        _strategies_reload(SimpleNamespace(reload_strategies=reload_strategies))
+
+        assert sent == [((), {'recheck_arming': True})]
+        assert 'Strategies reloaded' in capsys.readouterr().out
+
+    def test_strategies_reload_arms_a_strategy_whose_pass_was_recorded_after_its_disarmed_load(
+            self, service, capsys, monkeypatch):
+        monkeypatch.setattr(mmr_cli, '_json_mode', False)
+        runtime, strategy, generation = _disarmed(service)
+        _record_the_pass(service)
+
+        _strategies_reload(_SdkOver(runtime))
+
+        _armed_under_a_new_deployment(runtime, strategy, generation)
+        assert 'Strategies reloaded' in capsys.readouterr().out
+
+    def test_strategies_reload_with_no_pass_leaves_the_disarmed_deployment_as_it_is(
+            self, service, capsys, monkeypatch):
+        monkeypatch.setattr(mmr_cli, '_json_mode', False)
+        runtime, strategy, generation = _disarmed(service)
+
+        _strategies_reload(_SdkOver(runtime))
+
+        _still_the_disarmed_deployment(runtime, strategy)
+        assert strategy.ctx.deployment_generation == generation
+
+    def test_the_acknowledgment_of_a_deploy_of_another_strategy_arms_nothing(self, service, capsys, monkeypatch):
+        """`strategies deploy another`, after the PASS of 'review' arrived."""
+        monkeypatch.setattr(mmr_cli, '_json_mode', False)
+        runtime, strategy, generation = _disarmed(service)
+        _record_the_pass(service)
+        service.write([service.entry(), service.entry(name='another', auto_execute=False)])
+        sdk = _SdkOver(runtime)
+
+        assert mmr_cli._ack_strategy_config(sdk, 'another', present=True)
+
+        assert sdk.sent == [((), {})]
+        _still_the_disarmed_deployment(runtime, strategy)
+        assert strategy.ctx.deployment_generation == generation
+
+    def test_a_service_that_does_not_know_the_argument_is_printed_as_the_failed_reload_it_is(
+            self, capsys, monkeypatch):
+        monkeypatch.setattr(mmr_cli, '_json_mode', False)
+        monkeypatch.setattr(mmr_cli, '_exit_code', mmr_cli._exit_code, raising=False)
+        refusal = "reload_strategies() got an unexpected keyword argument 'recheck_arming'"
+
+        _strategies_reload(SimpleNamespace(
+            reload_strategies=lambda **keywords: SimpleNamespace(is_success=lambda: False, error=refusal)))
+
+        printed = ' '.join(capsys.readouterr().out.split())
+        assert 'Reload failed' in printed and 'recheck_arming' in printed and 'Strategies reloaded' not in printed
 
 
 # ---------------------------------------------------------------------------
