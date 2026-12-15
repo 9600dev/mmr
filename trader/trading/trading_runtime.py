@@ -8153,6 +8153,20 @@ class Trader():
                     # of an IB rejection).
                     note = await self._account_for_displaced(
                         displaced, getattr(contract, 'symbol', '?'), restore=False, outcome_known=True)
+                elif failure.startswith('UNKNOWN') and self._reserved_under_the_request() == frozenset():
+                    # Stopped before any order was reserved for this request
+                    # (coordination's own UNKNOWN stops: a second cancel that
+                    # was not confirmed, a position that could not be read
+                    # after the cancel). Nothing is put back, as before - a
+                    # re-placement would meet the same unconfirmed state -
+                    # but the sentence gives the TRUE reason: the reply this
+                    # is appended to is marked "nothing was sent", and "its
+                    # outcome is unknown" beside that was false (BUG-222).
+                    # What is not known is the state of the OTHER working
+                    # exits. Words only: the failure keeps its own lead, so
+                    # the request is filed as it was.
+                    note = await self._account_for_displaced(
+                        displaced, getattr(contract, 'symbol', '?'), restore=False, nothing_sent=True)
                 else:
                     note = await self._account_for_displaced(
                         displaced, getattr(contract, 'symbol', '?'),
@@ -8296,7 +8310,7 @@ class Trader():
             logging.error('could not watch kept protective order of %s: %s', symbol, ex)
 
     async def _account_for_displaced(self, displaced: list, symbol: str, *, restore: bool,
-                                     outcome_known: bool = False) -> str:
+                                     outcome_known: bool = False, nothing_sent: bool = False) -> str:
         """Text for a FAILED placement about the working exits that reduction
         coordination cancelled to make room for it; '' when there were none.
 
@@ -8319,6 +8333,15 @@ class Trader():
         reply that does not say it must not bring it in; and said of a direct
         order whose intent reserved no broker order - nothing was sent - it
         was simply false (BUG-30).
+
+        ``nothing_sent=True`` (with ``restore=False``) is for the protective
+        path stopped by an UNKNOWN refusal BEFORE any order was reserved for
+        the request: the exits are still only named, and the reason given is
+        the true one - the state of the other working exits could not be
+        confirmed, and nothing was sent - where the default text said "its
+        outcome is unknown" in a reply marked "nothing was sent" (BUG-222).
+        The default text stays for a caller that really does not know what
+        became of its order (a lost receipt).
 
         An entry for an order ANOTHER API client placed is neither: it was
         not cancelled by this client (the cancel request written for its
@@ -8351,7 +8374,10 @@ class Trader():
             return not_ours
         if not restore:
             cancelled = [getattr(order, 'orderId', '?') for _contract, order, _remaining in displaced]
-            reason = '' if outcome_known else ' because its outcome is unknown'
+            reason = ('' if outcome_known else
+                      ' because the state of the other working exits could not be confirmed (nothing was sent '
+                      'for this request)' if nothing_sent else
+                      ' because its outcome is unknown')
             text = (f' Working exit order(s) {cancelled} were CANCELLED to make room for this placement and '
                     f'were NOT re-placed{reason}: check `mmr orders` and re-protect '
                     f'{symbol} if it is still held.')

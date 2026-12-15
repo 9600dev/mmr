@@ -344,3 +344,76 @@ def test_the_still_open_sentence_names_a_cancel_that_is_outstanding_and_survives
     for ended in ('Cancelled', 'ApiCancelled', 'Inactive', 'Filled'):
         assert _called_rejected_and_still_open(trade(ended), 'AUDIT') == ''
     assert _called_rejected_and_still_open(object(), 'AUDIT') == ''
+
+
+# ---------------------------------------------------------------------------
+# 3. BUG-222: "its outcome is unknown" beside "nothing was sent"
+# ---------------------------------------------------------------------------
+
+TRUE_REASON = ('were NOT re-placed because the state of the other working exits could not be confirmed '
+               '(nothing was sent for this request): check `mmr orders` and re-protect AUDIT if it is still held.')
+
+
+async def _a_stop_beside_a_take_profit(stack):
+    placed = {}
+    for order_type, quantity, price in (('STP', 60, {'aux_price': 8.25}), ('LMT', 40, {'limit_price': 12.5})):
+        result = await stack.api.place_standalone_order(audit(), 'SELL', quantity, order_type, **price)
+        assert result.is_success(), result.error
+        placed[result.obj.order.orderId] = order_type
+    assert stack.broker.cancels == [] and len(stack.broker.working(audit())) == 2
+    return placed
+
+
+@pytest.mark.asyncio
+async def test_a_protect_stopped_before_anything_was_sent_does_not_call_its_outcome_unknown(tmp_path):
+    """The scene of ``test_an_exit_cancelled_before_a_later_cancel_went_unconfirmed_is_not_lost_
+    silently``: the broker confirms the cancel of the first of the caller's two exits and not
+    of the second, so the trailing stop is not sent. The reply carries the trader's statement
+    that nothing was sent - and said the cancelled exit was "NOT re-placed because its outcome
+    is unknown". The outcome of the request is known; what is not is the state of the other
+    exit. The sentence says that. Nothing else changes: the exit is named and not put back."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    stack.trader.executioner._cancel_wait_timeout = 0.1        # the wait for a cancel (8 s in production)
+    try:
+        before = await _a_stop_beside_a_take_profit(stack)
+        confirmed = []
+        broker.pending_cancels(confirm=lambda trade: not confirmed and not confirmed.append(trade.order.orderId))
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        (gone,) = confirmed
+        (pending,) = set(before) - {gone}
+        assert not result.is_success() and 'cancellation not confirmed' in result.error
+        assert result.not_submitted is True and result.journal_status == 'RETRYABLE'
+        assert f' Working exit order(s) [{gone}] were CANCELLED to make room for this placement and {TRUE_REASON}' \
+            in result.error
+        assert 'outcome is unknown' not in result.error
+        assert _files_by(TRUE_REASON) == []
+        # nothing is put back and nothing was sent: the two exits, two cancel requests
+        assert len(broker.sent) == 2 and sorted(broker.cancels) == sorted(before)
+        assert broker.status(gone) == 'Cancelled' and broker.status(pending) == 'PendingCancel'
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_control_a_lost_receipt_still_says_its_outcome_is_unknown(tmp_path):
+    """A caller that really does not know: the stop was cancelled, the trailing stop was handed
+    to the socket and no receipt came back. An order WAS reserved for the request, so the
+    default text stands, and nothing is put back beside an order that may be working."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'STP', aux_price=8.25)
+        assert stop.is_success(), stop.error
+        broker.lose_receipt(lambda sent: sent.order_type == 'TRAIL')
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        assert not result.is_success() and result.not_submitted is False
+        assert (f'[{stop.obj.order.orderId}] were CANCELLED to make room for this placement and were NOT re-placed '
+                f'because its outcome is unknown') in result.error
+        assert broker.working(audit()) == []
+    finally:
+        stack.close()
