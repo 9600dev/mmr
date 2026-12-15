@@ -1841,11 +1841,15 @@ request made by hand (BUG-44's own example: a BUY at the market with its stop ab
 last trade); the second is held by nothing. The other eight branches that `record` named
 as no longer reached are the same branches under another number: a unit put a decision
 with the same test before each. Ten more probes than there were (54), each a sequence of
-the catalogue's own symbols; one of them, judged strictly, shows a verdict that is a
-pinned finding's own (FN-AE: the half that opens is not sent once the broker has rejected
-the half that reduces, here on the direct path beside the operator's stop).
+the catalogue's own symbols; one of them, judged strictly, shows a verdict that no finding
+answers for: the harm of a pinned finding (FN-AE: the half that opens is not sent once the
+broker has rejected the half that reduces), here on the direct path beside the operator's
+stop, where FN-AE is not held to answer ("Made worse by a merged unit": it is pinned on its
+own, against D57).
 `static`, `probes` and `check` hold; `tests/test_execution_reach.py` is 257 passed and its
-twelve pins.
+twelve pins as the ledger was taken, and 273 passed with 21 strict pins once the pins of
+the two reviews are beside it (six more against D41, two for FN-E's two doors, one for the
+direct door).
 
 **What the model cannot say of these units.** A green model on this trunk says nothing of
 the states most of them act in. Everything the strategy executor does is outside the loop:

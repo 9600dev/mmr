@@ -712,7 +712,8 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
     assert sum(1 for line in lines if 'REACH LOST' in line['why']) == 2
     assert "'an opening entry at the market whose stop the market is already through': Request(" in reach
     assert "_LEGS_REFUSED_BY_THE_QUOTE = T + '_place_expressive_order :: if leg_errors #1 -> true'" in reach
-    assert "'protect.stp > reject-next-201 > simple.sell-150-mkt': (\n        ('FN-AE', 'I12/unplaced SIMX" in reach
+    # (Nobody answers for that verdict: FN-AE, whose harm it is, is held to the approve path.)
+    assert "'protect.stp > reject-next-201 > simple.sell-150-mkt': (\n        (None, 'I12/unplaced SIMX" in reach
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():

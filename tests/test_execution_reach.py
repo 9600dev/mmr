@@ -1732,13 +1732,16 @@ STANDS = {
     'simple.sell-40-lmt > drop > long-wait > simple.sell-40-mkt': (),
     # (The two that came with the ledger of the trunk of fast-batch-26.)
     'restart > long-wait > simple.buy-100-mkt > retry': (),
-    # (... in which ONE verdict stands, and is a pinned finding's own: FN-AE, "the half of a position-crossing
-    # request that opens is not sent once the broker has rejected the half that reduces" - here on the DIRECT
-    # path, beside the operator's stop, which the rejected half had cancelled and which is put back. The
+    # (... in which ONE verdict stands, and NO finding of a register answers for it. It is the harm of a pinned
+    # finding, FN-AE, "the half of a position-crossing request that opens is not sent once the broker has
+    # rejected the half that reduces" - here on the DIRECT path, beside the operator's stop, which the rejected
+    # half had cancelled and which is put back. FN-AE is held to the approve path (the review of the third
+    # pass, 2026-12-16: until D57 the direct door sent both parts, and the finding never answered there), so
+    # at this door the verdict is pinned on its own, against D57: WHAT A PUT-BACK BRINGS BACK, below. The
     # specification holds the authorised opening of 50 to be owed; the owner's decision is still needed.)
     'protect.stp > reject-next-201 > simple.sell-150-mkt': (
-        ('FN-AE', 'I12/unplaced SIMX asked=150 cover=100 grant=50 opening=50 owed=100 own=100 placed=100 '
-                  'position=100 reducing=100 sent=100 working=100 | failed UNKNOWN'),),
+        (None, 'I12/unplaced SIMX asked=150 cover=100 grant=50 opening=50 owed=100 own=100 placed=100 '
+               'position=100 reducing=100 sent=100 working=100 | failed UNKNOWN'),),
 }
 # The probes none of whose requests puts an order on the wire, and are meant not to: an open that is refused
 # while a connection's setup is owed, and the same open asked again under its id.
@@ -1797,8 +1800,8 @@ def test_every_sequence_among_the_probes_that_nobody_else_plays_is_judged():
 @pytest.mark.parametrize('key', list(STANDS))
 def test_a_probe_that_nobody_else_plays_is_judged_strictly_and_shows_exactly_what_is_pinned_of_it(key):
     """What the strict specification says of the sequence is what is pinned of it, to the
-    number and to what the caller was told: nothing, of five of the six, and FN-AE's one
-    verdict of the sixth. And it is judged of something: every one of them puts an order on
+    number and to what the caller was told: nothing, of five of the six, and of the sixth
+    one verdict that no finding answers for (FN-AE's harm, at the door FN-AE is not held to). And it is judged of something: every one of them puts an order on
     the wire (but the two whose requests are an open that is refused, once and again: each
     is asked, answered as a refusal that says nothing was sent, and sends nothing), and is
     judged after each of its steps and once more. (A
@@ -1819,7 +1822,7 @@ def test_a_probe_that_nobody_else_plays_is_judged_strictly_and_shows_exactly_wha
     for (step, verdict), (whose, _line) in zip(said, STANDS[key]):
         if whose != FN_AK:
             assert [finding.id for finding in explored.PINNED
-                    if finding.answers_for(verdict, step, steps[:step.number])] == [whose]
+                    if finding.answers_for(verdict, step, steps[:step.number])] == ([whose] if whose else [])
         else:
             assert step.name == key.split(reach.SEPARATOR)[-1] and step is steps[-2]    # (its last symbol)
 
