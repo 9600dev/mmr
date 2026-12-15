@@ -190,6 +190,153 @@ async def test_the_reply_is_the_one_the_placement_gave_before_the_report_existed
 
 
 # ---------------------------------------------------------------------------
+# With `require_proposal_approval` on: the split is asked BEFORE the order request
+# ---------------------------------------------------------------------------
+#
+# The operator's own trader.yaml has the requirement on (the template has it off, and
+# every test above runs with it off). With it on, the RPC handler asks the split resolver
+# (Trader.split_for_order) itself, before the trader is asked for anything: on the direct
+# path it catches what the resolver raises and answers the front-door refusal; on the
+# approve path with no verified proposal the failed contract leaves the handler as it is.
+# Neither reaches the place where the order request ends, so the failure is said where the
+# resolver raises.
+
+GATED = ('direct', 'expressive')
+
+
+async def _gated_exit_beside_a_stop(tmp_path, monkeypatch):
+    """Held 1,500 AUDIT, another owner's stop of 700 working, proposals required, the
+    split contract made wrong: the stack, and what the broker had seen before the exit."""
+    stack = staged_stack(tmp_path, held=1500, other_held=50, gate=True)
+    stop = await stack.api.place_standalone_order(
+        staged_broker.audit(), 'SELL', 700, 'STP', aux_price=8.25, order_ref='elsewhere')
+    assert stop.is_success(), stop.error
+    stack.trader.require_proposal_approval = True
+    _break(monkeypatch, 'split')
+    return stack, _sent(stack)
+
+
+async def _answer(stack, path, *, quantity=800):
+    """The reply of the exit, or the exception the handler let out."""
+    try:
+        return await _exit(stack, path, quantity=quantity)
+    except Exception as raised:     # noqa: BLE001 - what the caller of the RPC handler gets
+        return raised
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', GATED)
+async def test_a_failed_split_is_said_where_the_handler_asks_it_with_proposals_required(
+        tmp_path, monkeypatch, caplog, path):
+    _function, _wrong, check, rule = BROKEN['split']
+    stack, _at_the_broker = await _gated_exit_beside_a_stop(tmp_path, monkeypatch)
+    try:
+        caplog.set_level(logging.INFO)
+        assert 'failed_self_checks' not in _status(stack)
+
+        await _answer(stack, path)
+
+        said = _said(caplog)
+        assert len(said) == 1, said
+        assert check in said[0] and rule in said[0] and 'PostContractError' in said[0]
+        assert _pulse(stack, caplog).endswith(' failed_self_checks=1')
+        block = _status(stack)['failed_self_checks']
+        assert block['count'] == 1 and len(block['checks']) == 1
+        entry = block['checks'][0]
+        assert (entry['check'], entry['count'], entry['kind']) == (check, 1, "the function's own result")
+        assert rule in entry['rule'] and entry['last_where'] == 'the split resolver'
+        json.dumps(block)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', GATED)
+async def test_with_proposals_required_the_exit_is_answered_as_it_was_before_the_report(
+        tmp_path, monkeypatch, path):
+    """A control (it passes without the report): the direct path answers the front-door
+    refusal as a failure that sent nothing, the approve path lets the failed contract out
+    of the handler; nothing is sent, nothing cancelled, the stop beside it stays working
+    and no intent is claimed. A report that swallowed the failure - and so handed the
+    handler a plan to place by - or re-raised something else fails here."""
+    rule = BROKEN['split'][3]
+    stack, at_the_broker = await _gated_exit_beside_a_stop(tmp_path, monkeypatch)
+    try:
+        answer = await _answer(stack, path)
+        if path == 'direct':
+            assert not isinstance(answer, BaseException), answer
+            assert not answer.is_success() and answer.not_submitted is True
+            assert answer.error.startswith('Direct order rejected: require_proposal_approval is true. ')
+            assert rule not in answer.error
+        else:
+            assert type(answer) is deal.PostContractError and rule in str(answer)
+            assert answer.origin is order_split.split_order
+        assert _sent(stack) == at_the_broker and stack.broker.cancels == []
+        assert [(sent.order_type, sent.quantity) for sent in stack.broker.working(staged_broker.audit())] == [
+            ('STP', 700.0)]
+        assert stack.journal('the-exit') is None
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_the_resolver_says_a_failed_split_once_wherever_it_is_met_again(tmp_path, monkeypatch, caplog):
+    """With the requirement off the order request meets the same exception the resolver
+    has already said: it is one failure, and it still names the intent it refused."""
+    stack = staged_stack(tmp_path, held=1500, other_held=50, gate=True)
+    try:
+        _break(monkeypatch, 'split')
+        caplog.set_level(logging.INFO)
+        for number, path in enumerate(GATED):
+            reply = await _exit(stack, path, intent=f'exit-{number}')
+            assert reply.error.startswith(f'REJECTED: intent exit-{number}: the split lost or invented shares')
+        assert len(_said(caplog)) == 2
+        block = _status(stack)['failed_self_checks']
+        assert block['count'] == 2 and block['checks'][0]['last_intent'] == 'exit-1'
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_the_resolver_reports_only_a_failed_contract_and_hands_every_answer_on(tmp_path, monkeypatch, caplog):
+    """The resolver's own answers are what they were: a plan when the split answers, the
+    fail-closed plans when the action or the quantity is no order (no report), an
+    exception that is no failed contract exactly as it was raised (no report), and the
+    failed contract itself - the same exception, after it has been said."""
+    stack = staged_stack(tmp_path, held=1500, other_held=50, gate=True)
+    try:
+        caplog.set_level(logging.INFO)
+        split = stack.trader.split_for_order
+        assert split(staged_broker.audit(), 'SELL', 800) == order_split.SplitPlan(800.0, 0.0)
+        assert split(staged_broker.audit(), 'SELL', 2000) == order_split.SplitPlan(1500.0, 500.0)
+        assert split(staged_broker.audit(), 'HOLD', 5) == order_split.SplitPlan(0.0, 5.0)
+        assert split(staged_broker.audit(), 'SELL', 0) == order_split.SplitPlan(0.0, 0.0)
+
+        class NotAContract(RuntimeError):
+            pass
+
+        def _raises(conid):
+            raise NotAContract('the position read raised')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(stack.trader, '_signed_position', _raises)
+            with pytest.raises(NotAContract):
+                split(staged_broker.audit(), 'SELL', 800)
+        assert _said(caplog) == [] and 'failed_self_checks' not in _status(stack)
+
+        with monkeypatch.context() as patch:
+            _break(patch, 'split')
+            with pytest.raises(deal.PostContractError) as raised:
+                split(staged_broker.audit(), 'SELL', 800)
+        assert raised.value.origin is order_split.split_order
+        assert trading_runtime.failed_self_check(raised.value) is raised.value     # itself, not a wrapper
+        assert raised.value.__cause__ is None and raised.value.__context__ is None
+        assert len(_said(caplog)) == 1 and _status(stack)['failed_self_checks']['count'] == 1
+    finally:
+        stack.close()
+
+
+# ---------------------------------------------------------------------------
 # What is counted, and what is not
 # ---------------------------------------------------------------------------
 

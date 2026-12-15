@@ -3150,7 +3150,24 @@ class Trader():
         held = self._signed_position(conid) if conid > 0 else None
         if held is None:
             return SplitPlan(0.0, qty)  # fail-closed: unreadable → opening
-        return split_order(act, held, qty)
+        try:
+            return split_order(act, held, qty)
+        except deal.ContractError as ex:
+            # The split's own contract failed. It is SAID here, where it is
+            # raised, and handed on as it is (a bare re-raise: the same
+            # exception, to the same caller). The order request reports what
+            # raises into it (_run_order_intent), but with
+            # require_proposal_approval on the RPC handlers ask this resolver
+            # BEFORE the order request begins - the direct path catches the
+            # failure and answers its front-door refusal, the approve path
+            # lets it out of the handler - and neither was reported. A report
+            # and nothing else (_note_failed_self_check never raises, and says
+            # one failed contract once however often it is met again); a
+            # caller that is not a whole Trader is not asked.
+            said = getattr(self, '_note_failed_self_check', None)
+            if callable(said):
+                said(ex, 'the split resolver')
+            raise
 
     def _opening_exposure_quantity(
         self, contract: Contract, action: str, quantity: float
