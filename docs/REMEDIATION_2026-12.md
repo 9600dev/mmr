@@ -2751,7 +2751,7 @@ measurement before they are used: D06 (with D05) for M-A2 after a nightly gatewa
 
 ### D59 - Tests only: a quote handed to an order path says when it was received and of what type
 
-**Since:** On the tag `fast-batch-23` BUG-64 is repaired by units D60 and D61.
+**Since:** On the tag `fast-batch-23` BUG-64 is repaired on the server's order paths (unit D60) and in `approve` and `to-market` (D61), and nowhere else: the rebalancer still plans a sleeve on a price list read from a batch of quotes, whose rows carry no time, market-data type or halt flag, and a tick whose Ticker carries no receive time is still stamped with the wall clock. Both are strict expected failures of `tests/invariants/test_price_has_an_age.py`.
 
 Tests only, no production file (decision 7's fixtures; BUG-64 itself is not repaired by this unit).
 `tests/quote_support.py` stamps a fixture's quote at each read as live and received now; the approve fakes' `RecordingRpc` dates every quote of one instance at one instant (`rpc.quotes_arrive()` moves it), because `MMR.propose` stores the quote's time and a spec property compares what two proposals stored.
@@ -5660,7 +5660,7 @@ Tests: `tests/test_placement_deadline_real_trader.py` (three strict xfails becam
 
 ### D60 - The server places no opening part that was sized or valued on an unusable quote
 
-**Defects:** BUG-64. Owner decision 7: a fresh live quote - live type, not halted, a tick within a configurable bound (60 s), not older than a recorded data loss; unknown age refuses; openings only. Answer Q05 of 2026-12-15: of an approved close larger than what is left, the excess is refused on a stale quote and the rest is sold at once.
+**Defects:** BUG-64, on the server's order paths (the rebalancer's price list is not repaired; see "Not built"). Owner decision 7: a fresh live quote - live type, not halted, a tick within a configurable bound (60 s), not older than a recorded data loss; unknown age refuses; openings only. Answer Q05 of 2026-12-15: of an approved close larger than what is left, the excess is refused on a stale quote and the rest is sold at once.
 
 **What was wrong:** An opening was sized or valued on whatever quote was on record - hours old, delayed, halted; only no quote at all refused it.
 
@@ -5673,7 +5673,7 @@ Tests: `tests/test_placement_deadline_real_trader.py` (three strict xfails becam
 
 **Exits and protective orders:** Eight exits x four quote states identical on both trees. Every difference is an opening part absent ("openings only"; Q05).
 
-**Not built / handed back:** For the owner: should an order whose position could not be read at classification be judged (it is not). No clause for a crossed or absent book (paper: an ASX pre-open quote typed LIVE, seconds old, bid 6.79 / ask 4.78). Two spec fixture commits await the owner's signature.
+**Not built / handed back:** For the owner: should an order whose position could not be read at classification be judged (it is not). No clause for a crossed or absent book (paper: an ASX pre-open quote typed LIVE, seconds old, bid 6.79 / ask 4.78). Two statements of `tests/invariants/test_price_has_an_age.py` stay strict expected failures: the rebalancer is given a price from a quote that is old, delayed or halted (`SdkGateway.price_many` over `MMR.snapshots_by_symbol`: a batch row carries no time, type or halt flag, so a stream six hours old and halted prices its name at the stale last), and a tick whose Ticker carries no receive time is stamped with the wall clock, so the stale-bar gate reads a bar of unknown age as fresh. Two spec fixture commits await the owner's signature.
 
 **Tests:** `tests/test_opening_quote_is_judged.py`, `tests/test_opening_quote_is_judged_exits.py`, `tests/test_opening_quote_is_judged_position_unread.py`, `tests/invariants/test_price_has_an_age.py`.
 
@@ -6434,6 +6434,7 @@ a part a unit of batches 13 to 23 handed back, or an item the integrator of that
 
 ### The rebalancer and the sleeve tools
 
+- BUG-64 is repaired on the server's order paths, in `approve` and in `to-market`, and not in the rebalancer: `plan` / `propose` still compute a sleeve's shares on a price list read from a batch of quotes (`SdkGateway.price_many` over `MMR.snapshots_by_symbol`), and a batch row carries no time, market-data type or halt flag - a stream six hours old and halted prices its name at the stale last (strict xfail). In the same spec file a second strict xfail stands: a tick whose Ticker carries no receive time is stamped with the wall clock, so the stale-bar gate, the only age check on the automated opening path, reads a price of unknown age as fresh (gap G71; `tests/test_normalization.py::TestNormalizeTicker::test_none_time_defaults_to_now` pins the stamp as intended). Both markers read "decision needed: 14", the verification's number for the question the owner answered as decision 7 ("unknown age refuses"), which was built for the three places above only. Does it extend to these two? [D60 batch 20, D61 batch 21]
 - An order whose terminal status is never observed keeps `plan` / `propose` refused (`ORDERS_WORKING`), and no operator release exists. [U14]
 - Refusing `plan` / `propose` for an EXECUTED proposal that carries no broker order id waits for an operator release command (open owner question 126); it is a WARN line today. Two windows stay open: an approval, its fill and a `reconcile` all inside one `propose` run, and the moment between the second look and the first proposal created. [C83]
 - A crossing sleeve order whose opening half ended UNKNOWN leaves the proposal APPROVED with its reduction recorded and no order ids: what that reduction sold is not journaled. A resting reduction under a FAILED row that carries the order id and no block is still ignored (one strict xfail). [D124]
