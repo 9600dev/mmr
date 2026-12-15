@@ -507,12 +507,14 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
         assert f'`{test}`' in worse and f'def {test}():' in reach, test
     assert "@pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_WORSE)" in reach
     assert 'D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A' in reach
-    # ... and what the section says the ledger came to is what the ledger and its file say.
-    ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
-    assert (ledger['reached'], ledger['branches']) == (496, 912)
+    # ... and what the section says the ledger came to THEN is what the ledger's file says it was. (The ledger on
+    # file is the third trunk's: its figures are held where that trunk's part of the section is. Of the 132 lines
+    # that were written on the second trunk, 118 stand.)
     says(10, '496 of 912 branches are reached, where 431 of 750 were', '132 lines were written for it',
          'Eight lines rest on reading alone')
-    assert 'SECOND_TRUNK_LINES = (11, 59, 30, 0, 32)' in reach and sum((11, 59, 30, 0, 32)) == 132
+    assert 'it was 496 of 912: 65/158, 117/184, 19/26, 46/84, 37/62, 24/60, 17/26, 31/54, 36/80, 104/178' in reach
+    assert 'SECOND_TRUNK_LINES = (10, 54, 26, 0, 28)' in reach and sum((10, 54, 26, 0, 28)) == 118
+    assert 'still stand (they were 132)' in reach
     assert "'an exit beside an order another client placed, for part of the position': Request(" in reach
     # The two that were closed are shown by no pin any more, and the three that are left of that file are.
     module = ast.parse(reach)
@@ -541,7 +543,9 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
     what the harness had to learn before a single opening was placed, what every record was
     taken again over and what was NOT compared, what was closed, what D07b repairs of the two
     exits BUG-69 refused and what it leaves, the one walk in which findings answer for more,
-    and that the reach ledger was not taken again. What it names is held to the tree."""
+    and what the reach ledger came to when it was taken again there, in a pass of its own:
+    how many branches, how many lines, and the reach that was lost. What it names is held
+    to the tree."""
     third = section(10).split('### What the third trunk changed')[1]
     assert '### ' not in third
     says(10, '**No rule of the specification changed.**',
@@ -553,7 +557,8 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
          '**Still pinned as the second trunk left them, and nothing on this trunk repairs any:**',
          '**Walk 43 of the soak\'s fixed seed** is the one place in any record where a finding answers for more than '
          'it did',
-         '**The reach ledger was NOT taken again on this trunk.**',
+         '**The reach ledger was taken again on this trunk, in a pass of its own**',
+         '**Reach was really lost, in two branches, by one unit**',
          '**What the model cannot say of these units.**')
     table = [row for row in rows(third) if len(row) == 3 and row[0] != 'Where']
     assert [row[0].split(':')[0].split(',')[0].split(' (')[0] for row in table] == [
@@ -604,6 +609,34 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
     for row in ('D9a', 'S8', 'J3', 'N2'):
         assert row in seeds.SEEDS and f"'{row}': (" in wiring, row
     says(11, '**The reach ledger of the final trunk.**', '**A quote an opening is refused for.**')
+    # What the section says the ledger came to on this trunk is what the ledger and its file say: the branches and
+    # the reach, the lines that are this trunk's, what was carried, the probes, and the two branches that tier 2
+    # took on the trunk before and takes no more - each with a line that says so, and the first with a request.
+    ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
+    assert (ledger['reached'], ledger['branches']) == (583, 1104)
+    says(10, 'The ten placement functions have 1,104 branches, where they had 912, and tier 2 reaches 583 of them, '
+             'where it reached 496',
+         '153 lines were written for it from reading the code, and three carried lines that were untrue of this '
+         'trunk were written again',
+         '156 lines say in their signature that they are this trunk\'s, and 365 were carried',
+         'Ten more probes than there were (54)')
+    held = [outcome for entry in ledger['functions'].values() for decision in entry['decisions']
+            for outcome in (decision[name] for name in ('true', 'false', 'item', 'exhausted', 'caught', 'uncaught')
+                            if name in decision)]
+    lines = [outcome for outcome in held if not outcome['scenarios']]
+    assert len(lines) == 521 and sum(1 for line in lines if 'probe' in line) == 54
+    assert sum(1 for line in lines if line['signed'].startswith('the ledger of the trunk of fast-batch-26')) == 156
+    assert 'THIRD_TRUNK_LINES = (17, 34, 58, 0, 47)' in reach and sum((17, 34, 58, 0, 47)) == 156
+    lost = {(decision['test'], name): decision[name]
+            for decision in ledger['functions']['Trader._place_expressive_order']['decisions']
+            for name in ('true', 'false')
+            if 'REACH LOST ON THE TRUNK OF fast-batch-26' in decision.get(name, {}).get('why', '')}
+    assert sorted(lost) == [('converted is not None', 'false'), ('leg_errors', 'true')]
+    assert all('a9b70b92' in line['why'] and not line['scenarios'] for line in lost.values())
+    assert sum(1 for line in lines if 'REACH LOST' in line['why']) == 2
+    assert "'an opening entry at the market whose stop the market is already through': Request(" in reach
+    assert "_LEGS_REFUSED_BY_THE_QUOTE = T + '_place_expressive_order :: if leg_errors #1 -> true'" in reach
+    assert "'protect.stp > reject-next-201 > simple.sell-150-mkt': (\n        ('FN-AE', 'I12/unplaced SIMX" in reach
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():
@@ -809,8 +842,8 @@ def test_the_figures_of_the_product_the_table_the_matrix_and_the_ledger_are_the_
             'P5b, P13)')
     # The reach ledger: the baseline.
     ledger = json.loads((REPOSITORY / 'scripts' / 'execution_reach_baseline.json').read_text())
-    assert (ledger['reached'], ledger['branches'], len(ledger['functions'])) == (496, 912, 10)
-    says(1, 'the ten placement functions the exploration takes (496 of 912)',
+    assert (ledger['reached'], ledger['branches'], len(ledger['functions'])) == (583, 1104, 10)
+    says(1, 'the ten placement functions the exploration takes (583 of 1,104)',
          '**It is of the ten functions as they are on the trunk, and of nothing a function hands on.**',
          '**The ledger does not follow them.**')
     says(2, f'**{ledger["branches"] - ledger["reached"]} branches of the placement functions are taken by no '

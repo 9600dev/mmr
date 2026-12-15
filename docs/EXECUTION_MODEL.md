@@ -69,14 +69,16 @@ Around the exploration sit five supports. Each is a separate gate with its own c
    time, is named by the rule that names its harm: 81 rows, of which 71 are kills, 6 are
    declared gaps of the harness and 4 are controls. `scripts/execution_kill_matrix.py`.
 5. **The reach ledger.** Which branches of the ten placement functions the exploration
-   takes (496 of 912), and a signed line for each one it does not.
+   takes (583 of 1,104), and a signed line for each one it does not.
    `scripts/execution_reach.py`.
    **It is of the ten functions as they are on the trunk, and of nothing a function hands
    on.** It was taken again twice on 2026-12-15: on the tree that holds the fix units and the
    verification packages (431 of 750; it had been 395 of 640 on the tree the model was built
    on: 98 decisions came with the fix units and 43 went), and on the trunk of
    `fast-batch-17` (81 decisions more, net, 42 of them the reduction coordinator's: section
-   10, "What the second trunk changed"). Twenty-two of the decisions that went the first time
+   10, "What the second trunk changed"). And a third time on 2026-12-16, on the trunk of
+   `fast-batch-26` (96 decisions more, 32 of them the direct path's: section 10, "What the
+   third trunk changed"). Twenty-two of the decisions that went the first time
    were moved by the verification packages out of five placement functions into pure
    kernels: what an opening order is valued at, what a resize may send, whether a gate
    record authorises an opening, which working orders are alternatives of one another. **The
@@ -170,24 +172,30 @@ Read this before quoting a green run to anyone.
 * **Six rows of the kill matrix are declared gaps.** One defect nothing sees (D2), and five
   the harness goes red on without naming the rule (R6, P2, P5, P5b, P13). Each says why in
   `tests/execution_model/seeds.py`.
-* **416 branches of the placement functions are taken by no sequence.** Each has a line in
+* **521 branches of the placement functions are taken by no sequence.** Each has a line in
   `scripts/execution_reach_baseline.json` saying what it needs or why it is out of scope.
   A branch no sequence takes is a branch the model says nothing about, however green it is.
-  150 of them wait for something that is not built (a storage fault, a kill point inside a
+  170 of them wait for something that is not built (a storage fault, a kill point inside a
   call, a second caller, a broker read that is no number), and nothing can hold such a line
-  to what it names. 251 of the 416 lines were written, or written again, when the ledger
-  was taken on a trunk (119 on the first, 132 on the trunk of `fast-batch-17`), from reading
+  to what it names. 374 of the 521 lines were written, or written again, when the ledger
+  was taken on a trunk (100 on the first, 118 on the trunk of `fast-batch-17`, 156 on the
+  trunk of `fast-batch-26`), from reading
   the code, and have been tried against far less than the lines of the ledger before: every
   cell of the single-step product and of the chokepoint table, one symbol more after each
-  sequence the ledger held (the first time only), and some seventy requests made by hand,
+  sequence the ledger held (the first time and the third), and some seventy requests made by hand,
   where the lines of 2026-12-12 had some 65,000 sequences and requests tried against them.
   One of the first trunk's was found untrue after it was signed (it waited for a storage
-  fault, and a request whose conId is a text takes its branch), and others may be. Sixteen
-  of the lines that were CARRIED, four the first time and twelve the second, were untrue
-  of the trunk they were carried to. Fifteen were found by something that is played: a
+  fault, and a request whose conId is a text takes its branch), and others may be: 36 of
+  the lines that name a request rest on reading alone, 28 of them the third trunk's, and
+  `tests/test_execution_reach.py` lists them. Nineteen
+  of the lines that were CARRIED, four the first time, twelve the second and three the
+  third, were untrue
+  of the trunk they were carried to. Seventeen were found by something that is played: a
   request that no longer did what was listed for it, a probe that no longer took its
-  branch. The sixteenth nothing played could have named (it described what is done to an
-  order another client placed, in a coordinator that no longer touches such an order): a
+  branch. Two nothing played could have named (one described what is done to an
+  order another client placed, in a coordinator that no longer touches such an order; one
+  said that a close refused while a setup is owed is refused for good, of a wrapper that
+  remembers the refusal now): a
   carried line is carried by the name of its decision, and a name can outlive what it
   named. And the ledger is of the ten functions: the decisions that were moved into
   kernels are not in it (section 1).
@@ -513,7 +521,13 @@ the machine as it was on 2026-12-12. **On the trunk of `fast-batch-17` `check` w
 run.** The ledger there is what `record` wrote that evening from a whole measurement of
 tier 2 on the merged tree (496 of 912; some forty minutes in two and then four processes,
 at a load of 40 to 70), and `static` and `probes` hold of it (44 probes, each takes its
-branch): `check` would have measured the same tier on the same tree a second time.
+branch): `check` would have measured the same tier on the same tree a second time. **On the
+trunk of `fast-batch-26` `check` holds, of ONE measurement.** `record` took the ledger on
+2026-12-16 from the sixty jobs' measurements of tier 2 that had been made on that tree and
+kept (`--work`; the tree was the same to the byte but for this document, and the script
+says so before it uses them), and `check`, asked with the same directory, used them again:
+"tier 2 of the exploration is its ledger, and each of the ledger's 54 probes takes its
+branch", 583 of 1,104, to the digest. Tier 2 was not measured a second time for it.
 
 ---
 
@@ -1651,19 +1665,32 @@ the other 69 rows rest on their anchors still applying (the wiring test holds th
 the whole run of the trunk of `fast-batch-17`, and J9 is the reminder that a seed whose
 edit still applies is not thereby a seed that still breaks what it names.
 
-**The reach ledger was NOT taken again on this trunk.** `scripts/execution_reach_baseline.json`
-is the ledger of the trunk of `fast-batch-17`: the ten placement functions have changed
-under it (every one of the 25 units that touches the order path does it there), and the
-tests of `tests/test_execution_reach.py` that hold the ledger to the source are red until
-`record` has measured tier 2 again and every branch that is new has its line. Nothing
-else of that file is red: its pins against D41 and BUG-182 hold, and FN-AO's is closed.
-Which branches of this trunk's code no sequence takes is therefore NOT written down.
-(It was MEASURED once, at the end, and not recorded: `record` on this trunk reaches 583 of
-1,104 branches, where the ledger on file says 496 of 912; it carries the lines whose
-decisions are the decisions they were, and names 158 things that are not whole: branches
-that no sequence takes and that have no line, among them 10 that tier 2 took on the trunk
-before and does not take under the identity they had, and probes that no longer take their
-branch. Nobody has read those 158, so the ledger that `record` wrote is not in the tree.)
+**The reach ledger was taken again on this trunk, in a pass of its own** (2026-12-16; `record`,
+from the sixty measurements of tier 2 that had been made on this tree and kept). The ten
+placement functions have 1,104 branches, where they had 912, and tier 2 reaches 583 of
+them, where it reached 496: 96 decisions came with the units of batches 18 to 26, 32 of
+them to the direct path (an order that contradicts itself, decision 6; the quote of an
+opening, decision 7), 24 to the approve path, 15 to the request wrapper (a refusal
+remembered while a connection's setup is owed, decision 17a) and 14 to the protective
+order. 153 lines were written for it from reading the code, and three carried lines that
+were untrue of this trunk were written again (two said that the status of a flip's opening
+half is read off the wording of its refusal, which BUG-180 closed; one said that a close
+refused while a setup is owed is refused for good): 156 lines say in their signature that
+they are this trunk's, and 365 were carried. **Reach was really lost, in two branches, by
+one unit** (D60, `a9b70b92`: an opening is not valued on a quote that is not usable). In the
+world whose quote is IBKR's "no value" number tier 2 used to take the refusal of a
+bracket's legs against the quote (BUG-44; one scenario, and the only one that took it) and
+a value that no rate converts (five scenarios); that quote is refused one step earlier
+now, and no sequence gets to either. Both lines say so. The first is held again by a
+request made by hand (BUG-44's own example: a BUY at the market with its stop above the
+last trade); the second is held by nothing. The other eight branches that `record` named
+as no longer reached are the same branches under another number: a unit put a decision
+with the same test before each. Ten more probes than there were (54), each a sequence of
+the catalogue's own symbols; one of them, judged strictly, shows a verdict that is a
+pinned finding's own (FN-AE: the half that opens is not sent once the broker has rejected
+the half that reduces, here on the direct path beside the operator's stop).
+`static`, `probes` and `check` hold; `tests/test_execution_reach.py` is 257 passed and its
+twelve pins.
 
 **What the model cannot say of these units.** A green model on this trunk says nothing of
 the states most of them act in. Everything the strategy executor does is outside the loop:
@@ -1717,12 +1744,13 @@ Stated so that nothing above is read as covering them.
   takes the record of the steps before (was the socket dropped by the broker, or by the
   process; has this process ever been reported the position), and the judge's own tests of
   every condition of those two predicates.
-* **The reach ledger of the final trunk.** `scripts/execution_reach_baseline.json` is of
-  the trunk of `fast-batch-17`. On `fast-batch-26` the placement functions are other code:
-  `record` has to measure tier 2 again, and every branch that is new needs its signed line
-  (section 10, "What the third trunk changed"). Until then the tests of
-  `tests/test_execution_reach.py` that hold the ledger to the source are red, and which
-  branches of the final trunk no sequence takes is not written down.
+* **The reach ledger of the final trunk.** It is taken (section 10, "What the third trunk
+  changed"), and what is left of it is what a ledger cannot do for itself: 36 of its lines
+  name a request that nobody has made (an opening half that raises, a proposal named by
+  something that is no integer, a close asked again once a setup that was owed has read
+  the positions), and one of the two branches whose reach this trunk lost is held by
+  nothing. A symbol for each - the broker answering a positions request it had left
+  unanswered is the plainest - would make them measurements.
 * **A quote an opening is refused for.** Decision 7 refuses an opening on a quote that is
   old, delayed, frozen, halted or not typed, or older than a loss of market data. The
   simulated gateway types every quote LIVE, a World reads a quote's age on the real clock
@@ -1730,7 +1758,7 @@ Stated so that nothing above is read as covering them.
   played. A world for each, and a gateway that can say another type, would hold the rule;
   that a quote is typed LIVE at all rests on the unit's report of its paper check.
 * **The owner's reading of the reach ledger's lines.** Every line says it has not been
-  reviewed by the owner; the 251 of the two trunks say so too.
+  reviewed by the owner; the 374 of the three trunks say so too.
 * **Triage of the findings.** Each is to be fixed, with its own regression test, or signed
   off as a decision. Either way its xfail and its entry go in that change.
 * **Structured answers in production** (`SuccessFail.displaced`). Until then one function
