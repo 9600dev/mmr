@@ -125,7 +125,7 @@ scripts/run_execution_model.sh kill                                             
 uv run python scripts/coverage_gate.py run && uv run python scripts/coverage_gate.py check
 ```
 
-- **The suite** is about 87,500 passing tests without the model's, whose default-tier tests run in it. The serial command is the canonical gate. **It was not run at this size in the remediation**: it would take about three and a half hours, and every whole run was made in shards. The last whole runs: the tag `fast-batch-25`, 87,441 passed, 24 skipped, 557 expected failures, no failure (eight shards, 28 minutes); the final tree of the fix units, 87,506 passed, 24 skipped, 569 expected failures, no failure (2026-12-16, six shards, 51.7 minutes on a loaded machine).
+- **The suite** is about 87,500 passing tests without the model's, whose default-tier tests run in it. The serial command is the canonical gate. **It was not run at this size in the remediation**: it would take about three and a half hours, and every whole run was made in shards. The last whole runs: the tag `fast-batch-25`, 87,441 passed, 24 skipped, 557 expected failures, no failure (eight shards, 28 minutes); the final tree of the fix units, 87,506 passed, 24 skipped, 569 expected failures, no failure (2026-12-16, six shards, 51.7 minutes on a loaded machine). The whole run of the final tree with the model, in the form in which it is published: 89,741 passed, 2 skipped, 656 expected failures, no failure (2026-12-16, eight shards, 32.7 minutes).
 - **In shards**: whole files only; about 30 minutes in eight processes on a 16-core machine that is otherwise idle.
 
   ```bash

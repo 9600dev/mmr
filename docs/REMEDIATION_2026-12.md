@@ -41,7 +41,9 @@ status 0: the tag `fast-batch-25` (`f64c1d40`; 1,103 files in eight processes, 2
 skipped, 557 expected failures; and the tag `fast-batch-26`, in the form in which it is published (1,108 files in six
 processes, 51.7 minutes on a loaded machine): 87,506 passed, 24 skipped, 569 expected failures. The second is the last
 whole run of the fix units. Both were made before the execution model was merged; the model's default-tier tests run
-in the ordinary suite. A serial run of the whole suite was not made. The five commits between the two tags were also
+in the ordinary suite. The whole suite was then run on the final tree with the model, in the form in which it is
+published (1,123 files in eight processes, 32.7 minutes): 89,741 passed, 2 skipped, 656 expected
+failures, no failure. A serial run of the whole suite was not made. The five commits between the two tags were also
 run with their neighbours and the static gates (4,304 passed, 19 expected failures). The type gate on the tag
 `fast-batch-26`: kernel 0, advisory 84, none beyond its baseline.
 
@@ -6845,6 +6847,8 @@ expects to the unit's stated behaviour.
 - **D87** (batch 24): one production line its brief does not state. `TradeExecutioner.place_order` takes only a `str` for the trader's answer about the stamped owner and otherwise counts the opening under `order_owner(label)`, so that a landed test whose trader is a mock need not be edited. It has no effect in a running service; the alternative is to fix the test's fake and remove the line.
 - **D95** (batch 25): one conflict in production code was resolved by hand at the merge, in `TraderServiceApi.place_expressive_order` (the unit's log arm and its one keyword beside the put-back block of decision 4). It was reviewed afterwards and found sound (M7, under "Places where two units were merged by hand").
 - **Batch 26**: five commits that belong to no unit of the plan - four production changes of words or of a label (M1, M2, M3, M6) and one tests-only commit (M4). Each adds a test file of its own; no landed test was revised. Their entries are under "What the independent review of the hand-made merges found".
+
+- **The execution model's merge** (the final tree): one registry of a landed test was extended at the merge. `tests/test_single_broker_path.py` - the census of broker doors named by a string, written before the model existed - failed with the model for `scripts/execution_reach.py`, which names `TradeExecutioner.subscribe_place_order_direct` in two string constants. One is a name in a table. The other is resolved: the reach ledger's instrument looks the chokepoint up by that name to take its code object for the branch measurement, and calls nothing. The entry was added to `MENTIONS` with that said in a comment (it is not prose, which is what that table otherwise lists), and a new test of the same file holds the script to that use: one lookup, the code object handed back, nothing that calls the result. The model's own passes changed files under `tests/invariants/` that are the model's (line anchors, reason strings, the two pins of a close asked while a connection's setup is owed, re-worded and given a second world), each in a commit of its own with the four points; `tests/invariants/execution_spec.py` and the judge were not changed by any pass.
 
 One production change was made at a merge in the batches up to 23 and is neither unit's: in `mmr_cli._handle_close_all` the `--json` document
 of `close-all-positions` is printed inside a `try` that treats a closed output stream as D78 treats it (batch 19).
