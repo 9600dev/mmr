@@ -553,6 +553,14 @@ TARGETS = [
     "trader.trading.order_identity._names_an_order",
     "trader.trading.order_identity.order_identity",
     "trader.trading.order_identity.placed_by",
+    # D06 (decision 1, BUG-62 the executor's half): may the operator release a
+    # protective stop the broker has not reported on this connection? The
+    # contract is complete - six clauses that an acceptance implies (a
+    # PROTECTIVE intent, both views complete, every row marked False, the
+    # trader's own client id, a stated fill from 0 to the holding) and their
+    # converse - so each input admits exactly one of accepted and refused. A
+    # tuple of optional booleans and two floats: capped.
+    ("trader.trading.submission_outcome.stop_release_refusal", 10),
 ]
 
 
