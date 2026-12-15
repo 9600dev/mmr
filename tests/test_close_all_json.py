@@ -15,8 +15,9 @@ What holds now:
 2. ``outcome`` is ``submitted`` (a direct order, with its ``order_id``), ``strategy``
    (handed to a strategy's executor: ``strategy_closes`` holds each report with its
    status), ``refused`` (a failure that states nothing was sent), ``unknown`` (the close
-   was not answered: the order may be working) or ``failed`` (any other failure); the
-   last three carry ``error``.
+   was not answered, or raised: the order may be working) or ``failed`` (any other
+   failure); the last three carry ``error``. A close the server sent smaller behind other
+   working orders carries the server's line (``cut``) beside ``quantity_sent``.
 3. ``success`` is false, and the exit status 1, exactly when a position is not confirmed
    closed - as in text mode.
 4. Without ``--yes`` it is the "confirmation required" document it was; ``--dry-run``
@@ -155,6 +156,56 @@ def test_a_note_and_a_size_that_cannot_be_read_are_in_the_document():
     assert 'no order was built for it' in googl['error']
     assert document['not_confirmed'] == ['GOOGL'] and result.returncode == 1
     assert rpc.orders == [EVERY_CLOSE[0]]
+
+
+def test_a_close_that_raised_is_a_row_of_the_document_and_the_next_close_goes_out():
+    """Not the SDK's ``UNKNOWN:`` failure REPLY (the test above): a close that RAISED out of
+    ``close_position`` - here the strategy's executor could not be asked. The document names
+    EVERY position with its outcome, so this one is a row too - ``unknown``, with its size,
+    side and conId and the exception's words - and the position after it is still closed."""
+    def holdings(conid=None):
+        return [row for row in [dict(strategy='orb_f', conid=F, quantity=100.0, protective_order_id=41)]
+                if conid is None or row['conid'] == conid]
+
+    def executor(strategy, conid, reason=''):
+        raise TimeoutError('RPC close_strategy_holding timed out after 30s')
+
+    rpc = AccountRpc(BOOK, list_strategy_holdings=holdings, close_strategy_holding=executor)
+    result = _liquidate(rpc, '--yes')
+    document = _the_one_document(result)
+    assert [position['symbol'] for position in document['positions']] == ['F', 'T']
+    f, t = _by_symbol(document)['F'], _by_symbol(document)['T']
+    assert (f['outcome'], f['confirmed']) == ('unknown', False)
+    assert f['error'].startswith('TimeoutError: ') and 'close_strategy_holding timed out' in f['error']
+    assert (f['size'], f['side'], f['conId']) == (100.0, 'LONG', F)
+    assert (t['outcome'], t['confirmed']) == ('submitted', True)
+    assert document['not_confirmed'] == ['F'] and document['success'] is False and result.returncode == 1
+    assert rpc.orders == [EVERY_CLOSE[1]]                               # T's close still went out
+
+
+def test_the_row_of_a_close_sent_smaller_behind_other_orders_carries_the_cut():
+    """The server sent F's close for 20 of the 100 because another owner's stop holds the
+    other 80, and said so in one line. That line is in F's row (``cut``) beside the size
+    sent - and in no other row."""
+    cut_line = ('SELL of conId 9599491 sent for 20 of the 100 asked: the other 80 are held by working order(s) '
+                '#41 (STP SELL 80, orb_f)')
+
+    def reply(**order):
+        placed = SuccessFail.success(obj=None)
+        if int(order['contract'].conId) == F:
+            placed.cut = [{'quantity': float(order['quantity']), 'quantity_sent': 20.0, 'line': cut_line,
+                           'held_by': [{'order_id': 41, 'quantity': 80.0}]}]
+        return placed
+
+    rpc = AccountRpc(BOOK, place_order_simple=reply)
+    result = _liquidate(rpc, '--yes')
+    document = _the_one_document(result)
+    f, t = _by_symbol(document)['F'], _by_symbol(document)['T']
+    assert (f['outcome'], f['confirmed'], f['quantity_sent']) == ('submitted', True, 20.0)
+    assert f['cut'] == [cut_line]
+    assert 'cut' not in t and 'quantity_sent' not in t
+    assert document['success'] is True and result.returncode == 0       # a cut close was sent: it is confirmed
+    assert rpc.orders == EVERY_CLOSE
 
 
 # --------------------------------------------------------------------------- 4. consent, dry run, nothing to close
