@@ -58,7 +58,13 @@ def stream_quote(kind=None, *, delayed=False, **fields):
         if kind is not None:
             wire.data_type(stream, kind)
         before = time.time()
-        wire.quote(stream, delayed=delayed, bid=101.0, ask=101.2, last=101.1, **fields)
+        if kind is None:
+            # Integration, batch 12 (unit D59, decision 7): ``Wire.quote`` now brings IBKR's type message
+            # with the first quote of a request no test staged one for. A stream IBKR has sent NO type
+            # message for is what ``kind=None`` asks for, so its packet is delivered as the frames alone.
+            wire.receive(*wire.quote_frames(stream, delayed=delayed, bid=101.0, ask=101.2, last=101.1, **fields))
+        else:
+            wire.quote(stream, delayed=delayed, bid=101.0, ask=101.2, last=101.1, **fields)
         return wire.ib.ticker(OWN), before, time.time()
     return on_a_wire(staged)
 

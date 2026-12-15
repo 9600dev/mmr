@@ -267,7 +267,15 @@ LIMIT_AT_9_50 = dict(order_type='LIMIT', limit_price=9.5)
 
 @pytest.mark.parametrize('text', MARKERS + NOT_A_NUMBER)
 @pytest.mark.parametrize('action, held', [('BUY', 0), ('SELL', 100)], ids=['an opening', 'a reduction'])
-def test_propose_makes_and_stores_no_leverage_estimate(tmp_path, text, action, held):
+def test_propose_makes_and_stores_no_leverage_estimate(tmp_path, monkeypatch, text, action, held):
+    # Integration, batch 12 (unit D59, decision 7): the stage's quote now says when it was read
+    # (``quote_support.live_now``: ``time.time()`` at each read) and an opening's proposal stores that
+    # instant with its snapshot. The two proposals compared below are made one after the other, so the
+    # clock a quote is stamped from stands still for this test - which is how that helper says a test
+    # states its instant - and the comparison stays the whole stored proposal.
+    import time
+    instant = time.time()
+    monkeypatch.setattr(time, 'time', lambda: instant)
     seen = _proposed(tmp_path, text, action, 100, held, LIMIT_AT_9_50)
     assert seen['leverage'] is None and seen['leverage_stored'] is None
 
