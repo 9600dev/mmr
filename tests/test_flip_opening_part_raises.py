@@ -20,6 +20,7 @@ for its close again beside the closing part already working.
 The real Trader, chokepoint, coordinator and journals run throughout
 (``in_memory_journal_world``); only the broker is a fake.
 """
+import deal
 import pytest
 
 from in_memory_journal_world import desk, outcome_of
@@ -74,6 +75,82 @@ async def test_the_reply_and_the_journal_name_the_closing_part_when_the_opening_
         # What the strategy executor makes of a close answered this way: held as
         # unknown, as before - never "refused, nothing sent".
         assert classify_submission(CLOSE, True, False, str(result.error), False, False) == UNKNOWN
+
+
+@deal.pre(lambda value: value > 0, message='the value is positive')
+def _checked(value: float) -> float:
+    return value
+
+
+def _a_self_check_fails_for_an_opening(d, monkeypatch):
+    """One of the code's own contracts fails while the opening part is judged."""
+    async def margin_checks(contract, order):
+        _checked(-1.0)
+
+    monkeypatch.setattr(d.server, 'margin_checks', margin_checks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['expressive', 'rpc_expressive'])
+async def test_a_self_check_that_fails_in_the_opening_part_is_still_said(monkeypatch, path):
+    """Before the call was guarded, a failed self-check in the opening part
+    left through the request wrapper's exception arm, which reports it
+    (SELF-CHECK FAILED, the pulse, `mmr status`). The guard catches the error
+    first, so the guard hands it to the same report: once, as before."""
+    with desk({100: 100}) as d:
+        _a_self_check_fails_for_an_opening(d, monkeypatch)
+
+        result = await d.ask(path, 'SELL', 150, 'the-flip')
+
+        assert d.sent() == [('SELL', 100.0)]
+        assert str(result.error).startswith('UNKNOWN: intent the-flip: ')
+        recorded = list(getattr(d.server, '_failed_self_checks', {}).values())
+        assert [entry['count'] for entry in recorded] == [1]
+        assert [(entry['rule'], entry['last_where'], entry['last_intent']) for entry in recorded] == [
+            ('the value is positive', 'the opening part of a position-crossing order', 'the-flip')]
+
+
+def _the_opening_part_raises_after_its_order_went_out(d, monkeypatch):
+    """The opening part is judged, reserved and handed to the broker; the
+    error comes after that, on the way back."""
+    placed = d.server._place_expressive_order
+
+    async def then_raises(*args, **kwargs):
+        result = await placed(*args, **kwargs)
+        if kwargs.get('force_open'):
+            raise RuntimeError(RAISED)
+        return result
+
+    monkeypatch.setattr(d.server, '_place_expressive_order', then_raises)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held, action', [(100, 'SELL'), (-100, 'BUY')])
+@pytest.mark.parametrize('path', ['expressive', 'rpc_expressive'])
+async def test_an_opening_part_that_raises_after_its_order_was_reserved_is_not_said_to_have_reserved_none(
+        monkeypatch, path, held, action):
+    """"No order of it was reserved" is said only when none was. Here the
+    opening 50 are at the broker when the error ends the call: the reply says
+    that an order of it may be there."""
+    with desk({100: held}) as d:
+        _the_opening_part_raises_after_its_order_went_out(d, monkeypatch)
+
+        result = await d.ask(path, action, 150, 'the-flip')
+
+        # Both parts reached the broker, and both are reserved under the request.
+        assert d.sent() == [(action, 100.0), (action, 50.0)]
+        row = d.server.server_order_journal().get('the-flip')
+        reserved = [leg['orderId'] for leg in row['orders']]
+        assert (row['status'], len(reserved)) == ('UNKNOWN', 2)
+
+        assert not result.is_success()
+        assert str(result.error) == (
+            'UNKNOWN: intent the-flip: PARTIAL: flip split: reduction 100 submitted, but what became of the '
+            f'opening remainder of 50 is not known (an order of it may be at the broker): {RAISED}')
+        outcome = outcome_of(result)
+        assert outcome['reduction'] == {'status': 'SUBMITTED', 'quantity': 100.0, 'order_ids': reserved[:1]}
+        assert (outcome['opening']['status'], outcome['opening']['quantity']) == ('UNKNOWN', 50.0)
+        assert getattr(result, 'not_submitted', False) is False
 
 
 @pytest.mark.asyncio
