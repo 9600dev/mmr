@@ -256,7 +256,7 @@ any import of `trader` does.
 | What | Command | Cost (section 4.1) |
 |---|---|---|
 | Tier 1, and the harness's own tests | the default suite: `uv run python -m pytest tests/ --timeout=60 -q --ignore=tests/test_ibrx_async.py` | part of the suite |
-| **Tier 2, with its tally: the gate** | `scripts/run_execution_model.sh` | 102 to 119 minutes of CPU; 25 to 75 minutes in four processes, by the load |
+| **Tier 2, with its tally: the gate** | `scripts/run_execution_model.sh` | 95 to 119 minutes of CPU; 20 to 75 minutes in four processes, by the load |
 | The same, through pre-commit | `uv run pre-commit run execution-model-tier2 --hook-stage manual --all-files --verbose` | the same |
 | Which process would run what | `scripts/run_execution_model.sh --plan` | none |
 | A part of a tier | `scripts/run_execution_model.sh tier2 --only tests/test_execution_model.py -- -k out-of-a-long` | by what is asked |
@@ -337,14 +337,14 @@ tier that is evidence of nothing as it is collected is not run for an hour to be
 
 ### 4.1 What it costs
 
-Measured 2026-12-12 and 2026-12-13, and again on 2026-12-15 on the trunk, on the
+Measured 2026-12-12 and 2026-12-13, and again on 2026-12-15 and 2026-12-16 on the trunk, on the
 development machine (sixteen cores, shared, never idle). CPU seconds are the figures to compare; elapsed ones depend on who else is
 running.
 
 <!-- COST: measured -->
 | Run | Processes | Wall clock | CPU |
 |---|---|---|---|
-| Tier 2, whole, through `scripts/run_execution_model.sh` | 4 | 25 to 75 minutes each | 102 to 119 minutes between them |
+| Tier 2, whole, through `scripts/run_execution_model.sh` | 4 | 20 to 75 minutes each | 95 to 119 minutes between them |
 <!-- /COST -->
 
 Those are the whole runs that were measured. The CPU moves by a few minutes between them,
@@ -364,10 +364,11 @@ doing:
 | the ninth, on the trunk with the two sequences that are pinned against BUG-69 and the reach ledger taken again (671 tests) | 13 to 73 | 27 to 30 minutes | 106 minutes |
 | the tenth, on the trunk of `fast-batch-17`, with every record taken again there (671 tests) | 31 to 75 | 46 to 48 minutes | 111 minutes |
 | the eleventh, the same tree 6 commits on (the reach ledger taken again and its tests, the tally's test of the hook, this manual and its tests: nothing a tier runs) | 11 to 88 | 25 to 26 minutes | 102 minutes |
+| the twelfth, the same tree 5 commits on, after the review of the account of that trunk (two findings pinned in the reach ledger's file, this manual and its tests: nothing a tier runs) | 10 to 25 | 20 to 22 minutes | 95 minutes |
 
 **Plan for an hour, and for an hour and a quarter on a busy machine; not for half an
-hour**, which is what the three shortest runs took, on a trunk, when the machine was doing
-least. A run is 671 tests (the same five files are 513 tests in tier 1, as the default
+hour**, which is what the four shortest runs took, on a trunk, when the machine was doing
+least (the shortest of them twenty minutes, at a load of 10 to 25). A run is 671 tests (the same five files are 513 tests in tier 1, as the default
 suite runs them). It was 669 and 511 until the two sequences that are pinned against BUG-69
 were added, and on the trunk, as 669 tests, it was 221,210 judgments in 20,420 worlds with
 55,214 order frames on the wire. (The six runs before the fix units were merged were of 690 tests:
@@ -409,7 +410,15 @@ verdict stood in any; section 10, "What the second trunk changed", says what the
 were taken again over.) The tenth ran on the commit that re-anchored the registers
 (`32ed7f0e`), the eleventh on `57c63dfc`; the commits after it are the kill matrix's
 seed J9, made where the coordinator reads now, and this paragraph with the range of the
-cost as the runner's head and the hook's comment quote it. **A tally that is the same to
+cost as the runner's head and the hook's comment quote it. **The twelfth is the run after
+the review of that account**, on `40b881c8`: 671 tests, 613 passed and 58 failed as they
+are pinned to, none red; 221,168 judgments in 20,411 worlds with 55,192 frames; **both
+digests are the ninth's again**, and `answered`, `over` and `stood` are the eleventh's to
+the count. It had to be so: what the review asked for is pinned in the reach ledger's
+file, which no tier runs, and no record, no rule and no file a tier runs was changed. The
+commits after it are the extent of the finding against D41 (the same file), this manual
+and its tests, and the range of the cost where the runner's head and the hook's comment
+quote it. **A tally that is the same to
 both digests is not a model that saw nothing**: what this trunk made worse is in a world
 no tier has (found by the reach ledger, and in its other direction by a review of that
 pin) and in sequences that only tier 3 explores (found by a review of their records):
@@ -429,7 +438,12 @@ eleventh run's commit: 2,385 tests, 2,314 passed and 71 failed as they are pinne
 red. The reach ledger's file is 218 passed and 4 pinned there (it was red in 147 tests
 until the ledger was taken again; two of its pins went with BUG-246, and one came, against
 D41). The soak's file at tier 3 was run on the commit that took its record again
-(`786b3402`; nothing it reads has changed since): 171 passed, 9 pinned.
+(`786b3402`; nothing it reads has changed since): 171 passed, 9 pinned. **After the review
+of that account**, on the commit before the one that put this sentence here (`967d7dff`):
+2,415 tests, 2,335 passed and 80 failed as they are pinned to, none red. The thirty more
+are the reach ledger's file's (239 passed, 13 pinned): the exit D41 cuts, the seven
+sequences of the extent of that finding with a strict xfail each, and what BUG-182 tells
+the caller of an exit that asks again.
 
 The design sized tier 2 at six to ten thousand sequences and three to five minutes in four
 shards. It is sixteen thousand sequences and ten to fifteen times that, for reasons the files that
