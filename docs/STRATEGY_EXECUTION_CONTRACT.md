@@ -561,8 +561,14 @@ That answer is read at connect, by `reconcile`, and once more at the point
 where an exit would be deferred or cut down behind such an order, before
 anything is cancelled. That read can last up to four seconds; the exit is
 judged on the orders, their remaining quantities and the position as they are
-after it, whether or not IB answered, and a read that did not complete is said
-in the reply. An answer is recorded only on a connection on which no request
+after it, whether or not IB answered. A read that did not complete is said at
+the end of the DEFERRED reply of an exit for which every share held is
+reserved (`the open-order re-read did not complete; orders that have ended
+may still be counted`). For an exit that is then cut down and placed it is
+said only in trader_service's `reduction ... clamped` WARNING: the reply of
+the placed exit does not carry it, and neither does the DEFERRED reply of an
+exit that waits at its full size behind shares held for want of their release
+record. An answer is recorded only on a connection on which no request
 has been given up before its answer came (the own-orders and all-clients
 requests share one request key and IB's answer names no request); from then
 until the next connection an order of another client that ends keeps holding
