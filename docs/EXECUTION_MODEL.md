@@ -921,12 +921,15 @@ where the specification is silent, a green test that says what happens), so a fi
 test fail until the pin is removed with it. Where a finding is pinned by a record or held by
 a green test (below), a fix changes the record or fails that test as well.
 
-**Nine findings have been closed by fix units that were merged, and five more in part.**
+**Eleven findings have been closed by fix units that were merged, and five more in part.**
 That is what happened to each of them when the model was brought onto the trunk that holds
 the fixes: its pinned sequence passed where it was strictly expected to fail, the pin and
 the predicate went, and the sequence stayed as an ordinary test that the specification
 says nothing of. They are the last table of this section ("Closed by a merged fix unit"),
-each with the unit and the commit that closed it and the test that holds it now.
+each with the unit and the commit that closed it and the test that holds it now. (Nine
+were closed on the trunk the model was first brought onto. Two more, FN-AM and FN-AP, and
+one of the ways the soak had found FN-A, were closed when it was brought onto the trunk as
+of `fast-batch-17`, 300 commits later: "What the second trunk changed", below.)
 
 **One merged unit made two sequences WORSE for an exit, and both are pinned as findings
 against it** (BUG-69, commit `c84949f7`: "Made worse by a merged unit", below). A model that
@@ -1035,10 +1038,8 @@ silent. The last is not about orders. (FN-R, the sixth the design read, is close
 | FN-AG | The SDK refuses to approve a PENDING proposal past its time to live in every world; the specification's policy table refuses it only where an approved one is asked for. **Decision** (most likely the table lacks a row). | I12 | `tests/test_execution_model_bridge.py` |
 | FN-AH | `approve` takes the instrument of its order from the proposal's metadata in preference to the field that was reviewed. (The quantity is the reviewed one since BUG-06.) | the specification is silent; a green test says what happens | `tests/test_execution_model_bridge.py` |
 | FN-AL (provisional) | The chokepoint's structural check reads the order and not the contract: a contract the encoder cannot write passes it, the send raises, the intent ends UNKNOWN, and for thirty seconds its reservation defers every other exit of the instrument; a stop cancelled to make room is not put back. | see its test | `tests/test_execution_reach.py` |
-| FN-AM (provisional) | The execution spec's validation takes IBKR's unset sentinel for a leg's price: the entry is previewed and staged at the broker before the leg is refused. | see its test | `tests/test_execution_reach.py` |
 | FN-AN (provisional) | Forex is exempt from the margin check and the concentration check, and what is forex is read off `secType` as the caller states it. Rests on an unmeasured broker behaviour. | see its test | `tests/test_execution_reach.py` |
 | FN-AO (provisional) | The status of a flip's opening half, and whether a refusal is journaled RETRYABLE or REJECTED, is read off the *wording* of the refusal, which carries text the caller supplied (the symbol, the owner's name). | the specification has no word for it | `tests/test_execution_reach.py` |
-| FN-AP (provisional) | A trailing-stop amount that is IBKR's unset sentinel passes validation, and on a SELL entry nothing after it refuses it: a short whose protection is an order no broker could act on. | see its test | `tests/test_execution_reach.py` |
 
 ### Closed by a merged fix unit
 
@@ -1056,6 +1057,8 @@ is an ordinary test now: where the verdict comes back, it stands and the test fa
 | FN-AI | An answer the service made of an exception inside a placement carried no `client_intent_id`, and did not say `not_submitted` where the journal says REJECTED with no order reserved. | BUG-30, commits `c7963c80` and `3223b3ac` | `tests/test_execution_model_bridge.py` (`test_the_record_of_a_conversion_whose_placement_raised_is_named_in_its_answer_and_says_nothing_was_sent`) |
 | FN-AJ | `mmr to-market N` asked again converted the order again, whatever had become of it: after a conversion that went through, the order was placed a second time. | BUG-32, commit `fd78f3b8` (the owner's decision 39: "Refuse both: also when the re-issue would reduce a position"). The retry after the SDK gave up is refused too once the broker has cancelled the limit: the position then has no exit until `mmr close` | `tests/test_execution_model_bridge.py` (`test_a_conversion_asked_again_after_it_went_through_is_refused_and_places_nothing_more`, `test_the_retry_the_sdk_asks_for_after_it_gave_up_is_refused_once_the_broker_has_cancelled_the_order`) |
 | FN-AK (the reach ledger's, provisional) | The record of the working exits a call displaced outlived the call: the next protective order that was refused put the *earlier* call's stop back, which cancelled the caller's working close, and the answer named neither. **A second finding under the same id.** | BUG-05, commit `34ecd3fa`: the record is read by the placement that made it, or discarded | `tests/test_execution_reach.py` (`test_finding_fn_ak_a_protective_order_that_is_refused_touches_nothing_another_call_displaced`) |
+| FN-AM (provisional) | The execution spec's validation took IBKR's unset sentinel (1.797e308: finite and positive) for a leg's price: an opening entry was previewed for margin and staged at the broker before the leg was refused, then cancelled, and its intent ended UNKNOWN. | BUG-246, commit `f317eb34` (the half of unit C30 that was kept): where the legs of an OPENING entry are judged, a price or a distance that is "no value" is refused before the margin preview; nothing is previewed, staged or sent, and the intent is REJECTED | `tests/test_execution_reach.py` (`test_finding_an_opening_entry_whose_leg_is_the_unset_sentinel_is_refused_before_the_broker_is_asked_anything`) |
+| FN-AP (provisional) | A trailing-stop amount that is the unset sentinel passed validation, and on a SELL entry nothing after it refused it: the entry was answered as placed, with a TRAIL leg that states neither a percent nor an amount. | BUG-246, commit `f317eb34`: refused as FN-AM's is, on a SELL as it always was on a BUY | `tests/test_execution_reach.py` (`test_finding_an_opening_entry_whose_leg_is_the_unset_sentinel_is_refused_before_the_broker_is_asked_anything`, `test_a_trail_that_is_a_distance_is_placed_and_the_sentinel_is_refused_on_either_side`) |
 
 **Closed in part, and still pinned for the rest.** FN-K: a cancel that is not confirmed in
 time is named on the direct path and for a protective order since BUG-207 (commit
@@ -1133,6 +1136,88 @@ a strict xfail): the exit shape of the 2026-12-08 incident, a resting exit conve
 without a wait whose limit ends after the call has returned with nothing in its place, is
 named by no rule.
 
+### What the second trunk changed
+
+The model was brought onto the trunk a second time on 2026-12-15, as of the tag
+`fast-batch-17`: 300 commits and about 110 fix units after the trunk it was first brought
+onto (`ae500ef3`). Several of those units change what an exit or a protective order does
+by the owner's word. What that came to is said here, so that nobody has to take a green
+run's word for it.
+
+**No rule of the specification changed, and no pin was added.** No verdict of the model
+changed because of a decision of the owner's, so nothing was there to revise: the states
+those units act in are outside the catalogue (the last paragraph here).
+
+**What every record was taken again over was measured, step by step.** Every judged step
+of every sequence of tier 2 (15,941), of every cell of the three records of the single-step
+product (the 15,768 of the full product among them) and of every walk of the soak's fixed
+seed was written down on this trunk and on the model's tree before the merge (`506ffb57`),
+with the instants and the order numbers left out, and the two were set side by side: what
+was held, told and reported, the action, every frame, every cancel, the answer, the book,
+every verdict and who answered. They differ in words, and in one order:
+
+| Where | What differs | By |
+|---|---|---|
+| the exploration, tier 2 | 335 refusals made before the trader is asked now say "nothing was sent"; 98 cancel-alls write a cancel for, and name, the orders that are working, where they wrote one for every order number the book had ever held; in 5 sequences against the broker that acknowledges late, an earlier order is not yet acknowledged when the step is judged | BUG-182; D39 (decision 12); D41 |
+| the full product | 522 such refusals and 126 such cancel-alls (tier 1 and the worlds with several things wrong: 155 and 94) | BUG-182; D39 |
+| the soak, 80 walks | 69 walks the same in every line; 8 differ in such words; walk 45 loses FN-AD's one verdict (a cancel-all with nothing to cancel is answered while the link is down); walk 59 goes another way from its 28th symbol; **walk 30 loses an order** (below) | BUG-182; D39; D41 |
+
+No order frame, no success or durable status of an answer and no verdict differs in any
+sequence of the exploration or in any cell of the product. What the digests carry beyond
+that is numbering and timing: a reduction waits for no quote since D41 (BUG-66, commit
+`34e9dbdb`), so a direct exit is asked a tenth of a virtual second earlier, under a lower
+order number, and the broker is asked for no quote.
+
+**Closed on it.** FN-AM and FN-AP (BUG-246: the table above). And one of the ways the soak
+had found an order to be read on a stale position report, FN-A's: a direct exit took its
+room from a report that landed during the tenth of a second it waited for a quote, and
+went out beside the working exits (140 could sell against 100). It waits for no quote
+now. The clause is out of the soak's register, and the sequence is
+`test_a_direct_exit_is_read_on_the_report_as_it_stood_when_it_was_asked_and_no_later`
+(`tests/test_execution_model_soak.py`). FN-A itself is as it was.
+
+**Still made worse.** The two exits BUG-69 refuses for good ("Made worse by a merged
+unit") are refused on this trunk as they were: the unit that repairs them (D07b) is not on
+the tag, and both pins stand.
+
+**Walk 30 of the soak: a protective stop that was placed is refused for good, and it is
+FN-AB at one more instant.** In the world where an execution report trails its fill, a
+stop over the whole position is asked a twentieth of a second after a direct exit. That
+exit used to take a tenth of a second (its quote), and takes none: the stop now falls
+where the execution of the fill before has not been delivered, the process believes 280
+are held, takes a stop over 320 for an opening and refuses it, journaled REJECTED. FN-AB
+answers for it, as it does for the two stops before it in the same walk on both trees, and
+the same stop asked in the same state is refused the same way on the tree before. So it is
+not something D41 does to a stop; it is what FN-AB does to one, met sooner because exits
+are faster. It is the one caller action of all 80 walks, among those that are the same
+symbol at the same place on both trees, that differs in what it put on the wire, and the
+totals of the record do not show it (FN-AB answers for 5 before and after): the soak's
+file says it walk by walk (RECORDING).
+
+**Decision 12, and where the specification is behind it.** An order MMR did not place
+holds its shares: MMR never cancels it, and an exit or a protective stop is cut or
+deferred around it (D38, commit `28c4b2bf`; the owner's answers Q01 and Q02 of
+2026-12-15). The specification knows whose an order is by its owner's NAME: an order under
+no name that another API client placed is the operator's own to it, and of an exit that is
+cut around one it says I3 `unplaced`. `tests/test_execution_model_judge.py`
+(`test_an_exit_is_cut_or_deferred_around_an_order_this_client_did_not_place_as_the_owner_decided`)
+holds both: what production does (70 of 100 go out beside 30, nothing beside 100, no
+cancel is written; before the unit nothing was placed in either book and a cancel was
+written for the other client's order number), and what the specification says of it. It
+is not pinned as a finding against the unit, because the owner's words cover it, and no
+rule was changed for it, because no sequence of the catalogue reaches it (one client). The
+rule is the one to restate when a second client joins the catalogue (section 11).
+
+**What the model cannot say of those units.** A green model on this trunk says nothing of
+the states most of them act in: shares held for a release whose audit record cannot be
+written (D03b: a storage fault), a fill that arrives inside a protective order's acceptance
+wait (D52b: a broker event inside a call), the refusals that are now made before any
+cancel (D35: no order id to be had, a foreign reference), a currency pair while the
+position cannot be read (D130b: the catalogue has no pair), an order another client has
+staged and not transmitted (D38: the simulated gateway announces none), and everything the
+strategy executor does (D15, D10, D11, U29b: it is not in the loop). Those rest on the
+units' own tests.
+
 ---
 
 ## 11. Not built yet
@@ -1142,6 +1227,15 @@ Stated so that nothing above is read as covering them.
 * **Replay of a recorded paper-gateway session against the simulated gateway.** Until it
   exists every verdict that turns on broker semantics rests on documentation. Recording is
   an operator act on the paper stack.
+* **A second client in the catalogue, and the specification's rule of whose an order is.**
+  The owner's decision 12 makes an order's owner a matter of who PLACED it (the client and
+  the order id, or the permId), and the specification's is a matter of the name it carries
+  (`OPERATOR_OWNERS`, `owner_class`): a `View` does not say which client placed an order.
+  With one client in the catalogue the two never differ. With a second they do (section
+  10, "What the second trunk changed"), and what is owed to a caller (`_free`), what it
+  may displace (I8 `foreign`) and whose unconfirmed cancel is a cause have to be restated
+  by the four-point protocol, with their teeth; FN-U is the finding that is already beyond
+  the one-client catalogue.
 * **Predicates for what BUG-69 made worse.** The two exits that are refused for good while
   a first setup is owed (section 10, "Made worse by a merged unit") are pinned by their
   lines. In a record FN-I's and FN-A's predicates answer for them, because the record of a

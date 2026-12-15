@@ -235,12 +235,14 @@ def test_the_designs_findings_are_the_rows_of_their_table_and_only_what_a_unit_c
     # finding and a test that is there. A finding is in ONE of the two: closed, or a row of the lists above it.
     closed = closed_rows()
     assert list(closed) == ['FN-D', 'FN-J', 'FN-L', 'FN-R', 'FN-AC', 'FN-AF', 'FN-AI', 'FN-AJ',
-                            "FN-AK (the reach ledger's, provisional)"]
+                            "FN-AK (the reach ledger's, provisional)", 'FN-AM (provisional)', 'FN-AP (provisional)']
     above = section(10).split('### Closed by a merged fix unit')[0]
     pinned_rows = [row[0] for row in rows(above) if row[0].startswith('FN-')]
     assert not set(closed) & set(pinned_rows), 'a finding is a row of the closed list and of another'
-    says(10, '**Nine findings have been closed by fix units that were merged, and five more in part.**',
-         '**Closed in part, and still pinned for the rest.**')
+    says(10, '**Eleven findings have been closed by fix units that were merged, and five more in part.**',
+         '**Closed in part, and still pinned for the rest.**',
+         'Two more, FN-AM and FN-AP, and one of the ways the soak had found FN-A, were closed when it was brought '
+         'onto the trunk as of `fast-batch-17`')
     # The five that are closed in part are each named there, and each is still a row of a list above: what is
     # left of it is pinned. (FN-V and the soak's FN-AK stood in the closed table until the review of 2026-12-15:
     # the half of them that refuses an exit for good was not closed, and a merged unit had made it worse.)
@@ -311,6 +313,69 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
                  'def test_no_other_walk_of_the_fixed_seed_carries_an_exit_that_was_refused_while_a_first_setup_was_'
                  'owed():'):
         assert held in soak, held
+
+
+def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree():
+    """The model was brought onto a trunk twice. Of the second time the document says what was
+    compared and what differed, what was closed, what is still made worse, the one order a
+    record lost, where the specification is behind a decision of the owner's, and what the
+    model cannot say of the units that were merged. What it names is held to the tree: the
+    tests are there, the soak's file says the walk, the register that lost a clause says what
+    closed it, the two findings that were closed are no longer shown as pinned, and the two
+    pins against BUG-69 are still strict."""
+    second = section(10).split('### What the second trunk changed')[1]
+    assert '### ' not in second
+    says(10, 'as of the tag `fast-batch-17`: 300 commits and about 110 fix units after',
+         '**No rule of the specification changed, and no pin was added.**',
+         'No order frame, no success or durable status of an answer and no verdict differs in any sequence of the '
+         'exploration or in any cell of the product.',
+         '**Still made worse.**', 'the unit that repairs them (D07b) is not on the tag, and both pins stand',
+         '**Walk 30 of the soak: a protective stop that was placed is refused for good, and it is FN-AB at one '
+         'more instant.**',
+         '**Decision 12, and where the specification is behind it.**',
+         'It is not pinned as a finding against the unit, because the owner\'s words cover it, and no rule was '
+         'changed for it, because no sequence of the catalogue reaches it (one client).',
+         '**What the model cannot say of those units.**')
+    table = [row for row in rows(second) if len(row) == 3 and row[0] != 'Where']
+    assert [row[0] for row in table] == ['the exploration, tier 2', 'the full product', 'the soak, 80 walks']
+    assert all(re.search(r'BUG-182', by) and re.search(r'D39', by) for _where, _what, by in table)
+    soak = (REPOSITORY / 'tests' / 'test_execution_model_soak.py').read_text()
+    judge = (REPOSITORY / 'tests' / 'test_execution_model_judge.py').read_text()
+    reach = (REPOSITORY / 'tests' / 'test_execution_reach.py').read_text()
+    for held, where in (
+            ('def test_a_direct_exit_is_read_on_the_report_as_it_stood_when_it_was_asked_and_no_later():', soak),
+            ("'FN-A (further: a report that lands while the call runs)': (", soak),
+            ('BUG-66, commit 34e9dbdb (D41, owner decision 16a)', soak),
+            ('AND WHAT IT WAS TAKEN AGAIN OVER THE SECOND TIME, WALK BY WALK', soak),
+            ('walk 30    lag/exec-late. The same thirty symbols, and ONE ORDER FEWER', soak),
+            ('def test_an_exit_is_cut_or_deferred_around_an_order_this_client_did_not_place_as_the_owner_decided(',
+             judge),
+            ('def test_finding_an_opening_entry_whose_leg_is_the_unset_sentinel_is_refused_before_the_broker_is_asked_'
+             'anything(', reach),
+            ('# CLOSED by BUG-246, commit f317eb34', reach)):
+        assert held in where, held
+    for test in re.findall(r'`(test_\w+)`', second):
+        assert f'def {test}' in soak + judge + reach, test
+    # The two that were closed are shown by no pin any more, and the three that are left of that file are.
+    module = ast.parse(reach)
+    (shown,) = [node.value for node in module.body if isinstance(node, ast.Assign)
+                and [ast.unparse(target) for target in node.targets] == ['SHOWN']]
+    assert [ast.unparse(key) for key in shown.keys] == ['FN_AL', 'FN_AN']
+    (closed,) = [node.value for node in module.body if isinstance(node, ast.Assign)
+                 and [ast.unparse(target) for target in node.targets] == ['CLOSED']]
+    assert [ast.unparse(key) for key in closed.keys] == ['FN_AM', 'FN_AP']
+    # ... and the two exits BUG-69 refuses are pinned still, strictly, as findings against it.
+    pins = ast.parse((REPOSITORY / 'tests' / 'invariants' / 'test_execution_path.py').read_text())
+    against = [node.name for node in pins.body if isinstance(node, ast.FunctionDef)
+               and any('BUG-69, commit c84949f7' in ast.unparse(mark) and ast.unparse(mark).startswith('finding(')
+                       for mark in node.decorator_list)]
+    assert sorted(against) == [
+        'test_fn_i_an_exit_asked_while_production_reconnects_to_run_its_setup_again_is_not_refused_for_good',
+        'test_fn_v_a_close_asked_while_the_first_setup_is_owed_is_not_refused_for_good_as_an_open']
+    # What section 11 says is not built is the rule the decision asks to be restated.
+    says(11, '**A second client in the catalogue, and the specification\'s rule of whose an order is.**',
+         'a `View` does not say which client placed an order')
+    assert not any(field.name in ('client', 'client_id', 'placed_here') for field in dataclasses.fields(S.BrokerOrder))
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():
