@@ -1066,12 +1066,14 @@ SEEDS = _table(
                                'test_i3_a_short_is_left_the_way_a_long_is'))),
          sources=('J4:JS1',)),
     Seed('J1', "the reduction clamp ignores other owners' working reductions", (
+        # (Re-anchored on the trunk of fast-batch-17: D38 reads one row an order, Trader.every_working_order, and
+        # D03b names the list. The defect is the one it was: the clamp counts the caller's own class only.)
         Edit(EXECUTIONER,
-             '        remaining = unobserved + capacity([t for t in self.trader.working_trades(contract)\n'
-             '                                          if t.order.action == order.action])\n',
-             '        remaining = unobserved + capacity([t for t in self.trader.working_trades(contract)\n'
-             '                                          if t.order.action == order.action\n'
-             '                                          and self._owner_class(t.order.orderRef) == owner])\n'),),
+             '        holding = [t for t in self.trader.every_working_order(contract)\n'
+             '                   if t.order.action == order.action and counted(t)]\n',
+             '        holding = [t for t in self.trader.every_working_order(contract)\n'
+             '                   if t.order.action == order.action and counted(t)\n'
+             '                   and self._owner_class(t.order.orderRef) == self._owner_class(order.orderRef)]\n'),),
          '1', 'I2', (
         # The clamp is what cuts a close to what another owner's stop leaves (a strategy's stop holds 60 of 100, and
         # the operator's close goes out for 40): with the other owner's order left out of it, all 100 go out.
@@ -1700,11 +1702,12 @@ SEEDS = _table(
     # -- ... and its two changes that are no defect: what the harness has to keep quiet about ------------------------
     Seed('N1', 'no defect: two refactorings of the order path that do what the code did (a condition restated, a '
                'set of statuses written in another order)', (
+        # (Re-anchored on the trunk of fast-batch-17: the condition is inside the reading D37 makes twice.)
         Edit(EXECUTIONER,
-             '        if not working and not unobserved:\n'
-             '            return\n',
-             '        if not (working or unobserved):\n'
-             '            return\n'),
+             '            if not working and not unobserved:\n'
+             '                return None\n',
+             '            if not (working or unobserved):\n'
+             '                return None\n'),
         Edit(RUNTIME,
              "                    or trade.orderStatus.status in {'Filled', 'Cancelled', 'ApiCancelled', "
              "'Inactive'}):\n"
@@ -1876,15 +1879,17 @@ SEEDS = _table(
             for quotes in ('minus-one', 'silent'))))),
          since=REVIEW_2, sources=('R2:P6',)),
     Seed('P7', 'direct path: a success that names no order (the trade is left out of the answer)', (
+        # (Re-anchored on the trunk of fast-batch-17: D42 runs the placement as a task of the handler, one
+        # level in.)
         Edit(API,
-             '        def on_next(trade: Trade):\n'
-             '            nonlocal result\n'
-             '            result = SuccessFail.success(obj=trade)\n'
-             '            task.set()',
-             '        def on_next(trade: Trade):\n'
-             '            nonlocal result\n'
-             '            result = SuccessFail.success()\n'
-             '            task.set()'),),
+             '            def on_next(trade: Trade):\n'
+             '                nonlocal result\n'
+             '                result = SuccessFail.success(obj=trade)\n'
+             '                task.set()',
+             '            def on_next(trade: Trade):\n'
+             '                nonlocal result\n'
+             '                result = SuccessFail.success()\n'
+             '                task.set()'),),
          '1', 'I5b', (
         # Wherever the direct path places ONE order: the caller is told it went through, and not which order it
         # is. (I5b's own pinned sequence passes: what it asks the direct path for is a flip, two orders, and the
@@ -1911,11 +1916,14 @@ SEEDS = _table(
             'test_fn_e_a_failed_replacement_does_not_bring_back_an_order_the_operator_had_cancelled')),),
          since=REVIEW_2, sources=('R2:P8',)),
     Seed('P9', "reduction coordination cancels another owner's working reductions as if they were the caller's own", (
+        # (Re-anchored on the trunk of fast-batch-17: since D38 the caller's own is its owner class AND placed by
+        # this client. The defect is the one it was: everything working is taken for the caller's own.)
         Edit(EXECUTIONER,
-             '        own = [t for t in working if self._owner_class(t.order.orderRef) == owner]\n'
-             '        foreign = [t for t in working if self._owner_class(t.order.orderRef) != owner]\n',
-             '        own = list(working)\n'
-             '        foreign = []\n'),),
+             '            own = [t for t in working if self._owner_class(t.order.orderRef) == owner and ours(t)]\n'
+             '            foreign = [t for t in working if not (self._owner_class(t.order.orderRef) == owner '
+             'and ours(t))]\n',
+             '            own = list(working)\n'
+             '            foreign = []\n'),),
          '1', 'I8', (
         # A strategy's stop holds 60 of 100, and the operator's close cancels it to make room for itself.
         Expect('I8/foreign', scenarios(OWNERS)),
@@ -2081,6 +2089,15 @@ ALIASES = {
               'argument',
     'R:N2': 'two of the three sentences end with `{unrecorded}` since the refusals say when they could not be '
             'recorded: the words before it are changed as the review changed them',
+    # THE COORDINATOR AS D37, D38 AND D03b LEFT IT (the trunk of fast-batch-17). It reads one row an order
+    # (Trader.every_working_order), takes for the caller's own only what this client placed, and makes its first
+    # reading in a function it asks again after a wait. The defect of each seed is made where its line is now.
+    'J6:J1': 'the clamp reads Trader.every_working_order into a list it names (`holding`): the same filter by the '
+             'caller\'s owner class, on that list',
+    'R2:P9': 'the caller\'s own is its owner class AND placed by this client since D38: both lists are replaced as '
+             'they were (everything working is the caller\'s own, and nothing is owned elsewhere)',
+    'R:N1': 'the condition is inside the reading D37 makes twice, which answers None: restated the same way',
+    'R2:P7': 'the handler runs the placement as a task since D42: the same edit, one level in',
 }
 
 
