@@ -532,11 +532,36 @@ class TraderServiceApi(RPCHandler):
                 reply = finished.result()
                 if reply.is_success():
                     cancelled = '; '.join(str(line) for line in (getattr(reply, 'warnings', None) or []))
+                    # ... and the two other things that reply says about a
+                    # PLACED order, which nobody was left to read either:
+                    # that the exit went out SMALLER than it was asked for
+                    # and which orders hold the rest (`cut`, BUG-206 - the
+                    # head above names the size ASKED), and which reading a
+                    # request that contradicts itself got (`notes`,
+                    # decision 6). Words only; an order with neither is
+                    # said exactly as it was.
+                    #
+                    # Guarded by themselves: these two are words ABOUT the
+                    # order, and reading them must not cost the line the
+                    # order's number, which it has always said. A record that
+                    # cannot be said (never one the trader makes) is named as
+                    # that, and the line is otherwise the one it was.
+                    cut = notes = ''
+                    try:
+                        cut = '; '.join(str(record.get('line')) for record in (getattr(reply, 'cut', None) or [])
+                                        if isinstance(record, dict) and record.get('line'))
+                        notes = '; '.join(note for note in (getattr(reply, 'notes', None) or [])
+                                          if isinstance(note, str))
+                    except Exception as ex:
+                        notes = (f'what its reply says about a cut or the reading it got could not be read here '
+                                 f'({type(ex).__name__}) - check `mmr orders`')
                     logging.warning(
-                        '%s: it was PLACED as order %s%s%s', head,
+                        '%s: it was PLACED as order %s%s%s%s%s', head,
                         getattr(getattr(reply.obj, 'order', None), 'orderId', '?'),
                         f' ({reply.error})' if reply.error else '',
-                        f'. Working exits: {cancelled}' if cancelled else '')
+                        f'. Working exits: {cancelled}' if cancelled else '',
+                        f'. Cut: {cut}' if cut else '',
+                        f'. Notes: {notes}' if notes else '')
                 else:
                     logging.error(
                         '%s: it was NOT placed as asked: %s%s', head, reply.error,

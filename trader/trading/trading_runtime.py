@@ -5223,7 +5223,8 @@ class Trader():
                 reply.client_intent_id = intent_id
                 reply.not_submitted = nothing_was_sent
                 # What the journal holds for this request, where the answer
-                # states it (BUG-180): 'REJECTED' for the replayed refusal,
+                # states it (BUG-180): 'REJECTED' for the replayed refusal
+                # ('RETRYABLE' where its row was left so, see row_left_as),
                 # 'UNKNOWN' for an id that is already claimed and has to be
                 # reconciled. None for the other refusals made here: nothing
                 # was filed for them, and they are read as before.
@@ -5269,6 +5270,13 @@ class Trader():
                     remembered = self._setup_owed_refusals = {}
                 remembered[intent_id] = fingerprint
 
+            # The status reopened_for_an_exit wrote to the row of THIS request
+            # when it did not go on to claim it: read where the stored refusal
+            # is replayed. Kept here, not in the row that was read from the
+            # journal - nothing is asked of that object that was not asked of
+            # it before (it is subscripted, never written to, never `.get`).
+            row_left_as: dict = {}
+
             async def reopened_for_an_exit(journal: Any, prior: dict) -> bool:
                 # The repeat of an intent whose row is REJECTED. True when the
                 # row was claimed again, and the request then goes on to be
@@ -5296,6 +5304,11 @@ class Trader():
                     return False
                 try:
                     await asyncio.to_thread(journal.finish, intent_id, 'RETRYABLE', prior['error'], prior['outcome'])
+                    # The row holds RETRYABLE from here on. When the claim
+                    # that follows is not made, the refusal is replayed below
+                    # and states that status, not the REJECTED it was read
+                    # with (the reply states what the journal holds, BUG-180).
+                    row_left_as['status'] = 'RETRYABLE'
                     again = await asyncio.to_thread(journal.claim, intent_id, fingerprint, self.ib_account) is True
                 except Exception as ex:
                     logging.warning('intent %s was refused while a connection setup was owed and could not be '
@@ -5378,7 +5391,8 @@ class Trader():
                         # reserved: told "nothing was sent", a caller is free
                         # to send again.
                         return answered_before_any_placement(
-                            prior['error'], not prior['orders'] and journal is not emergency, filed='REJECTED')
+                            prior['error'], not prior['orders'] and journal is not emergency,
+                            filed=row_left_as.get('status', 'REJECTED'))
                     else:
                         return answered_before_any_placement(
                             f'UNKNOWN: intent {intent_id} already claimed; reconcile reserved broker orders {prior}',
