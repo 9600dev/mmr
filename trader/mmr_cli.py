@@ -3323,6 +3323,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     # Self-checks of the order path that failed while an order
                     # was being placed: nothing for a service that states none.
                     result.update(failed_self_checks_in(_raw_status))
+                    # The login of the service's IB session does not manage its
+                    # account: nothing for a service that does not state so.
+                    result.update(login_account_stated(_raw_status))
                 except Exception:       # noqa: BLE001 - one more thing status could not read
                     _journal_block = None
                     _configuration = {}
@@ -3368,6 +3371,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     console.print(line)
                 for line in failed_self_check_lines(result.get('failed_self_checks')):
                     console.print(line)
+                _login_row = login_account_row(result)
+                if _login_row is not None:
+                    console.print(f'\n[bold red]IB account:[/bold red] {escape(_login_row[1])}')
 
             if not _json_mode and result.get('ib_answering') is False:
                 console.print(
@@ -8809,6 +8815,32 @@ def configuration_status_lines(stated: Any) -> list:
     return lines
 
 
+def login_account_stated(raw: Any) -> dict:
+    """``{'ib_account_managed': False, 'ib_managed_accounts': [...]}`` when the
+    trader_service status ``raw`` states that the login of its IB session does
+    not manage the account it is configured for (owner decision 66), and ``{}``
+    otherwise. The flag counts only when it is the boolean False: a service
+    that does not send it states nothing. Pure."""
+    if not isinstance(raw, dict) or raw.get('ib_account_managed') is not False:
+        return {}
+    managed = raw.get('ib_managed_accounts')
+    return {'ib_account_managed': False,
+            'ib_managed_accounts': [str(name) for name in managed] if isinstance(managed, (list, tuple)) else []}
+
+
+def login_account_row(raw: Any) -> Optional[tuple]:
+    """The `mmr verify` row for ``login_account_stated``: a FAIL while the
+    login does not manage the account, no row otherwise. Pure."""
+    stated = login_account_stated(raw)
+    if not stated:
+        return None
+    managed = ', '.join(stated['ib_managed_accounts']) or 'none that it stated'
+    return ('FAIL', f'the IB login of the gateway session does not manage the account trader_service is '
+                    f'configured for (it manages {managed}): the stack cannot open a position, and the account '
+                    'reads as flat (exits are served; stops working at IBKR are untouched). Check which user '
+                    'the gateway is logged in as')
+
+
 def failed_self_checks_in(raw: Any) -> dict:
     """``{'failed_self_checks': block}`` when the trader_service status ``raw``
     states that a self-check of the order path failed while an order was being
@@ -8918,6 +8950,12 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                    f'trader.yaml is not understood ({len(_said)} finding(s): ' + '; '.join(_said)
                    + '): the stack cannot open a position (exits are served) until trader_service '
                      'is restarted on a corrected file')
+        # The gateway came back on a login that does not manage the account:
+        # the service is up, serves every exit and sends no opening until a
+        # connection whose login manages it. No row otherwise.
+        _login_row = login_account_row(service_status)
+        if _login_row is not None:
+            record('ib_account', *_login_row)
         # A risk gate with no trading-filter object: the deny / allow lists
         # are not being applied. No row for a service that does not state it.
         _filter_row = trading_filter_row(service_status.get('trading_filter'))

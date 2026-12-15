@@ -1548,6 +1548,13 @@ class TradeExecutioner():
             misread = asked() if callable(asked) else None
             if isinstance(misread, str) and misread:
                 return rx.throw(ValueError(misread))
+            # Nor does a session whose login does not manage the configured
+            # account (owner decision 66). For a non-exit token only: an exit
+            # is never asked. (getattr: as above.)
+            asked = getattr(self.trader, 'opening_login_error', None)
+            other_login = asked() if callable(asked) else None
+            if isinstance(other_login, str) and other_login:
+                return rx.throw(ValueError(other_login))
             # 'fail' is a check that ran and refused. 'unevaluable:' is a check
             # whose INPUT could not be read, which is equally disqualifying for
             # an opening order: the gate has no more idea than we do whether

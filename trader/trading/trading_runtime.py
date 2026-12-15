@@ -1963,6 +1963,12 @@ class Trader():
             if getattr(self, '_ib_farms_ib', None) is not ib:
                 self._farms().reset()
         self._publish_gateway_state()       # a 1100 belongs to the IB object that delivered it
+        # Whose login this connection is (owner decision 66) - after a
+        # RECONNECT. At start nothing changes: the login is read once, by the
+        # account pin of connect(), which refuses one that does not manage the
+        # account; that connection is noted at its first pulse.
+        if getattr(self, '_reconnecting', False):
+            self._note_login(ib)
         # ib_async numbers every request and every order from ONE counter, and
         # it looks an error up by that number alone: a notice addressed to a
         # stream (IB's per-stream 10197, a refused market-data request) is
@@ -2093,6 +2099,99 @@ class Trader():
         finally:
             self._in_connected_event = False
             self._setup_task = None
+
+    def _note_login(self, ib: Any, at_pulse: bool = False) -> None:
+        """Does the login of THIS connection manage the configured account
+        (owner decision 66)? At start a login that does not is refused
+        outright (``_assert_account_pinned``, unchanged). After a reconnect
+        nothing looked again: a gateway that came back on another login left
+        the trader connected, subscribed and green, reading its account as
+        flat, and silent.
+
+        Judged ONCE per IB object (``_login_noted_ib``; ``connected_event``
+        runs twice per reconnect and the pulse every 30 s), in two places:
+
+        * ``connected_event`` of a reconnect (not of the start, where the pin
+          has read the list): a list that holds the account is the judgement
+          "managed" (measured on the paper gateway, 2026-12-15: populated at
+          that instant on five of five clean connections). A list that is
+          EMPTY or lacks the account at that instant is not taken for a wrong
+          login - what the list holds then after a gateway container restart
+          and on the forced 1101 path was not measured - and is left for
+        * the pulse (``at_pulse``): the first one at which the list is not
+          empty judges it. An empty list is never a wrong login: it is asked
+          again at the next pulse.
+
+        One ERROR per connection whose login does not manage the account,
+        naming it and the accounts the login does manage; one WARNING when a
+        later connection's login manages it again. While the finding stands
+        for the connected IB object every OPENING is refused
+        (``opening_login_error``); no exit is asked, nothing is cancelled, and
+        the service keeps running and reconnecting as it did. Local reads
+        only; never raises."""
+        try:
+            if ib is None or getattr(self, '_login_noted_ib', None) is ib or ib.isConnected() is not True:
+                return
+            account = getattr(self, 'ib_account', None)
+            if not isinstance(account, str) or not account:
+                return
+            managed = [str(name) for name in (ib.managedAccounts() or [])]
+            listed = account in managed
+            if not listed and (not managed or not at_pulse):
+                return                      # judged at a pulse, once the list is there
+            self._login_noted_ib = ib
+            before = getattr(self, '_login_unmanaged', None)
+            if listed:
+                self._login_unmanaged = None
+                if before is not None:
+                    logging.warning(
+                        'the IB login of this connection manages account %s again (the login of the connection '
+                        'before it managed %s and not it): openings are no longer refused for that',
+                        account, ', '.join(before[1]))
+                return
+            self._login_unmanaged = (ib, tuple(managed))
+            logging.error(
+                'the IB login of this connection does not manage the configured account %s (it manages %s). '
+                'trader_service keeps running: every OPENING is refused until a connection whose login manages '
+                '%s; exits are served, and stops working at IBKR are untouched. No position of %s can be read '
+                'on this login, so the account reads as flat. Check which user the gateway is logged in as.',
+                account, ', '.join(managed), account, account)
+        except Exception as ex:
+            logging.warning('whether the login of this connection manages the configured account could not be '
+                            'judged (%s); nothing is refused for it', _named(ex))
+
+    def _login_not_managing(self) -> Optional[List[str]]:
+        """The accounts the CONNECTED login manages, when the finding that it
+        does not manage the configured one stands (``_note_login``) - else
+        None. Read live: None while the socket is down (an outage is not the
+        login's doing), on any IB object but the one the finding was made on,
+        and for a list that is empty or holds the account now. Local reads
+        only; never raises - what cannot be read refuses nothing."""
+        try:
+            standing = getattr(self, '_login_unmanaged', None)
+            ib = self.client.ib
+            if standing is None or standing[0] is not ib or ib.isConnected() is not True:
+                return None
+            managed = [str(name) for name in (ib.managedAccounts() or [])]
+            if not managed or self.ib_account in managed:
+                return None
+            return managed
+        except Exception:               # noqa: BLE001 - see the docstring
+            return None
+
+    def opening_login_error(self) -> Optional[str]:
+        """The sentence an OPENING is refused with while the login of the
+        connected session does not manage the configured account (owner
+        decision 66: "opens refused while the login does not manage the
+        account; exits not held back"), else None. Asked beside
+        ``opening_restore_error`` - in the shared opening policy and at the
+        placement chokepoint for a non-exit token - and never for an exit.
+        The words are fixed: none of them is one a caller files a reply by."""
+        managed = self._login_not_managing()
+        if managed is None:
+            return None
+        return (f'the IB login of this session does not manage account {self.ib_account} (it manages '
+                f'{", ".join(managed)}); new exposure is disabled until a session whose login manages it')
 
     def _republish_ticker_subscriptions(self):
         """Replay remembered publish_contract() calls after a reconnect."""
@@ -2938,6 +3037,10 @@ class Trader():
         if misread:
             return RiskGateResult(False, reason=misread,
                                   checks={'configuration': 'unevaluable:trader.yaml'})
+        other_login = self.opening_login_error()
+        if other_login:
+            return RiskGateResult(False, reason=other_login,
+                                  checks={'broker_login': 'unevaluable:account-not-managed'})
         if self._ib_setup_pending():
             return RiskGateResult(False, reason='IB subscriptions are not set up on this connection (setup pending '
                                                 'or being retried); new exposure is disabled',
@@ -9717,6 +9820,9 @@ class Trader():
         # an exception escaping the pulse ends the pulse for good (reactivex
         # disposes a periodic action that raises).
         self._publish_gateway_state()
+        # A login whose account list was not there (or lacked the account) at
+        # the instant of its connection is judged here (_note_login).
+        self._note_login(getattr(getattr(self, 'client', None), 'ib', None), at_pulse=True)
         try:
             book = getattr(self, 'book', None)
             ib_connected = self.client.ib.isConnected()
@@ -10341,6 +10447,11 @@ class Trader():
         # being placed (_note_failed_self_check). Read on every call for the
         # same reason: one that failed a moment ago is not served as "none".
         self_checks_stated = _failed_self_checks_stated(self)
+        # Whether the login of the connected session manages the configured
+        # account (_note_login; owner decision 66), and when it does not, the
+        # accounts it does manage: every opening is refused meanwhile. Read
+        # on every call - it is True again the moment the socket is down.
+        other_login = self._login_not_managing()
         now = time.monotonic()
         cached_ts = getattr(self, '_status_cache_ts', 0.0)
         if now - cached_ts < 1.0:
@@ -10350,6 +10461,8 @@ class Trader():
                     and cached.get('ib_upstream_connected') == upstream_connected
                     and cached.get('ib_upstream_error') == upstream_error
                     and cached.get('ib_setup_complete') == setup_complete
+                    and cached.get('ib_account_managed') is (other_login is None)
+                    and cached.get('ib_managed_accounts') == other_login
                     and all(cached.get(key) == gate_stated.get(key) for key in GATE_STATUS_KEYS)
                     and cached.get('failed_self_checks') == self_checks_stated):
                 return cached
@@ -10357,6 +10470,7 @@ class Trader():
             'ib_connected': ib_connected,
             'ib_upstream_connected': upstream_connected,
             'ib_setup_complete': setup_complete,
+            'ib_account_managed': other_login is None,
             'storage_connected': self.data is not None,
             # Identifies THIS trader_service process. Market-data
             # subscriptions live only in its memory, so when this value
@@ -10366,6 +10480,8 @@ class Trader():
         }
         if not upstream_connected:
             status['ib_upstream_error'] = upstream_error
+        if other_login is not None:
+            status['ib_managed_accounts'] = other_login
         # Whether IB answered the last live request (None until the first
         # completes). The two flags above stay True on a dead link.
         link = self.link_state()
