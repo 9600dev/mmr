@@ -84,7 +84,7 @@ class _Result:
 class _FakeSDK:
     def __init__(self):
         self.secdef = SimpleNamespace(
-            symbol='WDS', exchange='ASX', primaryExchange='ASX',
+            symbol='WDS', exchange='LSE', primaryExchange='LSE',
             currency='AUD', secType='STK', conId=1111)
         self.proposals = {}
         self.next_id = 100
