@@ -462,17 +462,27 @@ def _run_cli_sync(*args: str, timeout: int = 30) -> str:
 
 # The commands that place one order after another, and what tells them to act.
 _ONE_ORDER_AFTER_ANOTHER = ("close-all-positions", "resize-positions", "resize")
-_CONSENT_FLAGS = ("--yes", "-y")
+_CONSENT = "--yes"
+_CONSENT_SHORT = "-y"
 # Commands a helper stopped waiting for and did not end: (the process, its
 # output file). Kept so that neither is collected - and the file closed - while
 # the command is still writing.
 _LEFT_RUNNING: List[Tuple[Any, Any]] = []
 
 
+def _is_consent(word: str) -> bool:
+    """Whether one word of a command line tells the command to act: `--yes`,
+    `-y`, or an abbreviation of `--yes`. The CLI's parser reads a prefix of a
+    long option as the option (`--ye` and `--y` ARE `--yes` to it), so a line
+    that carries one acts - and counts here."""
+    word = str(word)
+    return word == _CONSENT_SHORT or (len(word) > 2 and _CONSENT.startswith(word))
+
+
 def _runs_to_its_end(args: Sequence[str]) -> bool:
     """Whether a command line is a liquidation or a resize that was told to act
-    (`--yes`): the commands _run_cli_to_completion is for."""
-    return _command_words(args)[0] in _ONE_ORDER_AFTER_ANOTHER and any(word in _CONSENT_FLAGS for word in args)
+    (`--yes`, however it is spelt): the commands _run_cli_to_completion is for."""
+    return _command_words(args)[0] in _ONE_ORDER_AFTER_ANOTHER and any(_is_consent(word) for word in args)
 
 
 def _run_cli_to_completion(*args: str, timeout: int) -> str:

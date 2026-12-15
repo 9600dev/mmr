@@ -32,9 +32,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_surface_harness import (AccountRpc, Holding, InProcessMmr, Resting, load_helpers,  # noqa: F401 (fixtures)
-                                   no_role_from_the_shell, nothing_leaves_the_process, outlives_its_budget, run_mmr,
-                                   sdk_over)
+from agent_surface_harness import (PARSER, AccountRpc, Holding, InProcessMmr, Resting,  # noqa: F401 (fixtures)
+                                   load_helpers, no_role_from_the_shell, nothing_leaves_the_process,
+                                   outlives_its_budget, run_mmr, sdk_over)
 
 _AN_ORDER = (' The command MAY HAVE BEEN EXECUTED and may still be running: an order may be working or filled at the '
              'broker. Do NOT retry blindly — reconcile first (`orders`, `trades`, `portfolio`; `proposals` for an '
@@ -49,11 +49,17 @@ TOLD_TO_ACT = {
     'resize-positions --max-bound 4000 --yes': 'resize-positions',
     'resize --max-bound 4000 -y': 'resize',
     '--json resize-positions --max-bound 4000 --yes': 'resize-positions',
+    # The CLI's parser reads a prefix of `--yes` as `--yes`: these lines ACT.
+    'close-all-positions --ye': 'close-all-positions',
+    'close-all-positions --y': 'close-all-positions',
+    'resize-positions --max-bound 4000 --ye': 'resize-positions',
+    'resize --max-bound 4000 --y': 'resize',
 }
 # Every other command keeps the route it had: `subprocess.run`, killed at its budget.
 NOT_THESE = ['close-all-positions', 'close-all-positions --dry-run', 'resize-positions --max-bound 4000',
              'resize-positions --max-bound 4000 --dry-run', 'sell BHP --market --quantity 300', 'close BHP --yes',
-             'cancel-all', 'portfolio', 'universe list']
+             'cancel-all', 'portfolio', 'universe list', 'close BHP --ye', 'close-all-positions --dry',
+             'resize-positions --max-bound 4000 --dry']
 
 
 @pytest.fixture(autouse=True)
@@ -145,6 +151,42 @@ def test_every_other_command_keeps_the_route_it_had(line):
     (run,) = fake.runs
     assert run.started_with == 'run' and run.cli_argv == line.split()
     assert module._runs_to_its_end(line.split()) is False
+
+
+ACTING_COMMANDS = {'close-all-positions': ['close-all-positions'],
+                   'resize-positions': ['resize-positions', '--max-bound', '4000'],
+                   'resize': ['resize', '--max-bound', '4000']}
+
+
+def _subparser(command: str):
+    (subparsers,) = [action for action in PARSER._actions if isinstance(getattr(action, 'choices', None), dict)
+                     and command in action.choices]
+    return subparsers.choices[command]
+
+
+@pytest.mark.parametrize('command', ACTING_COMMANDS)
+def test_every_spelling_of_the_consent_the_parser_takes_counts(command):
+    """The helper decides the route from the words of the line; the CLI decides
+    whether to act from what its parser makes of them - and the parser reads an
+    unambiguous prefix of a long option as the option. Until this was counted,
+    `cli('close-all-positions --ye')` cancelled the stops, closed position after
+    position, and was KILLED by `subprocess.run` at the budget: the defect, on
+    another spelling of the flag. Asked of the real parser: every word it reads
+    as `--yes` routes the line to the runner that ends nothing, and no other
+    option of the command does."""
+    module, _ = load_helpers()
+    argv = ACTING_COMMANDS[command]
+    assert PARSER.parse_args(argv).yes is False and module._runs_to_its_end(argv) is False
+    spellings = ['-y'] + ['--yes'[:length] for length in range(3, len('--yes') + 1)]
+    assert spellings == ['-y', '--y', '--ye', '--yes']
+    for word in spellings:
+        assert PARSER.parse_args(argv + [word]).yes is True, word
+        assert module._runs_to_its_end(argv + [word]) is True, word
+    others = [word for action in _subparser(command)._actions for word in action.option_strings
+              if action.dest != 'yes']
+    assert '--dry-run' in others
+    for word in others + ['--', '-', '--yess', '--yes-please', 'yes', '-Y']:
+        assert module._is_consent(word) is False, word
 
 
 def test_a_command_that_cannot_be_started_raises_as_before_and_leaves_no_file():
