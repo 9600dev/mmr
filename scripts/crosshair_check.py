@@ -605,6 +605,13 @@ TARGETS = [
     ("trader.trading.executor_account.store_account", 10),
     ("trader.trading.executor_account.store_verdict", 10),
     ("trader.trading.executor_account.account_verdict", 10),
+    # D24, after its review: what the trader's journal names for the unmarked
+    # stores' outstanding state is asked of ALL of it together (read store by
+    # store, a holding of the stated account beside a stale intent of another
+    # was a mismatch on the holding's own account), and a record with no
+    # account in it is no record.
+    ("trader.trading.executor_account.journal_record", 10),
+    ("trader.trading.executor_account.names_one_other", 10),
 ]
 
 
