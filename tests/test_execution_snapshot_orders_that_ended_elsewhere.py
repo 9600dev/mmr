@@ -149,6 +149,67 @@ async def test_with_no_working_order_of_another_client_on_record_the_read_is_thi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('ended', ['Cancelled', 'Filled'])
+@PLACED_ELSEWHERE
+async def test_a_finished_row_of_an_order_not_placed_here_does_not_make_the_read_all_clients(desk, placed, ended):  # noqa: F811
+    """Rule 6's own word is a WORKING order not placed by this client. A FINISHED row is the
+    only kind no all-clients answer can retire - and by the identity rule there is one such
+    row for nearly every order this client itself completed (IB reports a completed order
+    with order id 0). Counted, practically every snapshot would read every client's orders:
+    the read before every exit that the rule does not add.
+
+    Here this client IS told, for once, how the order ended (the status reaches the tracker,
+    whose row is then finished): the order is not placed by this client, it is of the pinned
+    account, an all-clients answer would be recorded - and the read stays this client's."""
+    d = desk(aaa=140)
+    theirs = await listed_at_connect(d, **placed)
+    done = Decimal(40) if ended == 'Filled' else Decimal(0)
+    d.ib.wrapper.orderStatus(theirs.orderId, ended, done, Decimal(0), Decimal(0), theirs.permId, 0, Decimal(0),
+                             theirs.clientId, '')
+    d.gateway.ends_elsewhere(theirs)
+    _require(d.trader.order_tracker.flush(timeout=1), 'premise: the tracker has taken the status')
+    finished = [(theirs.clientId, theirs.orderId, ended)]
+    _require(rows_of({'orders': d.trader._tracker_rows()}, theirs) == finished,
+             'premise: the only row of an order not placed here is a finished one')
+    _require(d.trader._no_request_given_up(d.ib) is True, 'premise: an all-clients answer would be recorded')
+    since = len(d.gateway.requests)
+
+    snapshot = await d.trader.execution_snapshot()
+
+    assert open_order_requests(d, since) == ['own'], 'a finished row made the read the all-clients form'
+    assert rows_of(snapshot, theirs) == finished, 'a finished row is always served'
+    assert snapshot['complete'] is True
+
+
+@pytest.mark.asyncio
+@PLACED_ELSEWHERE
+async def test_a_working_row_of_another_account_does_not_make_the_read_all_clients(desk, placed):  # noqa: F811
+    """The login can manage more than one account, and the tracker does hold the rows of an
+    account this Trader is not pinned to: an all-clients answer lists them. The snapshot is
+    of the pinned account - such a row is none of its rows, the rule has nothing to judge
+    for it, and the read stays this client's. The same order under the pinned account makes
+    the read the all-clients form (the tests above)."""
+    another_account = 'DU_NOT_THE_PINNED_ONE'
+    d = desk(aaa=140)
+    pinned, d.gateway.account = d.gateway.account, another_account
+    theirs = d.gateway.other_order(AAA, 'SELL', 40, owner='orb_theirs', **placed)
+    d.gateway.account = pinned
+    await d.connect_time_read()
+    _require(d.trader.order_tracker.flush(timeout=1), 'premise: the tracker has taken the answer')
+    _require(d.trader.ib_account == pinned != another_account, 'premise: the Trader is pinned to the other account')
+    _require([(row.get('account'), row['clientId'], row['orderId'], row['status'])
+              for row in d.trader._tracker_rows() if row.get('permId') == theirs.permId]
+             == [(another_account, theirs.clientId, theirs.orderId, 'Submitted')],
+             'premise: the tracker holds the working row of the other account\'s order')
+    _require(d.trader._no_request_given_up(d.ib) is True, 'premise: an all-clients answer would be recorded')
+    since = len(d.gateway.requests)
+
+    await d.trader.execution_snapshot()
+
+    assert open_order_requests(d, since) == ['own'], 'a row of another account made the read the all-clients form'
+
+
+@pytest.mark.asyncio
 @PLACED_ELSEWHERE
 async def test_a_working_order_of_another_client_is_served_at_every_snapshot(desk, placed):  # noqa: F811
     d = desk(aaa=140)
