@@ -306,7 +306,10 @@ def test_what_a_merged_unit_made_worse_is_said_with_the_unit_and_is_pinned_where
                  'WHAT THE RECORD BELOW WAS TAKEN AGAIN OVER, WALK BY WALK',
                  'def test_an_exit_asked_while_a_first_setup_is_owed_is_refused_for_good_and_two_older_findings_'
                  'answer_for_it():',
-                 'def test_the_one_verdict_the_record_was_taken_again_over_is_the_exit_that_a_merged_unit_refuses():'):
+                 'def test_the_one_verdict_the_record_was_taken_again_over_is_the_exit_that_a_merged_unit_refuses():',
+                 'def owed_setup(verdict, step, record) -> str:',
+                 'def test_no_other_walk_of_the_fixed_seed_carries_an_exit_that_was_refused_while_a_first_setup_was_'
+                 'owed():'):
         assert held in soak, held
 
 

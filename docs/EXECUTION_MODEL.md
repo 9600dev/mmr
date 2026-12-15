@@ -1061,7 +1061,11 @@ lines and not predicates and are judged with nobody answering;
 `tests/test_execution_model_soak.py`, which plays both in a walk's own world and holds each
 to its verdict and to who answers
 (`test_an_exit_asked_while_a_first_setup_is_owed_is_refused_for_good_and_two_older_findings_answer_for_it`);
-and, for the one such verdict a record carries, a test of tier 3 (it takes the walk). **That one is
+and two tests of tier 3, which take the walks: one holds the one such verdict a record carries
+to being that one, and one puts every verdict a finding answers for in every walk of the fixed
+seed to a detector that reads the steps before (was it the broker or the process that took the
+link away; has the process been reported the position since it started), and holds that no
+other walk has one. A record that is taken again over another such verdict fails there. **That one is
 in the soak's record of the fixed seed: walk 29, symbol 29**, a cover of 100 against a short
 of 290 asked right after a restart in the world where the open-orders request goes
 unanswered. When that record was taken again on the trunk, FN-I's count in that walk went
