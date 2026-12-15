@@ -43,7 +43,8 @@ from trader.trading import quote_usability
 from trader.trading.ib_farms import FarmStatus
 from trader.trading.order_identity import order_identity, placed_by
 from trader.trading.reduction_capacity import WorkingOrder, exits_exceeding_position, restorable_quantity
-from trader.trading.order_reference import order_owner, split_order_reference
+from trader.trading import order_reference
+from trader.trading.order_reference import split_order_reference, stamped_owner
 from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
 from trader.trading import resize_plan as resize_rule
@@ -6373,15 +6374,25 @@ class Trader():
         # bare marker is taken off and the label gets its id like any other,
         # inside the same 255 bytes. Only the reference changes. (A label
         # that is not text never gets here: prepare_broker_order refused it.)
-        label = order.orderRef
-        bare = isinstance(label, str) and label.endswith('|mmr:')
-        if bare:
-            label = label[:-len('|mmr:')]
-        if bare or '|mmr:' not in label:
-            # (That the id fits was asked by prepare_broker_order, above.)
-            suffix = f'|mmr:{intent_id}'
-            prefix = label.encode()[:max(0, 255 - len(suffix.encode()))].decode(errors='ignore')
-            order.orderRef = prefix + suffix
+        #
+        # The expression itself is order_reference.broker_reference - moved
+        # there as it stood, so that the gate can count an opening under the
+        # owner THIS reference will be stamped with before the order is
+        # reserved (stamped_owner; owner decision 27). The bytes sent are the
+        # same. (That the id fits was asked by prepare_broker_order, above.
+        # Reached through the module: `broker_reference` is a local of this
+        # function.)
+        order.orderRef = order_reference.broker_reference(order.orderRef, intent_id)
+
+    def stamped_owner(self, label) -> str:
+        """The owner an opening under ``label`` is counted under by the risk
+        gate: the one its ``ORDER_SUBMITTED`` row will be stamped with, which
+        for a label too long for the broker reference is the owner of the
+        label as ``reserve_broker_order`` cuts it for the request this call
+        runs under (``order_reference.stamped_owner``; owner decision 27).
+        With no request - a trader without a journal - nothing is cut. Reads
+        one context variable; writes nothing and never raises."""
+        return stamped_owner(label, _CURRENT_INTENT.get())
 
     async def unreserve_broker_order(self, order: Order) -> None:
         """Release a preallocated ID only before any call that can send it,
@@ -7188,8 +7199,18 @@ class Trader():
             # saw its own submissions: four opens under '' or ' strat ' were
             # all accepted with max_signals_per_hour = 2, and a per-strategy
             # turnover cap charged it nothing (BUG-26).
+            #
+            # And under a durable intent the row is stamped with the owner of
+            # the reference as reserve_broker_order builds it: a label too
+            # long for the broker's 255 bytes is CUT there, so its rows carry
+            # the cut name. Asked for whole, such a label was never found
+            # again: 208 bytes of label, four opens accepted at a limit of two
+            # (BUG-26, owner decision 27: "count an over-long label as it is
+            # stamped"). stamped_owner cuts as the reservation will, for this
+            # request; a label the reference carries whole, and any label
+            # with no intent, is counted as it was.
             signal = Signal(
-                source_name=order_owner(algo_name),
+                source_name=stamped_owner(algo_name, _CURRENT_INTENT.get()),
                 action=Action.BUY if action == 'BUY' else Action.SELL,
                 probability=1.0,
                 risk=0.0,

@@ -52,11 +52,14 @@ the direct path was untouched:
 HARM: an owner places more opening orders in an hour, or more opening notional
 in a day, than the limit it was given, because of how its label is spelled.
 
-NOT fixed, and pinned here as it is found (the owner's decision 4): a label
-longer than the broker reference can carry is CUT when the reference is built,
-after the gate has counted - its rows are stamped with the cut name and
-counted under the whole one, on both paths. And a caller that changes its
-label per order still has one bucket per label.
+Repaired since (fix unit D87, owner decision 27: "count an over-long label as
+it is stamped"; the test near the end of the file was a strict xfail until
+then): a label longer than the broker reference can carry is CUT when the
+reference is built, after the gate has counted - its rows were stamped with
+the cut name and counted under the whole one, on both paths. Both gate sites
+now ask ``order_reference.stamped_owner``, which cuts as the reservation will
+(tests/test_owner_label_cut_as_stamped.py). NOT fixed: a caller that changes
+its label per order still has one bucket per label.
 
 Found on the way, in no register, and repaired since (fix unit D35, owner
 decision 4; the test at the end of the file, a strict xfail until then): on
@@ -756,7 +759,7 @@ async def test_the_check_for_a_text_label_is_not_in_the_way_of_an_exit(label):
 
 
 # --------------------------------------------------------------------------
-# NOT fixed: a label the broker reference cannot carry whole (decision 4)
+# A label the broker reference cannot carry whole (repaired by D87, decision 27)
 # --------------------------------------------------------------------------
 
 # Under a durable intent the order reference is the label followed by
@@ -778,11 +781,10 @@ async def test_the_longest_label_the_broker_reference_carries_whole_is_rate_limi
     assert [len(trade.order.orderRef.encode()) for trade in trader.placed] == [255, 255]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-26, decision needed: 4 - a label longer than the broker reference can carry is cut when '
-    'the reference is built, AFTER the gate has counted: its rows are stamped with the cut name '
-    'and counted under the whole one, on both paths, so such an owner is never rate-limited. '
-    'Whether the limit bounds the account, and what an over-long label is, is the owner\'s'))
+# REPAIRED (fix unit D87, owner decision 27: "count an over-long label as it is
+# stamped"): both gate sites count such an opening under the owner its row
+# will be stamped with - the label cut as the reservation cuts it. The test
+# below was a strict xfail until then ("BUG-26, decision needed: 4").
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
 async def test_a_label_one_byte_too_long_for_the_broker_reference_is_rate_limited_too(tmp_path, path):
@@ -824,22 +826,75 @@ def _is_order_owner_call(node):
             and node.func.id == 'order_owner' and len(node.args) == 1 and not node.keywords)
 
 
+def _function(tree, name):
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    raise AssertionError(f'{name} not found')
+
+
 def _pseudo_signals(function):
     return [node for node in ast.walk(function)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'Signal']
 
 
-@pytest.mark.parametrize(('source', 'class_name', 'method'), [
-    ('trader/trading/executioner.py', 'TradeExecutioner', 'place_order'),
-    ('trader/trading/trading_runtime.py', 'Trader', '_place_expressive_order'),
+@pytest.mark.parametrize(('source', 'class_name', 'method', 'owner'), [
+    ('trader/trading/executioner.py', 'TradeExecutioner', 'place_order', 'owner'),
+    ('trader/trading/trading_runtime.py', 'Trader', '_place_expressive_order',
+     'stamped_owner(algo_name, _CURRENT_INTENT.get())'),
 ])
-def test_each_gate_site_names_its_bucket_with_order_owner(source, class_name, method):
+def test_each_gate_site_names_its_bucket_with_the_owner_the_row_will_be_stamped_with(
+        source, class_name, method, owner):
     """The pseudo-signal handed to ``RiskGate.evaluate`` carries the bucket to
     count in ``source_name``. On each order path exactly one is built, and its
-    name is ``order_owner(...)``."""
+    name is the owner the order's row WILL be stamped with:
+    ``order_reference.stamped_owner`` of the label and the request the order
+    is sent under - ``order_owner`` of the reference the reservation builds.
+    The expressive path asks it directly; the executioner asks the trader,
+    which knows the request (``Trader.stamped_owner``), and holds the answer
+    in the local ``owner`` (the next test says what that local can be).
+
+    (Restated by fix unit D87, owner decision 27. Until then each site called
+    ``order_owner`` on the label as it was given, which is the stamp only
+    while the reference carries the label whole.)"""
     signal, = _pseudo_signals(_method(_tree(source), class_name, method))
     names = [keyword.value for keyword in signal.keywords if keyword.arg == 'source_name']
-    assert len(names) == 1 and _is_order_owner_call(names[0]), ast.unparse(signal)
+    assert [ast.unparse(name) for name in names] == [owner], ast.unparse(signal)
+
+
+def test_the_direct_gate_site_asks_the_trader_and_takes_only_a_name_for_an_answer():
+    """``TradeExecutioner.place_order`` reaches the trader as it does for the
+    reservation - through ``self.trader``, whatever stands there. The bucket
+    is the trader's answer for the order's label; an answer that is not text
+    names no bucket, and the opening is then counted under
+    ``order_owner(label)``, the name this site asked for until D87. Nothing
+    else is ever assigned to the name the pseudo-signal carries, and the label
+    is the order's reference, read once."""
+    function = _method(_tree('trader/trading/executioner.py'), 'TradeExecutioner', 'place_order')
+
+    def assigned(name):
+        return [node for node in ast.walk(function) if isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)]
+
+    assert [ast.unparse(node.value) for node in assigned('owner')] == [
+        'self.trader.stamped_owner(order_ref)', 'order_owner(order_ref)']
+    assert [ast.unparse(node.value) for node in assigned('order_ref')] == ["getattr(order, 'orderRef', '')"]
+    fallback, = [node for node in ast.walk(function) if isinstance(node, ast.If)
+                 and assigned('owner')[1] in node.body]
+    assert ast.unparse(fallback.test) == 'not isinstance(owner, str)' and fallback.orelse == []
+
+
+def test_the_traders_answer_and_the_rule_behind_both_gate_sites_end_in_order_owner():
+    """``Trader.stamped_owner`` hands the label and the current request to
+    ``order_reference.stamped_owner``, and every answer that function gives is
+    ``order_owner(...)`` of something: the audit writer's rule, never a second
+    spelling of it."""
+    answer, = [node for node in ast.walk(_method(_tree('trader/trading/trading_runtime.py'), 'Trader', 'stamped_owner'))
+               if isinstance(node, ast.Return)]
+    assert ast.unparse(answer.value) == 'stamped_owner(label, _CURRENT_INTENT.get())'
+    rule = _function(_tree('trader/trading/order_reference.py'), 'stamped_owner')
+    answers = [node.value for node in ast.walk(rule) if isinstance(node, ast.Return)]
+    assert answers and all(_is_order_owner_call(value) for value in answers), [ast.unparse(a) for a in answers]
 
 
 def test_the_two_gate_sites_are_the_only_pseudo_signals_on_the_order_path():

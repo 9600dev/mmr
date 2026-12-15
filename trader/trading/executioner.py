@@ -1868,8 +1868,28 @@ class TradeExecutioner():
             # is stamped with what stands before it, so that is the bucket
             # (asked for whole, as this site did before order_owner, such a
             # label named a bucket no row carries and was never rate-limited).
+            #
+            # And a label too long for the broker reference: under a durable
+            # intent Trader.reserve_broker_order cuts it to fit, the row is
+            # stamped with the owner of the CUT name, and asked for whole the
+            # label was never found again (212 bytes of label, four opens
+            # accepted at a limit of two; BUG-26, owner decision 27). The
+            # trader knows the request this order is sent under, so it is
+            # asked: Trader.stamped_owner cuts as the reservation will. A
+            # label the reference carries whole, and any label with no
+            # intent, is counted as it was.
+            #
+            # The trader is reached here as it is for the reservation: through
+            # self.trader, whatever stands there. Trader.stamped_owner always
+            # answers a name; a stand-in that answers anything else has not
+            # said under which name the row will be stamped, and a bucket is
+            # a name - so the opening is counted under order_owner(label),
+            # the name this site asked for until now.
+            owner = self.trader.stamped_owner(order_ref)
+            if not isinstance(owner, str):
+                owner = order_owner(order_ref)
             signal = Signal(
-                source_name=order_owner(getattr(order, 'orderRef', '')),
+                source_name=owner,
                 action=Action.BUY if str(order.action) == 'BUY' else Action.SELL,
                 probability=1.0,
                 risk=0.0,
