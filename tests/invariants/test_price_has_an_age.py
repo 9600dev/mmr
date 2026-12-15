@@ -361,9 +361,6 @@ def test_control_an_order_that_crosses_a_position_is_an_exit_and_an_open_valued_
 
 
 # --------------------------------------------------------------------------- BUG-64: fails today
-@pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-64: a price of any age sizes and admits an opening order - no order path reads the '
-                          'age, the market-data type or the halt flag of the quote it is given (decision needed: 14)')
 @settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(state=UNUSABLE, shape=st.sampled_from(OPENS), side=st.sampled_from(['BUY', 'SELL']))
 # ONE explicit example, and this one. A test marked xfail(raises=KnownDefect) has to fail with exactly that, and
@@ -394,9 +391,6 @@ def test_an_order_that_opens_exposure_is_never_sized_or_admitted_on_a_quote_that
                  f'{data_type.name}, halted={None if halted is None else halted.name}')
 
 
-@pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-64: `buy --amount 9000 --market` on a stream six hours old, halted, with a market-data '
-                          'loss on record places 1,800 shares and charges the turnover budget 9,018 (at the last, 5.01)')
 def test_a_direct_amount_buy_is_not_sized_on_a_six_hour_old_halted_quote_with_a_recorded_data_loss():
     """The first probe, as found: the quote is handed over at once (pinned as
     today's behaviour in tests/test_snapshot_wire.py), the amount becomes 1,800
@@ -418,9 +412,6 @@ def test_a_direct_amount_buy_is_not_sized_on_a_six_hour_old_halted_quote_with_a_
                  f'placed {placed}; recorded notional {[r.get("notional") for r in records]}')
 
 
-@pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-64: an expressive BUY 1,800 MKT is valued for the position cap at the 5.00 of a '
-                          'six-hour-old, delayed, halted quote and placed')
 def test_an_expressive_market_buy_is_not_valued_on_a_six_hour_old_delayed_quote():
     """The second probe: the approve path's order, on the same kind of quote -
     this time one IBKR marked DELAYED, whose halt arrives in a field of its
@@ -439,9 +430,6 @@ def test_an_expressive_market_buy_is_not_valued_on_a_six_hour_old_delayed_quote(
     known_defect(placed == [], f'placed {placed}')
 
 
-@pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-64: an expressive SELL 1,800 MKT that opens a short is valued for the position cap on '
-                          'a quote IBKR marked DELAYED - received a second ago, 15 to 20 minutes old by its own label')
 def test_an_expressive_market_short_is_not_valued_on_a_quote_ibkr_marked_delayed_however_recently_it_arrived():
     """Age is not only the receive stamp: delayed data arrives now and was
     true a quarter of an hour ago. Nothing else is wrong with this quote."""
@@ -457,9 +445,6 @@ def test_an_expressive_market_short_is_not_valued_on_a_quote_ibkr_marked_delayed
     known_defect(placed == [], f'placed {placed}')
 
 
-@pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-64: with the approver tier at 9,500 a keyless BUY 1,800 LIMIT 5.00 is valued by the '
-                          'tier at the 5.00 of a six-hour-old, halted quote (9,000) and placed')
 @pytest.mark.parametrize('path', ['direct', 'expressive'])
 def test_a_keyless_limit_buy_is_not_passed_by_the_approver_tier_on_a_six_hour_old_halted_quote(path):
     """A third case, found in review. The order carries its own price, so it
@@ -481,10 +466,6 @@ def test_a_keyless_limit_buy_is_not_passed_by_the_approver_tier_on_a_six_hour_ol
     known_defect(placed == [], f'placed {placed} with no approver key')
 
 
-@pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-64: the opening remainder of a position-crossing MARKET order (600 held, 2,400 '
-                          'ordered) is valued for the position cap at the 5.00 of a six-hour-old, halted quote '
-                          'and placed')
 @pytest.mark.parametrize('path, position', CROSSINGS, ids=lambda value: value)
 def test_the_opening_remainder_of_an_order_that_crosses_a_position_is_not_valued_on_a_six_hour_old_halted_quote(
         path, position):
@@ -684,10 +665,6 @@ def test_control_the_server_matches_a_quantity_to_an_approved_amount_at_its_own_
     assert placed == [('BUY', 898.0, 'LMT')], f'the quantity the amount buys at a current 10.02 was refused: {refusal}'
 
 
-@pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-64: with proposal approval required the server matches a quantity to the approved '
-                          'amount at the last trade of a quote of any age - 1,796 shares pass for an amount of 9,000 '
-                          'on a quote that is old, delayed or halted at 5.01, whatever the price is now')
 @pytest.mark.parametrize('state', [
     (6 * 3_600.0, MarketDataType.LIVE, HaltedStatus.GENERAL),
     (1.0, MarketDataType.DELAYED, None),
