@@ -49,10 +49,14 @@ _THE_STOP_WORKING = (['STP SELL 100 AUDIT stop 8 GTC [exit]'],
 _THE_CROSSING_ORDER = (['MKT SELL 100 AUDIT DAY for global [exit]', 'MKT SELL 50 AUDIT DAY for global [opening]'],
                        [('place_order_simple', 'SELL', 150.0)], [],
                        [('AUDIT', 'MKT', 'SELL', 50.0, 'Submitted'), ('AUDIT', 'MKT', 'SELL', 100.0, 'Submitted')])
-# Beside a flat row `close AUDIT` finds that row, answers "nothing to close" and sends nothing -
-# before the change and after it. That is the summary's defect (BUG-23's family, decisions 6 and
-# 11), recorded here as found, not endorsed: this file holds only that C72 moved none of it.
-_NOTHING = ([], [], [], [])
+# Adapted at integration (batch 14). On C72's own base (86d7be21) `close AUDIT` beside a flat row
+# found that row, answered "nothing to close" and sent nothing, and the four close cells of 'a
+# flat row' below were ([], [], [], []) - "the summary's defect (BUG-23's family, decisions 6 and
+# 11), recorded here as found, not endorsed". The trunk has that defect's repair, fix unit D64
+# (decision 11; BUG-23, BUG-24): `close` takes its side and size from the positions read when
+# the portfolio row reads zero. So beside a flat row each close is now the close it is with no
+# row - sent - and the cells say so. What this file is for is unchanged and is asserted for
+# every cell: a `protect` before the exit changes nothing of it.
 AT_THE_BROKER = {
     'no row': {
         'a plain close': (['MKT SELL 100 AUDIT DAY for global [exit]'],
@@ -69,13 +73,20 @@ AT_THE_BROKER = {
         'the reduction half of a crossing order': _THE_CROSSING_ORDER,
         "a strategy's close": ([], [('close_strategy_holding', None, None)], [('orb_x', 100)], []),
     },
-    'a flat row': {
-        'a plain close': _NOTHING,
-        'a partial close': _NOTHING,
+    'a flat row': {                                                 # the closes: as with no row (D64, above)
+        'a plain close': (['MKT SELL 100 AUDIT DAY for global [exit]'],
+                          [('place_order_simple', 'SELL', 100.0)], [],
+                          [('AUDIT', 'MKT', 'SELL', 100.0, 'Submitted')]),
+        'a partial close': (['MKT SELL 30 AUDIT DAY for global [exit]'],
+                            [('place_order_simple', 'SELL', 30.0)], [],
+                            [('AUDIT', 'MKT', 'SELL', 30.0, 'Submitted')]),
         'the stop, with its size typed': _THE_STOP_WORKING,
-        'a close beside a working stop': _THE_STOP_WORKING,         # the stop is placed; the close finds the flat row
+        'a close beside a working stop': (
+            ['STP SELL 100 AUDIT stop 8 GTC [exit]', 'cancel 0', 'MKT SELL 100 AUDIT DAY for global [exit]'],
+            [('place_standalone_order', 'SELL', 100.0), ('place_order_simple', 'SELL', 100.0)], [],
+            [('AUDIT', 'MKT', 'SELL', 100.0, 'Submitted')]),
         'the reduction half of a crossing order': _THE_CROSSING_ORDER,
-        "a strategy's close": _NOTHING,
+        "a strategy's close": ([], [('close_strategy_holding', None, None)], [('orb_x', 100)], []),
     },
 }
 
