@@ -65,6 +65,50 @@ position that exists is missing.
 To repeat it for a later change to these paths: run this file before and
 after. Every scenario without ``placed_before`` passes on ceda644 as it does
 here; the marked ones fail there on exactly the orders named.
+
+RE-RECORDED FOR OWNER DECISION 12 (fix unit D38, 2026-12-15): "orders this
+client did not place hold their shares: never cancelled by MMR; an MMR exit
+deferred or cut down around them". That is a change to what an EXIT does in
+exactly these books, so the comparison was repeated: the same 61 scenarios on
+the tree before D38 (80008a9d) and on the tree with it. What each scenario
+registers (``sent``, ``cancels``, ``replies``, ``working``) is still the
+record of the tree BEFORE D38; ``AFTER_DECISION_12`` at the end of the file
+is what the same request does now, with the state of D38's brief that each
+difference is filed under. 35 scenarios differ; the other 26 are the same on
+both trees in every field (the opening orders of F and G, every exit beside
+manual orders on the OTHER side, D10).
+
+  * F2 - an exit beside manual orders on its own side that hold the whole
+    position (60 + 40 of 100 held; 25 + 15 of a short of 40; 2 + 1 of 3
+    contracts): sent in full before; now DEFERRED naming each manual order,
+    nothing sent, nothing cancelled. The plain and the partial close, the
+    cover, the executor's close, the option close, the emergency close, the
+    amount-sized exit, and the reduction half of every position-crossing
+    order (whose opening half is then not attempted).
+  * F7 - the resize trim: the same.
+  * F6 - `protect` (owner's answer to C10, 2026-12-15: "the stop waits or
+    shrinks"): the stop is not placed while manual orders hold every share.
+    In B01-B06 that is the FIRST request, so the stop the second request
+    was to displace does not exist, nothing is cancelled, and the second
+    request is deferred behind the manual orders as well (F2).
+  * C8 - the book whose first manual order cannot be read (D01-D07): the
+    exit went out before; now 'UNKNOWN: competing reduction quantity is
+    unreadable' in the first pass, nothing sent, nothing cancelled. NOT
+    covered by the owner's answer; built as the standing rule, as planned.
+  * E06, E07 - manual SELL 30 + 30 beside 100 held, SELL 110: the reduction
+    is CUT to the 40 that are free (before: 100, all of it beside the manual
+    orders). It is then not the order of 100 the scenario fills at once, so
+    it stays working, and the opening 10 are judged beside it and the manual
+    orders: 100 - 100 - 10, ten shares short, under the cap - and are sent.
+    On the tree before, in the same book WITHOUT the instant fill, the
+    reduction of 100 stayed working and the opening 10 were refused at 70
+    shares short. The gate is unchanged; what it is handed is the book as it
+    now is. (With the instant fill at the size now sent, 40, the opening is
+    refused exactly as before: tests/test_exits_beside_orders_mmr_did_not_place.py.)
+
+Nothing is sent on this tree that the tree before did not send, except the
+ten shares of E06 / E07; no order is cancelled on this tree at all in a
+scenario that differs; no manual order is touched on either.
 """
 import asyncio
 import datetime as dt
@@ -785,15 +829,123 @@ def observe(name, tmp_path):
 def test_what_reaches_the_broker(name, tmp_path, monkeypatch):
     GateClock(dt.datetime(2026, 12, 8, 10, 30)).install(monkeypatch)     # one trading day, whatever the wall clock
     _function, _kwargs, sent, cancels, replies, working, _placed_before = SCENARIOS[name]
+    says = None
+    if name[:3] in AFTER_DECISION_12:                # what the same request does since owner decision 12 (D38)
+        _state, sent, cancels, replies, working, says = after_decision_12(name[:3])
 
     seen = observe(name, tmp_path)
 
     assert seen['succeeded'] == (replies if replies is not None else [True] * len(seen['succeeded'])), seen['errors']
+    for words, error in zip(says or [], seen['errors']):
+        assert (error == 'None') if words is None else (words in error), error
     assert seen['sent'] == sent
     assert seen['cancels'] == cancels
     assert seen['working'] == working
     assert seen['accounts'] in ([], [ACCOUNT])
     assert seen['manual_untouched'], 'a manual order was cancelled or changed'
+
+
+# ---------------------------------------------------------------------------
+# What the same requests do since owner decision 12 (fix unit D38)
+# ---------------------------------------------------------------------------
+
+def _held_by(side, quantity, held, *perm_ids):
+    """How a DEFERRED answer begins when manual orders hold every share."""
+    return (f'DEFERRED: {side} {quantity:g} not placed: all {held:g} held are reserved by working reductions owned '
+            f"elsewhere [{', '.join(f'manual order (permId {perm_id}; owner operator)' for perm_id in perm_ids)}]")
+
+
+def _long(quantity, *perm_ids):
+    return _held_by('SELL', quantity, 100, *(perm_ids or (9001, 9002)))
+
+
+def _short(quantity):
+    return _held_by('BUY', quantity, 40, 9001, 9002)
+
+
+def _contracts(quantity):
+    return _held_by('SELL', quantity, 3, 9001, 9002)
+
+
+UNREADABLE_SIZE = 'UNKNOWN: competing reduction quantity is unreadable'
+NEVER_CANCELLED = 'MMR never cancels an order it did not place: cancel it where it was placed'
+
+# scenario: (the state of D38's brief it is filed under, what each reply says). Nothing is sent,
+# nothing is cancelled and nothing of this client's is left working, in every one of them ...
+AFTER_DECISION_12 = {
+    'A01': ('F2', [_long(100)]), 'A02': ('F2', [_long(100)]), 'A03': ('F2', [_long(40)]),
+    'A04': ('F2', [_long(40)]), 'A05': ('F2', [_short(40)]), 'A06': ('F2', [_short(15)]),
+    'A07': ('F2', [_long(100)]), 'A08': ('F2', [_contracts(3)]), 'A09': ('F2', [_contracts(2)]),
+    'A10': ('F2', [_long(100)]), 'A11': ('F7', [_long(40)]), 'A12': ('F6', [_long(100)]),
+    'A13': ('F6', [_long(60), _long(40)]), 'A14': ('F2', [_long(50)]),
+    'A15': ('F2', [_long(100, 9001, 9002, 9003)]),
+    'B01': ('F6, F2', [_long(100), _long(100)]), 'B02': ('F6, F2', [_long(100), _long(100)]),
+    'B03': ('F6, F2', [_long(100), _long(100)]), 'B04': ('F6, F2', [_long(60), _long(100)]),
+    'B05': ('F6, F6', [_long(100), _long(100)]), 'B06': ('F6, F2', [_short(40), _short(40)]),
+    'D01': ('C8', [UNREADABLE_SIZE]), 'D02': ('C8', [UNREADABLE_SIZE]), 'D03': ('C8', [UNREADABLE_SIZE]),
+    'D04': ('C8', [UNREADABLE_SIZE]), 'D05': ('C8', [UNREADABLE_SIZE, UNREADABLE_SIZE]),
+    'D06': ('C8', [UNREADABLE_SIZE]), 'D07': ('C8', [UNREADABLE_SIZE]),
+    'E01': ('F2', [_long(100)]), 'E02': ('F2', [_long(100)]), 'E03': ('F2', [_long(100)]),
+    'E04': ('F2', [_long(100)]), 'E05': ('F2', [_short(40)]),
+}
+# ... but two: the reduction is cut to what the manual orders leave free, and the opening half is
+# judged beside it (the module docstring has the arithmetic).
+CUT_TO_WHAT_IS_FREE = {
+    'E06': ('F2', [mkt('AUDIT', 'SELL', 40), mkt('AUDIT', 'SELL', 10)]),
+    'E07': ('F2', [mkt('AUDIT', 'SELL', 40, owner='proposal'), mkt('AUDIT', 'SELL', 10, owner='proposal')]),
+}
+AFTER_DECISION_12.update(CUT_TO_WHAT_IS_FREE)
+
+
+def after_decision_12(scenario_id):
+    """(state, sent, cancels, replies, working, what each reply says) of a scenario that differs."""
+    state, second = AFTER_DECISION_12[scenario_id]
+    if scenario_id in CUT_TO_WHAT_IS_FREE:
+        return state, second, [], [True], sorted([('AUDIT', 'SELL', 10.0, 'MKT'), ('AUDIT', 'SELL', 40.0, 'MKT')],
+                                                 key=str), [None]
+    return state, [], [], [False] * len(second), [], second
+
+
+def test_what_decision_12_changed_is_what_was_filed():
+    """The size and the kind of the re-recording the module docstring reports: 35 of the 61
+    scenarios; in 33 nothing is sent and nothing cancelled where the tree before D38 sent the
+    registered orders; in two a reduction is cut. No scenario that differs cancels anything now,
+    and nothing is sent now that was not sent before but the ten shares of E06 / E07."""
+    ids = {name[:3]: name for name in SCENARIOS}
+    assert len(AFTER_DECISION_12) == 35 and set(AFTER_DECISION_12) <= set(ids)
+    assert sorted(AFTER_DECISION_12) == sorted(
+        [f'A{n:02d}' for n in range(1, 16)] + [f'B{n:02d}' for n in range(1, 7)]
+        + [f'D{n:02d}' for n in range(1, 8)] + [f'E{n:02d}' for n in range(1, 8)])
+    states = {state for state, _second in AFTER_DECISION_12.values()}
+    assert states == {'F2', 'F6', 'F7', 'C8', 'F6, F2', 'F6, F6'}
+    for scenario_id in AFTER_DECISION_12:
+        _function, _kwargs, sent_before, cancels_before, _replies, _working, _placed_before = SCENARIOS[ids[scenario_id]]
+        _state, sent, cancels, replies, working, says = after_decision_12(scenario_id)
+        assert cancels == [] and len(says) == len(replies)
+        assert sent_before, f'{scenario_id}: the tree before D38 sent nothing either'
+        if scenario_id not in CUT_TO_WHAT_IS_FREE:
+            assert sent == [] and working == [] and not any(replies)
+            assert all(words.startswith(('DEFERRED: ', 'UNKNOWN: competing reduction quantity')) for words in says)
+        else:
+            (reduction_before,), (reduction, opening) = sent_before, sent
+            assert reduction_before[2] == 100.0 and (reduction[2], opening[2]) == (40.0, 10.0)
+            assert reduction[:2] == opening[:2] == reduction_before[:2]
+    # The manual orders are named by their permanent id, in a form the executor's pattern for an
+    # order number does not match.
+    import re
+    for _state, second in AFTER_DECISION_12.values():
+        for words in second:
+            if isinstance(words, str) and words.startswith('DEFERRED'):
+                assert re.findall(r'(\d+) \(owner ', words) == [] and 'manual order (permId 9001; owner operator)' in words
+
+
+def test_a_deferral_behind_manual_orders_says_where_they_are_cancelled(tmp_path, monkeypatch):
+    """The whole sentence, once: the plain close of A02 (the expressive path, whose reply is the
+    coordinator's own words)."""
+    GateClock(dt.datetime(2026, 12, 8, 10, 30)).install(monkeypatch)
+    (error,) = observe(next(name for name in SCENARIOS if name.startswith('A02')), tmp_path)['errors']
+    assert error.startswith(
+        _long(100) + '; that owner must retire them (or cancel them explicitly) before this close; ' + NEVER_CANCELLED)
 
 
 def test_the_set_is_the_one_that_was_compared():

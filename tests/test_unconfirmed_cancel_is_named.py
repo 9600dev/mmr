@@ -237,11 +237,19 @@ async def test_control_a_cancel_that_is_confirmed_is_reported_as_before(make):
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_outstanding_for_another_clients_order_says_what_is_true_of_that_one(desk):
-    """Client 9's working SELL 100 #55 under the operator's name. The cancel
-    MMR writes for that number cannot reach it and is never confirmed
-    (BUG-11, unchanged): `protect` fails as before, and the failure does not
-    say that client 9's order "may be gone" on MMR's account."""
+async def test_no_cancel_is_outstanding_for_another_clients_order_and_the_answer_names_it(desk):
+    """Client 9's working SELL 100 #55 under the operator's name.
+
+    Since fix unit D38 (owner decision 12, state F5: an order another API
+    client placed is owned elsewhere under whatever name) no cancel is
+    written for that number at all: `protect` is DEFERRED before any cancel,
+    naming the order and who placed it, and nothing in the answer speaks of
+    a cancel.
+
+    Until then the cancel MMR wrote could not reach it and was never
+    confirmed (BUG-11): `protect` failed UNKNOWN after the wait, and this
+    test held that the failure did not say client 9's order "may be gone"
+    on MMR's account."""
     d = desk()
     d.gateway.other_order(AAA, 'SELL', 100, order_id=55)
     await d.connect_time_read()
@@ -251,11 +259,11 @@ async def test_a_cancel_outstanding_for_another_clients_order_says_what_is_true_
     result = await d.exit(AAA, 100, '', kind='TRAIL')
 
     error = str(result.error)
-    assert not result.is_success() and REFUSAL in error, error
-    assert d.gateway.cancels == [55] and d.gateway.placed_orders(before) == []      # as before
-    assert (f'A cancel request was sent for order number 55; it cannot reach API client {OTHER_CLIENT}\'s order '
-            f'(LMT SELL 100 AAA limit 12.5). The order it was to make room for was not placed.') in error, error
-    assert 'A cancel WAS requested' not in error and 'mmr protect' not in error, error
+    assert not result.is_success() and REFUSAL not in error, error
+    assert error.startswith('DEFERRED: SELL 100 not placed: all 100 held are reserved by working reductions owned '
+                            f'elsewhere [55 (owner operator) placed by API client {OTHER_CLIENT}]'), error
+    assert d.gateway.cancels == [] and d.gateway.placed_orders(before) == []
+    assert 'A cancel WAS requested' not in error and 'A cancel request was sent' not in error, error
 
 
 # ---------------------------------------------------------------------------

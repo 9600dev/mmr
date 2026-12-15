@@ -24,11 +24,16 @@ instead of it, and the gate is handed the larger of the two exposures:
     have admitted such an order where it is refused today; the first
     reading stands there.
 
-WHAT IS NOT TOUCHED. ``working_trades`` itself, and with it everything on the
-exit path: reduction coordination's two reads, the reservation reader, the
-resize alias check. What an exit does about orders this client did not place
-is the owner's decision 3; ``TestWhatCoordinationReads`` pins that list as it
-is, and that the new reader has exactly one caller.
+WHAT IS NOT TOUCHED. ``working_trades`` itself, and the readers that match a
+positive order id of this client, on which the two lists agree: the
+reservation reader, the settlement check, the resize alias check.
+``TestWhatCoordinationReads`` pins that list as it is.
+
+SINCE OWNER DECISION 12 (2026-12-13, built as D38) reduction coordination
+reads ``every_working_order`` too, in both of its reads: an order this
+client did not place holds its shares against an exit, one row per order.
+The concentration check keeps both of its readings, so no opening is judged
+on less than before.
 
 Everything here runs on a bare ``Trader`` over a record list: no gate, no
 journal, no order. (The last class reads the same two functions on a real
@@ -122,7 +127,7 @@ class TestTheFigure:
         trader = runtime(book)
 
         assert trader.aggregate_position_value(AMD, 'BUY', 100, 1000.0) == 9000.0
-        # ... while the list coordination reads still holds the one row it held.
+        # ... while the old list still holds the one row it held.
         assert same(trader.working_trades(AMD), [book[1]])
 
     def test_sixty_and_forty_count_a_hundred(self):
@@ -693,7 +698,7 @@ class TestOverGeneratedBooks:
 
 
 # ---------------------------------------------------------------------------
-# What reduction coordination reads is what it read
+# The old list is the list it was (and who reads which)
 # ---------------------------------------------------------------------------
 
 def _scopes_that_name(attribute, calls_only=False):
@@ -773,12 +778,12 @@ class TestWhatCoordinationReads:
     @settings(max_examples=300, deadline=None)
     @given(book=_books())
     def test_the_old_list_is_the_list_it_was(self, book):
-        """Same objects, same order, for any book: the list reduction
-        coordination, the reservation reader and the resize alias check read
-        is ``working_trades`` as it stood before the concentration check got
-        a reader of its own. (This is a statement of what the list IS today -
-        one row for all the orders of a client without an API order id - and
-        not that it should be: that half of BUG-10 is the owner's decision 3.)"""
+        """Same objects, same order, for any book: the list the reservation
+        reader, the settlement check and the resize alias check read is
+        ``working_trades`` as it stood before the concentration check got a
+        reader of its own. (One row for all the orders of a client without an
+        API order id. Reduction coordination no longer reads it: owner
+        decision 12, D38.)"""
         listed, captured = book
         trader = runtime(listed, captured=captured)
 
@@ -798,14 +803,19 @@ class TestWhatCoordinationReads:
         assert same(used._submitted_trades, untouched._submitted_trades)
         assert used._visible_working(AMD, action) == untouched._visible_working(AMD, action)
 
-    def test_the_new_reader_has_one_caller_and_it_is_the_concentration_check(self):
-        """No reader on the exit path can have started to use it: it is named
-        in ``aggregate_position_value`` and nowhere else."""
-        assert _scopes_that_name('every_working_order') == {(RUNTIME, 'Trader.aggregate_position_value'): 1}
+    def test_the_new_reader_has_two_callers_the_concentration_check_and_reduction_coordination(self):
+        """It is named in ``aggregate_position_value`` and - since owner
+        decision 12 (D38) - in reduction coordination's two reads, and
+        nowhere else."""
+        assert _scopes_that_name('every_working_order') == {
+            (RUNTIME, 'Trader.aggregate_position_value'): 1,
+            (EXECUTIONER, 'TradeExecutioner._coordinate_reduction'): 2,       # the first pass and the recount
+        }
 
     def test_the_old_list_has_the_readers_it_had(self):
+        """... but for reduction coordination's two reads, which are of
+        ``every_working_order`` since owner decision 12 (D38)."""
         assert _scopes_that_name('working_trades') == {
-            (EXECUTIONER, 'TradeExecutioner._coordinate_reduction'): 2,       # the first pass and the recount
             (RUNTIME, 'Trader.aggregate_position_value'): 1,                   # the reading that is kept
             (RUNTIME, 'Trader._visible_working'): 1,                           # the reservation reader
             (RUNTIME, 'Trader.settle_order_reservation'): 1,
@@ -857,7 +867,7 @@ class TestOnARealSession:
 
         assert same(d.trader.every_working_order(AAA), reported)
         assert d.trader.aggregate_position_value(AAA, 'BUY', 10, 100.0) == 1100.0
-        assert same(d.trader.working_trades(AAA), reported[1:])     # the list coordination reads, as it was
+        assert same(d.trader.working_trades(AAA), reported[1:])     # the old list, as it was
 
     @pytest.mark.asyncio
     async def test_this_sessions_own_order_is_one_row_beside_them(self, desk):

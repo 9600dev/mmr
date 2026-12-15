@@ -280,9 +280,12 @@ async def a_close_beside_another_strategys_stop_this_client_placed(d):
 
 
 async def a_close_beside_a_manual_order_that_ended(d):
-    """A manual TWS order has no API order id. While the new order has no
-    number either, the coordinator does not count it (BUG-10, decided in
-    D38): nothing competes, so nothing is read."""
+    """A manual TWS order has no API order id. Until D38 the coordinator
+    did not count it while the new order had no number either (BUG-10):
+    nothing competed, so nothing was read. Since D38 (owner decision 12) it
+    holds its shares like any order this client did not place: the close
+    does not fit, every client's orders are read again, the answer no
+    longer lists it, and the close goes out in full."""
     await _ended_since(d, quantity=100, owner='', client_id=TWS, order_id=0, order_type='STP')
     mark = _mark(d)
     return _outcome(d, await d.exit(AAA, 100, 'orb_aaa'), mark)
@@ -465,7 +468,8 @@ EXITS = {
     a_close_beside_our_own_stop_alone: (('placed', [(SELL, 100, 'MKT')], [CANCEL, ORDER], False),) * 2,
     a_close_that_fits_beside_their_working_order: (('placed', [(SELL, 40, 'MKT')], [ORDER], False),) * 2,
     a_close_beside_another_strategys_stop_this_client_placed: (DEFERRED,) * 2,
-    a_close_beside_a_manual_order_that_ended: (('placed', [(SELL, 100, 'MKT')], [ORDER], False),) * 2,
+    a_close_beside_a_manual_order_that_ended: (('placed', [(SELL, 100, 'MKT')], [ORDER], False),
+                                               ('placed', [(SELL, 100, 'MKT')], [READ, ORDER], False)),
 }
 
 
@@ -564,7 +568,7 @@ def test_every_difference_is_one_the_owners_answer_states():
     less, never another side or kind; (4) only a DEFERRED answer gains the
     sentence about the re-read."""
     differ = {scenario.__name__: pair for scenario, pair in EXITS.items() if pair[0] != pair[1]}
-    assert len(differ) == 11 and len(EXITS) == 15
+    assert len(differ) == 12 and len(EXITS) == 15
     for name, (before, now) in differ.items():
         assert now[2][0] == READ and now[2].count(READ) == 1, name
         assert now[2][1:] == before[2] or (before[1] == [] and now[2][1:] == [ORDER]), name
@@ -574,7 +578,7 @@ def test_every_difference_is_one_the_owners_answer_states():
             assert (was_side, was_kind) == (side, kind) and was_quantity <= quantity, name
         assert not now[3] or now[0] == 'DEFERRED', name
     same = [pair for pair in EXITS.values() if pair[0] == pair[1]]
-    assert len(same) == 4 and all(READ not in now[2] for _before, now in same)
+    assert len(same) == 3 and all(READ not in now[2] for _before, now in same)
 
 
 # --------------------------------------------------------------------------- the rules, one by one
@@ -595,7 +599,7 @@ async def test_the_pass_starts_again_once_and_names_only_what_is_still_working(d
     result = await d.exit(AAA, 100, 'global')
 
     assert not result.is_success() and 'DEFERRED' in result.error
-    assert f'[{ALSO_THEIRS} (owner orb_theirs)]' in result.error, result.error
+    assert f'[{ALSO_THEIRS} (owner orb_theirs) placed by API client {OTHER_CLIENT}]' in result.error, result.error
     assert d.gateway.requests[requests:].count(REQ_ALL_OPEN_ORDERS) == 1
     assert NOTE not in result.error
 
@@ -634,8 +638,11 @@ async def test_the_deferred_answer_says_the_reread_did_not_complete_in_words_no_
 
     assert not result.is_success()
     assert str(result.error).startswith('DEFERRED: SELL 100 not placed: all 100 held are reserved by working '
-                                        f'reductions owned elsewhere [{THEIRS} (owner orb_theirs)]')
-    assert str(result.error).endswith(f'before this close; {NOTE}'), result.error
+                                        f'reductions owned elsewhere [{THEIRS} (owner orb_theirs) placed by API '
+                                        f'client {OTHER_CLIENT}]')
+    # ... after the words D38 gives a deferral behind an order this client did not place.
+    assert str(result.error).endswith('before this close; MMR never cancels an order it did not place: cancel it '
+                                      f'where it was placed; {NOTE}'), result.error
     assert executioner_module.OPEN_ORDER_REREAD_NOTE == NOTE
     assert not any(word in NOTE.lower() for word in (
         'unknown', 'deferred', 'partial', 'timeout', 'timed out', 'connection', 'reject', 'refus', 'risk gate',
@@ -685,7 +692,7 @@ def test_the_bound_of_the_reread_is_a_documented_wait_of_the_placement_path():
 
 @needs_this_half
 @pytest.mark.asyncio
-@pytest.mark.parametrize('their_order_has_ended,read', [(False, 'working_trades'),
+@pytest.mark.parametrize('their_order_has_ended,read', [(False, 'every_working_order'),
                                                         (True, 'unobserved_reduction_quantity')])
 async def test_a_book_that_cannot_be_read_after_the_reread_is_a_clean_deferral(desk, their_order_has_ended, read):  # noqa: F811
     """Nothing has been cancelled or sent when the book is read again after
@@ -703,8 +710,8 @@ async def test_a_book_that_cannot_be_read_after_the_reread_is_a_clean_deferral(d
         def unreadable(*_args):
             raise WorkingOrdersUnreadableError('UNKNOWN: broker open orders are not readable')
 
-        if read == 'working_trades':
-            d.trader.working_trades = unreadable
+        if read == 'every_working_order':
+            d.trader.every_working_order = unreadable
         else:
             async def asked(*_args):
                 unreadable()
@@ -757,11 +764,20 @@ async def test_the_warning_for_an_exit_cut_after_a_complete_reread_does_not_say_
 
 @needs_this_half
 @pytest.mark.asyncio
-async def test_the_deferral_behind_this_owners_own_unacknowledged_order_says_the_reread_did_not_complete(desk):  # noqa: F811
-    """Rule 5, in the other DEFERRED answer the coordinator has. The
-    operator's SELL 100 limit is just sent and not acknowledged; client 9's
-    SELL 40 under the operator's own name is listed by an all-clients read,
-    so the pass reads again - and IB does not answer."""
+async def test_the_deferral_beside_this_owners_own_unacknowledged_order_says_the_reread_did_not_complete(desk):  # noqa: F811
+    """Rule 5, in the book where the coordinator used to give its OTHER
+    DEFERRED answer. The operator's SELL 100 limit is just sent and not
+    acknowledged; client 9's SELL 40 under the operator's own name is listed
+    by an all-clients read, so the pass reads again - and IB does not answer.
+
+    Until D38 client 9's order was the operator's "own" by its name, nothing
+    was owned elsewhere, and the answer was the one for this owner's own
+    unacknowledged order. Since D38 (owner decision 12, state F5) an order
+    another API client placed is owned elsewhere under whatever name: the
+    answer names it, names the unconfirmed send, and still ends with the
+    sentence about the re-read. (The own-unacknowledged answer is given only
+    when nothing is owned elsewhere - and then no read was made that could
+    fail: tests/test_deferral_names_own_unacknowledged_order.py.)"""
     d = desk()
     limit = await _an_own_limit_just_sent(d)
     await _listed_at_connect(d, quantity=40, owner='')
@@ -772,8 +788,11 @@ async def test_the_deferral_behind_this_owners_own_unacknowledged_order_says_the
 
     error = str(result.error)
     assert not result.is_success() and _outcome(d, result, mark)[1:3] == ([], [READ])
-    assert f"this owner's own working order(s) [{limit.order.orderId} (100, intent " in error, error
-    assert error.endswith(f'(`mmr reservations` lists them while they wait); {NOTE}'), error
+    assert error.startswith('DEFERRED: SELL 40 not placed: all 100 held are reserved by working reductions owned '
+                            f'elsewhere [{THEIRS} (owner operator) placed by API client {OTHER_CLIENT}] and 100 by '
+                            'unconfirmed earlier sends'), error
+    assert f'/{OWN}/{limit.order.orderId} (100' in error, error
+    assert error.endswith(f'cancel it where it was placed; {NOTE}'), error
 
 
 def _a_coordinator_whose_trader_has_the_client_id(client_id):
@@ -787,6 +806,7 @@ def _a_coordinator_whose_trader_has_the_client_id(client_id):
     trader.unobserved_reduction_quantity = AsyncMock(return_value=0.0)
     trader._signed_position = MagicMock(return_value=100.0)
     trader.working_trades = lambda contract: [theirs]
+    trader.every_working_order = trader.working_trades      # the list coordination reads (D38): the same book
     trader.ended_elsewhere = MagicMock(return_value=False)
     trader.reread_all_open_orders = AsyncMock(return_value=[theirs])
     trader.trading_runtime_ib_client_id = client_id

@@ -324,10 +324,24 @@ async def test_on_a_connection_on_which_a_request_was_given_up_every_exit_goes_a
     this client's orders only. Nothing such an answer lists, or does not
     list, releases a share: the seven exits go exactly as on the tree before
     the unit, on both trees (here the request given up is never answered at
-    all: the rule does not wait to find out)."""
+    all: the rule does not wait to find out).
+
+    One of the seven is different since owner decision 12 was built (D38):
+    the manual order. Before D37 - and until D38 - an order without an API
+    order id did not hold its shares against an exit at all (BUG-10), so the
+    close beside one that had ended went out whatever was recorded. Now it
+    holds them ("they hold their shares"), and on a connection that no
+    longer records all-clients answers nothing can show that it ended: the
+    close is DEFERRED behind it, nothing sent, nothing cancelled, and the
+    answer says the re-read did not complete ("If the re-read fails, today's
+    view is used and the reply says so"). That is D37's stated limit for an
+    order of another client, now reached by a manual order as well."""
     d = desk()
     await _an_open_order_read_is_given_up(d)
-    assert await scenario(d) == EXITS[scenario][0]
+    expected = EXITS[scenario][0]
+    if scenario is a_close_beside_a_manual_order_that_ended and TREE != 'before':
+        expected = DEFERRED_NOTHING
+    assert await scenario(d) == expected
 
 
 def test_every_difference_is_an_exit_that_was_held_back_and_is_now_sent():
@@ -371,6 +385,7 @@ def test_only_the_bool_true_says_an_order_ended_elsewhere(answer):
     trader.unobserved_reduction_quantity = AsyncMock(return_value=0.0)
     trader._signed_position = MagicMock(return_value=100.0)
     trader.working_trades = lambda _contract: [stop]
+    trader.every_working_order = trader.working_trades      # the list coordination reads (D38): the same book
     if answer != 'a mock':
         trader.ended_elsewhere = MagicMock(return_value=answer)
     placed, errors = [], []

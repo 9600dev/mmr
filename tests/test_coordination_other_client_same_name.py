@@ -1,9 +1,16 @@
 """An exit beside another client's order under its own owner name: what the
-code does TODAY for the exit, and for a working stop of ours, in the books
-where the fix built for BUG-11 changed it.
+code does for the exit, and for a working stop of ours, in the books where
+the fix first built for BUG-11 changed it.
 
-PINNED AS FOUND, pending the owner's decision 3 ("orders this client did not
-place").
+DECIDED 2026-12-13 (owner decision 12: "They hold their shares: never
+cancelled by MMR; an MMR exit deferred or cut down around them ...; identity
+by client+order id or permId") and built as fix unit D38. The four kinds of
+book below are states F5a, C7, F5b / C9 and F3 of that unit's brief, and each
+test now states what the decision makes of it; the text from "AS IT WAS
+WRITTEN" on is the record of why they were written and what they said before.
+
+AS IT WAS WRITTEN: pinned as found, pending the owner's decision 3 ("orders
+this client did not place").
 
 BUG-11 -- reduction coordination picks the orders it may displace by owner
 name alone, so an order ANOTHER API client placed under that name is sent a
@@ -186,8 +193,10 @@ async def test_today_a_close_is_sent_in_the_pass_that_learns_the_other_clients_o
     did not place, so every client's open orders are read again BEFORE
     anything is cancelled; the news arrives during that read (or is that
     read's answer), the pass starts again with nothing competing, and the
-    close goes out with no cancel written for anybody's order. (What is
-    done about an order of another client that is still working is D38's.)
+    close goes out with no cancel written for anybody's order. (State F5a
+    of D38: an order that has ended before the re-read stops holding its
+    shares and the close is sent in that pass; one that is still listed is
+    owned elsewhere and the close is DEFERRED behind it.)
 
     The withdrawn fix answered at once, before the news could arrive:
     'DEFERRED: SELL 100 not placed: all 100 held are reserved by working
@@ -251,27 +260,25 @@ async def test_today_a_close_is_sent_in_the_pass_that_learns_the_other_clients_o
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('number', ['a number of its own', 'the number of our BBB stop'])
-async def test_today_a_close_is_sent_beside_an_order_another_client_has_staged_but_not_transmitted(desk, number):
+async def test_a_close_waits_behind_an_order_another_client_has_staged_but_not_transmitted(desk, number):
     """Client 9's SELL 100 (blank orderRef) is reported PendingSubmit with
     ``transmit`` off: staged in TWS, not sent to an exchange. (ib_async
     decodes ``transmit`` when the field is present; whether a gateway reports
-    another client's staged order this way is not established.)
+    another client's staged order this way is not established: paper
+    measurement M-C3.)
 
-    TODAY the operator's close is sent in full: one SELL 100 MKT. It gets
-    there because ib_async marks an order ``Cancelled`` LOCALLY when asked to
-    cancel one that is PendingSubmit and was never transmitted, so the
-    coordinator believes its own cancel at once -- a cancel that names
-    client 9's number on OUR connection. When that number is also our BBB
-    stop's, it is the BBB stop that is cancelled (BUG-11; stated by the
-    strict xfails, not here). The staged order itself is still at the
-    broker.
+    State C7 of D38 - NOT covered by the owner's answer; built as the letter
+    of it ("they hold their shares"): the order is one this client did not
+    place and it is listed, so the operator's close is DEFERRED naming it,
+    nothing is written, and our BBB stop of the same number is untouched.
+    The close waits for as long as the staged order is listed.
 
-    The withdrawn fix: 'DEFERRED: ... [<its number> (owner operator, placed
-    by API client 9)]', nothing written, our BBB stop untouched -- and the
-    close deferred for as long as the staged order is listed. A coordinator
-    that keeps the wait and merely stops asking for the cancel does not send
-    either: it ends 'UNKNOWN: competing reduction cancellation not
-    confirmed'."""
+    Until D38 the close was SENT in full. It got there because ib_async marks
+    an order ``Cancelled`` LOCALLY when asked to cancel one that is
+    PendingSubmit and was never transmitted, so the coordinator believed its
+    own cancel at once -- a cancel that named client 9's number on OUR
+    connection; when that number was also our BBB stop's, it was the BBB
+    stop that was cancelled (BUG-11)."""
     d = desk()
     bbb_stop = await d.protect(BBB, 50, owner='orb_bbb')
     order_id = THEIRS if number == 'a number of its own' else bbb_stop.order.orderId
@@ -287,8 +294,10 @@ async def test_today_a_close_is_sent_beside_an_order_another_client_has_staged_b
 
     result = await d.exit(AAA, 100, 'global')
 
-    assert result.is_success(), f'the close was not sent beside client 9\'s staged order: {result.error}'
-    assert _written(d, before) == [('SELL', 100, 'MKT')]
+    assert not result.is_success() and str(result.error).startswith('DEFERRED: SELL 100 not placed'), result.error
+    assert f'[{order_id} (owner operator) placed by API client {OTHER_CLIENT}]' in result.error, result.error
+    assert _written(d, before) == [] and d.gateway.cancels == []
+    assert bbb_stop.orderStatus.status == 'PreSubmitted' and staged.orderStatus.status == 'PendingSubmit'
 
 
 # ---------------------------------------------------------------------------
@@ -311,59 +320,76 @@ async def _their_order_listed_before_our_earlier_stop(d, their_owner, their_size
     return mine
 
 
-# (their size, our stop's size, a manual order without an order id, the exit, the position read fails)
+# (their size, our stop's size, a manual order without an order id, the exit, the position read fails):
+# the cancels written, the orders written, and how the answer begins (None: it succeeds)
 _OUR_STOP_IS_LISTED_SECOND = {
-    'a-close-beside-theirs-40-and-our-stop-100': (40, 100, None, 'MKT', False),
-    'a-new-stop-beside-theirs-40-and-our-stop-100': (40, 100, None, 'STP', False),
-    'a-close-beside-theirs-60-our-stop-50-and-a-manual-order-40': (60, 50, 40, 'MKT', False),
-    'a-close-and-the-position-is-unreadable-once-a-cancel-is-confirmed': (40, 100, None, 'MKT', True),
+    'a-close-beside-theirs-40-and-our-stop-100': (
+        (40, 100, None, 'MKT', False), ([OURS], [('SELL', 60, 'MKT')], None)),
+    'a-new-stop-beside-theirs-40-and-our-stop-100': (
+        (40, 100, None, 'STP', False), ([OURS], [('SELL', 60, 'STP')], None)),
+    'a-close-beside-theirs-60-our-stop-50-and-a-manual-order-40': (
+        (60, 50, 40, 'MKT', False), ([], [], 'DEFERRED: SELL 100 not placed')),
+    'a-close-and-the-position-is-unreadable-once-a-cancel-is-confirmed': (
+        (40, 100, None, 'MKT', True), ([OURS], [], 'UNKNOWN: broker inventory unreadable after cancellation')),
 }
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('their_size,our_size,manual,kind,unreadable', list(_OUR_STOP_IS_LISTED_SECOND.values()),
+@pytest.mark.parametrize('book,expected', list(_OUR_STOP_IS_LISTED_SECOND.values()),
                          ids=list(_OUR_STOP_IS_LISTED_SECOND))
-async def test_today_our_stop_listed_after_another_clients_order_under_the_same_name_stays_working(
-        desk, their_size, our_size, manual, kind, unreadable):
+async def test_our_stop_listed_after_another_clients_order_under_the_same_name_gives_way_only_for_free_shares(
+        desk, book, expected):
     """The connect-time read lists client 9's order (#55, blank orderRef)
     BEFORE this client's stop from an earlier session (#12, the operator's):
     possible for every own GTC stop after a reconnect. An operator exit for
     the whole position needs room from both.
 
-    TODAY the coordinator comes to client 9's order first, fails on it and
-    never reaches our stop: no cancel names #12, and the stop is still
-    working when the pass ends. (Nothing has been sent.)
+    State F5b of D38 (owner decision 12: "cut down around them"). Client 9's
+    order is owned elsewhere whatever its name: it holds its shares and no
+    cancel is ever written for it.
 
-    The withdrawn fix left client 9's order alone and so came straight to
-    our stop. Measured on the same inputs:
-
-    * a close, theirs 40 / ours 100: CancelOrderRequest(12), then SELL 60
-      MKT;
+    * a close, theirs 40 / ours 100: 60 are free once our stop gives way -
+      CancelOrderRequest(12), then SELL 60 MKT;
     * a new stop through `protect`, same book: CancelOrderRequest(12), then
-      SELL 60 STP -- our protection went from 100 shares to 60;
+      SELL 60 STP -- our protection goes from 100 shares to the 60 that
+      client 9's order leaves;
     * a close, theirs 60 / ours 50 / a manual stop for 40 that has no order
-      id (invisible to the first pass, BUG-10): CancelOrderRequest(12), then
-      'UNKNOWN: reduction already filled or reserved; reconcile intent' --
-      our stop gone and nothing sent;
+      id: the two orders this client did not place hold all 100, so the
+      close is DEFERRED naming both BEFORE any cancel and our stop stays
+      working;
     * a close, theirs 40 / ours 100, the position unreadable once a cancel
-      has been confirmed (a read today's code does not reach in this book):
-      CancelOrderRequest(12), then 'UNKNOWN: broker inventory unreadable
-      after cancellation' -- our stop gone and nothing sent.
+      has been confirmed: CancelOrderRequest(12), then 'UNKNOWN: broker
+      inventory unreadable after cancellation' -- our stop gone, nothing
+      sent, and the answer names the stop. State C9 of D38, NOT covered by
+      the owner's answer: the standing rule for a failure after a cancel
+      (reported; only an IB rejection restores).
 
-    With our stop listed FIRST (one this session placed) today's code
-    cancels it and then fails on client 9's order: no stop and no exit. That
-    row order is one the fix made better; this is the other one."""
+    Until D38 the coordinator came to client 9's order first, wrote a cancel
+    for its number under OUR client id, failed on it after 8 s and never
+    reached our stop: in all four books no cancel named #12 and nothing was
+    sent."""
+    (their_size, our_size, manual, kind, unreadable), (cancels, written, begins) = book, expected
     d = desk()
     mine = await _their_order_listed_before_our_earlier_stop(d, '', their_size, our_size, manual)
     if unreadable:
         _position_unreadable_once_a_cancel_is_confirmed(d)
+    before = len(d.gateway.placed)
 
-    await d.exit(AAA, 100, 'global', kind=kind)
+    result = await d.exit(AAA, 100, 'global', kind=kind)
 
-    assert OURS not in d.gateway.cancels, (
-        f'a cancel was written for our stop #{OURS}: CancelOrderRequests {d.gateway.cancels}, '
-        f'orders written {_written(d)}')
-    assert mine.orderStatus.status == 'Submitted', f'our stop #{OURS} is now {mine.orderStatus.status}'
+    assert d.gateway.cancels == cancels, (
+        f'CancelOrderRequests {d.gateway.cancels}, orders written {_written(d, before)}: {result.error}')
+    assert _written(d, before) == written
+    assert mine.orderStatus.status == ('Cancelled' if cancels else 'Submitted')
+    if begins is None:
+        assert result.is_success(), result.error
+    else:
+        assert not result.is_success() and str(result.error).startswith(begins), result.error
+    if begins and begins.startswith('DEFERRED'):
+        assert (f'[{THEIRS} (owner operator) placed by API client {OTHER_CLIENT}, '
+                'manual order (permId ') in result.error, result.error
+    if begins and begins.startswith('UNKNOWN'):
+        assert f'[{OURS}]' in result.error, f'the answer does not name our cancelled stop: {result.error}'
 
 
 # ---------------------------------------------------------------------------
@@ -371,7 +397,6 @@ async def test_today_our_stop_listed_after_another_clients_order_under_the_same_
 # ---------------------------------------------------------------------------
 
 _NEIGHBOURS = {
-    'theirs-is-another-owners-and-nothing-turns-out-to-be-free': ('orb_theirs', 60, 50, 40, False, False),
     'theirs-is-another-owners-and-the-position-is-unreadable': ('orb_theirs', 40, 100, None, False, True),
     'theirs-has-the-same-name-and-is-listed-after-our-stop': ('', 40, 100, None, True, True),
 }
@@ -385,20 +410,23 @@ async def test_as_found_in_the_neighbouring_books_our_stop_is_cancelled_and_noth
     """PINNED AS FOUND, not endorsed -- and the same on the withdrawn fix.
 
     What that fix did in case 4 of the list at the top (cancel our stop,
-    then find that nothing can be sent) is what today's code already does
-    one book over: beside client 9's order of ANOTHER owner, and beside one
-    under the exit's own name that is listed AFTER our stop.
+    then find that the position cannot be read) is what the code already
+    does one book over: beside client 9's order of ANOTHER owner, and beside
+    one under the exit's own name that is listed AFTER our stop. State C9 of
+    D38: not covered by the owner's answer, the standing rule.
 
-    * theirs is another owner's (60), then our earlier-session stop (50) and
-      a manual stop for 40 without an order id: our stop is cancelled, the
-      recount finds nothing free;
+    (The third neighbour this test had - theirs another owner's 60, our
+    stop 50 and a manual stop for 40 without an order id, where our stop was
+    cancelled and the recount then found nothing free - is state F3 of D38
+    and is the test below: nothing is free BEFORE any cancel now.)
+
     * theirs is another owner's (40), then our stop (100), and the position
       cannot be read once the cancel is confirmed: our stop is cancelled;
     * our stop (100, placed this session), THEN theirs under the same name
       (40), the position unreadable once a cancel is confirmed: our stop is
-      cancelled. Today the pass then fails on client 9's order, after a
-      cancel written for its number (BUG-11); the withdrawn fix failed on
-      the position read instead.
+      cancelled, and the pass fails on the position read. (Until D38 it
+      failed on client 9's order, after a cancel written for its number:
+      BUG-11.)
 
     In each of them no order is written, and the answer is UNKNOWN (the
     book has been touched), never a clean refusal."""
@@ -421,3 +449,29 @@ async def test_as_found_in_the_neighbouring_books_our_stop_is_cancelled_and_noth
     assert not result.is_success() and 'UNKNOWN' in result.error, result.error
     assert _written(d, before) == []
     assert mine.order.orderId in d.gateway.cancels and mine.orderStatus.status == 'Cancelled'
+
+
+@pytest.mark.asyncio
+async def test_beside_orders_this_client_did_not_place_that_hold_everything_our_stop_is_not_cancelled(desk):
+    """State F3 of D38. Client 9's order of another owner (60), then our
+    earlier-session stop (50) and a manual stop for 40 that has no order id:
+    the two orders this client did not place hold all 100 shares.
+
+    Until D38 the first pass did not see the manual order: our stop was
+    cancelled, the recount (which did see it) found nothing free, and the
+    answer was 'UNKNOWN: reduction already filled or reserved' -- our stop
+    gone and nothing sent. Now the close is DEFERRED before any cancel,
+    naming both orders, and our stop stays working (owner decision 12: "an
+    MMR exit deferred or cut down around them")."""
+    d = desk()
+    mine = await _their_order_listed_before_our_earlier_stop(d, 'orb_theirs', 60, 50, 40)
+    before = len(d.gateway.placed)
+
+    result = await d.exit(AAA, 100, 'global')
+
+    assert not result.is_success() and str(result.error).startswith('DEFERRED: SELL 100 not placed'), result.error
+    assert f'{THEIRS} (owner orb_theirs) placed by API client {OTHER_CLIENT}' in result.error, result.error
+    assert 'manual order (permId ' in result.error and 'UNKNOWN' not in result.error, result.error
+    assert result.error.count('MMR never cancels an order it did not place: cancel it where it was placed') == 1
+    assert _written(d, before) == [] and d.gateway.cancels == []
+    assert mine.orderStatus.status == 'Submitted'

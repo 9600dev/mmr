@@ -22,7 +22,7 @@ from trader.objects import Action, Basket, ContractOrderPair, ExecutorCondition
 from trader.trading.approved_order import ApprovedOrder, ExitReason, mint_approved_order
 from trader.trading.gate_decision import ORDER_HISTORY_UNREADABLE
 from trader.trading.gate_evidence import record_refusal
-from trader.trading.order_identity import placed_by
+from trader.trading.order_identity import has_api_order_id, placed_by
 from trader.trading.order_identity import order_identity
 from trader.trading.order_math import order_notional, whole_shares_for_notional
 from trader.trading.order_structure import rejection_for_order
@@ -715,10 +715,32 @@ class TradeExecutioner():
             return (isinstance(own_client_id, int) and not isinstance(own_client_id, bool)
                     and not placed_by(getattr(trade.order, 'clientId', None), trade.order.orderId, own_client_id))
 
+        def ours(trade) -> bool:
+            # An order this client placed: it has an API order id and carries
+            # this trader's client id (owner decision 12: "identity by
+            # client+order id or permId"). An order typed into TWS or the
+            # mobile app has no API order id and is nobody's API order, this
+            # client's included; an identity that cannot be read - the
+            # order's, or this trader's own client id - is not shown to be
+            # ours, and MMR cancels only what it can show it placed.
+            return placed_by(getattr(trade.order, 'clientId', None), trade.order.orderId, own_client_id)
+
+        def the_order_itself(trade) -> bool:
+            # The one row a pass leaves out: the order being placed, when it
+            # arrived with an id - this client's order of that number. The
+            # filter used to be ``orderId != order.orderId``: while the new
+            # order's id is still 0 that dropped every order that has no API
+            # order id (a manual TWS / mobile order), and an exit was placed
+            # in full beside it (BUG-10).
+            return has_api_order_id(order.orderId) and trade.order.orderId == order.orderId and ours(trade)
+
         # The first read of a pass. Written once; made again when the pass
-        # starts again after a re-read (below).
-        competing = lambda: [t for t in self.trader.working_trades(contract)  # noqa: E731
-                             if t.order.action == order.action and t.order.orderId != order.orderId and counted(t)]
+        # starts again after a re-read (below). One row per ORDER
+        # (Trader.every_working_order): ``working_trades`` keys its rows
+        # (clientId, orderId), so every order without an API order id was the
+        # same row there and only the last one read was counted (BUG-10).
+        competing = lambda: [t for t in self.trader.every_working_order(contract)  # noqa: E731
+                             if t.order.action == order.action and not the_order_itself(t) and counted(t)]
 
         def unreadable(ex) -> RuntimeError:
             # Nothing has been sent, so this is a clean deferral, not an
@@ -839,9 +861,19 @@ class TradeExecutioner():
         # earlier send still reserving capacity — left the position naked.
         # Nothing has been sent at this point, so a shortfall against orders
         # owned elsewhere is a clean DEFERRED refusal, never an UNKNOWN.
+        #
+        # The caller's OWN: its owner class AND placed by this client. Every
+        # other order - another owner's, another API client's under whatever
+        # name, one typed into TWS or the mobile app - is owned elsewhere: it
+        # holds its shares and is never cancelled here (owner decision 12:
+        # "They hold their shares: never cancelled by MMR; an MMR exit
+        # deferred or cut down around them"). Picked by owner class alone, a
+        # cancel was written for another client's order; the request carries
+        # the bare order number under OUR client id, so with a collision it
+        # landed on this client's order of that number (BUG-11).
         owner = self._owner_class(order.orderRef)
-        own = [t for t in working if self._owner_class(t.order.orderRef) == owner]
-        foreign = [t for t in working if self._owner_class(t.order.orderRef) != owner]
+        own = [t for t in working if self._owner_class(t.order.orderRef) == owner and ours(t)]
+        foreign = [t for t in working if not (self._owner_class(t.order.orderRef) == owner and ours(t))]
         untouchable = capacity(foreign) + unobserved
         if unrecorded:
             # Owner's answer of 2026-12-15 ("wait whole, cancel nothing"): an
@@ -874,9 +906,11 @@ class TradeExecutioner():
                     f'acknowledged yet ({unobserved:g} by unconfirmed earlier sends: these orders, counted until '
                     "IB's first status for them); nothing has to be released for them - repeat the request "
                     f'once IB has acknowledged them (`mmr reservations` lists them while they wait){reread_note}')
-            competing_orders = ', '.join(
-                f'{t.order.orderId} (owner {split_order_reference(t.order.orderRef)[0] or "operator"})'
-                for t in foreign)
+            competing_orders = ', '.join(self._names_competing_order(t, own_client_id) for t in foreign)
+            # Said when any of them is not this client's: the caller cannot
+            # make room by asking MMR again, under whatever owner name.
+            elsewhere = ('; MMR never cancels an order it did not place: cancel it where it was placed'
+                         if any(not ours(t) for t in foreign) else '')
             claims = f' and {unobserved:g} by unconfirmed earlier sends' if unobserved else ''
             if unobserved:
                 # Name the reservations and the way out. Without this the
@@ -886,7 +920,7 @@ class TradeExecutioner():
             raise RuntimeError(
                 f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: all {abs(held):g} held '
                 f'are reserved by working reductions owned elsewhere [{competing_orders}]{claims}; '
-                f'that owner must retire them (or cancel them explicitly) before this close{reread_note}')
+                f'that owner must retire them (or cancel them explicitly) before this close{elsewhere}{reread_note}')
         for trade in own:
             self.trader.client.ib.cancelOrder(trade.order)
             deadline = time.monotonic() + getattr(self, '_cancel_wait_timeout', self.CANCEL_WAIT_TIMEOUT_S)
@@ -932,7 +966,7 @@ class TradeExecutioner():
         held = self.trader._signed_position(int(contract.conId or 0))
         if held is None or not math.isfinite(held):
             raise RuntimeError('UNKNOWN: broker inventory unreadable after cancellation')
-        remaining = unobserved + capacity([t for t in self.trader.working_trades(contract)
+        remaining = unobserved + capacity([t for t in self.trader.every_working_order(contract)
                                           if t.order.action == order.action and counted(t)])
         available = max(0.0, abs(held) - remaining)
         correct_direction = (order.action == 'SELL' and held > 0) or (order.action == 'BUY' and held < 0)
@@ -956,6 +990,28 @@ class TradeExecutioner():
         # Through the Order's own coercion: a float assigned to the attribute
         # directly would be sent as str(float).
         set_order_number(order, 'totalQuantity', min(requested, available))
+
+    @staticmethod
+    def _names_competing_order(trade: Trade, own_client_id) -> str:
+        """How a DEFERRED answer names a working order that holds the shares.
+
+        An order with an API order id is named as it always was,
+        ``<orderId> (owner <name>)`` - the executor finds the number by that
+        form - followed by `` placed by API client <n>`` when another API
+        client placed it. An order with none (typed into TWS or the mobile
+        app) has no number to name: it is known by IB's permanent id, in a
+        form that pattern does not match, so that a permId is never taken
+        for an order number.
+        """
+        order = trade.order
+        name = split_order_reference(order.orderRef)[0] or 'operator'
+        if not has_api_order_id(order.orderId):
+            return f'manual order (permId {getattr(order, "permId", 0)}; owner {name})'
+        client_id = getattr(order, 'clientId', None)
+        another = (isinstance(own_client_id, int) and not isinstance(own_client_id, bool)
+                   and isinstance(client_id, int) and not isinstance(client_id, bool)
+                   and client_id != own_client_id)
+        return f'{order.orderId} (owner {name})' + (f' placed by API client {client_id}' if another else '')
 
     async def _reread_other_clients_orders(self) -> bool:
         """One all-clients open-order read, bounded here by

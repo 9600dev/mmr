@@ -361,30 +361,38 @@ async def test_an_open_beside_a_manual_order_of_unreadable_size_is_refused(desk,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
-async def test_an_opening_half_is_judged_on_every_manual_order_and_its_reduction_goes_out(desk, path):
+async def test_beside_manual_orders_that_hold_the_whole_position_a_crossing_order_sends_neither_half(desk, path):
     """Long 100 with a manual stop for 60 and a manual take-profit for 40
-    (both SELL), and SELL 150 is asked: 100 close, 50 open a short. Beside the
-    reduction and the hundred manual shares the short is 150 x 13.86 = 2,079
-    CAD of 2,000: refused. (Beside the reduction and the forty: 90 shares, and
-    it went out.) The close is not what was refused."""
+    (both SELL), and SELL 150 is asked: 100 close, 50 open a short.
+
+    Since owner decision 12 (fix unit D38, state F2: "they hold their
+    shares ... an MMR exit deferred or cut down around them") the two manual
+    orders hold all 100 shares, so the reduction is DEFERRED naming them -
+    nothing sent, nothing cancelled - and the opening half is not attempted.
+
+    Until then the reduction went out in full beside them (200 of sells on
+    100 held) and only the short was refused, beside the reduction and the
+    hundred manual shares: 150 x 13.86 = 2,079 CAD of 2,000."""
     trader = desk(positions=[(stock(), 100)])
     manual(trader, 'SELL', 60, 9001, order_type='STP')
     manual(trader, 'SELL', 40, 9002)
 
     result = await ORDER_PATHS[path](trader, stock(), 'SELL', 150)
 
-    assert sent(trader) == [('SELL', 100.0)]
-    assert 'PARTIAL' in result.error and TOO_CONCENTRATED in result.error, result.error
-    exit_record, = submissions(trader)
-    assert exit_record.metadata['exit_class'] is True
+    assert sent(trader) == [] and submissions(trader) == []
+    assert not result.is_success()
+    assert ('DEFERRED: SELL 100 not placed: all 100 held are reserved by working reductions owned elsewhere '
+            '[manual order (permId 9001; owner operator), manual order (permId 9002; owner operator)]') in result.error
     assert untouched(trader)
 
-    # ... and with room for it the opening half goes out too, as it did.
+    # ... and it is the reduction that waits, not the cap that refuses: with room for the short
+    # under the cap (where both halves went out before) neither half is sent either.
     roomy = desk(positions=[(stock(), 100)], net_liquidation=21_000.0)      # cap 2,100
     manual(roomy, 'SELL', 60, 9001, order_type='STP')
     manual(roomy, 'SELL', 40, 9002)
-    assert (await ORDER_PATHS[path](roomy, stock(), 'SELL', 150)).is_success()
-    assert sent(roomy) == [('SELL', 100.0), ('SELL', 50.0)]
+    waiting = await ORDER_PATHS[path](roomy, stock(), 'SELL', 150)
+    assert not waiting.is_success() and 'DEFERRED: SELL 100 not placed' in waiting.error, waiting.error
+    assert sent(roomy) == [] and untouched(roomy)
 
 
 # ---------------------------------------------------------------------------
@@ -449,17 +457,27 @@ async def test_a_partial_exit_and_the_reduction_of_a_crossing_order_in_that_book
 @pytest.mark.asyncio
 @pytest.mark.parametrize('door', sorted(EXIT_DOORS))
 @pytest.mark.parametrize('unreadable', ['no quantity', 'remaining is not a number'])
-async def test_the_exit_the_first_design_of_this_repair_refused_still_goes_out(desk, door, unreadable):
-    """The book that decided how this is built. 100 long; two manual SELL
-    orders without an order id, the FIRST of a size that cannot be read; a
-    close of 100.
+async def test_an_exit_beside_a_manual_order_of_unreadable_size_is_refused_and_nothing_is_sent(desk, door, unreadable):
+    """The book that decided how the concentration repair was built. 100
+    long; two manual SELL orders without an order id, the FIRST of a size
+    that cannot be read; a close of 100.
 
-    The list reduction coordination reads holds only the second of them (the
-    last one read), and the close goes out in full: a46ee8a, and here. Had
-    that list been given one row per order - the first design - the
-    reservation reader would have met the first order, could not have read
-    it, and answered UNKNOWN to an exit that is sent today. So the list is
-    left alone and the concentration check reads its own."""
+    AS IT WAS (until fix unit D38): the list reduction coordination read
+    held only the second of them (the last one read), and the close went out
+    in full. Had that list been given one row per order - the first design
+    of the concentration repair - the coordinator would have met the first
+    order, could not have read it, and answered UNKNOWN to an exit that was
+    sent then; a repair of the OPENING side could not change what an exit
+    does, so that list was left alone and the concentration check got a
+    reader of its own.
+
+    NOW (owner decision 12, state C8 of D38's brief): what an exit does
+    about orders this client did not place has been decided - they hold
+    their shares - and coordination reads one row per order. An order of
+    unreadable size is then a competing order like any other: 'UNKNOWN:
+    competing reduction quantity is unreadable', in the first pass, nothing
+    sent and nothing cancelled. C8 is NOT covered by the owner's answer; it
+    is built as the standing rule, as planned, and is with the owner."""
     trader = desk(positions=[(stock(), 100)])
     broken = manual(trader, 'SELL', None if unreadable == 'no quantity' else 60, 9001, order_type='STP')
     if unreadable == 'remaining is not a number':
@@ -468,8 +486,9 @@ async def test_the_exit_the_first_design_of_this_repair_refused_still_goes_out(d
 
     result = await EXIT_DOORS[door](trader, stock(), 'SELL', 100)
 
-    assert result.is_success(), result.error
-    assert sent(trader) == [('SELL', 100.0)]
+    assert not result.is_success()
+    assert 'UNKNOWN: competing reduction quantity is unreadable' in result.error, result.error
+    assert sent(trader) == [] and submissions(trader) == []
     assert untouched(trader)
 
 
@@ -492,31 +511,25 @@ async def test_in_that_book_an_order_that_opens_is_what_is_refused(desk, path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
-async def test_in_that_book_the_close_of_a_crossing_order_goes_out_and_the_reply_and_the_journal_say_so(desk, path):
-    """100 long, the same two manual SELL orders, SELL 150: the close of 100
-    goes out exactly as a plain close does; the 50 that would open a short do
-    not. What became of each half is in the reply and in the durable intent
-    row, not only in a text: the close SUBMITTED under its broker order, the
-    opening half not placed.
+async def test_in_that_book_a_crossing_order_sends_neither_half_and_the_journal_holds_no_order(desk, path):
+    """100 long, the same two manual SELL orders, SELL 150. Since D38 (state
+    C8, as the test above) the close of 100 is refused exactly as a plain
+    close is - 'UNKNOWN: competing reduction quantity is unreadable', before
+    anything is sent - and the 50 that would open a short are not attempted.
+    The durable intent row holds no broker order.
 
-    (The unreadable order reaches the open as an unreadable BOOK, which the
-    order paths catch. Raised as the coordinator's own error it left the
-    expressive path's split after the close had been placed: the reply was a
-    bare UNKNOWN with no outcome, and the journal row recorded none.)"""
+    (Until D38 the close of 100 went out and only the opening half was not
+    placed; the reply was PARTIAL with the outcome of each half.)"""
     held = desk(positions=[(stock(), 100)])
     manual(held, 'SELL', None, 9001, order_type='STP')
     manual(held, 'SELL', 40, 9002)
 
     crossing = await ORDER_PATHS[path](held, stock(), 'SELL', 150, client_intent_id='the-crossing-order')
 
-    assert placed(held) == [('SELL', 100.0, 'MKT', None)]
-    close_id = held.placed[0].order.orderId
-    outcome = crossing.obj if isinstance(crossing.obj, dict) else getattr(crossing, 'execution_outcome', None)
-    assert outcome is not None, crossing.error
-    assert outcome['reduction'] == {'status': 'SUBMITTED', 'quantity': 100.0, 'order_ids': [close_id]}
-    assert outcome['opening']['quantity'] == 50.0 and outcome['opening']['status'] != 'SUBMITTED'
+    assert placed(held) == [] and submissions(held) == []
+    assert not crossing.is_success()
+    assert 'UNKNOWN: competing reduction quantity is unreadable' in crossing.error, crossing.error
+    assert 'PARTIAL' not in crossing.error
     journal = held.server_order_journal().get('the-crossing-order')
-    assert [order['orderId'] for order in journal['orders']] == [close_id]
-    assert journal['outcome'] is not None and journal['outcome']['reduction'] == outcome['reduction']
-    assert 'PARTIAL' in crossing.error and UNREADABLE_BOOK in crossing.error, crossing.error
+    assert journal['orders'] == []
     assert untouched(held)

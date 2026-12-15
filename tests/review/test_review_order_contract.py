@@ -72,6 +72,10 @@ def _trader(held=0, gate_enabled=True, portfolio_value=100_000):
     trader = object.__new__(Trader)
     contract = _stock()
     trader.ib_account = 'DU_REVIEW_FAKE'
+    # Who places this trader's orders. The constructor always sets it; reduction
+    # coordination displaces only a working order it can show THIS client placed
+    # (owner decision 12, D38), so a trader that does not say who it is cancels nothing.
+    trader.trading_runtime_ib_client_id = 7
     trader.require_proposal_approval = False
     # The age limit of an approved proposal, stated: this Trader is built without the
     # constructor, which is what always sets one. None is the constructor's value for
@@ -132,6 +136,8 @@ def _trader(held=0, gate_enabled=True, portfolio_value=100_000):
 
     async def place(contract, order):
         order.orderId = len(trader.placed) + 1
+        # As ib_async's placeOrder does: the order carries the client that placed it.
+        order.clientId = trader.trading_runtime_ib_client_id
         trade = Trade(contract, order, _submitted(order))
         trader.placed.append(trade)
         trader.order_tracker.on_trade(trade)
