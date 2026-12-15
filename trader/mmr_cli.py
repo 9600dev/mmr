@@ -13359,6 +13359,9 @@ def _handle_data_backup(args: argparse.Namespace):
         for d in summary['databases']:
             if not d['ok']:
                 console.print(f"  [red]{escape(str(d['db']))}: {escape(str(d.get('error')))}[/red]")
+        if summary.get('pruned_incomplete'):
+            console.print(f'[dim]removed {len(summary["pruned_incomplete"])} older incomplete snapshot(s), '
+                          f'keeping newest {escape(str(keep))}[/dim]')
         raise SystemExit(1)
     console.print(f'[bold]DB backup → {escape(str(summary["dir"]))}[/bold]\n')
     for d in summary['databases']:
@@ -13371,6 +13374,9 @@ def _handle_data_backup(args: argparse.Namespace):
         return
     if summary['pruned']:
         console.print(f'\n[dim]pruned {len(summary["pruned"])} old snapshot(s), keeping newest {escape(str(keep))}[/dim]')
+    if summary.get('pruned_incomplete'):
+        console.print(f'[dim]removed {len(summary["pruned_incomplete"])} incomplete snapshot(s) older than '
+                      f'this one[/dim]')
     console.print(f'[dim]latest → {backup_dir}/latest[/dim]')
 
 
