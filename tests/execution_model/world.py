@@ -311,7 +311,11 @@ class World:
         ``opening_quote_max_age_s`` is production's default (decision 7: a rule and a setting
         that no order path asks yet). ``trader_config`` and ``config_findings`` are what the
         Container hands a Trader: the file it read (the world's own trader.yaml, which
-        ``TRADER_CONFIG`` names) and what production's own rule finds in that file."""
+        ``TRADER_CONFIG`` names) and what production's own rule finds in that file.
+
+        ``ib_market_data_type`` is production's default, 3 (owner decision 33, D62: the type
+        every connection was always set to is a named setting now; a value that is not one of
+        the four is one more finding, and a World has none)."""
         return dict(
             ib_server_address=HOST, ib_server_port=PORT, trading_runtime_ib_client_id=CLIENT_ID,
             ib_account=ACCOUNT, duckdb_path=self.duckdb_path, universe_library='Universes',
@@ -321,7 +325,7 @@ class World:
             zmq_messagebus_server_address=NO_ZMQ, zmq_messagebus_server_port=0,
             history_duckdb_path=self.history_path, paper_trading=True, simulation=False,
             proposal_ttl_hours=24.0, gateway_lost_after_s=0.0,
-            opening_quote_max_age_s=quote_usability.DEFAULT_MAX_AGE_S,
+            opening_quote_max_age_s=quote_usability.DEFAULT_MAX_AGE_S, ib_market_data_type=3,
             config_findings=self.config_findings(), trader_config=str(self.config_dir / 'trader.yaml'),
             **self.policy)
 

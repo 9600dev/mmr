@@ -1515,8 +1515,9 @@ THREAD = 'real: a thread waits'     # a wait that runs on a real thread, against
 SEAM = 'replaced through a seam'    # the world answers instead, through a seam production provides
 ON_THE_LOOP = "the world's"         # it runs the event loop, under a name the scan takes for a clock
 IDLE = 'not run in a World'         # code no World reaches; the reason says why
-ARGUMENT = 'no clock: a parameter'  # a parameter CALLED ``now``, read through a contract's argument (``_.now``): the
-                                    # scan takes any attribute of that name for a clock, and this one is handed in
+ARGUMENT = 'no clock: a parameter'  # a parameter CALLED ``now`` (or ``today``), read through a contract's argument
+                                    # (``_.now``): the scan takes any attribute of that name for a clock, and this
+                                    # one is handed in
 
 _HISTORY = 'bar history: nothing in a World downloads or reads bars'
 _BACKUP = 'backups and restores are operator acts outside a World'
@@ -1530,6 +1531,8 @@ CLOCK_READS = {
         'Trader.__init__': (1, STAMP, 'startup_time: printed in the text of a TraderException, read by nothing'),
         'Trader.connect': (1, STAMP, 'last_connect_time: likewise'),
         'Trader._mirror_audit_event': (1, STAMP, 'the timestamp of an operator audit event'),
+        'Trader._note_failed_self_check': (1, STAMP, 'last_at of a failed self-check, shown in status (BUG-250): a '
+                                           'report that changes no reply, and nothing waits on it'),
         'Trader._replay_broker_executions': (2, STAMP, 'when the replay started and completed, as text; the instant '
                                              'the reservation grace counts from is time.time(), the world\'s'),
         'Trader.execution_snapshot': (1, STAMP, 'observed_at, as text'),
@@ -1602,10 +1605,16 @@ CLOCK_READS = {
     'trader.data.event_store': {
         'EventStore.realized_pnl_by_strategy': (1, IDLE, 'the PnL ledger, a CLI read'),
     },
+    'trader.data.currency_totals': {
+        'ledger_by_currency': (1, ARGUMENT, 'the deal postcondition reads the PARAMETER ``today``; the clock is its '
+                               'caller\'s (EventStore.realized_pnl_by_strategy: the PnL ledger, a CLI read)'),
+    },
     'trader.data.duckdb_store': {
-        'DuckDBConnection.execute_atomic': (1, IDLE, 'the back-off while ANOTHER PROCESS holds the database: a '
+        'DuckDBConnection.execute_atomic': (3, IDLE, 'the back-off while ANOTHER PROCESS holds the database: a '
                                             'World has one process. If it ever ran it would be a real sleep with '
-                                            'unseeded jitter'),
+                                            'unseeded jitter. Since BUG-310 a caller may bound it (max_wait_s: '
+                                            'a deadline read off the real monotonic clock, twice); the one caller '
+                                            'that does is the save of a strategy DISABLE, in the strategy service'),
         'DuckDBDataStore.quarantine': (1, IDLE, _HISTORY),
     },
     'trader.data.proposal_store': {
@@ -1622,6 +1631,7 @@ CLOCK_READS = {
     },
     'trader.data.db_backup': {
         '_utcnow': (1, IDLE, _BACKUP),
+        '_seconds_since_started': (2, IDLE, _BACKUP + ' (how old an unfinished snapshot is, before it is pruned)'),
         'acknowledge_restore_marker': (1, STAMP, 'acknowledged_at, in the record of the acknowledgment'),
         'backup_sqlite_database': (1, IDLE, _BACKUP),
         'backup_sqlite_database.progress': (1, IDLE, _BACKUP),
@@ -1682,7 +1692,8 @@ WORLD_MODULES = (
     'trader', 'trader.common', 'trader.common.contract_sink', 'trader.common.dataclass_cache',
     'trader.common.exceptions', 'trader.common.helpers', 'trader.common.ib_compat',
     'trader.common.listener_helpers', 'trader.common.logging_helper', 'trader.common.reactivex',
-    'trader.config', 'trader.container', 'trader.data', 'trader.data.bar_quality', 'trader.data.data_access',
+    'trader.config', 'trader.container', 'trader.data', 'trader.data.bar_quality',
+    'trader.data.currency_totals', 'trader.data.data_access',
     'trader.data.db_backup', 'trader.data.duckdb_store', 'trader.data.event_store',
     'trader.data.execution_journal', 'trader.data.fill_pairing', 'trader.data.lock_retry',
     'trader.data.market_data', 'trader.data.market_session', 'trader.data.position_groups',
@@ -1698,14 +1709,16 @@ WORLD_MODULES = (
     'trader.trading.executioner', 'trader.trading.exit_class', 'trader.trading.gate_decision',
     'trader.trading.gate_evidence', 'trader.trading.gate_valuation', 'trader.trading.gateway_marker',
     'trader.trading.gateway_recovery', 'trader.trading.ib_farms', 'trader.trading.order_acceptance',
-    'trader.trading.order_lifecycle', 'trader.trading.order_math', 'trader.trading.order_reference',
-    'trader.trading.order_split', 'trader.trading.order_structure', 'trader.trading.order_validator',
+    'trader.trading.order_identity', 'trader.trading.order_lifecycle', 'trader.trading.order_math',
+    'trader.trading.order_reference', 'trader.trading.order_split', 'trader.trading.order_status',
+    'trader.trading.order_structure', 'trader.trading.order_validator',
     'trader.trading.portfolio', 'trader.trading.position_sizing', 'trader.trading.proposal',
     'trader.trading.proposal_authorization', 'trader.trading.proposal_outcome',
     'trader.trading.protective_stop', 'trader.trading.quote_usability', 'trader.trading.reconciliation',
     'trader.trading.reduction_capacity', 'trader.trading.reservation_release', 'trader.trading.resize_plan',
-    'trader.trading.risk_gate', 'trader.trading.service_identity', 'trader.trading.signal_decision',
-    'trader.trading.strategy', 'trader.trading.submission_outcome', 'trader.trading.trading_filter',
+    'trader.trading.risk_gate', 'trader.trading.service_identity', 'trader.trading.signal_codec',
+    'trader.trading.signal_decision', 'trader.trading.strategy', 'trader.trading.submission_outcome',
+    'trader.trading.trading_filter',
     'trader.trading.trading_runtime',
 )
 
@@ -1715,8 +1728,10 @@ WORLD_MODULES = (
 DEFERRED = (
     'trader.strategy.auto_executor', 'trader.strategy.execution_intents', 'trader.strategy.execution_queue',
     'trader.strategy.parameters', 'trader.strategy.signal_handoff', 'trader.strategy.strategy_runtime',
-    # The executor's own pure rules: nothing but ``auto_executor`` imports them.
-    'trader.trading.emergency_quantity', 'trader.trading.signal_decision',
+    # The executor's own pure rules: nothing but ``auto_executor`` imports them (``signal_codec`` is
+    # the strategy callback worker's as well, and that is the strategy service's side too).
+    'trader.trading.emergency_quantity', 'trader.trading.order_status', 'trader.trading.signal_codec',
+    'trader.trading.signal_decision',
 )
 
 # A clock read on ANY object (but ``asyncio``, whose sleep is the loop's): ``datetime.now``,

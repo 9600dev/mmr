@@ -284,6 +284,10 @@ def test_the_world_states_every_argument_of_the_trader_constructor(world):
     assert (stated['ib_server_address'], stated['ib_server_port']) == (HOST, PORT)
     assert (stated['ib_account'], stated['trading_runtime_ib_client_id']) == (ACCOUNT, CLIENT_ID)
     assert stated['paper_trading'] is True and stated['simulation'] is False
+    # The market-data type a connection is set to is production's default (decision 33, D62): a
+    # usable one, so it is no finding of the configuration and the world opens as it did.
+    assert stated['ib_market_data_type'] == 3 == world.trader.market_data
+    assert world.trader._market_data_type_setting_error is None
     # The trader's half of the gateway recovery is off: no statement is assessed, no writer
     # thread exists and no file is written outside the world.
     assert stated['gateway_lost_after_s'] == 0.0
@@ -510,13 +514,12 @@ def test_a_process_that_does_not_come_up_is_not_left_half_alive(world, monkeypat
     assert market(world, 'SELL', 10, 'm1').is_success()
 
 
-def test_a_process_that_neither_comes_up_nor_shuts_down_is_the_last_one_a_world_starts(world, monkeypatch):
-    """The process above did not come up but could be shut down, and the world went on.
-    One whose ``connect()`` fails before it has built anything cannot: production's
-    ``shutdown()`` of a Trader that never connected fails in its turn. The failure that is
-    raised is still the boot's own; the other one is not lost, and it is why no further
-    process is started in that world (what a shutdown that failed may have left behind is
-    not something a world can tell, so it does not guess that it was nothing)."""
+def test_a_process_whose_connect_built_nothing_is_shut_down_and_the_world_goes_on(world, monkeypatch):
+    """One whose ``connect()`` fails before it has built anything. Until BUG-432 production's
+    ``shutdown()`` of a Trader that never connected failed in its turn (an AttributeError at
+    its second statement), and that process was the last one such a world started. Each
+    closing step now runs in its own guard and what was never built is skipped: the process
+    is shut down, the failure that is raised is the boot's own, and the world goes on."""
     def at_once(self):
         raise RuntimeError('connect() failed before it had built anything')
     with monkeypatch.context() as patch:
@@ -524,7 +527,38 @@ def test_a_process_that_neither_comes_up_nor_shuts_down_is_the_last_one_a_world_
         with pytest.raises(RuntimeError, match='^connect.. failed before it had built anything$'):
             world.restart()
     assert world.trader is None and asyncio.all_tasks(world.loop) == set() and not world.gateway.session_up
-    with pytest.raises(BootIncomplete, match=r'a process of this world could not be shut down \(\w+Error: .+\)\. '
+    assert world.processes == 2 and world.take_swallowed() == []
+    world.boot()
+    assert world.processes == 3 and market(world, 'SELL', 10, 'm1').is_success()
+
+
+def test_a_process_that_neither_comes_up_nor_shuts_down_is_the_last_one_a_world_starts(world, monkeypatch):
+    """The processes above did not come up but could be shut down, and the world went on.
+    One whose ``shutdown()`` fails as well cannot. The failure that is raised is still the
+    boot's own; the other one is not lost, and it is why no further process is started in
+    that world (what a shutdown that failed may have left behind is not something a world
+    can tell, so it does not guess that it was nothing).
+
+    (Production's own ``shutdown()`` of a Trader that never connected no longer fails:
+    BUG-432, the test above. So the failure is made here, in the shutdown of the process
+    that did not come up and of no other: a Trader that has not connected has no ``client``.)"""
+    shutdown = Trader.shutdown
+
+    def at_once(self):
+        raise RuntimeError('connect() failed before it had built anything')
+
+    async def fails_where_nothing_was_built(self):
+        if not hasattr(self, 'client'):
+            raise RuntimeError('a closing step failed, and the stop ended there')
+        return await shutdown(self)
+    with monkeypatch.context() as patch:
+        patch.setattr(Trader, 'connect', at_once)
+        patch.setattr(Trader, 'shutdown', fails_where_nothing_was_built)
+        with pytest.raises(RuntimeError, match='^connect.. failed before it had built anything$'):
+            world.restart()
+    assert world.trader is None and asyncio.all_tasks(world.loop) == set() and not world.gateway.session_up
+    with pytest.raises(BootIncomplete, match=r'a process of this world could not be shut down \(RuntimeError: a '
+                                             r'closing step failed, and the stop ended there\)\. '
                                              r'.*None is started in this world$'):
         world.boot()
     assert world.trader is None and world.processes == 2 and world.take_swallowed() == []
@@ -1173,7 +1207,12 @@ def test_one_order_end_to_end(events, store):
         [filled] = trader.event_store.query_since(day, EventType.ORDER_FILLED)
         assert (filled.order_id, filled.quantity, filled.price) == (frame.order_id, 40.0, X.price)
         assert trader.order_tracker.health['healthy'] and instance.take_swallowed() == []
-        assert instance.loop.elapsed() == pytest.approx(0.1)        # production's own waits; nothing else
+        # Production's own waits, and nothing else: none. (It was a tenth of a second, the quote a
+        # direct order asked for before it placed anything. Since D41 / BUG-66 a reduction waits
+        # for no quote, and the broker was not asked for one.)
+        assert instance.loop.elapsed() == 0.0
+        assert not [name for _at, way, _session, name, _message in gateway.transcript
+                    if (way, name) == ('>', 'REQ_MKT_DATA')]
         instance.check()
 
 
@@ -1248,11 +1287,15 @@ def test_a_sync_that_fails_after_a_reconnect_is_retried_by_the_production_reconn
     assert limit(world, 'SELL', 40, 11.0, 'resting').is_success()
     world.gateway.answers['positions'] = False
     dropped_at = world.loop.elapsed()
+    before_the_drop = len(world.gateway.transcript)
     assert world.gateway.drop()
 
     def asked() -> list:
-        return [at - dropped_at for at, way, _session, name, _message in world.gateway.transcript
-                if (way, name) == ('>', 'REQ_POSITIONS') and at >= dropped_at]
+        # Since the drop, by the place in the transcript and not by the instant: the exit above
+        # takes no virtual time since D41 (a reduction waits for no quote), so the two requests
+        # of the boot are at the instant of the drop as well.
+        return [at - dropped_at for at, way, _session, name, _message in world.gateway.transcript[before_the_drop:]
+                if (way, name) == ('>', 'REQ_POSITIONS')]
 
     world.advance(75.0)
     # Reconnected two seconds after the drop, as ever. ib_async's own sync gives the positions
@@ -2613,7 +2656,10 @@ def test_production_waits_keep_their_values_and_cost_nothing():
     cancelled, and the 10 s an open waits for a margin preview."""
     assert (TradeExecutioner.CANCEL_WAIT_TIMEOUT_S, TradeExecutioner.RECEIPT_TIMEOUT_S,
             TradeExecutioner.AUDIT_TIMEOUT_S) == (8.0, 8.0, 5.0)
-    assert TradeExecutioner.placement_deadline_s() == 23.0
+    # The re-read of every client's open orders, where an exit would be deferred or cut behind an
+    # order this client did not place (D37, decision 12), is the fourth wait of a placement.
+    assert TradeExecutioner.OPEN_ORDER_REREAD_TIMEOUT_S == 4.0
+    assert TradeExecutioner.placement_deadline_s() == 27.0
     started = time.perf_counter()
     with World(positions={X: 100}, disposition=CANCEL_HELD) as instance:
         # The one wait a world changes ends only by completing; it is set on the instance,
@@ -2626,7 +2672,9 @@ def test_production_waits_keep_their_values_and_cost_nothing():
         assert limit(instance, 'SELL', 100, 11.0, 'resting').is_success()
         at = instance.loop.elapsed()
         reply = market(instance, 'SELL', 100, 'close')
-        assert instance.loop.elapsed() - at == pytest.approx(8.0 + 0.1)
+        # The eight seconds, and nothing before them: a reduction waits for no quote (D41). The
+        # opening below still asks for one, a tenth of a second, before it asks for its preview.
+        assert instance.loop.elapsed() - at == pytest.approx(8.0)
         assert not reply.is_success() and status(instance, 'close') == 'RETRYABLE'
         assert [cancel.outcome for cancel in instance.gateway.cancels] == ['requested']
     with World() as instance:
@@ -2725,14 +2773,17 @@ def test_every_clock_read_on_the_order_path_is_the_worlds_or_on_the_reviewed_lis
     kinds = {fakes.STAMP, fakes.CALENDAR, fakes.THREAD, fakes.SEAM, fakes.ON_THE_LOOP, fakes.IDLE, fakes.ARGUMENT}
     entries = [entry for functions in CLOCK_READS.values() for entry in functions.values()]
     assert all(count > 0 and kind in kinds and len(why) > 15 for count, kind, why in entries)
-    assert (sum(count for count, _kind, _why in entries), len(entries), len(CLOCK_READS)) == (82, 65, 24)
-    # What is on the list as "no clock: a parameter" is spelt as a contract's argument (``_.now``)
-    # at least as often as it is counted. (A real ``datetime.now()`` in one of those functions
-    # would be one read MORE than is reviewed, and fail above.)
+    # (82, 65, 24 until the trunk of fast-batch-17: six reads more in three functions more, and one
+    # module more. A stamp of a failed self-check, BUG-250; the deadline a caller may give the
+    # database back-off, BUG-310; the age of an unfinished backup; a parameter called ``today``.)
+    assert (sum(count for count, _kind, _why in entries), len(entries), len(CLOCK_READS)) == (88, 68, 25)
+    # What is on the list as "no clock: a parameter" is spelt as a contract's argument (``_.now``,
+    # ``_.today``) at least as often as it is counted. (A real ``datetime.now()`` in one of those
+    # functions would be one read MORE than is reviewed, and fail above.)
     for name, functions in CLOCK_READS.items():
         source = Path(importlib.import_module(name).__file__).read_text()
         counted = sum(count for count, kind, _why in functions.values() if kind == fakes.ARGUMENT)
-        assert source.count('_.now') >= counted, name
+        assert source.count('_.now') + source.count('_.today') >= counted, name
     # Nothing that waits is on the wall clock but the lifecycle tracker's own threads.
     waits = {name for name, functions in CLOCK_READS.items()
              for _count, kind, _why in functions.values() if kind == fakes.THREAD}
@@ -3493,7 +3544,17 @@ def test_the_memory_event_table_keeps_the_time_basis_of_the_duckdb_table_in_anot
 
 # Re-recording is a reviewed act: these change when production puts something else on the
 # wire for this script, or when the gateway answers it differently.
-PINNED_TRANSCRIPT = (327, '03323c5933abccaa262f32be79f099ffde82f0270a543cf2cf238b7e5e5ebf2c')
+#
+# Taken again on 2026-12-15 on the trunk as of fast-batch-17. It was 327 lines and 226.15 s.
+# What went, message by message against the transcript of the tree before: three quote
+# snapshots (a market-data type, a request, four prices, a size and the end of the snapshot,
+# each: 24 lines) and the tenth of a second each waited for, and nothing else. They are the
+# quotes the three reductions of the script used to ask for before they were placed (m1, m4
+# and m6): a reduction waits for no quote since D41 (BUG-66). Every answer, every row of the
+# journal and every row of the audit trail is what it was, under order numbers that are lower
+# by one for every quote that was not asked for before them (ib_async numbers its requests
+# and its orders from one counter).
+PINNED_TRANSCRIPT = (303, 'b80eb7c517d06fe934ed7d6b19f3304a0a2d41366bd6c91ac853d1eb7e027118')
 
 
 def _scripted_world(events: str) -> tuple:
@@ -3563,7 +3624,7 @@ def test_the_same_script_gives_the_same_world_in_every_run_and_with_either_event
     lines, answers, journal, audit, elapsed = first
     assert answers == {name: name != 'm7' for name in answers} and len(answers) == 10
     assert journal == dict({f'm{number}': 'SUBMITTED' for number in range(1, 10)}, m7='REJECTED')
-    assert len(audit) == 18 and elapsed == pytest.approx(226.15)
+    assert len(audit) == 18 and elapsed == pytest.approx(225.85)
     digest = hashlib.sha256('\n'.join(lines).encode()).hexdigest()
     assert (len(lines), digest) == PINNED_TRANSCRIPT
 
