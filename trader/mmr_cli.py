@@ -5231,6 +5231,15 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     except Exception as ex:
         cancel_raised = type(ex).__name__
         _set_exit_code(1)
+        # For the --json document: not a success and not a failure - whether
+        # the working orders were cancelled is unknown. It is built BEFORE the
+        # closes, in text mode as well, so nothing in it may end the command:
+        # a report that cannot be built (an error whose class name cannot be
+        # formatted) ends nothing either - the closes go out as they did.
+        try:
+            cancel_report = {'success': None, 'error': _words_of(f'{type(ex).__name__}: {_words_of(ex)}')}
+        except Exception:
+            cancel_report = {'success': None, 'error': None}
         try:
             _print_words(f'cancel-all did not answer ({type(ex).__name__}: {ex}): whether the working orders '
                          f'were cancelled is unknown. Going on to close the positions.', 'red')
@@ -5351,10 +5360,6 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     # The cancel-all raised: ONE read of the trader's orders, after the last
     # close, names what is still working. Nothing is cancelled or sent again,
     # and the exit status is 1 whatever the closes answered.
-    # (Under --json this path prints the document it printed before BUG-358 -
-    # `success` false and this message, which names the positions not
-    # confirmed and the orders left working. The per-position list is not in
-    # it: what `cancel_all` should say for a call that raised is not decided.)
     listed = _report_orders_left_working(mmr, placed_by_this_command)
     if listed is None:
         how_many = 'the list of orders left working could not be read - look at `mmr orders`'
@@ -5362,11 +5367,34 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
         # With --json the lines above went to stderr: the document names the orders itself.
         how_many = f'{len(listed)} order(s) left working' + (
             '' if not listed else f': {"; ".join(listed)}' if _json_mode else ' (listed above)')
-    _status_despite_closed_output(
-        (closes_said or f'close-all-positions: the close of each of the {len(df)} position(s) was '
-                        f'answered as submitted.')
-        + f' The cancel-all step raised ({cancel_raised}) and was not asked for again: whether it '
-          f'cancelled the working orders is unknown; {how_many}.', success=False)
+    said = ((closes_said or f'close-all-positions: the close of each of the {len(df)} position(s) was '
+                            f'answered as submitted.')
+            + f' The cancel-all step raised ({cancel_raised}) and was not asked for again: whether it '
+              f'cancelled the working orders is unknown; {how_many}.')
+    if _json_mode:
+        # The ONE document of BUG-358 on this path as well: `success` false
+        # whatever the closes answered (the exit status is 1), this message,
+        # and every position with its outcome. `cancel_all.success` is null:
+        # the call raised, so it neither succeeded nor was refused. Flushed
+        # and guarded like the document of the answered path (D78).
+        #
+        # Never less than this path printed before: records that cannot be
+        # written as JSON (a strategy's report with a key that is no text, one
+        # that holds itself) would leave `_close_all_document` its own sentence
+        # in the place of this message, which names the orders left working.
+        # Asked first; such records get the status below, as they always did.
+        try:
+            _json_dumps({'cancel_all': cancel_report, 'positions': records})
+        except Exception:
+            pass
+        else:
+            try:
+                _close_all_document(records, cancel_report, not_confirmed, said, success=False)
+                sys.stdout.flush()
+            except OSError:                      # BrokenPipeError is one
+                console.on_broken_pipe()
+            return
+    _status_despite_closed_output(said, success=False)
 
 
 def _words_of(value) -> Optional[str]:
