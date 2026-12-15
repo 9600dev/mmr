@@ -825,6 +825,12 @@ class TraderServiceApi(RPCHandler):
             # server reads the approved row and compares the exact wire intent.
             allow_open = False
             reason = 'an approved proposal ID is required'
+            # The words of "the size is not the approved one", and the answer
+            # of the valuation that judged it when one was asked for: read
+            # again below the block, for the reason only.
+            not_as_approved = ('proposal is not APPROVED or does not match the exact submitted contract, '
+                               'quantity and execution')
+            valued = None
             if proposal_id is not None:
                 try:
                     from trader.data.proposal_store import ProposalStore
@@ -865,10 +871,15 @@ class TraderServiceApi(RPCHandler):
                         # independent snapshots. Valuing at the marketable
                         # side with zero tolerance refused every amount-sized
                         # open on any positive spread and failed the proposal.
-                        base, evaluable = await self.trader._tier_notional(
+                        #
+                        # The valuation is asked exactly as before; its answer
+                        # is kept, because "not evaluable" also says why when
+                        # the reason is the quote (read below the block).
+                        valued = await self.trader._tier_notional(
                             contract, action, quantity, proposal.execution.order_type,
                             proposal.execution.limit_price, target_currency='BASE',
                             anchor='last', limit_pushes_up=False)
+                        base, evaluable = valued
                         base_value = authorization.BaseValue(base, evaluable)
                     sized = authorization.sized_as_approved(compared, base_value)
                     # The match alone. The age of the proposal is judged below,
@@ -885,7 +896,7 @@ class TraderServiceApi(RPCHandler):
                     # intent claimed before this change "another payload".
                     matches = authorization.proposal_authorizes(compared.agreement, sized, expired=False) and sized
                     allow_open = matches
-                    reason = 'proposal is not APPROVED or does not match the exact submitted contract, quantity and execution'
+                    reason = not_as_approved
                     if matches and proposal is not None:
                         # A proposal's prices and sizing describe the moment it
                         # was written; past proposal_ttl_hours it may not OPEN.
@@ -918,6 +929,16 @@ class TraderServiceApi(RPCHandler):
                     # the reason. A reduction is still forwarded below.
                     allow_open = False
                     reason = f'approved proposal could not be verified: {ex}'
+            # The valuation's answer "not evaluable" says why when the reason
+            # is the quote: one that WAS read and is not usable for an opening
+            # (owner decision 7; `why` on the answer, a plain tuple has none).
+            # The decision is the one it was - not evaluable was already "not
+            # as approved" - and only its words name what stood in the way.
+            # Read here, below the block: nothing is added to what the block
+            # can fail at.
+            quote_gap = getattr(valued, 'why', '')
+            if not allow_open and reason == not_as_approved and isinstance(quote_gap, str) and quote_gap:
+                reason = f'the approved amount cannot be compared with a current price: {quote_gap}'
             if not allow_open:
                 logging.warning('proposal authorization refused opening remainder: %s', reason)
                 plan = self.trader.split_for_order(contract, action, quantity)

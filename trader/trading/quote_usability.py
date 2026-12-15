@@ -32,9 +32,9 @@ WHAT THE AGE MEASURES
     it is answered, whatever the age of the last trade inside it: for an instrument with no
     stream clause 3 cannot fail, and the type and halt clauses are all that speak.
 
-NOBODY CALLS THIS YET. It is the rule alone (``Trader._opening_quote_gap`` holds it over a
-Ticker); the order paths are changed by a later unit. It is for OPENINGS only: an exit is never
-asked.
+WHO ASKS. It is the rule alone; ``Trader._opening_quote_gap`` holds it over a Ticker, and the
+server's order paths ask that where an OPENING part takes its size or its value from a quote
+that was read. It is for OPENINGS only: an exit is never asked.
 
 THE WORDS
     Callers file a failed reply by its words (``submission_outcome``: 'unknown', 'refus',
