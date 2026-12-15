@@ -10,7 +10,11 @@ open, and for a close no retry and no stop).
 
 None of the four is flagged, and that is BUG-51. An executor close whose
 recorded proposal has expired or is gone stays UNKNOWN for good: no SELL, and -
-because an active close blocks protective repair - no stop either.
+because an active close blocks protective repair - no stop either. (Since the
+owner's decisions 18 and 19 were built - fix unit D11 - that is so only while
+the TRADER's journal holds no claim for the close. A close whose claim there
+ended with no reserved order is filed as a refusal and attempted again, by
+that journal and not by a flag: the first test of the last section.)
 
 BUG-51 IS WITH THE OWNER. A repair was built on 2026-12-11 (the branch
 ``held/u05-with-bug51``), reviewed five times, and taken out of this tree. Its
@@ -624,23 +628,29 @@ def _a_close_whose_first_attempt_provably_sent_nothing(ctx, monkeypatch):
     return closing
 
 
+@pytest.mark.parametrize('executor', ['the executor that sent it', 'a restarted executor'])
 @pytest.mark.parametrize('how', ['gone', 'expired'])
-def test_a_close_whose_recorded_proposal_is_gone_or_expired_stays_unknown_and_is_never_sent(
-        native_submit_owner, monkeypatch, how):  # noqa: F811
-    """The state BUG-51 strands: the proposal store no longer has the claimed
+def test_a_close_whose_recorded_proposal_is_gone_or_expired_is_filed_as_a_refusal_and_sold_once(
+        native_submit_owner, monkeypatch, how, executor):  # noqa: F811
+    """The state BUG-51 stranded: the proposal store no longer has the claimed
     row the close recorded (a store older than the executor's journal), or has
     it PENDING again and past its TTL (a store rewound to before the claim).
 
-    Every pass resumes the recorded proposal and is answered without the
-    flag; the close is filed UNKNOWN again each time - one intent, one
-    close_failed row a pass - and after five passes there is no SELL: the
-    strategy still holds its four shares. (And no stop, where stops are on:
-    an active close blocks protective repair.)
+    Until owner decisions 18 and 19 were built (fix unit D11) every pass
+    resumed the recorded proposal and was answered without the flag; the close
+    was filed UNKNOWN again each time - one intent, one close_failed row a
+    pass - and after five passes there was no SELL: the strategy still held
+    its four shares (this test was ``..._stays_unknown_and_is_never_sent``).
 
-    BUG-51 is with the owner; with the repair as built - branch
-    held/u05-with-bug51 - the refusal would say that nothing was sent: the
-    attempt REJECTED, the durable exit request moved to a new attempt under
-    proposal 3, and exactly one SELL of the holding sent.
+    approve's answers are what they were: unflagged (decision 19, "drop
+    BUG-51's inference from the proposal store"). What ends the state is the
+    TRADER's journal: the close's first attempt reached it and its claim ended
+    RETRYABLE with no reserved order ("open and close are resolved (the close
+    retried) once the trader's journal shows the claim ended with no reserved
+    order"). The resume is tried once, as before, and refused; on the next
+    pass - in the process that sent the close, and after a restart - the
+    attempt is filed REJECTED, the durable exit request moves to a new attempt
+    under proposal 3, and exactly one SELL of the holding is sent.
     """
     ctx = native_submit_owner
     closing = _a_close_whose_first_attempt_provably_sent_nothing(ctx, monkeypatch)
@@ -650,27 +660,48 @@ def test_a_close_whose_recorded_proposal_is_gone_or_expired_stays_unknown_and_is
         long_ago = dt.datetime.now() - dt.timedelta(days=5)
         ctx.proposals.db.execute("UPDATE trade_proposals SET status = 'PENDING', created_at = ? WHERE id = 2",
                                  [long_ago], fetch='none')
-
-    for _pass in range(5):
-        ctx.manager.manage_positions()
+    manager = ctx.manager
+    if executor == 'a restarted executor':
+        from trader.strategy.auto_executor import AutoExecutor
+        manager = AutoExecutor(ctx.path, paper_trading=True, event_store=ctx.events,
+                               cooldown_seconds=0, sdk_factory=lambda: ctx.sdk)
+    try:
+        manager.manage_positions()                  # the resume is tried, as it always was ...
         assert _orders(ctx, 'SELL') == []
+        tried, = manager.intents.all(strategy=ctx.owner, conid=ctx.contract.conId, kind='CLOSE')
+        assert (tried['intent_id'], tried['status']) == (closing['intent_id'], 'UNKNOWN')
+        assert ('not found' if how == 'gone' else 'expired: created') in tried['payload']['error']
+        for _pass in range(4):                      # ... and then the attempt is filed, and the close attempted again
+            manager.manage_positions()
 
-    assert _closes(ctx) == [('UNKNOWN', 2, None)], 'the close is not the one unresolved attempt it was'
-    stranded, = ctx.manager.intents.all(strategy=ctx.owner, conid=ctx.contract.conId, kind='CLOSE')
-    assert stranded['intent_id'] == closing['intent_id']
-    assert ('not found' if how == 'gone' else 'is EXPIRED, not PENDING') in stranded['payload']['error']
-    refusals = [reason for action, decision, reason in _decisions(ctx)
-                if (action, decision) == ('SELL', 'close_failed')]
-    assert len(refusals) == 6, 'not one refusal for the first attempt and one for each pass'
-    if how == 'gone':
-        assert set(refusals[1:]) == {'Proposal #2 not found'}
-    else:
-        assert 'Proposal #2 expired: created' in refusals[1]
-        assert set(refusals[2:]) == {'Proposal #2 is EXPIRED, not PENDING'}
-        assert ctx.proposals.get(2).status == 'EXPIRED' and ctx.proposals.get(2).order_ids == []
-    assert [p.id for p in ctx.proposals.query()] == ([1] if how == 'gone' else [1, 2]), 'a new proposal was written'
-    assert ctx.server.inventory == 104
-    assert ctx.manager.state.open_position(ctx.owner, ctx.contract.conId)['quantity'] == 4
+        sold, = _orders(ctx, 'SELL')
+        assert float(sold.order.totalQuantity) == 4.0
+        attempts = sorted(manager.intents.all(strategy=ctx.owner, conid=ctx.contract.conId, kind='CLOSE'),
+                          key=lambda intent: intent['payload']['intent_created_at'])
+        assert [(intent['status'], intent['payload'].get('proposal_id'), intent['payload'].get('order_ids'))
+                for intent in attempts] == [('REJECTED', 2, None), ('WORKING', 3, [sold.order.orderId])]
+        assert attempts[0]['intent_id'] == closing['intent_id']
+        filed = attempts[0]['payload']['error']
+        assert filed.startswith('nothing was sent for this close: proposal #2 is '
+                                + ('no longer in the proposal store' if how == 'gone' else 'EXPIRED')
+                                + " and cannot be resumed; the trader's journal shows its claim ended RETRYABLE "
+                                  'with no reserved order')
+        refusals = [reason for action, decision, reason in _decisions(ctx)
+                    if (action, decision) == ('SELL', 'close_failed')]
+        assert len(refusals) == 3, 'not one refusal for the first attempt, one for the resume and one for the filing'
+        assert ('Proposal #2 not found' if how == 'gone' else 'Proposal #2 expired: created') in refusals[1]
+        assert refusals[2] == filed
+        assert [(p.id, p.status) for p in sorted(ctx.proposals.query(), key=lambda p: p.id)] == (
+            [(1, 'EXECUTED'), (3, 'EXECUTED')] if how == 'gone'
+            else [(1, 'EXECUTED'), (2, 'EXPIRED'), (3, 'EXECUTED')])
+
+        ctx.fill(sold)
+        manager.manage_positions()
+        assert ctx.server.inventory == 100
+        assert manager.state.open_position(ctx.owner, ctx.contract.conId) is None
+    finally:
+        if manager is not ctx.manager:
+            manager.intents.journal.close()
 
 
 @pytest.mark.parametrize('how', ['gone', 'expired'])

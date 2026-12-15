@@ -372,10 +372,15 @@ def never_submitted_verdict(
     never_sent: Optional[bool] = None,
     order_observed: bool = True,
 ) -> str:
-    """What is proven about an OPEN intent that has no broker order.
+    """What is proven about an executor intent - an OPEN, or a CLOSE - that has no broker order.
 
     The executor walks a ladder and stops at the first rung that answers; this
-    is the ladder, as a function of what has been read so far.
+    is the ladder, as a function of what has been read so far. For a CLOSE an
+    earlier process left, the executor reads the first two rungs of a recorded
+    proposal from it (never approved; order ids recorded) and puts what is left
+    to ``trader_proof``, which tells a close that may be resumed from one that
+    is over (owner decision 18: "open and close are resolved (the close
+    retried)").
 
     ``proposal_recorded``   the intent recorded the id of its proposal.
     ``proposal_statuses``   the status of that proposal - ``()`` when the store

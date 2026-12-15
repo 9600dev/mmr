@@ -1065,17 +1065,21 @@ def test_the_executors_stale_close_is_filed_as_it_always_was_when_its_row_cannot
 #                 it REJECTED and a later signal opens. With the claim left
 #                 alone the BUY went out on the first signal: an opening the
 #                 trader refuses today.
-#   a CLOSE that  today the retired claim is the end of it: once the trader
-#   has to be     says a retry is safe, every resume of the recorded proposal
-#   resumed       is answered "is FAILED, not PENDING" - unflagged, so UNKNOWN
-#                 again, one close_failed row a pass - and the holding has
+#   a CLOSE that  the retired claim WAS the end of it: once the trader said a
+#   has to be     retry is safe, every resume of the recorded proposal was
+#   resumed       answered "is FAILED, not PENDING" - unflagged, so UNKNOWN
+#                 again, one close_failed row a pass - and the holding had
 #                 neither an exit nor the stop that was cancelled for it. With
 #                 the claim left alone the resume placed SELL MKT 40 and the
 #                 holding ended flat.
 #
-# The second is wrong on both trees and is the decision's other half: the
-# test that states what should happen is xfail(strict), beside the record of
-# what does.
+# The second was wrong on both trees. `reject --all` is as it was; what ended
+# it is the executor (owner decisions 18 and 19, fix unit D11): the resume is
+# tried once and refused, and on the next pass the attempt is filed as the
+# refusal it was - the TRADER's journal shows the close's claim ended with no
+# reserved order - and the close is attempted again under a new proposal. The
+# test that states what should happen was xfail(strict) until then; the
+# record beside it says what happens now.
 
 def _reject_all_reaches_the_executors_proposal(ctx, monkeypatch, capsys, action) -> tuple:
     """`reject --all` takes its listing while the executor's ``action``
@@ -1176,8 +1180,13 @@ TRANSIENT = 'RETRYABLE: intent auto-*: UNKNOWN: cancellation coordination pendin
 
 def test_the_executors_close_that_reject_all_reaches_at_the_claim_and_has_to_be_resumed_the_record(
         native_protection_owner, monkeypatch, record_property, capsys):  # noqa: F811
-    """What happens, on the tree before the approve repairs and on this one:
-    the claim is retired, and the close never goes out."""
+    """What happens. The claim is retired as before, and the resume of the
+    recorded proposal is tried and refused as before. Until owner decisions
+    18 and 19 were built that was repeated on every pass and the close never
+    went out (this record said so: four refusals, 40 shares, no exit, no
+    stop). Now the pass after the refused resume files the attempt as a
+    refusal - the trader's journal shows its claim ended RETRYABLE with no
+    reserved order - and the close goes out under a new proposal."""
     seen = _the_executors_close_is_reached_at_the_claim_and_has_to_be_resumed(
         native_protection_owner, monkeypatch, capsys)
 
@@ -1192,23 +1201,25 @@ def test_the_executors_close_that_reject_all_reaches_at_the_claim_and_has_to_be_
     assert seen['retry_safe'] is True
     assert seen['decisions'][:2] == [('BUY', 'open', 'proposal #1; awaiting fills'),
                                      ('SELL', 'close_failed', TRANSIENT)]
-    # Every later pass resumes the recorded proposal and is refused, unflagged.
-    refused = seen['decisions'][2:]
-    assert len(refused) == 4 and set(refused) == {('SELL', 'close_failed', 'Proposal #2 is FAILED, not PENDING')}
-    # Nothing more reaches the broker: 40 shares, no exit, no stop.
-    assert seen['wire'] == PROTECTED_AND_THE_STOP_CANCELLED
-    assert {key: seen[key] for key in ('intents', 'rows', 'inventory', 'holding')} == {
-        key: seen['after_the_signal'][key] for key in ('intents', 'rows', 'inventory', 'holding')}
+    # The next pass resumes the recorded proposal and is refused, unflagged - once.
+    assert seen['decisions'][2] == ('SELL', 'close_failed', 'Proposal #2 is FAILED, not PENDING')
+    # The pass after it files that attempt as a refusal, on the trader's journal ...
+    action, decision, reason = seen['decisions'][3]
+    assert (action, decision) == ('SELL', 'close_failed')
+    assert reason.startswith("nothing was sent for this close: proposal #2 is FAILED and cannot be resumed; the "
+                             "trader's journal shows its claim ended RETRYABLE with no reserved order")
+    # ... and the close is attempted again, under a new proposal: one SELL, flat.
+    assert seen['decisions'][4:] == [('SELL', 'close', 'proposal #3; awaiting fills')]
+    assert seen['wire'] == PROTECTED_AND_THE_STOP_CANCELLED + [placed(3, 'SELL', 'MKT', 40, owner=EXECUTOR)]
+    assert seen['rows'] == [[1, 'BUY', 'EXECUTED', [1]], [2, 'SELL', 'FAILED', []], [3, 'SELL', 'EXECUTED', [3]]]
+    assert sorted(intent[:3] for intent in seen['intents'] if intent[0] == 'CLOSE') == [
+        ['CLOSE', 'FILLED', 3], ['CLOSE', 'REJECTED', 2]]
+    assert (seen['inventory'], seen['holding']) == (100.0, None)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'decision needed: N5 (BUG-36, the undecided part; U05 review) - a reject retires an APPROVED claim that has '
-    'no broker evidence YET, here `mmr reject --all` with a listing taken while the executor\'s closing proposal '
-    'was PENDING. The first attempt is then answered with a transient UNKNOWN and every resume of the recorded '
-    'proposal is refused "is FAILED, not PENDING": BUY 40, SELL STP 40, CANCEL 2 and nothing more - 40 shares '
-    'with neither an exit nor a stop. Making `reject --all` pending-only (BUG-36 B) sends this close (SELL MKT 40, '
-    'order 3) and was taken back: with the approval requirement on it also sends an OPENING the trader refuses '
-    'today (test_an_opening_that_reject_all_reaches_at_the_claim_is_not_placed)'))
+# (A strict xfail, 'decision needed: N5 (BUG-36, the undecided part; U05 review)', until fix unit D11:
+# the reject still retires the claim - that half of BUG-36 is decision 42's - and the close goes out
+# all the same, because the executor now files the resume that cannot be made as a refusal.)
 def test_an_executor_close_that_reject_all_reached_at_the_claim_still_goes_out(
         native_protection_owner, monkeypatch, record_property, capsys):  # noqa: F811
     """What should happen whichever way the reject is decided: the exit is

@@ -87,6 +87,7 @@ from trader.trading.order_reference import split_order_reference
 from trader.trading.submission_outcome import (
     DEFERRED, NEVER_APPROVED, NEVER_PROPOSED, NEVER_SENT, ORDER_IDS_RECORDED, PROPOSAL_MISSING, REJECTED, RETRYABLE,
     approval_reached, classify_submission, deferral_text, never_submitted_verdict, predates_process, trader_proof,
+    RESUME, UNPROVEN,
     RELEASE_FILL_NOT_A_QUANTITY, RELEASE_FILL_NOT_STATED, RELEASE_NOT_A_STOP, RELEASE_OTHER_CLIENT,
     RELEASE_SNAPSHOT_INCOMPLETE, RELEASE_VIEW_INCOMPLETE, stop_release_refusal,
 )
@@ -4306,7 +4307,14 @@ class AutoExecutor:
                 logging.warning('auto-executor: exit %s awaits retry proof: %s',
                                 intent['intent_id'], exc)
                 return
-            if not snapshot.get('retry_safe', False):
+            # Resumed, re-filed, adopted or left - by the trader's journal, and
+            # for a close an earlier process left by its proposal as well
+            # (owner decisions 18 and 19). Judged here, before anything is
+            # cancelled; the judgement itself sends and cancels nothing.
+            verdict = self._resolve_unsubmitted_close(intent, snapshot)
+            if verdict == 'settled':
+                return
+            if verdict != 'resume':
                 proposal = intent['payload'].get('proposal_id')
                 self._close_waits(intent, 'unknown-close', (
                     f"an earlier submission of this close ({intent['status']}"
@@ -5497,6 +5505,199 @@ class AutoExecutor:
             unresolved(f'{described} and the trader cannot prove no order was reserved for it')
         except Exception as exc:
             unresolved(f'proof unavailable: {exc}')
+
+    def _resolve_unsubmitted_close(self, intent: dict, snapshot: dict) -> str:
+        """What is done with a CLOSE that was submitted and has no broker order.
+
+        Asked by _advance_close on every pass, before anything is cancelled,
+        with the intent-scoped ``snapshot`` it has just read. The answer is
+        ``'resume'`` (go on: the recorded proposal is approved again, as
+        before), ``'settled'`` (this call filed the attempt or gave it its
+        order ids: nothing more on this pass) or ``'wait'`` (nothing is proven:
+        the close is not sent again, as before). The judgement sends nothing
+        and cancels nothing.
+
+        Until owner decisions 18 and 19 the one thing read was the trader's
+        ``retry_safe`` - its claim ended RETRYABLE with nothing reserved - and
+        everything else waited for an operator: a close whose reply was lost
+        while the trader refused it cleanly (its claim REJECTED, nothing
+        reserved), and a close whose process stopped between propose and
+        approve, had no SELL and - the stop is cancelled before a close is
+        proposed - no stop, for good. The rules:
+
+        1. ``retry_safe`` -> ``'resume'``, exactly as before. One state is
+           taken out of it: a resume has been TRIED by this process and came
+           back without an order, and it cannot be made - the recorded
+           proposal is this intent's own and reads REJECTED, EXPIRED or FAILED
+           with no order ids, or the store no longer has it, so ``approve``
+           refuses it before any claim, on every pass - while the trader
+           states that the claim ended RETRYABLE with no reserved order and
+           lists no order for the intent. That attempt is filed as in rule 2.
+        2. The trader states that the claim ended REJECTED with no reserved
+           order, and lists no order for the intent -> the attempt is filed as
+           the clean refusal it was (_refile_unsent_close): REJECTED, the close
+           backoff armed. The durable exit request stays; the next attempt is
+           a new intent and a new proposal. In the process that sent it and
+           after a restart.
+        3. For a close an EARLIER process left, and only for that one (a
+           proposal of this process may still be moving), the proposal-store
+           ladder of the OPEN (never_submitted_verdict), before the trader is
+           believed: a proposal still PENDING is rejected by compare-and-swap
+           and the attempt filed as in 2; REJECTED or EXPIRED, the same (but
+           never beside an order the trader lists for the intent, or a claim
+           of it that has not ended with nothing reserved: that waits); a
+           lost swap is read again; a row that reached approval gives the
+           intent the order ids it recorded (replay judges them) and otherwise
+           leaves it to the trader's statement; so does a recorded number
+           that the store no longer has, or that names a row which was not
+           created for this intent - that row is never rejected, its order
+           ids are never adopted, its status is never evidence.
+        4. Anything else waits, as before.
+
+        Judged: an UNKNOWN close (its own submission call has returned), and
+        a SUBMITTING one an earlier process left, with a recorded proposal.
+        Not judged, and answered by ``retry_safe`` alone as before: an
+        emergency attempt or a restored receipt (no proposal, or fills on
+        record), a WORKING intent, and a SUBMITTING one of this process.
+        """
+        payload = intent['payload']
+        as_before = 'resume' if snapshot.get('retry_safe', False) else 'wait'
+        number = payload.get('proposal_id')
+        if (intent['kind'] != 'CLOSE' or not number or payload.get('emergency')
+                or 'cumulative_filled' in payload or payload.get('order_ids')):
+            return as_before
+        earlier = predates_process(getattr(self, '_started_at', None), payload.get('intent_created_at'))
+        if intent['status'] != 'UNKNOWN' and not (earlier and intent['status'] == 'SUBMITTING'):
+            return as_before
+        intent_id = intent['intent_id']
+        try:
+            stated, claim_status, reserved, observed = self._traders_statement(intent)
+            proof = (trader_proof('CLOSE', not earlier, claim_status, reserved, observed)
+                     if stated is True else UNPROVEN)
+        except Exception:
+            return as_before    # a statement that cannot be read is not one
+        claim = f"the trader's journal shows its claim ended {claim_status} with no reserved order"
+
+        def own_ids(row) -> list:
+            return [int(oid) for oid in (row.order_ids or []) if int(oid) > 0]
+
+        if as_before == 'resume':
+            # Rule 1: resumed, as before. One state is taken out of it, and
+            # only AFTER a resume has been tried and has come back without an
+            # order (this process marked the close for resuming, and a
+            # submission has run since): what this executor can read of the
+            # proposal store never keeps back a resume nobody has tried.
+            marked = self._volatile('_resume_marked', dict)
+            tried = intent_id in marked and payload.get('submitted_at') != marked[intent_id]
+            unresumable = ''
+            if tried and proof == RESUME:
+                try:
+                    store = self._approval_proposal_store()
+                    row = None if store is None else store.get(int(number))
+                    if store is not None and row is None:
+                        unresumable = f'proposal #{number} is no longer in the proposal store'
+                    elif (row is not None and self._proposal_is_for(intent_id, row)
+                          and row.status in ('REJECTED', 'EXPIRED', 'FAILED') and not own_ids(row)):
+                        unresumable = f'proposal #{number} is {row.status}'
+                except Exception:
+                    unresumable = ''    # what cannot be read changes nothing: resumed as before
+            if unresumable:
+                # approve refuses that row before any claim, on every pass,
+                # while the trader states that nothing was sent for the close.
+                marked.pop(intent_id, None)
+                self._refile_unsent_close(intent, f'{unresumable} and cannot be resumed; {claim}')
+                return 'settled'
+            if len(marked) >= 256 and intent_id not in marked:
+                marked.clear()      # bounded: at worst one more resume is tried before a filing
+            marked[intent_id] = payload.get('submitted_at')
+            return 'resume'
+
+        if earlier:
+            # Rule 3: the ladder, for a close an earlier process left. The
+            # store is read (and a PENDING row rejected) here; what follows
+            # from it is done below, outside this guard.
+            rung: tuple = ()
+            try:
+                # What the proposal store says never outweighs the trader: an
+                # order it lists for the intent, or a claim in its journal
+                # that has not ended REJECTED or RETRYABLE with no reserved
+                # order (still open, or an order reserved; a count that cannot
+                # be read is not zero). Beside either, nothing is filed on the
+                # store's word and nothing is rejected.
+                stated_claim = snapshot.get('intent_claim')
+                contradicted = bool(self._matching_rows(intent, self._records(snapshot.get('orders', []))))
+                if isinstance(stated_claim, dict):
+                    counted = stated_claim.get('reserved_orders')
+                    contradicted = contradicted or not (
+                        stated_claim.get('status') in ('REJECTED', 'RETRYABLE')
+                        and isinstance(counted, int) and not isinstance(counted, bool) and counted == 0)
+                store = self._approval_proposal_store()
+                # At most two reads of the recorded row: the second only after
+                # a PENDING -> REJECTED swap that was lost.
+                for _read in range(2 if store is not None else 0):
+                    row = store.get(int(number))
+                    foreign = row is not None and not self._proposal_is_for(intent_id, row)
+                    statuses = tuple([] if row is None or foreign else [row.status])
+                    recorded = own_ids(row) if statuses and approval_reached(statuses[0]) else []
+                    verdict = never_submitted_verdict(True, statuses, bool(recorded))
+                    if verdict == ORDER_IDS_RECORDED:
+                        rung = ('adopt', recorded)
+                    elif verdict == NEVER_APPROVED and contradicted:
+                        rung = ('wait',)
+                    elif verdict == NEVER_APPROVED and statuses[0] != 'PENDING':
+                        rung = ('re-file', f'proposal #{number} is {statuses[0]}: approval never happened')
+                    elif verdict == NEVER_APPROVED:
+                        if not store.try_transition(int(number), 'PENDING', 'REJECTED',
+                                                    rejection_reason='never approved; resolved on restart'):
+                            # The swap was lost: somebody moved the row. It is
+                            # read again; if it still reads PENDING it waits.
+                            rung = ('wait',)
+                            continue
+                        rung = ('re-file', f'proposal #{number} was still PENDING (never approved) and has '
+                                           f'been rejected')
+                    else:
+                        rung = ()       # it reached approval, is gone or is another intent's: the trader decides
+                    break
+            except Exception:
+                rung = ()
+                logging.warning('auto-executor: the proposal of close %s (#%s) could not be read; only the '
+                                "trader's journal is asked about it", intent_id, number, exc_info=True)
+            if rung and rung[0] == 'adopt':
+                # The reply was lost but the proposal kept the physical ids:
+                # give them to the intent; replay judges them.
+                self.intents.update(intent, status='UNKNOWN', order_ids=rung[1])
+                self._reconcile_intent(intent)
+                return 'settled'
+            if rung and rung[0] == 're-file':
+                self._refile_unsent_close(intent, rung[1])
+                return 'settled'
+            if rung:
+                return 'wait'
+        if proof == NEVER_SENT:
+            # Rule 2 - and the last rung of rule 3.
+            self._refile_unsent_close(intent, claim)
+            return 'settled'
+        return 'wait'
+
+    def _refile_unsent_close(self, intent: dict, proof: str) -> None:
+        """File a CLOSE attempt that PROVABLY sent nothing as the clean refusal it was.
+
+        ``proof`` says what proves it. Filed with the very statements
+        _submit_intent files a refusal the trader gave in so many words
+        (_file_failed_submission): REJECTED, the decision row, the
+        ORDER_REJECTED event, 'CLOSE FAILED - position remains OPEN ...
+        (refused, nothing sent)', and the close backoff armed. Nothing is sent
+        and nothing is cancelled here. The durable exit request stays with the
+        intent: _finish_close_request moves it to a new attempt - at once
+        after a first refusal, then on the backoff - sized against the account
+        then, and the holding's stop is repaired between attempts.
+        """
+        was = intent['payload'].get('error')
+        self._file_failed_submission(
+            intent, 'SELL',
+            f'nothing was sent for this close: {proof}' + (f' (its submission had answered: {was})' if was else ''),
+            True)
+        self._close_wait_over(intent)
 
     def _traders_statement(self, intent: dict) -> tuple:
         """What the trader's journal states about ``intent``'s claim, as read
