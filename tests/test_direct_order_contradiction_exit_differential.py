@@ -33,8 +33,10 @@ What the table says:
   With the requirement off its OPENING half was sent as a second order and is not any more
   ("refused ... when the order would open exposure"). With the requirement on it never was.
 * A close whose position cannot be read, and a close of a holding the connection has not
-  listed yet (its positions sync has not completed): no cell differs - the refusal is not
-  extended to an order that may be an exit.
+  listed yet (its positions sync has not completed - before the first sync of the process,
+  or after a reconnect, when the sync on record is an EARLIER connection's): no cell differs
+  - the refusal is not extended to an order that may be an exit. Nor is it made for a
+  contract that names no instrument (conId 0), whose position the server never read.
 * The one cell in which an order the CALLER may mean as a close is no longer sent: the
   connection has synced and the position read answers flat (in production: the position
   report lags an execution, 0.38 s measured). The server reads that order as an opening on
@@ -46,9 +48,10 @@ No cell loses an exit: ``test_no_difference_takes_an_exit_away``.
 import asyncio
 
 import pytest
+from ib_async import Stock
 
 from gate_money_fixtures import (
-    close_trader, direct_order, money_trader, resting_order, stock, submissions,
+    close_trader, direct_order, money_trader, quote, resting_order, stock, submissions,
 )
 
 HELD = 120
@@ -79,8 +82,16 @@ SCENARIOS = {
         dict(held=HELD, action='SELL', quantity=HELD, limit=LIMIT, market=True, unreadable=True),
     'a close of a holding not listed yet, the positions sync not completed':
         dict(held=HELD, action='SELL', quantity=HELD, limit=LIMIT, market=True, listed=False, synced=False),
+    # after a reconnect: the sync on record is the connection BEFORE this one's
+    'a close of a holding not listed yet, the positions sync an earlier connection\'s':
+        dict(held=HELD, action='SELL', quantity=HELD, limit=LIMIT, market=True, listed=False, synced='earlier'),
     'a close the synced position read answers flat for':
         dict(held=HELD, action='SELL', quantity=HELD, limit=LIMIT, market=True, listed=False),
+    # No exit, and here because this file is the one that runs on both trees: a contract with
+    # no conId has no position the server could read, so it keeps what it had (the reservation
+    # refuses it, on both trees) rather than the contradiction's refusal.
+    'an order for a contract that names no instrument':
+        dict(held=0, action='BUY', quantity=25, limit=LIMIT, market=True, nameless=True),
 }
 REQUIREMENT = ['off', 'on']
 
@@ -95,10 +106,14 @@ def _traffic(tmp_path, scenario, requirement):
     synced = state.pop('synced', True)
     unreadable = state.pop('unreadable', False)
     stop = state.pop('stop', False)
-    trader = money_trader(tmp_path, positions=[(stock(), held)] if listed else [])
+    contract = Stock('AUDIT', 'SMART', 'USD', conId=0) if state.pop('nameless', False) else stock()
+    trader = money_trader(tmp_path, positions=[(stock(), held)] if listed else [],
+                          quotes={contract.conId: quote(contract)})
     try:
         trader.require_proposal_approval = requirement == 'on'
-        if not synced:
+        if synced == 'earlier':
+            trader._positions_synced_ib = object()        # a connection before this one synced; this one has not
+        elif not synced:
             trader._positions_synced_ib = None            # still receiving its positions
         if unreadable:
             def failing(account=''):
@@ -110,7 +125,7 @@ def _traffic(tmp_path, scenario, requirement):
             working.order.orderType, working.order.auxPrice, working.order.lmtPrice = 'STP', 8.25, None
         before = len(trader.placed)
         reply = asyncio.run(direct_order(
-            trader, stock(), state.pop('action'), state.pop('quantity'), state.pop('limit'), **state))
+            trader, contract, state.pop('action'), state.pop('quantity'), state.pop('limit'), **state))
         stamps = ['exit' if event.metadata.get('exit_class') else 'open' for event in submissions(trader)]
         orders = trader.placed[before:]
         assert len(stamps) == len(orders), 'every order placed has one submission record'
@@ -163,6 +178,11 @@ BEFORE = {
     ('a close of a holding not listed yet, the positions sync not completed', 'off'):
         ([f'MKT SELL {HELD} for global [open]'], PLACED),
     ('a close of a holding not listed yet, the positions sync not completed', 'on'): ([], NOT_SENT),
+    ('a close of a holding not listed yet, the positions sync an earlier connection\'s', 'off'):
+        ([f'MKT SELL {HELD} for global [open]'], PLACED),
+    ('a close of a holding not listed yet, the positions sync an earlier connection\'s', 'on'): ([], NOT_SENT),
+    ('an order for a contract that names no instrument', 'off'): ([], NOT_SENT),
+    ('an order for a contract that names no instrument', 'on'): ([], NOT_SENT),
     ('a close the synced position read answers flat for', 'off'):
         ([f'MKT SELL {HELD} for global [open]'], PLACED),
     ('a close the synced position read answers flat for', 'on'): ([], NOT_SENT),

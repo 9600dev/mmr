@@ -25,6 +25,7 @@ import math
 
 import pytest
 from hypothesis import given, settings, strategies as st
+from ib_async import Stock
 
 from agent_surface_harness import RecordingRpc, sdk_over
 from gate_money_fixtures import (
@@ -152,6 +153,22 @@ async def test_a_reduction_that_states_a_quantity_of_zero_and_an_amount_is_sized
 
 
 @pytest.mark.asyncio
+async def test_the_note_is_on_the_reply_of_a_server_that_keeps_no_intent_journal():
+    """`Trader.place_order_simple` hands the order over on two paths - through the durable
+    intent, and, on a server with no database for one and a request with no intent id,
+    straight from `_place_order_simple`. The reading is said on both."""
+    trader = money_trader(positions=[(stock(), 120)])          # no tmp_path: the journal-less branch
+    try:
+        assert not isinstance(getattr(trader, 'duckdb_path', None), str)
+        reply = await direct_order(trader, stock(), 'SELL', 120, 7.25, market=True)   # no client_intent_id
+        assert reply.is_success(), reply.error
+        assert placed(trader) == [('SELL', 120.0, 'MKT', None)]
+        assert _notes(reply) == [MARKET_NOTE]
+    finally:
+        close_trader(trader)
+
+
+@pytest.mark.asyncio
 async def test_an_order_that_does_not_contradict_itself_carries_no_note(desk):
     """The control for the notes: a plain close, a plain open and a limit order say nothing."""
     close = await direct_order(desk(120), stock(), 'SELL', 120)
@@ -233,6 +250,43 @@ async def test_before_the_positions_sync_has_completed_a_contradictory_order_is_
     synced = desk()                                   # the control: the same order, synced and flat
     refused = await direct_order(synced, stock(), 'SELL', 120, 7.25, market=True)
     assert not refused.is_success() and SAYS_BOTH in refused.error and synced.placed == []
+
+
+@pytest.mark.asyncio
+async def test_a_positions_sync_completed_by_an_earlier_connection_is_not_this_connections(desk):
+    """After a reconnect the flag still names the IB object of the connection BEFORE it,
+    until the new connection's own sync completes - and in that stretch a holding the new
+    connection has not listed yet reads as flat, exactly as before the first sync of the
+    process. "Some connection synced once" is not "this connection has synced": the refusal
+    asks for THIS connection's (`is self.client.ib`), so the order goes on to the opening
+    gates as it did, is placed - and says which reading it got."""
+    trader = desk()                                   # the server's read lists nothing
+    trader._positions_synced_ib = object()            # ... and the sync on record is another connection's
+    assert trader._positions_synced_ib is not trader.client.ib
+    reply = await direct_order(trader, stock(), 'SELL', 120, 7.25, market=True)
+    assert reply.is_success(), reply.error
+    assert placed(trader) == [('SELL', 120.0, 'MKT', None)]
+    assert _notes(reply) == [MARKET_NOTE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('quantity', 'limit', 'amount'), [(25, 7.25, None), (0, None, 1500.0)],
+                         ids=['market and limit', 'zero quantity with amount'])
+async def test_an_order_for_a_contract_that_names_no_instrument_is_not_refused_in_the_new_words(
+        desk, quantity, limit, amount):
+    """The split reads a position only for a contract that names an instrument (conId > 0);
+    for one that names none it calls the whole order an opening WITHOUT a read. That is no
+    "position the server read", so the new refusal is not made: the order goes on as it did -
+    here, on a synced server with the requirement off and a quote to value it on, to the
+    reservation, which refuses a contract with no conId in the words it always had."""
+    nameless = Stock('AUDIT', 'SMART', 'USD', conId=0)
+    trader = desk(quotes={0: quote(nameless)})
+    assert trader._positions_synced_ib is trader.client.ib and not trader.require_proposal_approval
+    reply = await direct_order(trader, nameless, 'BUY', quantity, limit, amount=amount, market=True)
+    assert not reply.is_success()
+    assert _said_before_the_unit(reply.error), reply.error
+    assert 'reservation requires' in reply.error and 'exact conId' in ' '.join(reply.error.split())
+    assert trader.placed == [] and _notes(reply) == []
 
 
 @pytest.mark.asyncio
