@@ -197,6 +197,81 @@ async def test_a_part_filled_stop_goes_back_for_what_was_left_of_it_when_that_mu
         stack.close()
 
 
+def _never_reports_what_is_left(stack, order_id):
+    """The broker never states a remaining quantity for this order - not while it works, not
+    when it ends (ib_async 3 leaves ``orderStatus.remaining`` None until TWS reports one). The
+    record of a cancelled exit then carries none, and "what was left" is the order's own
+    quantity. Answers the remaining quantities the record was read with."""
+    broker = stack.broker
+    trade = broker.trades[order_id]
+    end = broker._end
+
+    def ended(ending, status, **said):
+        end(ending, status, **said)
+        if ending is trade:
+            ending.orderStatus.remaining = None
+    broker._end = ended
+    trade.orderStatus.remaining = None
+
+    executioner = stack.trader.executioner
+    read, seen = executioner.pop_displaced, []
+
+    def reading():
+        record = read()
+        seen.extend(remaining for _contract, order, remaining in record if order.orderId == order_id)
+        return record
+    executioner.pop_displaced = reading
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door', ['protect', 'approve'])
+@pytest.mark.parametrize('held, back', [(40, 40.0), (0.5, 0.5)])
+async def test_a_stop_with_no_remaining_quantity_on_record_goes_back_for_the_position(tmp_path, door, held, back):
+    """Rule 1 of the decision's size, its second half: "what was left" is the recorded remaining
+    quantity, "or the order's own quantity when none was recorded". The broker never reported
+    one for this stop, so the record carries none - and the clamp holds all the same: SELL STP
+    100 goes back for the 40 shares that are held, not for its own 100 (the defect in the
+    owner's words: "SELL STP 100 over 40 shares")."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        (stop_id,) = await _place_book(stack, 'one-exit', OPERATOR)
+        recorded = _never_reports_what_is_left(stack, stop_id)
+        _rejected_with(broker, held=held)
+
+        result = await DOORS[door](stack, OPERATOR)
+
+        assert not result.is_success()
+        assert recorded == [0.0], 'the record was to carry no remaining quantity for the stop'
+        (restored,) = broker.working(audit())
+        assert (restored.order_type, restored.action, restored.quantity, restored.aux_price) == (
+            'STP', 'SELL', back, 7.75)
+        assert broker.working_reduction(audit()) <= held
+        assert f're-placed as [{restored.order_id}]' in result.error and 'UNPROTECTED' not in result.error
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door', ['protect', 'approve'])
+async def test_a_stop_with_no_remaining_quantity_on_record_goes_back_whole_when_that_much_is_held(tmp_path, door):
+    """... and with the 100 still held it goes back for its own quantity, as it always did."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        (stop_id,) = await _place_book(stack, 'one-exit', OPERATOR)
+        recorded = _never_reports_what_is_left(stack, stop_id)
+        _rejected_with(broker)
+
+        result = await DOORS[door](stack, OPERATOR)
+
+        assert not result.is_success() and recorded == [0.0]
+        assert [(s.order_type, s.quantity, s.aux_price) for s in broker.working(audit())] == [('STP', 100.0, 7.75)]
+    finally:
+        stack.close()
+
+
 # ---------------------------------------------------------------------------
 # 2. The operator's approve: what the reply and the journal say
 # ---------------------------------------------------------------------------
@@ -430,6 +505,30 @@ async def test_protect_re_places_what_was_left_when_the_position_cannot_be_read(
         assert not result.is_success() and 're-placed as' in result.error
         assert _working(stack) == sorted((
             (kind, 'SELL', quantity, stop, limit) for kind, quantity, stop, limit in before.values()), key=str)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_protect_re_places_what_was_LEFT_of_a_part_filled_stop_when_the_position_cannot_be_read(tmp_path):
+    """"What was left", not what the stop was placed for: 40 of the stop's 100 have filled, 60
+    are held and 60 remain on it. The broker rejects the replacement and the position cannot
+    be read: `protect` does what it did before the clamp and the stop goes back for the 60
+    that were left of it - its own 100 would be a SELL STP 100 over 60 shares."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        (stop_id,) = await _place_book(stack, 'one-exit', OPERATOR)
+        broker.fill(stop_id, 40)
+        assert broker.held(audit()) == 60
+        _rejected_with(broker, unreadable=1)
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 60, 'TRAIL', trailing_percent=4.5)
+
+        assert not result.is_success() and 're-placed as' in result.error
+        assert [(s.order_type, s.action, s.quantity, s.aux_price) for s in broker.working(audit())] == [
+            ('STP', 'SELL', 60.0, 7.75)]
+        assert broker._dark_reads == 0, 'the restore was to find the position unreadable'
     finally:
         stack.close()
 
