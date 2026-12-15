@@ -3000,13 +3000,105 @@ class AutoExecutor:
                 # a read taken after the intents above were reconciled.
                 if not self._confirmed_absent(int(conid)):
                     continue
-                if not self._cancel_protective(strategy, int(conid), protective_id,
-                                               'externally closed position'):
+                if not self._owned_stops_ended(strategy, int(conid), protective_id, _entry):
                     continue
                 self.state.record_close(strategy, int(conid), 'CLOSED_EXTERNALLY',
                                         'complete broker snapshot confirms position absent')
         self._load_open_view()
         self._reconciled = True
+
+    def _owned_stops_ended(self, strategy: str, conid: int, tracked, entry=None) -> bool:
+        """May the holding be retired as closed externally? Only when every
+        stop the executor owns for the pair has been cancelled and seen ended
+        (owner decision 20; BUG-16).
+
+        Called once the position is confirmed absent (_confirmed_absent: a
+        fresh complete read, outside the fill grace) and nowhere earlier. The
+        tracked stop is cancelled first, exactly as it always was. Then, on a
+        COMPLETE order snapshot only: every working stop of the trader's
+        snapshot that is the strategy's own (_own_live_protectives - not one
+        another client placed under its name, not one the operator released)
+        and every order of the pair's active PROTECTIVE intents. Each cancel
+        is asked through _cancel_protective, the failed ones included, and the
+        answer is True only when a complete snapshot then shows none of them
+        working and no PROTECTIVE intent of the pair is still active.
+
+        False keeps the holding OPEN - it is asked again at the next
+        management pass - and says why once per holding and cause, at WARNING,
+        with the orders and the operator's way out. Nothing but stops over a
+        position the broker no longer reports is cancelled here: a resting
+        close order of the holding is not touched.
+        """
+        context = 'externally closed position'
+        by_hand = ('`mmr orders` shows what is working in the strategy\'s name and `mmr cancel ORDER_ID` cancels '
+                   'one; a stop the broker no longer reports is released with `mmr reservations settle INTENT '
+                   'CLIENT_ID ORDER_ID --reason "..." --attest` and `mmr strategies resolve-intent INTENT '
+                   f'--reason "..." --attest` (`mmr strategies intents --strategy {strategy} --conid {conid}` '
+                   'lists the intents)')
+
+        def waits(cause, sentence, way_out=by_hand):
+            self._warn_once(('retirement-waits', strategy, int(conid), str(entry), cause), logging.warning,
+                            'auto-executor: %s conId %s is absent from a complete broker position read and the '
+                            'holding is NOT retired as closed externally: %s. The holding stays OPEN (the strategy '
+                            'opens nothing new on the instrument meanwhile) and this is asked again on every '
+                            'management pass. %s', strategy, conid, sentence, way_out)
+            return False
+
+        try:
+            tracked_ended = self._cancel_protective(strategy, conid, tracked, context)
+            snapshot = self._execution_snapshot()
+            if not snapshot.get('complete', False):
+                return waits('order-read', (
+                    "the trader's account-wide order snapshot is incomplete "
+                    f'({self._incomplete_read_words()}), so the stops working in the strategy\'s name cannot be '
+                    'listed and no stop but the one the holding tracks'
+                    + (f' ({tracked})' if tracked else ' (none)') + ' has been asked to cancel'),
+                    "`mmr status` shows the trader's link to IB")
+            own = self._own_live_protectives(self._get_sdk(), strategy, conid)
+            for protective in self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE', active=True):
+                ids = protective['payload'].get('order_ids', [])
+                if protective['payload'].get('attribution_unresolved') or not ids or not all(
+                        isinstance(oid, int) and not isinstance(oid, bool) and oid > 0 for oid in ids):
+                    # a lost acknowledgment, a legacy zero ID or unproven fill
+                    # ownership: a stop may be working that has no number here
+                    return waits(('stop-attempt', protective['intent_id']), (
+                        f"the protective stop attempt {protective['intent_id']} ({protective['status']}, order(s) "
+                        f"{', '.join(str(oid) for oid in ids) or 'none on record'}) "
+                        + ('has fills whose ownership is not resolved' if ids else 'has no order number on record')
+                        + ': a stop may be working at the broker with no position behind it'),
+                        self._release_commands(strategy, conid, protective['intent_id']))
+                for oid in ids:
+                    if oid not in own:
+                        own.append(oid)
+            # Every cancel is asked, also when an earlier one is not confirmed;
+            # the tracked stop was asked above and is not asked twice in a pass.
+            unconfirmed = [int(tracked)] if tracked and not tracked_ended else []
+            unconfirmed += [oid for oid in own if not (tracked and oid == int(tracked))
+                            and not self._cancel_protective(strategy, conid, oid, context)]
+            if unconfirmed or not tracked_ended:
+                return waits(('cancel', tuple(unconfirmed)), (
+                    'the cancel of protective stop order(s) '
+                    f"{', '.join(str(oid) for oid in unconfirmed) or 'of the holding'} is not confirmed, so a stop "
+                    'may still be working with no position behind it'))
+            snapshot = self._execution_snapshot()
+            if not snapshot.get('complete', False):
+                return waits('order-read-after-cancel', (
+                    f"its protective stop order(s) {', '.join(str(oid) for oid in own) or 'none'} were cancelled "
+                    "and the trader's account-wide order snapshot is incomplete "
+                    f'({self._incomplete_read_words()}), so it is not shown that no stop is left'),
+                    "`mmr status` shows the trader's link to IB")
+            left = self._own_live_protectives(self._get_sdk(), strategy, conid)
+            active = [intent['intent_id'] for intent in
+                      self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE', active=True)]
+            if left or active:
+                return waits(('left', tuple(left), tuple(active)), (
+                    f"protective stop order(s) {', '.join(str(oid) for oid in left) or 'none'} are still working "
+                    f"and stop attempt(s) {', '.join(active) or 'none'} are still unresolved after the cancels"))
+            return True
+        except Exception as exc:
+            logging.warning('auto-executor: %s conId %s is not retired as closed externally yet (its stops could '
+                            'not be read: %s)', strategy, conid, exc)
+            return False
 
     def _broker_positions(self) -> Dict[int, float]:
         df = self._get_sdk().positions()

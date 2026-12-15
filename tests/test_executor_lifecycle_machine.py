@@ -25,7 +25,7 @@ THE INVARIANTS (named as in the review; harms, not mechanisms)
     M2  one close           never a second executable close for a holding, never a
                             re-send of a submission whose outcome is unknown
     M3  nothing left behind once a holding is retired no SELL in the strategy's
-                            name is still working           [BUG-16 is tolerated]
+                            name is still working   [BUG-16: a close is tolerated]
     M4  stop or close       never a stop placed or left beside a close, never two
                             stops, stops never cover more than the holding
     M5  only what was asked a close is sent only if an exit was asked for after the
@@ -65,13 +65,16 @@ WHAT THE MACHINE DOES NOT DO, AND WHY
     close sized inside that gap AFTER a sale does is decided on the server
     (reduction coordination, the position read at the send) and is not
     modelled here.
-  * An order BUG-16 leaves behind (a SELL the holding did not track as its stop,
-    still working after the holding was retired as closed elsewhere) is noted
-    and then cancelled, as an operator has to today. Left alone it executes
-    later against whatever was bought since - at 1,500 runs of 40 steps the
-    machine found it selling the OTHER strategy's new entry - and one known
-    defect would be reported under every invariant in turn. The day BUG-16 is
-    fixed, ``TOLERATE_BUG_16 = False`` makes any such order a failure.
+  * What is left of BUG-16 - the holding's own resting CLOSE order, still
+    working after the holding was retired as closed elsewhere - is noted and
+    then cancelled, as an operator has to today. Left alone it executes later
+    against whatever was bought since - at 1,500 runs of 40 steps the machine
+    found it selling the OTHER strategy's new entry - and one known defect
+    would be reported under every invariant in turn. A STOP is not tolerated:
+    since owner decision 20 the executor cancels every stop it owns for the
+    instrument before it retires the holding, and waits for each cancel. The
+    close is not covered by that answer ('decision needed: 20'); the day it
+    is, ``TOLERATE_BUG_16 = False`` makes any such order a failure.
   * Until BUG-121 was fixed M6 did not count one exit as lost: a close the
     executor DEFERRED behind another strategy's working SELL and had not sent.
     Found by this machine at 1,500 runs of 40 steps (a SELL inside the gap
@@ -225,9 +228,9 @@ SCENE_SHARE = {'as it is': 3, 'a fill unreported, managed at once': 2, 'five min
 class HoldingLifecycle(RuleBasedStateMachine):
     #: Where every run of this machine starts (a key of SCENES). One subclass per scene, below.
     SCENE = 'as it is'
-    #: BUG-16 (an external retirement cancels only the tracked stop): a SELL left
-    #: working for a holding that was retired as closed-elsewhere is tolerated
-    #: until the defect is fixed. Nothing else about M3 is.
+    #: What is left of BUG-16 (decision needed: 20 - a retired holding's resting close
+    #: order): a CLOSE left working for a holding that was retired as closed-elsewhere
+    #: is tolerated until that is decided. A stop is not, and nothing else about M3 is.
     TOLERATE_BUG_16 = True
     #: BUG-121 (tests/test_executor_holding_scenarios.py, the exit deferred while its
     #: position report trailed): a deferred, unsent close waited for the other strategy's
@@ -524,10 +527,11 @@ class HoldingLifecycle(RuleBasedStateMachine):
             closes = self.broker.working_closes(*key)
             stops = self.broker.working_stops(*key)
             if key not in held and working:
-                # BUG-16: an external retirement cancels the stop the holding TRACKS and nothing
-                # else. Leaving the tracked stop itself, or anything after an ordinary close, is
-                # not tolerated.
-                tolerated = (self.TOLERATE_BUG_16 and latest.get(key) == 'CLOSED_EXTERNALLY'
+                # BUG-16, what is left of it: an external retirement cancels every STOP the
+                # executor owns for the instrument (owner decision 20) and not the holding's
+                # resting close. Leaving a stop, tracked or not, or anything after an ordinary
+                # close, is not tolerated.
+                tolerated = (self.TOLERATE_BUG_16 and latest.get(key) == 'CLOSED_EXTERNALLY' and not stops
                              and not any((*key, row['orderId']) in self.h.tracked_stops for row in working))
                 self._require(tolerated, (
                     f"M3 {key}: no holding is open and SELL order(s) {[row['orderId'] for row in working]} "
