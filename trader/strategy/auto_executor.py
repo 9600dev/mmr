@@ -5399,8 +5399,21 @@ class AutoExecutor:
                 self._stops_not_reported = holdings | {key}     # replaced, never mutated: read off-thread
             for row in unreported:
                 oid = int(row.get('orderId', 0) or 0)
+                said = ('stop-not-reported', strategy, int(conid), oid)
+                if said in self._volatile('_env_warned', set):
+                    continue
+                # Two ids, one per command. The trader's reservation is named
+                # by the id the ORDER carries; the executor's intent has its
+                # own, and for a stop it adopted (placed by another workflow)
+                # that is not the order's - `resolve-intent` with the order's
+                # answers "unknown to this executor".
                 intent_id = self._observed_intent_id(row) or '<intent id>'
-                self._warn_once(('stop-not-reported', strategy, int(conid), oid), logging.error,
+                journal = getattr(self, 'intents', None)    # absent on a partially built executor
+                own_id = next(
+                    (intent['intent_id'] for intent in (journal.all(
+                        strategy=strategy, conid=int(conid), kind='PROTECTIVE', active=True) if journal is not None else [])
+                     if self._matching_rows(intent, [row])), intent_id)
+                self._warn_once(said, logging.error,
                                 'auto-executor: %s conId %s: protective stop order %s (%s) is counted as the '
                                 "holding's stop from the trader's journal alone - the broker has NOT reported it "
                                 'on this connection. If it was cancelled, expired or FILLED while the services '
@@ -5412,7 +5425,7 @@ class AutoExecutor:
                                 'of that stop that filled while MMR was not listening; 0 when it was cancelled '
                                 'unfilled). `mmr strategies intents --strategy %s` lists the intent',
                                 strategy, conid, oid, row.get('status') or 'status unknown',
-                                intent_id, row.get('clientId', '<client id>'), oid, intent_id, strategy)
+                                intent_id, row.get('clientId', '<client id>'), oid, own_id, strategy)
         except Exception as ex:
             logging.debug('auto-executor: journal-only stop of %s conId %s not reported: %r', strategy, conid, ex)
 

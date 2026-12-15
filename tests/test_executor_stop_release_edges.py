@@ -7,7 +7,7 @@ the trader knows from its journal alone. tests/test_executor_phantom_stop.py
 holds the scenarios the decision is about; this file holds the edges of the
 act that an adversarial review (2026-12-15) found held by no test: each of
 rules 1 to 6 was removed or bent in the executor with every test of the unit
-green. Rule 7 it found broken.
+green. Rule 7 it found broken; rule 8 was found while pinning rule 6.
 
 1. The act is built for the stop. A CLOSE or an OPEN whose order the trader
    knows from its journal alone is refused in the words it always was,
@@ -31,6 +31,10 @@ green. Rule 7 it found broken.
    booked with what was stated AFTER booking it, answered "the intent is left
    as it was" and had cut the holding - again at every retry (30, 29.9, 29.8,
    29.7 measured, then a stop placed for 29.699999999999996 shares).
+8. The ERROR that names the two commands names each by the id it takes. The
+   trader's reservation goes by the id the ORDER carries; the executor's
+   intent has its own, and for an adopted stop the two differ - printed with
+   the order's, `resolve-intent` answered "unknown to this executor".
 
 The native scenarios run both real services on one trading database
 (``stale_state_support.native_stack``), as the phantom-stop file does; the two
@@ -40,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 
 import pytest
@@ -295,6 +300,25 @@ def test_a_released_order_id_is_not_applied_to_another_strategys_holding_of_the_
 
 # -- 6. a released stop is not adopted again ---------------------------------
 
+ANOTHER_WORKFLOW = 'protective:placed-by-another-workflow'      # the id that workflow's ORDER carries
+
+
+def _open_under_a_stop_of_another_workflow(tmp_path, monkeypatch):
+    """Session one, up to the adoption: the strategy holds 40 and its stop was
+    placed by another authorized workflow, under the strategy's name."""
+    first = native_stack(tmp_path, monkeypatch, held=MANUAL)
+    first.executor._process_signal(first.work(quantity=QUANTITY))
+    opening, = first.server.placed
+    first.fill(opening)
+    first.executor._snapshot_cache = None
+    first.executor._reconcile_intents(first.owner, first.contract.conId)
+    placed = asyncio.run(first.api.place_standalone_order(
+        first.contract, 'SELL', QUANTITY, 'STP', aux_price=9.2, order_ref=first.owner,
+        client_intent_id=ANOTHER_WORKFLOW))
+    assert placed.is_success(), placed.error
+    return first, first.server.placed[-1]
+
+
 def test_a_released_stop_that_was_an_adopted_one_is_not_adopted_again(tmp_path, monkeypatch, clock):
     """The holding's stop was placed by another authorized workflow under the
     strategy's name and ADOPTED by the executor while the trader could not
@@ -304,17 +328,7 @@ def test_a_released_stop_that_was_an_adopted_one_is_not_adopted_again(tmp_path, 
     readable, the adoption pass must not take the released row up again: it
     set the RESOLVED intent back to WORKING, and a holding with a WORKING
     protective intent gets no new stop."""
-    first = native_stack(tmp_path, monkeypatch, held=MANUAL)
-    first.executor._process_signal(first.work(quantity=QUANTITY))
-    opening, = first.server.placed
-    first.fill(opening)
-    first.executor._snapshot_cache = None
-    first.executor._reconcile_intents(first.owner, first.contract.conId)
-    placed = asyncio.run(first.api.place_standalone_order(
-        first.contract, 'SELL', QUANTITY, 'STP', aux_price=9.2, order_ref=first.owner,
-        client_intent_id='protective:placed-by-another-workflow'))
-    assert placed.is_success(), placed.error
-    old_stop = first.server.placed[-1]
+    first, old_stop = _open_under_a_stop_of_another_workflow(tmp_path, monkeypatch)
 
     def unreadable(*args, **kwargs):
         raise OSError('creation provenance temporarily unavailable')
@@ -436,3 +450,35 @@ def test_a_booking_that_is_not_the_one_decided_is_never_reported_as_nothing_chan
     assert '15 share(s) were stated as filled' in said and '0 were booked' in said
     assert 'NOT resolved' in said and 'left as it was' not in said and 'Nothing was changed' not in said
     assert status == 'WORKING'
+
+
+# -- 8. the two commands of the ERROR, each with the id it takes ------------
+
+def test_the_error_names_the_executors_own_intent_for_a_stop_it_adopted(tmp_path, monkeypatch, clock, caplog):
+    """The stop was placed by another workflow and adopted: the order carries
+    that workflow's id, the executor's intent an ``adopt-...`` id of its own.
+    Each command is printed with the id it is accepted under - and is."""
+    first, old_stop = _open_under_a_stop_of_another_workflow(tmp_path, monkeypatch)
+    first.executor.manage_positions()
+    adopted, = first.executor.intents.all(kind='PROTECTIVE', active=True)
+    assert adopted['payload']['adopted'] is True and adopted['intent_id'].startswith('adopt-')
+    first.stop()
+    second = phantom._restart(tmp_path, monkeypatch, broker_holds=MANUAL + QUANTITY)
+    try:
+        with caplog.at_level(logging.ERROR):
+            second.executor.manage_positions()
+        said = phantom._errors(caplog)
+        with pytest.raises(AutoExecutionError, match='is unknown to this executor'):
+            _resolve(second, ANOTHER_WORKFLOW, 0)
+        settled = asyncio.run(second.server.settle_order_reservation(
+            ANOTHER_WORKFLOW, old_stop.order.clientId, old_stop.order.orderId, REASON))
+        answer = _resolve(second, adopted['intent_id'], 0)
+    finally:
+        second.stop()
+    assert len(said) == 1, said
+    assert (f'`mmr reservations settle {ANOTHER_WORKFLOW} {old_stop.order.clientId} {old_stop.order.orderId} '
+            f'--reason "..." --attest`') in said[0]
+    assert (f"`mmr strategies resolve-intent {adopted['intent_id']} --reason \"...\" --attest "
+            f'--stop-filled QTY`') in said[0]
+    assert settled.get('settled') is True
+    assert answer['status'] == 'RESOLVED' and answer['released_order_ids'] == [old_stop.order.orderId]
