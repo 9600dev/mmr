@@ -32,8 +32,11 @@ REAL ``ProposalStore``:
   opening that reached ``approve``, whatever the answer (the proposal is the approver's);
   an opening whose number was READ from the intent and not created by this attempt; a
   close.
-* WHAT THE HELPER ANSWERS - what it LEFT, as (proposal number, status) pairs: a later unit
-  files the opening by it (the strict xfail 'decision needed: 13a' is that unit's).
+* WHAT THE HELPER ANSWERS - what it LEFT, as (proposal number, status) pairs. The refusal
+  between propose and approve files the opening by it (the owner's decision 18, "an open
+  stays unresolved while its proposal was claimed elsewhere"): a proposal of the intent
+  that had already reached approval leaves the opening UNKNOWN, not REJECTED - its order
+  may be on its way.
 * a withdrawal by IDENTITY: the proposals of another intent (a close of the same strategy,
   an operator's, another strategy's) are not touched; a proposal of the intent whose
   number was never recorded is found.
@@ -315,12 +318,11 @@ def test_a_refused_opening_leaves_no_pending_proposal_or_says_which(tmp_path, mo
         seen.executor.intents.journal.close()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'decision needed: 13a (BUG-13, the part that is not fixed) - when the withdrawal finds that a proposal of the '
-    'refused opening has already reached approval (an approver won the swap, or claimed it first), an order may '
-    'be on its way under the intent\'s id, and the intent is still filed REJECTED: the instrument reads as free '
-    'and the fill will not be attributed. The withdrawal reports it (one ERROR; the helper answers what it '
-    'left); what the intent is filed as is the owner\'s question about an entry with no broker evidence'))
+# A strict xfail ('decision needed: 13a') until the owner's decision 18 was built: when the
+# withdrawal finds that a proposal of the refused opening has already reached approval (an
+# approver won the swap, or claimed it first), an order may be on its way under the intent's id,
+# and the intent was still filed REJECTED - the instrument read as free and the fill would not
+# have been attributed.
 @pytest.mark.parametrize('world', REACHED_APPROVAL)
 def test_an_opening_whose_proposal_reached_approval_before_the_withdrawal_stays_reserved(
         tmp_path, monkeypatch, caplog, world):

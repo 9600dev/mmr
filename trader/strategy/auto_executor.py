@@ -3163,6 +3163,7 @@ class AutoExecutor:
                 # decision 14a). Unreadable is a refusal. Opens only - a
                 # close's action is SELL and never reaches this block.
                 if not authority or self.kill_switch or not self._opening_still_permitted():
+                    left: list[tuple[Optional[int], str]] = []
                     if proposed_here:
                         # The proposal first, the intent second. Left PENDING,
                         # the proposal just created stays approvable for its
@@ -3172,7 +3173,33 @@ class AutoExecutor:
                         # it). A process that stops between the two writes
                         # leaves a SUBMITTING intent whose proposal is
                         # REJECTED: a restart resolves it.
-                        self._withdraw_unapproved_proposals(intent, 'opening authority revoked before approval')
+                        left = self._withdraw_unapproved_proposals(intent, 'opening authority revoked before approval')
+                    reached = [(number, status) for number, status in left
+                               if number is not None and status not in ('missing', 'unreadable')
+                               and approval_reached(status)]
+                    if reached:
+                        # The withdrawal came too late: a proposal of this
+                        # intent has been claimed for approval by somebody
+                        # else, and its order may be on its way under this
+                        # intent's id (owner decision 18: "an open stays
+                        # unresolved while its proposal was claimed
+                        # elsewhere"). Filed REJECTED the key would read as
+                        # free and the fill would never be attributed. Filed
+                        # UNKNOWN the order is adopted by its receipt when it
+                        # appears, and the intent is retired on a later pass
+                        # once the trader's journal shows its claim ended with
+                        # nothing reserved (_resolve_unsubmitted_open).
+                        claimed = ', '.join(f'proposal #{number} is {status}' for number, status in reached)
+                        self.intents.update(
+                            intent, status='UNKNOWN',
+                            error=f'opening authority revoked before approval, but {claimed}: claimed for '
+                                  f'approval elsewhere, its order may be on its way')
+                        logging.warning('auto-executor: %s conId %s BUY - opening stopped before approval, but %s '
+                                        '(claimed for approval elsewhere): intent %s stays UNKNOWN and reserves the '
+                                        'instrument until that order appears or the trader\'s journal shows the '
+                                        'claim ended with nothing reserved',
+                                        intent['strategy'], intent['conid'], claimed, intent['intent_id'])
+                        return
                     self.intents.update(intent, status='REJECTED', error='opening authority revoked before approval')
                     # Said and recorded like every other refused opening
                     # (BUG-328): until now this one left no log line and no
