@@ -108,7 +108,10 @@ def test_pending_proposal_is_rejected_and_the_open_resolved(tmp_path, monkeypatc
     assert proposal.rejection_reason == 'never approved; resolved on restart'
 
 
-@pytest.mark.parametrize('retry_safe', [True, False])
+# retry_safe: what a trader that does not state `never_sent` says (True = its claim ended
+# RETRYABLE with no order). 'REJECTED': the trader's own statement (owner decision 18) of a
+# claim that ended REJECTED with nothing reserved - the clean refusal whose reply was lost.
+@pytest.mark.parametrize('retry_safe', [True, False, 'REJECTED'])
 def test_approved_proposal_resolves_only_with_the_traders_retryable_proof(tmp_path, monkeypatch, caplog, retry_safe):
     sdk = SnapshotSDK()
     executor, path = build_executor(tmp_path, sdk, monkeypatch)
@@ -120,7 +123,17 @@ def test_approved_proposal_resolves_only_with_the_traders_retryable_proof(tmp_pa
         raise _ProcessDies()
 
     stuck = _crash_open(executor, sdk, monkeypatch, at=approve_reaches_the_trader_then_dies)
-    sdk.retry_safe = retry_safe
+    sdk.retry_safe = retry_safe is True
+    if retry_safe == 'REJECTED':
+        answer = sdk.execution_snapshot
+
+        def states_never_sent(intent_id='', order_ids=None):
+            snapshot = answer(intent_id=intent_id, order_ids=order_ids)
+            snapshot.update(never_sent=bool(intent_id),
+                            intent_claim={'status': 'REJECTED', 'reserved_orders': 0} if intent_id else None)
+            return snapshot
+
+        monkeypatch.setattr(sdk, 'execution_snapshot', states_never_sent)
 
     restarted = _restart(path, sdk)
     with caplog.at_level(logging.WARNING, logger='auto_executor'):
@@ -129,7 +142,7 @@ def test_approved_proposal_resolves_only_with_the_traders_retryable_proof(tmp_pa
     intent = restarted.intents.get(stuck['intent_id'])
     if retry_safe:
         assert intent['status'] == 'RESOLVED' and intent['payload']['never_submitted'] is True
-        assert 'RETRYABLE' in intent['payload']['never_submitted_proof']
+        assert ('RETRYABLE' if retry_safe is True else 'REJECTED') in intent['payload']['never_submitted_proof']
         return
     # Approve was called and the trader cannot prove no order was reserved:
     # never resolved on a guess, and explained exactly once with the remedy.

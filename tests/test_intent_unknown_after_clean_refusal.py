@@ -30,8 +30,11 @@ the executor as a failed result or as an exception; nor is one the trader had
 not reached yet when the reply was given up on, nor one the trader's view of
 the broker no longer lists (the two proofs a fix may NOT take: "the trader
 shows nothing for it" and "no order is listed"); and without the phantom add
-the stack is sold at once. Strict xfails naming BUG-85: the three ways the
-defect shows.
+the stack is sold at once. The three ways the defect showed were strict xfails
+naming BUG-85 until the owner's decisions 18 and 19 were built: the trader's
+snapshot states the proof in a field of its own (``never_sent``), and the
+executor retires an OPEN on it - in the process that sent it, once its
+submission call has returned, and after a restart.
 """
 import pandas as pd
 import pytest
@@ -317,8 +320,8 @@ def test_without_a_phantom_add_the_stack_is_sold_at_once(owner, clock):
 
 
 # --------------------------------------------------------------------------- BUG-85
+# (strict xfails until the executor read the trader's `never_sent`: _BUG_85 is what they said)
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG_85)
 def test_the_executor_opens_again_once_the_trader_has_proved_nothing_was_sent(
         owner, monkeypatch, clock):
     ctx = owner
@@ -334,7 +337,6 @@ def test_the_executor_opens_again_once_the_trader_has_proved_nothing_was_sent(
         'the next BUY was skipped: the open that provably never left still reserves the instrument')
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG_85)
 def test_a_restarted_executor_resolves_the_open_the_trader_proved_unsent(
         owner, monkeypatch, clock):
     ctx = owner
@@ -356,9 +358,8 @@ def test_a_restarted_executor_resolves_the_open_the_trader_proved_unsent(
         restarted.intents.journal.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG_85 + (
-    '. For a pyramiding strategy the SELL of the stack already held stays WAITING, with no order at the '
-    'broker, behind the add that never left (auto_executor.py:2607-2609)'))
+# (...and, for a pyramiding strategy, the SELL of the stack already held stayed WAITING, with no
+# order at the broker, behind the add that never left.)
 def test_a_phantom_add_does_not_keep_the_strategy_from_selling_the_stack_it_holds(
         owner, monkeypatch, clock):
     ctx = owner

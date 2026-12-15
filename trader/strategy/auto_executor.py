@@ -85,8 +85,8 @@ from trader.trading.signal_decision import decide, opening_rules
 from trader.trading.order_identity import has_api_order_id
 from trader.trading.order_reference import split_order_reference
 from trader.trading.submission_outcome import (
-    DEFERRED, NEVER_APPROVED, NEVER_PROPOSED, ORDER_IDS_RECORDED, PROPOSAL_MISSING, REJECTED, RETRYABLE,
-    approval_reached, classify_submission, deferral_text, never_submitted_verdict, predates_process,
+    DEFERRED, NEVER_APPROVED, NEVER_PROPOSED, NEVER_SENT, ORDER_IDS_RECORDED, PROPOSAL_MISSING, REJECTED, RETRYABLE,
+    approval_reached, classify_submission, deferral_text, never_submitted_verdict, predates_process, trader_proof,
     RELEASE_FILL_NOT_A_QUANTITY, RELEASE_FILL_NOT_STATED, RELEASE_NOT_A_STOP, RELEASE_OTHER_CLIENT,
     RELEASE_SNAPSHOT_INCOMPLETE, RELEASE_VIEW_INCOMPLETE, stop_release_refusal,
 )
@@ -5257,26 +5257,44 @@ class AutoExecutor:
     def _resolve_unsubmitted_open(self, intent: dict) -> None:
         """Retire an OPEN intent that PROVABLY never reached the broker.
 
-        After a crash between SUBMITTING and the approve reply an OPEN intent
-        can sit with no order ids forever, and every BUY for the key is then
-        skipped as reserved exposure while every exit waits for its size. Only
-        an intent created by an EARLIER process is considered (nothing older
-        than this process can still be mid-submission). Proof, in order:
+        An OPEN intent can sit with no order ids forever - after a crash
+        between SUBMITTING and the approve reply, or in the running process
+        when approve's reply was lost or said nothing certain - and every BUY
+        for the key is then skipped as reserved exposure while every exit of
+        a pyramiding holding waits behind it. Two kinds of intent are judged
+        (owner decisions 18 and 19):
 
-        * no proposal recorded and none in the store carries this intent id
+        * one whose OWN submission call has returned without a broker order
+          (UNKNOWN, created by this process): by the trader's journal alone.
+          It is retired when the intent-scoped snapshot states that its claim
+          ended with no reserved order (``never_sent``), the claim ended
+          REJECTED, and no order is listed for it. A claim that ended
+          RETRYABLE is not proof in the process that sent it (see
+          ``trader_proof``: that reading is the owner's to decide). Anything
+          less changes nothing and says nothing, as before. An intent of this
+          process in any other status may still be in flight and is not
+          judged;
+        * one an EARLIER process left: by the proposal-store ladder, in
+          order -
+          no proposal recorded and none in the store carries this intent id
           -> nothing was ever proposed;
-        * its proposal is PENDING -> reject it ('never approved'), nothing
-          was placed; REJECTED/EXPIRED -> never approved;
-        * approve was reached (APPROVED/EXECUTED/FAILED): adopt any order ids
-          the proposal recorded, otherwise resolve only when the trader's
-          intent-scoped snapshot says ``retry_safe`` (its journal claim is
-          RETRYABLE with zero reserved orders). Anything less stays UNKNOWN
-          and is explained once, naming the operator commands.
+          its proposal is PENDING -> reject it ('never approved'), nothing
+          was placed - unless that swap is lost, in which case the row is
+          read again; REJECTED/EXPIRED -> never approved;
+          approve was reached (APPROVED/EXECUTED/FAILED): adopt any order ids
+          the proposal recorded, otherwise ask the trader as above;
+          the recorded proposal is gone, or the row that carries its number
+          was not created for this intent (that row is never rejected, its
+          order ids are never adopted, its status is never evidence): ask
+          the trader as above.
+          Anything less stays unresolved and is explained once, naming the
+          operator commands.
         """
         payload = intent['payload']
         if intent['kind'] != 'OPEN' or intent['status'] in TERMINAL or payload.get('order_ids'):
             return
-        if not predates_process(getattr(self, '_started_at', None), payload.get('intent_created_at')):
+        earlier = predates_process(getattr(self, '_started_at', None), payload.get('intent_created_at'))
+        if not earlier and intent['status'] != 'UNKNOWN':
             return  # possibly still in flight in this process; keep the reservation
         strategy, conid, intent_id = intent['strategy'], intent['conid'], intent['intent_id']
 
@@ -5299,6 +5317,21 @@ class AutoExecutor:
                 '`mmr strategies resolve-intent %s --reason "..." --attest`.',
                 intent_id, strategy, conid, why, strategy, conid, intent_id)
 
+        if not earlier:
+            # This process's own submission call has returned and left no
+            # broker order. The proposal store is not walked for it (its rows
+            # may still be moving under an approver of this process's own
+            # making); the trader's journal alone decides, and without its
+            # proof nothing changes and nothing is said - as before.
+            try:
+                stated, claim_status, reserved, observed = self._traders_statement(intent)
+                if stated is True and trader_proof('OPEN', True, claim_status, reserved, observed) == NEVER_SENT:
+                    resolve(f'its submission returned without a broker order and the trader reports its intent '
+                            f'claim {claim_status} with no reserved order')
+            except Exception:
+                pass  # proof that cannot be read is not proof
+            return
+
         try:
             store = self._proposal_store_or_none()
             if store is None:
@@ -5318,34 +5351,55 @@ class AutoExecutor:
                 if verdict == NEVER_PROPOSED:
                     resolve('no proposal was ever created for it')
                     return
+                claimed_elsewhere = None
                 if verdict == NEVER_APPROVED:
                     for pid, status in found:
-                        if status == 'PENDING':
-                            store.try_transition(int(pid), 'PENDING', 'REJECTED',
-                                                 rejection_reason='never approved; resolved on restart')
-                    resolve(f'its proposal(s) {[int(row[0]) for row in found]} were never approved')
-                    return
+                        if status == 'PENDING' and not store.try_transition(
+                                int(pid), 'PENDING', 'REJECTED',
+                                rejection_reason='never approved; resolved on restart'):
+                            # The swap was lost (BUG-41): somebody moved the
+                            # row between the read and the write. REJECTED or
+                            # EXPIRED is still "never approved"; anything else
+                            # has been claimed for approval.
+                            row = store.get(int(pid))
+                            if row is None or row.status not in ('REJECTED', 'EXPIRED'):
+                                claimed_elsewhere = int(pid)
+                                break
+                    if claimed_elsewhere is None:
+                        resolve(f'its proposal(s) {[int(row[0]) for row in found]} were never approved')
+                        return
                 # Approval was reached: the oldest proposal that reached it is
                 # the intent's, and is judged exactly like a recorded one.
-                proposal_id = int(next(row[0] for row in found if approval_reached(row[1])))
+                proposal_id = (claimed_elsewhere if claimed_elsewhere is not None
+                               else int(next(row[0] for row in found if approval_reached(row[1]))))
                 self.intents.update(intent, proposal_id=proposal_id)
-            proposal = store.get(int(proposal_id))
-            statuses = tuple([] if proposal is None else [proposal.status])
-            # Order ids are only read from a proposal that reached approval.
-            recorded = ([int(oid) for oid in (proposal.order_ids or []) if int(oid) > 0]
-                        if proposal is not None and approval_reached(proposal.status) else [])
-            verdict = never_submitted_verdict(True, statuses, bool(recorded))
-            if verdict == PROPOSAL_MISSING:
-                unresolved(f'proposal #{proposal_id} is not in the proposal store')
-                return
-            status = statuses[0]
-            if verdict == NEVER_APPROVED:
-                if status == 'PENDING':
-                    store.try_transition(int(proposal_id), 'PENDING', 'REJECTED',
-                                         rejection_reason='never approved; resolved on restart')
+            # At most two reads of the recorded row: the second only after a
+            # PENDING -> REJECTED swap that was lost.
+            for _read in range(2):
+                proposal = store.get(int(proposal_id))
+                # A number is not an identity (BUG-82): the row that carries
+                # the recorded number is the intent's only if it was created
+                # for it. A row that was not is read no further - not its
+                # status, not its order ids - and is never rejected.
+                foreign = proposal is not None and not self._proposal_is_for(intent_id, proposal)
+                statuses = tuple([] if proposal is None or foreign else [proposal.status])
+                # Order ids are only read from a proposal that reached approval.
+                recorded = ([int(oid) for oid in (proposal.order_ids or []) if int(oid) > 0]
+                            if statuses and approval_reached(statuses[0]) else [])
+                verdict = never_submitted_verdict(True, statuses, bool(recorded))
+                if verdict != NEVER_APPROVED:
+                    break
+                status = statuses[0]
+                if status != 'PENDING':
+                    resolve(f'proposal #{proposal_id} is {status}; approval never happened')
+                    return
+                if store.try_transition(int(proposal_id), 'PENDING', 'REJECTED',
+                                        rejection_reason='never approved; resolved on restart'):
                     resolve(f'proposal #{proposal_id} was still PENDING (never approved); rejected')
                     return
-                resolve(f'proposal #{proposal_id} is {status}; approval never happened')
+                # The swap was lost (BUG-41): the row is read again.
+            else:
+                unresolved(f'proposal #{proposal_id} could not be rejected and still reads PENDING')
                 return
             if verdict == ORDER_IDS_RECORDED:
                 # The reply was lost but the proposal kept the physical ids:
@@ -5353,21 +5407,66 @@ class AutoExecutor:
                 self.intents.update(intent, status='UNKNOWN', order_ids=recorded)
                 self._reconcile_intent(intent)
                 return
-            snapshot = self._execution_snapshot(intent)  # the read _reconcile_intent just made, cached
-            retry_safe = snapshot.get('retry_safe')
-            # Only an affirmation can be contradicted: without one the
-            # snapshot's rows are not read (as before).
-            observed = (bool(self._matching_rows(intent, self._records(snapshot.get('orders', []))))
-                        if retry_safe else False)
-            verdict = never_submitted_verdict(True, statuses, bool(recorded), True, retry_safe, observed)
+            described = (f'proposal #{proposal_id} is {statuses[0]}' if statuses
+                         else f'proposal #{proposal_id} in the proposal store was not created for this intent'
+                         if foreign else f'proposal #{proposal_id} is not in the proposal store')
+            # Only the trader can answer now (ASK_TRADER): the intent-scoped
+            # snapshot, the read _reconcile_intent just made, cached.
+            stated, claim_status, _reserved, observed = self._traders_statement(intent)
+            verdict = never_submitted_verdict(True, statuses, bool(recorded), True, stated, observed)
             if verdict == RETRYABLE:
-                resolve(f'proposal #{proposal_id} is {status} and the trader reports its intent claim '
-                        f'RETRYABLE with no reserved order')
+                resolve(f'{described} and the trader reports its intent claim {claim_status or "ended"} with no '
+                        f'reserved order')
                 return
-            unresolved(f'proposal #{proposal_id} is {status} and the trader cannot prove no order was '
-                       f'reserved for it')
+            if verdict == PROPOSAL_MISSING:
+                unresolved(described)
+                return
+            unresolved(f'{described} and the trader cannot prove no order was reserved for it')
         except Exception as exc:
             unresolved(f'proof unavailable: {exc}')
+
+    def _traders_statement(self, intent: dict) -> tuple:
+        """What the trader's journal states about ``intent``'s claim, as read
+        from the intent-scoped snapshot: ``(never_sent, claim status, reserved
+        orders, an order for the intent is listed)``.
+
+        ``never_sent`` is the trader's own field (owner decision 18): its
+        journal holds a claim for the intent that ended REJECTED or RETRYABLE
+        with no reserved order. A trader that does not send the field is read
+        as before it existed: its ``retry_safe``, which says the same of a
+        RETRYABLE claim only. The statement is handed on as read - None when
+        the snapshot carries neither.
+
+        Only a statement can be contradicted: without one the snapshot's rows
+        are not read (as before) and no order is reported.
+        """
+        snapshot = self._execution_snapshot(intent)
+        stated = snapshot.get('never_sent')
+        if stated is None:
+            stated = snapshot.get('retry_safe')
+            status, reserved = ('RETRYABLE', 0) if stated is True else (None, None)
+        else:
+            claim = snapshot.get('intent_claim')
+            claim = claim if isinstance(claim, dict) else {}
+            status, reserved = claim.get('status'), claim.get('reserved_orders')
+            if not isinstance(status, str):
+                status = None
+            if not isinstance(reserved, int) or isinstance(reserved, bool):
+                reserved = None
+        observed = (bool(self._matching_rows(intent, self._records(snapshot.get('orders', []))))
+                    if stated else False)
+        return stated, status, reserved, observed
+
+    @staticmethod
+    def _proposal_is_for(intent_id: str, proposal) -> bool:
+        """Was this proposal row created for the intent ``intent_id``?
+
+        True only when the row's metadata carries exactly that
+        ``client_intent_id``. Another id, none, or metadata that is not a
+        mapping: it is not this intent's proposal.
+        """
+        metadata = getattr(proposal, 'metadata', None)
+        return isinstance(metadata, dict) and metadata.get('client_intent_id') == intent_id
 
     def _proposal_store_or_none(self):
         """The proposal store on this executor's DuckDB (the SDK uses the same file)."""
