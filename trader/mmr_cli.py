@@ -5047,15 +5047,24 @@ def _report_orders_left_working(mmr: MMR, placed_by_this_command=()) -> Optional
 def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     assume_yes = bool(getattr(args, 'yes', False))
     dry_run = bool(getattr(args, 'dry_run', False))
+    # Under --json the lines below go to standard error (the dispatcher routes
+    # the console there) and standard output used to stay EMPTY: a script that
+    # ran the liquidation learned its exit status and nothing else (BUG-358).
+    # It now gets ONE document, printed where the command ends - what the
+    # cancel-all answered, every position with its outcome, the positions not
+    # confirmed closed. A report: it is built from what the loop has already
+    # done and decides nothing.
     df = mmr.portfolio()
     if df.empty:
         console.print('[dim]No positions to close.[/dim]')
+        _close_all_document([], None, [], 'No positions to close.')
         return
 
     # Filter to non-zero positions
     df = df[df['position'] != 0].reset_index(drop=True)
     if df.empty:
         console.print('[dim]All positions are already flat.[/dim]')
+        _close_all_document([], None, [], 'All positions are already flat.')
         return
 
     import shlex
@@ -5080,6 +5089,8 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
 
     if dry_run:
         console.print('[dim]--dry-run: nothing placed[/dim]')
+        _close_all_document([_close_all_record(row, 'dry_run') for _, row in df.iterrows()], None, [],
+                            '--dry-run: nothing placed', dry_run=True)
         return
     ok = _confirm(f'\nClose all {len(df)} positions at market? (will cancel all open orders first) [y/N] ',
                   assume_yes)
@@ -5102,6 +5113,7 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     # still working when they are done are named below. A cancel-all that
     # ANSWERS, with a success or with a failure, is the flow it always was.
     cancel_raised = ''
+    cancel_report = None        # what an ANSWERED cancel-all said, for the --json document (BUG-358)
     try:
         result = mmr.cancel_all()
     except Exception as ex:
@@ -5115,10 +5127,12 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     else:
         if result.is_success():
             console.print('[green]All open orders cancelled[/green]')
+            cancel_report = {'success': True, 'error': None}
         else:
             # The server's words, printed as text. Read as markup, a refusal with a
             # "[/...]" in it raised here, before any close had been sent.
             _print_words(f'Warning: cancel-all failed: {result.error}', 'yellow')
+            cancel_report = {'success': False, 'error': _words_of(result.error)}
 
     # Close each position — skip_risk_gate because this is a liquidation command.
     # Pass _pos_size to avoid re-fetching portfolio for each position.
@@ -5129,6 +5143,7 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
     # close that raised (BUG-76).
     not_confirmed = []
     placed_by_this_command: set = set()     # read only when the cancel-all raised
+    records: list = []          # one per position, for the --json document (BUG-358)
     for _, row in df.iterrows():
         symbol = row['symbol']
         try:
@@ -5136,6 +5151,9 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
                 not_confirmed.append(str(symbol))
                 _print_words(f'Close {symbol}: failed — the position size could not be read '
                              f'({row["position"]}); no order was built for it - {by_name(symbol)}', 'red')
+                records.append(_close_all_record(row, 'refused', confirmed=False, not_submitted=True, error=(
+                    f'the position size could not be read ({row["position"]}); no order was built for it - '
+                    f'{by_name(symbol)}')))
                 continue
             con_id = int(row['conId']) if row.get('conId') else None
             pos_size = float(row['position'])
@@ -5176,12 +5194,14 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
                 # orders (BUG-206), the server's line that names them.
                 for line in _cut_report(result)[0]:
                     _print_words(f'  cut: {line}', 'yellow')
+                records.append(_close_all_placed(row, result, by_strategy, confirmed=not not_sent))
             else:
                 not_confirmed.append(str(symbol))
                 # As text: read as markup, a refusal with a "[/...]" in it raised
                 # out of this loop - the positions after it were never attempted,
                 # with every working order already cancelled.
                 _print_words(f'Close {symbol}: failed — {_close_failure_words(result)}', 'red')
+                records.append(_close_all_failed(row, result))
         except Exception as ex:
             # A close that RAISED - a reply that is no answer, an executor that
             # could not be asked - is not a reason to leave the positions after
@@ -5194,16 +5214,27 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
                              f'(the order may have been placed; check `mmr orders`)', 'red')
             except Exception:
                 pass                    # a report that cannot be printed ends nothing either
+            records.append(_close_all_record(row, 'unknown', confirmed=False,
+                                             error=_words_of(f'{type(ex).__name__}: {_words_of(ex)}')))
     closes_said = (f'close-all-positions: {len(not_confirmed)} of {len(df)} position(s) NOT confirmed closed: '
                    f'{", ".join(not_confirmed)}. Check `mmr orders` and `mmr portfolio` before closing again.'
                    ) if not_confirmed else ''
     if not cancel_raised:
-        if not_confirmed:
+        if _json_mode:
+            # ONE document: `print_status` would print a second one (BUG-358).
+            _close_all_document(records, cancel_report, not_confirmed,
+                                closes_said or f'close-all-positions: the close of each of {len(df)} '
+                                               f'position(s) was sent')
+        elif not_confirmed:
             print_status(closes_said, success=False)
         return
     # The cancel-all raised: ONE read of the trader's orders, after the last
     # close, names what is still working. Nothing is cancelled or sent again,
     # and the exit status is 1 whatever the closes answered.
+    # (Under --json this path prints the document it printed before BUG-358 -
+    # `success` false and this message, which names the positions not
+    # confirmed and the orders left working. The per-position list is not in
+    # it: what `cancel_all` should say for a call that raised is not decided.)
     listed = _report_orders_left_working(mmr, placed_by_this_command)
     if listed is None:
         how_many = 'the list of orders left working could not be read - look at `mmr orders`'
@@ -5215,6 +5246,94 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
                                  f'answered as submitted.')
                  + f' The cancel-all step raised ({cancel_raised}) and was not asked for again: whether it '
                    f'cancelled the working orders is unknown; {how_many}.', success=False)
+
+
+def _words_of(value) -> Optional[str]:
+    """``value`` as text for a report, or None when it has none. Never raises."""
+    try:
+        return str(value)
+    except Exception:
+        return None
+
+
+def _close_all_record(row, outcome: str, **more) -> dict:
+    """One position of the `--json close-all-positions` document: its symbol,
+    conId, size and side as the portfolio row states them, and ``outcome``
+    (BUG-358). A size that is no finite number has neither a size nor a side.
+    A REPORT: it never raises - a field that cannot be read is null."""
+    record: dict = {'symbol': None, 'conId': None, 'size': None, 'side': None, 'outcome': outcome}
+    try:
+        from trader.trading.close_order import finite_size
+        record['symbol'] = str(row['symbol'])
+        record['conId'] = int(row['conId']) if row.get('conId') else None
+        size = finite_size(row['position'])
+        if size is not None:
+            record['size'], record['side'] = abs(size), 'LONG' if size > 0 else 'SHORT'
+    except Exception:
+        pass
+    record.update(more)
+    return record
+
+
+def _close_all_placed(row, result, by_strategy: list, confirmed: bool) -> dict:
+    """The record of a close that was answered with a success: ``submitted``
+    with the order id for a direct order, ``strategy`` when the position was
+    handed whole to its strategy's executor(s) - whose reports, each with its
+    status, are in ``strategy_closes`` either way. The note of a close that
+    was only partly placed, the line of one sent smaller behind other orders
+    and the size sent are added when the reply has them. Never raises."""
+    try:
+        direct = not by_strategy or getattr(result, 'obj', None) is not None
+        more: dict = {'confirmed': bool(confirmed)}
+        if direct:
+            more['order_id'] = getattr(getattr(getattr(result, 'obj', None), 'order', None), 'orderId', None)
+        if by_strategy:
+            more['strategy_closes'] = list(by_strategy)
+        only_part = getattr(result, 'close_only_reduces', None)
+        if isinstance(only_part, str) and only_part:
+            more['notes'] = [only_part]
+        cut_lines = _cut_report(result)[0]
+        if cut_lines:
+            more['cut'] = cut_lines
+        sent = _close_size_sent(result)
+        if sent is not None:
+            more['quantity_sent'] = sent
+        return _close_all_record(row, 'submitted' if direct else 'strategy', **more)
+    except Exception:
+        return _close_all_record(row, 'submitted', confirmed=bool(confirmed))
+
+
+def _close_all_failed(row, result) -> dict:
+    """The record of a close that was answered with a failure: ``refused``
+    when the reply states that nothing was sent, ``unknown`` when it says the
+    order may be working (the SDK's and the trader's ``UNKNOWN:``), ``failed``
+    for any other - each with the words the command printed. Never raises."""
+    try:
+        nothing_sent = getattr(result, 'not_submitted', False) is True
+        words = _words_of(_close_failure_words(result))
+        outcome = ('refused' if nothing_sent
+                   else 'unknown' if isinstance(words, str) and words.startswith('UNKNOWN') else 'failed')
+        return _close_all_record(row, outcome, confirmed=False, not_submitted=nothing_sent, error=words)
+    except Exception:
+        return _close_all_record(row, 'failed', confirmed=False)
+
+
+def _close_all_document(positions: list, cancel_all, not_confirmed: list, message: str, **more) -> None:
+    """Under --json, print the ONE document of `close-all-positions` on
+    standard output (BUG-358); in text mode, nothing. ``success`` is false -
+    and the exit status 1, as in text mode - exactly when a position is not
+    confirmed closed. A document that cannot be written is not allowed to
+    end the command with an exception: the closes have been sent by then."""
+    if not _json_mode:
+        return
+    document = {'success': not not_confirmed, 'cancel_all': cancel_all, 'positions': positions,
+                'not_confirmed': [str(symbol) for symbol in not_confirmed], 'message': message, **more}
+    try:
+        print(_json_dumps(document))
+    except Exception as ex:
+        _set_exit_code(1)
+        print(_json_dumps({'success': False, 'message': f'close-all-positions: the report could not be written '
+                                                        f'({type(ex).__name__}); see standard error for each close'}))
 
 
 def _whole_con_ids(values) -> set:
