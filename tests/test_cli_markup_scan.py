@@ -59,6 +59,17 @@ OWN_WORDS_CALLS = frozenset({
     # its own heading and escapes the service's words (the journal's `error`).
     # Held where it runs by tests/test_cli_foreign_text_printed.py.
     'execution_journal_status_lines',
+    # Integration, batch 12: two more of the same kind, added to `mmr status`
+    # by units built beside this scan (C97, BUG-195: the configuration in
+    # force; C98, BUG-250: failed self-checks). Each composes its own coloured
+    # heading and passes every word it was given through ``escape`` (read in
+    # the source when they met this scan: `{escape(said)}` /
+    # `{escape(filter_row[1])}` and nothing else interpolated beside a colour
+    # name the function itself chose - rule A holds those strings). Printed in
+    # `_dispatch` through the loop variable `line`, which the journal's and the
+    # recovery lines share: unlisted, they made all four prints read as foreign.
+    'configuration_status_lines',
+    'failed_self_check_lines',
 })
 #: Methods whose result is a number or a date text whatever the receiver.
 _NUMBER_METHODS = frozenset({'strftime', 'isoformat', 'total_seconds', 'count', 'timestamp'})
