@@ -253,6 +253,75 @@ class _PutBack(tuple):
         return put_back
 
 
+def _after_a_failed_put_back(trader: Any, displaced: list, symbol: str) -> str:
+    """How the sentence about exits that COULD NOT BE RESTORED ends: by
+    what is working for the instrument at this moment (BUG-220).
+
+    It used to end "— <symbol> IS UNPROTECTED." whatever was working,
+    written from the list of lost ids alone. Two states made that false:
+
+      * a take-profit that could not be put back beside its stop (the
+        two legs of a filled bracket are 200 shares of exits on 100
+        held): the stop IS working again;
+      * a replacement the broker in fact took, read as a rejection (a
+        warning that is no notice): putting the old stop back asks for
+        the replacement's cancel, and when that cancel is not confirmed
+        the old stop is "lost" - while the replacement may still be
+        working.
+
+    So the stops on the side of the exits that were cancelled are read
+    once more, every working order of the instrument (the replacement
+    that was judged rejected included):
+
+      * a stop (STP / TRAIL ...) the broker reports working is named;
+      * else a stop whose cancel was requested and has not been seen to
+        end is named, and whether the instrument has a stop is called
+        NOT CONFIRMED;
+      * else - no stop working - the sentence ends as it always did.
+
+    A read that cannot be made (no reader, an order book that cannot be
+    read, an entry without an instrument) ends the sentence as it always
+    did as well: UNPROTECTED is the alarm, and it is withdrawn only on
+    evidence. Nothing is placed, cancelled or waited for, and the words
+    bring in none a reply is filed by.
+    """
+    unprotected = f' — {symbol} IS UNPROTECTED.'
+    try:
+        from trader.trading.executioner import _order_words
+        reader = getattr(trader, 'every_working_order', None)
+        if not callable(reader):
+            return unprotected
+        ended_elsewhere = getattr(trader, 'ended_elsewhere', None)
+        sides: dict = {}
+        for d_contract, d_order, _remaining in displaced:
+            sides.setdefault((int(d_contract.conId), str(d_order.action).upper()), d_contract)
+        working, cancel_asked = [], []
+        for (_conid, action), d_contract in sides.items():
+            for trade in reader(d_contract):
+                order = trade.order
+                if (str(order.action).upper() != action
+                        or not str(order.orderType).upper().startswith(('STP', 'TRAIL'))
+                        or (callable(ended_elsewhere) and ended_elsewhere(trade) is True)):
+                    continue
+                named = (f'order {order.orderId} '
+                         f'({_order_words(trade.contract, order, num(order.totalQuantity, 0.0))})')
+                status = trade.orderStatus.status
+                if status in ('Submitted', 'PreSubmitted'):
+                    working.append(named)
+                elif status == 'PendingCancel':
+                    cancel_asked.append(named)
+        if working:
+            return f'. Working for {symbol} now: {", ".join(working)}.'
+        if cancel_asked:
+            return (f'. A cancel was requested for {", ".join(cancel_asked)} and its end has not been seen: '
+                    f'it may still be working or may already be gone, so whether {symbol} has a working stop '
+                    f'is NOT CONFIRMED - check `mmr orders`.')
+    except Exception as ex:
+        logging.error('could not read what is working for %s after a failed put-back (the reply says '
+                      'UNPROTECTED, as it did before this read existed): %s', symbol, ex)
+    return unprotected
+
+
 def _split_at_the_look(trader: Any, contract: Any, action: str, quantity: Any) -> SplitPlan:
     """``trader.split_for_order(contract, action, quantity)``, asked for the
     look before the order lock: the same resolver, the same answer and the
@@ -8254,8 +8323,10 @@ class Trader():
         if restored:
             text += f' Previous protective order(s) re-placed as {restored}.'
         if lost:
+            # What is working NOW decides the end of the sentence, not the
+            # list of lost ids alone (BUG-220; a read, nothing more).
             sentence = (f' PREVIOUS PROTECTION {lost} WAS CANCELLED AND COULD NOT BE '
-                        f'RESTORED — {symbol} IS UNPROTECTED.')
+                        f'RESTORED{_after_a_failed_put_back(self, displaced, symbol)}')
             if _PUT_BACK_ON_REJECTION.get():
                 # The operator's approve: the reply carries this sentence and
                 # nothing else writes it to the trader's log. Before exits
