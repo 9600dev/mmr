@@ -56,6 +56,7 @@ from trader.trading.executioner import (
     position_for_the_log,
 )
 from trader.trading.executioner import EXCHANGE_RATES_UNREADABLE, exchange_rates_unreadable
+from trader.trading.executioner import take_cuts
 from trader.trading.portfolio import Portfolio
 from trader.trading.strategy import Strategy, StrategyConfig, StrategyState
 from typing import Any, Callable, cast, Dict, List, NamedTuple, Optional, Tuple, Union
@@ -2126,9 +2127,23 @@ class Trader():
             try:
                 # Inside the try: whatever happens here, the owner is reset.
                 self._discard_unread_displaced()
+                self._discard_unread_cuts()
                 yield
             finally:
                 self._order_lock_owner = None
+
+    def _discard_unread_cuts(self) -> None:
+        """Drop the record of a cut-down exit (``executioner.take_cuts``) that
+        an EARLIER workflow left unread, so that the request now taking the
+        order lock is never told about another request's cut (BUG-206).
+        Nothing is logged at the level of a fault: the cut was said at
+        WARNING when it was made, with the orders that held the difference,
+        and a path that does not report cuts (the resize trim, a put-back)
+        leaves its record here by design. Never raises (it runs at the start
+        of every placement, exits included)."""
+        left = take_cuts(getattr(self, 'executioner', None))
+        if left:
+            logging.debug('discarded %d unread record(s) of a cut-down exit left by an earlier placement', len(left))
 
     def _discard_unread_displaced(self) -> None:
         """Drop, loudly, a displaced-exit record an EARLIER workflow left unread.
@@ -3632,7 +3647,20 @@ class Trader():
 
         Never raises: the report is extra information on a reply and must not
         replace it.
+
+        It also says, in the reply's ``cut``, that the exit went out SMALLER
+        than it was asked for and which orders hold the rest (BUG-206) - for
+        a reply that placed it (a success, or a position-crossing order whose
+        reduction went out). The record is read either way, so that it is
+        never left for a later request.
         """
+        cuts = take_cuts(getattr(self, 'executioner', None))
+        try:
+            if cuts and (result.is_success() or (isinstance(result.obj, dict) and 'reduction' in result.obj)):
+                setattr(result, 'cut', cuts)
+        except Exception as ex:
+            logging.error('place_expressive_order: could not report that the exit was sent smaller than asked '
+                          '(its result stands as it is): %s', ex)
         try:
             executioner = getattr(self, 'executioner', None)
             if executioner is None or not hasattr(executioner, 'pop_displaced'):
@@ -6490,6 +6518,10 @@ class Trader():
             observable.pipe(ops.take(1)).subscribe(Observer(on_next=on_next, on_error=on_error, on_completed=lambda: None))
             await task.wait()
             displaced = self.executioner.pop_displaced() if hasattr(self.executioner, 'pop_displaced') else []
+            # Whether THIS protective order went out smaller than asked
+            # (BUG-206). Read here, before any put-back below passes through
+            # the chokepoint again, and reported by the accepted branch only.
+            cuts = take_cuts(getattr(self, 'executioner', None))
 
             if not result_trade:
                 # Coordination may already have cancelled the working stop this
@@ -6533,6 +6565,12 @@ class Trader():
                     ok.warnings = describe_displaced(displaced)
                     for line in ok.warnings:
                         logging.warning('place_standalone_order: %s', line)
+                if cuts:
+                    # The stop covers less than was asked: other working
+                    # orders, or an earlier send IB has not confirmed, hold
+                    # the rest. Said in a field of its own - `warnings` is
+                    # read as "replaced", the word for a cancelled exit.
+                    setattr(ok, 'cut', cuts)
                 return ok
 
             symbol = getattr(contract, 'symbol', '?')
@@ -6795,6 +6833,10 @@ class Trader():
                 displaced, unlisted = [], True
             if not isinstance(displaced, list):
                 displaced = []
+            # ... and whether its exit went out smaller than asked (BUG-206).
+            # Read here whatever the result is, so that the record is never
+            # left for a later request; handed over for a PLACED order only.
+            cuts = take_cuts(getattr(self, 'executioner', None))
             if not result.is_success():
                 error = str(result.error)
                 not_submitted = getattr(result, 'not_submitted', False) is True
@@ -6815,6 +6857,7 @@ class Trader():
                 # neither reads the executioner's record for this order nor
                 # has anything it could re-place.
                 setattr(failure, 'displaced', [])
+                setattr(failure, 'cut', [])
                 return failure
             observable = rx.of(cast(Trade, result.obj))
             if hasattr(result, 'execution_outcome'):
@@ -6822,6 +6865,9 @@ class Trader():
             setattr(observable, 'client_intent_id', getattr(result, 'client_intent_id', intent_id))
             # What a placed order cancelled, for the reply's warnings.
             setattr(observable, 'displaced', displaced)
+            # Handed over ALWAYS (empty when nothing was cut), so that the RPC
+            # wrapper does not read the executioner's record for this order.
+            setattr(observable, 'cut', cuts)
             if unlisted:
                 # ... and that the list could not be read: one warning.
                 setattr(observable, 'displaced_unlisted', True)

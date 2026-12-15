@@ -362,6 +362,19 @@ class TraderServiceApi(RPCHandler):
             executioner = getattr(self.trader, 'executioner', None)
             if executioner is not None and hasattr(executioner, 'pop_displaced'):
                 displaced = executioner.pop_displaced()
+        # ... and whether the exit went out SMALLER than it was asked for,
+        # because other working orders or an unconfirmed earlier send hold the
+        # rest (BUG-206). Handed over by the trader in the same way, read
+        # under its own order lock; a trader that hands nothing over (one
+        # running without a durable journal) names no cut, and its record is
+        # dropped when the next workflow takes the lock. It goes on the reply
+        # of a PLACED order, as `cut` - a field of its own: `warnings` is
+        # where cancelled exits are named, and the command line prints them
+        # as "replaced". Nothing here can cost the reply.
+        cuts = getattr(observable, 'cut', None)
+        if (result is not None and result.is_success() and isinstance(cuts, list)
+                and cuts and all(isinstance(cut, dict) for cut in cuts)):
+            result.cut = cuts
         # The one warning a PLACED direct order carries when the working exits it
         # cancelled could not be read or described (BUG-224).
         exits_not_listed = ('working exit order(s) may have been cancelled to make room for this order and '
