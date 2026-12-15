@@ -64,19 +64,23 @@ the same book gets, on both trees, when it is the book at the moment of the
 request.
 """
 import asyncio
+import logging
 import os
 from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from ib_async import Contract, Order, OrderStatus, Trade
 from ib_async.order import OrderState
 
 from ib3_harness import PLACE_ORDER
+from test_deferral_names_own_unacknowledged_order import _an_own_limit_just_sent
 from test_coordination_wire_identity import (  # noqa: F401 - ``desk`` is a fixture
     AAA, CANCEL_ORDER, OTHER_CLIENT, OWN, REQ_ALL_OPEN_ORDERS, TWS, desk)
 from trader.listeners.ibreactive import single_flight
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading import executioner as executioner_module
-from trader.trading.executioner import TradeExecutioner
+from trader.trading.executioner import TradeExecutioner, WorkingOrdersUnreadableError
 
 TREE = os.environ.get('MMR_D37B_TREE', 'now')
 THEIRS, ALSO_THEIRS = 41, 42
@@ -676,3 +680,147 @@ def test_the_bound_of_the_reread_is_a_documented_wait_of_the_placement_path():
     assert TradeExecutioner.placement_deadline_s() == without + TradeExecutioner.OPEN_ORDER_REREAD_TIMEOUT_S == 27.0
     assert TradeExecutioner.placement_deadline_s() < 30.0, "the SDK's own RPC timeout"
 
+
+# --------------------------------------------------------------------------- what the review found held by no test
+
+@needs_this_half
+@pytest.mark.asyncio
+@pytest.mark.parametrize('their_order_has_ended,read', [(False, 'working_trades'),
+                                                        (True, 'unobserved_reduction_quantity')])
+async def test_a_book_that_cannot_be_read_after_the_reread_is_a_clean_deferral(desk, their_order_has_ended, read):  # noqa: F811
+    """Nothing has been cancelled or sent when the book is read again after
+    the re-read, so a book that cannot be read then is DEFERRED - retryable -
+    exactly as at the pass's first read: not UNKNOWN (which nothing retries),
+    and not the reader's own error."""
+    d = desk()
+    stop = await d.protect(AAA, 60, owner='')
+    await (_ended_since if their_order_has_ended else _listed_at_connect)(d, quantity=40)
+    reread = d.trader.reread_all_open_orders
+
+    async def then_the_book_is_unreadable(timeout):
+        answer = await reread(timeout)
+
+        def unreadable(*_args):
+            raise WorkingOrdersUnreadableError('UNKNOWN: broker open orders are not readable')
+
+        if read == 'working_trades':
+            d.trader.working_trades = unreadable
+        else:
+            async def asked(*_args):
+                unreadable()
+            d.trader.unobserved_reduction_quantity = asked
+        return answer
+
+    d.trader.reread_all_open_orders = then_the_book_is_unreadable
+    mark = _mark(d)
+
+    result = await d.exit(AAA, 100, 'global')
+
+    assert not result.is_success()
+    assert str(result.error).startswith('DEFERRED: SELL 100 not placed: broker open orders are not readable; '
+                                        'retry once the broker order book is readable'), result.error
+    assert 'UNKNOWN' not in str(result.error)
+    assert _outcome(d, result, mark)[1:3] == ([], [READ]) and d.gateway.cancels == []
+    assert stop.orderStatus.status == 'PreSubmitted'
+
+
+def _clamp_warnings(caplog):
+    return [record.getMessage() for record in caplog.records
+            if record.levelno == logging.WARNING and record.getMessage().startswith('reduction SELL 100 clamped to 60')]
+
+
+@needs_this_half
+@pytest.mark.asyncio
+async def test_the_warning_for_a_cut_exit_says_the_reread_did_not_complete(desk, caplog):  # noqa: F811
+    """Rule 5, for an exit that was CUT: in this half the WARNING is the one
+    place that says the cut was made on a view no read confirmed."""
+    d = desk()
+    with caplog.at_level(logging.WARNING):
+        outcome = await a_close_beside_our_stop_when_the_reread_does_not_complete(d)
+
+    assert outcome == ('placed', [(SELL, 60, 'MKT')], [READ, CANCEL, ORDER], False)
+    said = _clamp_warnings(caplog)
+    assert len(said) == 1 and said[0].endswith(f'unconfirmed sends; {NOTE}'), said
+
+
+@needs_this_half
+@pytest.mark.asyncio
+async def test_the_warning_for_an_exit_cut_after_a_complete_reread_does_not_say_so(desk, caplog):  # noqa: F811
+    d = desk()
+    with caplog.at_level(logging.WARNING):
+        outcome = await a_close_beside_our_stop_and_their_working_order(d)
+
+    assert outcome == ('placed', [(SELL, 60, 'MKT')], [READ, CANCEL, ORDER], False)
+    said = _clamp_warnings(caplog)
+    assert len(said) == 1 and said[0].endswith('unconfirmed sends') and NOTE not in said[0], said
+
+
+@needs_this_half
+@pytest.mark.asyncio
+async def test_the_deferral_behind_this_owners_own_unacknowledged_order_says_the_reread_did_not_complete(desk):  # noqa: F811
+    """Rule 5, in the other DEFERRED answer the coordinator has. The
+    operator's SELL 100 limit is just sent and not acknowledged; client 9's
+    SELL 40 under the operator's own name is listed by an all-clients read,
+    so the pass reads again - and IB does not answer."""
+    d = desk()
+    limit = await _an_own_limit_just_sent(d)
+    await _listed_at_connect(d, quantity=40, owner='')
+    _ib_does_not_answer_an_open_order_read(d)
+    mark = _mark(d)
+
+    result = await d.exit(AAA, 40, 'global')
+
+    error = str(result.error)
+    assert not result.is_success() and _outcome(d, result, mark)[1:3] == ([], [READ])
+    assert f"this owner's own working order(s) [{limit.order.orderId} (100, intent " in error, error
+    assert error.endswith(f'(`mmr reservations` lists them while they wait); {NOTE}'), error
+
+
+def _a_coordinator_whose_trader_has_the_client_id(client_id):
+    """The stub-trader idiom of tests/invariants/test_reduction_coordination.py:
+    100 held, client 9's working SELL 100 of another owner."""
+    contract = Contract(secType='STK', conId=4391, symbol='AMD', exchange='SMART', currency='USD')
+    theirs = Trade(contract, Order(orderId=THEIRS, clientId=OTHER_CLIENT, action='SELL', totalQuantity=100.0,
+                                   orderType='STP', auxPrice=1.0, orderRef='orb_theirs'),
+                   OrderStatus(orderId=THEIRS, status='Submitted', remaining=100.0))
+    trader = MagicMock()
+    trader.unobserved_reduction_quantity = AsyncMock(return_value=0.0)
+    trader._signed_position = MagicMock(return_value=100.0)
+    trader.working_trades = lambda contract: [theirs]
+    trader.ended_elsewhere = MagicMock(return_value=False)
+    trader.reread_all_open_orders = AsyncMock(return_value=[theirs])
+    trader.trading_runtime_ib_client_id = client_id
+    coordinator = TradeExecutioner()
+    coordinator.connect(trader)
+    order = Order(action='SELL', totalQuantity=100.0, orderType='MKT', orderRef='global')
+    return coordinator, trader, contract, order
+
+
+@needs_this_half
+@pytest.mark.asyncio
+@pytest.mark.parametrize('client_id', [None, True, '7', 7.0, MagicMock()],
+                         ids=['none', 'a bool', 'text', 'a float', 'a mock'])
+async def test_a_trader_whose_client_id_cannot_be_read_makes_no_reread(client_id):
+    """Rule 4. Who placed an order is told apart by this trader's client id.
+    One that cannot be read tells nothing apart: every order is treated as
+    it always was, and no all-clients read is made for it."""
+    coordinator, trader, contract, order = _a_coordinator_whose_trader_has_the_client_id(client_id)
+
+    with pytest.raises(RuntimeError, match='^DEFERRED: SELL 100 not placed') as refused:
+        await coordinator._coordinate_reduction(contract, order)
+
+    trader.reread_all_open_orders.assert_not_awaited()
+    assert NOTE not in str(refused.value)
+
+
+@needs_this_half
+@pytest.mark.asyncio
+async def test_the_same_trader_with_a_client_id_makes_the_one_reread():
+    """The control for the test above: with a whole-number client id the
+    same book is one of rule 3."""
+    coordinator, trader, contract, order = _a_coordinator_whose_trader_has_the_client_id(OWN)
+
+    with pytest.raises(RuntimeError, match='^DEFERRED: SELL 100 not placed'):
+        await coordinator._coordinate_reduction(contract, order)
+
+    trader.reread_all_open_orders.assert_awaited_once()
