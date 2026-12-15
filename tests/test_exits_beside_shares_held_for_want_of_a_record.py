@@ -50,6 +50,20 @@ In no cell is an exit cut down with the change, and in no cell is a working
 order cancelled that the tree before leaves working (the cancels with the
 change are a subset of the cancels before it).
 
+ONCE ITS OWNER'S OWN STOP HAS BEEN CANCELLED FOR IT (the second table, at the
+end of the file) an exit is sized as the tree before sizes it, in all three
+journal states: the wait is decided before any cancel, and "cancel nothing"
+can no longer be had once one has been made. Two ways there. The claim is in
+its first thirty seconds when the exit meets it (nothing is held for want of
+a record yet, so its owner's stop is displaced for it as it always was) and
+passes its grace while that cancel is being confirmed. Or the exit was let on
+(the close of 50 above) and part of the displaced stop fills while it is
+being cancelled. Cut to what such shares leave - what the first version of
+this change did there - a close of 100 went out as 60 and a protective stop
+over 100 as a stop over 60, each after its owner's stop of 60 had been
+cancelled, and the close of 50 as 40. The claim itself stays reserved for
+every later evaluation.
+
 NOT HERE, because the answer does not cover it and the change does not touch
 it: a legacy claim (no instrument of its own) absent after the replay is still
 retired with no audit row; a claim in its first thirty seconds, and every
@@ -138,11 +152,11 @@ def _journal(server, state):
         yield
 
 
-async def _claim(server, clock, stop_of=None):
-    """The send that never arrived, thirty-one seconds old, with the process's
-    census filled by an evaluation made while it was plainly reserving. With
-    ``stop_of`` that owner ('operator', or a strategy's name) also has a
-    protective SELL 60 working beside it."""
+async def _claim(server, clock, stop_of=None, age=GRACE + 1):
+    """The send that never arrived, ``age`` (thirty-one) seconds old, with the
+    process's census filled by an evaluation made while it was plainly
+    reserving. With ``stop_of`` that owner ('operator', or a strategy's name)
+    also has a protective SELL 60 working beside it."""
     server._execution_replay_completed_epoch = clock.now - 10
     sent = await uncertain_stop(server)
     clock.now += 1
@@ -152,7 +166,7 @@ async def _claim(server, clock, stop_of=None):
         stop = await server.place_standalone_order(_stock(), 'SELL', 60, 'STP', aux_price=8,
                                                    client_intent_id='own-stop', **named)
         assert stop.is_success(), stop.error
-    clock.now += GRACE
+    clock.now += age - 1
     return sent.orderId
 
 
@@ -264,18 +278,20 @@ EXPECTED = {'healthy': WHOLE, 'write-fails': HELD_FOR_WANT_OF_THE_RECORD, 'unrea
 @pytest.mark.asyncio
 @pytest.mark.parametrize('exit_', sorted(EXITS))
 @pytest.mark.parametrize('state', sorted(EXPECTED))
-async def test_what_an_exit_sends_beside_a_send_that_never_arrived(book, clock, state, exit_):
+async def test_what_an_exit_sends_beside_a_send_that_never_arrived(book, clock, state, exit_, caplog):
     stop_of, place = EXITS[exit_]
     server = book()
     await _claim(server, clock, stop_of=stop_of)
     before = len(server.placed)
 
-    with _journal(server, state):
+    with _journal(server, state), caplog.at_level(logging.WARNING):
         result = await place(server)
 
     record = _record(f'{state} / {exit_}', dict(
         answer=_answer(result), sent=_sent(server, before), cancelled=_cancelled(server), working=_working(server)))
     assert record == EXPECTED[state][exit_]
+    # No cell of this table is an order sized without the held shares (the second table has those).
+    assert 'is not cut down for' not in caplog.text
     if record['answer'][1] == 'DEFERRED':
         assert result.not_submitted is True, 'a deferral sent nothing, and says so'
 
@@ -417,3 +433,185 @@ async def test_an_order_that_cannot_be_shown_to_fit_beside_them_waits_and_is_not
     # The journal healthy: the claim is retired with its record and the order needs no position read, as before.
     await server.executioner._coordinate_reduction(_stock(), order)
     assert float(order.totalQuantity) == 60
+
+
+# ---------------------------------------------------------------------------
+# Once its owner's own stop has been cancelled for it, an exit is sized as it
+# always was: it is not cut down for shares held for want of their record
+# ---------------------------------------------------------------------------
+
+STATES = sorted(EXPECTED)
+ALMOST = GRACE - 0.5     # the claim's age when the exit meets it; the cancel below takes one second
+
+
+def _the_cancel_takes_a_second(server, clock):
+    """The claim passes its grace while the exit's owner's stop is being
+    cancelled: the evaluation made after the cancel is the first that would
+    release it."""
+    plain = server.client.ib.cancelOrder.side_effect
+
+    def cancel_and_age(order):
+        clock.now += 1.0
+        return plain(order)
+    server.client.ib.cancelOrder.side_effect = cancel_and_age
+
+
+async def _still_reserved_until_the_journal_writes_its_record(server, state):
+    """The exit went out at its size, and the claim was not released by that:
+    it reserves on the next evaluation of the outage, the journal holds it
+    unsettled with no settlement row, and the first evaluation that can write
+    retires it with its one record."""
+    journal = server.server_order_journal()
+
+    def claim():
+        return [row['settled'] for row in journal.reservations(server.ib_account)
+                if row['intent_id'] == 'uncertain-stop']
+    if state != 'healthy':
+        with _journal(server, state):
+            assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 40
+            flagged, = server._unobserved_reservation_detail
+            assert flagged['release_unrecorded'] == WHY[state] and flagged['intent_id'] == 'uncertain-stop'
+        assert journal.settlements(server.ib_account) == [] and claim() == [0]
+        assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 0
+    audit, = journal.settlements(server.ib_account)
+    assert (audit['actor'], audit['evidence']['rule']) == ('trader_service:automatic', 'phantom-own-session')
+    assert claim() == []
+
+
+# name: (the owner of the working stop of 60, the exit, what both trees send in every journal state)
+AFTER_THE_CANCEL = {
+    'close': ('operator', lambda server: server.place_expressive_order(
+        _stock(), 'SELL', 100, LIMIT, client_intent_id='the-exit'),
+        dict(answer=[True, ''], sent=[['SELL', 100.0, 'LMT']], cancelled=['own-stop'],
+             working=[['the-exit', 100.0]])),
+    'operators-stop-over-the-position': ('operator', lambda server: server.place_standalone_order(
+        _stock(), 'SELL', 100, 'STP', aux_price=8, client_intent_id='new-stop'),
+        dict(answer=[True, ''], sent=[['SELL', 100.0, 'STP']], cancelled=['own-stop'],
+             working=[['new-stop', 100.0]])),
+    'strategys-stop-over-the-position': ('orb', lambda server: server.place_standalone_order(
+        _stock(), 'SELL', 100, 'STP', aux_price=8, order_ref='orb', client_intent_id='orb:stop:2'),
+        dict(answer=[True, ''], sent=[['SELL', 100.0, 'STP']], cancelled=['own-stop'],
+             working=[['orb:stop:2', 100.0]])),
+    'strategys-close': ('orb', lambda server: server.place_expressive_order(
+        _stock(), 'SELL', 100, {'order_type': 'MARKET'}, algo_name='orb', client_intent_id='orb:close:1'),
+        dict(answer=[True, ''], sent=[['SELL', 100.0, 'MKT']], cancelled=['own-stop'],
+             working=[['orb:close:1', 100.0]])),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('exit_', sorted(AFTER_THE_CANCEL))
+@pytest.mark.parametrize('state', STATES)
+async def test_an_exit_is_not_cut_down_for_a_claim_that_passes_its_grace_while_its_stop_is_cancelled(
+        book, clock, state, exit_, caplog):
+    """Long 100, the claim of 40 in its first thirty seconds, the exit's
+    owner's own stop of 60. Nothing is held for want of a record when the
+    exit meets the claim, so the stop is displaced for it, as always. The
+    claim is thirty seconds old before that cancel is confirmed. With the
+    record unwritable the exit went out as 60 - cut down, its stop cancelled;
+    the tree before sends 100, and so does this one."""
+    stop_of, place, whole = AFTER_THE_CANCEL[exit_]
+    server = book()
+    await _claim(server, clock, stop_of=stop_of, age=ALMOST)
+    before = len(server.placed)
+    _the_cancel_takes_a_second(server, clock)
+
+    with _journal(server, state), caplog.at_level(logging.WARNING):
+        result = await place(server)
+
+    record = _record(f'{state} / the claim passes its grace in the cancel / {exit_}', dict(
+        answer=_answer(result), sent=_sent(server, before), cancelled=_cancelled(server), working=_working(server)))
+    assert record == whole
+    # It is said, and only where it happened.
+    said = 'is not cut down for the 40 reserved by earlier send(s) the broker never reported'
+    assert (said in caplog.text) is (state != 'healthy')
+    await _still_reserved_until_the_journal_writes_its_record(server, state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', STATES)
+async def test_an_exit_let_on_is_not_cut_down_when_its_displaced_stop_fills_in_part(book, clock, state, caplog):
+    """The claim held for want of its record from the start. A close of 50
+    beside the operator's own stop of 60 is let on (the stop is displaced for
+    it anyway and 50 fit beside the 40). While the stop is being cancelled 20
+    of it fill: 80 are left. The tree before sends the 50; cut to what the 40
+    leave, 40 went out."""
+    server = book()
+    await _claim(server, clock, stop_of='operator')
+    before = len(server.placed)
+    stop, = server.working_trades(_stock())
+
+    def fill_in_part_then_cancel(order):
+        stop.orderStatus.filled = 20
+        stop.orderStatus.remaining = 40
+        stop.orderStatus.status = 'Cancelled'
+        server.inventory = 80
+        server.order_tracker.on_trade(stop)
+    server.client.ib.cancelOrder.side_effect = fill_in_part_then_cancel
+
+    with _journal(server, state), caplog.at_level(logging.WARNING):
+        result = await EXITS['close-50-beside-own-stop'][1](server)
+
+    record = _record(f'{state} / the displaced stop fills 20 in the cancel / close-50-beside-own-stop', dict(
+        answer=_answer(result), sent=_sent(server, before), cancelled=_cancelled(server), working=_working(server)))
+    assert record == dict(answer=[True, ''], sent=[['SELL', 50.0, 'LMT']], cancelled=['own-stop'],
+                          working=[['the-exit', 50.0]])
+    assert ('SELL 50 is not cut down for the 40 reserved' in caplog.text) is (state != 'healthy')
+    await _still_reserved_until_the_journal_writes_its_record(server, state)
+
+
+async def _a_send_that_never_arrives(server, intent, quantity):
+    acknowledged = server.client.subscribe_place_order.side_effect
+
+    async def missing_receipt(contract, order):
+        raise ConnectionError('simulated send outcome unavailable')
+    server.client.subscribe_place_order.side_effect = missing_receipt
+    result = await server.place_standalone_order(_stock(), 'SELL', quantity, 'STP', aux_price=8,
+                                                 order_ref='server_capacity', client_intent_id=intent)
+    server.client.subscribe_place_order.side_effect = acknowledged
+    assert not result.is_success()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', STATES)
+async def test_only_the_shares_held_for_want_of_their_record_are_left_out_of_the_cut(book, clock, state):
+    """What is NOT changed there: every other unconfirmed send still cuts the
+    exit, as it does on the tree before. Long 120, the operator's stop of 60,
+    the claim of 40 that passes its grace in the cancel, and a second send of
+    10 that never arrived and is five seconds old then: 110 go out, in every
+    journal state - not the 70 that both claims leave, and not the 120."""
+    server = book(held=120)
+    await _claim(server, clock, stop_of='operator', age=ALMOST - 4.5)
+    await _a_send_that_never_arrives(server, 'young-send', 10)
+    assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 50
+    clock.now += 4.5
+    before = len(server.placed)
+    _the_cancel_takes_a_second(server, clock)
+
+    with _journal(server, state):
+        result = await server.place_expressive_order(_stock(), 'SELL', 120, LIMIT, client_intent_id='the-exit')
+
+    record = _record(f'{state} / the claim passes its grace in the cancel / close beside a younger send', dict(
+        answer=_answer(result), sent=_sent(server, before), cancelled=_cancelled(server), working=_working(server)))
+    assert record == dict(answer=[True, ''], sent=[['SELL', 110.0, 'LMT']], cancelled=['own-stop'],
+                          working=[['the-exit', 110.0]])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', STATES)
+async def test_a_claim_in_its_first_thirty_seconds_at_both_evaluations_still_cuts_the_exit(book, clock, state):
+    """The neighbour the answer does not cover, kept: the claim is young when
+    the exit meets it and still young after the cancel, so it is an
+    unconfirmed send like any other and the close of 100 goes out as 60."""
+    server = book()
+    await _claim(server, clock, stop_of='operator', age=GRACE - 10)
+    before = len(server.placed)
+    _the_cancel_takes_a_second(server, clock)
+
+    with _journal(server, state):
+        result = await server.place_expressive_order(_stock(), 'SELL', 100, LIMIT, client_intent_id='the-exit')
+
+    record = _record(f'{state} / the claim is young after the cancel too / close', dict(
+        answer=_answer(result), sent=_sent(server, before), cancelled=_cancelled(server), working=_working(server)))
+    assert record == dict(answer=[True, ''], sent=[['SELL', 60.0, 'LMT']], cancelled=['own-stop'],
+                          working=[['the-exit', 60.0]])

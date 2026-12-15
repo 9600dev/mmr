@@ -842,6 +842,20 @@ class TradeExecutioner():
         # Own reductions have been cancelled above, so from here an unreadable
         # broker view is UNKNOWN (the book has been touched), not DEFERRED.
         unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
+        # The wait for shares held for want of their release record was
+        # decided above, before any cancel, and "cancel nothing" cannot be
+        # had any more: the caller's own reductions may be gone for this
+        # order. From here it is sized as it was before that rule existed -
+        # such shares are left out of the sum it is cut to, exactly as an
+        # evaluation that released them left them out. The claim itself is
+        # not released by this: it reserves on every later evaluation. Cut
+        # to what such shares leave, a close of 100 went out as 60 and a
+        # stop over 100 as a stop over 60 after the stop of 60 had been
+        # cancelled (a claim that passed its grace during the cancel), and a
+        # close of 50 as 40 (20 of the displaced stop filled meanwhile).
+        left_out = unobserved
+        unobserved = self._beside_unrecorded(unobserved)
+        left_out -= unobserved
         held = self.trader._signed_position(int(contract.conId or 0))
         if held is None or not math.isfinite(held):
             raise RuntimeError('UNKNOWN: broker inventory unreadable after cancellation')
@@ -863,6 +877,16 @@ class TradeExecutioner():
             logging.warning(
                 'reduction %s %g clamped to %g: %g reserved by other working reductions or unconfirmed sends%s',
                 order.action, requested, available, remaining, f': {cut["line"]}' if cut else '')
+        if left_out > 0 and min(requested, available) > available - left_out:
+            # Said where it made a difference: cut to what those shares
+            # leave, this order would have gone out smaller, or not at all.
+            logging.warning(
+                'reduction %s %g is not cut down for the %g reserved by earlier send(s) the broker never '
+                'reported whose release has no record yet (%s): whether it waits for them was decided before '
+                "its owner's working reductions were cancelled for it. They stay reserved for every later order",
+                order.action, min(requested, available), left_out,
+                ', '.join(f'{item["intent_id"]}/{item["client_id"]}/{item["order_id"]}'
+                          for item in self._held_for_want_of_a_record()))
         # Through the Order's own coercion: a float assigned to the attribute
         # directly would be sent as str(float).
         set_order_number(order, 'totalQuantity', min(requested, available))
@@ -996,6 +1020,23 @@ class TradeExecutioner():
             return marked
         except Exception:
             return []
+
+    def _beside_unrecorded(self, unobserved: float) -> float:
+        """``unobserved`` - what the last unobserved-capacity evaluation
+        answered - without the claims that reserve only because the record of
+        their automatic release could not be written: the trader's own sum
+        from before it counted them in (so it is the figure an evaluation
+        that released them returns, not a subtraction). ``unobserved`` itself
+        when there are none, and when that figure cannot be read as a number
+        between 0 and ``unobserved``. For the sizing AFTER the caller's own
+        reductions were cancelled only: before any cancel such shares make an
+        order that does not fit beside them wait whole."""
+        if not self._held_for_want_of_a_record():
+            return unobserved
+        beside = getattr(self.trader, '_unobserved_beside_unrecorded', None)
+        if not isinstance(beside, float) or not math.isfinite(beside) or not 0 <= beside <= unobserved:
+            return unobserved
+        return beside
 
     @staticmethod
     def _waits_whole(order: Order, unrecorded: list, why: str) -> str:

@@ -604,6 +604,9 @@ class Trader():
         # Identities behind the most recent unobserved-capacity evaluation,
         # so a DEFERRED reason can name what is reserving the shares.
         self._unobserved_reservation_detail: List[dict] = []
+        # What that evaluation answered before the claims flagged
+        # ``release_unrecorded`` in the detail were counted in.
+        self._unobserved_beside_unrecorded: float = 0.0
         # intent id -> the broker order ids this PROCESS reserved under it
         # (durably or in memory) and has not released before a send. It is
         # what still answers "an order of this intent is already out" while
@@ -4525,6 +4528,11 @@ class Trader():
             if verdict['scope_error']:
                 raise RuntimeError(verdict['scope_error'])
             count(key, reservation, verdict)
+        # What this evaluation answers with every claim of the loop below
+        # released: the sum before a claim held for want of its record was
+        # counted in. The reduction coordinator sizes by it once it has
+        # cancelled the caller's own reductions (see its second evaluation).
+        beside_unrecorded = sum(missing.values())
         for key, reservation, verdict in phantoms:
             # Absence-as-evidence is retired DURABLY with its reason, or not at
             # all: an in-memory-only release would come back after a restart
@@ -4581,6 +4589,7 @@ class Trader():
         # Last, with no await between this and the return: the coordinator
         # reads the detail of THIS evaluation straight after the call.
         self._unobserved_reservation_detail = detail
+        self._unobserved_beside_unrecorded = float(beside_unrecorded)
         return total
 
     def _warn_journal_only_claim(self, key: tuple, reservation: dict, reserve: float) -> None:
