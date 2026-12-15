@@ -1223,7 +1223,7 @@ tests only (D25: decision 36 was built, withdrawn and is NOT in the code). Three
 
 **Exits and protective orders:** not an order path; the wizard starts nothing and places nothing.
 
-**Not built / handed back:** writing a typed `Live` as `live` is a reading of "only paper or live"; the other reading refuses `Live`. The seven other prompts still write their answers into `sed` unvalidated.
+**Not built / handed back:** writing a typed `Live` as `live` is a reading of "only paper or live"; the other reading refuses `Live`. The seven other prompts were left writing their answers into `sed` unvalidated by this unit; since C90 they write an answer literally and ask again for one the line cannot hold.
 
 **Tests:** `tests/test_launcher_wizard_paper_or_live.py`, `tests/test_launcher_mode.py`, `tests/test_launcher_wizard_null_mode.py`.
 
@@ -1270,7 +1270,7 @@ tests only (D25: decision 36 was built, withdrawn and is NOT in the code). Three
 **What the system does now:**
 - A finding (`trader/trading/config_findings.py`, pure) is: a top-level key no component reads; one stated more than once (detected while loading); a `risk_limits` that is not a mapping, a key in it that is no limit, a limit value `coerce_limit` refuses; a `require_proposal_approval` that is not a YAML boolean; an `approver_required_above_usd` that is not a finite number >= 0. Since unit D58 (decision 7) also: an `opening_quote_max_age_s` that is not a number of seconds from 1 to 86400 (`NOT_A_QUOTE_AGE`), made by the Trader on the value it holds, so a value from the environment is caught too. The key is in `KNOWN_TOP_LEVEL_KEYS`: a file that states a usable value has no finding.
 - trader_service starts, logs one ERROR naming every finding, and refuses every order the server classifies as an opening: `margin_checks` (`checks {'configuration': 'unevaluable:trader.yaml'}`) and the chokepoint, reply `not_submitted`. Until it is restarted on a corrected file.
-- The trader's `status()` carries `config_findings`; `mmr verify` has a FAIL row `configuration`; the CLI prints one stderr warning per process when the file it loaded has findings. `mmr status` does not show them.
+- The trader's `status()` carries `config_findings`; `mmr verify` has a FAIL row `configuration`; the CLI prints one stderr warning per process when the file it loaded has findings. `mmr status` did not show them in this unit; it prints them since C97.
 - At the tier exactly 0 is off. After the exit exemption, NaN, an infinity, text, a boolean or None refuses the opening. A service with a text threshold now starts and serves exits.
 
 **Newly refused or reported:** every opening on a service started with a finding. Also findings: a policy key with a null value, `require_proposal_approval: 1` or a quoted word such as `'yes'`.

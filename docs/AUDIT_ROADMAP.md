@@ -169,6 +169,7 @@ unambiguous proposal-status divergences remains a deliberate future opt-in.
   "fix" there risks regressing the strategy feed. 822 is a minor infrequent leak
   whose only safe fix needs subscriber ref-counting (cancelling a shared
   contract stream would kill a strategy). Poor risk/reward on the hot path.
+- **Snapshot subscriptions: done 2026-12 (BUG-106, owner decision 35).** A quote request now ends the two subscriptions it made (its relay on the shared tick stream and its error filter) on every way out - answered, answered in part, refused, given up on, cancelled - and writes nothing to IB in doing so; the long-lived relay of `subscribe_contract` is untouched (`tests/invariants/test_quote_request_leaves_feed.py`). Three cold quotes used to take the subscriber counts from (1, 0, 0) to (4, 3, 3). The paper validation above (100 snapshots beside the running roster streams) has NOT been run.
 
 ---
 

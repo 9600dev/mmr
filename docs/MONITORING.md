@@ -73,6 +73,15 @@ any of these change (and `pycron: scheduled jobs OK` when they clear):
 regressed against the recorded baseline (or the audit itself broke), and
 backtests read those bars.
 
+A `db_backup FAILED` line is one of three states, and the job's output tail says
+which: the snapshot is incomplete (`DB backup INCOMPLETE`); the snapshot is
+complete but `backups/latest` could not be moved to it (`DB backup is NOT the
+recovery point`: the output says what `latest` still points at and that nothing
+was pruned; the WARNING `db-backup: latest symlink update failed` has the
+cause); or no `duckdb_path` is configured and nothing was backed up. In the
+second state the snapshot can be restored by name, but `latest` - what an empty
+volume is seeded from - is the older one until a later run moves it.
+
 The audit's JSON also carries a `store` block — how much of the history
 database file is dead space. It is advice, never a failure. When it says
 `worth_compacting: true` (most stored rows dead, or the file still carries the
@@ -80,7 +89,10 @@ old unused index), run `mmr data compact` to see the figures and
 `mmr data compact --apply` while no market is in session: it rebuilds the file,
 verifies every table against the original before swapping, and keeps the
 replaced file beside the new one until you delete it. The live file reached
-28.6 GiB for 5 GB of content before anything reported it (2026-11-14).
+28.6 GiB for 5 GB of content before anything reported it (2026-11-14). From the
+host of a Docker install the command runs in the container while the container
+is up (the proxy); in the host REPL, or with the container stopped, it refuses
+(exit 1) rather than report on, or rebuild, the host's stand-in files.
 
 Catch-up: a job with `catch_up_minutes: N` in pycron.yaml whose scheduled
 instant passed unrun is run once when the scheduler is back, if the instant is
@@ -640,15 +652,20 @@ follow the newest session file and switch automatically after a restart.
 | BUY/SELL signals, strategy crashes, reconcile errors | `strategy_service_<ts>.log` |
 | `auto-executor:` OPENING/OPENED/CLOSING/CLOSED/CLOSE FAILED/refused | `strategy_service_<ts>.log` (named `auto_executor` logger) |
 | strategy pulse (`pulse strategies=…`) | `strategy_service_<ts>.log` |
+| `strategy_runtime ended without an error (...) and no stop of the service was requested: this process now runs NO strategies ... Restart strategy_service.` (ERROR, once): strategy_service is a live process with no runtime - no signals, no strategy exits, no time exits; broker-side stops remain; nothing rebuilds it | `strategy_service_<ts>.log`; also `errors.log` |
 | IB connectivity (1100/1102/2110/2157), farm status, reconnects | `trader_service_<ts>.log` (incl. the `ibreactivex` logger) |
 | gateway logged out of IBKR with its API port up: `the gateway has been logged out of IBKR for Ns ...` (ERROR), `... NOT being stated for automatic recovery ...` / `... The gateway's state is `lost`, but not yet for long enough to be acted on ...` (ERROR), `the IBKR-session loss (1100) reported above is over`, `gateway recovery: the gateway container was restarted by its watchdog ...` (WARNING) | `trader_service_<ts>.log`; the ERRORs also in `errors.log` |
 | the gateway watchdog: what it counted, what it withheld and why, every restart request | `docker compose logs ib-gateway` (`[gateway recovery]`); `tws_settings/.mmr-recovery/watchdog_state` (its last conclusion) and `restart_log` (one line per request) on the host |
 | trader pulse (`pulse ib_connected=…`) | `trader_service_<ts>.log` |
+| a stop of trader_service: `shutdown: closing <step> failed (...)` (ERROR; the later steps still run), `shutdown: the order record was closed with N broker order event(s) not yet in the journal` (ERROR: check orders and reservations after the restart), `... audit copies not yet delivered to the event store` (WARNING: the next start delivers them), `IB Gateway reconnection ended (...): trader_service is shutting down` (INFO), `start-up read interrupted by shutdown: ...` (WARNING: an ordinary stop that arrived during the first account read) | `trader_service_<ts>.log` |
+| `reconnection attempt N did not end connected and set up (...): trying again` (ERROR): the reconnect loop found its new connection gone, or not set up, when its set-up returned; it tries again on its backoff | `trader_service_<ts>.log` |
+| `portfolio summary answered from memory: ... N remembered row(s) claim a size the broker has not confirmed on this read: ...` (WARNING, once per distinct set of rows per process): the rows stay listed; `mmr positions` is what an order is judged against. Expect one after a reconnect before the first portfolio update | `trader_service_<ts>.log` |
 | all ERROR+ from any named logger | `errors.log` (plus the service file) |
 | scheduled jobs: last result of each, missed runs, scheduler heartbeat | `pycron_status.json` (read by `monitor_health.sh`); full output in `pycron_cron.log` |
 | ib_async internals (incl. G5's harmless `KeyError: 81` decoder noise) | console + `logs/debug.log` only |
 | 10197 competing live session: first per outage at ERROR, per-contract repeats at WARNING, then `market data still dark ... re-requested N` / `RECOVERED` | `trader_service_<ts>.log` (`ibreactivex`); only the first reaches `errors.log` |
 | everything, all levels, one cross-session file | `logs/debug.log` (not session-stamped; rotates in place) |
+| what an `mmr` command or the prompt logged at WARNING or above (for example `mmr approve`'s `order(s) ... were submitted, but the proposal is ..., not APPROVED`), each line labelled `[mmr <command> pid=N]` | `logs/cli.log` (not session-stamped; rotates in place). The monitors do not read it, and a command writes no service-named file |
 
 ## The pulse (why silence is a signal)
 
@@ -700,6 +717,7 @@ Reads:
   (re)start or a history re-prime is normally priming, not a feed fault. A
   count that keeps RISING for an instrument that should be trading means its
   venue is mapped wrongly in `market_session._EXCHANGE_CALENDARS`.
+- `exits_over=[<conId>:<working>/<held>,...]` at the very end of the trader pulse (present only while it has something to say, and only from the second pulse that sees it) → the pinned account's working exits on that instrument can execute more than the position holds, or a stop is working over no position: the position shrank with no order of ours (an assignment, an expiry, a trade made elsewhere). `<working>` is what reduction coordination would count (a blocking OCA group once; the attached child of an order still listed is left out). MMR does not correct an operator's exit: look at `mmr orders` and cancel or replace it. Nothing is said while the socket is down or before this connection's first positions sync; a comparison that fails is one WARNING (`pulse: working exits could not be compared with the positions (...)`) and the pulse goes on. Not yet verified on paper: how IB reports the OCA group of the two legs of a FILLED bracket - if it is not a blocking group, every bracket-protected position shows here.
 - `farms_down=[usfarm,ushmds,...]` at the end of the trader pulse (present
   only when the gateway reports a data farm broken). One name is routine and
   clears in seconds. **Every farm listed, with the ERROR `every class of IB
@@ -722,10 +740,15 @@ Reads:
   hold (IB is not answering the probe, or not every farm class is reported
   broken): nothing will restart the gateway, and at 600 the ERROR `... NOT
   being stated for automatic recovery: <reason>` says why.
+- ` failed_self_checks=N` in the trader pulse (present only once a self-check
+  of the order path has failed while an order was being placed since this
+  start) → read the ERROR `SELF-CHECK FAILED` in the trader log and `mmr
+  status`; see the escalation list.
 - `dropped_ticks` **rising** → the 1,024-slot publisher queue is saturating
   (dill-packing tickers slower than IB delivers them); the broadcast keeps
   running but subscribers are missing ticks. Before 2026-09-14 a single full
   queue killed the whole ticker stream until restart.
+- `open_orders` is the count the risk gate reads for `max_open_orders`: the pinned account's orders that have not ended, each counted once by who placed it (two API clients' orders of one number are two; every manual order is its own), minus orders of other clients that have ended at the broker. It can DROP at a reconnect by the orders that ended during the outage; the INFO line `N order(s) the previous session left Disconnected are not among the broker's open orders and are no longer counted as open: ...` names them. `mmr status` computes its own `open_orders` from the trade list by bare order number over every account, so the two figures can differ.
 - `replay_required=True` for more than a minute after connect → the IB
   open-orders/executions replay has not completed; every OPEN is refused
   (`execution journal degraded`) until it does. It is retried every 30 s and
@@ -739,7 +762,19 @@ Reads:
   which an execution snapshot was taken (the executor takes them): each one
   attempts a replay on the dead socket and logs `broker execution replay
   incomplete: ConnectionError`. The new connection's own replay clears it, and
-  until that replay nothing is released for absence.
+  until that replay nothing is released for absence. A further cause needs no
+  look at the gateway: trader_service started on an execution journal that holds
+  one broker order as two rows. The trader log then has one ERROR at start (`...
+  order N of client C is stored twice ...`), the refusal of an opening and `mmr
+  status` / `mmr verify` (`execution_journal`) carry `ambiguous persisted broker
+  identities: ...`, the 30 s line reads `... retrying - but a replay cannot clear
+  this state`, and no `RECOVERED` line ends it: the stored rows have to be
+  reconciled. Meanwhile exits and cancels still go out. While a replay is merely
+  owed the refusal reads `execution journal degraded; new exposure is disabled
+  (the replay of the broker's execution history is not confirmed yet; it is
+  retried within 30 s)`, and a replay that was read in full but not acknowledged
+  is one WARNING per connection (`... the order tracker did NOT acknowledge it:
+  <why>`).
 - `unsettled_reservations` **> 0 with nothing working at IB** → a send that
   IB never acknowledged is holding exit capacity (no longer left behind by an
   order that met a closed socket: that send is answered `order not sent` and its
@@ -770,6 +805,17 @@ Out of session, an absent `trade_age_s` is normal and expected.
   (`ibrx farm status:` INFO lines, code 2103/2105/2119 — G2) when they
   resolve within a few minutes.
 - Single reconcile-RPC timeouts while trader_service restarts.
+- `exit feed for NAME conId N: the conId is in no universe; published from
+  IB's own definition of it` (INFO) — a holding whose catalogue row is not
+  back yet after a trader start; its bars are published and its time exit
+  runs.
+- `all-clients open-order answers are no longer recorded on this IB
+  connection: N request(s) were given up on it ...` (WARNING, once per
+  connection) — not an outage. Until trader_service reconnects, an order of
+  another client that ends keeps counting against an exit, as it did before
+  this view existed.
+- `auto-executor: the emergency SELL of ... sold the holding out (N): the
+  holding's protective stop (order(s) X) is cancelled` (INFO).
 - `auto-executor: … skip` decisions (cooldown, no-pyramiding, SELL-while-flat,
   already-executed-bar, `stale_bar`) — these are correct behavior, logged for
   audit. A `stale_bar` skip means the gate refused to open on old data;
@@ -784,7 +830,57 @@ lines — the retry loop is handling it; the feed self-heals when the competing
 session (TWS / IBKR mobile / web with the trading username) logs out or times
 out. NOTE the mobile app holds its session for a while after being closed —
 closing the app is not a logout. Escalate only if the `RECOVERED` line never
-arrives after the competing session is genuinely gone (~5+ min).
+arrives after the competing session is genuinely gone (~5+ min). Read the
+`RECOVERED` line to its end: `K of N streams have ticked since the loss; not
+yet: SYMBOL (conId N), ...` names streams that are still dark and that the
+loop no longer asks for. If a named stream is one a running strategy trades
+and it stays silent in the pulse (`ticks_60s`), escalate.
+
+**Read when they appear** (each names a wait or something that was cancelled;
+none is an escalation by itself):
+- `auto-executor: CLOSE <id> for <strategy> conId <n> is WAITING and has NOT been
+  sent: <cause>` (WARNING, once per close and cause): behind the strategy's own
+  entry with no broker order, or behind a stop attempt with no order number
+  (both name `mmr strategies resolve-intent <id> --reason ... --attest`); stop
+  cancelled and position unreadable (the holding has NO stop until the position
+  reads again); an unknown submission waiting for the trader's proof; a trader
+  read incomplete for more than 60 s.
+- `exit ... DEFERRED by the trader (attempt N): ...` is ALSO written for a
+  deferral the executor predicted without asking the trader; such a line ends
+  `That verdict is the executor's OWN: not sent: the executor predicts ... Its
+  own protective stop was not cancelled.` Read the end of the line before
+  cancelling another owner's order.
+- `auto-executor: stop repair for <strategy> conId <n> has had no complete read
+  from the trader for more than 60s: the trader's <order snapshot|position read>
+  is incomplete (...)` (WARNING, one per holding per wait): no stop is placed,
+  re-sized or replaced until a read is complete. Look at trader_service.
+- `auto-executor: OPENING / CLOSING ... order(s) N taken over from the broker's
+  record (approve's reply did not report them); awaiting fills` (INFO): an order
+  whose reply was lost was found at the broker.
+- `auto-executor: a working exit was cancelled to make room for the order(s) of
+  proposal #P (...)` (WARNING) and, in the trader log, `resize_position:
+  cancelled working ...` (WARNING): one per working exit an order displaced.
+- `auto-executor: <strategy> conId <n> BUY - opening stopped before approval:
+  <reason>; proposal #P was not approved and nothing was sent` (WARNING).
+- `direct order refused before the trader was asked: <ACTION> <qty> <SYMBOL>
+  (conId N) may not open (require_proposal_approval is true) ...` (trader log,
+  WARNING): a direct order that reduces nothing was refused at the handler.
+- `exchange rates could not be read (<Type>: <text>): an amount in <CCY> has no
+  value in the base currency and is treated as not evaluable` (WARNING): the
+  account feed raised while an order was being valued; exits are unaffected.
+  `opening order not sent: ... the exchange rates of the account could not be
+  read (...)` is the opening refused for it. `DURABILITY DEGRADED: exit audit
+  unavailable` no longer follows from the account feed raising.
+- `exit policy for <name> conId <n> has no recorded interval/session and the
+  strategy is not loaded; time exits are deferred` (ERROR) is no longer printed
+  at every start: when it appears, that holding's time exit is not being
+  evaluated by a managed context (the broker stop and `mmr close` are
+  unaffected). WARNING `... its time exits are no longer deferred` ends it. A
+  reload of a changed entry or source of that strategy shows the pair for as
+  long as the load takes.
+- `order ids were not floored at connection set-up (...)` (trader log, WARNING):
+  the journal could not be read in the half second the set-up gives it; the
+  first order of the connection reads it again.
 
 **Escalate immediately on**:
 - `auto-executor: CLOSE FAILED … position remains OPEN` — an unmanaged
@@ -810,6 +906,39 @@ arrives after the competing session is genuinely gone (~5+ min).
   answer of `mmr --json close` carries the same sentence in `waits_for`.
 - `auto-executor: OPEN failed` / `open_failed` — a signal that should have
   traded didn't; check the proposal trail (`mmr proposals --all`).
+- `auto-executor: CLOSE <id> for <strategy> conId <n> is WAITING and has NOT been
+  sent: the trader REFUSED to cancel the holding's protective stop N (...)`
+  (ERROR, repeated every 300 s with `(still)`) — the stop cannot be cancelled,
+  so the close is not sent. The line carries the trader's reason; `mmr orders`
+  shows whether the stop still works, `mmr strategies intents --strategy S
+  --conid N` the close.
+- `auto-executor: submission UNKNOWN for <intent>: the CLOSE of <qty> for
+  <strategy> conId <n> is UNCONFIRMED and the holding's protective stop (order N)
+  has been cancelled for it` (ERROR) — the holding may have no stop and no exit
+  working. Look for the order at IB; the line names `mmr strategies intents` and
+  `mmr strategies resolve-intent`. (Written on the path where the approval call
+  raised; a failure approve RETURNS still logs the short line.)
+- `auto-executor: the protective stop of <strategy> conId <n> covers C of H held
+  and cannot be re-sized yet` (ERROR) — a pyramid add's fill has had no price for
+  60 s; H-C shares have no broker-side stop. The stop is re-sized by itself when
+  the price arrives; check the add's fill at the broker, and `mmr protect` /
+  `mmr close` by hand if it does not.
+- `auto-executor: <strategy> conId <n> BUY entry failed before its record
+  existed, no order was sent for it: <Type>: <text>` (ERROR, with a `refused`
+  row in the decision log unless the failing store is the decision log's own)
+  — an automatic entry was dropped by an exception; the signal did not trade.
+- `DURABILITY DEGRADED: opening order NOT sent for intent <id>: <action>
+  <quantity> <symbol> (conId <n>) - its request is on the in-memory journal ...`
+  (trader log) — an opening was refused because the order journal could not be
+  written; a reduction of the same request that was already placed stands. Ask
+  again under a new request id once the journal answers.
+- `refusing to arm auto_execute strategy '<name>': ... one of the operator's
+  order-owner labels (global, manual, operator, proposal) ... loading DISARMED`
+  — logged at every load of such an entry; the strategy opens nothing until it
+  is deployed under another name (it still closes what it holds).
+- A failed `resize-positions` trim whose reply ends `Working exit order(s) [ids]
+  were CANCELLED to make room for this placement and were NOT re-placed` — the
+  position has lost that exit; `mmr orders`, then re-protect.
 - `auto-executor: <strategy> conId <n> intent <id>: <field>=<value> … the
   holding is recorded WITHOUT that time exit` — the entry filled and is
   managed (stop, the strategy's SELL, `mmr close`), but its `max_hold_bars` or
@@ -818,12 +947,50 @@ arrives after the competing session is genuinely gone (~5+ min).
   intent per process.
 - Any `refused` conId round-trip line — a strategy tried to trade a stale
   identifier.
+- `SELF-CHECK FAILED while an order was being placed (...)` (ERROR, trader
+  log; ` failed_self_checks=N` in the trader pulse; `Self-checks:` in `mmr
+  status`) — one of the code's own runtime contracts failed on the order path
+  and the order that met it was answered as a failure, an exit included. The
+  line names the function, the clause and the values. Check `mmr orders` and
+  `mmr portfolio` for what reached the broker; the failed contract is a defect
+  to report.
+- `mmr verify` / `preflight` row `trading_filter` FAIL (`the risk gate has NO
+  trading filter attached: the deny / allow lists are not being applied to any
+  order ...`; `Trading filter:` in `mmr status`) — restart trader_service.
+  Nothing is refused for it. The row is a WARN once a filter is attached again
+  after openings were judged without one, and absent otherwise.
 - `could not restore exit feed for <strategy> conId <n>: <cause>` — a holding's
   instrument is not being published for it, so its time exits cannot fire
   (its broker-side stop still works). One line per (conId, cause), no
   traceback, retried every reconcile pass; `could not read the attributed
   holdings to restore their exit feeds: <cause>` is the same for the list
   itself. Check `mmr resolve` for the conId and that trader_service answers.
+- `auto-executor: ... protective stop order N (...) is counted as the
+  holding's stop from the trader's journal alone - the broker has NOT
+  reported it on this connection` — after a restart; the stop may have been
+  cancelled or FILLED while the services were down, and until it is released
+  the holding gets no new stop and its close waits. Look the order up in TWS,
+  then run the two commands the line prints, in order: `mmr reservations
+  settle ...`, then `mmr strategies resolve-intent ... --stop-filled QTY`
+  (the two take different ids for a stop the executor adopted; the line
+  prints each). `stops_not_reported_by_broker` in the executor's status
+  metrics counts the holdings in that state.
+- `<SYM>: protective ... was kept at the end of its acceptance wait ... and
+  the broker has now ended it ... <SYM> HAS NO STOP from that request` — the
+  exits cancelled to make room for that order were not put back. `mmr orders`,
+  then `mmr protect` again if the position is still held.
+- `auto-executor: the emergency SELL of ... ended FILLED|CANCELLED having sold
+  N, and the holding it was sent for still has M: its protective stop ... is
+  NOT cancelled on account of that SELL` — a stop may cover another quantity
+  than the holding now has; `mmr orders` and `mmr strategies intents`. The
+  same family: `... has itself FILLED` (both orders sold for one holding:
+  check `mmr portfolio` for an unintended short) and `... the cancel of its
+  protective stop N was REFUSED by the trader`.
+- `auto-executor: OPEN intent <id> ... was abandoned before approval (...),
+  but not every proposal created for it could be withdrawn: #N <status>` —
+  `mmr proposals show N`; reject it only if it is still PENDING; if it is
+  APPROVED an order may go out under that intent's id and will not be
+  attributed to the strategy.
 - `ticks_60s` all zero (or pulses absent) during market hours, persisting
   past one reconcile cycle.
 - `ib_upstream=False` outside the nightly restart window, or `mmr verify`'s
@@ -942,7 +1109,8 @@ arrives after the competing session is genuinely gone (~5+ min).
   named orders are cancelled, and it is a defect to report.
 - `proposal #N: order(s) [...] were submitted, but the proposal is <status>,
   not APPROVED, and could not be marked ...` (ERROR, in the log of the process
-  that approved - strategy_service for an executor order) — an order is at
+  that approved - strategy_service for an executor order; `cli.log` for a typed
+  `mmr approve`, which kept no such line before 2026-12-15) — an order is at
   the broker that the proposal ledger does not show: `mmr orders`,
   `mmr reconcile`.
 - `<name> IS disabled in this process (no new entries); the disable was NOT
@@ -997,7 +1165,9 @@ arrives after the competing session is genuinely gone (~5+ min).
    a deferral has no natural end. Three states hold a block and each has one
    operator tool, all of which require `--attest` and record an audit event:
    - `DEFERRED: ... reserved by ... unconfirmed earlier sends` → `mmr reservations`
-     shows the server-side capacity ledger; a row with `blocking` and no
+     shows the server-side capacity ledger, oldest first (by the time the order
+     number was reserved, then request id, client id and order number; rows held
+     only in memory during a journal outage are listed at their own time); a row with `blocking` and no
      broker `observation` is a send IB never acknowledged; a blocking row whose
      observation is marked as from an earlier session (`observedSinceReplay`
      false; `known from the journal only` in the DEFERRED reason) is an order
@@ -1012,10 +1182,18 @@ arrives after the competing session is genuinely gone (~5+ min).
      replay it answers `broker view incomplete`.
    - `skip: unresolved execution intent reserves exposure` / a SELL that stays
      WAITING → `mmr strategies intents [--strategy NAME]` lists the executor's
-     SQLite intents with what each blocks; an intent with no order ids and no
+     SQLite intents with what each blocks (a close that waits also says so once in
+     the strategy log - `auto-executor: CLOSE <id> for <strategy> conId <n> is
+     WAITING and has NOT been sent: <cause>` - and the PENDING answer of
+     `mmr --json close` carries the same sentence as `waits_for`); an intent with no order ids and no
      broker order is resolved with
      `mmr strategies resolve-intent <id> --reason "..." --attest`. The server
-     refuses to resolve one whose order is live. One such intent is made by
+     refuses to resolve one whose order is live. (A protective intent whose stop
+     the trader knows from its journal alone - the broker has not reported it on
+     this connection - is released with `--stop-filled QTY` added, the shares that
+     stop sold while MMR was not listening, 0 if it was cancelled: look the order
+     up in TWS first. The ERROR `... is counted as the holding's stop from the
+     trader's journal alone ...` prints both commands.) One such intent is made by
      the trader itself: an OPEN intent that is UNKNOWN with no order ids, its
      proposal APPROVED and the error `RETRYABLE: intent ...: UNKNOWN: competing
      reduction quantity is unreadable` was refused before any send (an opening
@@ -1034,6 +1212,21 @@ arrives after the competing session is genuinely gone (~5+ min).
    - `unevaluable:restored-state` on every open after a restore →
      `mmr restore-ack --status`, reconcile against IB, then
      `mmr restore-ack --reason "..." --attest`.
+   - `DEFERRED: ... reserved by earlier send(s) the broker never reported ...
+     the order journal did not take it` → an order-journal outage is holding
+     an exit: the shares of a send IB never reported can only be released
+     with their audit record, and the record could not be written. The exit
+     waits at its full size and nothing was cancelled for it. Repeat the
+     request once the journal writes, or settle the reservation the reason
+     names with `mmr reservations settle ... --attest`. The trader repeats
+     `... stays reserved: only its absence from the broker would release it`
+     at WARNING while it lasts. A strategy's close that waits this way has
+     already cancelled its own stop, and the stop's repair waits with it.
+   - A strategy close that stays WAITING after a RESTORE, with a PROTECTIVE
+     intent UNKNOWN that names `mmr strategies adopt` → the holding came back
+     with its stop on record but not tied to it. `mmr strategies adopt NAME
+     CONID --attest` ties the stop (it prints `Tied protective order N ...`)
+     and the close goes out; a full `mmr close` is sent without it.
    Never script these; each one releases a fail-closed block that exists
    because broker truth was uncertain at the time.
 
@@ -1092,7 +1285,8 @@ arrives after the competing session is genuinely gone (~5+ min).
   that also have real bars; those are the bug and are safe to delete.
 - **Daily close mismatches vs TwelveData/Massive**: IB daily bars stored
   before 2026-11-06 include extended hours (close = post-market last).
-  Repair a symbol with `mmr history ib --symbol X --bar_size "1 day"
+  Repair a symbol (a ticker stored under more than one instrument is named
+  as `X.EXCHANGE`, e.g. `BHP.ASX`) with `mmr history ib --symbol X --bar_size "1 day"
   --prev_days N --force`. IB daily volume also runs below consolidated
   volume. See CLAUDE.md "IB market-data semantics".
 - **Null `change_pct`/`volume` in `mmr scan`** on a cold run was a

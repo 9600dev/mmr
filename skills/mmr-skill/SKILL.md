@@ -195,8 +195,8 @@ Common field-name gotchas in the backtest summary: `total_return` (NOT `return_p
 
 | Method | Description |
 |--------|-------------|
-| `MMRHelpers.portfolio()` | positions with P&L (symbol, position, mktPrice, avgCost, unrealizedPNL, dailyPNL) |
-| `MMRHelpers.portfolio_snapshot()` | compact: total_value, daily_pnl, position_count, top movers by % change |
+| `MMRHelpers.portfolio()` | positions with P&L (symbol, position, mktPrice, avgCost, unrealizedPNL, dailyPNL, `secType`, `multiplier`, `%`, `unconfirmed`). `unconfirmed: true` = the server's positions read does not report that row for its account and conId (remembered from before, or another account's); `positions()` is what the server judges an order against. `%` is null for a contract with a multiplier. A top-level `notes` list says so when either applies |
+| `MMRHelpers.portfolio_snapshot()` | compact: total_value, daily_pnl, position_count, top movers by % change. `net_liquidation` and `exposure_pct` are null (see `warnings`) when the account's NetLiquidation row carries no number: read null as "not known", never as zero |
 | `MMRHelpers.portfolio_diff()` | delta since last call: changed, new, removed positions (auto-stores snapshot) |
 | `MMRHelpers.positions()` | Raw positions (symbol, secType, position, avgCost, currency) |
 | `MMRHelpers.orders()` | open orders (orderId, action, orderType, lmtPrice, totalQuantity) |
@@ -223,9 +223,9 @@ Common field-name gotchas in the backtest summary: `total_return` (NOT `return_p
 | `MMRHelpers.buy(symbol, quantity=, amount=, limit_price=, market=, exchange=, currency=)` | Place buy order |
 | `MMRHelpers.sell(symbol, quantity=, amount=, limit_price=, market=, exchange=, currency=)` | Place sell order |
 | `MMRHelpers.cancel(order_id)` | Ask for the cancel of an order by ID. The answer says what happened: `Cancel requested for order N ...` for a working order (`orders` shows when the broker confirms), `had already ended (...) with nothing filled` for one that was over, and a FAILURE `Order N had already FILLED ...` for one that filled before the cancel - check the portfolio. A cancel the trader does not make says why (no such order in this session; placed by another API client or by hand in TWS) |
-| `MMRHelpers.cancel_all()` | Cancel all open orders |
-| `MMRHelpers.close_all_positions()` | Close all positions at market (cancels orders first; each close is reduce-only: the server places what reduces the position it reads and never more, so a row that is no longer held, or that the server cannot read just after a connect, sends nothing and says so). Every position gets its attempt whatever happens to the others; the output names the positions not confirmed closed, and a helper-side timeout is a returned `UNKNOWN: ...` text, not an exception |
-| `MMRHelpers.resize_positions(max_bound=, min_bound=, dry_run=)` | Proportionally resize all positions |
+| `MMRHelpers.cancel_all()` | Cancel every working order this trader placed. The output lists what was cancelled and, apart, the working orders MMR did not place (another API client's, manual ones), which are left working and never cancelled |
+| `MMRHelpers.close_all_positions()` | Runs off the event loop in a thread of its own and takes no launch slot; a caller that stops waiting (`asyncio.wait_for`) does not end the command. **Known, not fixed (BUG-65): the helper does not pass `--yes` and answers the confirmation through a pipe, which the command does not accept - through the helper nothing is cancelled or sent today; to liquidate, run `mmr close-all-positions --yes`.** What the command does once it is confirmed: close all positions at market (cancels this trader's working orders first - if that step does not answer, the closes are still sent, the output says so and names every order left working, and the exit status is 1; each close is reduce-only: the server places what reduces the position it reads and never more, so a row that is no longer held, or that the server cannot read just after a connect, sends nothing and says so). Every position gets its attempt whatever happens to the others; the output names the positions not confirmed closed, and a helper-side timeout is a returned `UNKNOWN: ...` text, not an exception |
+| `MMRHelpers.resize_positions(max_bound=, min_bound=, dry_run=)` | Proportionally trim all positions. A negative or non-number bound is refused before anything is read; the plan marks the rows the server will defer (a protected position; every row of a grow, which sends nothing) and the rows of its total the positions read does not report |
 
 Buy/sell require: `market=True` or `limit_price=X`. Plus: `quantity=N` (shares) or `amount=N` (dollars).
 
@@ -242,7 +242,7 @@ Trade proposals are stored locally and auto-sized based on confidence, ATR volat
 | `MMRHelpers.session_status()` | No | Full sizing config + portfolio state + capacity (JSON) |
 | `MMRHelpers.session_limits()` | No | View position sizing hard limits |
 
-*Auto-sizing requires trader_service for snapshot/ATR data; gracefully degrades without it.
+*Auto-sizing requires trader_service for snapshot/ATR data; gracefully degrades without it. For an option, a future or a currency pair, state a `quantity` or an `amount`: with neither, an opening (and an exit the position read cannot show) is sized on the instrument's own quote, which under the shipped sizing config usually gives no size - the proposal is then stored unsized, `sizing_result["advice"]` says so, and `approve` sends nothing. To exit a holding, state a quantity or use `close_position`.
 
 **Sizing pipeline**: `base_position × risk_multiplier × confidence_scale × volatility_adjustment`. With `base_position_pct=0.02` and a $1M account, base is $20K. Volatile stocks (high ATR%) get smaller positions; stable stocks get larger ones. The `sizing_result` in proposal metadata shows the full reasoning chain.
 
@@ -382,7 +382,7 @@ Three things to know when working with backtests:
 2. **Backtests fill at next-bar open by default (`fill_policy='next_open'`)** — a signal emitted on bar `t` executes at bar `t+1`'s open, not bar `t`'s close. Results from older MMR versions used the biased same-close path; if your numbers look worse than you remember, this is likely why.
 3. **`backtests_list` ranks by composite quality score by default** — weighted blend of sortino, profit_factor, expectancy_bps, return, and drawdown, gated by a reliability factor that penalises low trade counts (< 10 → ×0.2, < 30 → ×0.6). Use `sort_by="time"` for chronological order, or any individual metric (`sharpe`, `return`, `pf`, `expectancy`, `calmar`, `max_dd`, etc.). See `references/STRATEGIES.md` for the full evaluation guide including the statistical-confidence tests surfaced by `backtests_show`.
 
-**Gauntlet gate — "no hash, no live" (precondition for deploying/enabling a live strategy).** `strategies deploy` and `strategies enable` **refuse** an `auto_execute: true` strategy unless the file's exact source hash holds a PASS record from the pre-deploy gauntlet. There is **no override flag** — run it first:
+**Gauntlet gate — "no hash, no live" (precondition for deploying/enabling a live strategy).** `strategies deploy` and `strategies enable` **refuse** an `auto_execute: true` strategy unless the file's exact source hash holds a PASS record from the pre-deploy gauntlet. `strategies deploy NAME --auto-execute` also refuses the names `global`, `proposal`, `manual` and `operator` (the operator's order-owner labels) and writes nothing; a hand-edited entry with such a name loads DISARMED. There is **no override flag** — run it first:
 
 ```bash
 mmr strategies gauntlet strategies/my_strategy.py --class MyStrategy
@@ -409,9 +409,9 @@ Universes are named collections of stock definitions stored in DuckDB.
 | Method | Service? | Description |
 |--------|----------|-------------|
 | `MMRHelpers.universe_list()` | No | List all universes with symbol counts |
-| `MMRHelpers.universe_show(name)` | No | Show symbols in a universe |
+| `MMRHelpers.universe_show(name)` | No | Show symbols in a universe (`No universe named "NAME"` for a name no universe has) |
 | `MMRHelpers.universe_create(name)` | No | Create empty universe |
-| `MMRHelpers.universe_delete(name)` | No | Delete universe (auto-confirms) |
+| `MMRHelpers.universe_delete(name)` | No | Delete universe (auto-confirms; `No universe named "NAME"; nothing deleted` for a name no universe has). Runs off the event loop |
 | `MMRHelpers.universe_add(name, symbols, exchange="", currency="")` | **Yes** | Resolve via IB and add symbols. **Pass `exchange` + `currency` for non-US** — `exchange="ASX", currency="AUD"` for ASX, `SEHK`/`HKD`, `TSE`/`JPY`, etc. Without them resolve() defaults to SMART/USD and silently picks the US-listed ADR or fails. |
 | `MMRHelpers.universe_remove(name, symbol, conid=None)` | No | Remove a symbol; `conid` is required when the ticker has two listings in that universe (without it nothing is removed and both are listed) |
 | `MMRHelpers.universe_import(name, csv_file)` | No | Bulk import from CSV |

@@ -26,7 +26,7 @@ not even the journal table's schema.
 
 `--sleeve <name>` takes the newest `<as_of>.json` under
 `~/.local/share/mmr/data/targets/<name>/` (or `--targets-dir`); the
-`<as_of>.benchmark.json` sidecar C02 writes beside it is ignored. `plan` / `propose --sleeve <name>` refuse the file (`WRONG_SLEEVE`, exit 1, before any gateway is built) when its own `sleeve` field is not `<name>`; to plan a file for the sleeve it names, give its path. `plan
+`<as_of>.benchmark.json` sidecar C02 writes beside it is ignored. A `.json` in that folder whose name is a date in another spelling (`20260915.json`, `2026-W38-2.json`) is refused by name (exit 2) by `plan` / `propose --sleeve` and by `status`: rename or move it. A file given by path is not subject to this. `plan` / `propose --sleeve <name>` refuse the file (`WRONG_SLEEVE`, exit 1, before any gateway is built) when its own `sleeve` field is not `<name>`; to plan a file for the sleeve it names, give its path. `plan
 --offline` needs no trader_service at all: the sleeve is taken as EMPTY (no
 positions, proposals or journal rows) and every ticker is priced at its stored
 `pit_daily_bars` close on the file's `prices_as_of` (`--bars-db`, default the
@@ -104,12 +104,26 @@ gateway exists.
 
    `status` prints the same condition as a warning above its table
    (`journal.current` in `--json`) rather than refusing. A sleeve with no
-   EXECUTED order is not checked against the broker, and `plan --offline` is
+   EXECUTED order and no FAILED proposal with a submitted reduction is not checked against the broker, and `plan --offline` is
    unaffected. The scheduled `sleeve_upkeep` job runs `reconcile` every weekday
    evening (`docs/LOWFREQ_LIVE.md`); this check is what catches a day it did not.
 
+   `propose` runs the check a second time after the open-batch check has passed
+   and before it creates anything, so a proposal of the sleeve approved elsewhere
+   while `propose` was sizing the plan is refused instead of proposed again; a
+   broker read that fails at that second look is `JOURNAL_UNCONFIRMED`. `plan`
+   looks once.
+
 7. **Check.** `status <sleeve>` prints holdings, market value, open proposals
-   and per-name drift against the latest targets file.
+   and per-name drift against the latest targets file. A name whose price the
+   planner would not size with (no quote, IB's unset number, NaN, zero or less)
+   is shown with price and value `n/a` (`null` in `--json`), and the sleeve's
+   market value and drift value then read `n/a`: `status` and `plan` use one
+   check for what a price is. `plan`, `propose` and `status` print a WARN line
+   naming the sleeve's EXECUTED proposals that carry no broker order id (the
+   line `reconcile` gives): they cannot be matched to an execution, and if such
+   an order filled its shares are not in the journal and a plan asks for them
+   again. It is a warning; nothing is refused.
 
 ## How the sleeve is accounted (D13, D15)
 
@@ -120,7 +134,7 @@ primary key, `order_id, proposal_id, recorded_at`). C02 reads it through
 `SLEEVE_FILLS_DDL` / `SleeveFillsStore` and never writes it.
 
 `reconcile` takes trader_service's read-only `execution_snapshot` for the
-broker order ids of the sleeve's EXECUTED proposals: IB's **execution
+broker order ids of the sleeve's EXECUTED proposals, and of the reduction a FAILED proposal's `submission_outcome` records as SUBMITTED (`fills.submitted_reduction`; an unobserved reduction order is settled by receipts for the REDUCTION's quantity, not the proposal's): IB's **execution
 receipts** (`execDetails`: one per execution, with IB's execution id, shares,
 price and time) and the tracker's **order observations** (status, cumulative
 fill). Each receipt becomes one journal row dated by IB's execution time. It is
@@ -198,7 +212,7 @@ never guessed.
 | code | when |
 |---|---|
 | `STALE_TARGETS` / `FUTURE_TARGETS` | `as_of` more than 5 NYSE sessions ago, or after today |
-| targets refused (exit 2) | malformed file, weights summing above 1.0, non-long-only weights, bad sleeve name |
+| targets refused (exit 2) | malformed file, weights summing above 1.0, non-long-only weights, bad sleeve name; a sleeve name, ticker or source hash that ends in a newline; with `--sleeve`, a `.json` in the sleeve's folder named with a date in another spelling |
 | `WRONG_SLEEVE` | `plan` / `propose --sleeve <name>`: the newest `<as_of>.json` under `<name>`'s directory names another sleeve (nothing is read or created). `status <name>`: the latest file, or `--targets-file`, names another sleeve |
 | `UNPRICEABLE` | any target or held name has no usable price (a price is a finite number above zero and below 1e300: ib_async's unset sentinel, 1.797e308, or a midpoint computed with it, is not one) |
 | `IB_UNREADABLE` / `JOURNAL_UNREADABLE` | the IB book cannot be read, was not read completely (`positions_complete` of trader_service's execution snapshot is not true) or carries a stock position whose size is not a finite number; or the journal cannot be read. For `plan` / `propose` of a sleeve with EXECUTED proposals the journal check reads the book first, and the code shown is `JOURNAL_UNCONFIRMED` with `(IB_UNREADABLE: ...)` inside its message |
@@ -217,7 +231,7 @@ never guessed.
 ## What it cannot do, by construction
 
 The package reaches the world only through the ports in `ports.py`: read
-proposals, IB positions, NetLiquidation and the execution snapshot; price a
+proposals, IB positions, NetLiquidation, the execution snapshot and the recorded split history (`corporate_splits` in the history database, read-only); price a
 ticker; create a proposal; write its own journal. `tests/test_rebalance_static.py`
 walks the package AST and fails on any name or import of a trading action, the
 proposal state machine, the event store or a raw RPC chain;

@@ -92,7 +92,7 @@ CREATE TABLE object_store (
 - **Data**: All IB-tradeable instruments
 - **Bar sizes**: All sizes supported
 - **History depth**: Varies by instrument and bar size (IB limits apply)
-- **CLI**: `mmr history ib --symbol AAPL --bar_size "1 min" --prev_days 5`
+- **CLI**: `mmr history ib --symbol AAPL --bar_size "1 min" --prev_days 5` (a ticker stored under more than one instrument is named as `X.EXCHANGE`, e.g. `BHP.ASX`; a bare name that is ambiguous, or in no universe, is an entry of `errors` and nothing is downloaded for it)
 
 ## Picking a source (US equities)
 

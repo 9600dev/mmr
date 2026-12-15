@@ -52,7 +52,8 @@ Use `mmr verify` to check actual broker readiness.
 # Once inside the container:
 ./start_mmr.sh              # Paper trading (default)
 ./start_mmr.sh --live        # Live trading
-./start_mmr.sh --cli         # CLI only (services already running); launches nothing and never writes trader.yaml
+./start_mmr.sh --cli         # CLI only (services already running); launches nothing and leaves an existing trader.yaml
+                             #   as it is (a first run - no ~/.config/mmr - still runs the setup wizard, which writes it)
 ```
 
 ### Other Docker Commands
@@ -75,7 +76,7 @@ pip install -e ".[test]"
 ./start_mmr.sh               # Start services
 ```
 
-On first run, `start_mmr.sh` auto-launches the setup wizard to configure IB Gateway host/port, account numbers, Massive.com API key, and trading mode. Re-run anytime with `./start_mmr.sh --setup`. The wizard's trading-mode prompt accepts `paper` or `live` and nothing else: any other answer (`~` and `null` included) is asked again and nothing is written; when the input ends with the question open the wizard exits 1 with the file as it was. On a first run started with `--paper` or `--live` the prompt offers that mode; if the mode the wizard wrote is not the one the launcher would start (its flag, or paper with none), nothing is started, the exit status is 1 and both modes are named with the command for each. A `trader.yaml` that states no `trading_mode`, read with no `TRADING_MODE` set, is paper. Settings are saved to `~/.config/mmr/trader.yaml`.
+On first run, `start_mmr.sh` auto-launches the setup wizard to configure IB Gateway host/port, account numbers, Massive.com API key, and trading mode. Re-run anytime with `./start_mmr.sh --setup`. The wizard rewrites the line of a key and never adds one: with no `trading_mode` line in the file it stops with status 1 before asking anything, and a key the file does not state takes no answer and is named in the summary. An answer is written exactly as typed, or asked for again with the reason when the line cannot hold it (a port must be a whole number from 1 to 65535); Enter at a key that has a value leaves its line as it was. On a first run, "Start services now? [Y/n]" starts the services only on Enter, `y` or `yes` (any case); `n` or `no` declines; any other answer is asked again. The wizard's trading-mode prompt accepts `paper` or `live` and nothing else: any other answer (`~` and `null` included) is asked again and nothing is written; when the input ends with the question open the wizard exits 1 with the file as it was. On a first run started with `--paper` or `--live` the prompt offers that mode; if the mode the wizard wrote is not the one the launcher would start (its flag, or paper with none), nothing is started, the exit status is 1 and both modes are named with the command for each. A `trader.yaml` that states no `trading_mode`, read with no `TRADING_MODE` set, is paper. Settings are saved to `~/.config/mmr/trader.yaml`.
 
 ### Requirements
 
@@ -257,7 +258,7 @@ buy AMD --market --amount 100.0
 buy EUR --sectype CASH --market --quantity 20000
 sell AMD --market --quantity 10
 cancel 123                   # Cancel order by ID
-cancel-all                   # Cancel all orders
+cancel-all                   # Cancel every working order this trader placed; names the ones it did not place
 close 1                      # Close position by row number
 ```
 
@@ -391,7 +392,7 @@ strategies reload            # Reload YAML config + re-subscribe instruments
 
 ```bash
 resize-positions --max-bound 500000          # Trim to $500K
-resize-positions --min-bound 300000          # Grow to $300K
+resize-positions --min-bound 300000          # A grow: every row is shown DEFERRED and nothing is sent (use a reviewed proposal)
 resize-positions --max-bound 500000 --dry-run
 ```
 

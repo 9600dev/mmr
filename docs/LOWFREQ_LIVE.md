@@ -177,6 +177,11 @@ The rebalancer only creates PENDING proposals and never approves, places or
 cancels anything (D15); approval is the operator's act. See `docs/REBALANCE.md`.
 `--sleeve` resolves the newest `<as_of>.json` under the sleeve's targets
 directory (the `.benchmark.json` sidecar is ignored); a file path works too.
+A `.json` in that directory whose name is a date in another spelling
+(`20260915.json`, `2026-W38-2.json`) is refused by name (exit 2): by `plan` /
+`propose --sleeve` and `status`, and by the ledger's `track` and `rebuild`
+(nothing written). In the nightly job that sleeve's `track` then fails and its
+later steps are skipped until the file is renamed or moved.
 Without trader_service, `plan <file> --offline` dry-runs the file against an
 EMPTY sleeve priced at the stored `pit_daily_bars` closes of its
 `prices_as_of` (the end-to-end check in `research/lowfreq/SUMMARY.md`);
@@ -190,7 +195,7 @@ $EXEC python3 -m trader.lowfreq_live fills --sleeve paper_s2p
 ```
 
 `sleeve_fills` (D13) is the sleeve's book of record: one row per IB execution
-of the sleeve's EXECUTED proposals. The ledger reads it and never writes it;
+of the sleeve's EXECUTED proposals, and of the submitted reduction of a proposal that ended FAILED with the opening half of a position-crossing order refused. The ledger reads it and never writes it;
 submission is not a fill (broker acceptance is not inventory, `CLAUDE.md`).
 
 ## Every session, after the close

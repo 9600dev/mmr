@@ -211,6 +211,8 @@ account, permanent broker ID and numeric order ID; they omit client ID.
 `executions_complete` reports broker-history replay readiness. Strategy
 attribution uses the intent-matched cumulative fill evidence in `orders`.
 
+An intent-scoped snapshot states `never_sent`: true exactly when the trader's durable journal answered, the claim for the intent ended REJECTED or RETRYABLE, and no claim row the trader can read lists a reserved order. No claim at all, an unfinished claim and a journal that cannot be read are not this. `intent_claim` carries the claim's `status` and `reserved_orders` (none when there is no claim or the journal did not answer). `retry_safe` keeps its meaning, and the two can differ: a close deferred while the journal could not take its claim is `retry_safe` and not `never_sent` while the journal stays unreachable. The executor does not read the two new keys yet.
+
 An intent-scoped snapshot accounts for every reserved physical order, including
 both legs of a split. It waits for an in-flight parent placement to finish
 extending that list; one completed leg cannot finish the whole intent. Broker
@@ -433,7 +435,10 @@ size it was asked for, and no new reading of the position is brought in to cut
 it down. The window is one placement long. `mmr close` is narrower in one
 respect: it tells the server it may only reduce, so the server sends no
 opening part of a close when it classifies the order under the lock. Resizing is server-coordinated and trims only a position
-with NO working exits on that side. A protected position returns DEFERRED
+with NO working exits on that side in IB's answer to this client's open-orders
+request at that moment. An exit of the operator's own that the answer does not
+show is cancelled by the trim's placement; the reply names it and nothing is
+put back. A protected position returns DEFERRED
 before any order is changed: the handoff this document used to describe
 (modifying a matching protective tranche into a reduce-with-block OCA group
 with the trim) was validated on the paper gateway on 2026-11-15 and IB refuses
@@ -477,7 +482,12 @@ prove that earlier executable orders are absent. In-memory emergency
 state and broker correlation are used when durable writes fail. If neither
 journal accepts a request and the process dies before broker submission, that
 request cannot survive restart. Degraded durability and pending/unknown exits
-are reported; they are not mislabeled successful fills.
+are reported; they are not mislabeled successful fills. An emergency SELL is
+sent beside the holding's working protective stop. Once it is seen filled and
+the holding it was sent for is sold out, the executor cancels that holding's
+stop by its recorded order number and repeats the cancel on every management
+pass until it is confirmed; a SELL that ended with the holding still open
+leaves the stop and is reported once.
 A close claimed locally but never proposed or submitted does not block its
 emergency fallback. Unknown, submitting and recovered working broker attempts
 retain their reservations and still require reconciliation, including completed
@@ -504,10 +514,18 @@ explicit act is `mmr strategies adopt NAME CONID --attest [--avg-cost X]`
 position read corroborating at least the attributed quantity, assigns the
 ownership epoch, and records the declared cost basis as one priced opening
 interval whose event id carries the attestation timestamp, so the audit shows
-the basis was declared rather than observed. It is single-shot per holding and
+the basis was declared rather than observed. Without `--avg-cost` the basis is
+the broker's average cost, which is used only for a contract that states no
+multiplier other than 1; for a contract that states one (an option, a future)
+the adoption asks for the cost per unit (the broker's figure is per contract)
+and changes nothing until it is stated. It is single-shot per holding and
 never runs automatically. Until it runs, the holding's time exits use the
 loaded strategy's real interval and session; a holding with no recorded policy
-and no loaded strategy has its time exits deferred with one error line, never
+and no loaded strategy has its time exits deferred with one error line per deferral
+(not before the service's start-up load of strategy_runtime.yaml has returned,
+again each time a strategy of that name stops being loaded, and one WARNING,
+"time exits are no longer deferred", when it is loaded again while the holding
+is still there), never
 run under a default interval or zone. The market-data feed a holding's time
 exit is evaluated on is asked for the holding itself - its conId, by the exact
 catalogue row or not at all - at the start of the strategy service and on
@@ -532,9 +550,24 @@ cross-client reservations against simultaneous manual/TWS orders or another
 independent trader process. Broker positions can change between observation
 and submission. Automatic corporate-action ownership adjustment, execution
 bust/correction accounting and arbitrary ownership transfers are not supported
-by this contract. Such discrepancies require operator reconciliation; do not
+by this contract. A working exit that such a change leaves larger than the position is reported in the trader pulse (`exits_over`); it is not cancelled or resized. Such discrepancies require operator reconciliation; do not
 mix external trading on managed inventory while assuming strict exclusive
 ownership or broker-wide oversell prevention.
+An order that another client placed, and that coordination counts against an
+MMR exit, counts only while IB's latest all-clients open-order answer lists
+it: IB sends this client no status for such an order, so absence from a later
+complete answer of the same connection is the only evidence that it ended.
+That answer is read at connect, by `reconcile`, and once more at the point
+where an exit would be deferred or cut down behind such an order, before
+anything is cancelled. That read can last up to four seconds; the exit is
+judged on the orders, their remaining quantities and the position as they are
+after it, whether or not IB answered, and a read that did not complete is said
+in the reply. An answer is recorded only on a connection on which no request
+has been given up before its answer came (the own-orders and all-clients
+requests share one request key and IB's answer names no request); from then
+until the next connection an order of another client that ends keeps holding
+its shares, and trader_service says so once at WARNING. An order this client
+placed is never judged by absence.
 Run one authoritative strategy executor for an attribution database as well.
 Intent metadata and inventory live in separate journals; the snapshot assumes
 one executor writer. SQLite reservations do not establish safe inventory
@@ -563,7 +596,7 @@ is never invoked automatically:
 | Held state | Symptom | Read | Release |
 |---|---|---|---|
 | Unconfirmed-send reservation | `DEFERRED: ... reserved by ... unconfirmed earlier sends` | `mmr reservations` | `mmr reservations settle INTENT CLIENT_ID ORDER_ID --reason --attest`; refused while the broker has reported the identity on the current connection. A row known only from the journal (`observation.observedSinceReplay` false in `mmr reservations`) is released by the same command once this connection has replayed and re-read its open orders and nothing matches. The command is accepted while the order journal is unavailable: it then holds for this process only and is written when the journal answers (`durable: false` in the reply). A send that ib_async refused because the socket was not connected is not an unconfirmed send: its reservation is released at once and the reply says nothing was sent |
-| Never-submitted or lost-reply intent | BUYs skipped as `unresolved execution intent reserves exposure`; a SELL stays WAITING | `mmr strategies intents` | `mmr strategies resolve-intent ID --reason --attest`; refused while the intent has an order with a non-terminal status or the intent-scoped snapshot matches an order |
+| Never-submitted or lost-reply intent | BUYs skipped as `unresolved execution intent reserves exposure`; a SELL stays WAITING | `mmr strategies intents` | `mmr strategies resolve-intent ID --reason --attest`; refused while the intent has an order with a non-terminal status or the intent-scoped snapshot matches an order - except a PROTECTIVE intent whose only matching rows are known from the journal and not reported by the broker on the current connection, released with `--stop-filled QTY`: the shares of that stop that filled while MMR was not listening (0 when it was cancelled unfilled), booked to the strategy's holding first, on top of what the holding already carries of that stop |
 | Restore marker | every open `unevaluable:restored-state` | `mmr restore-ack --status` | `mmr restore-ack --reason --attest` |
 
 The server settles one narrow class of reservation automatically: a claim
@@ -572,14 +605,24 @@ process's execution replay completed in the current IB session, at least 30
 seconds old, that neither the lifecycle tracker, the session's trades nor the
 working-order set has ever observed. That send would have produced an order
 status callback if it had reached IB. The automatic settlement writes the
-same durable audit row as an operator settlement, marked as automatic. Legacy
+same durable audit row as an operator settlement, marked as automatic, and
+releases nothing without it: while the order journal cannot write that row the
+claim stays reserved (`release_unrecorded`), and an exit or protective order
+that does not fit beside those shares is `DEFERRED` at its full size, with no
+working order cancelled, until the journal can write (repeat the request) or
+the operator settles the reservation. An exit that fits beside them goes out.
+The wait is decided before any cancel: once coordination has cancelled the
+caller's own working reductions for an order, that order is sized as it always
+was and a warning says so. Legacy
 rows without a reservation time and emergency-cache rows are never settled
 automatically.
 
 The executor also resolves a never-submitted OPEN itself when that is
 provable: no proposal carries its intent id, or the proposal is still PENDING
 and is rejected, or approve was called and the complete intent-scoped snapshot
-shows no reserved physical order. A server `DEFERRED` verdict on a close is a
+shows no reserved physical order. An opening the executor itself abandons
+between `propose` and `approve` rejects the proposal that attempt created
+before its intent is filed, so the leftover cannot be approved later. A server `DEFERRED` verdict on a close is a
 retryable deferral with backoff and one pending request, not a rejection and
 not an unknown. The executor also defers a close on its own prediction of that
 verdict, and the intent journal records which of the two a deferral is. A
@@ -695,7 +738,19 @@ Profitability evaluation is separate from these execution guarantees.
 Backups include DuckDB plus SQLite's committed WAL state through the SQLite
 backup API, per-file hashes and a snapshot interval manifest. Only complete
 snapshots replace `latest` or trigger retention pruning. The set is captured
-over an interval, not by an atomic transaction across all databases.
+over an interval, not by an atomic transaction across all databases. The
+execution journal is copied before the trading database, so a restored journal
+is never ahead of the restored inventory; the restore marker records when each
+was copied and whether the journal's copy was first. A holding whose stop was
+placed between the two copies restores attributed, with that stop on record
+but not tied to it. After a restore only: `mmr strategies adopt NAME CONID
+--attest` ties the recorded stop to the holding (refused if its size or
+trigger do not fit; a stop that already filled is tied so that its fill is
+booked); a full `mmr close` is sent without it, and one that cannot be sent at
+once is retried on every management pass; a recorded stop cancelled at the
+broker with a known fill has that fill booked and is replaced on the next
+pass. Until the adoption the strategy's own close waits and the stop keeps
+working.
 
 Restore verifies the manifest/hashes, refuses a target that holds a database
 file, the restore marker, or the log companion of a database it would publish
