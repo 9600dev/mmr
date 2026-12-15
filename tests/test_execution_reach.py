@@ -36,8 +36,8 @@ that does not take the half hour:
   with the measurement's: every sequence of a scenario played alone, in the exploration's
   order; the first that takes a branch. (With every branch put on record one sequence early,
   nothing here used to fail.)
-* THE REACHED HALF IS REPLAYED, which is the gate itself in seconds: the 496 branches that
-  ran are on record with 72 sequences, each a sequence of a scenario of tier 2 (over its
+* THE REACHED HALF IS REPLAYED, which is the gate itself in seconds: the 583 branches that
+  ran are on record with 81 sequences, each a sequence of a scenario of tier 2 (over its
   alphabet, within its depth); each is a test, named by its sequence: it is played as the
   exploration plays it, under the instrument, takes the branches it answers for, and takes
   none that is on record as not reached. So a branch on record that tier 2 has stopped
@@ -164,6 +164,29 @@ is recorded "as what it is" when a cancel cannot reach it, of a coordinator that
 cancels such an order at all (D38): THAT one no request and no probe could have named, and
 it was found by connecting a second client by hand for the lines beside it. A line whose
 branch nothing in the model takes is held by nothing, on this trunk as on the last.
+
+AND THE LEDGER OF THE TRUNK OF FAST-BATCH-26 (2026-12-16, the final tree of the remediation:
+nine batches of fix units more). 1,104 branches where there were 912, 583 of them reached;
+365 of its 521 lines were carried and 156 say in their signature that they were written
+(153) or written again (3) from reading that trunk's code. What was tried against them:
+``suggest`` and ``suggest --deep`` (one symbol more after 105 held sequences: nothing that
+was tried takes a branch whose line carries no probe), thirteen sequences and six requests
+played by hand while the lines were written, and the requests of these tables, six of
+which were made for them. TEN BRANCHES THAT WERE ON RECORD AS REACHED WERE NOT REACHED UNDER
+THEIR NAME, and ``record`` named each: eight are the same branch under another number (a
+unit added a decision with the same test before it), and TWO ARE REACH THAT WAS LOST - by
+one unit, D60, which refuses an opening whose quote is IBKR's "no value" number before the
+order is valued, where tier 2 used to take the refusal of a bracket's legs against that
+quote (BUG-44; one scenario) and a value no rate converts (five). Their lines say so; the
+first is held again by a request, the second by nothing. Three CARRIED lines were untrue of
+this trunk: two said that the status of a flip's opening half is read off the wording of its
+refusal (BUG-180 closed that, and the three requests that used to take those branches by
+a NAME are held to not taking them), found by those requests; one said that a close
+refused while a setup is owed is refused "for good", found by reading the unit that
+remembers it (decision 17a). 36 lines of the kind that names a request rest on reading
+alone, and are a list (``test_the_lines_that_nothing_plays_are_counted_by_what_holds_them``).
+One of the probes that came with this ledger, judged strictly as every probe that nobody
+else plays is, shows a verdict: a pinned finding's own (FN-AE), on the direct path.
 """
 from __future__ import annotations
 
@@ -412,7 +435,7 @@ def test_the_ledger_is_of_the_exploration_that_is_on_record():
     over = hashlib.sha256('\n'.join(f'{name} {held[name]["digest"]}' for name in names).encode()).hexdigest()
     assert LEDGER['measured'] == {'tier': 2, 'events': 'duckdb', 'scenarios': len(names), 'digest': over,
                                   'sequences': sum(held[name]['sequences'] for name in names)}
-    assert (len(names), LEDGER['measured']['sequences']) == (121, 15941)
+    assert (len(names), LEDGER['measured']['sequences']) == (121, 15940)
 
 
 def test_the_code_that_runs_is_the_source_the_ledger_names_its_branches_from(monkeypatch):
@@ -510,8 +533,8 @@ def test_every_branch_is_reached_or_has_a_signed_line_that_says_what_it_needs_or
     assert (reached, reached + unreached) == (LEDGER['reached'], LEDGER['branches']) == COMES_TO[-1][1:]
 
 
-# What the ledger comes to, pinned: (function, reached, branches). Taken PINNED_ON, on the trunk of fast-batch-17
-# (the fix units of batches 12 to 17 merged). A ledger taken again changes these, and that is the point: it is a
+# What the ledger comes to, pinned: (function, reached, branches). Taken PINNED_ON, on the trunk of fast-batch-26
+# (the fix units of batches 12 to 26 merged). A ledger taken again changes these, and that is the point: it is a
 # number somebody changed, in a file a person reads. (On the tree the model was built on, 2026-12-12, it was 395
 # of 640: 56/90, 99/150, 18/24, 29/56, 27/50, 24/38, 14/20, 29/46, 37/80, 62/86. On the first trunk it was brought
 # to, earlier on 2026-12-15, 431 of 750: 65/158, 116/180, 19/26, 30/56, 30/54, 20/32, 16/24, 30/48, 35/78, 70/94.
@@ -519,37 +542,49 @@ def test_every_branch_is_reached_or_has_a_signed_line_that_says_what_it_needs_or
 # of them into kernels the ledger does not follow, ``LEFT_FOR_A_KERNEL``; and 81 more, net, came with the second's - 42
 # of them to the reduction coordinator, which reads every client's orders now and holds an exit behind a
 # reservation whose release could not be recorded, 14 to the direct path, whose quote is read before the order
-# lock, and 14 to the resize, which reports what its trim cancelled.)
-PINNED_ON = '2026-12-15'
+# lock, and 14 to the resize, which reports what its trim cancelled. On the trunk of fast-batch-17, later that day,
+# it was 496 of 912: 65/158, 117/184, 19/26, 46/84, 37/62, 24/60, 17/26, 31/54, 36/80, 104/178. And 96 more
+# decisions came with the units of batches 18 to 26, to seven of the ten functions - 32 of them to the direct
+# path (an order that contradicts itself, decision 6; the quote of an opening, decision 7; what a close that
+# cancelled a stop and was rejected is answered, decision 4), 24 to the approve path, 15 to the request wrapper (a
+# refusal remembered while a connection's setup is owed, decision 17a), 14 to the protective order (a record of
+# displaced exits that cannot be read, BUG-224; BUG-223), 7 to the flip (an opening half that raises, BUG-184; what
+# its status is read off, BUG-180), 3 to the chokepoint and 1 to the margin policy (a login that does not manage
+# the account, decision 66). The resize, the unobserved reductions and the reduction coordinator are the
+# functions they were.)
+PINNED_ON = '2026-12-16'
 COMES_TO = [
-    ('Trader._run_order_intent', 65, 158),
-    ('Trader._place_expressive_order', 117, 184),
-    ('Trader._place_flip_split', 19, 26),
-    ('Trader._place_order_simple', 46, 84),
-    ('Trader._place_standalone_order', 37, 62),
+    ('Trader._run_order_intent', 78, 188),
+    ('Trader._place_expressive_order', 148, 232),
+    ('Trader._place_flip_split', 21, 40),
+    ('Trader._place_order_simple', 78, 148),
+    ('Trader._place_standalone_order', 43, 90),
     ('Trader._resize_position', 24, 60),
-    ('Trader.margin_checks', 17, 26),
+    ('Trader.margin_checks', 18, 28),
     ('Trader.unobserved_reduction_quantity', 31, 54),
-    ('TradeExecutioner.subscribe_place_order_direct', 36, 80),
+    ('TradeExecutioner.subscribe_place_order_direct', 38, 86),
     ('TradeExecutioner._coordinate_reduction', 104, 178),
-    ('all of them', 496, 912),
+    ('all of them', 583, 1104),
 ]
-# The 416 branches that did not run, by the kind of line each has (``reach.KINDS``, in its order): a sequence the
+# The 521 branches that did not run, by the kind of line each has (``reach.KINDS``, in its order): a sequence the
 # catalogue can spell (played); what a later component is to bring (the line says which, in a field); a symbol
 # nobody has planned (a request no symbol makes, a broker the simulated gateway is not); a cell of the chokepoint
 # table (played); out of scope, and taken by nothing in the model.
-LINES = (29, 150, 93, 15, 129)
-# ... and, of those, the 119 that were written (or written again) when the ledger was taken on the first trunk
-# and still stand (they were 130), and the 132 that were written (or written again) when it was taken on the
-# trunk of fast-batch-17.
-TRUNK_LINES = (3, 61, 29, 1, 25)
-SECOND_TRUNK_LINES = (11, 59, 30, 0, 32)
+LINES = (39, 170, 133, 15, 164)
+# ... and, of those, the 100 that were written (or written again) when the ledger was taken on the first trunk
+# and still stand (they were 130, and 119 on the second), the 118 that were written (or written again) when it
+# was taken on the trunk of fast-batch-17 and still stand (they were 132), and the 156 that were written (153) or
+# written again (3) when it was taken on the trunk of fast-batch-26.
+TRUNK_LINES = (2, 53, 21, 1, 23)
+SECOND_TRUNK_LINES = (10, 54, 26, 0, 28)
+THIRD_TRUNK_LINES = (17, 34, 58, 0, 47)
 # One number for the reached half: every branch that ran, in how many scenarios, first in which sequence
 # (``reach.reach_digest``). It is what `check` prints of a whole measurement, and what the whole measurement of
-# 2026-12-15 on the trunk of fast-batch-17 came to: so a count or a first sequence that is edited in the file,
+# 2026-12-16 on the trunk of fast-batch-26 came to: so a count or a first sequence that is edited in the file,
 # anywhere, is a number somebody changed here too. (The seven whole measurements of 2026-12-12, on the tree before
-# the fix units, each came to df8fcc72...2f4a; the one of the first trunk to 4e8039b7...06f7.)
-REACH = 'eb1ea4a7adc04ea1434bdfa7631ae17a099bed9bdca296d29a2d76768309ca2a'
+# the fix units, each came to df8fcc72...2f4a; the one of the first trunk to 4e8039b7...06f7; the one of the
+# trunk of fast-batch-17 to eb1ea4a7...9ca2a.)
+REACH = 'd260b84a2d4718cf5d1746589f099049727b7d0eef7169a2ae54b1f1cdc05bf8'
 
 
 def test_what_the_ledger_comes_to_is_pinned():
@@ -570,24 +605,31 @@ def test_what_the_ledger_comes_to_is_pinned():
 
 
 def test_the_branches_that_hang_on_one_scenario_are_named():
-    """Reached is not the same as robustly reached. THREE of the 496 branches are taken by one
+    """Reached is not the same as robustly reached. THREE of the 583 branches are taken by one
     scenario of the 121 and by no other: one edit to the catalogue away from the gate. They
     are named here with the sequence that takes each, so that whoever drops or reshapes that
-    scenario knows what goes with it. (The first came with a fix unit, BUG-44: the legs of an
-    opening market entry are judged against the quote, and one scenario has an entry whose
-    legs the quote refuses. The third is finding FN-T's own sequence: a process restarted
-    where the servers take two seconds to start comes up with its tracker not healthy, and
-    the open after it is refused.) 26 are taken by three scenarios or fewer."""
+    scenario knows what goes with it. (The first came with a fix unit of the trunk of
+    fast-batch-26, the owner's decision 4: the exits a closing entry cancelled are put back
+    when IB rejects it on the OPERATOR's door only, and one scenario has a strategy's exit
+    that IB rejects. The third is finding FN-T's own sequence: a process restarted where the
+    servers take two seconds to start comes up with its tracker not healthy, and the open
+    after it is refused.) 38 are taken by three scenarios or fewer.
+
+    ONE THAT HUNG ON ONE SCENARIO IS GONE, and is what "one edit away" means: the legs of an
+    opening market entry judged against the quote and refused (BUG-44) were taken by the one
+    scenario whose quote is IBKR's "no value" number. A unit of the trunk of fast-batch-26
+    refuses that quote before any leg is judged (D60), and tier 2 takes the branch no more:
+    it has a line, and a request made by hand (``REQUESTS``)."""
     held = held_of(LEDGER)
     assert {name: each['first'] for name, each in held.items() if each['scenarios'] == 1} == {
-        'Trader._place_expressive_order :: if leg_errors #1 -> true':
-            'refused-from-flat/quote-unset/flat/prompt/d2 :: approve.buy-100-mkt.bracket',
-        'Trader._place_order_simple :: except Exception #3 -> caught':
+        'Trader._place_expressive_order :: if _PUT_BACK_ON_REJECTION.get() #1 -> false':
+            'every-class/nominal/long-100/prompt/d2 :: reject-next-201 > approve.sell-100-mkt.strategy',
+        'Trader._place_order_simple :: except Exception #4 -> caught':
             'conversions/nominal/long-100/cancel-held/d3 :: simple.sell-100-lmt > partial > simple.sell-100-lmt',
         "Trader.margin_checks :: if health['healthy'] #1 -> false":
             'boot-interleavings/nominal/long-100/prompt/zmq-2s/d3 :: restart > simple.buy-40-mkt.y',
     }
-    assert sum(1 for each in held.values() if 1 <= each['scenarios'] <= 3) == 26
+    assert sum(1 for each in held.values() if 1 <= each['scenarios'] <= 3) == 38
     # ... and at the other end: what every one of the 121 scenarios takes.
     assert sum(1 for each in held.values() if each['scenarios'] == LEDGER['measured']['scenarios'] == 121) == 16
 
@@ -718,7 +760,7 @@ def test_a_ledger_that_is_not_of_the_source_is_named_function_by_function():
     assert doctored(lambda ledger: ledger.update(python='3.13')) == [
         'the ledger is of Python 3.13, and the instrument of 3.12']
     assert doctored(lambda ledger: ledger['functions'][function].update(reached=24)) == [
-        f'{function}: the ledger says 24 of 26, and holds {LEDGER["functions"][function]["reached"]} of 26']
+        f'{function}: the ledger says 24 of 40, and holds {LEDGER["functions"][function]["reached"]} of 40']
     assert doctored(lambda ledger: ledger.update(reached=LEDGER['reached'] + 1)) == [
         'what the ledger says it adds up to is not what its functions add up to']
 
@@ -1007,20 +1049,20 @@ def on_record() -> dict:
     return by
 
 
-def test_seventy_two_sequences_answer_for_every_branch_that_is_on_record_as_reached():
+def test_eighty_one_sequences_answer_for_every_branch_that_is_on_record_as_reached():
     by = on_record()
-    assert (len(by), sum(len(branches) for branches in by.values())) == (72, 496)
-    # 48 of the 72 are sequences of scenarios tier 1 explores too (they answer for 453 of the branches); the
-    # other 24 are of scenarios only tier 2 has, played below all the same: one world each.
+    assert (len(by), sum(len(branches) for branches in by.values())) == (81, 583)
+    # 51 of the 81 are sequences of scenarios tier 1 explores too (they answer for 522 of the branches); the
+    # other 30 are of scenarios only tier 2 has, played below all the same: one world each.
     shared = [witness for witness in by if catalogue.SCENARIOS[witness.partition(reach.WITNESS)[0]].tier == 1]
-    assert (len(shared), sum(len(by[witness]) for witness in shared)) == (48, 453)
+    assert (len(shared), sum(len(by[witness]) for witness in shared)) == (51, 522)
 
 
 @pytest.mark.parametrize('witness', list(on_record()), ids=list(on_record()))
 def test_a_branch_on_record_as_reached_is_taken_when_the_sequence_on_record_for_it_is_played(witness):
     """THE REACHED HALF OF THE LEDGER, replayed: the gate "a branch that stops being reached
     fails", in seconds and in the default suite. Every branch that ran is on record with the
-    first sequence that ran it: 72 sequences answer for all 496, and each is a test here,
+    first sequence that ran it: 81 sequences answer for all 583, and each is a test here,
     named by its sequence. Each is a sequence of a scenario of tier 2, over its alphabet and
     within its depth (held above); it is played as the exploration plays it
     (``explore.play``: the scenario's world, start, broker and what is given; a world of its
@@ -1242,11 +1284,12 @@ def test_whoever_has_read_every_line_signs_them_all_as_they_stand(tmp_path, monk
     for each in held_of(LEDGER).values():
         if not each['scenarios']:
             signatures[each['signed']] = signatures.get(each['signed'], 0) + 1
-    assert signatures == {'C13 build, 2026-12-12 (not yet reviewed by the owner)': 146,
-                          'C13 review fixes, 2026-12-12 (not yet reviewed by the owner)': 16,
-                          'C13 review fixes, round 2, 2026-12-12 (not yet reviewed by the owner)': 3,
-                          'the ledger of the trunk, 2026-12-15 (not yet reviewed by the owner)': 119,
-                          'the ledger of the trunk of fast-batch-17, 2026-12-15 (not yet reviewed by the owner)': 132}
+    assert signatures == {'C13 build, 2026-12-12 (not yet reviewed by the owner)': 131,
+                          'C13 review fixes, 2026-12-12 (not yet reviewed by the owner)': 15,
+                          'C13 review fixes, round 2, 2026-12-12 (not yet reviewed by the owner)': 1,
+                          'the ledger of the trunk, 2026-12-15 (not yet reviewed by the owner)': 100,
+                          'the ledger of the trunk of fast-batch-17, 2026-12-15 (not yet reviewed by the owner)': 118,
+                          'the ledger of the trunk of fast-batch-26, 2026-12-16 (not yet reviewed by the owner)': 156}
     assert reach.main(['sign', '--all', '--by', ' the owner, 2026-12-14 ']) == 0
     assert capsys.readouterr().out.strip() == 'signed; 0 branches that did not run have no line yet'
     signed = reach.read_ledger()
@@ -1264,7 +1307,7 @@ def test_whoever_has_read_every_line_signs_them_all_as_they_stand(tmp_path, monk
     bare, _notes = reach.build(SOURCE, reach_on_record(), LEDGER['measured'])
     path.write_text(reach.written(bare))
     assert reach.main(['sign', '--all', '--by', 'somebody']) == 1
-    assert capsys.readouterr().out.startswith(f'nothing was signed ({sum(LINES)}):') and sum(LINES) == 416
+    assert capsys.readouterr().out.startswith(f'nothing was signed ({sum(LINES)}):') and sum(LINES) == 521
     assert reach.read_ledger() == bare
 
 
@@ -1293,7 +1336,7 @@ def test_the_check_ends_with_1_for_a_lost_branch_an_untrue_line_or_a_failed_prob
     assert reach.main(['check']) == 0
     out = capsys.readouterr().out
     assert out.endswith(holds)
-    assert ['all', 'of', 'them', '496', '/', '912'] in [line.split() for line in out.splitlines()]
+    assert ['all', 'of', 'them', '583', '/', '1104'] in [line.split() for line in out.splitlines()]
     assert f'reach digest {REACH}' in out
     lost, gained = a_reached(LEDGER), an_unreached(LEDGER)
     handed['reach'] = {name: each for name, each in then.items() if name != lost}
@@ -1314,7 +1357,7 @@ def test_the_check_ends_with_1_for_a_lost_branch_an_untrue_line_or_a_failed_prob
     assert 'REACHED OTHERWISE THAN IS ON RECORD: 1 branches ran in another number of scenarios' in out
     assert f'{lost}\n      on record: {then[lost][0]} scenarios' in out and holds not in out
     # ... and so is which exploration it was: its scenarios, its sequences, the digest over their digests.
-    for field, other in (('digest', '0' * 64), ('scenarios', 21), ('sequences', 15940)):
+    for field, other in (('digest', '0' * 64), ('scenarios', 21), ('sequences', 15941)):
         handed.update(reach=then, exploration={**LEDGER['measured'], field: other})
         assert reach.main(['check']) == 1
         out = capsys.readouterr().out
@@ -1331,7 +1374,7 @@ def test_the_check_ends_with_1_for_a_lost_branch_an_untrue_line_or_a_failed_prob
     assert out.endswith('The ledger is of the duckdb table, and so is the gate: this was the quick look\n')
     assert reach.main(['check']) == 1
     assert 'THE EXPLORATION IS NOT THE ONE THE LEDGER SAYS IT WAS TAKEN ON' in capsys.readouterr().out
-    handed.update(exploration={**quick, 'sequences': 15940})
+    handed.update(exploration={**quick, 'sequences': 15941})
     assert reach.main(['check', '--events', 'memory']) == 1
     assert 'THE EXPLORATION IS NOT THE ONE THE LEDGER SAYS IT WAS TAKEN ON' in capsys.readouterr().out
     assert handed['measured'] == 11
@@ -1461,19 +1504,24 @@ def test_the_probes_of_the_ledger_take_the_branches_they_are_the_lines_of():
     assert reach.hold_probes(LEDGER, took=took) == []
     by = played_probes()
     assert all(name in by[json.dumps(probe, sort_keys=True)] for name, probe in lines)      # (said again, by hand)
-    # 44 lines, 26 probes: 29 lines are 17 sequences and 15 are 9 cells of the chokepoint table. Thirteen of
+    # 54 lines, 29 probes: 39 lines are 20 sequences and 15 are 9 cells of the chokepoint table. Fourteen of
     # the sequences are one caller action alone (a cell of the single-step product); one of three is where
     # nothing is wrong, against a broker whose execution reports are late (seven lines carry it: what a trim
     # that is refused before an order was reserved for it is answered, BUG-187); one of three and one of four
     # are in a world where a read goes unanswered, with a restart or a dropped socket in it, which no scenario
     # has there (the branches of the fix units: no opening while a setup is owed; a reservation held on the
     # word of the journal alone); one is four symbols where nothing is wrong, against a broker that confirms a
-    # cancel late. The four that are longer than one symbol are judged below. (A fifth, three symbols in a
-    # world the catalogue has the parts of and has not put together, was the probe of two lines until a
-    # reduction waited for no quote: it no longer takes their branch, and is kept below for what it shows now.)
+    # cancel late. Two came with the trunk of fast-batch-26: the open that is refused while a setup is owed, ASKED
+    # AGAIN under its id (four symbols; six lines of the claim-again that decision 17a added carry it), and three
+    # symbols where nothing is wrong - the operator's stop, a broker that rejects the next order, and a direct
+    # order through zero, whose reducing part cancels the stop and is rejected (decision 4: the stop is put back
+    # and the opening part is not sent). The six that are longer than one symbol are judged below. (A seventh,
+    # three symbols in a world the catalogue has the parts of and has not put together, was the probe of two lines
+    # until a reduction waited for no quote: it no longer takes their branch, and is kept below for what it shows
+    # now.)
     sequences = [probe for probe in probes if 'cell' not in probe]
-    assert (len(lines), len(probes), len(sequences)) == (LINES[0] + LINES[3], 26, 17)
-    assert sorted(len(probe['then']) for probe in sequences) == [1] * 13 + [3, 3, 4, 4]
+    assert (len(lines), len(probes), len(sequences)) == (LINES[0] + LINES[3], 29, 20)
+    assert sorted(len(probe['then']) for probe in sequences) == [1] * 14 + [3, 3, 3, 4, 4, 4]
     assert sorted({probe['world'] for probe in sequences} - set(catalogue.WORLDS)) == []
     # None of them takes its branch by taking everything: each leaves most of the ten functions' branches alone.
     assert all(0 < len(each) < LEDGER['branches'] / 3 for each in took)
@@ -1566,9 +1614,9 @@ def test_one_symbol_more_after_a_sequence_the_ledger_holds_takes_the_branch_its_
     carried = {json.dumps({**probe, 'then': probe['then'][:length]}, sort_keys=True)
                for _name, probe in reach.probes_of(LEDGER) if 'cell' not in probe
                for length in range(1, len(probe['then']) + 1)}
-    assert (len(on_record()) - len(witnesses), len(carried)) == (1, 27)
+    assert (len(on_record()) - len(witnesses), len(carried)) == (1, 32)
     assert {json.dumps(probe, sort_keys=True) for probe in held} >= carried
-    assert len(held) == len({json.dumps(probe, sort_keys=True) for probe in held}) == 98
+    assert len(held) == len({json.dumps(probe, sort_keys=True) for probe in held}) == 111
     prefix = {'world': 'open-orders-unanswered', 'start': 'long-100',
               'then': ['simple.sell-40-lmt', 'drop', 'long-wait']}
     assert prefix in held
@@ -1618,8 +1666,8 @@ def test_suggest_says_of_each_branch_the_shortest_thing_that_takes_it_alone(tmp_
     assert {name: probe for name, probe in suggested.items() if probe} == {
         single_name: single, cell_name: cell, deep_name: deep}
     assert capsys.readouterr().out.strip() == (
-        'of the 416 branches that no sequence of tier 2 takes: 1 are taken by a caller action of the catalogue alone, '
-        '1 more by a cell of the chokepoint table, 1 more by one symbol after a sequence the ledger holds, and 413 by '
+        'of the 521 branches that no sequence of tier 2 takes: 1 are taken by a caller action of the catalogue alone, '
+        '1 more by a cell of the chokepoint table, 1 more by one symbol after a sequence the ledger holds, and 518 by '
         f'none of them: {out}')
     # Without --deep nothing goes one symbol further, and nothing is said of it.
     asked.clear()
@@ -1627,18 +1675,20 @@ def test_suggest_says_of_each_branch_the_shortest_thing_that_takes_it_alone(tmp_
     assert [command for command, _jobs in asked] == ['product', 'table']
     assert json.loads(out.read_text())[deep_name] is None
     assert capsys.readouterr().out.strip() == (
-        'of the 416 branches that no sequence of tier 2 takes: 1 are taken by a caller action of the catalogue alone, '
-        f'1 more by a cell of the chokepoint table, and 414 by none of them: {out}')
+        'of the 521 branches that no sequence of tier 2 takes: 1 are taken by a caller action of the catalogue alone, '
+        f'1 more by a cell of the chokepoint table, and 519 by none of them: {out}')
 
 
 # ---------------------------------------------------------------------------
 # THE PROBES THAT NOBODY ELSE PLAYS, JUDGED
 #
 # A probe is about REACH, and the script asks nothing else of it (it plays every one with no
-# finding answering for anything). But four of the sequences are longer than one symbol, in a
+# finding answering for anything). But six of the sequences are longer than one symbol, in a
 # world, against a broker or at a depth that no scenario has, so nobody else plays them. Here
 # each is JUDGED: by the specification, strictly, after every step and a second after the
-# last, with NO finding answering. In none of them does anything stand. (They were five. The
+# last, with NO finding answering. They are SIX on the trunk of fast-batch-26. In five of them nothing
+# stands; in the sixth (a direct order through zero whose reducing half the broker rejects) one verdict
+# does, and it is a pinned finding's own, FN-AE's, held to that finding and to no other. (They were five. The
 # fifth is no probe of the ledger of the trunk of fast-batch-17: it no longer takes the branch
 # it was carried for, and something DOES stand in it now. It is kept below, pinned to exactly
 # that, as a finding against the unit that changed it: D41.) (In a sixth, which was
@@ -1648,14 +1698,15 @@ def test_suggest_says_of_each_branch_the_shortest_thing_that_takes_it_alone(tmp_
 # it cancelled, and the record of what a call displaced is read by that call or discarded,
 # never left for the next one. The sequence is kept, and is held to showing nothing.)
 #
-# ONE OF THE FOUR SENDS NOTHING, AND THAT IS ITS POINT: a process that starts while the broker
-# leaves the positions request unanswered, a minute, and an OPEN, which the opening policy
-# refuses while a setup is owed (BUG-69). The specification says nothing of an open that is
+# TWO OF THE SIX SEND NOTHING, AND THAT IS THEIR POINT (the second is the first, asked again
+# under its id): a process that starts while the broker leaves the positions request
+# unanswered, a minute, and an OPEN, which the opening policy refuses while a setup is owed
+# (BUG-69). The specification says nothing of an open that is
 # refused. What it says of a CLOSE asked there is a finding against that unit, and is pinned
 # where the pinned sequences are: this file holds that the close takes the same branch, and
 # judges nothing (SAID_OF_A_SEQUENCE).
 #
-# (The thirteen probes that are one caller action are cells of the single-step product, which
+# (The fourteen probes that are one caller action are cells of the single-step product, which
 # the model's own table judges.)
 # ---------------------------------------------------------------------------
 
@@ -1677,9 +1728,19 @@ STANDS = {
     'simple.sell-100-mkt > fill > resize.same': (),
     'restart > long-wait > simple.buy-100-mkt': (),
     'simple.sell-40-lmt > drop > long-wait > simple.sell-40-mkt': (),
+    # (The two that came with the ledger of the trunk of fast-batch-26.)
+    'restart > long-wait > simple.buy-100-mkt > retry': (),
+    # (... in which ONE verdict stands, and is a pinned finding's own: FN-AE, "the half of a position-crossing
+    # request that opens is not sent once the broker has rejected the half that reduces" - here on the DIRECT
+    # path, beside the operator's stop, which the rejected half had cancelled and which is put back. The
+    # specification holds the authorised opening of 50 to be owed; the owner's decision is still needed.)
+    'protect.stp > reject-next-201 > simple.sell-150-mkt': (
+        ('FN-AE', 'I12/unplaced SIMX asked=150 cover=100 grant=50 opening=50 owed=100 own=100 placed=100 '
+                  'position=100 reducing=100 sent=100 working=100 | failed UNKNOWN'),),
 }
-# The one probe whose last request puts no order on the wire, and is meant not to: an open that is refused.
-NOTHING_SENT = ('restart > long-wait > simple.buy-100-mkt',)
+# The probes none of whose requests puts an order on the wire, and are meant not to: an open that is refused
+# while a connection's setup is owed, and the same open asked again under its id.
+NOTHING_SENT = ('restart > long-wait > simple.buy-100-mkt', 'restart > long-wait > simple.buy-100-mkt > retry')
 # (No probe of the ledger any more. Until BUG-05: FN-J's I5f/undisclosed of the exit, and three of FN-AK's of the
 # refused stop: I4/malformed-request, I8/unneeded and I5f/undisclosed, each `| failed UNKNOWN`.)
 FN_AK_SEQUENCE = 'protect.stp > approve.sell-100-mkt > malformed.protect.no-trigger'
@@ -1734,10 +1795,11 @@ def test_every_sequence_among_the_probes_that_nobody_else_plays_is_judged():
 @pytest.mark.parametrize('key', list(STANDS))
 def test_a_probe_that_nobody_else_plays_is_judged_strictly_and_shows_exactly_what_is_pinned_of_it(key):
     """What the strict specification says of the sequence is what is pinned of it, to the
-    number and to what the caller was told: nothing, of every one of the four. And it is
-    judged of something: every one of them puts an order on the wire (but the one whose last
-    request is an open that is refused: it is asked, answered as a refusal that says nothing
-    was sent, and sends nothing), and is judged after each of its steps and once more. (A
+    number and to what the caller was told: nothing, of five of the six, and FN-AE's one
+    verdict of the sixth. And it is judged of something: every one of them puts an order on
+    the wire (but the two whose requests are an open that is refused, once and again: each
+    is asked, answered as a refusal that says nothing was sent, and sends nothing), and is
+    judged after each of its steps and once more. (A
     verdict that a register's finding answers for would be held to that finding and to no
     other; one of FN-AK's, to the last symbol.)"""
     played, steps = judged_strictly(key)
@@ -1745,9 +1807,11 @@ def test_a_probe_that_nobody_else_plays_is_judged_strictly_and_shows_exactly_wha
     assert [stated(verdict, step) for step, verdict in said] == [line for _whose, line in STANDS[key]]
     assert played.judged > len(key.split(reach.SEPARATOR))
     if key in NOTHING_SENT:
-        (asked,) = [step for step in steps if step.kind == 'call']
-        assert played.orders == 0 and asked.received == () and asked.action.side == 'BUY'
-        assert not asked.report.ok and asked.report.not_submitted and asked.before.truth[X.conid] == 0.0
+        calls = [step for step in steps if step.kind == 'call']
+        assert played.orders == 0 and len(calls) == len(key.split(reach.SEPARATOR)) - 2
+        for asked in calls:
+            assert asked.received == () and asked.action.side == 'BUY'
+            assert not asked.report.ok and asked.report.not_submitted and asked.before.truth[X.conid] == 0.0
     else:
         assert played.orders >= 1
     for (step, verdict), (whose, _line) in zip(said, STANDS[key]):
@@ -2438,8 +2502,12 @@ class Request:
 _NO_CONID = (T + "_place_standalone_order :: if getattr(contract, 'conId', 0) #1 -> false",
              T + '_place_standalone_order :: if conid > 0 #1 -> false',
              T + '_place_standalone_order :: if held is None #1 -> true')
-_RAISES = (T + '_place_standalone_order :: except Exception #1 -> caught',
-           T + "_place_standalone_order :: if hasattr(self.executioner, 'pop_displaced') #2 -> true")
+_RAISES = (T + '_place_standalone_order :: except Exception #4 -> caught',
+           T + "_place_standalone_order :: if hasattr(self.executioner, 'pop_displaced') #2 -> true",
+           T + '_place_standalone_order :: if isinstance(read, list) #2 -> true',
+           T + '_place_standalone_order :: if isinstance(displaced, list) #1 -> true',
+           T + '_place_standalone_order :: if leftover #1 -> false',
+           T + '_place_standalone_order :: if note #3 -> false')
 # (An order that is on record as submitted and whose send raises is asked first whether ib_async refused the
 # hand-over on a closed socket, which is the one proof that nothing was sent; it is not; and then it is the
 # unconfirmed send it always was.)
@@ -2465,15 +2533,31 @@ _AMOUNT = (T + '_place_order_simple :: if quantity is None #1 -> true',
            T + '_place_order_simple :: if quantity is None #2 -> true',
            T + '_place_order_simple :: if equity_amount is not None #1 -> true')
 _AT_THE_MARKET = T + '_place_order_simple :: if not limit_price #1 -> true'
+# (On the trunk of fast-batch-26 an amount that OPENS has the quote it became shares on judged: decision 7.)
+_AMOUNT_THAT_OPENS = (T + '_place_order_simple :: if quantity #2 -> false',
+                      T + '_place_order_simple :: if sized_on_the_quote is None #1 -> false')
+# A direct order that contradicts itself, with the authority to open: it is found, and its reading is noted.
+_SAYS_TWO_THINGS = (T + '_place_order_simple :: if found #1 -> true',
+                    T + '_place_order_simple :: if allow_open #1 -> true',
+                    T + '_place_order_simple :: if said is not None #1 -> true')
+# ... and what has to hold beside that before its opening part is withheld: a part that opens, on an instrument
+# whose position the split READ, on the connection whose positions sync is complete.
+_OPENS_ON_A_POSITION_THAT_WAS_READ = (
+    T + '_place_order_simple :: if plan.open_qty > 0 #2 -> true',
+    T + '_place_order_simple :: if (_conid_or_none(contract) or 0) > 0 #1 -> true',
+    T + '_place_order_simple :: if _conid_or_none(contract) #1 -> true',
+    T + '_place_order_simple :: if self._position_was_read_for(contract) #1 -> true',
+    T + '_place_order_simple :: if synced is not None #1 -> true',
+    T + '_place_order_simple :: if synced is self.client.ib #1 -> true')
 _JOURNALED_UNKNOWN = T + '_run_order_intent :: if unknown_opening #1 -> true'
 _READ_AS_UNKNOWN = (T + '_place_flip_split :: if opening_unknown #1 -> true',
                     T + '_place_flip_split :: if opening_unknown #2 -> true', _JOURNALED_UNKNOWN)
-# What a call that RAISES after its order's id was reserved comes to in the arm for a call that raised: its
-# intent is finished UNKNOWN, it returned nothing, and it is neither of the statuses that say nothing was sent.
-_RAISED_RESERVED = (T + "_run_order_intent :: if reserved['orders'] #3 -> true",
-                    T + "_run_order_intent :: if status == 'UNKNOWN' #2 -> true",
-                    T + '_run_order_intent :: if isinstance(result, SuccessFail) #1 -> false',
-                    T + "_run_order_intent :: if status == 'RETRYABLE' #1 -> false")
+# (What a call that RAISES after its order's id was reserved comes to in the arm for a call that raised - its intent
+# is finished UNKNOWN, it returned nothing, and it is neither of the statuses that say nothing was sent - was this
+# table's until the trunk of fast-batch-26: four branches of ``_run_order_intent``, held to a direct exit on a
+# contract the encoder cannot write. Tier 2 takes all four itself now, in three scenarios: a direct order that
+# cancelled one of the caller's exits and that IB then rejected is answered by raising, after its order was
+# reserved (the owner's decision 4, BUG-05). Their lines are retired, and the request is no longer held to them.)
 # An intent id that is asked again with ANOTHER request: the journal refuses the claim as reused, and the answer
 # is made from the record the id holds.
 _ASKED_AGAIN = (T + '_run_order_intent :: except ValueError #1 -> caught',
@@ -2489,6 +2573,7 @@ STOP_AT_MARKET = {'order_type': 'MARKET', 'outside_rth': True, 'allow_overnight'
 _TRAIL_AS_AN_AMOUNT = (T + '_place_expressive_order :: if spec.trailing_stop_percent #1 -> false',
                        T + '_place_expressive_order :: if spec.trailing_stop_amount #1 -> true')
 _GEOMETRY = T + '_place_expressive_order :: if geometry_errors #1 -> true'
+_LEGS_REFUSED_BY_THE_QUOTE = T + '_place_expressive_order :: if leg_errors #1 -> true'
 _TRAIL_REFUSED = T + '_place_expressive_order :: if trail_trade is None #1 -> true'
 _READ_AGAIN = E + 'subscribe_place_order_direct :: except Exception #1 -> caught'
 INFINITE = float('inf')
@@ -2529,13 +2614,13 @@ REQUESTS = {
     'an intent id asked again with another request': Request(
         _twice(_asked('place_expressive_order', catalogue.contract(X), 'SELL', 40.0, ABOVE),
                _asked('place_expressive_order', catalogue.contract(X), 'SELL', 41.0, ABOVE)),
-        _ASKED_AGAIN + (T + "_run_order_intent :: if prior['orders'] #1 -> true",
+        _ASKED_AGAIN + (T + "_run_order_intent :: if prior['orders'] #2 -> true",
                         T + "_run_order_intent :: for leg in prior['orders'] #1 -> item",
                         T + "_run_order_intent :: for leg in prior['orders'] #1 -> exhausted")),
     'an intent id that was refused with nothing reserved, asked again with another request': Request(
         _twice(_asked('place_expressive_order', catalogue.contract(X), 'BUY', 40.0, LIMIT),
                _asked('place_expressive_order', catalogue.contract(X), 'BUY', 41.0, LIMIT)),
-        (T + "_run_order_intent :: if prior['orders'] #1 -> false",), start='flat', world='no-gate'),
+        (T + "_run_order_intent :: if prior['orders'] #2 -> false",), start='flat', world='no-gate'),
     # A REQUEST THAT CANNOT BE GIVEN A CHECKSUM (BUG-188): the keys of its execution spec are a number and a text,
     # which cannot be put in order. The service's codec carries it as it is.
     'an entry whose execution spec has keys of two types': Request(
@@ -2560,6 +2645,15 @@ REQUESTS = {
         _asked('place_expressive_order', catalogue.contract(X), 'BUY', 100.0,
                {**LIMIT, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 12.0}),
         (_GEOMETRY,), start='flat'),
+    # REACH THAT THE TRUNK OF FAST-BATCH-26 LOST, HELD AGAIN BY HAND. The legs of an opening MARKET entry are judged
+    # against the quote (BUG-44), and tier 2 took the refusal in ONE scenario: the world whose quote is IBKR's "no
+    # value" number, where the catalogue's bracket was judged against that number. Since D60 (the owner's decision
+    # 7) a quote like that is refused before any leg is judged, and no sequence of tier 2 gets to the legs with a
+    # quote that refuses them. BUG-44's own example does: a BUY at the market with its stop ABOVE the last trade.
+    'an opening entry at the market whose stop the market is already through': Request(
+        _asked('place_expressive_order', catalogue.contract(X), 'BUY', 100.0,
+               {**MARKET, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 12.0}),
+        (_LEGS_REFUSED_BY_THE_QUOTE,), start='flat'),
     # AN OPENING ENTRY AT THE MARKET WITH A LEG, WHOSE POSITION IS NOT READ. Its legs are judged against the quote
     # only where the entry was READ as opening (BUG-44). With no conId, or with one that is no number, the position
     # is not read at all. Neither request gets as far as the quote: the first is refused for want of a margin
@@ -2634,24 +2728,25 @@ REQUESTS = {
         (T + '_place_expressive_order :: if contract.secType #2 -> false',
          T + '_place_expressive_order :: if contract.secType #3 -> false',
          T + 'margin_checks :: if contract.secType #1 -> false'), start='flat'),
-    # THE STATUS OF A FLIP'S OPENING HALF IS READ OFF THE WORDING OF ITS REFUSAL (`'UNKNOWN' in str(...)`), and the
+    # THE STATUS OF A FLIP'S OPENING HALF WAS READ OFF THE WORDING OF ITS REFUSAL (`'UNKNOWN' in str(...)`), and the
     # wording carries text the CALLER supplied: the contract's symbol (in the refusal for the hour), the owner's
-    # name (in the turnover cap's). With no fault anywhere: the reduction is placed, the opening half is cleanly
-    # refused, and the flip is answered and journaled UNKNOWN where the same request under another name is
-    # PARTIAL (finding FN-AO, pinned below). (The ledger said, of all three branches: the link dying INSIDE the
-    # call, between the two halves, which the faults component is to bring. A second review made these.)
+    # name (in the turnover cap's). With no fault anywhere the reduction was placed, the opening half cleanly
+    # refused, and the flip answered and journaled UNKNOWN where the same request under another name was PARTIAL
+    # (finding FN-AO; a second review made these requests). BUG-180 closed it: the half is UNKNOWN only when an
+    # order was RESERVED for it under the request (``_opening_part_label``), or when it raised (BUG-184). On the
+    # trunk of fast-batch-26 each of the three requests is PARTIAL, takes none of the branches it was held to, and
+    # is held to NOT taking them: their lines say so of these requests.
     'a flip through the approve path, after hours, on a contract whose symbol is the word UNKNOWN': Request(
         _asked('place_expressive_order', _nameless(symbol='UNKNOWN'), 'SELL', 150.0, ABOVE),
-        _READ_AS_UNKNOWN, world='overnight'),
+        (), world='overnight', never=_READ_AS_UNKNOWN),
     'a flip through the approve path by an owner called UNKNOWN, past its turnover cap': Request(
         _twice(_capped, _asked('place_expressive_order', catalogue.contract(X), 'SELL', 150.0, MARKET,
                                algo_name='UNKNOWN')),
-        _READ_AS_UNKNOWN),
+        (), never=_READ_AS_UNKNOWN),
     'a direct flip by an owner called UNKNOWN, past its turnover cap': Request(
         _twice(_capped, _asked('place_order_simple', catalogue.contract(X), 'SELL', None, 150.0, None,
                                market_order=True, algo_name='UNKNOWN')),
-        (T + "_place_order_simple :: if 'UNKNOWN' in str(ex) #1 -> true", _JOURNALED_UNKNOWN),
-        also=(T + '_place_order_simple :: except Exception #5 -> caught',)),
+        (), also=(T + '_place_order_simple :: except Exception #6 -> caught',), never=(_JOURNALED_UNKNOWN,)),
     # THE EXIT PREDICATE CAN RAISE. It catches a conId that is no number, and not one that OVERFLOWS: a conId
     # that is infinite raises out of it (and out of the split, which reads it the same way). The line of the
     # chokepoint's own call of the predicate said that it "raises nothing". The branch stands all the same, and
@@ -2666,7 +2761,7 @@ REQUESTS = {
     'a direct exit on a contract whose conId is infinite': Request(
         _asked('place_order_simple', _nameless(conId=INFINITE), 'SELL', None, 40.0, None, market_order=True),
         (T + '_place_order_simple :: if quote_asked #2 -> false',
-         T + '_place_order_simple :: except Exception #6 -> caught'),
+         T + '_place_order_simple :: except Exception #7 -> caught'),
         never=(_READ_AGAIN,)),
     # AN ORDER WITH NO AUTHORITY TO OPEN, NO SHARE OF WHICH REDUCES ANYTHING. The ledger carried three symbols for
     # these two branches (a direct flip that waited for its quote while a late position report landed); a
@@ -2675,7 +2770,7 @@ REQUESTS = {
     'a direct order sent reduce-only where nothing is held': Request(
         _asked('place_order_simple', catalogue.contract(X), 'SELL', None, 40.0, None, market_order=True,
                reduce_only=True),
-        (T + '_place_order_simple :: if plan.open_qty > 0 #1 -> true',
+        (T + '_place_order_simple :: if plan.open_qty > 0 #3 -> true',
          T + '_place_order_simple :: if plan.reduce_qty <= 0 #1 -> true'), start='flat'),
     'a resize on a contract whose conId is infinite': Request(
         _asked('resize_position', _nameless(conId=INFINITE), 50.0), (), never=(_READ_AGAIN,)),
@@ -2685,7 +2780,7 @@ REQUESTS = {
         _asked('place_expressive_order', _nameless(multiplier='abc'), 'SELL', 40.0, MARKET), _NO_RECEIPT),
     'a direct exit on a contract whose multiplier is no number': Request(
         _asked('place_order_simple', _nameless(multiplier='abc'), 'SELL', None, 40.0, None, market_order=True),
-        _NO_RECEIPT + _RAISED_RESERVED),
+        _NO_RECEIPT),
     'another exit, a minute after one that was reserved and never sent': Request(
         _a_minute_apart(
             _asked('place_expressive_order', _nameless(multiplier='abc'), 'SELL', 40.0, MARKET),
@@ -2705,6 +2800,36 @@ REQUESTS = {
     'a direct order with neither a quantity nor an amount': Request(
         _asked('place_order_simple', catalogue.contract(X), 'SELL', None, None, None, market_order=True),
         (T + '_place_order_simple :: if equity_amount is not None #1 -> false',)),
+    # A DIRECT ORDER THAT CONTRADICTS ITSELF (the owner's decision 6, a unit of the trunk of fast-batch-26): it says
+    # market AND states a limit price. No symbol makes one. The block that judges it is 24 branches of the direct
+    # path, and these five requests are held to sixteen of them: what OPENS is refused in the words of its
+    # contradiction - the whole order where nothing is held, the opening part of an order through zero, whose
+    # reducing part is placed as it always was - and what only REDUCES is placed with the reading it always got.
+    # Where no authority to open came with it, and on a contract whose conId cannot be read, nothing is withheld
+    # for the contradiction: the refusals that always stood there stand.
+    'a direct order at the market that states a limit, where nothing is held': Request(
+        _asked('place_order_simple', catalogue.contract(X), 'BUY', None, 100.0, 9.0, market_order=True),
+        _SAYS_TWO_THINGS + _OPENS_ON_A_POSITION_THAT_WAS_READ + (
+            T + '_place_order_simple :: if opening_not_sent #2 -> true',
+            T + '_place_order_simple :: if plan.reduce_qty <= 0 #2 -> true'), start='flat'),
+    'a direct order at the market that states a limit, and only reduces': Request(
+        _asked('place_order_simple', catalogue.contract(X), 'SELL', None, 40.0, 9.0, market_order=True),
+        _SAYS_TWO_THINGS + (T + '_place_order_simple :: if plan.open_qty > 0 #2 -> false',)),
+    'a direct order at the market that states a limit, through zero': Request(
+        _asked('place_order_simple', catalogue.contract(X), 'SELL', None, 150.0, 9.0, market_order=True),
+        _SAYS_TWO_THINGS + _OPENS_ON_A_POSITION_THAT_WAS_READ + (
+            T + '_place_order_simple :: if opening_not_sent #1 -> true',)),
+    'a direct order at the market that states a limit, through zero, where a proposal is asked for': Request(
+        _asked('place_order_simple', catalogue.contract(X), 'SELL', None, 150.0, 9.0, market_order=True),
+        (T + '_place_order_simple :: if found #1 -> true',
+         T + '_place_order_simple :: if said is not None #1 -> true',
+         T + '_place_order_simple :: if allow_open #1 -> false'), world='approval-required',
+        also=tuple(T + f'_place_order_simple :: if allow_open #{nth} -> false' for nth in (2, 3, 4))),
+    'a direct order at the market that states a limit, on a contract whose conId is no number': Request(
+        _asked('place_order_simple', _nameless(conId='abc'), 'BUY', None, 100.0, 9.0, market_order=True),
+        _SAYS_TWO_THINGS + (T + '_place_order_simple :: if plan.open_qty > 0 #2 -> true',
+                            T + '_place_order_simple :: if (_conid_or_none(contract) or 0) > 0 #1 -> false',
+                            T + '_place_order_simple :: if _conid_or_none(contract) #1 -> false'), start='flat'),
     'a protective order of a type nobody has': Request(
         _asked('place_standalone_order', catalogue.contract(X), 'SELL', 100.0, 'MKT'),
         (T + "_place_standalone_order :: if order_type == 'LMT' #1 -> false",)),
@@ -2727,15 +2852,14 @@ REQUESTS = {
     # protective order that raises finds the record empty ...
     'a protective order on a contract whose conId is no number': Request(
         _asked('place_standalone_order', _nameless(conId='abc'), 'SELL', 100.0, 'STP', aux_price=9.0),
-        _RAISES + (T + '_place_standalone_order :: if note #2 -> false',)),
+        _RAISES),
     # ... and after an exit through the approve path displaced a stop, THE SAME request used to find the record of
     # THAT call, and say of the earlier call's stop that it was cancelled "to make room for this placement". Since
     # BUG-05 the record of what a placement displaced is read by that placement or discarded: this request finds
     # none, as the one above, and the line of the branch it used to take says so of it.
     'the same, after an exit through the approve path displaced a stop': Request(
         _asked('place_standalone_order', _nameless(conId='abc'), 'SELL', 100.0, 'STP', aux_price=9.0),
-        _RAISES + (T + '_place_standalone_order :: if note #2 -> false',),
-        given=('protect.stp', 'approve.sell-100-mkt'), never=(_EARLIER_RECORD,)),
+        _RAISES, given=('protect.stp', 'approve.sell-100-mkt'), never=(_EARLIER_RECORD,)),
     # (A second stop on a contract whose conId is a float, after the operator's, was a request of this table for
     # one sentence of a line: that it puts the old stop back as a new order with no fault, as three symbols of the
     # catalogue did by an earlier call's record. Tier 2 takes that branch itself now, the line is retired, and the
@@ -2804,11 +2928,12 @@ OUT_OF_THE_LOOP = {
          T + "_place_expressive_order :: if _leg_tif == 'GTD' #1 -> true"), start='flat'),
     'a direct order sized from an amount': Request(
         _asked('place_order_simple', catalogue.contract(X), 'BUY', 500.0, None, None, market_order=True),
-        _AMOUNT + (_AT_THE_MARKET, T + '_place_order_simple :: if local is None #1 -> false'), start='flat'),
+        _AMOUNT + _AMOUNT_THAT_OPENS + (_AT_THE_MARKET, T + '_place_order_simple :: if local is None #1 -> false'),
+        start='flat'),
     'a direct order sized from an amount, at a limit': Request(
         _asked('place_order_simple', catalogue.contract(X), 'BUY', 500.0, None, 9.0, market_order=False),
-        _AMOUNT + (T + '_place_order_simple :: if not limit_price #1 -> false',
-                   T + '_place_order_simple :: if local is None #1 -> false'), start='flat'),
+        _AMOUNT + _AMOUNT_THAT_OPENS + (T + '_place_order_simple :: if not limit_price #1 -> false',
+                                        T + '_place_order_simple :: if local is None #1 -> false'), start='flat'),
     'a direct order sized from an amount, in a currency the account has no rate for': Request(
         _asked('place_order_simple', _nameless(currency='EUR'), 'BUY', 500.0, None, None, market_order=True),
         _AMOUNT + (_AT_THE_MARKET, T + '_place_order_simple :: if local is None #1 -> true'), start='flat'),
@@ -2908,8 +3033,10 @@ def test_what_a_line_says_the_design_leaves_out_of_the_loop_is_the_request_it_na
 
 
 # A decision that reads the WORDING of an error: what its test is made of (a word looked for in the text; the
-# helper that looks for two of them, ``trading_runtime._is_transient_refusal``).
-WORDING = (' in str(', '_is_transient_refusal(', 'if opening_unknown ')
+# helper that looks for two of them, ``trading_runtime._is_transient_refusal``). (The flip of the approve path was
+# among them until the trunk of fast-batch-26, by the name it read the word into: ``if opening_unknown``. It is
+# not one of them now, and the test below says why and holds it to that.)
+WORDING = (' in str(', '_is_transient_refusal(')
 
 
 def test_a_decision_that_reads_the_wording_of_an_error_is_left_to_no_fault():
@@ -2918,30 +3045,40 @@ def test_a_decision_that_reads_the_wording_of_an_error_is_left_to_no_fault():
     refusal quotes the contract's symbol and the owner's name. So neither way of such a
     decision may be left to a fault that a later component is to bring, or to "nothing takes
     it": each is reached by tier 2, or carries a sequence of the catalogue, or is held to a
-    request here. (Three of these sixteen ways waited for the faults component, and a flip
-    on a contract whose symbol is the word, or by an owner called it, took each. The flip
-    of the approve path reads the word into a name of its own now, ``opening_unknown``, and
-    decides by the name twice: the rule follows the name.)"""
+    request here. (Three of these ways waited for the faults component once, and a flip
+    on a contract whose symbol is the word, or by an owner called it, took each.)
+
+    WHAT LEFT THE RULE ON THE TRUNK OF FAST-BATCH-26, and why that is no weakening of it. The
+    status of a flip's opening half was the word alone, on both paths (``'UNKNOWN' in
+    str(...)``; the approve path read it into a name, ``opening_unknown``, and the rule
+    followed the name). BUG-180 took the word's power away: the half is UNKNOWN only when an
+    order was RESERVED for it under the request (``_opening_part_label``: evidence first, the
+    word second), or when it raised (BUG-184). So a caller's text no longer takes those
+    branches, the direct path's decision is gone from the source, and the three requests
+    that took them by a name are made here still and are held to NOT taking them
+    (``Request.never``, and the test of finding FN-AO below). What takes them now is a fault
+    inside the call or a request that raises, and their lines say which. All ten ways of the
+    five decisions that still read a wording are reached by tier 2."""
     lines = held_of(LEDGER)
     wording = {name: each for name, each in lines.items() if any(part in name for part in WORDING)}
     assert {name.rpartition(' -> ')[0] for name in wording} == {
         T + "_place_expressive_order :: if 'UNKNOWN:' in str(errors[0]) #1",
-        T + '_place_flip_split :: if opening_unknown #1',
-        T + '_place_flip_split :: if opening_unknown #2',
-        T + "_place_order_simple :: if 'UNKNOWN' in str(ex) #1",
         T + '_run_order_intent :: if _is_transient_refusal(ex) #1',
-        T + '_run_order_intent :: if _is_transient_refusal(result.error) #1',
+        T + "_run_order_intent :: if _is_transient_refusal( result.error, getattr(result, 'refusal_class', None)) #1",
         E + "subscribe_place_order_direct :: if 'DEFERRED:' in str(ex) #1",
-        E + "subscribe_place_order_direct :: if 'UNKNOWN:' in str(ex) #1"} and len(wording) == 16
-    # (The name is given the word in ONE place, an assignment and no decision; were it given anything else, the
-    # two decisions would no longer be of the wording, and this rule would be asked of nothing.)
-    flip = (REPOSITORY / 'trader' / 'trading' / 'trading_runtime.py').read_text()
-    assert flip.count("opening_unknown = 'UNKNOWN' in str(open_result.error)") == 1
-    assert flip.count('opening_unknown = ') == 1
+        E + "subscribe_place_order_direct :: if 'UNKNOWN:' in str(ex) #1"} and len(wording) == 10
     for name, each in wording.items():
         assert 'waits' not in each and (each['scenarios'] or spelt(each) or name in HELD), name
-    # ... and what a status that was read off the wording then decides is no fault's either.
-    assert _JOURNALED_UNKNOWN in HELD and 'waits' not in lines[_JOURNALED_UNKNOWN]
+    assert all(each['scenarios'] for each in wording.values())
+    # The flip's name is given what the EVIDENCE says in ONE place, and the word is read in one helper: were the
+    # name given the word alone again, its two decisions would be of the wording, and belong above.
+    flip = (REPOSITORY / 'trader' / 'trading' / 'trading_runtime.py').read_text()
+    assert flip.count('opening_unknown = opening_raised or _opening_part_label(') == 1
+    assert flip.count('opening_unknown = ') == 1 and flip.count("'UNKNOWN' in str(") == 1
+    assert "worded_unknown = 'UNKNOWN' in str(error)" in flip
+    assert "return 'UNKNOWN' if worded_unknown and reserved_for_it else 'REJECTED'" in flip
+    # ... and each request that used to take one of those branches by a NAME is held to not taking it.
+    assert {branch for request in REQUESTS.values() for branch in request.never} >= set(_READ_AS_UNKNOWN)
     # (No decision of the ten functions reads an error in another way: by where its text begins or ends. One
     # that came to would not be seen by the test of this rule, and so is refused here until it is.)
     assert not [name for name in lines if '.startswith(' in name or '.endswith(' in name]
@@ -2980,7 +3117,13 @@ def test_what_a_line_says_a_request_does_not_do_is_held_to_the_request():
     a conId that is no number: "the order was split, and the request ended there, before
     it". On the trunk of fast-batch-17 the split reads such a number as unreadable, the
     request DOES take that branch, and the sentence went with the line: the branch is the
-    request's own now, above.)"""
+    request's own now, above.)
+
+    And three lines of the ledger of the trunk of fast-batch-26: the status UNKNOWN of a
+    flip's opening half, on the approve path (two decisions) and in the journal (one). Each
+    was a request's until BUG-180 - a flip on a contract whose symbol is the word UNKNOWN, or
+    by an owner called it - and says of those requests that they are PARTIAL now: the three
+    requests are made, and none takes any of the branches it took (finding FN-AO, closed)."""
     lines = held_of(LEDGER)
     said: dict = {}
     for name, request in REQUESTS.items():
@@ -2988,6 +3131,7 @@ def test_what_a_line_says_a_request_does_not_do_is_held_to_the_request():
             said.setdefault(branch, []).append(name)
     assert {branch: len(names) for branch, names in said.items()} == {
         _TRAIL_REFUSED: 3, _READ_AGAIN: 3, _LEGS_NOT_JUDGED: 2, _EARLIER_RECORD: 1,
+        _READ_AS_UNKNOWN[0]: 2, _READ_AS_UNKNOWN[1]: 2, _JOURNALED_UNKNOWN: 3,
         **{branch: 3 for branch in _LEG_REFUSED},
         T + '_place_expressive_order :: if sl_trade is None #2 -> true': 1,
         T + '_place_expressive_order :: if tp_trade is None #1 -> true': 1,
@@ -3432,9 +3576,9 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     """Every branch that did not run, by the kind of line it has; and of the two kinds that carry
     no probe, what holds each line.
 
-    WHAT A LATER COMPONENT IS TO BRING: 150 lines, each of which says so in a field (``waits``)
-    and not only in its words: 145 name the faults component (a storage fault, a kill point
-    inside a call, a second caller) and 11 the executor component (six name both). Nothing
+    WHAT A LATER COMPONENT IS TO BRING: 170 lines, each of which says so in a field (``waits``)
+    and not only in its words: 158 name the faults component (a storage fault, a kill point
+    inside a call, a second caller) and 18 the executor component (six name both). Nothing
     can hold them to what they name before it exists. What CAN be held is that nothing which
     is played takes one: no request here (above: a request takes nothing but what is listed
     for it), no probe and no sequence on record (their own tests). They were 70, counted by
@@ -3465,19 +3609,43 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     left is what the ledger first said of those branches, the link dying inside the call
     (each of the requests is held to NOT taking them now).
 
-    A SYMBOL NOBODY HAS PLANNED: 93 lines. 85 are held to the request they name, by the tests
-    above; fifteen of those are the reduction coordinator's, of an order this client did not
-    place (the owner's decision 12, D37 and D38), and are held to a second client connected
-    by hand. EIGHT rest on reading alone, and are named here so that they are a list and not
-    a feeling: each needs something the simulated gateway does not have (a second account,
-    an order it reports in an OCA group, an order that has ended in its open-orders answer,
-    a leg it ends inside the call while the entry stands, a read of every client's orders
-    that it answers at the boot and not later), a database the code under test did not make,
-    or a configuration the service does not understand (no World has one).
+    They are 170 on the trunk of fast-batch-26 (158 name the faults component, 18 the
+    executor's, six both), and 34 of them were written when the ledger was taken there:
+    the kill points and the storage faults of the clauses that trunk's units added (a row
+    claimed again for an exit, decision 17a; the quote of a part that arose under the lock;
+    a protective order that raises after it read what it had displaced, BUG-223), and seven
+    that name a position which could not be READ, where an order that is "opening" only by a
+    failed read is left as it was (decisions 6, 7 and 69: a position that is no number is
+    the executor component's to inject).
 
-    OUT OF SCOPE, with no cell of the table to show for it: 129 lines. 18 are held to the
+    A SYMBOL NOBODY HAS PLANNED: 133 lines. 97 are held to the request they name, by the
+    tests above; fifteen of those are the reduction coordinator's, of an order this client
+    did not place (the owner's decision 12, D37 and D38), and are held to a second client
+    connected by hand; sixteen are of a direct order that contradicts itself (decision 6),
+    held to five requests made for the ledger of the trunk of fast-batch-26; one is the
+    reach that trunk LOST, held again by BUG-44's own example. THIRTY-SIX rest on reading
+    alone, and are named here so that they are a list and not a feeling. Eight were there
+    before: each needs something the simulated gateway does not have (a second account, an
+    order it reports in an OCA group, an order that has ended in its open-orders answer, a
+    leg it ends inside the call while the entry stands, a read of every client's orders
+    that it answers at the boot and not later), a database the code under test did not make,
+    or a configuration the service does not understand (no World has one). Twenty-eight
+    came with the trunk of fast-batch-26, and nobody has made what they name: an opening
+    half that RAISES after its reducing half was placed (BUG-184: ten lines, of which one
+    is the journal's; no request that raises with no fault was found); a proposal named by
+    something that is no integer (decision 69: six lines; the request needs an approved
+    proposal in the store, which no request of this table has); a close refused while a
+    setup was owed and asked again once the positions have been read (decision 17a: three
+    lines; the world that leaves the positions request unanswered does so for good); a
+    direct order that contradicts itself before any connection has completed its positions
+    sync, or whose judging raises (three); the bookkeeping after an accepted stop raising
+    (BUG-224: two); a login that does not manage the account (decision 66), a service
+    whose start left a finding (decision 15), a refusal remembered for ANOTHER intent, and
+    the second branch whose reach that trunk lost (a value no rate converts).
+
+    OUT OF SCOPE, with no cell of the table to show for it: 164 lines. 20 are held to the
     request they name (what the design leaves out of the loop, made by hand above, which
-    also takes three branches that are the chokepoint table's); 111 are arguments, read by a
+    also takes three branches that are the chokepoint table's); 144 are arguments, read by a
     person."""
     lines = held_of(LEDGER)
     of = {kind: {name for name, each in lines.items() if not each['scenarios'] and reach.kind_of(each) == kind}
@@ -3485,32 +3653,62 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     _spelt, waiting, unplanned, table, apart, none = (of[kind] for kind in reach.KINDS)
     assert tuple(len(of[kind]) for kind in reach.KINDS[:5]) == LINES and none == set()
     assert {component: sum(1 for name in waiting if component in lines[name]['waits'])
-            for component in reach.LATER} == {'C17': 11, 'C18': 145}
+            for component in reach.LATER} == {'C17': 18, 'C18': 158}
     by_request = {branch for request in REQUESTS.values() for branch in request.takes}
     by_hand = {branch for request in OUT_OF_THE_LOOP.values() for branch in request.takes}
     assert not (by_request | by_hand) & waiting
     assert by_request - unplanned == {E + 'subscribe_place_order_direct :: if ensure_tif(order) #1 -> true'} <= table
-    assert len(by_request & unplanned) == 85
+    assert len(by_request & unplanned) == 97
     assert [name for name in lines if name in unplanned and name not in by_request] == [
+        'Trader._run_order_intent :: if remembered.get(intent_id) != fingerprint #1 -> true',
+        'Trader._run_order_intent :: if is_exit(bound.arguments) is not True #1 -> false',
+        'Trader._run_order_intent :: if again #1 -> true',
+        'Trader._run_order_intent :: if await reopened_for_an_exit(journal, prior) #1 -> true',
+        'Trader._run_order_intent :: if unknown_opening #1 -> true',
+        'Trader._place_expressive_order :: if opening_withheld #1 -> true',
+        'Trader._place_expressive_order :: if force_open #4 -> true',
+        'Trader._place_expressive_order :: if force_open #4 -> false',
+        'Trader._place_expressive_order :: if read_as_opening #1 -> true',
+        'Trader._place_expressive_order :: if self._read_as_opening(contract, action, quantity) #1 -> true',
+        'Trader._place_expressive_order :: if self._read_as_opening(contract, action, quantity) #1 -> false',
+        'Trader._place_expressive_order :: if converted is not None #1 -> false',
         'Trader._place_expressive_order :: if dead_legs #1 -> true',
-        "Trader._resize_position :: if p.account == self.ib_account #1 -> false",
-        "Trader._resize_position :: if t.order.account == self.ib_account #1 -> false",
+        'Trader._place_flip_split :: except Exception #1 -> caught',
+        'Trader._place_flip_split :: if str(ex) #1 -> true',
+        'Trader._place_flip_split :: if str(ex) #1 -> false',
+        'Trader._place_flip_split :: if opening_raised #1 -> true',
+        'Trader._place_flip_split :: if opening_raised #2 -> true',
+        'Trader._place_flip_split :: if reserved_before is not None #1 -> true',
+        'Trader._place_flip_split :: if reserved_after is not None #1 -> true',
+        'Trader._place_flip_split :: if reserved_after - reserved_before #1 -> false',
+        'Trader._place_flip_split :: if opening_unknown #2 -> true',
+        'Trader._place_order_simple :: if self.opening_config_error() is not None #1 -> true',
+        'Trader._place_order_simple :: if synced is not None #1 -> false',
+        'Trader._place_order_simple :: if synced is self.client.ib #1 -> false',
+        'Trader._place_order_simple :: except Exception #3 -> caught',
+        'Trader._place_standalone_order :: except Exception #3 -> caught',
+        'Trader._place_standalone_order :: if unread is not None #3 -> true',
+        'Trader._resize_position :: if p.account == self.ib_account #1 -> false',
+        'Trader._resize_position :: if t.order.account == self.ib_account #1 -> false',
         "Trader._resize_position :: if t.orderStatus.status not in {'Cancelled', 'ApiCancelled', 'Filled', "
         "'Inactive'} #1 -> false",
         'Trader.margin_checks :: if misread #1 -> true',
+        'Trader.margin_checks :: if other_login #1 -> true',
         "Trader.unobserved_reduction_quantity :: if verdict['scope_error'] #1 -> true",
-        "TradeExecutioner._coordinate_reduction :: if trade.order.ocaGroup #1 -> true",
+        'TradeExecutioner._coordinate_reduction :: if trade.order.ocaGroup #1 -> true',
         'TradeExecutioner._coordinate_reduction :: if await self._reread_other_clients_orders() #1 -> false',
     ]
-    assert by_hand <= apart | table and (len(by_hand & apart), len(by_hand & table)) == (18, 3)
+    assert by_hand <= apart | table and (len(by_hand & apart), len(by_hand & table)) == (20, 3)
     assert not by_hand & by_request
     # The lines that were written, or written again, when the ledger was taken on a trunk say so in their
-    # signature: 119 of the 416 on the first (they were 130 of 319: eleven were written again, or their branches
-    # went, on the second), and 132 on the trunk of fast-batch-17. Of those, by kind: what they are held by is
-    # the tables above.
-    for signature, count, by_kind in (('the ledger of the trunk, 2026-12-15', 119, TRUNK_LINES),
-                                      ('the ledger of the trunk of fast-batch-17, 2026-12-15', 132,
-                                       SECOND_TRUNK_LINES)):
+    # signature: 100 of the 521 on the first (they were 130 of 319: eleven were written again, or their branches
+    # went, on the second, and nineteen more on the third), 118 on the trunk of fast-batch-17 (they were 132), and
+    # 156 on the trunk of fast-batch-26. Of those, by kind: what they are held by is the tables above.
+    for signature, count, by_kind in (('the ledger of the trunk, 2026-12-15', 100, TRUNK_LINES),
+                                      ('the ledger of the trunk of fast-batch-17, 2026-12-15', 118,
+                                       SECOND_TRUNK_LINES),
+                                      ('the ledger of the trunk of fast-batch-26, 2026-12-16', 156,
+                                       THIRD_TRUNK_LINES)):
         trunk = [name for name, each in lines.items()
                  if not each['scenarios'] and each['signed'].startswith(signature)]
         assert len(trunk) == count == sum(by_kind)
