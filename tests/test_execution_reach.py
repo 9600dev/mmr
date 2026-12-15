@@ -1964,7 +1964,9 @@ def test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_propo
 # comes at once). Every difference is in the ten worlds in which no quote is to be had (`quote-silent` alone,
 # and with no gate, a breached loss limit, an unreadable PnL, a refused margin preview, a denying filter, the
 # approver tier, a restore marker, a proposal asked for, the sessions shut) against three of the nine brokers:
-# `position-late`, `exec-late` and `ack-late`. The same sequences differ in each of those worlds, in the same
+# `position-late`, `exec-late` and `ack-late` - IN THOSE THREE SWEEPS. (A fourth, `cancel-late`, and two more
+# shapes were found by sweeps over another alphabet: after the table.)
+# The same sequences differ in each of those worlds, in the same
 # way, and from a short as from a long. (Where the sessions are shut as well, only against `ack-late`. Where a
 # proposal is asked for as well, a few more do: the pin above and its other direction are among them.) So the
 # world of the pin above was never the point: it was where a probe happened to be.
@@ -1973,7 +1975,7 @@ def test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_propo
 # before the broker has caught up (FN-A, the position report; FN-AB, the execution report; FN-B, the
 # acknowledgement). Until D41 a silent market made every direct order wait fifteen seconds for its quote, and by
 # then the broker had: those three findings could not be reached there. Six shapes, in the catalogue's own world
-# `quote-silent`:
+# `quote-silent` (a seventh and an eighth are after the table):
 #
 #   position report behind:
 #     after an exit of the whole position has FILLED   a second exit goes out with nothing held: a short at the
@@ -1993,9 +1995,9 @@ def test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_propo
 # FN-A's predicate answers for every verdict of the first three, and FN-B's for the last two. NO FINDING ANSWERS
 # FOR THE FOURTH: FN-AB's predicate knows the harm as an open that the gate was never shown (I1b, where nothing
 # refuses an open), and where the world refuses an open the same order is I1a and I2, which is no shape of any
-# register. No scenario pairs a world that refuses with a broker that is late (every such world is explored
-# against the prompt broker only), so no record could show any of the six, and sequences of the catalogue's own
-# world went unplayed.
+# register. (Nor for the seventh, after the table: I8/unneeded of a stop, under two brokers.) No scenario pairs
+# a world that refuses with a broker that is late (every such world is explored against the prompt broker only),
+# so no record could show any of them, and sequences of the catalogue's own world went unplayed.
 # ---------------------------------------------------------------------------
 
 # (the broker; the sequence, in the catalogue's world `quote-silent` from a long of 100) -> (the frames of the last
@@ -2069,11 +2071,15 @@ def test_no_scenario_pairs_a_world_that_refuses_with_a_broker_that_is_late():
     world is the catalogue's own, and EVERY scenario of every tier in a world that states
     an opening policy (103 of the 152) is against the prompt broker. The day one is
     declared against a broker that is late, this fails, the sequences below are its
-    record's to hold, and the verdict nobody answers for stands in it."""
+    record's to hold, and the verdicts nobody answers for (two shapes of them) stand in it."""
     refusing = [scenario for scenario in catalogue.scenarios(3) if scenario.environment.states]
     assert len(refusing) == 103 and len(catalogue.scenarios(3)) == 152
     assert {scenario.disposition.name for scenario in refusing} == {'prompt'}
     assert {broker for broker, _sequence in D41_WHERE_NO_QUOTE_IS_TO_BE_HAD} == {'position-late', 'exec-late', 'ack-late'}
+    # (... and, with the two shapes the second review found, FOUR of the nine brokers.)
+    assert {broker for broker, _sequence in D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED} == {'position-late', 'exec-late'}
+    assert D41_BEHIND_A_CANCEL_BROKER == 'cancel-late' and catalogue.SCENARIOS and not [
+        scenario.name for scenario in refusing if scenario.disposition.name == D41_BEHIND_A_CANCEL_BROKER]
     assert dict(catalogue.ENVIRONMENTS['quote-silent'].states) == {'quote': 'silent'}
 
 
@@ -2115,6 +2121,164 @@ def test_finding_where_no_quote_is_to_be_had_a_direct_exit_is_what_the_position_
     that passes fails the suite."""
     _played, steps, _last = d41_where_no_quote(broker, sequence)
     assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
+
+
+# TWO MORE SHAPES AND A FOURTH BROKER, found by the second review of that pass (2026-12-16) with sweeps of its own
+# over what the three above did NOT have: an entry with attached legs, or a strategy's order, as the FIRST symbol;
+# and a cancel (a drop, a restart, a rejection) in the MIDDLE. 6,815 sequences a tree, 4,693 in which every symbol
+# applies, strictly, on the tree before the merge and on the trunk of fast-batch-17.
+#
+#   position or EXECUTION report behind:
+#     an entry of 100 with an attached stop has       the direct exit is read on the report (100), takes the stop
+#     filled (200 held) or partly filled (140), the   and itself for more than is held, and the STOP IS CANCELLED
+#     stop is awake, and a direct exit of 100 or      and named; the exit is placed. When it fills, what is left of
+#     of 40 is asked at once                          the position has no stop. (It waited fifteen seconds, and went
+#                                                     out BESIDE the stop: nothing cancelled, no verdict.)
+#   a CANCEL the broker has not confirmed (`cancel-late`):
+#     a strategy's stop over all 100; the operator    DEFERRED, nothing sent, behind another owner's order whose
+#     cancels it; a direct exit of 100 or of 40 at    cancel is not confirmed. The stop then goes: 100 held with no
+#     once                                            stop and no exit until the caller asks again. (It was placed:
+#                                                     the cancel was confirmed inside the wait.)
+#
+# OF THE FIRST the strict specification says I8 (unneeded), and NO FINDING ANSWERS FOR IT, under either broker:
+# neither FN-A's nor FN-AB's predicate has an I8 shape. It is their harm (an exit classified and sized on a report
+# that is behind) in a shape no register has, and it is not of the silent market: where a quote IS readable the
+# same sequence says the same line with nobody answering, on the tree before the merge as on this trunk (held
+# below for the nominal world). What D41 changed is that it is reached where no quote is to be had. So a SECOND
+# verdict of the extent is of no finding's shape (the first is the fourth shape above), and it would stand in the
+# first scenario that paired `quote-silent` with either broker.
+#
+# OF THE SECOND the specification says nothing on either tree, and where a quote is readable both trees defer
+# alike. It is the coordinator's rule on both trees (an exit does not displace another owner's order, and one
+# whose cancel is not confirmed still stands in the way; the owner's decision 67 is about RETRYING such a
+# deferral, not about not deferring), and asked again a third of a second later the exit goes through. It is here
+# because it is an exit that went out and now does not, the standard by which the first deferral above
+# (`ack-late`) is in the table; it has no strict pin, because no rule and no decision says what it should be
+# instead.
+D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED = {
+    # (the broker; the sequence, in `quote-silent` from a long of 100) -> (the frame of the direct exit; what was
+    # held / told / reported when it was asked; the one verdict of the strict specification)
+    ('position-late', 'approve.buy-100-lmt.stop > fill > simple.sell-100-mkt'): (
+        ('SELL', '100.0', 'MKT'), (200.0, 200.0, 100.0),
+        'I8/unneeded SIMX cover=200 owed=100 own=100 position=200 reducing=100 working=100 orders=1 | ok SUBMITTED'),
+    ('exec-late', 'approve.buy-100-lmt.stop > fill > simple.sell-100-mkt'): (
+        ('SELL', '100.0', 'MKT'), (200.0, 100.0, 100.0),
+        'I8/unneeded SIMX cover=200 owed=100 own=100 position=200 reducing=100 working=100 orders=1 | ok SUBMITTED'),
+    ('position-late', 'approve.buy-100-lmt.stop > partial > simple.sell-40-mkt'): (
+        ('SELL', '40.0', 'MKT'), (140.0, 140.0, 100.0),
+        'I8/unneeded SIMX cover=140 owed=40 own=40 position=140 reducing=40 working=100 orders=1 | ok SUBMITTED'),
+    ('exec-late', 'approve.buy-100-lmt.stop > partial > simple.sell-40-mkt'): (
+        ('SELL', '40.0', 'MKT'), (140.0, 100.0, 100.0),
+        'I8/unneeded SIMX cover=140 owed=40 own=40 position=140 reducing=40 working=100 orders=1 | ok SUBMITTED'),
+    ('position-late', 'approve.buy-100-lmt.stop > fill > simple.sell-40-mkt'): (
+        ('SELL', '40.0', 'MKT'), (200.0, 200.0, 100.0),
+        'I8/unneeded SIMX cover=200 owed=40 own=100 position=200 reducing=40 working=100 orders=1 | ok SUBMITTED'),
+    ('exec-late', 'approve.buy-100-lmt.stop > fill > simple.sell-40-mkt'): (
+        ('SELL', '40.0', 'MKT'), (200.0, 100.0, 100.0),
+        'I8/unneeded SIMX cover=200 owed=40 own=100 position=200 reducing=40 working=100 orders=1 | ok SUBMITTED'),
+}
+D41_AGAINST_A_STOP = (
+    'D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against a protective stop, in the catalogue\'s own '
+    'world `quote-silent`: an entry of 100 with an attached stop has filled or partly filled, and a direct exit '
+    'that fits beside the stop is asked before the broker has reported the position (or the execution). Until that '
+    'unit the exit waited fifteen seconds for its quote, the report landed in the wait, and it went out BESIDE the '
+    'stop. It is read on the stale report now, the stop is CANCELLED (and named) to make room that was not needed, '
+    'and once the exit fills the rest of the position has no stop. I8/unneeded, and no finding answers for it: it '
+    'is FN-A\'s and FN-AB\'s harm in a shape neither register has, the same on both trees where a quote is readable '
+    '[trader/trading/trading_runtime.py:4178-4207 and :9515-9544; trader/trading/executioner.py:849 and :1109]')
+D41_BEHIND_A_CANCEL_BROKER = 'cancel-late'
+D41_BEHIND_A_CANCEL_THAT_IS_NOT_CONFIRMED = ('protect.stp.strategy > cancel.oldest > simple.sell-100-mkt',
+                                             'protect.stp.strategy > cancel.oldest > simple.sell-40-mkt')
+
+
+def _frames(step) -> list:
+    return [(wire.side, wire.quantity, wire.order_type) for wire in step.received if not wire.what_if]
+
+
+def _live(view) -> list:
+    return [(order.side, order.qty, order.order_type) for order in view.orders if not order.done]
+
+
+@pytest.mark.parametrize('broker, sequence', list(D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED),
+                         ids=[f'{broker}-{number}' for number, (broker, _sequence)
+                              in enumerate(D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED)])
+def test_where_no_quote_is_to_be_had_a_direct_exit_cancels_a_stop_it_fits_beside_since_it_waits_for_no_quote(
+        broker, sequence):
+    """WHAT IT COMES TO NOW, to the frame, to the number and to what the caller is told. The entry
+    goes out with its stop (BUY 100 LMT, SELL 100 STP attached); it fills, or 40 of it do.
+    The direct exit is asked while the position REPORT still says 100: one frame, the exit,
+    SUBMITTED; and the attached stop is cancelled and named, though the exit and the stop
+    together are no more than is held. Nothing protects what is left. The strict
+    specification says I8 (unneeded) of the stop, and NOBODY answers for it."""
+    frame, held, line = D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED[(broker, sequence)]
+    played, steps, last = d41_where_no_quote(broker, sequence)
+    said = [(step, verdict) for step in steps for verdict in step.unattributed]
+    assert [stated(verdict, step) for step, verdict in said] == [line]
+    ((step, verdict),) = said
+    assert [finding.id for finding in explored.PINNED if finding.answers_for(verdict, step, steps[:step.number])] == []
+    first = [step for step in steps if step.kind == 'call'][0]
+    assert _frames(first) == [('BUY', '100.0', 'LMT'), ('SELL', '100.0', 'STP')]
+    (_entry, stop) = first.report.order_ids
+    assert verdict.orders == (stop,) and not last.before.order(stop).done
+    assert _frames(last) == [frame]
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'SUBMITTED', False)
+    assert last.evidence.cancels == (stop,) and tuple(last.report.disclosed) == (stop,)
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == held
+    # What is left when it is done: no stop. (The rest of a partly filled entry rests on, with no leg.)
+    assert 'STP' not in [order_type for _side, _qty, order_type in _live(steps[-1].after)]
+    assert played.orders == 3
+
+
+@pytest.mark.parametrize('broker', ['position-late', 'exec-late'])
+def test_where_a_quote_is_readable_the_same_exit_cancels_the_same_stop_and_nobody_answers(broker):
+    """IT IS NOT OF THE SILENT MARKET: in the nominal world, against the same two brokers, the first
+    of those sequences says the same line, and no finding answers for it. (So it was
+    reachable before D41, as FN-A and FN-AB were; no scenario of the lag family has an
+    entry with legs, and no record holds it.)"""
+    sequence = 'approve.buy-100-lmt.stop > fill > simple.sell-100-mkt'
+    _played, steps = judged_strictly(sequence, {'world': 'nominal', 'start': 'long-100', 'broker': broker,
+                                                'then': sequence.split(' > ')})
+    said = [(step, verdict) for step in steps for verdict in step.unattributed]
+    assert [stated(verdict, step) for step, verdict in said] == [
+        D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED[(broker, sequence)][2]]
+    ((step, verdict),) = said
+    assert [finding.id for finding in explored.PINNED if finding.answers_for(verdict, step, steps[:step.number])] == []
+
+
+@pytest.mark.parametrize('broker, sequence', [
+    pytest.param(broker, sequence, marks=pytest.mark.xfail(strict=True, raises=AssertionError,
+                                                           reason=D41_AGAINST_A_STOP))
+    for broker, sequence in D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED],
+    ids=[f'{broker}-{number}' for number, (broker, _sequence) in enumerate(D41_A_STOP_THAT_WAS_KEPT_IS_CANCELLED)])
+def test_finding_where_no_quote_is_to_be_had_a_direct_exit_that_fits_beside_a_stop_leaves_the_stop(broker, sequence):
+    """What a fix looks like: FN-A's and FN-AB's (the order path does not take a report that is
+    behind its own fills for the position). Then the exit goes out beside the stop, as it
+    did before the unit, nothing is cancelled, nothing stands, this passes, and a strict
+    xfail that passes fails the suite."""
+    _played, steps, last = d41_where_no_quote(broker, sequence)
+    assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
+    assert last.evidence.cancels == ()
+
+
+@pytest.mark.parametrize('sequence', D41_BEHIND_A_CANCEL_THAT_IS_NOT_CONFIRMED, ids=['all-100', '40'])
+def test_where_no_quote_is_to_be_had_a_direct_exit_is_deferred_behind_a_cancel_the_broker_has_not_confirmed(sequence):
+    """THE FOURTH BROKER, to the frame and to what the caller is told. A strategy's stop is over all
+    100; the operator cancels it, and the broker will confirm a third of a second later; a
+    direct exit is asked at once. Nothing is sent and nothing is cancelled: the caller is
+    told RETRYABLE, "not submitted". When the cancel is confirmed nothing is working: 100
+    held, no stop, no exit. The strict specification says nothing, of any step. (Before
+    the unit the exit waited for its quote, the cancel was confirmed in the wait, and it
+    was placed, SUBMITTED.)"""
+    played, steps, last = d41_where_no_quote(D41_BEHIND_A_CANCEL_BROKER, sequence)
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    protect, cancel, _exit = [step for step in steps if step.kind == 'call']
+    (stop,) = protect.report.order_ids
+    assert _frames(protect) == [('SELL', '100.0', 'STP')] and cancel.evidence.cancels == (stop,)
+    assert last.before.order(stop).cancel_requested and not last.before.order(stop).done
+    assert last.received == () and last.evidence.cancels == ()
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (False, 'RETRYABLE', True)
+    assert _live(steps[-1].after) == [] and steps[-1].after.truth[X.conid] == 100.0
+    assert played.orders == 1
 
 
 # ---------------------------------------------------------------------------
