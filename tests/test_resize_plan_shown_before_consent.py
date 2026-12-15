@@ -180,6 +180,18 @@ class TestAProtectedPositionIsShownAsDeferred:
             # The working order that keeps the position as it is is named, with what to do.
             assert 'cancel / protect / close' in text
             assert [line for line in text.splitlines() if f'#{stop}' in line and 'STP SELL 100' in line]
+            # ... and, under the table, how many rows will be left alone and what that means
+            # for the total the heading promises.
+            assert ('1 of 2 position(s) will be left as they are: the total will not reach $1,750.'
+                    in ' '.join(text.split()))
+
+    @pytest.mark.asyncio
+    async def test_a_plan_with_no_deferred_row_does_not_say_the_total_will_be_missed(self, tmp_path):
+        """The control of the sentence above: both rows are plain trims."""
+        async with _stage(tmp_path, also_held=[OUR_XOM]) as stage:
+            text, status = await stage.run(HALVE + ' --dry-run', json_mode=False)
+            assert status == 0 and 'SELL' in _table_line(text, 'AUDIT') and 'SELL' in _table_line(text, 'XOM')
+            assert 'will be left as they are' not in text and 'DEFERRED' not in text
 
     @pytest.mark.asyncio
     async def test_executing_the_plan_sends_exactly_what_it_sent_before(self, tmp_path):
@@ -271,6 +283,9 @@ class TestAGrowPlanIsShownAsDeferred:
             for symbol in ('AUDIT', 'XOM'):
                 line = _table_line(text, symbol)
                 assert 'will be DEFERRED - a grow is an opening' in line and 'BUY' not in line
+            # Every row: the screen says, before it asks, that this plan reaches nothing.
+            assert ('2 of 2 position(s) will be left as they are: the total will not reach $7,000.'
+                    in ' '.join(text.split()))
             executed, status = await stage.run(self.GROW + ' --yes')
             assert stage.sent() == []                       # as before: the server defers a grow by rule
             assert status == 1 and len(executed['results']['failures']) == 2
