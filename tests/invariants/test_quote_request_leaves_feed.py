@@ -22,10 +22,12 @@ Real ``IBAIORx`` over ib_async's own stream registry, both directions of the
 wire real, on a virtual clock (tests/snapshot_path_harness.py): a refused or
 silent request runs its real waits to their real ends.
 
-Two registered defects sit on this property and are stated at the bottom as
-``xfail(strict)``: every quote that has to be asked for leaves a subscriber
-on the shared tick stream (BUG-106), and the generic-tick request can cancel
-a stream a strategy subscribed to while it waited (BUG-112).
+One registered defect sits on this property and is stated at the bottom as
+``xfail(strict)``: the generic-tick request can cancel a stream a strategy
+subscribed to while it waited (BUG-112). The three statements before it were
+a second one (BUG-106: every quote that had to be asked for left a subscriber
+on the shared tick stream and one on the error stream); a quote request now
+ends the two subscriptions it made, and they are plain tests.
 """
 import asyncio
 
@@ -144,9 +146,6 @@ class _CountedError:
         return -1
 
 
-@pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-106: every quote that has to be asked for leaves one permanent subscriber on the '
-                          'shared tick stream and one on the error stream, for the life of the connection')
 def test_the_number_of_subscribers_on_the_shared_streams_is_what_it_was():
     """The third clause of the property. Each leftover subscriber is a filter
     call on EVERY later tick, and another on every later error message, on
@@ -188,9 +187,6 @@ def test_the_number_of_subscribers_on_the_shared_streams_is_what_it_was():
                  f'kept error) subscribers: {after})')
 
 
-@pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-106: a quote that is refused, or given up on, leaves the same two subscribers on the '
-                          'shared tick and error streams as a quote that is answered')
 @pytest.mark.parametrize('ending', ['refused', 'given up on'])
 def test_a_quote_that_is_refused_or_given_up_on_leaves_no_subscriber_behind_either(ending):
     """The defect is about every quote that has to be ASKED for, not only the
