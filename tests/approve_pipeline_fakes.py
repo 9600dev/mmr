@@ -28,6 +28,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Optional
 from uuid import uuid4
 
+from opening_quote_support import opening_quote_answer
 from quote_support import live_now
 from trader.common.reactivex import SuccessFail
 from trader.data.data_access import SecurityDefinition
@@ -373,6 +374,18 @@ class RecordingRpc:
         snapshot = live_now(SimpleNamespace(contract=contract, last=quote.last, ask=quote.ask, bid=quote.bid))
         snapshot.time = self.received
         return snapshot
+
+    def _rpc_get_opening_quote(self, contract):
+        """The server's answer about the SAME quote ``get_snapshot`` hands out: its
+        prices, and whether an opening may be sized on it - the production rule's own
+        verdict (tests/opening_quote_support.py). ``approve`` asks this, and not
+        ``get_snapshot``, for an amount whose entry does not reduce a position. A
+        read of the quote that a test has made fail (``faults['get_snapshot']``)
+        fails here as well: it is one quote, whichever call reads it."""
+        fault = self.faults.get('get_snapshot')
+        if fault is not None:
+            raise fault
+        return opening_quote_answer(self._rpc_get_snapshot(contract))
 
     def _rpc_get_fx_rates(self):
         return dict(self.fx)

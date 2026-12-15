@@ -1117,6 +1117,51 @@ class MMR:
             return False
         return held > 0 if str(action).upper() == 'SELL' else held < 0
 
+    def _held_quantity(self, con_id: Any) -> Optional[float]:
+        """The signed broker position for ``con_id`` - three answers, where
+        ``_entry_reduces_position`` has two: a number when the positions read
+        ANSWERED (0.0 for flat), and None when the position is not known - no
+        usable conId, a read that failed, a row of this instrument whose size
+        is missing or is not a finite number.
+
+        For a caller that must tell "positively does not reduce" from "not
+        known": an entry whose position is not known may be a close, and is
+        handled as it was before any rule about openings existed."""
+        import math
+        try:
+            target = int(con_id or 0)
+            if target <= 0:
+                return None
+            held = 0.0
+            for position in self._rpc.rpc(return_type=list[Position]).get_positions():
+                contract = getattr(position, 'contract', None)
+                if int(getattr(contract, 'conId', 0) or 0) != target:
+                    continue
+                size = num_or_none(getattr(position, 'position', None))
+                if size is None or not math.isfinite(size):
+                    return None
+                held += size
+        except Exception:
+            return None
+        return held if math.isfinite(held) else None
+
+    def _opening_quote_for(self, contract: Any) -> dict:
+        """The trader's answer to "may an OPENING be sized or valued on this
+        instrument's quote" (``get_opening_quote``; owner decision 7): its
+        clock, its recorded loss of market data, its setting - never this
+        process's. Returned as ``{'usable', 'reason', 'last', 'ask', 'bid',
+        ...}``. An answer that is not that shape, or that does not say
+        ``usable`` with the boolean True, is not usable. A call that FAILS
+        raises: nothing has been sent, and the caller files it as it files
+        any failure before placement."""
+        answer = consume(self._rpc.rpc(return_type=dict).get_opening_quote(contract))
+        if not isinstance(answer, dict):
+            return {'usable': False, 'reason': 'the trader service gave no answer about the quote'}
+        if answer.get('usable') is not True:
+            reason = str(answer.get('reason') or '').strip() or 'the trader service did not say why'
+            return {**answer, 'usable': False, 'reason': reason}
+        return answer
+
     @staticmethod
     def _reference_price(snap: Optional[dict]) -> Optional[float]:
         """A current price from a snapshot dict: last, else the bid/ask mid.
@@ -1740,7 +1785,15 @@ class MMR:
         Nor is an order another API client placed: the book lists orders by
         their bare number, and when the newest order under this number is
         positively another client's, nothing is cancelled or placed and the
-        answer names that client (``_another_clients_order``)."""
+        answer names that client (``_another_clients_order``).
+
+        Nor is an order whose market replacement would OPEN, while the server
+        says the instrument's quote is not one an opening may be valued on
+        (owner decision 7): the server would refuse the replacement after the
+        cancel, so it is asked first (``get_opening_quote``) and nothing is
+        cancelled. Asked only when the position was read and the order does
+        not reduce it; an order that reduces a position, or whose position
+        could not be read, is converted as before."""
         trades_raw: dict[int, list[Trade]] = self._rpc.rpc(
             return_type=dict[int, list[Trade]]
         ).get_trades()
@@ -1869,6 +1922,28 @@ class MMR:
                     f'require_proposal_approval is on, so a market replacement would be '
                     f'refused. Cancel it and re-propose at market instead '
                     f'(`mmr cancel {order_id}`, then `mmr propose ... --market`).'))
+            # ... and a market order that opens is VALUED on the instrument's
+            # quote: on one the server does not call usable (owner decision
+            # 7) it refuses the replacement - after the cancel, so the
+            # resting limit would simply be gone (the hazard of 2026-12-08 in
+            # another place). Asked here, of the server, before anything is
+            # cancelled. Asked only when the position is KNOWN and the
+            # replacement does not reduce it (flat, or held on the order's own
+            # side): an order whose position could not be read may be an
+            # exit, and is converted as it always was - the server judges
+            # what it classifies as opening.
+            held = self._held_quantity(getattr(contract, 'conId', 0))
+            if held is not None and not (held > 0 if str(action).upper() == 'SELL' else held < 0):
+                try:
+                    quote = self._opening_quote_for(contract)
+                except Exception as ex:
+                    quote = {'usable': False, 'reason': (
+                        f'the trader service could not be asked ({type(ex).__name__}: {ex})')}
+                if not quote['usable']:
+                    return SuccessFail.never_sent(error=(
+                        f'Order #{order_id} was NOT cancelled: its market replacement would open and '
+                        f'{getattr(contract, "symbol", "") or "the instrument"} has no quote it can be '
+                        f'valued on - {quote["reason"]}.'))
 
         # Cancel parent (IB auto-cancels bracket children) and REQUIRE the cancel
         # to be accepted before placing the market order — otherwise a cancel that
@@ -3233,14 +3308,47 @@ class MMR:
                 qty = proposal.metadata.get('submission_quantity')
             if qty is None and proposal.amount is not None:
                 import math
-                ticker = consume(
-                    self._rpc.rpc(return_type=Ticker).get_snapshot(contract, False)
-                )
-                snap = {
-                    'last': getattr(ticker, 'last', float('nan')),
-                    'ask': getattr(ticker, 'ask', float('nan')),
-                    'bid': getattr(ticker, 'bid', float('nan')),
-                }
+                # WHOSE quote the amount becomes shares on (owner decision 7,
+                # "openings only"; BUG-64). Three answers about the entry:
+                #
+                # * it positively does NOT reduce a position - the positions
+                #   read answered: flat, or held on the entry's own side. It
+                #   is an opening, and it is sized only on a quote the SERVER
+                #   calls usable (its clock, its recorded loss of market
+                #   data, its setting), read and judged in ONE call, the
+                #   prices taken from the quote that was judged. Otherwise
+                #   nothing is sent and the proposal ends as an amount that
+                #   cannot be sized ends: FAILED, never sent, with the reason.
+                #   A limit BUY sized here is read against no quote by the
+                #   server, so nothing behind this line would stop it;
+                # * it REDUCES a position (the broker position is on the other
+                #   side), or
+                # * the position is NOT KNOWN (the read failed, or a row has
+                #   no usable size) - it may be a close:
+                #   the lines below, exactly as they were - the same
+                #   ``get_snapshot`` call, sized on the quote as it is. The
+                #   server judges whatever part it then classifies as opening.
+                held = self._held_quantity(getattr(contract, 'conId', 0))
+                reduces = held is not None and (
+                    held > 0 if str(proposal.action).upper() == 'SELL' else held < 0)
+                if held is not None and not reduces:
+                    quote = self._opening_quote_for(contract)
+                    if not quote['usable']:
+                        store.update_status(proposal_id, 'FAILED')
+                        return SuccessFail.never_sent(error=(
+                            f'Proposal #{proposal_id}: {getattr(contract, "symbol", "") or proposal.symbol} '
+                            f'has no quote an opening can be sized on - {quote["reason"]}. '
+                            f'Re-propose when it trades.'))
+                    snap = {'last': quote.get('last'), 'ask': quote.get('ask'), 'bid': quote.get('bid')}
+                else:
+                    ticker = consume(
+                        self._rpc.rpc(return_type=Ticker).get_snapshot(contract, False)
+                    )
+                    snap = {
+                        'last': getattr(ticker, 'last', float('nan')),
+                        'ask': getattr(ticker, 'ask', float('nan')),
+                        'bid': getattr(ticker, 'bid', float('nan')),
+                    }
                 # Pick the first valid (non-NaN, positive) price
                 price = None
                 for key in ('last', 'ask', 'bid'):

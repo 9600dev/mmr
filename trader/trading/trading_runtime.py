@@ -3879,6 +3879,51 @@ class Trader():
                 return price, None
         return None, None
 
+    async def opening_quote(self, contract: Contract) -> dict:
+        """The quote of ``contract`` and whether an OPENING may be sized or
+        valued on it, for a caller that sizes an amount on its own side of
+        the RPC (``MMR.approve``) or asks before it cancels an order whose
+        replacement would open (``MMR.to_market``): owner decision 7 judged
+        HERE - this service's clock, its recorded loss of market data, its
+        setting - and never by the caller.
+
+        ``{'usable', 'reason', 'age_s', 'last', 'bid', 'ask', 'close'}``:
+        plain floats (None for a field that is unset), the sentence of
+        ``_opening_quote_gap`` when the quote is not usable, '' when it is.
+        ONE snapshot read, through the reader every order's quote comes from
+        (``_quote_for_order``). A read that fails is "not usable" with its
+        text - nothing can be sized on a quote that was not read.
+
+        A READ: it takes no order lock, writes no journal and places nothing.
+        Only an opening asks it. An entry that reduces a position is sized by
+        its caller on the quote as it is and never comes here.
+        """
+        nothing: dict = {'usable': False, 'reason': '', 'age_s': None,
+                         'last': None, 'bid': None, 'ask': None, 'close': None}
+        try:
+            tick = await self._quote_for_order(contract)
+        except Exception as ex:
+            return {**nothing, 'reason': f'no market data ({type(ex).__name__}: {ex})'}
+        if tick is None:
+            return {**nothing, 'reason': 'no market data (no quote was returned)'}
+        gap = self._opening_quote_gap(tick)
+        age: Optional[float] = None
+        try:
+            received = quote_facts(tick).received_at
+            if received is not None and math.isfinite(received):
+                age = float(self._quote_clock() - received)
+        except Exception:       # noqa: BLE001 - the age is a report; the verdict is `gap`
+            age = None
+        return {
+            'usable': gap is None,
+            'reason': '' if gap is None else str(gap),
+            'age_s': age,
+            'last': num_or_none(getattr(tick, 'last', None)),
+            'bid': num_or_none(getattr(tick, 'bid', None)),
+            'ask': num_or_none(getattr(tick, 'ask', None)),
+            'close': num_or_none(getattr(tick, 'close', None)),
+        }
+
     async def _marketable_price_and_reference(
         self, contract: Contract, action: str,
     ) -> Tuple[Optional[float], Optional[float]]:

@@ -168,6 +168,10 @@ class _TraderService:
     def get_positions(self):
         return unpack(pack(self.stack.api.get_positions()))
 
+    def get_opening_quote(self, contract):
+        # Asked before the cancel of an order whose market replacement would open.
+        return unpack(pack(run(self.stack.api.get_opening_quote(unpack(pack(contract))))))
+
     def cancel_order(self, order_id):
         if self.before_cancel is not None:
             happens, self.before_cancel = self.before_cancel, None

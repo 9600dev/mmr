@@ -391,7 +391,7 @@ def test_a_contract_that_names_a_route_is_not_read_by_the_rule(tmp_path, exit_):
 # ============================================================ the reads that route the same way
 
 class _Recorder:
-    """A trader whose four read methods write down the contract they are
+    """A trader whose five read methods write down the contract they are
     handed; the routing is the real one."""
     routable_contract = staticmethod(Trader.routable_contract)
 
@@ -411,9 +411,13 @@ class _Recorder:
     async def check_order_margin(self, contract, order):
         self.handed.append(contract)
 
+    async def opening_quote(self, contract):
+        self.handed.append(contract)
+
 
 READS = {
     'get_snapshot': lambda api, contract: api.get_snapshot(contract, False),
+    'get_opening_quote': lambda api, contract: api.get_opening_quote(contract),
     'get_market_depth': lambda api, contract: api.get_market_depth(contract),
     'get_snapshots_batch': lambda api, contract: api.get_snapshots_batch([contract]),
     'check_order_margin': lambda api, contract: api.check_order_margin(contract, Order(action='SELL', totalQuantity=1)),
@@ -435,7 +439,7 @@ def test_the_quote_the_depth_and_the_margin_preview_are_asked_of_the_venue_the_o
     assert (one_rule(shape) != 'SMART') is (_set == 'c')
 
 
-def test_the_nine_rpc_entries_that_route_are_the_ones_covered_here():
+def test_the_ten_rpc_entries_that_route_are_the_ones_covered_here():
     import ast
     import inspect
     import textwrap
@@ -446,4 +450,5 @@ def test_the_nine_rpc_entries_that_route_are_the_ones_covered_here():
                        for node in ast.walk(method))]
     assert sorted(routing) == sorted([
         'place_order_simple', 'place_expressive_order', 'resize_position', 'emergency_close_position',
-        'place_standalone_order', 'get_snapshot', 'get_market_depth', 'get_snapshots_batch', 'check_order_margin'])
+        'place_standalone_order', 'get_snapshot', 'get_market_depth', 'get_snapshots_batch', 'check_order_margin',
+        'get_opening_quote'])               # the tenth (2026-12-15): the quote an opening is sized on, a read

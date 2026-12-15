@@ -601,6 +601,17 @@ class TraderServiceApi(RPCHandler):
         return await self.trader.client.get_snapshot(contract=contract, delayed=delayed)
 
     @rpcmethod
+    async def get_opening_quote(self, contract: Contract) -> dict:
+        """The quote of ``contract`` and whether an OPENING may be sized or
+        valued on it, judged by this service (``Trader.opening_quote``; owner
+        decision 7). A read: ``MMR.approve`` asks it before it turns an
+        amount into shares for an entry that does not reduce a position, and
+        ``MMR.to_market`` before it cancels an order whose market replacement
+        would open. Routed like ``get_snapshot``."""
+        contract = _routed(self.trader, contract)
+        return await self.trader.opening_quote(contract)
+
+    @rpcmethod
     async def get_market_depth(self, contract: Contract, num_rows: int = 5, is_smart_depth: bool = False) -> dict:
         # Position records carry exchange=''; IB rejects market-data and order
         # requests on that shape (321). Supply the routing venue at the boundary.

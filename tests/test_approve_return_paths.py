@@ -356,6 +356,21 @@ def _(ctx):
     return _approve(ctx, proposal_id)
 
 
+def _the_quotes_arrived_six_hours_ago(rpc: RecordingRpc) -> None:
+    """Every quote of this world was received six hours ago: it is read, it has prices,
+    and the server does not call it usable for an opening (owner decision 7)."""
+    rpc.received = rpc.received - dt.timedelta(hours=6)
+
+
+@path('no quote an opening may be sized on', **_NEVER_SENT)
+def _(ctx):
+    # An amount whose entry does not reduce a position is sized only on a quote the
+    # SERVER calls usable (get_opening_quote): otherwise nothing is sent, FAILED.
+    proposal_id = ctx.amount_proposal(NVDA, 'BUY', 7_400.0)
+    _the_quotes_arrived_six_hours_ago(ctx.rpc)
+    return _approve(ctx, proposal_id)
+
+
 @path('fx rate missing', **_NEVER_SENT)
 def _(ctx):
     proposal_id = ctx.amount_proposal(BHP, 'BUY', 80_000.0)
@@ -864,6 +879,14 @@ def _(ctx):
     proposal_id = ctx.amount_proposal()
     assert ctx.store.try_transition(proposal_id, 'PENDING', 'APPROVED')
     ctx.rpc.quote = Quote(last=NAN, ask=-1.0, bid=0.0)
+    return _approve(ctx, proposal_id, resume=True)
+
+
+@path('resume: never on the wire, no quote an opening may be sized on', **_NEVER_ON_THE_WIRE)
+def _(ctx):
+    proposal_id = ctx.amount_proposal(NVDA, 'BUY', 7_400.0)
+    assert ctx.store.try_transition(proposal_id, 'PENDING', 'APPROVED')
+    _the_quotes_arrived_six_hours_ago(ctx.rpc)
     return _approve(ctx, proposal_id, resume=True)
 
 
