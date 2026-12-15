@@ -26,9 +26,11 @@ that leaves the SDK for the trader. The server is deliberately absent: with
 it consults no proposal at all, so the SDK is the only place these properties
 can hold.
 
-Two statements are FALSE today and are pinned ``xfail(strict=True)``:
+One statement is FALSE today and is pinned ``xfail(strict=True)``:
 approval trades ``metadata['con_id']`` instead of the reviewed symbol
-(BUG-07), and the review block omits fields the order is built from (BUG-07).
+(BUG-07). That the review block omitted fields the order is built from (the
+other half of BUG-07) was repaired in two steps: ``allow_overnight`` by unit
+U06, the pinned conId by fix unit D83 (2026-12-15).
 Two more were repaired and have held since. Approval read
 ``metadata['submission_quantity']`` ahead of the reviewed quantity (BUG-06,
 repaired 2026-12-11; section 2). And a retry was rebuilt from metadata that
@@ -512,8 +514,7 @@ def test_a_metadata_dict_is_not_a_channel_between_two_proposals(store_path, firs
 # Binding since remediation unit U06 (2026-12-13): the TRUSTED block lists
 # allow_overnight with every other field of the execution spec. The strict
 # xfail naming BUG-07 that stood here is gone; nothing else in the property
-# changed. (The next property - the block names the conId - still waits for
-# the owner: decision N4 of the remediation plan.)
+# changed.
 @_SETTINGS
 @example(instrument=AMD, sided_spec=('BUY', ExecutionSpec(order_type='LIMIT', limit_price=41.5,
                                                          allow_overnight=True)))
@@ -536,9 +537,10 @@ def test_every_execution_field_that_is_sent_was_shown_for_review(store_path, ins
         assert name in trusted and trusted[name] == value, name
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-07: the TRUSTED block has no conId field, so a reviewer cannot see which listing '
-    'approval will trade (sdk.py::MMR.proposal_detail)'))
+# Binding since fix unit D83 (2026-12-15, owner decision 24: "conId shown under
+# TRUSTED"): the TRUSTED block states the conId approval is pinned to
+# (sdk.py::MMR.proposal_detail). The strict xfail naming BUG-07 that stood
+# here is gone; nothing else in the property changed.
 @_SETTINGS
 @example(instrument=BHP_ADR, side='SELL')
 @given(instrument=instruments, side=sides)
