@@ -46,10 +46,11 @@ The file has five parts:
    request goes on as the object it came in as, the approver key among
    them, and the verdict beside it) - and, on the real stack, that an intent
    claimed by the block is the same intent to the handler;
-4. the defects of this block, pinned as strict xfails: BUG-56, and two the
-   gap register does not hold ('WP-04 finding 1': one approval is spent once
-   per spelling of its id; 'WP-04 finding 3': a request that matches and
-   cannot be placed spends the approval) - and, on the direct door,
+4. the defects of this block, pinned as strict xfails: BUG-56, and one the
+   gap register does not hold ('WP-04 finding 3': a request that matches and
+   cannot be placed spends the approval) - 'WP-04 finding 1' (BUG-123: one
+   approval was spent once per spelling of its id), fixed since (fix unit
+   D95), stands there as an ordinary regression test - and, on the direct door,
    NEW-WP-04-2 (a direct order that names no size was refused for an FX rate
    that is not missing; BUG-417 - fixed since where approvals are required,
    and its pins stand there as ordinary regression tests; the quote wait
@@ -2350,7 +2351,11 @@ def _with_a_price_moved(spec: Dict[str, Any], how: str) -> Dict[str, Any]:
 @st.composite
 def _requests(draw, row):
     """Mostly the row's own order with a few fields changed; sometimes nonsense."""
-    proposal_id = draw(st.sampled_from([7, 7, 7, 7, 7.0, '7', True, None]))
+    # The id is an int, or absent. The block as it stood also authorised the row's number spelled
+    # 7.0, '7' and True; the handler refuses those on purpose since owner decision 69 (BUG-123,
+    # fix unit D95), so they have left this draw - the transcription goes with a change made on
+    # purpose - and have tests of their own in tests/test_proposal_id_exactly_an_int.py.
+    proposal_id = draw(st.sampled_from([7, 7, 7, 7, None]))
     if row is None:
         row = draw(_rows(missing=False))      # a request written for some other row
     unreadable = st.sampled_from(_UNREADABLE_VALUES)
@@ -3064,11 +3069,11 @@ async def test_the_reduction_of_an_unapproved_flip_never_becomes_an_opening():
         trader.order_tracker.close(timeout=1)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'WP-04 finding 1 (not in the gap register): the idempotency key an approval is spent '
-    'under is derived from the proposal id AS THE REQUEST SPELLS IT, and the store reads row '
-    '#1 for 1, 1.0, True, " 1 " alike - each spelling is a fresh key, so one approved manual '
-    'proposal places one order per spelling'))
+# 'WP-04 finding 1' (BUG-123), fixed (fix unit D95; owner decision 69): the idempotency key an
+# approval is spent under is derived from the proposal id AS THE REQUEST SPELLS IT, and the store
+# reads row #1 for 1, 1.0, True, " 1 " alike - each spelling was a fresh key, so one approved
+# manual proposal placed one order per spelling. An id that is not exactly an int now authorises
+# no opening. This was the defect's strict xfail.
 @pytest.mark.asyncio
 async def test_an_approval_is_spent_once_however_its_id_is_spelled(trader):
     """One approval, one order.

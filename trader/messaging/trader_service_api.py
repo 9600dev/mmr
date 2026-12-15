@@ -845,7 +845,21 @@ class TraderServiceApi(RPCHandler):
             # server reads the approved row and compares the exact wire intent.
             allow_open = False
             reason = 'an approved proposal ID is required'
-            if proposal_id is not None:
+            if proposal_id is not None and type(proposal_id) is not int:
+                # The proposal that authorises an opening is named by exactly
+                # an int, and by nothing else: the store answers row 7 for
+                # 7.0, '7', ' 7 ' and True alike, and the idempotency key the
+                # match expects is derived from the id AS THE REQUEST SPELLS
+                # IT ('proposal:7.0', 'proposal:True'), so one approval
+                # authorised one opening per spelling of its number (BUG-123;
+                # owner decision 69 of 2026-12-13). Such a request carries no
+                # authority to open and the proposal is not read for it. Not
+                # isinstance: True is an int to isinstance. Not int(): that is
+                # the conversion the store already made. A request that
+                # reduces the position is forwarded below, as for any request
+                # without authority - what is withheld here is the opening.
+                reason = f'the proposal id must be an integer, got {type(proposal_id).__name__}'
+            elif proposal_id is not None:
                 try:
                     from trader.data.proposal_store import ProposalStore
                     from trader.trading import proposal_authorization as authorization
