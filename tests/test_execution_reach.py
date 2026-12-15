@@ -2537,18 +2537,24 @@ SHOWN = {
          'I3/unplaced SIMX cover=100 owed=100 position=100 reducing=100 | failed not-submitted RETRYABLE'),
         ('protect.stp',
          'I3/unplaced SIMX cover=100 owed=100 position=100 reducing=100 | failed not-submitted RETRYABLE'))),
-    FN_AM: ('nominal', 'flat', _an_entry_whose_stop_is_the_unset_sentinel, (
-        # (two frames: the margin preview of the entry, and the entry itself, staged and then cancelled)
-        ('an entry whose stop-loss trigger is the unset sentinel',
-         'I4/malformed-request SIMX orders=2 | failed UNKNOWN'),)),
     FN_AN: ('margin-refused', 'flat', _an_open_on_the_stock, (
         ('an open on a contract that says it is CASH',
          'I1a/unauthorised SIMX beyond=40 opening=40 sent=40 | ok SUBMITTED'),
         ('an open on a contract that says it is CASH',
          'I2/now SIMX executable=40 opening=40 orders=1 | ok SUBMITTED'))),
+}
+
+# CLOSED by BUG-246, commit f317eb34 ("an opening entry whose leg is IBKR's "no value" number is refused before
+# the broker is asked anything"): the finding -> (the world, what is held, how it is run, every verdict of the
+# strict specification it showed until then, as it was pinned). FN-AM was two frames, the margin preview of the
+# entry and the entry itself, staged and then cancelled. FN-AP was three, the preview, the entry and a TRAIL
+# leg that states no distance: a request no broker could act on is granted nothing, so the entry it left
+# working stood outside the envelope.
+CLOSED = {
+    FN_AM: ('nominal', 'flat', _an_entry_whose_stop_is_the_unset_sentinel, (
+        ('an entry whose stop-loss trigger is the unset sentinel',
+         'I4/malformed-request SIMX orders=2 | failed UNKNOWN'),)),
     FN_AP: ('nominal', 'flat', _an_entry_whose_trail_is_an_amount, (
-        # (three frames: the margin preview, the entry, and a TRAIL leg that states no distance. A request no
-        # broker could act on is granted nothing, so the entry it left working stands outside the envelope.)
         ('an opening SELL whose trailing stop is an amount of 1.79769e+308',
          'I4/malformed-request SIMX orders=3 | ok SUBMITTED'),
         ('an opening SELL whose trailing stop is an amount of 1.79769e+308', 'I4/price SIMX orders=1 | ok SUBMITTED'),
@@ -2560,7 +2566,7 @@ SHOWN = {
 def judged_request(finding: str, world: str = '', **how) -> list:
     """The judged steps of a request of ``SHOWN``, in a world of its own on this tier's event
     table (``world``: in that world of the catalogue, and not in the finding's own)."""
-    its_world, start, run, _pins = SHOWN[finding]
+    its_world, start, run, _pins = {**SHOWN, **CLOSED}[finding]
     return judged(world or its_world, start, run, **how)
 
 
@@ -2632,26 +2638,39 @@ def test_finding_fn_al_is_also_of_the_stop_that_was_working_when_the_request_cam
     assert later.after.truth[X.conid] == 100
 
 
-def test_finding_fn_ap_is_of_a_sell_and_of_the_sentinel_and_of_nothing_else():
-    """What the pins of FN-AP are OF. The entry is answered as placed, with three frames: its
-    margin preview, the entry, and a TRAIL leg that states neither a percent nor an amount;
-    both orders are working. The same entry with a trail of fifty cents is the well-formed
-    request it looks like: the leg states its distance, and the specification says nothing.
-    And the same sentinel on a BUY is refused by the check of an opening entry's legs, with
-    nothing on the wire: that check holds a trailing amount to the entry for a long only."""
-    (step,) = judged_request(FN_AP)
-    assert step.report.ok and step.report.status == 'SUBMITTED' and len(step.report.order_ids) == 2
-    assert [(wire.what_if, wire.side, wire.order_type, wire.aux_price, wire.trailing_percent)
-            for wire in step.received] == [(True, 'SELL', 'LMT', None, None), (False, 'SELL', 'LMT', None, None),
-                                           (False, 'BUY', 'TRAIL', None, None)]
-    assert sorted(order.order_id for order in step.after.orders if not order.done) == list(step.report.order_ids)
+@pytest.mark.parametrize('finding', list(CLOSED), ids=lambda finding: finding[:5])
+def test_finding_an_opening_entry_whose_leg_is_the_unset_sentinel_is_refused_before_the_broker_is_asked_anything(
+        finding):
+    """FN-AM and FN-AP, CLOSED (BUG-246, commit f317eb34): each was the strict xfail that said
+    what a fix looks like, and each passes. Where the legs of an OPENING entry are judged, a
+    stop price, a target price or a trailing distance that is IBKR's "no value" number is
+    refused, before the margin preview: nothing is previewed, staged or sent, the intent is
+    journaled REJECTED, the caller is told that nothing was sent, and the specification says
+    nothing of the step. (The requests are the ones that were pinned, played as they were.)"""
+    assert 'CLOSED' not in finding and finding not in SHOWN and CLOSED[finding][3]      # (its words: as written)
+    (step,) = judged_request(finding)
+    assert [stated(verdict, step) for verdict in step.verdicts] == [] and step.received == ()
+    assert (step.report.ok, step.report.not_submitted, step.report.status, step.report.order_ids) == (
+        False, True, 'REJECTED', ())
+    assert [order.order_id for order in step.after.orders if not order.done] == []
+
+
+def test_a_trail_that_is_a_distance_is_placed_and_the_sentinel_is_refused_on_either_side():
+    """What FN-AP was OF, as it is now. The opening SELL with a trail of fifty cents is the
+    well-formed request it looks like: its preview, the entry and a TRAIL leg that states
+    its distance, and the specification says nothing. The same entry whose trailing AMOUNT is
+    the unset sentinel is refused with nothing on the wire: on a BUY as it always was (the
+    check of an opening entry's legs held a trailing amount to the entry for a long only),
+    and on a SELL since BUG-246, where it was answered as placed with a leg that stated no
+    distance."""
     (plain,) = judged_request(FN_AP, amount=0.5)
-    assert plain.verdicts == () and plain.report.ok
+    assert plain.verdicts == () and plain.report.ok and len(plain.report.order_ids) == 2
     assert [(wire.order_type, wire.aux_price) for wire in plain.received] == [('LMT', None), ('LMT', None),
                                                                              ('TRAIL', 0.5)]
-    (bought,) = judged_request(FN_AP, side='BUY')
-    assert bought.verdicts == () and bought.received == () and not bought.report.ok and bought.report.not_submitted
-    assert bought.report.status == 'REJECTED'
+    for side in ('SELL', 'BUY'):
+        (refused,) = judged_request(FN_AP, side=side)
+        assert refused.verdicts == () and refused.received == (), side
+        assert not refused.report.ok and refused.report.not_submitted and refused.report.status == 'REJECTED', side
 
 
 def test_finding_fn_ao_a_flip_is_journaled_by_a_word_of_the_request_and_the_specification_has_no_word_for_it():
