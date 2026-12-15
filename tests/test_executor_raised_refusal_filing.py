@@ -14,11 +14,28 @@ scenario below was also run on a copy of this tree with that line -
 
 - and every docstring says what the copy did. Sections (a), (b) and (c) differ between
 the two (every test of them fails on the copy); (d) and (e) do not. On a copy whose
-exception arm states nothing at all it is (e) that fails, and nothing else. The
-difference in (a) to (c) is the owner's decision ('decision needed:
-new (the exception arm of the intent wrapper, review of fix units U19 and U05)'): the
-last test is a strict xfail that states what approving the line as built for the
-approve path would give, so that the decision has a test waiting for it.
+exception arm states nothing at all it is (e) that fails, and nothing else.
+
+THE DIFFERENCE IN (a) TO (c) WAS THE OWNER'S DECISION, AND IT IS TAKEN (decision 19,
+2026-12-13): "One mechanism: drop BUG-51's inference from the proposal store; keep the
+U19 line narrowed to the direct path; both cases resolved by decision 18's journal rule
+on the executor's next pass." The line stays as it is here - no statement for a raised
+RETRYABLE refusal on the approve path - and the attempt it leaves UNKNOWN is to be
+retired by the TRADER's journal (the claim ended RETRYABLE, nothing reserved), not by a
+flag on the reply. That rule is built (``submission_outcome.trader_proof``; fix units
+D10 and D11): it is what resolves the opening and the add of (a) and (b) when
+strategy_service restarts, what resumes the close of (c), and - in the process that sent
+it - what retires an opening whose claim ended REJECTED
+(tests/test_intent_unknown_after_clean_refusal.py). The one cell it does NOT cover is
+this file's: an OPEN of the RUNNING process whose claim ended RETRYABLE. Decision 18's
+recommendation, which the owner took, reads "in the same process for REJECTED only";
+decision 19 reads "resolved ... on the executor's next pass". Both cannot hold, the
+owner has not been asked which does, and until then the tests of (a) and (b) state what
+is: the key is held until a restart or an operator. The last test is the strict xfail
+that waits for that answer. It used to state what the copy with U19's line gives (the
+attempt REJECTED on the reply's flag); decision 19 ruled that mechanism out, and it now
+states decision 19's own words: resolved on the next pass by the trader's journal, filed
+RESOLVED, and the next BUY signal opens.
 
   (a) PRODUCTION'S OWN EVENT. The one place where production code raises a
       marker-worded exception on the approve path before anything is reserved: an
@@ -700,30 +717,42 @@ def test_the_operators_refused_close_names_the_stop_it_cancelled_and_does_not_ca
 
 
 # --------------------------------------------------------------------------
-# The decision
+# The cell decision 19 leaves with the owner
 # --------------------------------------------------------------------------
 
 @pytest.mark.xfail(strict=True, reason=(
-    'decision needed: new (the exception arm of the intent wrapper) - review of fix units U19 and U05. Should a '
-    'placement that RAISED an UNKNOWN:-worded refusal with no broker order reserved be stated as never sent on '
-    'the approve path too? The trader\'s journal says RETRYABLE with nothing reserved, and the same refusal '
-    'RETURNED is stated and filed REJECTED. Stated, the AutoExecutor frees the key: this opening is retried on '
-    'the next BUY signal (below) - also inside the cooldown and uncharged to the turnover caps - and behind a '
-    'pyramid add the holding\'s exits go out, cancelling its stop. Not stated (today), the opening and those '
-    'exits wait for a restart of strategy_service or an operator.'))
-def test_an_opening_refused_by_an_unreadable_fill_report_is_retried_on_the_next_buy_signal(
+    'decision needed: new (decision 18 beside decision 19: the stage D plan\'s "Not covered 10", tension T1). '
+    'Decision 19 keeps the exception arm narrowed and has this opening "resolved by decision 18\'s journal rule '
+    'on the executor\'s next pass"; decision 18\'s recommendation accepts the trader\'s proof "in the same '
+    'process for REJECTED only", and this claim ended RETRYABLE. As built (fix unit D10, '
+    'submission_outcome.trader_proof, the clause on same_process) the journal proves nothing about an OPEN of '
+    'the running process whose claim ended RETRYABLE: the opening keeps its key until strategy_service restarts '
+    'or an operator resolves it. Resolved on the next pass instead, the next BUY signal opens (below) - also '
+    'inside the cooldown, still charged to the turnover caps - and behind a pyramid add resolved the same way '
+    'the holding\'s exits go out, cancelling its stop as their first step.'))
+def test_an_opening_refused_by_an_unreadable_fill_report_is_resolved_on_the_next_pass_by_the_traders_journal(
         native_submit_owner, monkeypatch):  # noqa: F811
-    """What approving the line as U19 had it for the approve path would give, in
-    production's own event: the refused opening is REJECTED, holds nothing, and the
-    BUY signal of the next bar opens - BUY MKT 4, order 2, under proposal 3."""
+    """Decision 19 in its own words, in production's own event: the refused opening
+    is retired on the executor's next pass by the trader's journal (the claim ended
+    RETRYABLE with no reserved order) - filed RESOLVED, not REJECTED: nothing about
+    the reply changes, the attempt is still answered without the statement and
+    logged "outcome UNKNOWN" - and the BUY signal of the next bar opens: BUY MKT 4,
+    order 2, under proposal 3. It is what a restart of strategy_service gives today
+    (section (a), the first way out), without the restart."""
     ctx = native_submit_owner
-    wire, _answers_ = _an_opening_refused_by_an_unreadable_fill_report(ctx, monkeypatch)
+    wire, answers = _an_opening_refused_by_an_unreadable_fill_report(ctx, monkeypatch)
+    refused = _opening_state(ctx, wire)
 
+    _passes(ctx, 1)
+    after_one_pass = _opening_state(ctx, wire)
     _a_buy_signal(ctx, 1)
     _passes(ctx, 1)
     _fill_the_working_buys(ctx)
     _passes(ctx, 2)
 
+    assert answers[1] == ['BUY', 4.0, False, False, RAISED], 'the reply carries the statement: not this mechanism'
+    assert refused == REFUSED_OPENING
+    assert after_one_pass == dict(REFUSED_OPENING, openings=[[STOCK, 'RESOLVED', 2, None]])
     assert wire == [_resting(1, 1), placed(2, 'BUY', 'MKT', 4, owner=EXECUTOR)]
-    assert _openings(ctx) == [[STOCK, 'REJECTED', 2, None], [STOCK, 'FILLED', 3, [2]]]
+    assert _openings(ctx) == [[STOCK, 'RESOLVED', 2, None], [STOCK, 'FILLED', 3, [2]]]
     assert _decided(ctx) == [('BUY', 'open_failed', RAISED), ('BUY', 'open', 'proposal #3; awaiting fills')]
