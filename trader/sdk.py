@@ -747,6 +747,24 @@ class MMR:
                 by_key[key] = c
         return list(by_key.values())
 
+    @staticmethod
+    def _listing_text(definition) -> str:
+        """One candidate of an ambiguity refusal: ``SYMBOL on VENUE in CCY (SECTYPE) [conId N]``.
+
+        The venue is the LISTING venue where the row names one, else its route
+        (a holding is stored routed SMART; 'on SMART' tells no two listings
+        apart). A field the row does not state reads '?'. Only words: a row
+        that got as far as being a candidate is described whatever it lacks.
+        """
+        def stated(*names: str) -> str:
+            for name in names:
+                value = str(getattr(definition, name, '') or '').strip()
+                if value:
+                    return value
+            return '?'
+        return (f"{stated('symbol')} on {stated('primaryExchange', 'exchange')} in {stated('currency')} "
+                f"({stated('secType')}) [conId {definition.conId}]")
+
     def _resolve_contract(self, symbol: Union[str, int], sec_type: str = 'STK',
                           exchange: str = '', currency: str = '') -> Contract:
         """Resolve *symbol* to a single Contract, raising on ambiguity.
@@ -793,8 +811,18 @@ class MMR:
             raise ValueError(f'No exact contract for {symbol!r} with sec_type={sec_type!r}, '
                              f'exchange={exchange!r}, currency={currency!r}')
         if len(matching) != 1:
-            raise ValueError(f'Ambiguous contract {symbol!r}: conIds '
-                             f'{[definition.conId for definition in matching]}; specify conId or exact exchange/currency')
+            # Each candidate is described BEFORE the word 'conIds', and the
+            # command after the list names no ticker: every number after that
+            # word is read as a candidate conId (the spec does, and so may any
+            # reader of the old text), and tickers and venues contain digits
+            # ('4391' is a Tokyo ticker, 'IBIS2' a venue). The sentence from
+            # 'Ambiguous contract' to the end of the list is as it always was.
+            raise ValueError(f'{symbol!r} is more than one listing - '
+                             + '; '.join(self._listing_text(definition) for definition in matching)
+                             + f'. Ambiguous contract {symbol!r}: conIds '
+                             f'{[definition.conId for definition in matching]}; '
+                             'name one listing with --exchange / --currency, or by its conId '
+                             '(for a position: `mmr close --conid N`)')
         sec = matching[0]
 
         # SMART is a capability of this exact listing, not a universal venue.
