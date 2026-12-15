@@ -29,7 +29,8 @@ is changed by the unit.)
 ``NOW`` holds the exits that differ, with the record the tree gives now and the
 sentence that accepts the difference. Every other exit is sent, cancelled and
 filed exactly as before - and so is the close of the NEXT holding of the
-strategy and instrument, however the one before it ended (the last section).
+strategy and instrument, however the one before it ended, and also when it is
+asked for before the holding's fill can be read (the last two sections).
 """
 import time as _time
 from collections import Counter
@@ -505,3 +506,111 @@ def test_after_a_hand_over_sold_the_holding_a_later_holdings_first_refused_close
     first_holding(sdk, executor, clock)
     assert len(sdk.emergency_calls) == hand_overs
     assert _the_close_of_the_next_holding_refused_once_by_the_trader(sdk, executor, clock) == NEXT_HOLDING_BEFORE
+
+
+# -- the next holding, when its close is asked for before its fill can be read -----------
+#
+# A close asked for while the opening of its holding is over at the broker and the quantity it
+# bought cannot be read yet is not sent: its request stays, and is taken up at the pass that
+# reads the fill - by AutoExecutor._finish_close_request, which honours the close spacing. No
+# close of the new holding has entered _submit_intent by then, so the clearing above (a CLOSE of
+# another holding) has not happened. Left armed, the spacing of the holding before it held this
+# exit back until its deadline: three seconds after a plain hand-over, forty-three after a long
+# streak with a proposal in hand, where the SELL went out at the pass that read the fill. It ends
+# where the next holding begins: at the OPEN for the pair that finds no holding of the one the
+# spacing was armed for.
+
+def _sold_elsewhere_after_a_long_streak_with_a_proposal_in_hand(sdk, executor, clock):
+    """The first holding: for a minute and a half a proposal for its close is created and its
+    number cannot be written (never handed over; the last wait is a minute). Then the shares are
+    sold outside MMR."""
+    _open(executor)
+    update = executor.intents.update
+
+    def number_not_written(intent, **fields):
+        if intent['kind'] == 'CLOSE' and fields.get('proposal_id') is not None:
+            raise OSError('intent journal busy')
+        return update(intent, **fields)
+
+    executor.intents.update = number_not_written
+    _sell(executor)
+    _passes(executor, clock, 90)
+    assert sdk.emergency_calls == []
+    sdk.broker[CONID] = 0.0
+    age_opening_fills(executor)
+    _passes(executor, clock, 2)
+    executor.intents.update = update
+
+
+def _the_close_of_the_next_holding_asked_before_its_fill_is_read(sdk, executor, clock, ended):
+    """The SECOND holding: its BUY of 60 is accepted with no fill known; the broker then shows the
+    order over (``ended``: 'Filled' or 'Cancelled') with a filled quantity that cannot be read; a
+    SELL signal arrives; then the fill (60) can be read. What is seen when the SELL is asked for,
+    at the pass that reads the fill, and four passes after it."""
+    assert executor.state.open_position(OWNER, CONID) is None and sdk.broker[CONID] == 0, 'the first holding is sold'
+    executor._last_exec.clear()
+    sdk.fill_next = 0
+    executor._process_signal(make_work(quantity=60, bar_ts=TS + pd.Timedelta(minutes=2)))
+    sdk.fill_next = None
+    opening = sdk.accepted[-1]
+    assert opening['action'] == 'BUY' and executor.state.open_position(OWNER, CONID) is None
+    proposed, approved, emergencies = len(sdk.propose_calls), len(sdk.approve_calls), len(sdk.emergency_calls)
+
+    def seen():
+        holding = executor.state.open_position(OWNER, CONID)
+        return dict(sells_proposed=[call.get('quantity') for call in sdk.propose_calls[proposed:]],
+                    approvals_asked=len(sdk.approve_calls) - approved,
+                    emergency=[call['quantity'] for call in sdk.emergency_calls[emergencies:]],
+                    account=sdk.broker.get(CONID), holding=holding['quantity'] if holding else None,
+                    working_stops=len(sdk.active_stops))
+
+    opening.update(status=ended, filled=float('nan'))
+    _sell(executor, minutes=3)
+    asked = seen()
+    opening.update(filled=60.0)
+    sdk.broker[CONID] = 60.0
+    _passes(executor, clock, 1)
+    fill_read = seen()
+    _passes(executor, clock, 4)
+    return [asked, fill_read, seen()]
+
+
+NOT_SENT_YET = dict(sells_proposed=[], approvals_asked=0, emergency=[], account=0.0, holding=None, working_stops=0)
+SOLD_WHEN_THE_FILL_IS_READ = dict(sells_proposed=[60.0], approvals_asked=1, emergency=[], account=0.0, holding=None,
+                                  working_stops=0)
+#: What the tree BEFORE the unit did (8872f274): the same whatever the holding before it met.
+UNREAD_FILL_BEFORE = [NOT_SENT_YET, SOLD_WHEN_THE_FILL_IS_READ, SOLD_WHEN_THE_FILL_IS_READ]
+
+
+def _sold_with_the_store_failing(failures):
+    def first_holding(sdk, executor, clock):
+        _open(executor)
+        sdk.store_down = failures
+        _sell(executor)
+        _passes(executor, clock, 2)
+    return first_holding
+
+
+#: How the holding before it ended (two passes before the next holding's BUY), and the emergency
+#: closes that took NOW.
+FIRST_HOLDINGS_BEFORE_AN_UNREAD_FILL = {
+    'sold by its durable close, the proposal store working': (_sold_with_the_store_failing(0), 0),
+    'sold by the emergency close after the hand-over': (_sold_with_the_store_failing(2), 1),
+    'sold elsewhere after ninety seconds of a close spaced with a proposal in hand': (
+        _sold_elsewhere_after_a_long_streak_with_a_proposal_in_hand, 0),
+}
+
+
+@pytest.mark.parametrize('ended', ['Filled', 'Cancelled'])
+@pytest.mark.parametrize('first', list(FIRST_HOLDINGS_BEFORE_AN_UNREAD_FILL))
+def test_a_later_holdings_close_asked_before_its_fill_is_read_goes_out_when_the_fill_is_read(
+        first, ended, tmp_path, monkeypatch, clock):
+    """... as before the unit: the spacing of the holding before it is not this holding's."""
+    sdk = _Broker()
+    executor, _ = build_executor(tmp_path, sdk, monkeypatch)
+    executor.cooldown_seconds = 0
+    first_holding, hand_overs = FIRST_HOLDINGS_BEFORE_AN_UNREAD_FILL[first]
+    first_holding(sdk, executor, clock)
+    assert len(sdk.emergency_calls) == hand_overs
+    record = _the_close_of_the_next_holding_asked_before_its_fill_is_read(sdk, executor, clock, ended)
+    assert record == UNREAD_FILL_BEFORE

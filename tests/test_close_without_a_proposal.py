@@ -209,6 +209,83 @@ def test_the_count_ends_with_the_holding(tmp_path, monkeypatch, clock, caplog):
     assert len(_hand_overs(caplog)) == 2 and sdk.broker[CONID] == 0
 
 
+def _number_never_written(executor):
+    """A proposal for the close is created each time and its number cannot be written: the close
+    is spaced and never handed over."""
+    update = executor.intents.update
+
+    def number_not_written(intent, **fields):
+        if intent['kind'] == 'CLOSE' and fields.get('proposal_id') is not None:
+            raise OSError('intent journal busy')
+        return update(intent, **fields)
+
+    executor.intents.update = number_not_written
+
+
+def test_an_add_to_the_holding_whose_close_is_spaced_clears_nothing(tmp_path, monkeypatch, clock):
+    """The spacing ends where the NEXT holding begins (an OPEN that finds the spaced holding
+    gone). A pyramiding add is an OPEN for the same holding: its close stays spaced."""
+    executor, sdk = _executor(tmp_path, monkeypatch)
+    executor._process_signal(make_work(quantity=140, pyramid_max_adds=1))
+    epoch = executor.state.open_position(OWNER, CONID)['ownership_epoch']
+    _number_never_written(executor)
+    _sell(executor)
+    _passes(executor, clock, 1)                 # the immediate retry: five seconds to the next
+    assert sdk.sell_attempts == 2 and executor._retry_blocked('close', OWNER, CONID) is True
+
+    # (An add is not decided while an exit of the holding is asked for; the OPEN is handed to
+    # _submit_intent as _execute_open hands it over, with the first entry's own record.)
+    first = executor.intents.all(strategy=OWNER, kind='OPEN')[0]['payload']
+    add = executor.intents.create(OWNER, CONID, 'OPEN', dict(
+        {key: first[key] for key in ('probability', 'risk', 'close_by_time', 'max_hold_bars', 'bar_size_seconds',
+                                     'session_tz', 'deployment_generation', 'ident')},
+        bar_ts=(TS + pd.Timedelta(minutes=2)).isoformat(), quantity=20, amount=None))
+    executor._submit_intent(add)
+    assert sdk.propose_calls[-1]['action'] == 'BUY' and sdk.propose_calls[-1]['quantity'] == 20, (
+        'the add went through _submit_intent')
+    assert executor.state.open_position(OWNER, CONID)['ownership_epoch'] == epoch, 'and it is the same holding'
+
+    assert executor._retry_blocked('close', OWNER, CONID) is True
+    assert executor._volatile('_retry_backoff', dict)[('close', OWNER, CONID)][0] == 2
+    _passes(executor, clock, 3)
+    assert sdk.sell_attempts == 2, 'inside the five seconds: no close is proposed, as without the add'
+    assert sdk.emergency_calls == []
+
+
+def test_an_opening_that_cannot_read_the_holding_is_sent_and_does_not_keep_the_spacing(tmp_path, monkeypatch, clock):
+    """The spaced holding is gone and the store of holdings cannot be read at the moment the
+    next BUY is submitted. The BUY is sent as it would have been, and the spacing is not kept on
+    a guess: an exit of the new holding is not held back by it."""
+    executor, sdk = _executor(tmp_path, monkeypatch)
+    _open(executor)
+    sdk.store_down = None
+    _sell(executor)
+    _passes(executor, clock, 2)
+    assert len(sdk.emergency_calls) == 1 and executor.state.open_position(OWNER, CONID) is None
+    assert executor._retry_blocked('close', OWNER, CONID) is True, 'the spacing of the holding that is gone'
+
+    import sys
+    read = executor.state.open_position
+    unreadable = []
+
+    def open_position(strategy, conid):
+        if sys._getframe(1).f_code.co_name == '_submit_intent':
+            unreadable.append((strategy, conid))
+            raise OSError('holdings cannot be read')
+        return read(strategy, conid)
+
+    executor.state.open_position = open_position
+    sdk.store_down = 0
+    executor._last_exec.clear()
+    executor._process_signal(make_work(quantity=60, bar_ts=TS + pd.Timedelta(minutes=2)))
+    executor.state.open_position = read
+
+    assert unreadable == [(OWNER, CONID)]
+    assert sdk.propose_calls[-1]['action'] == 'BUY' and executor.state.open_position(OWNER, CONID)['quantity'] == 60
+    assert executor._retry_blocked('close', OWNER, CONID) is False
+    assert ('close', OWNER, CONID) not in executor._volatile('_retry_backoff', dict)
+
+
 def test_the_count_is_one_strategys_for_one_instrument(tmp_path, monkeypatch, clock, caplog):
     """Two strategies hold the instrument and each close fails once: two first failures."""
     executor, sdk = _executor(tmp_path, monkeypatch)

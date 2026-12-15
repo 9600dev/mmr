@@ -3462,19 +3462,38 @@ class AutoExecutor:
         # trader.trading.submission_outcome: an opening or a close.
         kind = 'OPEN' if action == 'BUY' else 'CLOSE'
         ident = payload['ident']
-        if kind == 'CLOSE':
-            # The close spacing this function arms for a close that failed
-            # before approval (BUG-42, in the handler below) is the HOLDING's
-            # whose close failed, as the count beside it is. A holding sold by
-            # the emergency close never has an accepted SELL of its own to
-            # clear it, so the failures stayed counted against the next
-            # holding of the strategy and instrument: its first close that the
-            # trader refused cleanly was retried ten seconds later (up to a
-            # minute), where it was retried at the next pass. The close of
-            # another holding starts without them.
-            spaced_for = self._volatile('_close_spacing_epoch', dict)
-            spaced_key = (intent['strategy'], int(intent['conid']))
-            if spaced_key in spaced_for and spaced_for[spaced_key] != payload.get('ownership_epoch'):
+        # The close spacing this function arms for a close that failed before
+        # approval (BUG-42, in the handler below) is the HOLDING's whose close
+        # failed, as the count beside it is. A holding sold by the emergency
+        # close never has an accepted SELL of its own to clear it, so the
+        # failures stayed counted against the next holding of the strategy
+        # and instrument: its first close that the trader refused cleanly was
+        # retried ten seconds later (up to a minute), where it was retried at
+        # the next pass. It ends where that holding is seen to be over:
+        #  - a CLOSE of another holding comes through here, or
+        #  - an OPEN for the pair comes through here and the holding the
+        #    spacing was armed for is not open. This is where the NEXT holding
+        #    begins. A close asked for before that holding's fill can be read
+        #    never comes through here first: its request is taken up by
+        #    _finish_close_request, which honours the spacing, and waited out
+        #    the deadline of the holding before it (three seconds after a
+        #    hand-over, up to a minute after a longer streak), where it went
+        #    out at the pass that read the fill. An add to the holding the
+        #    spacing was armed for clears nothing.
+        # A holding that cannot be read is not taken for the one that was
+        # spaced: an exit is not held back on a guess.
+        spaced_for = self._volatile('_close_spacing_epoch', dict)
+        spaced_key = (intent['strategy'], int(intent['conid']))
+        if spaced_key in spaced_for:
+            if kind == 'CLOSE':
+                same_holding = spaced_for[spaced_key] == payload.get('ownership_epoch')
+            else:
+                try:
+                    held = self.state.open_position(intent['strategy'], intent['conid'])
+                    same_holding = held is not None and held.get('ownership_epoch') == spaced_for[spaced_key]
+                except Exception:
+                    same_holding = False
+            if not same_holding:
                 del spaced_for[spaced_key]
                 self._retry_cleared('close', intent['strategy'], intent['conid'])
         self.intents.update(intent, status='SUBMITTING', submitted_at=time.time())
@@ -3665,7 +3684,8 @@ class AutoExecutor:
                 # stop - once a second for as long as the cause lasted.
                 strategy, conid = intent['strategy'], intent['conid']
                 self._retry_failed('close', strategy, conid)
-                # ... for this holding: the close of another one clears it (top).
+                # ... for this holding: the close of another one, or the opening
+                # of the next, clears it (top).
                 self._volatile('_close_spacing_epoch', dict)[(strategy, int(conid))] = (
                     intent['payload'].get('ownership_epoch'))
                 if proposal_id is None:
