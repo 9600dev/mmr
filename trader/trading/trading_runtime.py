@@ -8036,6 +8036,12 @@ class Trader():
         risk-limit checks beyond that: protective orders must never be
         refusable by limits.
         """
+        # The working exits this placement's coordination cancelled, kept in
+        # ONE variable from the moment the record is read: the handler at
+        # the end reports this list. It used to read the executioner's
+        # record a second time, find it taken, and say nothing about a stop
+        # that was gone (BUG-223).
+        displaced: list = []
         try:
             is_exit = self.order_reduces_exposure(contract, action, quantity)
             conid = int(getattr(contract, 'conId', 0) or 0)
@@ -8236,13 +8242,39 @@ class Trader():
             # so instead of re-placing a second reduction beside it.
             leftover: list = []
             try:
-                leftover = self.executioner.pop_displaced() if hasattr(self.executioner, 'pop_displaced') else []
+                read = self.executioner.pop_displaced() if hasattr(self.executioner, 'pop_displaced') else []
+                leftover = read if isinstance(read, list) else []
             except Exception:
                 pass
-            note = await self._account_for_displaced(leftover, getattr(contract, 'symbol', '?'), restore=False)
-            if note:
-                return SuccessFail.fail(error=f'{type(ex).__name__}: {ex}.{note}')
-            return SuccessFail.fail(exception=ex)
+            # What this placement is known to have cancelled: the list it
+            # had already read when the error came (while it waited for IB's
+            # verdict, or while it put the old exits back), and whatever is
+            # still on the executioner's record (an error before the read).
+            # Through the guarded wrapper the close path uses: the sentence
+            # is extra information on this failure and must not replace it.
+            # REPORT ONLY: nothing is placed or cancelled here.
+            note = await self._displaced_note(
+                (list(displaced) if isinstance(displaced, list) else []) + leftover,
+                getattr(contract, 'symbol', '?'), restore=False)
+            # ... and the failure always has words. It used to be built from
+            # the exception alone when the record was empty: `protect`
+            # printed "Failed to place protective order: None" and the
+            # journal row's reason was empty (BUG-223).
+            words = f'{type(ex).__name__}: {ex}'
+            if leftover:
+                # The reply this handler always gave when the record still
+                # held something: words only, filed by them.
+                return SuccessFail.fail(error=f'{words}.{note}' if note else words)
+            failed = SuccessFail.fail(error=f'{words}.{note}' if note else words, exception=ex)
+            # Where the failure had no words it was filed as a plain refusal
+            # whenever no order had been reserved for the request. The words
+            # are the exception's own text and may hold a marker the filing
+            # rule reads (UNKNOWN: / DEFERRED:); the class is stated so that
+            # the request is filed exactly as it was (_is_transient_refusal).
+            # With an order reserved the request is filed UNKNOWN whatever is
+            # stated here.
+            failed.refusal_class = REFUSAL_PLAIN
+            return failed
 
     def _watch_kept_protective(self, trade: Any, symbol: str, displaced_ids: list) -> None:
         """Say it when a protective order that was KEPT without a verdict is

@@ -417,3 +417,124 @@ async def test_control_a_lost_receipt_still_says_its_outcome_is_unknown(tmp_path
         assert broker.working(audit()) == []
     finally:
         stack.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. BUG-223: a protective order that fails on an unexpected error
+# ---------------------------------------------------------------------------
+
+async def _a_working_stop(stack):
+    stop = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'STP', aux_price=8.25)
+    assert stop.is_success(), stop.error
+    return stop.obj.order.orderId
+
+
+def _names_the_cancelled_stop(error, stop_id):
+    return (f' Working exit order(s) [{stop_id}] were CANCELLED to make room for this placement and were NOT '
+            f're-placed because its outcome is unknown: check `mmr orders` and re-protect AUDIT if it is still '
+            f'held.') in str(error)
+
+
+@pytest.mark.asyncio
+async def test_an_error_while_waiting_for_the_verdict_still_names_the_stop_it_cancelled(tmp_path, monkeypatch):
+    """A stop for 100 is working; a trailing stop is asked to replace it; the stop is cancelled,
+    the trailing stop is sent and working - and the wait for IB's verdict raises. The handler
+    read the executioner's record again, found it taken, and answered 'UNKNOWN: intent ...:
+    None': no reason, and no word of the stop that was gone. It reports the list the placement
+    had already read, and says why it failed. Nothing is placed for the old stop: the
+    replacement may be working (it is)."""
+    import trader.trading.order_acceptance as order_acceptance
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop_id = await _a_working_stop(stack)
+
+        async def the_wait_breaks(trade, timeout=4.0, **kwargs):
+            raise RuntimeError('the verdict could not be awaited')
+
+        monkeypatch.setattr(order_acceptance, 'await_acceptance', the_wait_breaks)
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        assert not result.is_success() and result.journal_status == 'UNKNOWN' and result.not_submitted is False
+        assert 'RuntimeError: the verdict could not be awaited.' in result.error
+        assert _names_the_cancelled_stop(result.error, stop_id)
+        assert [(s.order_type, s.quantity) for s in broker.working(audit())] == [('TRAIL', 100.0)]
+        assert len(broker.sent) == 2 and broker.cancels == [stop_id]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_an_error_while_putting_the_old_stop_back_still_names_it(tmp_path):
+    """The same book; the broker rejects the trailing stop and the put-back itself raises. The
+    reply said 'UNKNOWN: intent ...: None'. It names the stop that was cancelled and is not
+    working, and the error."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop_id = await _a_working_stop(stack)
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.reject())
+
+        async def the_put_back_breaks(displaced):
+            raise RuntimeError('the put-back could not be made')
+
+        stack.trader._restore_displaced = the_put_back_breaks
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        assert not result.is_success() and result.journal_status == 'UNKNOWN'
+        assert 'RuntimeError: the put-back could not be made.' in result.error
+        assert _names_the_cancelled_stop(result.error, stop_id)
+        assert broker.working(audit()) == [] and len(broker.sent) == 2 and broker.cancels == [stop_id]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_protective_order_that_raises_before_anything_was_sent_says_why(tmp_path):
+    """A protective stop on a contract whose id is 'abc', nothing working. The command line
+    printed "Failed to place protective order: None" and the journal row's reason was empty.
+    The failure is worded '<error type>: <text>'; the exception stays in its field, the reply
+    is still marked "nothing was sent", and the row is REJECTED as it was."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        contract = audit()
+        contract.conId = 'abc'
+
+        result = await stack.trader.place_standalone_order(
+            contract, 'SELL', 100, 'STP', aux_price=8.25, client_intent_id='a-stop-on-abc')
+
+        assert not result.is_success() and isinstance(result.exception, ValueError)
+        assert str(result.error).startswith('ValueError: ') and "'abc'" in result.error
+        assert 'CANCELLED' not in result.error and 're-placed' not in result.error
+        assert result.not_submitted is True and result.journal_status == 'REJECTED'
+        row = stack.journal('a-stop-on-abc')
+        assert row['status'] == 'REJECTED' and row['error'] == result.error and not row['orders']
+        assert stack.broker.sent == [] and stack.broker.cancels == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('marker', ['UNKNOWN:', 'DEFERRED:'])
+async def test_the_words_of_an_unexpected_error_do_not_change_how_the_request_is_filed(tmp_path, marker):
+    """The words are the exception's own text. One that holds a marker the filing rule reads
+    must not turn a request that was filed REJECTED - the failure had no words - into one that
+    may be asked again."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    try:
+        def unreadable(contract, action, quantity):
+            raise RuntimeError(f'{marker} the book is busy')
+
+        stack.trader.order_reduces_exposure = unreadable
+
+        result = await stack.trader.place_standalone_order(
+            audit(), 'SELL', 100, 'STP', aux_price=8.25, client_intent_id='a-marker-in-the-text')
+
+        assert not result.is_success() and result.error == f'RuntimeError: {marker} the book is busy'
+        assert result.journal_status == 'REJECTED' and result.not_submitted is True
+        assert stack.journal('a-marker-in-the-text')['status'] == 'REJECTED'
+        assert stack.broker.sent == []
+    finally:
+        stack.close()
