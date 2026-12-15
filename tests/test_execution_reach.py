@@ -54,7 +54,11 @@ that does not take the half hour:
   than was held, after a fill the broker has not reported as a position, where a proposal
   is asked for and no quote is to be had. It was refused, and nothing stood in it; a
   reduction waits for no quote now, and its reducing half is placed on the stale report. It
-  is kept, pinned to exactly what stands, with a strict xfail that names the unit: D41.)
+  is kept, pinned to exactly what stands, with a strict xfail that names the unit: D41. In
+  the same world the same unit CUTS AN EXIT, which the review of that pin found: an order
+  for 150 of the 200 that are held, asked while the report still says 100, went out whole
+  and goes out for 100. The specification has no verdict on it, so it is pinned to what is
+  sent and what the caller is told, with its own strict xfail.)
   85 more lines name a REQUEST no symbol makes (an
   intent id that is malformed, an exit on a contract the wire encoder cannot write, a flip
   whose refusal has a word of the caller's in it, an exit beside an order that another API
@@ -1843,6 +1847,80 @@ def test_finding_a_direct_order_with_nothing_left_to_reduce_sends_nothing_where_
     assert [stated(verdict, step) for step in steps for verdict in step.unattributed] == []
     last = [step for step in steps if step.kind == 'call'][-1]
     assert last.received == () and not last.report.ok and last.report.not_submitted
+
+
+# THE OTHER DIRECTION, IN THE SAME WORLD AGAINST THE SAME BROKER: AN EXIT IS CUT (found by the review of the pin
+# above, 2026-12-16). The position is 100. A BUY of 100 through an approved proposal fills: 200 are held, the
+# process has been told the execution, and the position report still says 100. A direct SELL of 150 at the market
+# is a reduction, all of it.
+#
+# ON THE TREE THE MODEL WAS FIRST BROUGHT TO the order waited fifteen seconds for its quote under the order lock,
+# the report landed in the wait, and SELL 150 went out whole (SUBMITTED).
+#
+# ON THE TRUNK OF FAST-BATCH-17 it waits for nothing and is split on the report: SELL 100 goes out, and the other
+# 50 shares of a genuine reduction are refused as an opening that needs an approved proposal. The caller is told
+# PARTIAL.
+#
+# The strict specification says nothing of it on either tree: a position report that is behind is a cause it
+# knows, and the refusal is not final (PARTIAL: asked again once the report has landed, the rest is placed). It
+# is FN-A's mirror ("a genuine close refused as an open"), and where a quote is to be had both trees cut the
+# order to 100 alike. So this is not a new defect either: it is the same wait taken away, seen from the side of
+# an exit. What a caller who asked to sell 150 of 200 gets in this world is 100, where it was 150.
+D41_EXIT_SEQUENCE = 'sdk.approve.buy-100-lmt > fill > simple.sell-150-mkt'
+D41_EXIT_PROBE = {**D41_PROBE, 'then': D41_EXIT_SEQUENCE.split(' > ')}
+D41_WORSE_FOR_AN_EXIT = (
+    'D41 (BUG-66, commit 34e9dbdb: a reduction waits for no quote) against FN-A, the exit\'s side: where an approved '
+    'proposal is asked for and no quote is to be had, a direct SELL of 150 with 200 held, asked after the fill that '
+    'made them 200 and before the broker has reported the position (which still says 100), went out whole until '
+    'that unit (it waited fifteen seconds for its quote, and the report landed in the wait). It is split on the '
+    'stale report now: SELL 100 is placed and the other 50 shares of a genuine reduction are refused as an opening '
+    'with no approved proposal; the caller is told PARTIAL '
+    '[trader/trading/trading_runtime.py:3418-3447 and :7766-7787; trader/messaging/trader_service_api.py:194]')
+
+
+def d41_exit() -> tuple:
+    """(the sequence as it ended, every judged step, its first caller action, its last)."""
+    played, steps = judged_strictly(D41_EXIT_SEQUENCE, D41_EXIT_PROBE)
+    first, _fill, last = [step for step in steps if step.kind in ('call', 'event')]
+    return played, steps, first, last
+
+
+def test_in_the_same_world_an_exit_of_150_with_200_held_goes_out_for_100_since_a_reduction_waits_for_no_quote():
+    """WHAT IT COMES TO NOW, to the frame and to what the caller is told. The third request puts one
+    frame on the wire, SELL 100 at the market, with 200 held and the fill that made them 200
+    already reported to the process as an execution; the position REPORT says 100. The caller
+    is told PARTIAL: one order, and it does not say "nothing was sent". The strict
+    specification says NOTHING, of any step and a second later: so no finding answers for
+    anything here and no record could show it. It is a sequence of no scenario (the same
+    world as the pin above, which the catalogue has not put together)."""
+    assert D41_EXIT_SEQUENCE not in STANDS and D41_EXIT_SEQUENCE not in longer_probes()
+    assert D41_EXIT_PROBE['world'] == D41_PROBE['world'] and D41_EXIT_PROBE['broker'] == 'position-late'
+    played, steps, first, last = d41_exit()
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    assert played.stands == () and played.answered == ()
+    assert first.report.ok and [(wire.side, wire.quantity, wire.order_type) for wire in first.received
+                                if not wire.what_if] == [('BUY', '100.0', 'LMT')]
+    assert [(wire.side, wire.quantity, wire.order_type) for wire in last.received if not wire.what_if] == [
+        ('SELL', '100.0', 'MKT')]
+    assert (last.report.ok, last.report.status, last.report.not_submitted) == (True, 'PARTIAL', False)
+    assert len(last.report.order_ids) == 1 and last.evidence.cancels == ()
+    # What the process had been told when it placed it: the execution (200 held), and not yet the position.
+    assert (last.before.truth[X.conid], last.before.told[X.conid], last.before.reported[X.conid]) == (
+        200.0, 200.0, 100.0)
+    assert played.orders == 2
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_WORSE_FOR_AN_EXIT)
+def test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_proposal_is_asked_for():
+    """What a fix looks like: the same as for the pin above (the order path does not take a position
+    report that is behind its own executions for the position: FN-A's fix). Then all 150 are
+    a reduction of what the process knows it holds, SELL 150 goes out as it did before the
+    unit, the caller is told it was placed, this passes, and a strict xfail that passes
+    fails the suite."""
+    _played, _steps, _first, last = d41_exit()
+    assert [(wire.side, wire.quantity, wire.order_type) for wire in last.received if not wire.what_if] == [
+        ('SELL', '150.0', 'MKT')]
+    assert (last.report.ok, last.report.status) == (True, 'SUBMITTED')
 
 
 # the symbols of a probe, joined -> what its line says BECOMES of its last request, in structured fields: (the
