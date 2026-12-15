@@ -9,10 +9,15 @@ the service's start, the history backfill - take the first row of the answer
 without comparing its conId with the one asked, and nothing in the log said
 what the lookup answered: the first sign of the mistake was the order.
 
-THE DEFECT ITSELF (BUG-22) IS NOT REPAIRED HERE. Its repair is the owner's
-decision 58, a refusal, and waits for the exits that depend on the wrong
-subscription today (tests/test_runtime_conid_exits.py). This is the interim:
-a line, and nothing else.
+THIS FILE WAS THE INTERIM (BUG-305): a line, and nothing else, while the row
+that answered was still subscribed. The owner's decision 58 is built for the
+SUBSCRIPTION since D75: at the reconcile pass and at the service's start a
+strategy is subscribed only to the row whose conId is the one it declared.
+The tests below keep their states and their lines; what they assert about the
+subscription turned round, and nothing else. NOT built, and as before here:
+the loader loads such an entry, and the history backfill fetches the row that
+answered (the bars of a downtime reach a holding only through that fetch:
+tests/test_runtime_conid_exits.py).
 
 1. At each of the three places, a declared value that is not an integer, or a
    first row whose conId is not the value asked, logs ONE ERROR per (strategy,
@@ -27,10 +32,11 @@ a line, and nothing else.
    empty text, an empty mapping) get NO line: they are decision 206, and a
    line for them would turn four strict expected failures of
    tests/test_runtime_conid_identity.py into passes.
-5. EVERYTHING CARRIES ON AS TODAY: the row is still subscribed, published and
-   backfilled, so every exit that depends on that feed goes out as before
-   (tests/test_runtime_declared_conid_report_exits.py), and a line that cannot
-   be made stops nothing.
+5. THE ROW THAT ANSWERED IS NOT SUBSCRIBED OR PUBLISHED for the strategy
+   (D75); its history is backfilled as before; every exit goes out as before
+   (tests/test_runtime_declared_conid_report_exits.py: a holding has its own
+   exit feed), the strategy carries on with its other instruments and is not
+   put in ERROR, and a line that cannot be made stops nothing.
 
 Real ``StrategyRuntime``: the harness of tests/test_runtime_conid_identity.py
 for the reconcile pass and the backfill, the real start of
@@ -75,7 +81,7 @@ def a_log_that_fails(monkeypatch):
 # ---------------------------------------------------------------------------
 
 class TestTheReconcilePass:
-    def test_a_quoted_conid_names_the_listing_that_answered_and_is_subscribed_as_before(self, tmp_path, said):
+    def test_a_quoted_conid_names_the_listing_that_answered_and_is_not_subscribed_to_it(self, tmp_path, said):
         """Against the real universe store: AMD is conId 4391 and '4391' is a Tokyo ticker."""
         trader = Catalogue(tmp_path)
         runtime = _runtime(tmp_path, trader)
@@ -85,7 +91,8 @@ class TestTheReconcilePass:
         line, = declared(said.errors, 'watcher')
         assert 'conId "4391"' in line and 'not an integer' in line, line
         assert f'(conId {TOKYO}, 4391, TSEJ)' in line and 'not that instrument' in line, line
-        assert _routed(runtime, 'watcher') == [TOKYO] and trader.published == [TOKYO], 'as today (BUG-22)'
+        assert 'NOT subscribed' in line, line
+        assert _routed(runtime, 'watcher') == [] and trader.published == [], 'not subscribed (decision 58)'
 
     def test_it_is_said_once_for_two_passes_and_not_again_by_the_backfill(self, tmp_path, said):
         trader = Catalogue(tmp_path)
@@ -108,7 +115,7 @@ class TestTheReconcilePass:
         line, = declared(said.errors, 'watcher')
         assert 'conId 2222 ' in line and '(conId 999, OTHER, NASDAQ)' in line and 'not that instrument' in line
         assert 'not an integer' not in line, line
-        assert _routed(runtime, 'watcher') == [999] and trader.published == [999], 'as today (BUG-22)'
+        assert _routed(runtime, 'watcher') == [] and trader.published == [], 'not subscribed (decision 58)'
 
     def test_each_strategy_that_declares_it_gets_its_own_line(self, tmp_path, said):
         trader = Catalogue(tmp_path)
@@ -143,7 +150,8 @@ class TestTheReconcilePass:
     def test_a_listing_that_answers_later_is_said_then(self, tmp_path, said):
         """Nothing answered the quoted number when the entry was loaded; the
         catalogue then gains the listing whose ticker it is. THAT is the line
-        an operator needs: the strategy is now subscribed to it."""
+        an operator needs - and the strategy is not subscribed to it, and is
+        not told that the catalogue answers for it again."""
         trader = Resolver()
         runtime = _runtime(tmp_path, trader)
         _apply(runtime, _file('conids: ["4391"]', name='watcher'))
@@ -155,7 +163,7 @@ class TestTheReconcilePass:
 
         first, second = declared(said.errors, 'watcher')
         assert f'(conId {TOKYO}, 4391, TSEJ)' in second and 'not that instrument' in second, second
-        assert _routed(runtime, 'watcher') == [TOKYO]
+        assert _routed(runtime, 'watcher') == [] and trader.published == [] and said.warnings == []
 
     @pytest.mark.parametrize('written', ['0', 'false', '""', '{}'])
     def test_the_spellings_that_read_as_no_conids_get_no_line(self, tmp_path, said, written):
@@ -178,6 +186,34 @@ class TestTheReconcilePass:
 
         assert said.errors == [] and _routed(runtime, 'watcher') == [2222]
 
+    def test_the_second_of_two_rows_is_the_one_asked(self, tmp_path, said):
+        """The row subscribed is the one whose conId was declared, wherever it stands in the answer."""
+        trader = Resolver({2222: [_listing(999, 'OTHER'), _listing(2222, 'BHP')]})
+        runtime = _runtime(tmp_path, trader)
+
+        _apply(runtime, _file('conids: [2222]', name='watcher'))
+        runtime._reconcile_sync()
+
+        assert said.errors == [] and _routed(runtime, 'watcher') == [2222] and trader.published == [2222]
+
+    def test_a_row_that_answers_after_nothing_did_is_subscribed_and_said_once_it_is_the_one_declared(
+            self, tmp_path, said):
+        """Nothing, then another instrument, then the row itself: only the last
+        is subscribed, and only then is the catalogue said to answer again."""
+        trader = Resolver()
+        runtime = _runtime(tmp_path, trader)
+        _apply(runtime, _file('conids: [2222]', name='watcher'))
+        trader.rows[2222] = [_listing(999, 'OTHER')]
+        runtime._reconcile_sync()
+        assert _routed(runtime, 'watcher') == [] and said.warnings == []
+
+        trader.rows[2222] = [_listing(2222, 'BHP')]
+        runtime._reconcile_sync()
+        runtime._reconcile_sync()
+
+        assert _routed(runtime, 'watcher') == [2222] and trader.published == [2222]
+        assert len([line for line in said.warnings if 'answers for it again' in line]) == 1, said.warnings
+
     def test_a_line_that_cannot_be_made_changes_nothing(self, tmp_path, a_log_that_fails):
         trader = Catalogue(tmp_path)
         runtime = _runtime(tmp_path, trader)
@@ -186,7 +222,7 @@ class TestTheReconcilePass:
 
         _apply(runtime, _file('conids: ["4391", 4391]', name='watcher'))
 
-        assert _routed(runtime, 'watcher') == [AMD, TOKYO] and trader.published == [TOKYO, AMD]
+        assert _routed(runtime, 'watcher') == [AMD] and trader.published == [AMD]
         assert restored == [True], 'the exit feeds of the holdings are restored by the same pass'
 
 
@@ -241,7 +277,7 @@ class TestTheHistoryBackfill:
 # ---------------------------------------------------------------------------
 
 class TestTheStartOfTheService:
-    def test_a_quoted_conid_names_the_listing_that_answered_and_is_subscribed_as_before(
+    def test_a_quoted_conid_names_the_listing_that_answered_and_is_not_subscribed_to_it(
             self, service, tmp_path, monkeypatch, said):
         rows = {'4391': [_row(999001, '4391')], 1111: [_row(1111, 'WDS')]}
         strategy, routed, published = _started(service(trading_mode='paper'), tmp_path, monkeypatch, rows,
@@ -249,8 +285,8 @@ class TestTheStartOfTheService:
 
         line, = declared(said.errors, 'watcher')
         assert 'conId "4391"' in line and '(conId 999001, 4391, ASX)' in line and 'not that instrument' in line
-        assert routed == [1111, 999001] and published == [1111, 999001], 'as today (BUG-22)'
-        assert strategy.state != StrategyState.ERROR
+        assert routed == [1111] and published == [1111], 'not subscribed (decision 58)'
+        assert strategy.state != StrategyState.ERROR, 'and it carries on with the instrument it did declare'
 
     def test_an_integer_answered_by_a_row_of_another_conid(self, service, tmp_path, monkeypatch, said):
         rows = {2222: [_row(999, 'OTHER')]}
@@ -258,7 +294,7 @@ class TestTheStartOfTheService:
 
         line, = declared(said.errors, 'watcher')
         assert 'conId 2222 ' in line and '(conId 999, OTHER, ASX)' in line and 'not that instrument' in line
-        assert routed == [999] and published == [999], 'as today (BUG-22)'
+        assert routed == [] and published == [], 'not subscribed (decision 58)'
         assert strategy.state != StrategyState.ERROR
 
     def test_a_value_that_is_not_an_integer_and_that_nothing_answers(self, service, tmp_path, monkeypatch, said):
@@ -284,5 +320,5 @@ class TestTheStartOfTheService:
         strategy, routed, published = _started(service(trading_mode='paper'), tmp_path, monkeypatch, rows,
                                                [1111, '4391', 3333])
 
-        assert routed == [1111, 3333, 999001] and published == [1111, 999001, 3333]
+        assert routed == [1111, 3333] and published == [1111, 3333]
         assert strategy.state != StrategyState.ERROR
