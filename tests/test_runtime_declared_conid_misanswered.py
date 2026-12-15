@@ -43,6 +43,7 @@ for the reconcile pass and the backfill, the real start of
 tests/test_runtime_executor_composition.py for the service's start.
 """
 import pytest
+import yaml
 
 import trader.strategy.strategy_runtime as runtime_module
 from test_runtime_conid_identity import (
@@ -58,6 +59,16 @@ def _no_enforcement_and_no_leaked_connections(monkeypatch):
     monkeypatch.delenv('MMR_GAUNTLET_ENFORCE', raising=False)
     yield
     DuckDBConnection._instances.clear()
+
+
+# A declared value that is not an integer and EQUALS one: the conids line as it
+# is written, the conId of the row a lookup by equality answers it with, how
+# the line names the value, and what the line says of the answer.
+EQUAL_NUMBERS = [
+    ('[2222.0]', 2222, 'conId 2222.0 (a float, not an integer',
+     'the same number, but a conId is written as an integer'),
+    ('[true]', 1, 'conId True (a bool, not an integer', 'not that instrument'),
+]
 
 
 def _tokyo():
@@ -116,6 +127,26 @@ class TestTheReconcilePass:
         assert 'conId 2222 ' in line and '(conId 999, OTHER, NASDAQ)' in line and 'not that instrument' in line
         assert 'not an integer' not in line, line
         assert _routed(runtime, 'watcher') == [] and trader.published == [], 'not subscribed (decision 58)'
+
+    @pytest.mark.parametrize('written, conid, named, verdict', EQUAL_NUMBERS, ids=['a float', 'a bool'])
+    def test_a_float_or_a_bool_answered_by_the_row_of_the_equal_number_is_not_subscribed_to_it(
+            self, tmp_path, said, written, conid, named, verdict):
+        """``2222.0 == 2222`` and ``True == 1``: a resolver that looks a value up
+        by equality answers both with the row of the INTEGER, and that row's
+        conId equals the value declared. It is still not the conId declared -
+        only an integer is one, and a bool is not an integer here."""
+        trader = Resolver({conid: [_listing(conid, 'BHP')]})
+        runtime = _runtime(tmp_path, trader)
+
+        _apply(runtime, _file(f'conids: {written}', name='watcher'))
+        runtime._reconcile_sync()
+
+        assert type(trader.asked[0]) is not int and trader.asked[0] == conid, 'asked as written; the row answered'
+        assert _routed(runtime, 'watcher') == [] and trader.published == [], 'not subscribed (decision 58)'
+        line, = declared(said.errors, 'watcher')
+        assert named in line and f'(conId {conid}, BHP, NASDAQ)' in line and verdict in line, line
+        assert 'NOT subscribed' in line, line
+        assert said.warnings == [], 'and nothing says that the catalogue answers for it'
 
     def test_each_strategy_that_declares_it_gets_its_own_line(self, tmp_path, said):
         trader = Catalogue(tmp_path)
@@ -296,6 +327,23 @@ class TestTheStartOfTheService:
         assert 'conId 2222 ' in line and '(conId 999, OTHER, ASX)' in line and 'not that instrument' in line
         assert routed == [] and published == [], 'not subscribed (decision 58)'
         assert strategy.state != StrategyState.ERROR
+
+    @pytest.mark.parametrize('written, conid, named, verdict', EQUAL_NUMBERS, ids=['a float', 'a bool'])
+    def test_a_float_or_a_bool_answered_by_the_row_of_the_equal_number_is_not_subscribed_to_it(
+            self, service, tmp_path, monkeypatch, said, written, conid, named, verdict):
+        """As in the reconcile pass: the row of the equal integer answers, and
+        the start subscribes the strategy to its other instrument alone."""
+        value, = yaml.safe_load(written)
+        rows = {conid: [_row(conid, 'BHP')], 3333: [_row(3333, 'CSL')]}
+        assert type(value) is not int and rows.get(value), 'the stand-in answers the value with that row'
+        strategy, routed, published = _started(service(trading_mode='paper'), tmp_path, monkeypatch, rows,
+                                               [value, 3333])
+
+        assert routed == [3333] and published == [3333], 'not subscribed (decision 58)'
+        line, = declared(said.errors, 'watcher')
+        assert named in line and f'(conId {conid}, BHP, ASX)' in line and verdict in line, line
+        assert 'NOT subscribed' in line, line
+        assert strategy.state != StrategyState.ERROR, 'and it carries on with the instrument it did declare'
 
     def test_a_value_that_is_not_an_integer_and_that_nothing_answers(self, service, tmp_path, monkeypatch, said):
         """The start has always said that nothing answers and put the strategy
