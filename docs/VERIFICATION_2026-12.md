@@ -140,7 +140,7 @@ uv run python scripts/coverage_gate.py run && uv run python scripts/coverage_gat
 - **ty and the wiring tests**: seconds. On the fix units' final tree: kernel 0 diagnostics, advisory 84, none beyond the baseline.
 - **CrossHair**: 147 targets, none with a counterexample, 113 minutes (run on the tag `fast-batch-25`; the five later commits touch no target). Budgets are wall-clock: under load a clean result rests on less exploration.
 - **Mutation**: 31 modules took six hours when last run. mutmut resets earlier results at each run, so floors must come from one `all` invocation.
-- **The model**: in its first two runs on the final tree tier 2 took 104 to 108 minutes of CPU, 30 to 37 minutes in four processes (95 to 119 and 20 to 75 over all its whole runs, by the load); the whole kill matrix an hour and a half to two hours. The manual's section 4 has every command, the reach ledger's included.
+- **The model**: in its first two runs on the final tree tier 2 took 104 to 108 minutes of CPU, 30 to 37 minutes in four processes (95 to 119 and 20 to 75 over all its whole runs, by the load); the whole kill matrix took 91 to 163 minutes in the three whole runs the manual records, four runs at a time, by the load (none of the three was on the final tree, where its rows were run in parts). The manual's section 4 has every command, the reach ledger's included.
 
 ## 6. Rules for a change
 
