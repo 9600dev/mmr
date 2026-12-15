@@ -168,6 +168,14 @@ outcome of BUG-76, reached by a call that RETURNED. That half was repaired
 with BUG-76 (the loop reports such a close and goes on) and its test runs as a
 plain test. The other half stands, xfail(strict) under the marker: a
 cancel-all that comes back so ends the command before any close is sent.
+
+Added since (BUG-354): statement 3 for a close that RAISES in words the console
+reads as a closing tag. The cases of NEW-WP-29-1 are closes that were ANSWERED
+in such words, and the words a raising close is drawn with leave out "[". The
+repair of BUG-76 reports a close that raised and goes on - and that report
+carries the exception's words, so it is one more line that can end the
+liquidation part-way on them, or lose them. The console library's own error is
+such an exception: its message quotes the tag it could not read.
 """
 from __future__ import annotations
 
@@ -215,6 +223,31 @@ _READ_AS_A_CLOSING_TAG = {
     'the path of a log file': (
         'REJECTED: the order journal is not writable - see [/home/trader/.local/share/mmr/logs/trader_service.log]'),
     'a bare one': 'REJECTED: [/]',
+}
+
+
+def _the_console_librarys_own_error() -> MarkupError:
+    """What the console library raises on words it read as a closing tag: made by
+    the library, from a report line as it was once printed. Its message QUOTES
+    the tag - so a report that failed on such words, and is then reported
+    itself, meets the same words again."""
+    from rich.markup import render
+    try:
+        render('[red]Close F: failed — ' + _READ_AS_A_CLOSING_TAG['the stop that holds the shares'] + '[/red]')
+    except MarkupError as error:
+        return error
+    raise AssertionError('the console library read "[/stop 1090]" without raising: this is no closing tag to it')
+
+
+# What a close RAISES - the call ended in an exception, which is not an answer -
+# in words the console reads as a closing tag (BUG-354). The far side's failure
+# as the real client hands it on, and the console library's own error.
+_RAISED_IN_WORDS_READ_AS_A_CLOSING_TAG = {
+    'the stop that holds the shares': lambda: far_side(
+        'RuntimeError', _READ_AS_A_CLOSING_TAG['the stop that holds the shares']).of('place_order_simple'),
+    'the path of a log file': lambda: far_side(
+        'RuntimeError', _READ_AS_A_CLOSING_TAG['the path of a log file']).of('place_order_simple'),
+    "the console library's own error": _the_console_librarys_own_error,
 }
 
 # Two listings of one ticker (BHP in Sydney and its ADR), a currency pair's base,
@@ -391,6 +424,28 @@ class TestOneFailureNeverStrandsTheRest:
         result = _liquidate(rpc, '--yes')
         assert Counter(rpc.orders) == _closes(book) and result.returncode == 1
         assert words in result.flat
+
+    @pytest.mark.parametrize('silent', [9599491, 37018770], ids=['F, the first close', 'T, the last close'])
+    @pytest.mark.parametrize('raised', _RAISED_IN_WORDS_READ_AS_A_CLOSING_TAG)
+    def test_a_close_that_raises_stops_nothing_whatever_its_words_look_like_to_the_console(self, raised, silent):
+        """The three tests above are of a close that was ANSWERED in such words. This
+        is the close that RAISES in them (BUG-354): the call ends in an exception
+        whose words the console reads as a closing tag - the far side's failure
+        naming the stop, or a path in brackets, and the console library's own
+        error, which quotes the tag it could not read. The BUG-76 book, each
+        close in turn. Every position's own closing order went out exactly once,
+        after the one cancel-all, and nothing else was asked for; the words of
+        what was raised reach the caller whole; exit status 1."""
+        error = _RAISED_IN_WORDS_READ_AS_A_CLOSING_TAG[raised]()
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', price=28.4, daily_pnl=-5.0)]
+        rpc = AccountRpc(book, raises={silent: error})
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(book), f'attempted {[order.symbol for order in rpc.orders]}'
+        assert _cancelled_before_any_close(rpc)
+        assert sorted(rpc.more_than_reads) == ['cancel_all', 'place_order_simple', 'place_order_simple']
+        assert str(error) in result.flat and '[/' in str(error)
+        assert result.returncode == 1
 
 
 # What a call that is not answered ends in. Once the request has left, the
