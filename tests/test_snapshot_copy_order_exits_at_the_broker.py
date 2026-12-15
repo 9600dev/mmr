@@ -47,7 +47,9 @@ file's expectations:
       - the direct path - a partial close, a stop, a limit exit, a flip's
         reduction - as before;
       - when the recorded stop is cancelled at the broker, the next
-        management pass places a new one (protective repair does not wait).
+        management pass places a new one (protective repair does not wait) -
+        also when it sold a part of the lot first: that part is booked and
+        the new stop is for what is left.
 
 Both real services on one trading database (``stale_state_support.native_stack``):
 the real ``TraderServiceApi``, coordinated ``Trader``, journals, order tracker,
@@ -448,3 +450,26 @@ def test_in_that_state_a_recorded_stop_cancelled_at_the_broker_is_replaced_on_th
 
     assert seen['orders'] == [THE_STRATEGYS_STOP + ('Cancelled',), THE_STRATEGYS_STOP + ('Submitted',)]
     assert (seen['owned_at_end'], seen['inventory']) == (LOT, float(HELD + LOT)), 'the lot is held, behind a stop'
+
+
+def test_in_that_state_a_recorded_stop_that_sold_a_part_and_was_cancelled_is_replaced_for_the_rest(
+        tmp_path, monkeypatch):
+    """Nor does it wait when the recorded stop sold a part of the lot before
+    the rest of it was cancelled: the share it sold is booked and the next
+    management pass places SELL 3 STP 9.2 - on the inventory-first tree
+    (measured at 9e1b0fd1 with this scenario) and here, the same two rows.
+    Left to the attested adopt, three shares were held with no stop."""
+    def the_stop_sells_one_share_and_is_cancelled(stack, clock):
+        stack.fill(stack.server.placed[0], 1, status='Cancelled')
+        for _ in range(3):
+            clock.next_bar()
+            stack.executor.manage_positions()
+        return []
+
+    seen = _restored_session(tmp_path, monkeypatch, 'before', stop='between',
+                             then=the_stop_sells_one_share_and_is_cancelled)
+
+    assert seen['orders'] == [THE_STRATEGYS_STOP + ('Cancelled',),
+                              ('SELL', 3.0, 'STP', None, 9.2, 'GTC', 'native_owner|mmr:auto', 'Submitted')]
+    assert (seen['owned_at_end'], seen['inventory']) == (3.0, float(HELD + LOT - 1)), (
+        'three shares are held, behind a stop for three')

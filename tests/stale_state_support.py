@@ -247,7 +247,8 @@ class AccountBroker(SnapshotSDK):
             return pd.DataFrame()
         rows = list(self.accepted)
         rows += [self._stop_row(oid, stop, 'Submitted', 0.0) for oid, stop in self.active_stops.items()]
-        rows += [self._stop_row(oid, stop, 'Cancelled', 0.0) for oid, stop in self.cancelled_stops.items()]
+        rows += [self._stop_row(oid, stop, 'Cancelled', stop.get('filled_before_cancel', 0.0))
+                 for oid, stop in self.cancelled_stops.items()]
         rows += [self._stop_row(oid, stop, 'Filled', stop['quantity']) for oid, stop in self.filled_stops.items()]
         return pd.DataFrame(rows)
 
@@ -277,6 +278,18 @@ class AccountBroker(SnapshotSDK):
         self.broker[conid] = self.broker.get(conid, 0.0) - quantity
         self.executions.append(dict(strategy=stop['order_ref'], conid=conid, action='SELL',
                                     quantity=quantity, order_id=order_id,
+                                    intent_id=stop.get('client_intent_id', '')))
+
+    def partly_fill_stop_then_cancel(self, order_id: int, filled: float) -> None:
+        """A working protective stop sells ``filled`` of its size and the rest
+        of it is cancelled at the broker: reported Cancelled with that fill."""
+        stop = self.active_stops.pop(order_id)
+        stop['filled_before_cancel'] = float(filled)
+        self.cancelled_stops[order_id] = stop
+        conid = int(stop['con_id'])
+        self.broker[conid] = self.broker.get(conid, 0.0) - filled
+        self.executions.append(dict(strategy=stop['order_ref'], conid=conid, action='SELL',
+                                    quantity=float(filled), order_id=order_id,
                                     intent_id=stop.get('client_intent_id', '')))
 
     # -- ground truth --------------------------------------------------------

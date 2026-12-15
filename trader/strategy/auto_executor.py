@@ -1574,12 +1574,24 @@ class AutoExecutor:
 
     def _operator_close_on_worker(self, strategy: str, conid: int, reason: str) -> dict:
         self._snapshot_cache = None
+        already = self._recorded_stops_tied(strategy, conid)
+        tied_before = None if already is None else frozenset(already)
         self._reconcile_intents(strategy, conid)
         # After a restore the holding's recorded stop can be on record without
         # being tied to it. The operator's full close does not wait for
         # `strategies adopt` in that state: it is sent (below), and the stop
         # it cancels on the way is the one the holding's row records.
-        booked = self._tie_restored_stop_for_operator_close(strategy, conid)
+        self._tie_restored_stop_for_operator_close(strategy, conid)
+        # What a tie made on THIS request booked is said in the reply (the
+        # replay just above ties a stop that ended cancelled, the line above
+        # any other): ``quantity`` below is what is left of the holding AFTER
+        # the recorded stop's fill was booked, and the caller listed the
+        # holding before it. A full `mmr close` sizes its direct part from
+        # this reply, not from that listing.
+        booked = self._recorded_stop_tied_since(strategy, conid, tied_before)
+        tied: dict[str, Any] = {}
+        if booked is not None and booked['filled'] > 0:
+            tied = dict(tied_stop=booked)
         position = self.state.open_position(strategy, conid)
         pending = self.intents.all(strategy=strategy, conid=conid, kind='OPEN', active=True)
         if position is None and not pending and booked is not None:
@@ -1590,7 +1602,7 @@ class AutoExecutor:
                         intent_id=None, emergency_pending=False,
                         detail=(f'the recorded protective stop {booked["order_id"]} had already ended '
                                 f'({booked["status"]}, {booked["filled"]:g} filled); its fill is booked '
-                                f'and nothing of {strategy}/{conid} is left to close'))
+                                f'and nothing of {strategy}/{conid} is left to close'), **tied)
         if position is None and not pending:
             raise AutoExecutionError(
                 f'{strategy}/{conid} has no attributed OPEN holding and no pending entry to close')
@@ -1604,7 +1616,10 @@ class AutoExecutor:
             if row['status'] in TERMINAL)
         self._execute_close(strategy, conid, self._now_utc(), held,
                             reason='operator close' + (f': {reason}' if reason else ''))
-        return self._operator_close_report(strategy, conid, held, finished_before)
+        self._remember_operator_close_of_restored_holding(strategy, conid)
+        report = self._operator_close_report(strategy, conid, held, finished_before)
+        report.update(tied)
+        return report
 
     def _operator_close_report(self, strategy: str, conid: int, held: float,
                                finished_before: frozenset = frozenset()) -> dict:
@@ -1737,7 +1752,7 @@ class AutoExecutor:
                 or row.get('fillQuantityKnown') is False):
             raise AutoExecutionError(f'the size of the recorded protective order {order_id} cannot be read')
         return dict(order_id=int(order_id), quantity=quantity, filled=filled, working=working,
-                    cancelled_unfilled=statuses <= _CANCELLED_STATUSES and filled == 0,
+                    cancelled=statuses <= _CANCELLED_STATUSES,
                     status='/'.join(sorted(statuses)))
 
     def _working_stop_trigger(self, order_id: int) -> Optional[float]:
@@ -1809,16 +1824,83 @@ class AutoExecutor:
                             strategy, conid, exc)
             return None
 
-    def _release_restored_stops_that_ended_unfilled(self, strategy=None, conid=None) -> None:
-        """Protective repair does not wait behind a recorded stop that is gone.
+    def _recorded_stops_tied(self, strategy: str, conid: int) -> Optional[dict[str, dict]]:
+        """Every recorded stop a restore left untied that has been tied since,
+        by intent id, as it was observed when it was tied (journal only).
+        None when that cannot be read: a close never fails for what its reply
+        would have said."""
+        try:
+            return {intent['intent_id']: intent['payload']['adopted_stop']
+                    for intent in self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE')
+                    if isinstance(intent['payload'].get('adopted_stop'), dict)
+                    and not intent['payload'].get('attribution_unresolved')}
+        except Exception:
+            logging.exception('auto-executor: the tied stops of %s/%s could not be read', strategy, conid)
+            return None
 
-        A restored holding's recorded stop that a COMPLETE read shows ended
-        with nothing filled (cancelled at the broker) has no fill whose owner
-        could be in doubt and reserves nothing: it is tied to the holding, the
-        ordinary replay calls it CANCELLED, and the holding gets a new stop on
-        this pass - as it did when the restored journal knew the stop. A stop
-        that filled, in whole or in part, is not touched here: booking its
-        fill is the attested adoption's.
+    def _recorded_stop_tied_since(self, strategy: str, conid: int,
+                                  tied_before: Optional[frozenset]) -> Optional[dict]:
+        """The recorded stop that was tied after ``tied_before`` was read
+        (the ids ``_recorded_stops_tied`` answered earlier on this request),
+        as it was observed then; None when none was, or it cannot be said."""
+        tied_now = self._recorded_stops_tied(strategy, conid)
+        if tied_before is None or tied_now is None:
+            return None
+        try:
+            for intent_id, stop in tied_now.items():
+                if intent_id not in tied_before:
+                    return dict(order_id=int(stop['order_id']), quantity=float(stop['quantity']),
+                                filled=float(stop['filled']), status=str(stop['status']))
+        except (KeyError, TypeError, ValueError):
+            logging.exception('auto-executor: the tied stop of %s/%s could not be read', strategy, conid)
+        return None
+
+    def _remember_operator_close_of_restored_holding(self, strategy: str, conid: int) -> None:
+        """The operator's full close stays the operator's until it is sent.
+
+        When the recorded stop could not be tied at the instant of the request
+        (an incomplete read, order rows not yet reported - the ordinary
+        condition of a trader just restarted after a restore), the request is
+        written on the waiting CLOSE intent, and every management pass tries
+        the tie again (``_release_restored_stops``). Without this the close
+        answered "retried every management pass" and no pass ever sent it.
+        Written only in this state: an ordinary close's journal is unchanged.
+        """
+        try:
+            if self._restored_stop(strategy, conid, self.state.open_position(strategy, conid)) is None:
+                return
+            for intent in self.intents.all(strategy=strategy, conid=conid, kind='CLOSE', active=True):
+                if not intent['payload'].get('operator_close_requested'):
+                    self.intents.update(intent, operator_close_requested=True)
+        except Exception:
+            logging.exception('auto-executor: operator close of %s/%s could not be recorded as waiting for '
+                              'its recorded stop; a second close retries it', strategy, conid)
+
+    def _operator_close_outstanding(self, strategy: str, conid: int) -> bool:
+        """An operator's full close of this holding is still waiting to be sent
+        (and no entry is still being resolved - that has its own release)."""
+        if self.intents.all(strategy=strategy, conid=conid, kind='OPEN', active=True):
+            return False
+        return any(intent['payload'].get('operator_close_requested')
+                   for intent in self.intents.all(strategy=strategy, conid=conid, kind='CLOSE', active=True))
+
+    def _release_restored_stops(self, strategy=None, conid=None) -> None:
+        """What releases a restored holding's recorded stop on a management pass.
+
+        1. Protective repair does not wait behind a recorded stop that is
+           gone. A stop that a COMPLETE read shows CANCELLED, with a fill
+           quantity that is known (none, or a part), is tied to the holding:
+           the ordinary replay books what it sold and calls it CANCELLED, and
+           the holding gets a new stop for what is left on this pass - as it
+           did when the restored journal knew the stop.
+        2. An operator's full close that is still waiting (it was asked for
+           while the stop could not be observed) has the tie tried again, so
+           that it is sent on the first pass with a complete read; a stop that
+           had filled is booked and the close finds nothing left to sell.
+
+        A recorded stop that FILLED and that no operator's close is waiting
+        on is not touched here: booking its fill is the attested adoption's.
+        The strategy's own close releases nothing.
         """
         if not any(intent['payload'].get('attribution_unresolved')
                    for intent in self.intents.all(strategy=strategy, conid=conid, kind='PROTECTIVE', active=True)):
@@ -1832,13 +1914,17 @@ class AutoExecutor:
                 if restored is None:
                     continue
                 observed = self._observe_recorded_stop(owner, int(instrument), restored['order_id'])
-                if not observed['cancelled_unfilled']:
+                if observed['cancelled']:
+                    reason = ('restored-stop-ended-unfilled' if observed['filled'] == 0
+                              else 'restored-stop-cancelled-after-fill')
+                elif self._operator_close_outstanding(owner, int(instrument)):
+                    reason = 'operator-close'
+                else:
                     continue
                 stamp = dt.datetime.now(dt.timezone.utc).isoformat()
-                self._tie_restored_stop(owner, int(instrument), restored,
-                                        f'restored-stop-ended-unfilled:{stamp}', observed)
+                self._tie_restored_stop(owner, int(instrument), restored, f'{reason}:{stamp}', observed)
             except AutoExecutionError:
-                continue    # not observable as ended and unfilled on this read; nothing changes
+                continue    # not observable on this read; nothing changes, and the next pass asks again
             except Exception:
                 logging.exception('auto-executor: the recorded stop of restored holding %s/%s could not be '
                                   'judged; nothing was changed', owner, instrument)
@@ -5005,7 +5091,7 @@ class AutoExecutor:
         of one round-trip per historical intent forever.
         """
         self._adopt_observed_protectives(strategy, conid)
-        self._release_restored_stops_that_ended_unfilled(strategy, conid)
+        self._release_restored_stops(strategy, conid)
         # Terminal observations are replayed too: IB can report Cancelled and
         # then a late fill. Atomic checkpoints make both restart and late-fill
         # replay harmless, without deleting broker truth on cancellation.

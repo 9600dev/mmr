@@ -3862,8 +3862,32 @@ class MMR:
                     f'{symbol}: {float(holder["quantity"]):g} are held by strategy {name} and its executor '
                     f'did not take the close: {reply.error}'))
             reports.append(reply.obj)
-            attributed += abs(float(holder['quantity']))
+            attributed += self._quantity_the_executor_took(holder, reply.obj)
         return reports, attributed
+
+    @staticmethod
+    def _quantity_the_executor_took(holder: dict, report) -> float:
+        """How much of the position the executor's close answers for.
+
+        The holding's listed quantity - except after a restore, when the
+        executor tied the holding's recorded stop on this request and booked
+        what that stop had ALREADY sold (``tied_stop`` in its reply, with a
+        fill). Those shares left the account before this close and are not in
+        the position being closed; the reply's ``quantity`` is what is left of
+        the holding. Subtracting the listing instead cut the direct part of a
+        full close by the stop's fill and left that many shares held.
+        """
+        listed = abs(float(holder['quantity']))
+        tied = report.get('tied_stop') if isinstance(report, dict) else None
+        if not isinstance(tied, dict):
+            return listed
+        try:
+            booked, left = float(tied.get('filled')), abs(float(report.get('quantity')))
+        except (TypeError, ValueError):
+            return listed
+        if not (math.isfinite(booked) and booked > 0 and math.isfinite(left) and left <= listed):
+            return listed
+        return left
 
     # ------------------------------------------------------------------
     # Portfolio Resizing

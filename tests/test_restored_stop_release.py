@@ -35,10 +35,23 @@ fake):
 5. with NO restore record beside the database every refusal of today stands:
    ``adopt`` answers "already has ownership epoch", the operator's close is
    PENDING and nothing is repaired;
-6. once a complete read shows the recorded stop CANCELLED with nothing
-   filled, protective repair proceeds - the holding gets a new stop on the
-   next management pass, as on the inventory-first tree. A stop that filled
-   is not repaired over: its fill waits for the adopt.
+6. once a complete read shows the recorded stop CANCELLED - with nothing
+   filled, or with a part filled before the rest was cancelled - protective
+   repair proceeds: what the stop sold is booked and the holding gets a new
+   stop for what is left on the next management pass, as on the
+   inventory-first tree. A stop that FILLED is not repaired over: its fill
+   waits for the adopt (or for an operator's close);
+7. an operator's full close that could not be sent at the instant it was
+   asked for (the read was incomplete, the order rows were not reported yet -
+   the ordinary condition of a trader just restarted after a restore) stays
+   the operator's: the tie is tried again on every management pass and the
+   close goes out on the first pass with a complete read, with no second
+   close;
+8. a full ``mmr close`` (the real ``MMR.close_position``) of a position that
+   also holds shares which are not the strategy's sells ALL of it: the direct
+   part is the position less what the executor's reply says is left of the
+   holding after the recorded stop's fill was booked - not less the listing
+   read before it, which left the stop's fill held.
 """
 from __future__ import annotations
 
@@ -50,10 +63,12 @@ import pytest
 from stale_state_support import AMD, WDS, AccountBroker, Clock, FakeResult, executor_environment, signal, \
     start_executor, stop_executor
 from test_intent_support import age_opening_fills, inline_worker
+from trader.common.reactivex import SuccessFail
 from trader.data import db_backup
 from trader.data.db_backup import (
     ACKNOWLEDGED_MARKER_PREFIX, RESTORE_MARKER, acknowledge_restore_marker, restore_snapshot, run_backup)
 from trader.objects import Action
+from trader.sdk import MMR
 from trader.strategy.auto_executor import AutoExecutionError
 
 INVENTORY, JOURNAL = 'mmr.duckdb', 'mmr.duckdb.execution.sqlite3'
@@ -426,6 +441,275 @@ def test_an_incomplete_read_never_releases_a_recorded_stop(restored):
     restored.manage(3)
 
     assert restored.sent == [] and restored.protective()['payload']['attribution_unresolved'] is True
+
+
+def test_a_recorded_stop_that_partly_filled_and_was_cancelled_has_its_fill_booked_and_the_rest_protected(restored):
+    """The inventory-first tree's rows (measured on 9e1b0fd1): the 50 the
+    stop sold are booked, SELL STP 90 (order 901) is placed on the next
+    management pass, and the strategy's close then cancels 901 and sells 90.
+    Left to the attested adopt, 90 shares sat with no stop at all."""
+    executor, holding = _the_state(restored)
+    restored.broker.partly_fill_stop_then_cancel(900, 50.0)
+
+    restored.manage(1)
+
+    assert restored.sent == [('stop', 'SELL', 90.0, 901)], 'a stop for what is left, on the first pass'
+    position = executor.state.open_position(*ALPHA)
+    assert (position['quantity'], position['protective_order_id']) == (90.0, 901)
+    assert position['ownership_epoch'] == holding['ownership_epoch']
+    assert {oid: stop['quantity'] for oid, stop in restored.broker.active_stops.items()} == {901: 90.0}
+    assert restored.broker.broker[WDS.conId] == 90.0
+    old = restored.protective(900)
+    assert (old['status'], old['payload']['cumulative_filled']) == ('CANCELLED', 50.0)
+    assert old['payload']['adopted_by_attestation'].startswith('restored-stop-cancelled-after-fill:')
+    assert restored.blocks()['PROTECTIVE'] == ('WORKING', 'none')
+    restored.manage(3)
+    assert restored.sent == [('stop', 'SELL', 90.0, 901)], 'one replacement, no churn'
+
+    restored.strategy_sells()
+    restored.manage()
+
+    assert restored.sent == [('stop', 'SELL', 90.0, 901), ('cancel', None, None, 901),
+                             ('order', 'SELL', 90.0, 1001)], "and the strategy's close is not held"
+    assert restored.broker.broker.get(WDS.conId, 0.0) == 0.0 and executor.state.open_position(*ALPHA) is None
+
+
+def test_a_cancelled_stop_whose_fill_is_not_known_is_never_released(restored, monkeypatch):
+    executor, _holding = _the_state(restored)
+    restored.broker.partly_fill_stop_then_cancel(900, 50.0)
+    reported = restored.broker.trades
+
+    def fill_not_known():
+        frame = reported()
+        frame['fillQuantityKnown'] = frame['orderId'] != 900
+        return frame
+
+    monkeypatch.setattr(restored.broker, 'trades', fill_not_known)
+
+    restored.manage(3)
+
+    assert restored.sent == [] and restored.protective()['payload']['attribution_unresolved'] is True
+    assert executor.state.open_position(*ALPHA)['quantity'] == LOT
+
+
+# ── 7. an operator's close that could not be sent at once is retried ─────────
+
+def test_an_operators_close_asked_during_an_incomplete_read_is_sent_on_the_first_complete_pass(restored):
+    """Measured on both trees: the inventory-first tree answers PENDING and
+    management sends cancel 900 + SELL 140 (order 1001); here nothing was sent
+    by any pass until a SECOND close was asked for."""
+    executor, _holding = _the_state(restored)
+    restored.broker.complete = False
+
+    report = executor._operator_close_on_worker(*ALPHA, 'mmr close')
+
+    assert report['status'] == 'PENDING' and report['order_ids'] == [] and restored.sent == []
+    assert 'retried every management pass' in report['detail']
+    restored.manage(2)
+    assert restored.sent == [] and sorted(restored.broker.active_stops) == [900], 'nothing on an incomplete read'
+
+    restored.broker.complete = True
+    restored.manage(1)
+
+    assert restored.sent == [('cancel', None, None, 900), ('order', 'SELL', LOT, 1001)], (
+        'the first pass with a complete read sends the close, with no second request')
+    assert restored.broker.own(*ALPHA) == 0.0 and executor.state.open_position(*ALPHA) is None
+    assert restored.protective()['payload']['adopted_by_attestation'].startswith('operator-close:')
+    restored.manage(3)
+    assert len(restored.sent) == 2, 'once'
+
+
+def test_an_operators_close_asked_while_the_order_rows_are_not_reported_is_sent_once_they_are(restored):
+    executor, _holding = _the_state(restored)
+    restored.broker.report_orders = False
+
+    report = executor._operator_close_on_worker(*ALPHA, 'mmr close')
+
+    assert report['status'] == 'PENDING' and restored.sent == []
+    restored.broker.report_orders = True
+    restored.manage(1)
+
+    assert restored.sent == [('cancel', None, None, 900), ('order', 'SELL', LOT, 1001)]
+    assert restored.broker.own(*ALPHA) == 0.0 and executor.state.open_position(*ALPHA) is None
+
+
+def test_an_operators_close_that_was_waiting_books_a_recorded_stop_that_filled_meanwhile(restored):
+    executor, _holding = _the_state(restored)
+    restored.broker.complete = False
+    assert executor._operator_close_on_worker(*ALPHA, 'mmr close')['status'] == 'PENDING'
+    restored.broker.fill_stop(900)
+    restored.broker.complete = True
+
+    restored.manage()
+
+    assert executor.state.open_position(*ALPHA) is None, "the stop's fill is booked: nothing is left to close"
+    assert restored.sent == [] and restored.protective()['status'] == 'FILLED'
+    assert 'CLOSE' not in restored.blocks(), 'and the close is not left waiting on a holding that is gone'
+
+
+def test_a_second_close_after_the_recorded_stop_filled_is_answered_closed_and_not_refused(restored):
+    """The tie is then made by the replay inside the second request (the
+    first request is still outstanding), not by the request's own attempt:
+    the answer is CLOSED with what was booked - a refusal here would stop a
+    full `mmr close` before its direct part."""
+    executor, _holding = _the_state(restored)
+    restored.broker.complete = False
+    assert executor._operator_close_on_worker(*ALPHA, 'mmr close')['status'] == 'PENDING'
+    restored.broker.fill_stop(900)
+    restored.broker.complete = True
+
+    report = executor._operator_close_on_worker(*ALPHA, 'mmr close')
+
+    assert (report['status'], report['quantity'], report['order_ids']) == ('CLOSED', 0.0, [])
+    assert report['tied_stop'] == dict(order_id=900, quantity=LOT, filled=LOT, status='Filled')
+    assert executor.state.open_position(*ALPHA) is None and restored.sent == []
+
+
+def test_the_strategys_own_waiting_close_is_not_what_gets_the_tie_retried(restored):
+    """Only the operator's request does: the strategy's close waits for the
+    attested adopt (the owner's answer), pass after pass."""
+    executor, _holding = _the_state(restored)
+    restored.strategy_sells()
+
+    restored.manage(4)
+
+    assert restored.sent == [] and sorted(restored.broker.active_stops) == [900]
+    assert restored.protective()['payload']['attribution_unresolved'] is True
+    assert not any(intent['payload'].get('operator_close_requested')
+                   for intent in executor.intents.all(strategy='alpha', conid=WDS.conId, kind='CLOSE'))
+
+
+def test_an_operators_close_that_is_sent_at_once_writes_no_request_on_the_journal(restored):
+    executor, _holding = _the_state(restored)
+
+    executor._operator_close_on_worker(*ALPHA, 'mmr close')
+
+    assert not any(intent['payload'].get('operator_close_requested')
+                   for intent in executor.intents.all(strategy='alpha', conid=WDS.conId, kind='CLOSE'))
+
+
+# ── 8. a full `mmr close` sells the whole position ───────────────────────────
+
+class _Service:
+    """What ``MMR`` reaches over RPC, answered by this executor as
+    strategy_service answers it, and the trader's ``place_order_simple``."""
+
+    def __init__(self, executor):
+        self.executor, self.direct = executor, []
+
+    def rpc(self, **kwargs):
+        return self
+
+    def list_strategy_holdings(self, conid=None):
+        return [dict(strategy=str(row['strategy_name']), conid=int(row['conid']), quantity=float(row['quantity']),
+                     protective_order_id=row.get('protective_order_id'))
+                for row in self.executor.managed_positions() if conid is None or int(row['conid']) == int(conid)]
+
+    def close_strategy_holding(self, strategy, conid, reason=''):
+        return SuccessFail.success(obj=self.executor._operator_close_on_worker(strategy, int(conid), reason))
+
+    def place_order_simple(self, **kwargs):
+        self.direct.append((kwargs['action'], kwargs['quantity'], kwargs['market_order']))
+        return SuccessFail.success(obj=None)
+
+
+def _full_mmr_close(restored):
+    """``mmr close WDS``: the real ``MMR.close_position`` for the whole
+    position the account reports. Returns (the result, the direct orders)."""
+    service = _Service(restored.executor)
+    service.is_setup = True
+    mmr = MMR.__new__(MMR)
+    mmr._client = service
+    mmr._contract_by_conid = {WDS.conId: WDS}
+    mmr._contract_map = {}
+    result = mmr.close_position('WDS', con_id=WDS.conId, _pos_size=restored.broker.broker.get(WDS.conId, 0.0))
+    return result, service.direct
+
+
+def test_a_full_mmr_close_sells_the_operators_own_shares_when_the_recorded_stop_had_sold_the_lot(restored):
+    """Inventory-first tree: no holder, direct SELL 500, flat. Here the
+    listing still said 140 (the stop's fill was not booked yet), the executor
+    booked it and answered CLOSED 0 - and 140 was subtracted all the same:
+    direct SELL 360, 140 shares left held after a full close."""
+    executor, _holding = _the_state(restored)
+    restored.broker.manual_trade(WDS.conId, 500.0)       # the operator's own shares of the same instrument
+    restored.broker.fill_stop(900)
+    restored.manage()
+    assert restored.broker.broker[WDS.conId] == 500.0 and executor.state.open_position(*ALPHA)['quantity'] == LOT
+
+    result, direct = _full_mmr_close(restored)
+
+    assert result.is_success() and direct == [('SELL', 500.0, True)], 'the whole position, as asked'
+    report, = result.strategy_closes
+    assert (report['status'], report['quantity'], report['order_ids']) == ('CLOSED', 0.0, [])
+    assert report['tied_stop'] == dict(order_id=900, quantity=LOT, filled=LOT, status='Filled')
+    assert executor.state.open_position(*ALPHA) is None and restored.sent == []
+
+
+def test_a_full_mmr_close_sells_the_whole_position_when_the_recorded_stop_had_sold_a_part(restored):
+    """The tie is made by the close itself (no management pass has run since
+    the stop sold 50 and was cancelled): the executor sells the 90 that are
+    left in the strategy's name and the direct part is 590 - 90, not 590 - 140."""
+    executor, _holding = _the_state(restored)
+    restored.broker.manual_trade(WDS.conId, 500.0)
+    restored.broker.partly_fill_stop_then_cancel(900, 50.0)
+    assert restored.broker.broker[WDS.conId] == 590.0
+
+    result, direct = _full_mmr_close(restored)
+
+    assert result.is_success() and direct == [('SELL', 500.0, True)]
+    report, = result.strategy_closes
+    assert (report['status'], report['quantity'], report['order_ids']) == ('SUBMITTED', 90.0, [1001])
+    assert report['tied_stop'] == dict(order_id=900, quantity=LOT, filled=50.0, status='Cancelled')
+    assert restored.sent == [('order', 'SELL', 90.0, 1001)]
+    assert restored.broker.broker[WDS.conId] == 500.0, 'what is left is exactly what the direct order sells'
+    assert executor.state.open_position(*ALPHA) is None
+
+
+def test_a_full_mmr_close_after_management_booked_the_part_fill_is_the_inventory_first_trees(restored):
+    """The inventory-first tree's rows: SELL STP 90 (901) by management, then
+    the close cancels 901, sells 90 in the strategy's name and 500 directly."""
+    executor, _holding = _the_state(restored)
+    restored.broker.manual_trade(WDS.conId, 500.0)
+    restored.broker.partly_fill_stop_then_cancel(900, 50.0)
+    restored.manage(3)
+
+    result, direct = _full_mmr_close(restored)
+
+    assert result.is_success() and direct == [('SELL', 500.0, True)]
+    report, = result.strategy_closes
+    assert (report['status'], report['quantity'], report['order_ids']) == ('SUBMITTED', 90.0, [1001])
+    assert 'tied_stop' not in report, 'nothing was tied by this close: the listing was already right'
+    assert restored.sent == [('stop', 'SELL', 90.0, 901), ('cancel', None, None, 901), ('order', 'SELL', 90.0, 1001)]
+
+
+def test_a_full_mmr_close_of_a_working_recorded_stop_is_sized_from_the_listing_as_before(restored):
+    executor, _holding = _the_state(restored)
+    restored.broker.manual_trade(WDS.conId, 500.0)
+
+    result, direct = _full_mmr_close(restored)
+
+    assert result.is_success() and direct == [('SELL', 500.0, True)]
+    report, = result.strategy_closes
+    assert (report['status'], report['quantity'], report['order_ids']) == ('SUBMITTED', LOT, [1001])
+    assert 'tied_stop' not in report, 'a tie that booked no fill changes nothing in the reply'
+    assert restored.sent == [('cancel', None, None, 900), ('order', 'SELL', LOT, 1001)]
+
+
+@pytest.mark.parametrize('report, took', [
+    (dict(quantity=90.0, tied_stop=dict(filled=50.0)), 90.0),
+    (dict(quantity=0.0, tied_stop=dict(filled=140.0)), 0.0),
+    (dict(quantity=90.0), 140.0),                                    # no tie: the listing, as always
+    (dict(quantity=90.0, tied_stop=dict(filled=0.0)), 140.0),        # a tie that booked nothing
+    (dict(quantity=150.0, tied_stop=dict(filled=50.0)), 140.0),      # a tie cannot have grown the holding
+    (dict(quantity=None, tied_stop=dict(filled=50.0)), 140.0),
+    (dict(quantity=float('nan'), tied_stop=dict(filled=50.0)), 140.0),
+    (dict(quantity=90.0, tied_stop=dict(filled=float('nan'))), 140.0),
+    (dict(quantity=90.0, tied_stop='900'), 140.0),
+    (None, 140.0),
+])
+def test_what_the_executor_took_is_the_listing_unless_its_tie_booked_a_fill(report, took):
+    assert MMR._quantity_the_executor_took(dict(strategy='alpha', quantity=140.0), report) == took
 
 
 def test_the_marker_of_this_state_says_the_journal_was_copied_first(restored):
