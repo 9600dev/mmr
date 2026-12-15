@@ -135,12 +135,7 @@ def _holding_then_sell(tmp_path, monkeypatch, state):
     return executor, sdk
 
 
-@pytest.mark.parametrize('state', [
-    'not-running',
-    pytest.param('paper-only-on-live', marks=pytest.mark.xfail(
-        strict=True, reason='decision 37: after decisions 2 and 14a - BUG-39, the paper_only half: a strategy\'s own '
-                            'SELL for a held position is skipped when the strategy is paper_only on a live service')),
-])
+@pytest.mark.parametrize('state', ['not-running', 'paper-only-on-live'])
 def test_a_strategys_own_sell_closes_its_holding_whatever_the_strategys_state(tmp_path, monkeypatch, state):
     executor, sdk = _holding_then_sell(tmp_path, monkeypatch, state)
     assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL'], _decisions(executor)[-1]
