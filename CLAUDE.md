@@ -524,12 +524,11 @@ mmr/
 │   │   ├── protective_stop.py # pure disaster-stop plan (size + price) — never oversells, never sits at/above entry
 │   │   ├── order_status.py    # ACTIVE: the order statuses that mean an order is still working (ib_async's ActiveStates, written out) - the executor's set
 │   │   ├── executor_account.py # pure: do the executor's holdings and intents belong to the account the trader states? (bind / rebind / unbound / mismatch)
-│   │   ├── quote_usability.py # pure: is this quote usable for an OPENING (received within the bound, after any recorded loss, LIVE, not halted)? + the setting's validator; no order path calls it yet
+│   │   ├── quote_usability.py # pure: is this quote usable for an OPENING (received within the bound, after any recorded loss, LIVE, not halted)? + the setting's validator; asked by the server's opening paths (`Trader._opening_quote_gap`) and, through the RPC `get_opening_quote`, by `approve` and `to-market`
 │   │   ├── gateway_recovery.py # pure: is the gateway logged out of IBKR with its API port up? + the watchdog's specification
 │   │   ├── gateway_marker.py  # the statement trader_service writes for the gateway's watchdog (UpstreamWatch, MarkerWriter)
 │   │   ├── ib_farms.py        # which IB data farms the gateway reports broken, by name and for how long
 │   │   ├── config_findings.py # pure: what a trader.yaml states that trader_service does not understand (it starts and refuses openings)
-│   │   ├── quote_usability.py # pure: what makes a quote usable for an OPENING (fresh, live, not halted) and its setting; no order path calls it yet
 │   │   ├── reservation_release.py # pure: may the operator settle this reservation? (rows known from the journal only included)
 │   │   ├── risk_gate.py       # RiskGate — pre-trade risk limit enforcement
 │   │   ├── position_sizing.py # PositionSizer — confidence/risk/volatility/liquidity-aware sizing
