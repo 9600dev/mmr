@@ -72,12 +72,14 @@ from trader.data.db_backup import RESTORE_MARKER as _RESTORE_MARKER
 from trader.data.duckdb_store import DuckDBConnection
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.market_session import close_by_on, intraday_open_refusal, order_calendar
-from trader.strategy.execution_intents import IntentStore, TERMINAL, merge_exit_scopes, timestamp_text
+from trader.strategy.execution_intents import (
+    AccountRecord, IntentStore, TERMINAL, merge_exit_scopes, timestamp_text)
 # ManagementWork lives with the queue so admission can use isinstance; it is
 # re-exported here because callers and tests import it from this module.
 from trader.strategy.execution_queue import ExecutionWorkQueue, ManagementWork, OperatorWork
 from trader.objects import Action
 from trader.trading.emergency_quantity import OnDemand, emergency_inventory_as_reached, emergency_reduction_quantity
+from trader.trading import executor_account
 from trader.trading.order_math import reducible_quantity
 from trader.trading.protective_stop import protective_stop_plan
 from trader.trading.signal_codec import close_by_time_note
@@ -106,6 +108,12 @@ logging = setup_logging(module_name='auto_executor')
 
 class AutoExecutionError(Exception):
     pass
+
+
+class ExecutorAccountMismatch(AutoExecutionError):
+    """The executor's holdings were written under another account than the
+    one the trader states (owner decision 2, BUG-63): it does not act on them.
+    An AutoExecutionError, so no handler turns it into an emergency exit."""
 
 
 class OutsideRegularSession(AutoExecutionError):
@@ -655,7 +663,47 @@ class AutoExecState:
                          "UNIQUE(intent_id, end_quantity))")
             conn.execute('CREATE INDEX IF NOT EXISTS auto_exec_cost_epoch '
                          'ON auto_exec_cost_events(ownership_epoch)')
+            # The account these holdings were written under (owner decision 2,
+            # BUG-63): at most one row. In the file, so a backup carries it.
+            conn.execute('CREATE TABLE IF NOT EXISTS auto_exec_account '
+                         '(account VARCHAR NOT NULL, bound_at TIMESTAMP NOT NULL, how VARCHAR NOT NULL)')
         self.db.execute_atomic(_create)
+
+    # -- the account these holdings were written under -------------------------
+
+    def account_marker(self) -> Optional[str]:
+        """The account the holdings in this database belong to; None when it does not say."""
+        row = self.db.execute('SELECT account FROM auto_exec_account LIMIT 1', fetch='one')
+        return str(row[0]) if row else None
+
+    def bind_account(self, account: str, how: str) -> None:
+        """Record ``account`` as the one these holdings belong to (at most one row)."""
+        def _bind(conn):
+            conn.execute('DELETE FROM auto_exec_account')
+            conn.execute('INSERT INTO auto_exec_account VALUES (?, ?, ?)',
+                         [str(account), dt.datetime.now(), str(how)])
+        self.db.execute_atomic(_bind)
+
+    def outstanding(self) -> list[dict]:
+        """The OPEN holdings, each with the ids of the intents whose fills opened it.
+
+        ``opened_by`` is read from the holding's cost history (the intents
+        that ADDED to this ownership epoch); a holding with no epoch, or one
+        an operator attested, has none the trader's journal knows.
+        """
+        def _read(conn):
+            rows = conn.execute(
+                "SELECT strategy, conid, quantity, ownership_epoch FROM auto_exec_positions "
+                "WHERE status='OPEN'").fetchall()
+            holdings = []
+            for strategy, conid, quantity, epoch in rows:
+                opened_by = [] if epoch is None else [row[0] for row in conn.execute(
+                    'SELECT DISTINCT intent_id FROM auto_exec_cost_events '
+                    'WHERE ownership_epoch=? AND attributed_delta > 0', [epoch]).fetchall()]
+                holdings.append(dict(strategy=strategy, conid=int(conid), quantity=float(quantity),
+                                     opened_by=opened_by))
+            return holdings
+        return self.db.execute_atomic(_read)
 
     # -- dedup ---------------------------------------------------------------
 
@@ -1175,6 +1223,9 @@ class AutoExecutor:
         self._duckdb_path = duckdb_path
         self.state = AutoExecState(duckdb_path)
         self.intents = IntentStore(duckdb_path)
+        # The account the intents in the sidecar were written under (the
+        # holdings' marker is AutoExecState's): see _note_trader_account.
+        self.account_record = AccountRecord(self.intents.journal)
         self.authority_check = authority_check
         # No submission started by an EARLIER process can still be in flight;
         # an OPEN intent older than this instant with no broker evidence is a
@@ -1249,9 +1300,222 @@ class AutoExecutor:
         return MMR().connect()
 
     def _get_sdk(self):
+        frozen = self._account_frozen()
+        if frozen is not None:
+            # Whatever a path catches, nothing is read or sent through the SDK
+            # while the holdings belong to another account.
+            raise ExecutorAccountMismatch(frozen['sentence'])
         if self._sdk is None:
             self._sdk = self._sdk_factory()
         return self._sdk
+
+    # -- whose holdings these are (owner decision 2, BUG-63) --------------------
+
+    # A frozen executor asks the trader again this often (to see it return to
+    # the holdings' account), and says whose holdings they are this often.
+    ACCOUNT_RECHECK_SECONDS = 30.0
+    ACCOUNT_SAY_SECONDS = 1800.0
+
+    def _account_frozen(self) -> Optional[dict]:
+        """The latch: None, or what is known about the holdings' account while
+        the trader states another. Readable from any thread."""
+        gate = self.__dict__.get('_account_gate')
+        return gate.get('frozen') if gate else None
+
+    def _something_outstanding(self) -> bool:
+        """An OPEN holding or an unfinished intent, by what this process last
+        saw of its stores - no I/O, so it cannot fail with them."""
+        try:
+            with self._view_lock:
+                if self._open_view:
+                    return True
+            return any(row['status'] not in TERMINAL for row in self.intents.cached())
+        except Exception:
+            return False
+
+    def _snapshot_read(self, method, **scope):
+        """The ONE place the trader's execution snapshot is read. The account
+        it states is compared with the stores' before anything is done with
+        the answer (``_note_trader_account``)."""
+        result = method(**scope)
+        if isinstance(result, dict):
+            self._note_trader_account(result.get('account'))
+        return result
+
+    def _account_facts(self) -> tuple:
+        """(markers, outstanding, opened_under, items) of the two stores -
+        the holdings in DuckDB and the intents in the sidecar. A store that
+        cannot be read has the marker UNREADABLE; this never raises."""
+        unreadable = executor_account.UNREADABLE
+        try:
+            marker = self.state.account_marker()
+            holdings = self.state.outstanding()
+        except Exception:
+            marker, holdings = unreadable, []
+        try:
+            journal_marker = self.account_record.account_marker()
+            unfinished = self.intents.all(active=True)
+        except Exception:
+            journal_marker, unfinished = unreadable, []
+        opened_holdings = opened_intents = None
+        items = ([f"{row['strategy']}/{row['conid']} {row['quantity']:g}" for row in holdings]
+                 + [f"{row['kind']} intent {row['intent_id']} of {row['strategy']}/{row['conid']} ({row['status']})"
+                    for row in unfinished])
+        try:
+            if marker is None and holdings:
+                named = self.account_record.opened_under([oid for row in holdings for oid in row['opened_by']])
+                if all(row['opened_by'] and all(oid in named for oid in row['opened_by']) for row in holdings):
+                    opened_holdings = frozenset(named[oid] for row in holdings for oid in row['opened_by'])
+            if journal_marker is None and unfinished:
+                keys = [[row['intent_id'], row['payload'].get('broker_intent_id')] for row in unfinished]
+                named = self.account_record.opened_under([key for pair in keys for key in pair])
+                accounts = [next((named[key] for key in pair if key in named), None) for pair in keys]
+                if all(account is not None for account in accounts):
+                    opened_intents = frozenset(accounts)
+        except Exception:
+            journal_marker = unreadable
+        return ((marker, journal_marker), (bool(holdings), bool(unfinished)),
+                (opened_holdings, opened_intents), items)
+
+    def _note_trader_account(self, stated) -> None:
+        """Compare the account a snapshot states with the one the executor's
+        stores were written under; bind, re-bind, or latch and raise.
+
+        The verdict is kept per stated account: it is formed again only when
+        the trader states another account (or while the executor is frozen,
+        on each of its re-reads). It never raises a storage error - a store
+        that cannot be read decides nothing, and the pass goes on as it did
+        before markers existed.
+        """
+        gate = self._volatile('_account_gate', dict)
+        gate['compared'] = gate.get('compared', 0) + 1
+        if not executor_account.readable_account(stated):
+            return
+        frozen = gate.get('frozen')
+        if frozen is None and gate.get('judged') == stated:
+            return
+        markers, outstanding, opened_under, items = self._account_facts()
+        verdict = executor_account.account_verdict(stated, markers, outstanding, opened_under)
+        if verdict == executor_account.UNREAD:
+            if frozen is not None:
+                raise ExecutorAccountMismatch(frozen['sentence'])
+            return
+        owners = [executor_account.store_account(marker, held, opened)
+                  for marker, held, opened in zip(markers, outstanding, opened_under)]
+        if verdict == executor_account.MISMATCH:
+            other = next((owner for owner, held in zip(owners, outstanding)
+                          if held and owner is not None and owner != stated), 'another account')
+            try:
+                # Bound from the trader's own record (never by guess): the
+                # account the journal names for everything outstanding.
+                for store, marker, owner in zip((self.state, self.account_record), markers, owners):
+                    if marker is None and owner is not None:
+                        store.bind_account(owner, 'journal')
+            except Exception:
+                logging.debug('auto-executor: the account marker could not be written', exc_info=True)
+            sentence = (
+                f"the executor's holdings and intents in this database were written under account {other} and "
+                f'the trader is on account {stated}: the executor acts on none of them (no opens, no strategy '
+                f'or time exits, no stop placed, repaired or cancelled, nothing retired) and leaves the orders '
+                f'working at the broker alone. Outstanding: {"; ".join(items) or "nothing listed"}. It resumes '
+                f'when the trader is on {other} again; `mmr close` acts on the positions of {stated}')
+            first = frozen is None or (frozen['marker'], frozen['stated']) != (other, stated)
+            gate.update(judged=stated, state='frozen', marker=other, stated=stated, asked_at=time.time(), frozen=dict(
+                marker=other, stated=stated, holdings=list(items), sentence=sentence,
+                said_at=None if first else frozen['said_at']))
+            self._say_account_frozen()
+            raise ExecutorAccountMismatch(sentence)
+        state = 'bound'
+        if verdict == executor_account.UNBOUND:
+            state = 'unbound'
+            if not gate.get('unbound_said'):
+                gate['unbound_said'] = True
+                logging.warning(
+                    'auto-executor: these holdings and intents carry no account marker and the trader\'s order '
+                    'journal does not name ONE account for all of them, so none is recorded and the executor '
+                    'acts on them as it did before markers existed (the trader is on %s): %s',
+                    stated, '; '.join(items))
+        elif verdict in (executor_account.BIND, executor_account.REBIND):
+            try:
+                if verdict == executor_account.REBIND:
+                    # Only the JOURNAL's own old account left records to settle: a journal
+                    # already marked with the stated account keeps its settling window.
+                    settled = 0
+                    for intent in (self.intents.all() if markers[1] not in (None, stated) else ()):
+                        if intent['status'] == 'CANCELLED' and not intent['payload'].get('reconciled_terminal'):
+                            self.intents.update(intent, reconciled_terminal=True)
+                            settled += 1
+                    logging.warning(
+                        'auto-executor: the executor\'s stores were written under account %s and hold nothing '
+                        'outstanding; they are re-bound to %s, the account the trader is on (%d cancelled '
+                        'intent(s) of the old account marked settled)',
+                        ', '.join(sorted({m for m in markers if m and m != stated})), stated, settled)
+                how = 'rebind' if verdict == executor_account.REBIND else 'bind'
+                for store, marker in zip((self.state, self.account_record), markers):
+                    if marker != stated:
+                        store.bind_account(stated, how)
+            except Exception:
+                # Not written: nothing is decided, and it is asked again at the next read.
+                logging.debug('auto-executor: the account marker could not be written', exc_info=True)
+                if frozen is not None:
+                    raise ExecutorAccountMismatch(frozen['sentence'])
+                return
+        gate.update(judged=stated, state=state, marker=stated if state == 'bound' else None, stated=stated,
+                    frozen=None)
+        if frozen is not None:
+            logging.warning('auto-executor: the trader is on account %s again (or nothing of account %s is '
+                            'outstanding any more): the executor manages its holdings again',
+                            stated, frozen['marker'])
+            self._snapshot_cache = None
+            self._reconciled = False
+
+    def _say_account_frozen(self) -> None:
+        """One ERROR at detection and every ACCOUNT_SAY_SECONDS while it lasts."""
+        frozen = self._account_frozen()
+        if frozen is None:
+            return
+        now = time.time()
+        if frozen.get('said_at') is not None and now - frozen['said_at'] < self.ACCOUNT_SAY_SECONDS:
+            return
+        frozen['said_at'] = now
+        logging.error('auto-executor: NOT STARTED - %s', frozen['sentence'])
+
+    def _account_refusal(self) -> Optional[str]:
+        """None, or why this pass does nothing: the holdings belong to another account.
+
+        Asked at the head of every worker entry point. With something
+        outstanding it makes the pass's first snapshot read (cached for the
+        pass), so a trader restarted on another account is seen before the
+        pass does anything. While frozen it asks the trader again at most
+        every ACCOUNT_RECHECK_SECONDS, past the latch. A trader that cannot be
+        asked, and a marker that cannot be read, refuse nothing: the pass
+        behaves as it did before markers existed.
+        """
+        gate = self._volatile('_account_gate', dict)
+        try:
+            if gate.get('frozen') is None:
+                if not self._something_outstanding():
+                    return None
+                if not callable(getattr(self._get_sdk(), 'execution_snapshot', None)):
+                    return None     # an adapter with no account-bearing snapshot: nothing to compare
+                self._execution_snapshot()
+            elif time.time() - gate.get('asked_at', -math.inf) >= self.ACCOUNT_RECHECK_SECONDS:
+                gate['asked_at'] = time.time()
+                if self._sdk is None:
+                    self._sdk = self._sdk_factory()
+                method = getattr(self._sdk, 'execution_snapshot', None)
+                if callable(method):
+                    self._snapshot_read(method, intent_id='', order_ids=None)
+        except ExecutorAccountMismatch:
+            pass
+        except Exception:
+            if gate.get('frozen') is None:
+                return None
+        frozen = gate.get('frozen')
+        if frozen is None:
+            return None
+        self._say_account_frozen()
+        return frozen['sentence']
 
     def _opening_rules(self) -> Tuple[str, str]:
         """('paper' | 'live' | 'unreadable', why): the rules ONE open is
@@ -1402,6 +1666,12 @@ class AutoExecutor:
         refusal = self._queue.admit(work)
         if refusal is None:
             return True
+        if work.action == Action.SELL and self._account_frozen() is not None:
+            # Nothing is kept for an executor that does not act on these
+            # holdings: no overflow mailbox, no emergency exit.
+            logging.error('auto-executor: %s; SELL was NOT admitted for %s/%s (the holdings belong to another '
+                          'account)', refusal, work.strategy_name, work.conid)
+            return False
         if work.action == Action.SELL:
             # Like ordinary queue admission, this is not yet a durable
             # receipt. The worker claims the intent before submitting it.
@@ -1462,6 +1732,8 @@ class AutoExecutor:
 
     def managed_positions(self) -> list[dict]:
         """Loop-safe management metadata for active and retired deployments."""
+        if self._account_frozen() is not None:
+            return []       # another account's holdings: nothing here is this executor's to manage
         with self._view_lock:
             return [dict(row) for row in self._managed_view]
 
@@ -1478,16 +1750,25 @@ class AutoExecutor:
             metrics['stops_not_reported_by_broker'] = len(
                 set(self._volatile('_stops_not_reported', set)) & set(self._open_view))
         metrics.update(self._queue.metrics())
+        gate = self.__dict__.get('_account_gate') or {}
+        frozen = gate.get('frozen')
+        metrics['account'] = dict(
+            state=gate.get('state', 'unread'), marker=gate.get('marker'), stated=gate.get('stated'),
+            holdings=list(frozen['holdings']) if frozen else [])
         return metrics
 
     def open_entry_bar(self, strategy_name: str, conid: int):
         """Entry bar_ts if this (strategy, conid) has an open auto position."""
+        if self._account_frozen() is not None:
+            return None
         with self._view_lock:
             return self._open_view.get((strategy_name, conid))
 
     def open_count(self) -> int:
         """Number of executor-attributed OPEN positions (loop-side view).
         Used by the runtime pulse / runtime_status RPC."""
+        if self._account_frozen() is not None:
+            return 0
         with self._view_lock:
             return len(self._open_view)
 
@@ -1590,6 +1871,9 @@ class AutoExecutor:
 
     def _operator_close_on_worker(self, strategy: str, conid: int, reason: str) -> dict:
         self._snapshot_cache = None
+        refusal = self._account_refusal()
+        if refusal is not None:
+            raise ExecutorAccountMismatch(refusal)
         already = self._recorded_stops_tied(strategy, conid)
         tied_before = None if already is None else frozenset(already)
         self._reconcile_intents(strategy, conid)
@@ -2000,6 +2284,10 @@ class AutoExecutor:
                                       trigger=observed.get('trigger')))
 
     def _adopt_legacy_holding_on_worker(self, strategy: str, conid: int, avg_cost: Optional[float]) -> dict:
+        self._snapshot_cache = None
+        refusal = self._account_refusal()
+        if refusal is not None:
+            raise ExecutorAccountMismatch(refusal)
         position = self.state.open_position(strategy, conid)
         if position is None:
             raise AutoExecutionError(f'{strategy}/{conid} has no attributed OPEN holding to adopt')
@@ -2292,6 +2580,10 @@ class AutoExecutor:
 
     def _resolve_execution_intent_on_worker(self, intent_id: str, reason: str,
                                             stop_filled: Optional[float] = None) -> dict:
+        self._snapshot_cache = None
+        refusal = self._account_refusal()
+        if refusal is not None:
+            raise ExecutorAccountMismatch(refusal)
         intent = self.intents.get(intent_id)
         if intent is None:
             raise AutoExecutionError(f'intent {intent_id} is unknown to this executor')
@@ -2553,6 +2845,8 @@ class AutoExecutor:
         approximation that could count weekends or feed outages as bars.
         """
         self._snapshot_cache = None
+        if self._account_refusal() is not None:
+            return
         self._claim_overflow_exits()
         self._retry_emergency_exits()
         self._reconciled = False
@@ -2611,6 +2905,8 @@ class AutoExecutor:
         self._volatile('_retry_backoff', dict).pop((kind, strategy, int(conid)), None)
 
     def _claim_overflow_exits(self):
+        if self._account_refusal() is not None:
+            return
         with self._view_lock:
             pending = list(self._exit_overflow.items())
         for key, work in pending:
@@ -2622,6 +2918,8 @@ class AutoExecutor:
             reason = 'SELL signal (queue overload)'
             try:
                 self._execute_close(work.strategy_name, work.conid, work.bar_ts, 0.0, reason)
+            except ExecutorAccountMismatch:
+                raise       # an account switch is not a storage failure: no emergency exit is filed
             except Exception:
                 self._remember_emergency_exit(work.strategy_name, work.conid, work.bar_ts,
                                               f'{reason}; journal unavailable')
@@ -2641,6 +2939,8 @@ class AutoExecutor:
     def _reconcile_once(self):
         if self._reconciled:
             return
+        if self._account_refusal() is not None:
+            return
         self._reconcile_intents()
         open_rows = self.state.all_open()
         if not open_rows:
@@ -2648,6 +2948,8 @@ class AutoExecutor:
             return
         try:
             broker, complete = self._position_snapshot()
+        except ExecutorAccountMismatch:
+            raise
         except Exception as exc:
             logging.warning('auto-executor: reconciliation pending (broker unavailable: %s)', exc)
             return
@@ -2782,6 +3084,11 @@ class AutoExecutor:
             # independent pending/time-exit management has its own lifecycle.
             logging.info('auto-executor: signal suppressed by %s', self.KILL_SWITCH_ENV)
             return
+        self._snapshot_cache = None
+        refusal = self._account_refusal()
+        if refusal is not None:
+            self._say_signal_refused_for_account(work, refusal)
+            return
         try:
             return self._process_signal_durable(work)
         except AutoExecutionError:
@@ -2793,6 +3100,18 @@ class AutoExecutor:
             self._remember_emergency_exit(work.strategy_name, work.conid, work.bar_ts,
                                           'SELL signal (local state unavailable)')
             self._retry_emergency_exits()
+
+    def _say_signal_refused_for_account(self, work: SignalWork, refusal: str) -> None:
+        """One 'refused' decision row for a signal - BUY and SELL alike - that
+        reached an executor whose holdings belong to another account. A row
+        that cannot be written is not an error of the signal."""
+        action = 'BUY' if work.action == Action.BUY else 'SELL'
+        logging.warning('auto-executor: %s conId %s %s refused: %s',
+                        work.strategy_name, work.conid, action, refusal)
+        try:
+            self.state.log_decision(work.strategy_name, work.conid, work.bar_ts, action, 'refused', refusal)
+        except Exception:
+            logging.debug('auto-executor: the refused signal could not be recorded', exc_info=True)
 
     def _say_entry_unrecorded(self, work: SignalWork, exc: Exception) -> None:
         """One 'refused' decision row and one ERROR for a BUY that an
@@ -4591,6 +4910,8 @@ class AutoExecutor:
                                 ownership_started_at=position.get('ownership_started_at'))
             self._close_wait_over(intent)
             self._submit_intent(intent)
+        except ExecutorAccountMismatch:
+            raise       # an account switch is not a storage failure: no emergency exit is filed
         except Exception as exc:
             logging.warning('auto-executor: exit %s remains pending: %s', intent['intent_id'], exc)
             self._remember_emergency_exit(strategy, conid, dt.datetime.fromisoformat(intent['payload']['bar_ts']),
@@ -4703,6 +5024,8 @@ class AutoExecutor:
         return facts
 
     def _retry_emergency_exits(self):
+        if self._account_refusal() is not None:
+            return
         with self._view_lock:
             pending = list(self._emergency_exits.values())
             positions = [dict(row) for row in self._managed_view]
@@ -4757,7 +5080,7 @@ class AutoExecutor:
                     lookup = getattr(self._get_sdk(), 'execution_snapshot', None)
                     if not callable(lookup):
                         continue
-                    prior = lookup(intent_id=emergency['intent_id'])
+                    prior = self._snapshot_read(lookup, intent_id=emergency['intent_id'])
                     if not prior.get('retry_safe', False):
                         continue
                     successor = emergency.get('successor_exit')
@@ -5093,7 +5416,7 @@ class AutoExecutor:
                 self._snapshot_cache = {}
             if key in self._snapshot_cache:
                 return self._snapshot_cache[key]
-            result = method(intent_id=intent_id, order_ids=ids or None)
+            result = self._snapshot_read(method, intent_id=intent_id, order_ids=ids or None)
             if not isinstance(result, dict):
                 raise AutoExecutionError('execution snapshot has no completeness metadata')
             self._snapshot_cache[key] = result
@@ -5176,6 +5499,8 @@ class AutoExecutor:
             return
         try:
             snapshot = self._execution_snapshot(intent)
+        except ExecutorAccountMismatch:
+            raise
         except Exception as exc:
             logging.warning('auto-executor: intent reconciliation deferred: %s', exc)
             return
@@ -5910,6 +6235,8 @@ class AutoExecutor:
             return
         try:
             snapshot = self._execution_snapshot()
+        except ExecutorAccountMismatch:
+            raise
         except Exception:
             return  # no inference from an unavailable snapshot
         orders = snapshot.get('orders', [])
@@ -6079,6 +6406,8 @@ class AutoExecutor:
 
     def _process_bar(self, work: BarWork):
         self._snapshot_cache = None
+        if self._account_refusal() is not None:
+            return
         # Self-heal the disaster stop: positions opened before the feature
         # shipped, whose placement failed, or whose TRACKED stop was cancelled
         # externally (resize re-creates; verify/adopt lives inside
@@ -6900,7 +7229,7 @@ class AutoExecutor:
         sdk = self._get_sdk()
         method = getattr(sdk, 'execution_snapshot', None)
         explicit_snapshot = callable(method)
-        snapshot = (method(order_ids=[int(order_id)]) if explicit_snapshot
+        snapshot = (self._snapshot_read(method, order_ids=[int(order_id)]) if explicit_snapshot
                     else self._execution_snapshot())
         if not snapshot.get('complete', False):
             return False

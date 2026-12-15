@@ -522,7 +522,17 @@ def format_pulse(status: dict) -> str:
             oos=oos,
             open=status.get('auto_exec_open', 0),
         )
-    ) + (' refused=[{}]'.format(','.join(sorted(str(name) for name in refused))) if refused else '')
+    ) + (' refused=[{}]'.format(','.join(sorted(str(name) for name in refused))) if refused else ''
+         ) + _executor_account_pulse(status)
+
+
+def _executor_account_pulse(status: dict) -> str:
+    """`` executor=frozen:<account>`` while the executor's holdings belong to
+    another account than the trader's (owner decision 2); nothing otherwise."""
+    block = status.get('executor_account')
+    if not isinstance(block, dict) or block.get('state') != 'frozen':
+        return ''
+    return f" executor=frozen:{block.get('marker')}"
 
 
 class StrategyRuntime():
@@ -1129,6 +1139,11 @@ class StrategyRuntime():
         )
         if executor is not None and hasattr(executor, 'status_metrics'):
             status['execution'] = executor.status_metrics()
+            # Whose holdings the executor's stores are: 'frozen' while the
+            # trader is on another account (the pulse and `mmr verify` say so).
+            account = status['execution'].get('account') if isinstance(status['execution'], dict) else None
+            if isinstance(account, dict):
+                status['executor_account'] = account
         status['deployments'] = {
             strategy.name: {
                 'generation': strategy.ctx.deployment_generation,

@@ -8385,6 +8385,19 @@ def _handle_strategy_undeploy(args: argparse.Namespace, mmr=None):
     print_status(f'Undeployed strategy: {name}')
 
 
+def _executor_account_check(runtime_status: Optional[dict]) -> Optional[tuple]:
+    """('FAIL', detail) while the executor is frozen because its holdings were
+    written under another account than the one the trader is on (owner
+    decision 2, BUG-63); None otherwise - a healthy stack has no such row."""
+    block = (runtime_status or {}).get('executor_account')
+    if not isinstance(block, dict) or block.get('state') != 'frozen':
+        return None
+    holdings = '; '.join(str(item) for item in block.get('holdings') or []) or 'nothing listed'
+    return ('FAIL', f"the executor's holdings were written under account {block.get('marker')} and the trader "
+                    f"is on account {block.get('stated')}: the executor acts on none of them ({holdings}). "
+                    f"Start the stack on {block.get('marker')}, or close there what is listed")
+
+
 def _verify_roster_check(yaml_armed: list, runtime_status: dict,
                          expect_running: Optional[int] = None) -> tuple:
     """Pure roster assertion: (status, detail) for the armed-strategy check.
@@ -8846,6 +8859,11 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
         record('strategy_roster', 'SKIP', 'no auto_execute strategies in strategy_runtime.yaml')
     else:
         record('strategy_roster', 'SKIP', 'strategy_service unreachable')
+
+    # -- the executor's holdings belong to another account than the trader's (decision 2) --
+    frozen = _executor_account_check(runtime_status)
+    if frozen is not None:
+        record('executor_account', *frozen)
 
     # -- early close: strategies carry their own session close (AUDIT B3.5) --
     early = _early_close_check(exchanges, _armed_intraday_strategies(config_path))
