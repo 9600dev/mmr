@@ -99,6 +99,12 @@ SINCE 2026-12-11 (fix unit U01 of the remediation plan)
     owner's call (decision 22(c) of the remediation plan), and the pin of that
     half stays: ``_BUG_02_UNCONVERTED``.
 
+    DECIDED 2026-12-13 (decision 6, fix unit D79): "refuse openings only".
+    Such a request is not sent where it would open exposure and the request
+    may open; where it only reduces it is still sized from the amount, without
+    the conversion, and the reply says so. The marker ``_BUG_02_UNCONVERTED``
+    is gone and its test is an ordinary regression test: nothing is bought.
+
     Two statements were added with the fix, because neither follows from A-E:
 
       F. The requirement does not rest on the gate's own look. With that look
@@ -186,12 +192,6 @@ from trader.data.event_store import EventType
 from trader.trading.order_split import SplitPlan
 
 _SETTINGS = settings(max_examples=300, deadline=None, derandomize=True, report_multiple_bugs=False)
-
-_BUG_02_UNCONVERTED = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'decision needed: 22(c) - the undecided half of BUG-02: a zero quantity sent with an amount is '
-    'sized without the base-currency conversion that quantity=None gets. Whether such a request '
-    'is refused or sized from the amount is the owner\'s call; the gate half was closed by '
-    'withholding opening authority (fix unit U01).'))
 
 # Base-currency (CAD) amounts. 50 * n + 15 CAD is 40 * n + 12 USD, which at every quote
 # in this world stays at least 0.008 away from a whole number of shares or contracts: the
@@ -645,13 +645,17 @@ class TestAZeroQuantitySentWithAnAmount:
         sent = _send([50.0], stock(), 'SELL', 0, 1015.0)
         assert sent <= 50.0, f'{sent - 50.0} shares were sold short with no approved proposal'
 
-    @_BUG_02_UNCONVERTED
     @pytest.mark.parametrize('action', ['BUY', 'SELL'])
     def test_without_the_requirement_it_buys_no_more_than_the_amount(self, action):
         """The same request in the default configuration, where it is allowed
         to open. The amount is base currency: 1015 CAD is 812 USD, 81 shares
         at the ask or 101 at the bid - what quantity=None sends. Sized without
-        the conversion it is a quarter larger than was asked for."""
+        the conversion it is a quarter larger than was asked for.
+
+        That was the undecided half of BUG-02 and a strict xfail until fix
+        unit D79. The owner decided it (decision 6 of 2026-12-13, question
+        22c): an order that opens exposure must state a quantity OR an amount,
+        so this request is not sent at all - nothing is bought."""
         sent = _send([0.0], stock(), action, 0, 1015.0, require_approval=False)
         assert sent <= _wanted(stock(), action, None, 1015.0), (
             f'{action} quantity=0 amount=1015 CAD sent {sent} shares; 1015 CAD buys '
