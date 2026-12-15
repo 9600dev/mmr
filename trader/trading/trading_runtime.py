@@ -8170,23 +8170,24 @@ class Trader():
                     # of an IB rejection).
                     note = await self._account_for_displaced(
                         displaced, getattr(contract, 'symbol', '?'), restore=False, outcome_known=True)
-                elif failure.startswith('UNKNOWN') and self._reserved_under_the_request() == frozenset():
-                    # Stopped before any order was reserved for this request
-                    # (coordination's own UNKNOWN stops: a second cancel that
-                    # was not confirmed, a position that could not be read
-                    # after the cancel). Nothing is put back, as before - a
-                    # re-placement would meet the same unconfirmed state -
-                    # but the sentence gives the TRUE reason: the reply this
-                    # is appended to is marked "nothing was sent", and "its
-                    # outcome is unknown" beside that was false (BUG-222).
-                    # What is not known is the state of the OTHER working
-                    # exits. Words only: the failure keeps its own lead, so
-                    # the request is filed as it was.
-                    note = await self._account_for_displaced(
-                        displaced, getattr(contract, 'symbol', '?'), restore=False, nothing_sent=True)
                 else:
+                    # A failure that puts nothing back (the line below, as
+                    # before) and stopped the request before any order was
+                    # reserved for it - coordination's own stops: a second
+                    # cancel that was not confirmed, a position that could
+                    # not be read after the cancel - gives the TRUE reason in
+                    # its sentence: the reply this is appended to is marked
+                    # "nothing was sent", and "its outcome is unknown" beside
+                    # that was false (BUG-222). What is not known is the
+                    # state of the OTHER working exits. "No order was
+                    # reserved" is this process's own record of the request
+                    # (reserve_broker_order), not a word of the failure.
+                    # Words only: the failure keeps its own lead, so the
+                    # request is filed as it was; and the flag says nothing
+                    # where the exits ARE put back.
+                    unsent = {'nothing_sent': True} if self._reserved_under_the_request() == frozenset() else {}
                     note = await self._account_for_displaced(
-                        displaced, getattr(contract, 'symbol', '?'),
+                        displaced, getattr(contract, 'symbol', '?'), **unsent,
                         restore=not failure.startswith('UNKNOWN'))
                 return SuccessFail.fail(error=(failure.rstrip('.') + '.' + note) if note else failure)
 
