@@ -5145,7 +5145,7 @@ path.
 
 ### T01 - Tests that failed only under load or in a certain order hold the same statements without it
 
-**Since:** On the tag `fast-batch-23` three more such tests are repaired (unit T02).
+**Since:** On the tag `fast-batch-23` three more such tests are repaired (unit T02), the sibling counting test of `test_loop_engine_exits.py` named under "Left" below among them; of the two left here only the `test_panel.py` test is still as it was.
 
 Tests only; no production file. Three causes repaired in `tests/test_exits_beside_the_silent_link_count.py` (a harness
 cut every wait to 50 ms, also waits whose answer comes: now only a request its broker will never answer gets the short
@@ -6470,7 +6470,7 @@ a part a unit of batches 13 to 23 handed back, or an item the integrator of that
 - 22 tests of `tests/test_invariants_guard_judge_rules.py` are skipped until `tests/invariants/execution_spec.py` exists; a property file moved into a directory pytest does not search passes the hook (the suite's wiring test catches it); the sentences for `tests/invariants/README.md` are the owner's to add. [C91]
 - The private-values guard: the commit that replaces every number in the tracked files is not made; the push hook is not installed in the main checkout; the account-shaped string in the two reconnect test files waits for the owner's look. [C99]
 - Stale markers and texts: the comment in the exception arm of `Trader._run_order_intent` and the strict xfail in `tests/test_executor_raised_refusal_filing.py` still read "decision needed: new" although decisions 18 and 19 are taken; one strict xfail with an out-of-date reason stays in `tests/test_setup_subscriptions_wiring.py`; the docstring of `tests/invariants/test_stop_price_tick.py` still says "xfail"; `tests/test_runtime_disable_retry.py` still says a disable waits 32 opens. [the narrowing of the exception arm, D07, D110, C48]
-- Module- or session-scoped fixtures that place opening limit orders can fail between 20:00 and 04:00 New York, because the pinned order instant is set per test function; one such fixture was repaired. Two tests that fail only under load or in a certain order are left as they were: `tests/invariants/test_panel.py::TestExposureScalingOnlyEverReduces::test_an_underinvested_book_is_left_underinvested` (the owner's spec) and the sibling counting test of `tests/test_loop_engine_exits.py`. [C19, T01]
+- Module- or session-scoped fixtures that place opening limit orders can fail between 20:00 and 04:00 New York, because the pinned order instant is set per test function; one such fixture was repaired. One test that fails only under load is left as it was: `tests/invariants/test_panel.py::TestExposureScalingOnlyEverReduces::test_an_underinvested_book_is_left_underinvested` (the owner's spec; a filter health check under load). The sibling counting test of `tests/test_loop_engine_exits.py`, which T01 left, was repaired by T02 (batch 21). [C19, T01, T02]
 
 ### Owed before the trunk is deployed
 
