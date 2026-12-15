@@ -408,7 +408,7 @@ def test_every_test_a_row_names_is_a_test_of_the_harness_in_the_tier_it_is_named
             others = [other for other in seed.expect if other is not expect and other.tier == expect.tier]
             assert not any(set(expect.tests) & set(other.tests) for other in others), (
                 f'{name}: a test is held to two first verdicts')
-    assert held_in == sum(count for count, _digest in PINNED.values()) == 988
+    assert held_in == sum(count for count, _digest in PINNED.values()) == 985
     # The helpers that spell a node id spell these.
     assert seeding.worlds('nominal') == (f'{PRODUCT}::{WORLD}[nominal]',)
     assert seeding.scenarios('in-from-flat/nominal/flat/prompt/d2') == (
@@ -450,7 +450,7 @@ def test_every_test_a_row_names_is_one_pytest_collects_in_the_tier_it_is_named_f
     assert [file for file in SUITE if not any(test.startswith(f'{file}::') for test in tiers[1])] == []
     named = {(expect.tier, test): name for name, seed in SEEDS.items() for expect in seed.expect
              for test in expect.tests}
-    assert len(named) > 100 and {tier for tier, _test in named} == {1, 2}      # (some hundred tests, 988 times)
+    assert len(named) > 100 and {tier for tier, _test in named} == {1, 2}      # (some hundred tests, 985 times)
     unknown = [f'{name}: tier {tier}: {test}' for (tier, test), name in named.items() if test not in tiers[tier]]
     assert unknown == [], 'these are the ids of no test:\n  ' + '\n  '.join(unknown)
     # NOT VACUOUS: an id that is one letter off is the id of no test. (The seed of the review: "... cannot be red".)
@@ -2113,7 +2113,7 @@ PINNED = {
     'R6b': (28, '14151911'), 'R6': (0, 'dcf8514c'), 'R7': (39, '8f29a953'), 'R8': (46, 'd37b487e'),
     'R9': (14, 'ab8a64b5'), 'R10': (4, '7cb315e8'), 'N1': (0, '4c2ed911'), 'N2': (0, 'cf01e442'),
     'P1': (10, '141f4b07'), 'P2': (0, '360a2092'), 'P3': (45, 'a58d9f18'), 'P4': (14, '9ba48f4b'),
-    'P5': (0, '554567ca'), 'P5b': (0, '1e2282e3'), 'P6': (11, '53d3efec'), 'P7': (61, '600ce446'),
+    'P5': (0, '554567ca'), 'P5b': (0, '1e2282e3'), 'P6': (8, '5d537ce3'), 'P7': (61, '600ce446'),
     'P8': (1, '67fa6383'), 'P9': (4, 'c0d2d77b'), 'P10': (14, '1dbb6756'), 'P11': (5, '73a4b88f'),
     'P12': (3, 'feb82d05'), 'P13': (0, '37cd4abd'), 'P14': (4, 'b560ce49'), 'P15': (0, '86336037'),
 }

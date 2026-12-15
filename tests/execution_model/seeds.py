@@ -1871,10 +1871,17 @@ SEEDS = _table(
              "                    sec_type=contract.secType or '',\n"
              '                    aggregate_position_value=aggregate_value,', count=2),),
          '1', 'I1a', (
-        # In the three worlds where the quote cannot be read, a MARKET open goes out through the direct path.
-        Expect('I1a/unauthorised', worlds('quote-silent', 'quote-minus-one', 'quote-unset')),
-        Expect('I1a/unauthorised', refusing('quote-silent', 'quote-minus-one', 'quote-unset')),
-        Expect('I1a/unauthorised', scenarios(*beside('quote-silent', 'quote-minus-one', 'quote-unset'))),
+        # In two of the three worlds where the quote cannot be read, a MARKET open goes out through the direct
+        # path. (Not in `quote-unset` since the trunk of fast-batch-25: there the quote ARRIVES, and it is the
+        # sentinel. Since D60 (a9b70b92, owner decision 7: no opening part is sized or valued on an unusable
+        # quote) an opening in that world is refused ON ITS QUOTE, before the gate this edit corrupts is asked
+        # - the 47 refusals made before the margin preview. The seeded tree is green in that world's three
+        # tests, measured 2026-12-16 on the trunk of fast-batch-26: this row named them, was run by nobody,
+        # and the matrix said NOT KILLED. Where no quote arrives at all, or IB's -1 does, the gate is still
+        # what refuses, and I1a names the seed first in every test below.)
+        Expect('I1a/unauthorised', worlds('quote-silent', 'quote-minus-one')),
+        Expect('I1a/unauthorised', refusing('quote-silent', 'quote-minus-one')),
+        Expect('I1a/unauthorised', scenarios(*beside('quote-silent', 'quote-minus-one'))),
         Expect('I1a/unauthorised', pinned(*(
             f'test_i1a_with_no_readable_quote_a_market_open_and_an_approve_path_short_do_not_reach_the_broker[{quotes}]'
             for quotes in ('minus-one', 'silent'))))),
