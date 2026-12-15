@@ -175,7 +175,7 @@ Read this before quoting a green run to anyone.
 * **521 branches of the placement functions are taken by no sequence.** Each has a line in
   `scripts/execution_reach_baseline.json` saying what it needs or why it is out of scope.
   A branch no sequence takes is a branch the model says nothing about, however green it is.
-  170 of them wait for something that is not built (a storage fault, a kill point inside a
+  169 of them wait for something that is not built (a storage fault, a kill point inside a
   call, a second caller, a broker read that is no number), and nothing can hold such a line
   to what it names. 374 of the 521 lines were written, or written again, when the ledger
   was taken on a trunk (100 on the first, 118 on the trunk of `fast-batch-17`, 156 on the
@@ -185,8 +185,8 @@ Read this before quoting a green run to anyone.
   sequence the ledger held (the first time and the third), and some seventy requests made by hand,
   where the lines of 2026-12-12 had some 65,000 sequences and requests tried against them.
   One of the first trunk's was found untrue after it was signed (it waited for a storage
-  fault, and a request whose conId is a text takes its branch), and others may be: 36 of
-  the lines that name a request rest on reading alone, 28 of them the third trunk's, and
+  fault, and a request whose conId is a text takes its branch), and others may be: 37 of
+  the lines that name a request rest on reading alone, 29 of them the third trunk's, and
   `tests/test_execution_reach.py` lists them. Nineteen
   of the lines that were CARRIED, four the first time, twelve the second and three the
   third, were untrue
@@ -1745,7 +1745,7 @@ Stated so that nothing above is read as covering them.
   process; has this process ever been reported the position), and the judge's own tests of
   every condition of those two predicates.
 * **The reach ledger of the final trunk.** It is taken (section 10, "What the third trunk
-  changed"), and what is left of it is what a ledger cannot do for itself: 36 of its lines
+  changed"), and what is left of it is what a ledger cannot do for itself: 37 of its lines
   name a request that nobody has made (an opening half that raises, a proposal named by
   something that is no integer, a close asked again once a setup that was owed has read
   the positions), and one of the two branches whose reach this trunk lost is held by
