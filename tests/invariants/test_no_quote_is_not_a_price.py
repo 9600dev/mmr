@@ -55,6 +55,7 @@ from hypothesis import HealthCheck, example, given, settings, strategies as st
 from ib_async import Forex, Option, Stock, Ticker
 from ib_async.ticker import MarketDataType
 
+from opening_quote_support import opening_quote_answer
 from quote_support import live_now
 from review.test_review_order_contract import _stock, _trader
 from snapshot_path_harness import Wire
@@ -1162,6 +1163,9 @@ def test_approve_never_turns_an_amount_into_shares_at_a_price_the_quote_does_not
                                               execution=ExecutionSpec(order_type='MARKET')))
         server = MagicMock()
         server.get_snapshot.return_value = live_now(new_ticker(contract, **fields))
+        # ... and the server's answer about that same quote when an OPENING is to be sized on it: the call
+        # approve makes for an amount that does not reduce a position (no position is held here).
+        server.get_opening_quote.return_value = opening_quote_answer(server.get_snapshot.return_value)
         server.get_fx_rates.return_value = {'USD': 1.0, 'JPY': JPY_TO_BASE}
         server.place_expressive_order.return_value = SuccessFail.success(obj=[])
         client = MagicMock()
@@ -1379,6 +1383,9 @@ def test_approve_sizes_no_amount_on_what_its_ticker_holds_beside_the_quote(instr
                                                   execution=ExecutionSpec(order_type='MARKET')))
             server = MagicMock()
             server.get_snapshot.return_value = ticker
+            # ... and the server's answer about the same quote, received just now as live data (as the quote
+            # of the section before is): what approve sizes an amount that opens on
+            server.get_opening_quote.return_value = opening_quote_answer(live_now(ticker))
             server.get_fx_rates.return_value = {'USD': 1.0, 'JPY': JPY_TO_BASE}
             server.place_expressive_order.return_value = SuccessFail.success(obj=[])
             client = MagicMock()
