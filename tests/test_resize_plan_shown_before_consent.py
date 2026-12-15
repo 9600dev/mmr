@@ -88,6 +88,17 @@ class _Stage:
     def mark(self):
         self._start = len(self.gateway.sent)
 
+    def the_gateway_lists_its_working_orders(self):
+        """IB answers a client's open-orders request with the orders of that client it has
+        working - the read the server's resize decides "no working exit" from. The harness's
+        gateway answers with ``open_order_rows`` alone, so the orders working now are put there
+        (without this the server's read misses a working stop and the trim cancels it: the
+        state of BUG-276, tests/test_resize_names_the_exits_its_trim_cancelled.py)."""
+        for trade in self.ib.openTrades():
+            request = [r for r in self.gateway.place_requests() if r.orderId == trade.order.orderId][-1]
+            self.gateway.open_order_rows.append((request, trade.orderStatus.status, trade.orderStatus.permId, None))
+        self.mark()
+
     def sent(self) -> list:
         return _sent(self.trader, _traffic(self.gateway, self._start))
 
@@ -124,6 +135,143 @@ def _table_line(text, symbol):
 
 
 HALVE = 'resize-positions --max-bound 1750'         # 1,000 AUDIT + 2,500 XOM = 3,500 -> 1,750: x 0.5
+
+
+# --------------------------------------------------------------------------
+# BUG-275: a row the server will defer is shown as deferred, before consent
+# --------------------------------------------------------------------------
+
+class TestAProtectedPositionIsShownAsDeferred:
+    """100 AUDIT under a working stop for 100, and 50 XOM with no working order."""
+
+    @pytest.mark.asyncio
+    async def test_the_json_plan_marks_the_protected_row_and_not_the_other(self, tmp_path):
+        async with _stage(tmp_path, also_held=[OUR_XOM]) as stage:
+            placed, _ = await stage.run('protect AUDIT --stop 8')
+            assert placed['success'] is True
+            (stop,) = [trade.order.orderId for trade in stage.ib.openTrades()]
+            document, status = await stage.run(HALVE + ' --dry-run')
+            assert status == 0 and document['dry_run'] is True and document['executed'] is False
+            audit, xom = _row(document, 'AUDIT'), _row(document, 'XOM')
+            assert (audit['action'], audit['target_qty'], audit['will_defer']) == ('SELL', 50, True)
+            assert audit['blocking_order_ids'] == [stop]
+            assert f'order #{stop} protects this position; nothing will change' in audit['defer_reason']
+            assert (xom['action'], xom['target_qty'], xom['will_defer']) == ('SELL', 25, False)
+            assert xom['blocking_order_ids'] == [] and xom['defer_reason'] == ''
+            assert stage.sent()[1:] == []                   # a dry run sends nothing (the stop is [0])
+
+    @pytest.mark.asyncio
+    async def test_the_screen_shows_it_deferred_with_the_order_id_and_promises_no_stop_change(self, tmp_path):
+        async with _stage(tmp_path, also_held=[OUR_XOM]) as stage:
+            await stage.run('protect AUDIT --stop 8')
+            (stop,) = [trade.order.orderId for trade in stage.ib.openTrades()]
+            text, status = await stage.run(HALVE + ' --dry-run', json_mode=False)
+            assert status == 0 and 'Dry run' in text
+            audit, xom = _table_line(text, 'AUDIT'), _table_line(text, 'XOM')
+            assert f'will be DEFERRED - order #{stop} protects this position; nothing will change' in audit
+            assert 'SELL' not in audit                      # ... in place of a trim
+            assert 'SELL' in xom and 'DEFERRED' not in xom
+            # No "old -> new" line for the stop: nothing resizes it.
+            assert 'Associated orders to adjust' not in text
+            assert not [line for line in text.splitlines() if re.search(r'STP SELL 100\b.*→', line)]
+            # The working order that keeps the position as it is is named, with what to do.
+            assert 'cancel / protect / close' in text
+            assert [line for line in text.splitlines() if f'#{stop}' in line and 'STP SELL 100' in line]
+
+    @pytest.mark.asyncio
+    async def test_executing_the_plan_sends_exactly_what_it_sent_before(self, tmp_path):
+        """Every row is still handed to the server, the deferred one included: the server decides
+        against the broker as before, and the stop is as it was."""
+        async with _stage(tmp_path, also_held=[OUR_XOM]) as stage:
+            await stage.run('protect AUDIT --stop 8')
+            stage.the_gateway_lists_its_working_orders()
+            document, status = await stage.run(HALVE + ' --yes')
+            assert sorted((call.arguments['contract'].symbol, call.arguments['target_quantity'])
+                          for call in stage.asked('resize_position')) == [('AUDIT', 50), ('XOM', 25)]
+            assert stage.sent() == ['MKT SELL 25 XOM DAY [exit]']
+            assert ('AUDIT', 'STP', 'SELL', 100.0, 'Submitted') in stage.working()
+            assert status == 1 and document['executed'] is True
+            (failure,) = document['results']['failures']
+            assert failure.startswith('AUDIT: DEFERRED: 1 working SELL order(s) protect this position')
+
+    @pytest.mark.asyncio
+    async def test_a_plain_resting_sell_limit_defers_the_row_too(self, tmp_path):
+        """The server's rule is any working order on the trim's side, not only a stop."""
+        async with _stage(tmp_path, also_held=[OUR_XOM]) as stage:
+            placed, _ = await stage.run('sell AUDIT --limit 12 --quantity 100')
+            assert placed['success'] is True
+            (limit,) = [trade.order.orderId for trade in stage.ib.openTrades()]
+            stage.the_gateway_lists_its_working_orders()
+            document, _ = await stage.run(HALVE + ' --dry-run')
+            audit = _row(document, 'AUDIT')
+            assert audit['will_defer'] is True and audit['blocking_order_ids'] == [limit]
+            text, _ = await stage.run(HALVE + ' --dry-run', json_mode=False)
+            assert f'will be DEFERRED - order #{limit} protects this position' in _table_line(text, 'AUDIT')
+            executed, _ = await stage.run(HALVE + ' --yes')
+            assert stage.sent() == ['MKT SELL 25 XOM DAY [exit]']
+            assert executed['results']['failures'][0].startswith('AUDIT: DEFERRED:')
+
+    @pytest.mark.asyncio
+    async def test_an_order_on_the_other_side_defers_nothing(self, tmp_path):
+        """A resting BUY beside a long is not on the side a trim trades: the server trims, and
+        the plan must not say "nothing will change" for an order that goes out."""
+        async with _stage(tmp_path, also_held=[OUR_XOM]) as stage:
+            trade = stage.ib.placeOrder(AUDIT, _limit('BUY', 5, 9.0, stage.trader.ib_account))
+            stage.gateway.accept(trade.order.orderId, 'Submitted')
+            await asyncio.sleep(0)
+            stage.mark()
+            document, _ = await stage.run(HALVE + ' --dry-run')
+            audit = _row(document, 'AUDIT')
+            assert audit['will_defer'] is False and audit['blocking_order_ids'] == []
+            await stage.run(HALVE + ' --yes')
+            assert sorted(stage.sent()) == ['MKT SELL 25 XOM DAY [exit]', 'MKT SELL 50 AUDIT DAY [exit]']
+
+    @pytest.mark.asyncio
+    async def test_another_accounts_order_and_a_cancelled_one_defer_nothing(self, tmp_path):
+        """The server counts the working orders of ITS account. A SELL of another account of the
+        login in the same instrument, and a stop that has been cancelled, leave the row a trim."""
+        async with _stage(tmp_path, also_held=[OUR_XOM]) as stage:
+            stage.gateway.foreign_order(900, AUDIT, action='SELL', quantity=100, order_type='STP', stop=8.0,
+                                        account=THEM, client_id=3)
+            await stage.run('protect XOM --stop 40')
+            (stop,) = [trade.order.orderId for trade in stage.ib.openTrades() if trade.contract.conId == XOM.conId]
+            cancelled, _ = await stage.run(f'cancel {stop}')
+            assert cancelled['success'] is True
+            await asyncio.sleep(0)
+            stage.mark()
+            document, _ = await stage.run(HALVE + ' --dry-run')
+            assert [(adj['symbol'], adj['will_defer'], adj['blocking_order_ids'])
+                    for adj in sorted(document['adjustments'], key=lambda adj: adj['symbol'])] == [
+                ('AUDIT', False, []), ('XOM', False, [])]
+            await stage.run(HALVE + ' --yes')
+            assert sorted(stage.sent()) == ['MKT SELL 25 XOM DAY [exit]', 'MKT SELL 50 AUDIT DAY [exit]']
+
+
+def _limit(action, quantity, price, account):
+    from trader.common.ib_compat import new_limit_order
+    return new_limit_order(action, quantity, price, account=account, tif='GTC')
+
+
+class TestAGrowPlanIsShownAsDeferred:
+    GROW = 'resize-positions --min-bound 7000'      # 3,500 -> 7,000: x 2
+
+    @pytest.mark.asyncio
+    async def test_every_row_is_marked_with_the_reason_and_executing_it_sends_nothing(self, tmp_path):
+        async with _stage(tmp_path, also_held=[OUR_XOM]) as stage:
+            document, status = await stage.run(self.GROW + ' --dry-run')
+            assert status == 0
+            assert sorted((adj['symbol'], adj['action'], adj['target_qty'], adj['will_defer'])
+                          for adj in document['adjustments']) == [('AUDIT', 'BUY', 200, True), ('XOM', 'BUY', 100, True)]
+            for adj in document['adjustments']:
+                assert 'a grow is an opening' in adj['defer_reason'] and adj['blocking_order_ids'] == []
+            text, _ = await stage.run(self.GROW + ' --dry-run', json_mode=False)
+            for symbol in ('AUDIT', 'XOM'):
+                line = _table_line(text, symbol)
+                assert 'will be DEFERRED - a grow is an opening' in line and 'BUY' not in line
+            executed, status = await stage.run(self.GROW + ' --yes')
+            assert stage.sent() == []                       # as before: the server defers a grow by rule
+            assert status == 1 and len(executed['results']['failures']) == 2
+            assert all('use a reviewed proposal to grow' in line for line in executed['results']['failures'])
 
 
 # --------------------------------------------------------------------------

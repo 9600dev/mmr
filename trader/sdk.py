@@ -146,8 +146,8 @@ def compute_resize_deltas(
     Returns (scale_factor, adjustments). Raises ``ValueError`` for a bound
     that is negative or not a number (``resize_bound_refusal``).
 
-    Each adjustment: {symbol, conId, current_qty, target_qty, delta_qty, action,
-                      current_value, target_value, mkt_price}
+    Each adjustment: {symbol, conId, account, current_qty, target_qty, delta_qty,
+                      action, current_value, target_value, mkt_price}
 
     Rounding: the target quantity is truncated TOWARD ZERO, deliberately.
     * Trim (``max_bound``): every target is at or below the proportional one,
@@ -215,6 +215,7 @@ def compute_resize_deltas(
         adjustments.append({
             'symbol': p.get('symbol', ''),
             'conId': p.get('conId', 0),
+            'account': p.get('account', '') or '',
             'current_qty': current_qty,
             'target_qty': target_qty,
             'delta_qty': delta_qty,
@@ -3776,6 +3777,7 @@ class MMR:
                         })
 
             adj['associated_orders'] = associated
+            self._mark_resize_deferral(adj, trades_raw)
 
         return {
             'scale_factor': scale_factor,
@@ -3783,6 +3785,76 @@ class MMR:
             'target_total': target_total,
             'adjustments': adjustments,
         }
+
+    @staticmethod
+    def _mark_resize_deferral(adj: dict, trades_raw: dict) -> None:
+        """Say, on the plan row, whether the server will leave the position
+        alone (BUG-275): ``will_defer``, ``defer_reason``, ``blocking_orders``
+        and ``blocking_order_ids``. REPORT ONLY - the row stays in the plan
+        and is handed to the server exactly as before, which decides against
+        the broker (``Trader._resize_position``).
+
+        The two rules are the server's own:
+
+        * only a target strictly inside the position, on its own side of
+          zero, is a trim (``trader.trading.resize_plan``): a grow is
+          deferred by rule;
+        * a trim is deferred, with nothing changed, when ANY order is working
+          on the side it would trade, in the row's account, for that
+          instrument - a stop, and a plain resting limit as well.
+
+        It is a statement about the working orders the service listed when
+        the plan was made. Nothing is marked deferred that this read does not
+        show to be: an order on the other side, a finished one and another
+        account's are not counted, because "nothing will change" beside a
+        trim that then goes out is the worse mistake. ``trades_raw`` is the
+        service's order book WITHOUT its finished orders (the caller has
+        taken them out). Never raises.
+        """
+        adj['will_defer'], adj['defer_reason'] = False, ''
+        adj['blocking_orders'], adj['blocking_order_ids'] = [], []
+        try:
+            from trader.trading import resize_plan as resize_rule
+            ruled = resize_rule.resize_plan(adj['current_qty'], adj['target_qty'])
+            if ruled.verdict != resize_rule.TRIM:
+                adj['will_defer'] = True
+                adj['defer_reason'] = (
+                    'a grow is an opening, and a resize only trims; nothing will change '
+                    '(use a reviewed proposal to grow)'
+                    if ruled.reason == resize_rule.REASON_GROWTH else
+                    f'the server will not send it ({ruled.reason}); nothing will change')
+                return
+            account = str(adj.get('account') or '')
+            blocking = []
+            for entries in (trades_raw or {}).values():
+                trade = entries[0]
+                contract, order = trade.contract, trade.order
+                con_id = contract.get('conId') if isinstance(contract, dict) else getattr(contract, 'conId', 0)
+                if (con_id != adj['conId'] or str(order.action or '') != ruled.action
+                        or (account and str(getattr(order, 'account', '') or '') != account)):
+                    continue
+                aux = num(getattr(order, 'auxPrice', None), 0.0)
+                limit = num(getattr(order, 'lmtPrice', None), 0.0)
+                blocking.append({
+                    'orderId': order.orderId,
+                    'orderType': str(order.orderType or ''),
+                    'action': str(order.action or ''),
+                    'quantity': num(order.totalQuantity, 0.0),
+                    'auxPrice': float(aux if aux < 1e300 else 0.0),
+                    'lmtPrice': float(limit if limit < 1e300 else 0.0),
+                    'trailingPercent': float(num(getattr(order, 'trailingPercent', None), 0.0)),
+                    'tif': order.tif or 'GTC',
+                })
+            if blocking:
+                ids = [entry['orderId'] for entry in blocking]
+                named = ', '.join(f'#{order_id}' for order_id in ids)
+                adj['will_defer'] = True
+                adj['blocking_orders'], adj['blocking_order_ids'] = blocking, ids
+                adj['defer_reason'] = (
+                    f"order {named} protects this position; nothing will change" if len(ids) == 1 else
+                    f"orders {named} protect this position; nothing will change")
+        except Exception as ex:
+            logging.debug('resize plan: could not say whether %s will be deferred: %s', adj.get('symbol'), ex)
 
     def _live_position_qty(self, con_id: int) -> float:
         """Current signed broker position quantity for *con_id* (0 if flat/unknown)."""

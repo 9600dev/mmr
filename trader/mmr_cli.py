@@ -4814,6 +4814,7 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
     table.add_column('Curr Value', justify='right')
     table.add_column('Target Value', justify='right')
 
+    deferred = 0
     for adj in plan['adjustments']:
         # delta_qty is a FLOAT (share deltas from compute_resize_deltas) — the
         # old {:+d} raised "Unknown format code 'd'" and crashed the plan
@@ -4826,6 +4827,23 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
         # not offered for execution, for such a size.
         int(adj['current_qty'])
         int(adj['target_qty'])
+        if adj.get('will_defer'):
+            # The server will leave this position exactly as it is (a working
+            # order on the side the trim would trade; a grow). The row used
+            # to be drawn as an ordinary trim or buy, and the operator learnt
+            # otherwise from a failure line after answering yes (BUG-275).
+            # The row is still handed to the server, which decides.
+            deferred += 1
+            table.add_row(
+                _cell(adj['symbol']),
+                figure_in_full(adj['current_qty']),
+                '-',
+                '-',
+                f'[yellow]will be DEFERRED - {escape(str(adj.get("defer_reason") or "nothing will change"))}[/yellow]',
+                f'${adj["current_value"]:,.0f}',
+                '-',
+            )
+            continue
         action_style = 'green' if adj['action'] == 'BUY' else 'red'
         table.add_row(
             _cell(adj['symbol']),
@@ -4837,24 +4855,54 @@ def _handle_resize_positions(mmr: MMR, args: argparse.Namespace):
             f'${adj["target_value"]:,.0f}',
         )
     console.print(table)
+    if deferred:
+        console.print(f'[yellow]{deferred} of {len(plan["adjustments"])} position(s) will be left as they are: '
+                      f'the total will not reach ${target:,.0f}.[/yellow]')
 
-    # Show associated orders that will be adjusted
-    has_orders = any(adj.get('associated_orders') for adj in plan['adjustments'])
+    def _order_price(o):
+        if o['orderType'] == 'TRAIL' and o['trailingPercent']:
+            return f'{o["trailingPercent"]}%'
+        if o['orderType'] in ('STP', 'STP LMT'):
+            return f'@ ${o["auxPrice"]:,.2f}'
+        if o['orderType'] == 'LMT':
+            return f'@ ${o["lmtPrice"]:,.2f}'
+        return ''
+
+    # The working orders that keep a position from being resized, for every
+    # row the plan marks (MMR.compute_resize_plan marks every row it makes).
+    # This used to be headed "Associated orders to adjust" and showed each
+    # stop going from its size to the target ("STP SELL 100 -> STP SELL 50").
+    # Nothing adjusts a working order: the server defers a position that has
+    # one on the trim's side, with nothing changed (IB error 10327; see
+    # Trader.resize_position). They are listed as what they are (BUG-275).
+    if any(adj.get('blocking_orders') for adj in plan['adjustments']):
+        console.print('\n[bold]Working orders that keep a position from being resized[/bold] '
+                      '(no order is adjusted: cancel / protect / close first):')
+        for adj in plan['adjustments']:
+            for o in adj.get('blocking_orders') or []:
+                int(o['quantity'])          # as above: what int() refused is still refused
+                console.print(
+                    f'  {escape(str(adj["symbol"]))}: order #{escape(str(o["orderId"]))} '
+                    f'{escape(str(o["orderType"]))} {escape(str(o["action"]))} {figure_in_full(o["quantity"])} '
+                    f'{escape(str(_order_price(o)))}'
+                )
+
+    # A plan row that carries NO mark - a plan that was not made by
+    # MMR.compute_resize_plan - is drawn as it always was, the "old -> new"
+    # line included. The command itself never gets such a row. The line is
+    # kept, unchanged, because landed tests of the figures it prints hold it
+    # (tests/test_cli_figures_in_full.py, BUG-357); taking it out is handed
+    # back with those tests.
+    unmarked = [adj for adj in plan['adjustments'] if 'will_defer' not in adj]
+    has_orders = any(adj.get('associated_orders') for adj in unmarked)
     if has_orders:
         console.print('\n[bold]Associated orders to adjust:[/bold]')
-        for adj in plan['adjustments']:
+        for adj in unmarked:
             for o in adj.get('associated_orders', []):
                 int(o['quantity'])          # as above: what int() refused is still refused
                 old_qty = figure_in_full(o['quantity'])
                 new_qty = _size_in_full(adj['target_qty'])
-                if o['orderType'] == 'TRAIL' and o['trailingPercent']:
-                    price_str = f'{o["trailingPercent"]}%'
-                elif o['orderType'] in ('STP', 'STP LMT'):
-                    price_str = f'@ ${o["auxPrice"]:,.2f}'
-                elif o['orderType'] == 'LMT':
-                    price_str = f'@ ${o["lmtPrice"]:,.2f}'
-                else:
-                    price_str = ''
+                price_str = _order_price(o)
                 console.print(
                     f'  {escape(str(adj["symbol"]))}: {escape(str(o["orderType"]))} {escape(str(o["action"]))} {old_qty} {escape(str(price_str))}'
                     f' → {escape(str(o["orderType"]))} {escape(str(o["action"]))} {new_qty} {escape(str(price_str))}'
