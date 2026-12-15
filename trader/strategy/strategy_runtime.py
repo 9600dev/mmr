@@ -1955,8 +1955,18 @@ class StrategyRuntime():
         # where it used to be the other's. ``Strategy.state`` is a plain
         # attribute, assigned in ``Strategy.__init__`` and by this runtime, so
         # for a strategy the runtime holds the read cannot raise.
+        #
+        # ``retired``: a worker's result can arrive after its deployment was
+        # retired (an edit of its entry, removal from the file, an entry the
+        # loader refuses). Its strategy object is then DISABLED like one the
+        # operator disabled, and only this runtime can tell the two apart. The
+        # executor closes a holding on the SELL of a strategy that is not
+        # RUNNING, and skips that of a retired deployment as it always did
+        # (owner decisions 36 and 22). Identity, never equality: nothing a
+        # strategy object defines is asked.
+        retired = any(strategy is one for one in list(getattr(self, '_retired_strategies', ())))
         work = build_signal_work(signal, ctx, strategy.state, conId, last_bar,
-                                 name=strategy.name, bar_size=bar_size)
+                                 name=strategy.name, bar_size=bar_size, retired=retired)
         self.auto_executor.submit_signal(work)
 
     def _dispatch_management_bar(self, strategy, conId, frame):

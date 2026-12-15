@@ -21,7 +21,10 @@ WHY THIS MODULE EXISTS
     cube, in ``tests/invariants/test_open_implies_every_gate.py``.
 
 ``auto_executor.decide_signal`` reads these values off a ``SignalWork`` and
-turns the answer into a ``Directive``; nothing about the decision is there.
+turns the answer into a ``Directive``. One answer is given before ``decide``
+is asked, by ``retired_deployments_sell`` below: the SELL of a deployment the
+runtime has RETIRED keeps the skip it always had. Nothing else about the
+decision is there.
 
 The contracts are ``deal.ensure`` only, on purpose: ``deal.has()`` / ``deal.pure``
 swap ``sys.stdout``, ``sys.stderr`` and ``socket.socket`` process-wide for the
@@ -107,6 +110,11 @@ def decide(
     a bounded lot), a SELL closes exactly the attributed holding, a SELL while
     flat is a no-op.
 
+    ``auto_execute`` and RUNNING are gates on OPENS: with either unset a SELL
+    of an attributed holding still closes it, and everything else is skipped.
+    The kill switch and the per-bar dedup stop every signal, that SELL
+    included; so does ``paper_only`` on a live service.
+
     ``action`` is 'BUY', 'SELL' or anything else (a no-op). ``held_qty`` is the
     executor-attributed quantity for the (strategy, instrument) - not the
     broker position. ``bar_label`` and ``action_label`` are only printed into
@@ -121,7 +129,16 @@ def decide(
         if not (action == 'SELL' and held_qty > 0):
             return ('skip', 'auto_execute is false', None)
     if not state_running:
-        return ('skip', 'strategy is not RUNNING', None)
+        # RUNNING is an OPENING gate too. The runtime hands a strategy's SELL
+        # over whatever the strategy's state - still waiting for its history,
+        # disabled or failed just after it computed the signal - and refusing
+        # it here lost the strategy's own exit of what the executor holds for
+        # it (BUG-39; owner decision 36). A BUY, and a SELL while flat, are
+        # refused as before. The kill switch above and the per-bar dedup below
+        # still stop the close, as they stop every signal. (The SELL of a
+        # RETIRED deployment does not come here: retired_deployments_sell.)
+        if not (action == 'SELL' and held_qty > 0):
+            return ('skip', 'strategy is not RUNNING', None)
     if paper_only and not paper_trading:
         return ('skip', 'paper_only strategy in live trading mode', None)
     if already_executed_bar:
@@ -204,6 +221,43 @@ def decide(
         return ('close', 'SELL while holding', held_qty)
 
     return ('skip', f'unsupported action {action_label}', None)
+
+
+# ---------------------------------------------------------------------------
+# The SELL of a retired deployment (owner decisions 22 and 36)
+# ---------------------------------------------------------------------------
+# A worker's result can reach the runtime after its deployment was retired -
+# replaced by an edit of its entry, removed from the file, refused by the
+# loader. The runtime hands the SELL over all the same; its strategy object is
+# DISABLED and disarmed, which is also what a strategy the operator disabled
+# can be, so ``decide`` cannot tell the two apart from its own arguments. Only
+# the runtime knows, and says so on the work item (``deployment_retired``).
+#
+# Decision 36 executes the SELL of a strategy that is not RUNNING. Decision 22
+# says of a retired deployment "no more signals; time exits and stop remain":
+# the holding of its name may by now be its successor's. So for exactly the
+# call ``decide`` answers differently since decision 36 - a SELL, an attributed
+# holding, not RUNNING, the kill switch off - a retired deployment keeps the
+# answer it always had. Every other call is ``decide``'s, unchanged: the kill
+# switch in its own words, a BUY, a SELL while flat.
+#
+# No contract and no precondition, on purpose: it answers for any argument
+# (anything but exactly True is "not retired"), and it runs on every signal.
+
+#: The words the decision log has always held for such a SELL.
+RETIRED_SELL_REASON = 'strategy is not RUNNING'
+
+
+def retired_deployments_sell(action: str, state_running: bool, deployment_retired: bool,
+                             kill_switch: bool, held_qty: float) -> bool:
+    """Is this the SELL of a RETIRED deployment for a holding of its name -
+    the one call that is skipped as 'strategy is not RUNNING' whatever
+    ``decide`` would say?"""
+    if deployment_retired is not True:
+        return False
+    if state_running or kill_switch:
+        return False
+    return action == 'SELL' and held_qty > 0
 
 
 # ---------------------------------------------------------------------------

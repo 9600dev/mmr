@@ -223,7 +223,7 @@ def declared_conids(value: Optional[List[int]]) -> Optional[List[int]]:
 
 
 def build_signal_work(signal: Any, ctx: Any, state: Any, conid: Any, bar_ts: Any, *,
-                      name: Optional[str], bar_size: Optional[BarSize]) -> SignalWork:
+                      name: Optional[str], bar_size: Optional[BarSize], retired: bool = False) -> SignalWork:
     """The ``SignalWork`` for ``signal``, as computed on bar ``bar_ts`` of
     instrument ``conid`` by the deployment whose context is ``ctx`` and whose
     strategy is in ``state``.
@@ -236,6 +236,10 @@ def build_signal_work(signal: Any, ctx: Any, state: Any, conid: Any, bar_ts: Any
 
     A deployment with no context can arm nothing: ``auto_execute`` False, no
     generation, no manifest, no fixed notional.
+
+    ``retired`` is the runtime's statement that this deployment has been
+    retired (replaced, removed or refused since it computed the signal). It is
+    handed on as it is; only the runtime knows.
     """
     from trader.strategy.auto_executor import SignalWork
     from trader.strategy.parameters import session_bar_ts
@@ -269,4 +273,5 @@ def build_signal_work(signal: Any, ctx: Any, state: Any, conid: Any, bar_ts: Any
         manifest_max_opens_per_day=getattr(ctx, 'manifest_max_opens_per_day', None) if ctx else None,
         manifest_max_opens_per_hour=getattr(ctx, 'manifest_max_opens_per_hour', None) if ctx else None,
         deployment_generation=getattr(ctx, 'deployment_generation', '') if ctx else '',
+        deployment_retired=retired is True,
     )

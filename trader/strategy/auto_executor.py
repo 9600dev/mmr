@@ -83,7 +83,7 @@ from trader.trading import executor_account
 from trader.trading.order_math import reducible_quantity
 from trader.trading.protective_stop import protective_stop_plan
 from trader.trading.signal_codec import close_by_time_note
-from trader.trading.signal_decision import decide, opening_rules
+from trader.trading.signal_decision import RETIRED_SELL_REASON, decide, opening_rules, retired_deployments_sell
 from trader.trading.order_identity import has_api_order_id
 from trader.trading.order_reference import split_order_reference
 # Which statuses mean an order is still working: ib_async's active statuses,
@@ -209,6 +209,11 @@ class SignalWork:
     # strategy via ``pyramid_max_adds`` in strategy_runtime.yaml.
     pyramid_max_adds: int = 0
     deployment_generation: str = ''
+    # The deployment that computed the signal has been RETIRED (replaced by an
+    # edit of its entry, removed from the file, refused by the loader). Read by
+    # one branch of the decision: the SELL of a strategy that is not RUNNING
+    # closes its holding unless this is set (owner decisions 36 and 22).
+    deployment_retired: bool = False
     # Strategy manifest primitives (see StrategyContext / check_manifest).
     # All None => no declared envelope => unchecked (backward-compatible).
     # These are enforced OPENS ONLY, in _process_signal's open branch, so a
@@ -279,14 +284,20 @@ def decide_signal(
     strategy exit. The risk gate server-side still sees the whole book.
 
     The decision itself is ``trader.trading.signal_decision.decide``, over
-    plain values and under contract; this reads them off the work item.
+    plain values and under contract; this reads them off the work item. One
+    answer is given first: the SELL of a RETIRED deployment that is not
+    RUNNING keeps its skip (``signal_decision.retired_deployments_sell``).
     """
     # Every field of the work item is read here, and the bar and the action
     # are formatted, on every call - the inline decision touched none of it
     # once the kill switch had decided. For a SignalWork that cannot be told
     # apart; for an object that is not one, a missing field now raises first.
+    action = 'BUY' if work.action == Action.BUY else 'SELL' if work.action == Action.SELL else ''
+    if retired_deployments_sell(action, work.state_running, work.deployment_retired, kill_switch, held_qty):
+        # Owner decision 22: a retired deployment's SELL keeps today's skip.
+        return Directive('skip', RETIRED_SELL_REASON, None)
     kind, reason, quantity = decide(
-        action='BUY' if work.action == Action.BUY else 'SELL' if work.action == Action.SELL else '',
+        action=action,
         auto_execute=work.auto_execute,
         state_running=work.state_running,
         paper_only=work.paper_only,
