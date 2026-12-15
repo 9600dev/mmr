@@ -112,7 +112,19 @@ SELF_CHECKS = {
                                              # Integration, batch 12 (D06): the executor's attested release
                                              # of a stop the broker has not reported on this connection
                                              # (AutoExecutor._stop_release) - an operator's act, no placement.
-                                             'stop_release_refusal'),
+                                             'stop_release_refusal',
+                                             # Integration, batch 15 (D10, D11; decisions 18 and 19): what the
+                                             # trader's journal proves about an executor intent with no broker
+                                             # order - never sent, resume, or unproven. A total function of five
+                                             # values (it compares and returns; deal.safe); its postconditions
+                                             # say that only a claim that ENDED with nothing reserved and no
+                                             # order shown proves anything. Asked by the executor where it
+                                             # resolves an OPEN (_resolve_unsubmitted_open) and a CLOSE
+                                             # (_resolve_unsubmitted_close) that has no order; both catch what
+                                             # it raises: the OPEN is then left unresolved, the CLOSE is handled
+                                             # as it was before the units (resumed when the trader calls its
+                                             # claim retry-safe, waiting otherwise). No placement is refused.
+                                             'trader_proof'),
     'trader/trading/trading_filter.py': ('unreadable_identity',),
 }
 
