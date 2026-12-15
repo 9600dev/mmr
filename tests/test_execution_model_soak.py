@@ -1216,8 +1216,9 @@ FURTHER = {'FN-A': A_SOAKED, 'FN-AB': AB_SOAKED, 'FN-H': H_SOAKED, 'FN-I': I_SOA
 # (``tests/invariants/test_execution_path.py``: ``test_fn_i_an_exit_asked_while_production_
 # reconnects_to_run_its_setup_again_is_not_refused_for_good`` and ``test_fn_v_a_close_asked_
 # while_the_first_setup_is_owed_is_not_refused_for_good_as_an_open``); a test below holds
-# both in a walk's own world, to who answers; and a test of the nightly tier holds the one
-# verdict of walk 29 to being that one.
+# both in a walk's own world, to who answers; and two tests of the nightly tier hold the one
+# verdict of walk 29 to being that one, and every other walk of the fixed seed to having none
+# (``owed_setup``: a detector that reads the steps before, which no finding answers by).
 # ---------------------------------------------------------------------------
 
 READ_WAIT = 30.0                    # seconds production gives a start-up read (the positions, the open orders)
@@ -1801,7 +1802,7 @@ def test_the_walks_are_deselected_by_their_marker_unless_the_tier_is_the_soaks()
     in any of the three: the walks are not there, or they run."""
     walking = tests_that_walk()
     fixed = [name for name in walking if 'named_seed' not in name]      # (the test of the seeds that are kept or
-    assert len(fixed) == 8 and len(walking) - len(fixed) == bool(MINE)  # named is there only where there is one)
+    assert len(fixed) == 9 and len(walking) - len(fixed) == bool(MINE)  # named is there only where there is one)
     assert 'test_a_walk_of_the_fixed_seed_is_its_record_and_nothing_stands_in_it' in fixed
     runs = {tier: collected(tier) for tier in (None, '1', '3')}
     told = {}
@@ -2364,6 +2365,50 @@ AGAINST_THE_UNIT = (
 PINNED_SEQUENCES = REPOSITORY / 'tests' / 'invariants' / 'test_execution_path.py'
 
 
+def _the_process_alone(step, record):
+    """The newest restart of a record before ``step``, where nothing but the PROCESS has taken the
+    link away since: no step after it is the broker's or the network's doing to the link (a
+    dropped socket, something that happens while it is down, a gateway that is restarted).
+    None where there is no such restart."""
+    newest = None
+    for each in record:
+        if each is step:
+            break
+        if each.kind == 'restart':
+            newest = each
+        elif each.kind == 'event':
+            symbol = each.name.partition(':')[0]
+            if symbol in EVENTS and group(symbol) == 'link':
+                newest = None
+    return newest
+
+
+def owed_setup(verdict, step, record) -> str:
+    """WHICH OF THE TWO WAYS of ``AGAINST_THE_UNIT`` a verdict is: 'the link is down', 'no position
+    read', or '' for neither. NOT a predicate of the register (no finding answers by it): a
+    DETECTOR, for the one thing the register's predicates cannot say of a verdict that FN-I or
+    FN-A answers for, which is why the link was down or why no position had been reported.
+    It reads the record of the steps before: a reduction refused for good, in a call that
+    began after a restart since which nothing but the process took the link away; and either
+    the link was down with the position read (production was reconnecting to run its setup
+    again), or the link was up and the position has not been reported since the process
+    started, with nothing traded meanwhile. (After a drop, or with a fill since the restart,
+    it is FN-I's or FN-A's own case, and this says ''.)"""
+    if (verdict.rule, verdict.clause) != ('I3', 'final') or step.kind != 'call':
+        return ''
+    started = _the_process_alone(step, record)
+    if started is None:
+        return ''
+    conid, view = step.action.conid, step.before
+    read = same(view.reported[conid], view.truth[conid])
+    if not view.session_up:
+        return 'the link is down' if read and not step.received else ''
+    if (not read and same(started.after.reported[conid], view.reported[conid])
+            and same(started.after.truth[conid], view.truth[conid])):
+        return 'no position read'
+    return ''
+
+
 def test_an_exit_asked_while_a_first_setup_is_owed_is_refused_for_good_and_two_older_findings_answer_for_it():
     """WHAT BUG-69 (commit c84949f7) MADE WORSE FOR AN EXIT, in a walk's own world, and WHO ANSWERS
     FOR IT. A process starts while the broker leaves a start-up read unanswered, 100 held, and
@@ -2392,9 +2437,28 @@ def test_an_exit_asked_while_a_first_setup_is_owed_is_refused_for_good_and_two_o
         judged = replay(scenario, names, pinned=PINNED)
         assert judged.stands == () and judged.answered == ((answers, 1),), (way, judged.answered)
         assert f'def {pinned_as}():' in pins and 'BUG-69, commit c84949f7' in pins, way
+        # ... and the detector that reads the steps before says which of the two ways it is. It says nothing
+        # where the position has traded since the process started: that is FN-A as it was found (a position
+        # report that is behind a fill), whatever restarted before it.
+        (verdict,) = close.verdicts
+        assert owed_setup(verdict, close, steps[:close.number]) == way
+        if way == 'no position read':
+            (restarted,) = [each for each in steps if each.kind == 'restart']
+            traded = dataclasses.replace(restarted, after=dataclasses.replace(
+                restarted.after, truth={**restarted.after.truth, X.conid: 60.0}))
+            assert owed_setup(verdict, close, [traded if each is restarted else each
+                                               for each in steps[:close.number]]) == ''
     later = replay('out-of-a-long/open-orders-unanswered/long-100/prompt', 'restart long-wait simple.sell-40-mkt',
                    pinned=())
     assert later.stands == () and later.count('orders') == 1
+    # Nor does it say anything of FN-I as it was found: an exit asked after the BROKER dropped the socket (a
+    # restart before the drop changes nothing: the link was taken away since).
+    steps = []
+    found = replay('out-of-a-long/nominal/long-100/prompt', 'restart drop simple.sell-40-mkt', pinned=PINNED,
+                   judged=steps)
+    ((refused, verdict),) = [(step, verdict) for step in steps for who, verdict in step.attributed if who == 'FN-I']
+    assert found.stands == () and (verdict.rule, verdict.clause) == ('I3', 'final')
+    assert not refused.before.session_up and owed_setup(verdict, refused, steps[:refused.number]) == ''
     assert World.current is None
 
 
@@ -4013,6 +4077,31 @@ def test_the_one_verdict_the_record_was_taken_again_over_is_the_exit_that_a_merg
     # ... and nobody but production took the link away: no symbol of the walk is one that does.
     assert not [each for each in found.names if group(each) == 'link'] and found.count('restarts') >= 2
     assert unit in PINNED_SEQUENCES.read_text()
+    assert owed_setup(verdict, step, steps[:step.number]) == 'the link is down'
+
+
+@walks
+def test_no_other_walk_of_the_fixed_seed_carries_an_exit_that_was_refused_while_a_first_setup_was_owed():
+    """THE RECORD, WALK BY WALK, for what its totals cannot show. FN-I and FN-A answer for the two
+    ways the unit that closed FN-AK made an exit worse off (``AGAINST_THE_UNIT``), so a record
+    that is taken again takes such a verdict in under one of their names, as the record of
+    2026-12-15 did in walk 29. Every walk of the fixed seed that this process is given is
+    taken here with its steps, and every verdict a finding answers for in it is put to the
+    detector (``owed_setup``): the walks in which one is such a verdict are the ones on the
+    list (``TAKEN_AGAIN_OVER``), and no other. A record taken again over another one fails
+    here until that walk is on the list, with its symbol and its verdict, for a person to
+    read."""
+    mine, such = sorted(catalogue.shard(range(WALKS))), {}
+    for index in mine:
+        steps: list = []
+        found = walk(FIXED, index, pinned=PINNED, ceilings=dict(on_record(index).answered), judged=steps)
+        assert found.digest == on_record(index).digest, index
+        ways = [(who, owed_setup(verdict, step, steps[:step.number]), stated(verdict, step))
+                for step in steps for who, verdict in step.attributed]
+        if any(way for _who, way, _line in ways):
+            such[index] = [(who, way, line) for who, way, line in ways if way]
+    assert such == {index: [(finding, 'the link is down', line)]
+                    for index, (_symbol, _name, finding, line, _unit) in TAKEN_AGAIN_OVER.items() if index in mine}
 
 
 @walks
@@ -4171,7 +4260,12 @@ if MINE:
 #
 # The comparison is made by a dump of every caller action of every walk on each tree (what was held, what was
 # asked, what was sent, what was said and who answered), set side by side. It is not kept in the tree; this
-# paragraph is what it found, and whoever takes the record again owes the same paragraph.
+# paragraph is what it found, and whoever takes the record again owes the same paragraph. ONE PART OF IT IS
+# KEPT, as a test of the nightly tier: every walk of the fixed seed is taken with its steps, and every verdict
+# a finding answers for is put to a detector of the two ways above (``owed_setup``, which reads the steps
+# before: was it the broker or the process that took the link away; has the process been reported the position
+# since it started). The walks in which it finds one are ``TAKEN_AGAIN_OVER``, and no other: a record that is
+# taken again over another such verdict fails until that walk is on the list.
 # ---------------------------------------------------------------------------
 
 BEGIN = '# --- THE RECORD OF THE FIXED SEED: begin (written by `record --write`: see RECORDING) ---'
