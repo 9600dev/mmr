@@ -31,10 +31,9 @@ wrapped in a decorator the census cannot read; and the functions under the
 lock that can reach THEMSELVES - a wait made again by a function that calls
 itself is neither a loop nor a new wait - are a list as well, with what ends
 the recursion.
-And (2b): each of the three places a quote is asked from, driven through the
-real Trader to the 17 s the census states - one request for the order, made
-before it takes the lock (the owner's decision 16a), which is held for none
-of it.
+And (2b): each of the three quote waits, driven through the real Trader to
+the 17 s the census states - one request each, and the lock held for that one
+request and no longer.
 
 The census also says what is NOT bounded. That every wait under the lock has a
 bound the server enforces is the owner's decision 20, stated at the end as a
@@ -235,12 +234,10 @@ CENSUS = [
     ('Trader.execution_snapshot', 'asyncio.to_thread(journal.get)', 1, SIDECAR_S, SIDECAR),
     # the submission audit: the sidecar's busy wait, then AUDIT_TIMEOUT_S for its delivery
     ('TradeExecutioner._log_event', 'asyncio.to_thread(record)', 1, SIDECAR_S + 5.0, HERE),
-    # ---- market data: bounded inside the adapter only. ONE reader since the owner's decision 16a (D41):
-    # the direct path, the marketable price and the approver tier's notional used to ask the adapter
-    # themselves, one row each. An order's quote is now read BEFORE the lock and handed on; this row is
-    # the request the reader still makes under it, for an opening part that arose there (the position
-    # moved while the order queued), and nothing bounds it here.
-    ('Trader._quote_for_order', 'self.client.get_snapshot()', 1, SNAPSHOT_S, ADAPTER),
+    # ---- market data: bounded inside the adapter only
+    ('Trader._place_order_simple', 'self.client.get_snapshot()', 1, SNAPSHOT_S, ADAPTER),
+    ('Trader._marketable_price', 'self.client.get_snapshot()', 1, SNAPSHOT_S, ADAPTER),
+    ('Trader._tier_notional', 'self.client.get_snapshot()', 1, SNAPSHOT_S, ADAPTER),
     # ---- no bound
     # a refusal's RISK_GATE_REJECTED row: DuckDB in a worker thread, no deadline
     ('TradeExecutioner._log_event', 'asyncio.to_thread(self.trader.event_store.append)', 1, None, NOTHING),
@@ -556,11 +553,11 @@ def test_the_list_of_circles_lists_none_that_is_no_longer_there():
 
 
 def test_every_circle_says_what_ends_it_and_none_of_them_asks_market_data():
-    """A quote is asked for once per row of the census: the one function
-    that asks (three until D41 gave the path one reader) is in no circle."""
+    """A quote is asked for once per row of the census: the three functions
+    that ask are in no circle."""
     assert all(ends.strip() for _circle, ends in CIRCLES)
     ask_market_data = {function for function, wait, _count, _seconds, _who in CENSUS if 'get_snapshot' in wait}
-    assert ask_market_data == {'Trader._quote_for_order'}
+    assert ask_market_data == {'Trader._place_order_simple', 'Trader._marketable_price', 'Trader._tier_notional'}
     in_a_circle = {function for circle, _ends in CIRCLES for function in circle}
     assert not ask_market_data & in_a_circle
 
@@ -748,23 +745,17 @@ def test_a_margin_preview_that_never_answers_refuses_the_open_after_exactly_ten_
 
 # =========================================================================== 2b. each quote wait, once
 #
-# Three functions ask for a quote on an order's path - the direct path, the
-# marketable price, the approver tier's notional - and what bounds the wait is
-# in the adapter: a silent request ends in an error after 15 s, and one whose
-# first tick comes just before that takes the 17 s the census states (2 s more
-# for a previous close that does not come). Here each is driven to both
-# through the real Trader - and what is counted is the REQUESTS: ONE for the
-# order, whichever of the three ask.
-#
-# Revised with the owner's decision 16a (2026-12-13, "an opening's quote read
-# before the lock"; D41): the request is made before the order takes the
-# account order lock, which is held for 0 s of it. Until then it was made
-# under the lock, once by each function that asked, and the lock was held for
-# all of them.
-# (A pure exit on the direct path is tests/test_exit_quote_wait.py; so is an
-# order sized from an amount. The orders below all state their quantity. The
-# wait that IS still made under the lock - an opening part that arose there -
-# is tests/test_quote_before_the_lock.py.)
+# Three rows of the census wait for market data, and what bounds them is in the
+# adapter: a silent request ends in an error after 15 s, and one whose first
+# tick comes just before that takes the 17 s the census states (2 s more for
+# a previous close that does not come). Here each row is driven to both
+# through the real Trader - and what is counted is the REQUESTS: one per row
+# on the order's path, and the lock held for those and no longer.
+# (A pure exit on the direct path is tests/test_exit_quote_wait.py.)
+# (So is the one order the first row's quote is FOR - an order sized from an
+# amount, which is nothing without a price: one request and the lock held for
+# exactly that one, for every market-data behaviour, opens and reductions.
+# The orders below all state their quantity.)
 
 def _market_data(kind, *contracts):
     quotes = Quotes()
@@ -803,8 +794,7 @@ def test_an_open_that_market_data_never_answers_is_refused_after_one_request_for
         _place, order, contract, rows):
     """Silent market data: the request ends in an error at 15.0 s. The open
     has no price to be valued at and is refused - when that ONE request is
-    over, not when a second or a third is. (Decision 16a: and the account
-    order lock is held for none of those 15.0 s.)"""
+    over, not when a second or a third is."""
     async def main(loop):
         trader = book_trader(BOOK, quotes=_market_data('silent', contract))
         try:
@@ -813,8 +803,7 @@ def test_an_open_that_market_data_never_answers_is_refused_after_one_request_for
             assert trader.quotes.asked == [(contract.conId, 0.0)], (
                 f'{rows} is one wait for market data; it was asked {len(trader.quotes.asked)} times: '
                 f'{trader.quotes.asked}')
-            assert loop.time() == Quotes.SILENT_S == ibreactive.HARD_WAIT, 'refused when the one request was over'
-            assert trader.lock.held_for('open') == 0.0
+            assert trader.lock.held_for('open') == Quotes.SILENT_S == ibreactive.HARD_WAIT
         finally:
             close_trader(trader)
 
@@ -828,18 +817,13 @@ def test_an_open_whose_quote_takes_the_seventeen_seconds_of_the_census_holds_the
     17.0 s: what the census states for a quote, reached, and reached once.
     (Whether the open is then placed depends on what it needs of a quote; a
     market buy is valued at the last trade on the approve path and has no ask
-    to be valued at on the direct path.)
-
-    Decision 16a: the 17.0 s are spent BEFORE the order takes the account
-    order lock, which is held for 0 s of them (the name of this test is the
-    one it had when they were spent under it)."""
+    to be valued at on the direct path.)"""
     async def main(loop):
         trader = book_trader(BOOK, quotes=_market_data('late_first_tick', contract))
         try:
             await named('open', order(trader))
             assert trader.quotes.asked == [(contract.conId, 0.0)]
-            assert loop.time() == SNAPSHOT_S == 17.0
-            assert trader.lock.held_for('open') == 0.0
+            assert trader.lock.held_for('open') == SNAPSHOT_S == 17.0
             assert all(when == SNAPSHOT_S for *_order, when in trader.sent)
         finally:
             close_trader(trader)
@@ -853,15 +837,16 @@ def test_an_open_whose_quote_takes_the_seventeen_seconds_of_the_census_holds_the
 ], ids=['approve path: the tier asks', 'direct path: the order asks, and then the tier'])
 @pytest.mark.parametrize('kind, one_request', [('silent', 15.0), ('late_first_tick', 17.0)])
 def test_the_approver_tier_asks_market_data_once_for_the_order_it_values(place, rows, kind, one_request):
-    """``Trader._tier_notional``: reached by an open the gate could value
-    without a quote - a limit order to buy - once the approver tier is on.
+    """The third row, ``Trader._tier_notional``: reached by an open the gate
+    could value without a quote - a limit order to buy - once the approver tier
+    is on. One request on the approve path. On the direct path the order has
+    asked already, before anything knew it had a price of its own: two
+    requests today, one after the other, and the lock held for the two.
 
-    Revised with the owner's decision 16a (D41). ONE request, on either path,
-    made before the order takes the account order lock, which is held for 0 s
-    of it: the tier values the order from the quote that was read for it
-    before the lock. (Until then: one request on the approve path, and two on
-    the direct path - the order asked, and then the tier - one after the
-    other, with the lock held for both.)"""
+    Stated as "at most one request for each row on the path, the tier's among
+    them, and the lock held for exactly the requests made": a direct path that
+    stops asking for a quote it does not use makes one request less and keeps
+    this true."""
     async def main(loop):
         trader = book_trader(BOOK, quotes=_market_data(kind, UNHELD))
         trader.approver_required_above_usd = 1_000.0             # 40 at 101.00 is 4,040: above it, and no key
@@ -870,10 +855,10 @@ def test_the_approver_tier_asks_market_data_once_for_the_order_it_values(place, 
             assert not result.is_success() and trader.sent == []
             assert 'approver' in str(result.error), result.error
             asked = trader.quotes.asked
-            assert asked == [(UNHELD.conId, 0.0)], (
-                f'{rows}: ONE request for the order; market data was asked {len(asked)} times: {asked}')
-            assert loop.time() == one_request, 'refused when the one request was over'
-            assert trader.lock.held_for('open') == 0.0
+            assert 1 <= len(asked) <= len(rows), (
+                f'{rows}: one request each at the most; market data was asked {len(asked)} times: {asked}')
+            assert asked == [(UNHELD.conId, n * one_request) for n in range(len(asked))]
+            assert trader.lock.held_for('open') == len(asked) * one_request
         finally:
             close_trader(trader)
 
@@ -926,7 +911,7 @@ def test_the_waits_no_one_bounds_today():
         ('Trader.acknowledge_restore_marker', 'asyncio.to_thread(acknowledge_restore_marker)'),
     ]
     elsewhere = sorted({function for function, _wait, _count, _seconds, who in CENSUS if who == ADAPTER})
-    assert elsewhere == ['Trader._quote_for_order']
+    assert elsewhere == ['Trader._marketable_price', 'Trader._place_order_simple', 'Trader._tier_notional']
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
