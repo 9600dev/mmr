@@ -3216,6 +3216,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     _raw_status = mmr.link_status()
                     _journal_block = _raw_status.get('execution_journal') if isinstance(_raw_status, dict) else None
                     _configuration = configuration_in_force(_raw_status)
+                    # Self-checks of the order path that failed while an order
+                    # was being placed: nothing for a service that states none.
+                    result.update(failed_self_checks_in(_raw_status))
                 except Exception:       # noqa: BLE001 - one more thing status could not read
                     _journal_block = None
                     _configuration = {}
@@ -3258,6 +3261,8 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 for line in execution_journal_status_lines(_journal_block):
                     console.print(line)
                 for line in configuration_status_lines(_configuration):
+                    console.print(line)
+                for line in failed_self_check_lines(result.get('failed_self_checks')):
                     console.print(line)
 
             if not _json_mode and result.get('ib_answering') is False:
@@ -8030,6 +8035,43 @@ def configuration_status_lines(stated: Any) -> list:
         colour = 'red' if filter_row[0] == 'FAIL' else 'yellow'
         lines.append(f'\n[bold {colour}]Trading filter:[/bold {colour}] {escape(filter_row[1])}')
     return lines
+
+
+def failed_self_checks_in(raw: Any) -> dict:
+    """``{'failed_self_checks': block}`` when the trader_service status ``raw``
+    states that a self-check of the order path failed while an order was being
+    placed - ``block`` is ``{'count', 'checks': [{'check', 'rule', 'kind',
+    'count', 'last_at', 'last_where', 'last_intent'}]}`` as the service sends
+    it - and ``{}`` for a service that states none, or an answer that is not a
+    status. Pure."""
+    block = raw.get('failed_self_checks') if isinstance(raw, dict) else None
+    if not isinstance(block, dict) or not isinstance(block.get('checks'), (list, tuple)) or not block['checks']:
+        return {}
+    return {'failed_self_checks': dict(block)}
+
+
+def failed_self_check_lines(block: Any) -> list:
+    """What `mmr status` prints under its table for the ``failed_self_checks``
+    block (``failed_self_checks_in``). Nothing when there is none.
+
+    A self-check is one of the code's own runtime contracts on a decision an
+    order passes through. A placement that meets a failed one is answered as
+    a failure - an exit as well as an opening (whether an exit should go out
+    all the same is owner decision 94) - so each one is worth a look: the
+    trader log has an ERROR `SELF-CHECK FAILED` with the values for each."""
+    if not isinstance(block, dict):
+        return []
+    checks = [entry for entry in (block.get('checks') or ()) if isinstance(entry, dict)]
+    if not checks:
+        return []
+    each = '; '.join(
+        f'{entry.get("check")} - {entry.get("rule")} (x{entry.get("count")}, last {entry.get("last_at")}, '
+        f'{entry.get("last_where")}' + (f', intent {entry.get("last_intent")}' if entry.get('last_intent') else '')
+        + ')' for entry in checks)
+    said = (f'{block.get("count")} self-check failure(s) on the order path since trader_service started: {each}. '
+            'The order that met one was answered as a failure, an exit included: see `SELF-CHECK FAILED` in the '
+            'trader log, then `mmr orders` and `mmr portfolio`')
+    return [f'\n[bold red]Self-checks:[/bold red] {escape(said)}']
 
 
 def _collect_stack_checks(exchanges: str = 'NYSE,ASX',

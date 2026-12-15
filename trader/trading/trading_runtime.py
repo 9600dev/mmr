@@ -68,6 +68,7 @@ import copy
 from contextlib import asynccontextmanager
 import backoff
 import datetime as dt
+import deal
 import hmac
 import hashlib
 import inspect
@@ -342,6 +343,54 @@ def _policy_files_in_force(trader: Any) -> Optional[dict]:
     if getattr(trader, 'risk_gate', None) is not None:      # connected: the filter object is the one in force
         trader._policy_files = files
     return dict(files)
+
+
+def failed_self_check(failure: Any) -> Optional[BaseException]:
+    """The failed self-check behind ``failure``: the ``deal.ContractError`` it
+    is, or was raised from, or carries as the ``inner`` of a TraderException -
+    None when there is none (and for anything that is not an exception).
+
+    A self-check is a runtime contract on one of the small decisions an order
+    passes through (order_split, reduction_capacity, order_structure ...). One
+    that fails refuses the placement, an exit included; whether an exit should
+    go out all the same is the owner's (decision 94). This only FINDS the
+    failure so that it can be said; it decides nothing."""
+    pending, looked_at = [failure], 0
+    while pending and looked_at < 64:
+        link = pending.pop(0)
+        looked_at += 1
+        if not isinstance(link, BaseException):
+            continue
+        if isinstance(link, deal.ContractError):
+            return link
+        pending.extend((link.__cause__, link.__context__, getattr(link, 'inner', None)))
+    return None
+
+
+def _self_check_named(violation: BaseException) -> Tuple[str, str, str]:
+    """``(check, rule, kind)`` of a failed contract: the contracted function
+    by its full name, the sentence of the clause that failed, and which side
+    of the function it is about."""
+    origin = getattr(violation, 'origin', None)
+    name = getattr(origin, '__qualname__', None) or getattr(origin, '__name__', None)
+    check = f'{getattr(origin, "__module__", None) or "?"}.{name}' if name else 'a contract that names no function'
+    rule = str(getattr(violation, 'message', None) or '').strip() or 'a clause with no sentence of its own'
+    kind = ('what the function was given' if isinstance(violation, deal.PreContractError) else
+            "the function's own result" if isinstance(violation, deal.PostContractError) else
+            type(violation).__name__)
+    return check, rule, kind
+
+
+def _failed_self_checks_stated(trader: Any) -> Optional[dict]:
+    """For ``Trader.status()``: the self-checks that failed while an order was
+    being placed since this start - ``{'count', 'checks': [{'check', 'rule',
+    'kind', 'count', 'last_at', 'last_where', 'last_intent'}]}``, the most
+    recent first. None when none has."""
+    recorded = getattr(trader, '_failed_self_checks', None)
+    if not recorded:
+        return None
+    checks = sorted((dict(entry) for entry in recorded.values()), key=lambda entry: entry['last_at'], reverse=True)
+    return {'count': sum(entry['count'] for entry in checks), 'checks': checks}
 
 
 class Trader():
@@ -3732,6 +3781,48 @@ class Trader():
             logging.error('place_expressive_order: could not report the working exits this placement '
                           'cancelled (its result stands as it is): %s', ex)
 
+    def _note_failed_self_check(self, failure: Any, where: str, intent_id: Optional[str] = None) -> None:
+        """Say that one of the code's own self-checks failed while an order
+        was being placed: one ERROR naming the check, and a count the pulse
+        and ``status()`` carry (go-ahead part of decision 94, BUG-250).
+
+        ``failure`` is whatever the placement raised or answered with; when
+        no failed contract is behind it (``failed_self_check``) nothing is
+        said. A report and nothing else: it reads no order, changes no reply
+        and never raises - what happens to the order is what happened before
+        this line existed (a failed self-check refuses the placement, an exit
+        included). Each failed contract is said once, however many of the
+        places that catch it hand it over."""
+        try:
+            violation = failed_self_check(failure)
+            if violation is None or getattr(violation, '_mmr_self_check_said', False):
+                return
+            try:
+                setattr(violation, '_mmr_self_check_said', True)
+            except Exception:       # noqa: BLE001 - an exception that takes no attribute is still said
+                pass
+            check, rule, kind = _self_check_named(violation)
+            intent = intent_id or _CURRENT_INTENT.get() or ''
+            recorded = self.__dict__.setdefault('_failed_self_checks', {})
+            entry = recorded.setdefault((check, rule), {'check': check, 'rule': rule, 'kind': kind, 'count': 0})
+            entry['count'] += 1
+            entry['last_at'] = dt.datetime.now().isoformat(timespec='seconds')
+            entry['last_where'] = where
+            entry['last_intent'] = intent
+            values = getattr(violation, 'params', None)
+            logging.error(
+                'SELF-CHECK FAILED while an order was being placed (%s%s): %s - %s [%s, about %s; values %s]. '
+                'This line is a report and changes nothing: the placement is answered exactly as it was '
+                'before the line existed - as a failure, for an exit as for an opening; its reply and '
+                '`mmr orders` say what reached the broker. Failure %d of this check, %d of any, since this '
+                'start; `mmr status` lists them',
+                where, f', intent {intent}' if intent else '', check, rule, type(violation).__name__, kind,
+                repr(values)[:400] if values else 'not stated',
+                entry['count'], sum(each['count'] for each in recorded.values()))
+        except Exception as ex:     # noqa: BLE001 - a report must never change what a placement answers
+            logging.error('a failed self-check on the order path could not be recorded (%s: %s); the '
+                          'placement is answered as before', type(ex).__name__, ex)
+
     async def _run_order_intent(self, operation: str, intent_id: str, call,
                                 args: tuple, kwargs: dict) -> SuccessFail:
         async with self.serialized_orders():
@@ -3921,6 +4012,10 @@ class Trader():
                     outcome = getattr(observable, 'execution_outcome', None)
                     if outcome is not None:
                         result.execution_outcome = outcome
+                # A placement that ANSWERED with a failure it caught: when a
+                # failed self-check is behind it, that is said (a report; the
+                # answer goes on below as it is).
+                self._note_failed_self_check(getattr(result, 'exception', None), operation, intent_id)
                 journal = _CURRENT_JOURNAL.get()
                 reserved = await asyncio.to_thread(journal.get, intent_id)
                 outcome = (result.obj if isinstance(result.obj, dict)
@@ -3958,6 +4053,10 @@ class Trader():
                 # in-memory row is filed UNKNOWN with its order, the reply is
                 # UNKNOWN, and the durable claim is left CLAIMED - which is
                 # what refuses the same id in every later process.
+                #
+                # A placement that RAISED: when a failed self-check is behind
+                # it, that is said first (a report; nothing below reads it).
+                self._note_failed_self_check(ex, operation, intent_id)
                 journal = _CURRENT_JOURNAL.get() or started
                 try:
                     reserved = await asyncio.to_thread(journal.get, intent_id)
@@ -7236,7 +7335,11 @@ class Trader():
                 (f' farms_down=[{",".join(farms_down)}]' if farms_down else '') + self._gateway_pulse_text()
                 # The current connection's subscription setup has not completed
                 # (or is being retried): every opening is refused meanwhile.
-                + (' setup=pending' if self._ib_setup_pending() else ''),
+                + (' setup=pending' if self._ib_setup_pending() else '')
+                # Self-checks of the order path that failed while an order was
+                # being placed, since this start (_note_failed_self_check).
+                + (' failed_self_checks=%d' % _self_checks['count']
+                   if (_self_checks := _failed_self_checks_stated(self)) else ''),
             )
             self._say_farm_outage()
         except Exception as ex:
@@ -7822,6 +7925,10 @@ class Trader():
         # like the flags above - a change made a moment ago is not served
         # from the cache as "none".
         gate_stated = gate_status(getattr(self, 'risk_gate', None))
+        # The self-checks of the order path that failed while an order was
+        # being placed (_note_failed_self_check). Read on every call for the
+        # same reason: one that failed a moment ago is not served as "none".
+        self_checks_stated = _failed_self_checks_stated(self)
         now = time.monotonic()
         cached_ts = getattr(self, '_status_cache_ts', 0.0)
         if now - cached_ts < 1.0:
@@ -7831,7 +7938,8 @@ class Trader():
                     and cached.get('ib_upstream_connected') == upstream_connected
                     and cached.get('ib_upstream_error') == upstream_error
                     and cached.get('ib_setup_complete') == setup_complete
-                    and all(cached.get(key) == gate_stated.get(key) for key in GATE_STATUS_KEYS)):
+                    and all(cached.get(key) == gate_stated.get(key) for key in GATE_STATUS_KEYS)
+                    and cached.get('failed_self_checks') == self_checks_stated):
                 return cached
         status = {
             'ib_connected': ib_connected,
@@ -7897,6 +8005,10 @@ class Trader():
         # not the configuration's; a gate with no trading-filter object (the
         # deny / allow lists are not applied). Each absent when there is none.
         status.update(gate_stated)
+        # Which of the order path's own self-checks failed while an order was
+        # being placed, and how often. Absent when none has.
+        if self_checks_stated is not None:
+            status['failed_self_checks'] = self_checks_stated
         # The policy files in force, in full, and whether they are in one
         # directory (the filter and the sizing rules are read from the
         # configuration directory whatever trader.yaml the service started on).

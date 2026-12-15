@@ -1228,6 +1228,15 @@ class TradeExecutioner():
                 self.trader._submitted_trades = []
             self.trader._submitted_trades.append(trade)
         except Exception as ex:
+            # What is caught here is handed on in WORDS below (the placement
+            # exception, or text a caller builds its reply from), so a failed
+            # self-check - a contract of the reduction arithmetic, say - is
+            # no longer recognisable where the order request ends. It is said
+            # here, once (Trader._note_failed_self_check: a report; nothing
+            # below reads it, and a trader that cannot say it is not asked).
+            said = getattr(self.trader, '_note_failed_self_check', None)
+            if callable(said):
+                said(ex, 'the placement chokepoint')
             if submission_started and isinstance(ex, OrderNotSent):
                 # A PROOF that nothing left this process for this order: the
                 # hand-over itself raised, on a socket ib_async reports not
