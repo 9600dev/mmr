@@ -195,9 +195,10 @@ Read this before quoting a green run to anyone.
   sequence the ledger held (the first time and the third), and some seventy requests made by hand,
   where the lines of 2026-12-12 had some 65,000 sequences and requests tried against them.
   One of the first trunk's was found untrue after it was signed (it waited for a storage
-  fault, and a request whose conId is a text takes its branch), and others may be: 37 of
-  the lines that name a request rest on reading alone, 29 of them the third trunk's, and
-  `tests/test_execution_reach.py` lists them. Nineteen
+  fault, and a request whose conId is a text takes its branch), and others may be: 36 of
+  the lines that name a request rest on reading alone, 28 of them the third trunk's, and
+  `tests/test_execution_reach.py` lists them (they were 37 and 29: one said that no
+  sequence was known, and five symbols of the catalogue take its branch). Nineteen
   of the lines that were CARRIED, four the first time, twelve the second and three the
   third, were untrue
   of the trunk they were carried to. Seventeen were found by something that is played: a
@@ -551,7 +552,10 @@ trunk of `fast-batch-26` `check` holds, of ONE measurement.** `record` took the 
 kept (`--work`; the tree was the same to the byte but for this document, and the script
 says so before it uses them), and `check`, asked with the same directory, used them again:
 "tier 2 of the exploration is its ledger, and each of the ledger's 54 probes takes its
-branch", 583 of 1,104, to the digest. Tier 2 was not measured a second time for it.
+branch", 583 of 1,104, to the digest. Tier 2 was not measured a second time for it. (The
+ledger has 55 probes since: a line that rested on reading alone was given the sequence
+that takes its branch, the same day, and `probes` plays it. `check` was not asked again
+for it: the branch was on record as not reached, and is.)
 
 ---
 
@@ -1862,16 +1866,23 @@ now, and no sequence gets to either. Both lines say so. The first is held again 
 request made by hand (BUG-44's own example: a BUY at the market with its stop above the
 last trade); the second is held by nothing. The other eight branches that `record` named
 as no longer reached are the same branches under another number: a unit put a decision
-with the same test before each. Ten more probes than there were (54), each a sequence of
+with the same test before each. Eleven more probes than there were (55), each a sequence of
 the catalogue's own symbols; one of them, judged strictly, shows a verdict that no finding
 answers for: the harm of a pinned finding (FN-AE: the half that opens is not sent once the
 broker has rejected the half that reduces), here on the direct path beside the operator's
 stop, where FN-AE is not held to answer ("Made worse by a merged unit": it is pinned on its
-own, against D57).
+own, against D57). Ten of the eleven came with the ledger. The eleventh was put on a line
+afterwards: the line (a refusal remembered for ANOTHER intent) said that no sequence was
+known, a reader showed its reason untrue, and five symbols take the branch where the
+open-orders request goes unanswered - a close refused right after a restart, a minute, an
+open refused, asked again. Judged strictly it shows one verdict too, and a pinned finding
+answers for it: FN-I's, of the close refused while production reconnects to run its setup
+again.
 `static`, `probes` and `check` hold; `tests/test_execution_reach.py` is 257 passed and its
 twelve pins as the ledger was taken, and 273 passed with 21 strict pins once the pins of
 the two reviews are beside it (six more against D41, two for FN-E's two doors, one for the
-direct door).
+direct door); 274 with the eleventh probe judged, under which `static` and `probes` hold
+(55 of 55) and `check` has not been asked again.
 
 **What the model cannot say of these units.** A green model on this trunk says nothing of
 the states most of them act in. Everything the strategy executor does is outside the loop:

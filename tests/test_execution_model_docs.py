@@ -695,14 +695,14 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
          '153 lines were written for it from reading the code, and three carried lines that were untrue of this '
          'trunk were written again',
          '156 lines say in their signature that they are this trunk\'s, and 365 were carried',
-         'Ten more probes than there were (54)')
+         'Eleven more probes than there were (55)')
     held = [outcome for entry in ledger['functions'].values() for decision in entry['decisions']
             for outcome in (decision[name] for name in ('true', 'false', 'item', 'exhausted', 'caught', 'uncaught')
                             if name in decision)]
     lines = [outcome for outcome in held if not outcome['scenarios']]
-    assert len(lines) == 521 and sum(1 for line in lines if 'probe' in line) == 54
+    assert len(lines) == 521 and sum(1 for line in lines if 'probe' in line) == 55
     assert sum(1 for line in lines if line['signed'].startswith('the ledger of the trunk of fast-batch-26')) == 156
-    assert 'THIRD_TRUNK_LINES = (17, 32, 59, 0, 48)' in reach and sum((17, 32, 59, 0, 48)) == 156
+    assert 'THIRD_TRUNK_LINES = (18, 32, 58, 0, 48)' in reach and sum((18, 32, 58, 0, 48)) == 156
     lost = {(decision['test'], name): decision[name]
             for decision in ledger['functions']['Trader._place_expressive_order']['decisions']
             for name in ('true', 'false')
@@ -714,6 +714,11 @@ def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree()
     assert "_LEGS_REFUSED_BY_THE_QUOTE = T + '_place_expressive_order :: if leg_errors #1 -> true'" in reach
     # (Nobody answers for that verdict: FN-AE, whose harm it is, is held to the approve path.)
     assert "'protect.stp > reject-next-201 > simple.sell-150-mkt': (\n        (None, 'I12/unplaced SIMX" in reach
+    # (And FN-I answers for the one verdict of the probe that was put on a line afterwards: the close refused
+    # right after a restart, while production reconnects to run its setup again.)
+    assert ("'restart > simple.sell-40-mkt > long-wait > simple.buy-40-mkt > retry': (\n"
+            "        ('FN-I', 'I3/final SIMX") in reach
+    says(10, 'The eleventh was put on a line afterwards', 'a pinned finding answers for it: FN-I\'s')
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():

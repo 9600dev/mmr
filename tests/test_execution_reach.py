@@ -185,10 +185,17 @@ this trunk: two said that the status of a flip's opening half is read off the wo
 refusal (BUG-180 closed that, and the three requests that used to take those branches by
 a NAME are held to not taking them), found by those requests; one said that a close
 refused while a setup is owed is refused "for good", found by reading the unit that
-remembers it (decision 17a). 37 lines of the kind that names a request rest on reading
+remembers it (decision 17a). 36 lines of the kind that names a request rest on reading
 alone, and are a list (``test_the_lines_that_nothing_plays_are_counted_by_what_holds_them``).
+(They were 37. The first of the list, a refusal remembered for ANOTHER intent, said that no
+sequence was known and that the refusal which is not remembered had to be a malformed
+request: a reader showed the second untrue, and five symbols of the catalogue take the
+branch. It is a probe's line now.)
 One of the probes that came with this ledger, judged strictly as every probe that nobody
-else plays is, shows a verdict: a pinned finding's own (FN-AE), on the direct path.
+else plays is, shows a verdict: the harm of a pinned finding (FN-AE), on the direct path,
+where nobody answers for it. The probe that was put on that line afterwards shows one too,
+and it is a pinned finding's own: FN-I's, of the close that is refused while production
+reconnects to run its setup again.
 """
 from __future__ import annotations
 
@@ -572,14 +579,14 @@ COMES_TO = [
 # catalogue can spell (played); what a later component is to bring (the line says which, in a field); a symbol
 # nobody has planned (a request no symbol makes, a broker the simulated gateway is not); a cell of the chokepoint
 # table (played); out of scope, and taken by nothing in the model.
-LINES = (39, 168, 134, 15, 165)
+LINES = (40, 168, 133, 15, 165)
 # ... and, of those, the 100 that were written (or written again) when the ledger was taken on the first trunk
 # and still stand (they were 130, and 119 on the second), the 118 that were written (or written again) when it
 # was taken on the trunk of fast-batch-17 and still stand (they were 132), and the 156 that were written (153) or
 # written again (3) when it was taken on the trunk of fast-batch-26.
 TRUNK_LINES = (2, 53, 21, 1, 23)
 SECOND_TRUNK_LINES = (10, 54, 26, 0, 28)
-THIRD_TRUNK_LINES = (17, 32, 59, 0, 48)
+THIRD_TRUNK_LINES = (18, 32, 58, 0, 48)
 # One number for the reached half: every branch that ran, in how many scenarios, first in which sequence
 # (``reach.reach_digest``). It is what `check` prints of a whole measurement, and what the whole measurement of
 # 2026-12-16 on the trunk of fast-batch-26 came to: so a count or a first sequence that is edited in the file,
@@ -1506,7 +1513,7 @@ def test_the_probes_of_the_ledger_take_the_branches_they_are_the_lines_of():
     assert reach.hold_probes(LEDGER, took=took) == []
     by = played_probes()
     assert all(name in by[json.dumps(probe, sort_keys=True)] for name, probe in lines)      # (said again, by hand)
-    # 54 lines, 29 probes: 39 lines are 20 sequences and 15 are 9 cells of the chokepoint table. Fourteen of
+    # 55 lines, 30 probes: 40 lines are 21 sequences and 15 are 9 cells of the chokepoint table. Fourteen of
     # the sequences are one caller action alone (a cell of the single-step product); one of three is where
     # nothing is wrong, against a broker whose execution reports are late (seven lines carry it: what a trim
     # that is refused before an order was reserved for it is answered, BUG-187); one of three and one of four
@@ -1517,13 +1524,17 @@ def test_the_probes_of_the_ledger_take_the_branches_they_are_the_lines_of():
     # AGAIN under its id (four symbols; six lines of the claim-again that decision 17a added carry it), and three
     # symbols where nothing is wrong - the operator's stop, a broker that rejects the next order, and a direct
     # order through zero, whose reducing part cancels the stop and is rejected (decision 4: the stop is put back
-    # and the opening part is not sent). The six that are longer than one symbol are judged below. (A seventh,
+    # and the opening part is not sent). One was put on its line after that ledger was taken (a line that said no
+    # sequence was known): five symbols where the open-orders request goes unanswered - a close refused right
+    # after a restart, which is remembered; a minute; an open refused with the positions read, which is not;
+    # asked again under its id: the memory holds ANOTHER intent's refusal. The seven that are longer than one
+    # symbol are judged below. (An eighth,
     # three symbols in a world the catalogue has the parts of and has not put together, was the probe of two lines
     # until a reduction waited for no quote: it no longer takes their branch, and is kept below for what it shows
     # now.)
     sequences = [probe for probe in probes if 'cell' not in probe]
-    assert (len(lines), len(probes), len(sequences)) == (LINES[0] + LINES[3], 29, 20)
-    assert sorted(len(probe['then']) for probe in sequences) == [1] * 14 + [3, 3, 3, 4, 4, 4]
+    assert (len(lines), len(probes), len(sequences)) == (LINES[0] + LINES[3], 30, 21)
+    assert sorted(len(probe['then']) for probe in sequences) == [1] * 14 + [3, 3, 3, 4, 4, 4, 5]
     assert sorted({probe['world'] for probe in sequences} - set(catalogue.WORLDS)) == []
     # None of them takes its branch by taking everything: each leaves most of the ten functions' branches alone.
     assert all(0 < len(each) < LEDGER['branches'] / 3 for each in took)
@@ -1616,9 +1627,11 @@ def test_one_symbol_more_after_a_sequence_the_ledger_holds_takes_the_branch_its_
     carried = {json.dumps({**probe, 'then': probe['then'][:length]}, sort_keys=True)
                for _name, probe in reach.probes_of(LEDGER) if 'cell' not in probe
                for length in range(1, len(probe['then']) + 1)}
-    assert (len(on_record()) - len(witnesses), len(carried)) == (1, 32)
+    # (37 beginnings and 116 held: five more of each than when the ledger was taken, the five beginnings of the
+    # sequence that was put on a line afterwards - a refusal remembered for ANOTHER intent.)
+    assert (len(on_record()) - len(witnesses), len(carried)) == (1, 37)
     assert {json.dumps(probe, sort_keys=True) for probe in held} >= carried
-    assert len(held) == len({json.dumps(probe, sort_keys=True) for probe in held}) == 111
+    assert len(held) == len({json.dumps(probe, sort_keys=True) for probe in held}) == 116
     prefix = {'world': 'open-orders-unanswered', 'start': 'long-100',
               'then': ['simple.sell-40-lmt', 'drop', 'long-wait']}
     assert prefix in held
@@ -1685,12 +1698,15 @@ def test_suggest_says_of_each_branch_the_shortest_thing_that_takes_it_alone(tmp_
 # THE PROBES THAT NOBODY ELSE PLAYS, JUDGED
 #
 # A probe is about REACH, and the script asks nothing else of it (it plays every one with no
-# finding answering for anything). But six of the sequences are longer than one symbol, in a
+# finding answering for anything). But seven of the sequences are longer than one symbol, in a
 # world, against a broker or at a depth that no scenario has, so nobody else plays them. Here
 # each is JUDGED: by the specification, strictly, after every step and a second after the
-# last, with NO finding answering. They are SIX on the trunk of fast-batch-26. In five of them nothing
+# last, with NO finding answering. They are SEVEN on the trunk of fast-batch-26. In five of them nothing
 # stands; in the sixth (a direct order through zero whose reducing half the broker rejects) one verdict
-# does, and it is a pinned finding's own, FN-AE's, held to that finding and to no other. (They were five. The
+# does, the harm of a pinned finding, FN-AE, at a door where that finding is not held to answer: nobody
+# answers for it; in the seventh (a close refused right after a restart, then an open refused and asked
+# again) one does, and it is a pinned finding's own, FN-I's, held to that finding and to no other.
+# (They were five. The
 # fifth is no probe of the ledger of the trunk of fast-batch-17: it no longer takes the branch
 # it was carried for, and something DOES stand in it now. It is kept below, pinned to exactly
 # that, as a finding against the unit that changed it: D41.) (In a sixth, which was
@@ -1700,13 +1716,24 @@ def test_suggest_says_of_each_branch_the_shortest_thing_that_takes_it_alone(tmp_
 # it cancelled, and the record of what a call displaced is read by that call or discarded,
 # never left for the next one. The sequence is kept, and is held to showing nothing.)
 #
-# TWO OF THE SIX SEND NOTHING, AND THAT IS THEIR POINT (the second is the first, asked again
+# TWO OF THE SEVEN SEND NOTHING, AND THAT IS THEIR POINT (the second is the first, asked again
 # under its id): a process that starts while the broker leaves the positions request
 # unanswered, a minute, and an OPEN, which the opening policy refuses while a setup is owed
 # (BUG-69). The specification says nothing of an open that is
 # refused. What it says of a CLOSE asked there is a finding against that unit, and is pinned
 # where the pinned sequences are: this file holds that the close takes the same branch, and
 # judges nothing (SAID_OF_A_SEQUENCE).
+#
+# THE SEVENTH SENDS NOTHING EITHER, AND ONE OF ITS REFUSALS IS OF A CLOSE (REFUSED_BESIDE_A_CLOSE): where
+# the broker leaves the open-orders request unanswered, a SELL of 40 against 100 held is asked right after
+# the restart, while the link is down by production's own doing (it reconnects to run the failed setup
+# again), and is refused and journaled REJECTED. That is the beginning of FN-I's second pinned sequence
+# (tests/invariants/test_execution_path.py, "an exit asked while production reconnects to run its setup
+# again"), to the line: I3 `final`, and FN-I answers for it. It is not FN-V's: there the positions were
+# never read and the close is taken for an opening with the link UP; here they were read, and the sell is
+# an exit by its direction, which is why its refusal is remembered. The open that follows a minute later
+# and its repeat are refused as every open is while a setup is owed, and the specification says nothing
+# of them.
 #
 # (The fourteen probes that are one caller action are cells of the single-step product, which
 # the model's own table judges.)
@@ -1742,10 +1769,21 @@ STANDS = {
     'protect.stp > reject-next-201 > simple.sell-150-mkt': (
         (None, 'I12/unplaced SIMX asked=150 cover=100 grant=50 opening=50 owed=100 own=100 placed=100 '
                'position=100 reducing=100 sent=100 working=100 | failed UNKNOWN'),),
+    # (The one that was put on its line after that ledger was taken: the line had said that no sequence was
+    # known. ONE verdict stands in it, and it is a pinned finding's own: FN-I, "the link is down by production's
+    # own doing while it reconnects to run again a first setup the broker left unanswered, and an exit asked
+    # then is journaled REJECTED" - the SELL of 40 that is asked right after the restart, to the line of that
+    # finding's second pinned sequence. D07b repairs the repeat of THAT close, in the same process, once a setup
+    # has completed; here it is never asked again - what is asked again is the open refused a minute later.)
+    'restart > simple.sell-40-mkt > long-wait > simple.buy-40-mkt > retry': (
+        ('FN-I', 'I3/final SIMX cover=100 owed=40 position=100 reducing=40 | failed not-submitted REJECTED'),),
 }
 # The probes none of whose requests puts an order on the wire, and are meant not to: an open that is refused
 # while a connection's setup is owed, and the same open asked again under its id.
 NOTHING_SENT = ('restart > long-wait > simple.buy-100-mkt', 'restart > long-wait > simple.buy-100-mkt > retry')
+# ... and the one that sends nothing where 100 are held: a CLOSE that is refused while the link is down for the
+# setup's re-run (the verdict above is of it), and then an open refused, once and again.
+REFUSED_BESIDE_A_CLOSE = ('restart > simple.sell-40-mkt > long-wait > simple.buy-40-mkt > retry',)
 # (No probe of the ledger any more. Until BUG-05: FN-J's I5f/undisclosed of the exit, and three of FN-AK's of the
 # refused stop: I4/malformed-request, I8/unneeded and I5f/undisclosed, each `| failed UNKNOWN`.)
 FN_AK_SEQUENCE = 'protect.stp > approve.sell-100-mkt > malformed.protect.no-trigger'
@@ -1800,23 +1838,35 @@ def test_every_sequence_among_the_probes_that_nobody_else_plays_is_judged():
 @pytest.mark.parametrize('key', list(STANDS))
 def test_a_probe_that_nobody_else_plays_is_judged_strictly_and_shows_exactly_what_is_pinned_of_it(key):
     """What the strict specification says of the sequence is what is pinned of it, to the
-    number and to what the caller was told: nothing, of five of the six, and of the sixth
-    one verdict that no finding answers for (FN-AE's harm, at the door FN-AE is not held to). And it is judged of something: every one of them puts an order on
+    number and to what the caller was told: nothing, of five of the seven; of the sixth
+    one verdict that no finding answers for (FN-AE's harm, at the door FN-AE is not held to);
+    of the seventh one that is a pinned finding's own (FN-I: the close that is refused while
+    production reconnects to run its setup again). And it is judged of something: every one
+    of them puts an order on
     the wire (but the two whose requests are an open that is refused, once and again: each
-    is asked, answered as a refusal that says nothing was sent, and sends nothing), and is
+    is asked, answered as a refusal that says nothing was sent, and sends nothing; and the
+    one that begins with a close refused where 100 are held, whose three requests are
+    answered so too, the verdict being of the first), and is
     judged after each of its steps and once more. (A
-    verdict that a register's finding answers for would be held to that finding and to no
+    verdict that a register's finding answers for is held to that finding and to no
     other; one of FN-AK's, to the last symbol.)"""
     played, steps = judged_strictly(key)
     said = [(step, verdict) for step in steps for verdict in step.unattributed]
     assert [stated(verdict, step) for step, verdict in said] == [line for _whose, line in STANDS[key]]
     assert played.judged > len(key.split(reach.SEPARATOR))
-    if key in NOTHING_SENT:
+    if key in NOTHING_SENT + REFUSED_BESIDE_A_CLOSE:
         calls = [step for step in steps if step.kind == 'call']
+        held, sides = (0.0, ['BUY'] * len(calls)) if key in NOTHING_SENT else (100.0, ['SELL', 'BUY', 'BUY'])
         assert played.orders == 0 and len(calls) == len(key.split(reach.SEPARATOR)) - 2
+        assert [asked.action.side for asked in calls] == sides
         for asked in calls:
-            assert asked.received == () and asked.action.side == 'BUY'
-            assert not asked.report.ok and asked.report.not_submitted and asked.before.truth[X.conid] == 0.0
+            assert asked.received == ()
+            assert not asked.report.ok and asked.report.not_submitted and asked.before.truth[X.conid] == held
+        if key in REFUSED_BESIDE_A_CLOSE:
+            # The verdict is of the close, the first request, and of nothing else; what is asked again is the
+            # open (the intent of the second request, and not the close's).
+            assert [step for step, _verdict in said] == calls[:1]
+            assert calls[2].action.intent == calls[1].action.intent != calls[0].action.intent
     else:
         assert played.orders >= 1
     for (step, verdict), (whose, _line) in zip(said, STANDS[key]):
@@ -4033,18 +4083,18 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     failed read is left as it was (decisions 6, 7 and 69: a position that is no number is
     the executor component's to inject).
 
-    A SYMBOL NOBODY HAS PLANNED: 134 lines. 97 are held to the request they name, by the
+    A SYMBOL NOBODY HAS PLANNED: 133 lines. 97 are held to the request they name, by the
     tests above; fifteen of those are the reduction coordinator's, of an order this client
     did not place (the owner's decision 12, D37 and D38), and are held to a second client
     connected by hand; sixteen are of a direct order that contradicts itself (decision 6),
     held to five requests made for the ledger of the trunk of fast-batch-26; one is the
-    reach that trunk LOST, held again by BUG-44's own example. THIRTY-SEVEN rest on reading
+    reach that trunk LOST, held again by BUG-44's own example. THIRTY-SIX rest on reading
     alone, and are named here so that they are a list and not a feeling. Eight were there
     before: each needs something the simulated gateway does not have (a second account, an
     order it reports in an OCA group, an order that has ended in its open-orders answer, a
     leg it ends inside the call while the entry stands, a read of every client's orders
     that it answers at the boot and not later), a database the code under test did not make,
-    or a configuration the service does not understand (no World has one). Twenty-nine
+    or a configuration the service does not understand (no World has one). Twenty-eight
     came with the trunk of fast-batch-26, and nobody has made what they name: an opening
     half that RAISES after its reducing half was placed (BUG-184: ten lines, of which one
     is the journal's; no request that raises with no fault was found); a proposal named by
@@ -4055,11 +4105,14 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     direct order that contradicts itself before any connection has completed its positions
     sync, or whose judging raises (three); the bookkeeping after an accepted stop raising
     (BUG-224: two); a login that does not manage the account (decision 66), a service
-    whose start left a finding (decision 15), a refusal remembered for ANOTHER intent, an
+    whose start left a finding (decision 15), an
     order the gate refuses whose position the broker reports during the waits before the
     refusal (the catalogue has a broker whose report is late; the sequences that were tried
     with it do not get there), and the second branch whose reach that trunk lost (a value
-    no rate converts).
+    no rate converts). (They were twenty-nine, and the list began with a refusal remembered
+    for ANOTHER intent: its line said that no sequence was known. Five symbols of the
+    catalogue take that branch, where the open-orders request goes unanswered, and the line
+    carries them as its probe: a line that can be a measurement is one.)
 
     OUT OF SCOPE, with no cell of the table to show for it: 165 lines. 20 are held to the
     request they name (what the design leaves out of the loop, made by hand above, which
@@ -4078,7 +4131,6 @@ def test_the_lines_that_nothing_plays_are_counted_by_what_holds_them():
     assert by_request - unplanned == {E + 'subscribe_place_order_direct :: if ensure_tif(order) #1 -> true'} <= table
     assert len(by_request & unplanned) == 97
     assert [name for name in lines if name in unplanned and name not in by_request] == [
-        'Trader._run_order_intent :: if remembered.get(intent_id) != fingerprint #1 -> true',
         'Trader._run_order_intent :: if is_exit(bound.arguments) is not True #1 -> false',
         'Trader._run_order_intent :: if again #1 -> true',
         'Trader._run_order_intent :: if await reopened_for_an_exit(journal, prior) #1 -> true',
