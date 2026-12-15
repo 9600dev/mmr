@@ -59,11 +59,17 @@ class _ExitAwareConsole(Console):
         every position after that write open and unprotected: an agent helper
         that stopped waiting and ended its `docker exec`, a `| head`. With
         ``_finish_despite_closed_output`` set, the console goes quiet, the exit
-        status is 1 and the command goes on to its last close."""
+        status is 1 and the command goes on to its last close - and ENDS there,
+        as it would have ended here (``_closed_output_was_met``): the console
+        stays quiet and stdout points at devnull from now on, so no later
+        write of this process can fail, and a REPL session that went on would
+        run its next commands with nobody able to see what they do."""
+        global _closed_output_was_met
         _set_exit_code(1)
         if not _finish_despite_closed_output:
             super().on_broken_pipe()             # quiet, stdout to devnull, SystemExit(1): as it was
             return
+        _closed_output_was_met = True
         self.quiet = True
         try:
             # What Rich does before it exits, so that the interpreter's own
@@ -82,6 +88,10 @@ console = _ExitAwareConsole()
 # back by _closed_output_ends_nothing_after_consent whatever the handler did -
 # the next command of a REPL session ends at a closed stream like every other.
 _finish_despite_closed_output = False
+# True when a write of that liquidation found its stream closed and the command
+# went on: once the handler has returned, the process ends as Rich would have
+# ended it at that write (SystemExit(1)) - only later, after the last close.
+_closed_output_was_met = False
 
 # Module-level flag set per dispatch() call
 _json_mode = False
@@ -5080,16 +5090,33 @@ def _report_orders_left_working(mmr: MMR, placed_by_this_command=()) -> Optional
 def _closed_output_ends_nothing_after_consent(handler):
     """For the handler of `close-all-positions`: whatever it did - returned,
     raised, was ended - ``_finish_despite_closed_output`` is False afterwards.
-    The handler sets it once it has its confirmation."""
+    The handler sets it once it has its confirmation.
+
+    A closed stream that was met while the flag was set did not end the
+    command where it was met. It ends it HERE, once the handler has returned -
+    after the last close and the closing report - with what Rich's console
+    raises at a broken pipe, SystemExit(1). One-shot, that is the exit status
+    the command had anyway. In a REPL session it is what ends the session
+    before its next command: the console went quiet and stdout was pointed at
+    devnull, so no later write can fail, and a session that went on would
+    carry out whatever is typed next - an opening order included - unseen.
+    Before this change the session ended at the failed write.
+
+    An exception the handler raised is not replaced: it goes out as it is."""
     import functools
 
     @functools.wraps(handler)
     def handled(*args, **kwargs):
-        global _finish_despite_closed_output
+        global _finish_despite_closed_output, _closed_output_was_met
+        _closed_output_was_met = False
         try:
-            return handler(*args, **kwargs)
+            result = handler(*args, **kwargs)
         finally:
             _finish_despite_closed_output = False
+            met, _closed_output_was_met = _closed_output_was_met, False
+        if met:
+            raise SystemExit(1)
+        return result
     return handled
 
 

@@ -20,7 +20,12 @@ command runs:
   (`portfolio`), and `close-all-positions` itself before its confirmation -
   where nothing has been cancelled yet;
 * the permission does not outlive the handler: whatever the handler did, the
-  next command of the same process ends at a closed stream again.
+  next command of the same process ends at a closed stream again;
+* a liquidation that met a closed stream ENDS the process once its last close
+  and its closing report are done - as the failed write always did, only later:
+  a REPL session does not go on to its next command with nobody able to see
+  what it does (the console stays quiet and stdout points at devnull, so no
+  later write could end it).
 """
 from __future__ import annotations
 
@@ -28,6 +33,7 @@ import contextlib
 import io
 import logging
 import os
+import shlex
 import sys
 from unittest import mock
 
@@ -113,6 +119,37 @@ def run_into(argv, sdk, *, stdout=None, stderr=None) -> int:
             code = ex.code if isinstance(ex.code, int) else (0 if ex.code is None else 1)
         assert not attempts
     return code
+
+
+def session_into(lines, sdk, *, stdout) -> tuple:
+    """A REPL session: what ``repl()`` does with each line it reads - parse it,
+    ``dispatch`` it, go on while that answers True - in ONE process, on ONE
+    standard output, with NOTHING put back between two commands (the console's
+    ``quiet`` least of all: ``run_into`` resets it for the next test, a session
+    does not). (what ended the session - a SystemExit's code, or None when the
+    lines ran out - , the commands that were dispatched)."""
+    ended_by, dispatched = None, []
+    with harness._MAIN, contextlib.ExitStack() as stack:
+        attempts = stack.enter_context(harness.sealed())
+        stack.enter_context(mock.patch.dict(os.environ, {'MMR_NO_CONTAINER_PROXY': '1', 'COLUMNS': '400'}))
+        stack.enter_context(harness._a_configuration_of_its_own())
+        stack.enter_context(mock.patch.object(sys, 'stdin', ScriptedStdin('')))
+        stack.enter_context(mock.patch.object(cli, '_exit_code', 0))
+        stack.enter_context(mock.patch.object(cli, '_json_mode', False))
+        stack.enter_context(mock.patch.object(cli, '_interactive', False))
+        stack.enter_context(mock.patch.object(cli.console, 'quiet', False))     # put back AFTER the session
+        stack.enter_context(mock.patch.object(sys, 'stdout', stdout))
+        stack.enter_context(mock.patch.object(sys, 'stderr', io.StringIO()))
+        try:
+            for line in lines:
+                args = PARSER.parse_args(shlex.split(line))
+                dispatched.append(line)
+                if not cli.dispatch(sdk, args):
+                    break
+        except SystemExit as ex:
+            ended_by = ex.code
+        assert not attempts
+    return ended_by, dispatched
 
 
 def _account(pipe: Pipe, *, reader_goes='at the cancel-all', **more) -> AccountRpc:
@@ -290,6 +327,72 @@ def test_the_next_command_of_the_same_process_ends_at_a_closed_stream_again(pipe
         assert len(rpc.made('get_portfolio_summary')) == reads_before + 1
     finally:
         second.done()
+
+
+# --------------------------------------------------------------------------- the process ends after the last close
+
+NEXT_COMMANDS = ['buy F --market --quantity 10', 'cancel-all', 'close-all-positions --yes', 'portfolio']
+
+
+@pytest.mark.parametrize('then', NEXT_COMMANDS)
+def test_a_session_whose_liquidation_met_a_closed_stream_ends_before_its_next_command(pipe, then):
+    """The pin. One process, one standard output, nothing reset in between: a
+    liquidation whose reader goes away at the cancel-all, then another command.
+    Before the unit the session ended at the liquidation's failed write. With
+    the liquidation finishing its closes and the session going on, the console
+    was quiet and stdout pointed at devnull - no later write could fail - and
+    the next command was carried out unseen: `buy F` placed an OPENING order,
+    `cancel-all` cancelled, a second liquidation sent two more closes. Now the
+    session ends once the liquidation has sent its last close, and the next
+    command makes no request at all."""
+    rpc = _account(pipe)
+    ended_by, dispatched = session_into(['close-all-positions --yes', then], sdk_over(rpc), stdout=pipe.writer)
+    assert every_close_once(rpc) and len(rpc.made('cancel_all')) == 1       # the liquidation, whole
+    assert ended_by == 1 and dispatched == ['close-all-positions --yes']
+    # Request for request what the liquidation makes by itself: nothing was added by `then`.
+    alone_pipe = Pipe()
+    try:
+        alone = _account(alone_pipe)
+        session_into(['close-all-positions --yes'], sdk_over(alone), stdout=alone_pipe.writer)
+    finally:
+        alone_pipe.done()
+    assert rpc.names == alone.names and rpc.names.count('place_order_simple') == 3
+    assert rpc.names.count('get_portfolio_summary') == 1 and rpc.names.count('cancel_all') == 1
+
+
+def test_a_session_whose_liquidation_was_read_to_its_end_goes_on(pipe):
+    """The control: with somebody reading, the liquidation ends nothing and the
+    next command of the session is carried out."""
+    rpc = _account(pipe, reader_goes='never')
+    ended_by, dispatched = session_into(['close-all-positions --yes', 'cancel-all'], sdk_over(rpc),
+                                        stdout=pipe.writer)
+    assert ended_by is None and len(dispatched) == 2
+    assert every_close_once(rpc) and len(rpc.made('cancel_all')) == 2
+
+
+def test_the_process_is_ended_only_after_the_closing_report_and_the_last_read(pipe):
+    """It ends where the handler ends and no earlier: after a cancel-all that
+    raised, the closes AND the one read of the orders left working are done
+    before the SystemExit."""
+    rpc = AccountRpc(BOOK, working=STOPS)
+
+    def cancel_all():
+        pipe.close_reader()
+        raise TimeoutError('RPC cancel_all timed out after 30s')
+    rpc.answers['cancel_all'] = cancel_all
+    ended_by, _ = session_into(['close-all-positions --yes', 'portfolio'], sdk_over(rpc), stdout=pipe.writer)
+    assert ended_by == 1 and every_close_once(rpc)
+    assert rpc.names[-1] == 'get_trades' and len(rpc.made('get_portfolio_summary')) == 1
+
+
+def test_an_exception_of_the_handler_is_not_replaced_by_the_ending(pipe):
+    """A closed stream was met and then a close raised something no handler
+    holds: that goes out as it is, and the mark does not stay for the next call."""
+    rpc = _account(pipe)
+    rpc.answers['place_order_simple'] = mock.Mock(side_effect=KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        session_into(['close-all-positions --yes'], sdk_over(rpc), stdout=pipe.writer)
+    assert cli._closed_output_was_met is False and cli._finish_despite_closed_output is False
 
 
 def test_a_status_that_cannot_be_written_is_swallowed_only_inside_the_liquidation():
