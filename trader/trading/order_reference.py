@@ -43,9 +43,10 @@ def order_owner(order_ref) -> str:
     make it an admissible owner. ``TradeExecutioner.place_order`` refuses an
     OPENING order under one before it asks - the refusal that site's own
     spelling of the rule produced by raising. Everything else under such a
-    label (any order on the expressive path, an exit on either) still meets
-    ``reserve_broker_order``, which fails on it only after it has journaled
-    the reservation: before this function existed, and now.
+    label (any order on the expressive path, an exit on either) meets
+    ``Trader.prepare_broker_order``, which fails on it before anything is
+    cancelled or journaled for the order (owner decision 4; until then it
+    failed in ``reserve_broker_order``, after the reservation was journaled).
 
     What this does NOT settle: a label longer than the broker reference can
     carry is cut by ``reserve_broker_order`` after the gate has counted, so

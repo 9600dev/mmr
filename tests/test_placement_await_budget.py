@@ -251,6 +251,10 @@ CENSUS = [
     # removing the restore marker: a local file
     ('Trader.acknowledge_restore_marker', 'asyncio.to_thread(acknowledge_restore_marker)', 1, None, NOTHING),
     # ---- nothing to wait for
+    # the coroutine of Trader.prepare_broker_order(...): the refusals of reserve_broker_order that
+    # write nothing, asked before coordination's first cancel as well (owner decision 4). Its one
+    # wait is Trader._floor_order_ids, whose rows are above: no wait was added, one is made earlier
+    ('TradeExecutioner._coordinate_reduction', 'prepared', 1, 0.0, INSIDE),
     # the coroutines of Trader.reserve_broker_order(...) and Trader.unreserve_broker_order(...)
     ('TradeExecutioner.subscribe_place_order_direct', 'reservation', 1, 0.0, INSIDE),
     ('TradeExecutioner.subscribe_place_order_direct', 'released', 1, 0.0, INSIDE),

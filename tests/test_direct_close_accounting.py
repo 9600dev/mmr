@@ -100,7 +100,11 @@ def _position_gone_when_the_cancel_lands(stack):
 
 # failure -> (set it up, journal status, orders reserved, the trader states nothing was sent, the sentence)
 FAILURES = {
-    'no-order-id': (lambda stack: stack.broker.no_order_id(), 'REJECTED', 0, True, SHORT),
+    # (No order id to be had was the first row until it was asked BEFORE the first cancel -
+    # owner decision 4: that refusal cancels nothing now and has no exit to name. Its place is
+    # taken by another failure that follows the cancel and reserves nothing.)
+    'position-unreadable-after-the-cancel': (
+        lambda stack: stack.broker.position_unreadable_after_cancel(), 'RETRYABLE', 0, True, SHORT),
     'position-gone-after-the-cancel': (_position_gone_when_the_cancel_lands, 'RETRYABLE', 0, True, SHORT),
     'receipt-lost': (lambda stack: stack.broker.lose_receipt(lambda sent: sent.order_type == 'MKT'),
                      'UNKNOWN', 1, False, UNKNOWN_OUTCOME),
@@ -120,9 +124,9 @@ FAILURES = {
 async def test_a_failed_direct_close_states_what_it_knows_and_names_every_exit_it_cancelled(tmp_path, failure, book):
     """The operator's exits are working on 100 shares; `mmr close` cancels them and fails.
 
-      refused before anything was reserved    the trader states it (not_submitted), and the
-      (no order id; the position gone at      sentence does not call the outcome unknown
-      the re-count)
+      failed before anything was reserved     the trader states it (not_submitted), and the
+      (the position unreadable, or gone,      sentence does not call the outcome unknown
+      at the re-count)
       no receipt for the send                 nothing is stated, and the sentence says the
                                               outcome is unknown - it is
 
@@ -351,7 +355,7 @@ async def test_a_request_waiting_for_the_lock_finds_nothing_of_the_failed_close_
     broker = stack.broker
     try:
         (stop_id,) = await _place_book(stack, 'one-exit')
-        broker.no_order_id()
+        broker.position_unreadable_after_cancel()        # the close fails after its cancel; nothing is sent
         close, later = await asyncio.gather(
             _close(stack),
             stack.api.place_standalone_order(other(), 'SELL', 50, 'STP', client_intent_id='later'))   # no stop price
@@ -540,7 +544,11 @@ async def test_a_refused_direct_order_sent_without_an_intent_id_names_the_intent
     none still gets one - the trader claims the request under an id of its own - and until
     BUG-30 was repaired only the reply of a PLACED order carried it: a refusal filed
     REJECTED in the journal answered with no id, so its row could not be found from the
-    reply."""
+    reply.
+
+    The refusal is "no order id to be had", which is known before anything is cancelled for
+    the close (owner decision 4): the operator's stop is still working and the reply names
+    no order. (It used to cancel the stop first, and named it.)"""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     try:
         (stop_id,) = await _place_book(stack, 'one-exit')
@@ -553,7 +561,8 @@ async def test_a_refused_direct_order_sent_without_an_intent_id_names_the_intent
         assert result.client_intent_id.startswith('simple:') and result.client_intent_id in result.error
         row = stack.journal(result.client_intent_id)
         assert (row['status'], row['orders']) == ('REJECTED', [])
-        assert names_order(result, stop_id)
+        assert stack.broker.cancels == [] and stack.broker.status(stop_id) == 'Submitted'
+        assert not names_order(result, stop_id) and 'Working exit' not in str(result.error)
     finally:
         stack.close()
 

@@ -704,9 +704,11 @@ def _lost_silently_cells():
                 continue        # the direct path returns the receipt; it does not wait for a verdict
             for book in BOOKS:
                 marks = ()
-                if path != 'protect' and failure != 'lost':
+                if path != 'protect' and failure == 'rejected':
                     # 'lost' asks only that what is gone is NAMED, and it is (BUG-05, fixed);
-                    # the other two ask for it back, which only `protect` does
+                    # 'refused' holds on every door since nothing is cancelled before a refusal
+                    # that can be known in advance (owner decision 4, first sentence);
+                    # 'rejected' asks for it back, which only `protect` does
                     marks = (pytest.mark.xfail(strict=True, reason=N1_PUT_BACK),)
                 yield pytest.param(path, failure, book, marks=marks, id=f'{path}-{failure}-{book}')
 
@@ -763,22 +765,28 @@ async def test_a_failed_replacement_never_loses_protection_silently(tmp_path, pa
 async def test_failing_to_account_for_the_cancelled_exits_never_replaces_the_failure_itself(tmp_path):
     """The close fails, and then the code that accounts for the exits it cancelled fails as
     well. The caller still gets the failure of the close - not an exception from the RPC and
-    not a success - and is told that working exits were cancelled."""
+    not a success - and is told that working exits were cancelled.
+
+    The close fails AFTER its cancels, having sent nothing: the position cannot be read once
+    the exits are gone. (It used to be refused for want of an order id; that refusal now
+    comes before any cancel - owner decision 4 - and has nothing to account for.)"""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     broker = stack.broker
     try:
-        await _place_book(stack, 'two-exits')
+        before = await _place_book(stack, 'two-exits')
 
         async def the_accounting_fails(*args, **kwargs):
             raise RuntimeError('journal unavailable')
 
         stack.trader._account_for_displaced = the_accounting_fails
-        broker.no_order_id()
+        broker.position_unreadable_after_cancel()
 
         result = await _replace(stack, 'close')
 
         assert not result.is_success()
-        assert 'order ID allocation' in str(result.error), 'the reason the close failed is gone from the reply'
+        assert sorted(broker.cancels) == sorted(before)
+        assert 'broker inventory unreadable after cancellation' in str(result.error), (
+            'the reason the close failed is gone from the reply')
         assert 'CANCELLED' in str(result.error) and 'journal unavailable' in str(result.error)
         assert broker.sent[2:] == []
     finally:
@@ -790,21 +798,51 @@ async def test_failing_to_account_for_the_cancelled_exits_never_replaces_the_fai
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('failure', ['refused', 'rejected'])
-async def test_two_cancelled_exits_are_both_put_back_and_the_reply_lists_both(tmp_path, failure):
-    """A strategy's stop for 60 and its take-profit for 40; its trailing stop for all 100
-    cancels both and is then refused (no order id: nothing was sent) or rejected by the
-    broker. Both exits are working again, each a NEW order on its own terms under the intent
-    that put it back, and the reply lists both new ids. Put back only the first and the
-    other is neither working nor reported lost, while the reply still reads 're-placed'."""
+async def test_a_replacement_refused_for_want_of_an_order_id_cancels_neither_of_two_exits(tmp_path):
+    """A strategy's stop for 60 and its take-profit for 40; its trailing stop for all 100 gets
+    no order id. That is known before anything is cancelled for it (owner decision 4: "no
+    exit cancelled before every refusal knowable in advance has passed"): no cancel request
+    is written, both exits are the orders they were - same ids, same terms - and the reply
+    names no order. (Until then the trailing stop cancelled both, was refused, and both were
+    put back as new orders: the 'refused' half of the test below.)"""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     broker = stack.broker
     try:
         before = await _place_book(stack, 'two-exits', owner=STRATEGY)
-        if failure == 'refused':
-            broker.no_order_id()
-        else:
-            broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.reject())
+        broker.no_order_id()
+
+        result = await stack.api.place_standalone_order(
+            audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5, order_ref=STRATEGY, client_intent_id='swap')
+
+        assert not result.is_success() and 'order ID allocation' in str(result.error)
+        assert result.not_submitted is True
+        assert broker.cancels == []
+        assert [broker.status(order_id) for order_id in before] == ['Submitted', 'Submitted']
+        assert {s.order_id: (s.order_type, s.action, s.quantity, s.aux_price, s.limit_price)
+                for s in broker.working(audit())} == before
+        assert len(broker.sent) == len(before)
+        assert 're-placed' not in result.error and 'CANCELLED' not in result.error
+        assert not any(names_order(result.error, order_id) for order_id in before)
+        assert stack.trader.executioner.pop_displaced() == []
+        assert broker.working(other()) == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['rejected'])
+async def test_two_cancelled_exits_are_both_put_back_and_the_reply_lists_both(tmp_path, failure):
+    """A strategy's stop for 60 and its take-profit for 40; its trailing stop for all 100
+    cancels both and is then rejected by the broker. Both exits are working again, each a NEW
+    order on its own terms under the intent that put it back, and the reply lists both new
+    ids. Put back only the first and the other is neither working nor reported lost, while
+    the reply still reads 're-placed'. (A trailing stop refused for want of an order id used
+    to be the second case here; it no longer cancels anything - the test above.)"""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        before = await _place_book(stack, 'two-exits', owner=STRATEGY)
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.reject())
 
         result = await stack.api.place_standalone_order(
             audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5, order_ref=STRATEGY, client_intent_id='swap')

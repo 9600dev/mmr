@@ -5446,8 +5446,33 @@ class Trader():
         except Exception as ex:
             self._order_ids_not_floored(ex, in_memory)
 
-    async def reserve_broker_order(self, order: Order, is_exit: bool = False,
+    async def prepare_broker_order(self, order: Order, is_exit: bool = False,
                                    contract: Optional[Contract] = None) -> None:
+        """Every refusal of a broker order that can be known before anything
+        is cancelled or written for it, in the order reserve_broker_order made
+        them: the in-memory journal authorizes no opening, a foreign broker
+        reference must be a verified modification, there is an order id to be
+        had, and the owner label can carry the request's id.
+
+        Reduction coordination calls this immediately BEFORE ITS FIRST CANCEL
+        (owner decision 4: "no exit cancelled before every refusal knowable in
+        advance has passed"). They used to be met only inside
+        reserve_broker_order, after coordination had cancelled the caller's
+        working exits for the order: a close refused for want of an order id
+        left the position with neither its stop nor the close (BUG-05,
+        BUG-30). reserve_broker_order runs it too, first thing, for whatever
+        order it is handed - so an order coordination cancelled nothing for,
+        and any other caller, meets these refusals where it always did, and
+        an order coordination has cut down is asked again as it is then.
+
+        It WRITES NOTHING: no journal row, no cache, not the order's
+        reference, not the order's id. The id is TAKEN from the gateway's
+        sequence here and GIVEN to the order where it is reserved
+        (``_order_id_taken``): an order still reaches its reservation with no
+        id of its own, and is handed over under its id once. An id taken for
+        an order whose placement then fails before its reservation - after
+        its cancel - is simply not used: nothing was written or sent under
+        it, and the next order takes its own."""
         intent_id = _CURRENT_INTENT.get()
         if not intent_id:
             return
@@ -5497,7 +5522,11 @@ class Trader():
                        and trade.order.totalQuantity == order.totalQuantity]
             if len(matches) != 1:
                 raise ValueError('foreign broker reference is not a verified same-quantity modification')
-        if not order.orderId:
+        taken = getattr(self, '_order_id_taken', None)
+        if not order.orderId and (taken is None or taken[0] is not self.client.ib or taken[2] is not order):
+            # No id is waiting for THIS order on this connection. (One taken
+            # for another order, or on an earlier connection, is dropped: it
+            # was never written or sent.)
             await self._floor_order_ids()
             allocated_id = self.client.ib.client.getReqId()
             # IB.placeOrder treats zero as unallocated, so never reserve it.
@@ -5506,7 +5535,44 @@ class Trader():
             if (not isinstance(allocated_id, int) or isinstance(allocated_id, bool)
                     or allocated_id <= 0):
                 raise ValueError('broker order ID allocation requires a positive integer')
-            order.orderId = allocated_id
+            self._order_id_taken = (self.client.ib, allocated_id, order)
+        # Whether the owner label can take the request's id: the questions
+        # reserve_broker_order's stamp asks, asked here, before anything is
+        # written. A label that is not text fails on one of these lines with
+        # the error it always failed with - it used to fail only after the
+        # reservation had been journaled.
+        label = order.orderRef
+        bare = isinstance(label, str) and label.endswith('|mmr:')
+        if bare:
+            label = label[:-len('|mmr:')]
+        if bare or '|mmr:' not in label:
+            suffix = f'|mmr:{intent_id}'
+            if len(suffix.encode()) > 200:
+                raise ValueError('client_intent_id is too long for broker recovery identity')
+            label.encode()
+
+    async def reserve_broker_order(self, order: Order, is_exit: bool = False,
+                                   contract: Optional[Contract] = None) -> None:
+        intent_id = _CURRENT_INTENT.get()
+        if not intent_id:
+            return
+        # The refusals that need no write, and an order id. Reduction
+        # coordination has asked them already when it cancelled anything for
+        # this order; asked here they are the same questions about the order
+        # as it is now (the id taken then is still waiting, so none is taken
+        # again), and every other order meets them where it always did.
+        await self.prepare_broker_order(order, is_exit=is_exit, contract=contract)
+        if not order.orderId:
+            # Given to the order here, where it is reserved. No await between
+            # prepare_broker_order's answer and this line: the id that is
+            # waiting was taken for this order, on this connection.
+            taken = getattr(self, '_order_id_taken', None)
+            self._order_id_taken = None
+            if taken is None:       # not reachable: prepare_broker_order has just answered for it
+                raise ValueError('broker order ID allocation requires a positive integer')
+            order.orderId = taken[1]
+        from trader.data.server_order_journal import EmergencyOrderJournal
+        broker_reference = split_order_reference(order.orderRef)[1] or intent_id
         journal = _CURRENT_JOURNAL.get() or await asyncio.to_thread(self.server_order_journal)
         metadata = (dict(conid=contract.conId, action=order.action,
                          quantity=num(order.totalQuantity), is_exit=is_exit,
@@ -5562,15 +5628,14 @@ class Trader():
         # position twice and its reservation was never retired (BUG-191). The
         # bare marker is taken off and the label gets its id like any other,
         # inside the same 255 bytes. Only the reference changes. (A label
-        # that is not text is not looked at: it fails below as it always did.)
+        # that is not text never gets here: prepare_broker_order refused it.)
         label = order.orderRef
         bare = isinstance(label, str) and label.endswith('|mmr:')
         if bare:
             label = label[:-len('|mmr:')]
         if bare or '|mmr:' not in label:
+            # (That the id fits was asked by prepare_broker_order, above.)
             suffix = f'|mmr:{intent_id}'
-            if len(suffix.encode()) > 200:
-                raise ValueError('client_intent_id is too long for broker recovery identity')
             prefix = label.encode()[:max(0, 255 - len(suffix.encode()))].decode(errors='ignore')
             order.orderRef = prefix + suffix
 

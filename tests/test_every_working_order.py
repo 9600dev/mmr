@@ -819,7 +819,9 @@ class TestWhatCoordinationReads:
             (RUNTIME, 'Trader.aggregate_position_value'): 1,                   # the reading that is kept
             (RUNTIME, 'Trader._visible_working'): 1,                           # the reservation reader
             (RUNTIME, 'Trader.settle_order_reservation'): 1,
-            (RUNTIME, 'Trader.reserve_broker_order'): 1,                       # the resize alias check
+            # the resize alias check: one of the refusals that write nothing, which are a function
+            # of their own since fix unit D35 (asked before coordination's first cancel as well)
+            (RUNTIME, 'Trader.prepare_broker_order'): 1,
         }
 
     def test_the_concentration_check_is_asked_in_the_two_open_branches_and_nowhere_else(self):

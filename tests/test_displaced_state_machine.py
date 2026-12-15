@@ -16,8 +16,13 @@ request on two held instruments -
 
     accepted                    placed and working
     refused before the broker   malformed: refused before reduction coordination runs
-    refused after coordination  the gateway hands out no order id: the caller's own
-                                working exits have been cancelled, nothing was sent
+    refused after coordination  the position cannot be read once the caller's own
+                                working exits have been cancelled: nothing was sent
+                                (until the order id was asked for BEFORE the first
+                                cancel - owner decision 4 - "the gateway hands out no
+                                order id" was this failure; it cancels nothing now)
+    no order id                 the gateway hands out no order id: refused before
+                                anything is cancelled for the order
 
 and between requests the exchange may fill a working order. After every
 request these must hold:
@@ -32,7 +37,12 @@ request these must hold:
      it on its own terms for what was left of it. A request cancels all of the
      caller's working exits, and the sequences here leave two of them working
      often enough that a reply naming one of two, a restore of one of two and a
-     record of one of two each fail this machine.
+     record of one of two each fail this machine;
+  6. a request that cancelled a working exit and then FAILED met a failure
+     that could not be known before the cancel - an unconfirmed cancel, the
+     position unreadable or nothing free after it, the send, the broker's
+     verdict - and no other (owner decision 4: "no exit cancelled before every
+     refusal knowable in advance has passed").
 
 With the expressive path in the mix the machine found BUG-05 (the record of
 what a placement cancelled outlived it, and a later refused request for another
@@ -63,9 +73,22 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, 
 from staged_broker import TERMINAL, audit, names_order, other, staged_stack
 
 _INSTRUMENTS = st.sampled_from(['AUDIT', 'OTHER'])
-_OUTCOMES = st.sampled_from(['accepted', 'refused-before-the-broker', 'refused-after-coordination'])
+_OUTCOMES = st.sampled_from(['accepted', 'refused-before-the-broker', 'refused-after-coordination',
+                             'no-order-id'])
 _SHARES = st.sampled_from([0.25, 0.5, 1.0])          # of what is held
 _STOPS = st.sampled_from([6.5, 7.25, 8.0])
+
+
+# The failures that may FOLLOW a cancel, by the words they are filed by: every other refusal
+# of a placement can be known before anything is cancelled for it, and is (owner decision 4).
+_FOLLOWS_A_CANCEL = (
+    'competing reduction cancellation not confirmed',        # a cancel that is not confirmed
+    'broker inventory unreadable after cancellation',        # the position unreadable after the cancel
+    'reduction already filled or reserved',                  # the recount finds nothing free
+    'did not return a receipt',                              # the send, the receipt
+    'IB REJECTED',                                           # the broker's own verdict on the replacement
+    'is NOT working',                                        # ... or the replacement ended
+)
 
 
 class DisplacedRecordMachine(RuleBasedStateMachine):
@@ -98,11 +121,15 @@ class DisplacedRecordMachine(RuleBasedStateMachine):
         sent_before, cancels_before = len(broker.sent), len(broker.cancels)
         there_before = set(broker.trades)
         if outcome == 'refused-after-coordination':
+            broker.position_unreadable_after_cancel()
+        elif outcome == 'no-order-id':
             broker.no_order_id()
         try:
             result = self.loop.run_until_complete(send(contract))
         finally:
             broker._id_refusals.clear()                 # a refusal that was not reached must not linger
+            # a failure that was not reached (the request cancelled nothing) must not linger
+            broker._dark_after_cancel, broker._dark_reads = False, 0
         self.calls += 1
         new = broker.sent[sent_before:]
         cancelled_now = {broker.record(order_id) for order_id in broker.cancels[cancels_before:]
@@ -127,6 +154,18 @@ class DisplacedRecordMachine(RuleBasedStateMachine):
                 f'for {name}, which is flat')
         if outcome != 'accepted' and not result.is_success():
             assert all(order.con_id == contract.conId for order in new)
+
+        # 6. a request that cancelled a working exit and then failed met a failure that could
+        #    not be known before the cancel (owner decision 4): one that follows it by its nature
+        #    (a position-crossing order whose reduction went out is not such a request: the
+        #    order it cancelled FOR was sent, and what failed is its opening remainder)
+        asked_for_was_sent = any((order.order_type, order.action) == wanted for order in new)
+        if (not result.is_success() and not asked_for_was_sent
+                and any(order_id in there_before for order_id in broker.cancels[cancels_before:])):
+            assert any(words in str(result.error) for words in _FOLLOWS_A_CANCEL), (
+                f'request {self.calls} ({wanted[0]} {symbol}, {outcome}) cancelled '
+                f'{broker.cancels[cancels_before:]} and then failed with a refusal that could have been '
+                f'known before it: {result.error!r}')
 
         # 5. every exit this request cancelled is named in its reply, or was put back by it for
         #    what was left of it - ALL of them: coordination cancels every working exit of the caller

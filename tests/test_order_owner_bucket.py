@@ -58,10 +58,11 @@ after the gate has counted - its rows are stamped with the cut name and
 counted under the whole one, on both paths. And a caller that changes its
 label per order still has one bucket per label.
 
-NOT fixed either, found on the way and in no register (a strict xfail at the
-end of the file): on the expressive path - and for a blank label that is not
-text on either path - an order under a label that is not text still fails only
-AFTER its reservation is journaled.
+Found on the way, in no register, and repaired since (fix unit D35, owner
+decision 4; the test at the end of the file, a strict xfail until then): on
+the expressive path - and for a blank label that is not text on either path -
+an order under a label that is not text failed only AFTER its reservation was
+journaled. It is refused before anything is written now.
 """
 
 from __future__ import annotations
@@ -870,8 +871,15 @@ def test_no_order_path_module_spells_the_owner_rule_for_itself(source):
 
 
 # --------------------------------------------------------------------------
-# NOT fixed, and in no register: a label that is not text meets the reservation
+# A label that is not text met the reservation (in no register; repaired by D35)
 # --------------------------------------------------------------------------
+#
+# REPAIRED (fix unit D35, owner decision 4: "no exit cancelled before every
+# refusal knowable in advance has passed"): whether the label can carry the
+# request's id is asked by Trader.prepare_broker_order, before anything is
+# cancelled for the order and before anything is journaled, so such an order
+# is refused with nothing left behind. The test below was a strict xfail until then; what
+# follows is the finding as it was written.
 #
 # Trader.reserve_broker_order journals the reservation and then asks
 # `'|mmr:' not in order.orderRef`, which raises for a label that is not text.
@@ -904,13 +912,6 @@ _MEETS_THE_RESERVATION = [
 ]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'NEW FINDING of the U26 review (2026-12-13), in no register, decision needed (no number yet): '
-    'Trader.reserve_broker_order fails on a label that is not text AFTER it has journaled the '
-    'reservation, so the order is not sent, is answered UNKNOWN and leaves an unsettled reservation '
-    'that the next exit on the instrument is clamped or deferred by - any order on the expressive '
-    'path, an opening order under a blank non-text label on the direct path, an EXIT on both. '
-    'The same before and after the BUG-26 repair'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('name', 'path', 'action', 'held', 'label'), _MEETS_THE_RESERVATION,
                          ids=[row[0] for row in _MEETS_THE_RESERVATION])

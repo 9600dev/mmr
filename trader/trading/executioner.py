@@ -983,6 +983,35 @@ class TradeExecutioner():
                 f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: all {abs(held):g} held '
                 f'are reserved by working reductions owned elsewhere [{competing_orders}]{claims}; '
                 f'that owner must retire them (or cancel them explicitly) before this close{elsewhere}{reread_note}')
+        if own:
+            # Owner decision 4: "no exit cancelled before every refusal
+            # knowable in advance has passed". The caller's own working
+            # orders are about to be cancelled for this order, and two kinds
+            # of refusal used to be met only after that - the exits were
+            # gone and the order that replaced them was never sent (BUG-05,
+            # BUG-30). Both are made here, immediately before the first
+            # cancel, and only when there is a cancel to make: in every other
+            # pass nothing moves.
+            #
+            # The side of the position. The recount below refuses an order
+            # on the side this position does not reduce; the position just
+            # read already says it, so the same refusal is made here, in the
+            # same words. Not earlier: an order on that side that FITS beside
+            # what is reserved returned above and is sent as requested, as it
+            # always was (owner decision 3).
+            if not ((order.action == 'SELL' and held > 0) or (order.action == 'BUY' and held < 0)):
+                raise RuntimeError('UNKNOWN: reduction already filled or reserved; reconcile intent')
+            # What the reservation refuses without writing anything: no order
+            # id to be had, a foreign broker reference, an owner label that
+            # cannot carry the request's id (Trader.prepare_broker_order). It
+            # raises what the reservation raised, and the reservation asks it
+            # again when the order gets there.
+            # getattr: stand-in traders of older tests have no such method;
+            # the Trader always does.
+            prepare = getattr(self.trader, 'prepare_broker_order', None)
+            prepared = prepare(order, is_exit=True, contract=contract) if callable(prepare) else None
+            if inspect.isawaitable(prepared):
+                await prepared
         for trade in own:
             self.trader.client.ib.cancelOrder(trade.order)
             deadline = time.monotonic() + getattr(self, '_cancel_wait_timeout', self.CANCEL_WAIT_TIMEOUT_S)

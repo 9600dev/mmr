@@ -76,6 +76,28 @@ To repeat it for a later change to these paths: run this file before and
 after. Every scenario without ``replayed_before`` passes on d0959c5 as it does
 here; the five with it fail there on exactly the replayed order (and, G04 and
 G13, the cancel it caused).
+
+RE-RECORDED FOR FIX UNIT D35 (owner decision 4, 2026-12-13: "no exit cancelled
+before every refusal knowable in advance has passed"). Reduction coordination
+asks for the order's id BEFORE ITS FIRST CANCEL, so "no order id to be had"
+refuses a placement before anything is cancelled for it. The set was run on the tree before the
+unit and on the tree with it; 63 scenarios are identical in everything the
+broker saw and in every reply, and five differ, in one direction only - a
+working exit the tree before CANCELLED is left working, under its own id:
+
+  * E01, E02, E03, E08: a close refused for want of an order id (direct,
+    approve, emergency; a cover of a short). Before: the caller's stop was
+    cancelled and nothing was sent - the position was left with neither. Now:
+    no cancel, the stop is working.
+  * F02: a `protect` replacement refused for want of an order id. Before: the
+    stop was cancelled and put back as a NEW order. Now: no cancel and no new
+    order - the old stop was never touched.
+
+So the totals are 133 orders (one fewer: F02's re-placement) and 53 cancels
+(five fewer). Nothing is sent that the tree before did not send, nothing is
+cancelled that it left working, and no reply changes its success. G08 and G09
+(a refused close, then the same close again) end as they did: the stop is
+cancelled once - by the second close now, not by the refused one.
 """
 import asyncio
 import datetime as dt
@@ -485,27 +507,28 @@ async def _(run):
 
 
 # ---------------------------------------------------------------------------
-# E. A close that fails after it has cancelled the caller's exits
+# E. A close that fails after it has cancelled the caller's exits - or, refused
+#    for want of an order id, before it has cancelled anything (E01-E03, E08)
 # ---------------------------------------------------------------------------
 
-@scenario('E01 direct close, no order id: the stop is cancelled, nothing is sent', held=100, cancels=[1],
-          replies=[True, False], sent=[stp('AUDIT', 'SELL', 100, 8.25)])
+@scenario('E01 direct close, no order id: nothing is cancelled, nothing is sent', held=100, cancels=[],
+          replies=[True, False], sent=[stp('AUDIT', 'SELL', 100, 8.25)], working=[('AUDIT', 'SELL', 100.0, 'STP')])
 async def _(run):
     await run.protect(audit(), 'SELL', 100)
     run.broker.no_order_id()
     await run.direct(audit(), 'SELL', 100)
 
 
-@scenario('E02 approve close, no order id', held=100, cancels=[1], replies=[True, False],
-          sent=[stp('AUDIT', 'SELL', 100, 8.25)])
+@scenario('E02 approve close, no order id', held=100, cancels=[], replies=[True, False],
+          sent=[stp('AUDIT', 'SELL', 100, 8.25)], working=[('AUDIT', 'SELL', 100.0, 'STP')])
 async def _(run):
     await run.protect(audit(), 'SELL', 100)
     run.broker.no_order_id()
     await run.approve(audit(), 'SELL', 100)
 
 
-@scenario('E03 emergency close, no order id', held=100, cancels=[1], replies=[True, False],
-          sent=[stp('AUDIT', 'SELL', 100, 8.25, owner='orb_audit')])
+@scenario('E03 emergency close, no order id', held=100, cancels=[], replies=[True, False],
+          sent=[stp('AUDIT', 'SELL', 100, 8.25, owner='orb_audit')], working=[('AUDIT', 'SELL', 100.0, 'STP')])
 async def _(run):
     await run.protect(audit(), 'SELL', 100, owner='orb_audit')
     run.broker.no_order_id()
@@ -547,8 +570,8 @@ async def _(run):
     await run.approve(audit(), 'SELL', 100, owner='orb_audit', client_intent_id='close:orb_audit:100:1')
 
 
-@scenario('E08 direct cover of a short, no order id', other_held=-40, cancels=[1], replies=[True, False],
-          sent=[stp('OTHER', 'BUY', 40, 23.5)])
+@scenario('E08 direct cover of a short, no order id', other_held=-40, cancels=[], replies=[True, False],
+          sent=[stp('OTHER', 'BUY', 40, 23.5)], working=[('OTHER', 'BUY', 40.0, 'STP')])
 async def _(run):
     await run.protect(other(), 'BUY', 40)
     run.broker.no_order_id()
@@ -566,6 +589,7 @@ async def _(run):
 
 # ---------------------------------------------------------------------------
 # F. `protect`: the replacement fails and the cancelled exits are put back
+#    (F02: refused before anything was cancelled, so there is nothing to put back)
 # ---------------------------------------------------------------------------
 
 @scenario('F01 replacement rejected: the stop is put back', held=100, cancels=[1], replies=[True, False], sent=[
@@ -577,8 +601,8 @@ async def _(run):
     await run.protect(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
 
 
-@scenario('F02 replacement gets no order id: the stop is put back', held=100, cancels=[1], replies=[True, False], sent=[
-    stp('AUDIT', 'SELL', 100, 8.25), stp('AUDIT', 'SELL', 100, 8.25)], working=[('AUDIT', 'SELL', 100.0, 'STP')])
+@scenario('F02 replacement gets no order id: the stop is never touched', held=100, cancels=[], replies=[True, False], sent=[
+    stp('AUDIT', 'SELL', 100, 8.25)], working=[('AUDIT', 'SELL', 100.0, 'STP')])
 async def _(run):
     await run.protect(audit(), 'SELL', 100)
     run.broker.no_order_id()
@@ -728,7 +752,7 @@ async def _(run):
     await run.direct(other(), 'SELL', 50)
 
 
-@scenario('G08 a refused close, then the same close again: the stop was cancelled once, the close goes out',
+@scenario('G08 a refused close, then the same close again: the stop is cancelled once, the close goes out',
           held=100, cancels=[1], replies=[True, False, True],
           sent=[stp('AUDIT', 'SELL', 100, 8.25), mkt('AUDIT', 'SELL', 100)], working=[('AUDIT', 'SELL', 100.0, 'MKT')])
 async def _(run):
@@ -836,8 +860,10 @@ def test_the_set_is_the_one_that_was_compared():
     """The size of the comparison the module docstring reports. A scenario dropped from it,
     or one more marked as differing, would otherwise go unnoticed."""
     assert len(SCENARIOS) == 68
-    assert sum(len(sent) for _f, _k, sent, *_rest in SCENARIOS.values()) == 134
-    assert sum(len(cancels) for _f, _k, _s, cancels, *_rest in SCENARIOS.values()) == 58
+    # 134 and 58 until fix unit D35: F02's re-placement is no longer sent, and five cancels
+    # (E01, E02, E03, E08, F02) are no longer made (the module docstring's last section)
+    assert sum(len(sent) for _f, _k, sent, *_rest in SCENARIOS.values()) == 133
+    assert sum(len(cancels) for _f, _k, _s, cancels, *_rest in SCENARIOS.values()) == 53
     differing = sorted(name for name, row in SCENARIOS.items() if row[6] is not None)
     assert [name[:3] for name in differing] == ['G01', 'G02', 'G03', 'G04', 'G13']
     # what the base tree replayed was a copy of an order the scenario itself had placed

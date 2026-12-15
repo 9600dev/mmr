@@ -34,7 +34,7 @@ import logging
 
 import pytest
 
-from staged_broker import audit, other, staged_stack
+from staged_broker import audit, names_order, other, staged_stack
 from trader.trading.trading_runtime import _is_transient_refusal
 
 #: the words a reader files a reply by (rule R9): a sentence added to an error brings none
@@ -230,7 +230,9 @@ FAILURES = {
     # the send raises and the order is at the broker all the same
     'the receipt was lost': lambda broker: broker.lose_receipt(
         lambda sent: sent.order_type == 'MKT', reaches_broker=True),
-    # the gateway hands out no order id for the trim: nothing is journaled or sent
+    # the gateway hands out no order id for the trim: nothing is cancelled, journaled or sent
+    # (a test of its own: it is refused before the cancel, so it is not "a failed trim that
+    # names the exit it cancelled")
     'no order id': lambda broker: broker.no_order_id(),
 }
 
@@ -246,7 +248,35 @@ async def _a_failed_trim(tmp_path, failure, *, protected):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('failure', list(FAILURES))
+async def test_a_trim_that_gets_no_order_id_cancels_nothing_and_names_no_exit(tmp_path):
+    """The gateway hands out no order id for the trim. That is known before anything is
+    cancelled for it (owner decision 4: "no exit cancelled before every refusal knowable in
+    advance has passed"): the operator's stop is still working under its own id, and the
+    reply is the one a trim with no exit to cancel gets - it names no order. (Until the id
+    was asked for before the first cancel this was a row of the test below: the stop was
+    cancelled first and the failed reply named it.)"""
+    stack, stop_id, before, trim = await _a_failed_trim(tmp_path, 'no order id', protected=True)
+    (tmp_path / 'bare').mkdir()
+    bare_stack, _none, _before, bare = await _a_failed_trim(tmp_path / 'bare', 'no order id', protected=False)
+    try:
+        assert not trim.is_success() and not bare.is_success()
+        assert stack.broker.cancels == [] and stack.broker.status(stop_id) == 'Submitted'
+        assert stack.broker.sent[before:] == [] and bare_stack.broker.sent == []
+        # this failure's text carries the trader's state, its clock included: the first line is compared
+        assert trim.error.splitlines()[0] == bare.error.splitlines()[0]
+        assert bare.error.startswith('DEFERRED: trim not sent: place_order()')
+        assert 'were CANCELLED' not in trim.error and not names_order(trim, stop_id)
+        row, bare_row = stack.journal('trim'), bare_stack.journal('trim')
+        assert (row['status'], len(row['orders'])) == (bare_row['status'], len(bare_row['orders']))
+        assert trim.not_submitted == bare.not_submitted
+        assert _record(stack) == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+        bare_stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['the send failed', 'the receipt was lost'])
 async def test_a_failed_trim_names_the_exit_it_cancelled_and_places_nothing_for_it(tmp_path, caplog, failure):
     with caplog.at_level(logging.WARNING):
         stack, stop_id, before, trim = await _a_failed_trim(tmp_path, failure, protected=True)
@@ -259,12 +289,7 @@ async def test_a_failed_trim_names_the_exit_it_cancelled_and_places_nothing_for_
                     'were NOT re-placed: check `mmr orders` and re-protect AUDIT if it is still held.')
         # The failure a trim with no exit to cancel gets, and then the one sentence.
         assert trim.error.endswith('.' + sentence) and trim.error.count('were CANCELLED') == 1
-        if failure == 'no order id':
-            # this failure's text carries the trader's state, its clock included: the first line is compared
-            assert trim.error.splitlines()[0] == bare.error.splitlines()[0]
-            assert bare.error.startswith('DEFERRED: trim not sent: place_order()')
-        else:
-            assert trim.error == bare.error.rstrip('.') + '.' + sentence
+        assert trim.error == bare.error.rstrip('.') + '.' + sentence
         assert not any(word in sentence for word in FILING_WORDS)
         # Nothing was put back, and nothing else was sent for it.
         assert stack.broker.status(stop_id) == 'Cancelled'

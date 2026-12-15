@@ -148,6 +148,8 @@ class StagedBroker:
         self._cancelled_as = 'Cancelled'
         self._ids = iter(range(1, 100_000))
         self._allocated = 0                          # order ids handed out so far
+        self._dark_after_cancel = False              # see position_unreadable_after_cancel
+        self._dark_reads = 0                         # position requests still to fail
         self._id_refusals: dict[int, int] = {}       # 1-based allocation -> zeros still to answer
 
     # ------------------------------------------------------------------ wiring
@@ -160,7 +162,7 @@ class StagedBroker:
         ib.client = SimpleNamespace(getReqId=self._next_id)
         ib.reqOpenOrdersAsync.side_effect = lambda: self.open_trades()
         ib.reqPositionsAsync.side_effect = lambda: self._position_rows(every_account=True)
-        trader.get_positions = lambda: self._position_rows(every_account=False)
+        trader.get_positions = self._account_positions
         ib.tickers = lambda: list(self.quotes.values())
         trader.client.get_snapshot.side_effect = self._snapshot
         trader.client.get_snapshot.return_value = None
@@ -173,6 +175,12 @@ class StagedBroker:
             return 0
         self._allocated += 1
         return next(self._ids)
+
+    def _account_positions(self) -> list:
+        if self._dark_reads > 0:
+            self._dark_reads -= 1
+            raise ConnectionError('positions unavailable')
+        return self._position_rows(every_account=False)
 
     def _position_rows(self, every_account: bool) -> list:
         rows = [Position(ACCOUNT, contract, quantity, cost)
@@ -205,6 +213,15 @@ class StagedBroker:
         or sent - the cleanest refusal a single leg of a group can meet. An allocation after
         the refusal (a restore, a retry) gets an id again."""
         self._id_refusals[self._allocated + (nth or 1)] = 2
+
+    def position_unreadable_after_cancel(self):
+        """The position request FAILS once: the first one made after the next confirmed cancel,
+        which is the read reduction coordination makes once it has cancelled the caller's own
+        exits. Every read before that cancel and after that one read answers as usual (a restore
+        can clamp). The placement then fails AFTER the cancel, having reserved and sent nothing -
+        what ``no_order_id`` was a device for until that refusal was asked before the first cancel
+        (owner decision 4: a refusal that can be known in advance now precedes every cancel)."""
+        self._dark_after_cancel = True
 
     def lose_receipt(self, match: Callable[[Sent], bool], *, error: Optional[BaseException] = None,
                      reaches_broker: bool = False):
@@ -365,6 +382,8 @@ class StagedBroker:
         self._end(trade, self._cancelled_as)
         self._end_children(trade)
         self._mark('cancel', int(order.orderId))
+        if self._dark_after_cancel:
+            self._dark_after_cancel, self._dark_reads = False, 1
         return trade
 
     # ------------------------------------------------------------------ the market acting on the book
