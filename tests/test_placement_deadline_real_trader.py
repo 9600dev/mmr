@@ -498,3 +498,26 @@ def test_a_protective_stop_stalled_at_the_broker_is_answered_with_its_own_result
             close_trader(trader)
 
     run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('contract, action, quantity', [
+    pytest.param(LONG, 'SELL', 100, id='close the long'),
+    pytest.param(SHORT, 'BUY', 40, id='cover the short'),
+])
+def test_an_emergency_close_stalled_at_the_broker_is_answered_with_its_own_result_when_the_placement_ends(
+        tmp_path, contract, action, quantity):
+    """The third door the decision names. It does not go through the approve
+    path's handler: it reads the position and asks the Trader itself, so a
+    deadline put on this handler alone would pass the tests above."""
+    async def main(loop):
+        trader = book_trader(BOOK, journal_dir=tmp_path)
+        try:
+            _broker_takes(trader, STALL)
+            request = named('emergency close', TraderServiceApi(trader).emergency_close_position(
+                contract.conId, float(quantity), 'orb_decision_75', 'emergency-with-no-server-deadline'))
+            await _answered_with_its_own_result_when_the_placement_ends(
+                loop, trader, request, (action, quantity, contract))
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
