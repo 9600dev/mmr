@@ -197,9 +197,11 @@ def test_the_list_of_pinned_findings_is_every_finding_the_harness_has_and_no_oth
             | set(findings.DESIGN) | set(findings.NOT_PINNED_HERE) | set(findings.BEYOND_THE_CATALOGUE))
     assert kept <= in_the_document and len(kept) == 19
     # ... and so is every finding a register keeps as CLOSED: it is a row of the last table, with what closed it.
+    # (FN-AD is closed IN PART, for the conversion of an entry: it is no row of the last table, and is pinned.)
+    in_part = {'FN-AD'}
     closed = set(findings.CLOSED) | {identity.split()[0] for identity in explored.CLOSED}
-    assert closed == {'FN-D', 'FN-J', 'FN-L', 'FN-AC', 'FN-AF'} and closed <= set(closed_rows())
-    assert not closed & {finding.id for finding in tuple(findings.PINNED) + tuple(explored.FOUND)}
+    assert closed == {'FN-D', 'FN-J', 'FN-L', 'FN-AC', 'FN-AF'} | in_part and closed - in_part <= set(closed_rows())
+    assert closed & {finding.id for finding in tuple(findings.PINNED) + tuple(explored.FOUND)} == in_part
 
 
 def test_an_id_that_names_two_findings_is_two_rows_and_the_document_says_so():
@@ -226,7 +228,7 @@ def test_the_designs_findings_are_the_rows_of_their_table_and_only_what_a_unit_c
     assert [row[0] for row in rows(design) if row[0].startswith('FN-')] == [
         name for name in findings.DESIGN if name not in findings.CLOSED]
     read = section(10).split('### Read in the code by the design')[1].split('### ')[0]
-    assert [row[0] for row in rows(read) if row[0].startswith('FN-')] == [f'FN-{letter}' for letter in 'NOPQS']
+    assert [row[0] for row in rows(read) if row[0].startswith('FN-')] == [f'FN-{letter}' for letter in 'OPQS']
     # What the list says of all that are pinned, before the first row: a pin is a debt.
     says(10, 'None of the findings that are pinned has been signed off, and none has been tried against the paper '
              'gateway.')
@@ -235,11 +237,12 @@ def test_the_designs_findings_are_the_rows_of_their_table_and_only_what_a_unit_c
     # finding and a test that is there. A finding is in ONE of the two: closed, or a row of the lists above it.
     closed = closed_rows()
     assert list(closed) == ['FN-D', 'FN-J', 'FN-L', 'FN-R', 'FN-AC', 'FN-AF', 'FN-AI', 'FN-AJ',
-                            "FN-AK (the reach ledger's, provisional)", 'FN-AM (provisional)', 'FN-AP (provisional)']
+                            "FN-AK (the reach ledger's, provisional)", 'FN-AM (provisional)', 'FN-AP (provisional)',
+                            'FN-N', 'FN-AO (provisional)']
     above = section(10).split('### Closed by a merged fix unit')[0]
     pinned_rows = [row[0] for row in rows(above) if row[0].startswith('FN-')]
     assert not set(closed) & set(pinned_rows), 'a finding is a row of the closed list and of another'
-    says(10, '**Eleven findings have been closed by fix units that were merged, and five more in part.**',
+    says(10, '**Thirteen findings have been closed by fix units that were merged, and six more in part.**',
          '**Closed in part, and still pinned for the rest.**',
          'Two more, FN-AM and FN-AP, and one of the ways the soak had found FN-A, were closed when it was brought '
          'onto the trunk as of `fast-batch-17`')
@@ -248,9 +251,13 @@ def test_the_designs_findings_are_the_rows_of_their_table_and_only_what_a_unit_c
     # the half of them that refuses an exit for good was not closed, and a merged unit had made it worse.)
     in_part = flat(section(10).split('**Closed in part, and still pinned for the rest.**')[1].split('### ')[0])
     assert re.findall(r'(FN-[A-Z]+)(?:, and FN-AK as the soak named the same start-up)?: ', in_part) == [
-        'FN-K', 'FN-W', 'FN-AH', 'FN-V']
+        'FN-K', 'FN-W', 'FN-AH', 'FN-V', 'FN-AD']
     assert 'FN-AK as the soak named the same start-up' in in_part and '`c84949f7`' in in_part
-    assert {'FN-K', 'FN-W', 'FN-AH', 'FN-V', 'FN-AK'} <= set(pinned_rows)
+    assert {'FN-K', 'FN-W', 'FN-AH', 'FN-V', 'FN-AK', 'FN-AD'} <= set(pinned_rows)
+    # (The sixth, on the final trunk: FN-AD is closed for the conversion of an entry, D61, and pinned on a cancel
+    # and on the conversion of an exit. The exploration's register says which commit, and so does the paragraph.)
+    assert set(explored.CLOSED) - {'FN-J (further)', 'FN-AC', 'FN-AF'} == {'FN-AD (the conversion of an entry)'}
+    assert 'c5ab5a1f' in explored.CLOSED['FN-AD (the conversion of an entry)'][0] and '`c5ab5a1f`' in in_part
     for name, (_was, by, held) in closed.items():
         assert re.search(r'BUG-\d+, commits? `[0-9a-f]{8}`', by), (name, by)
         tests_named = re.findall(r'`(tests/[\w/]+\.py)` \(((?:`\w+(?:\.\.\.)?`(?:, )?)+)', held)
@@ -262,6 +269,8 @@ def test_the_designs_findings_are_the_rows_of_their_table_and_only_what_a_unit_c
     # What a register says closed a finding is what its row says.
     for name, (by, _what, _held) in {**findings.CLOSED, **{identity.split()[0]: told for identity, told
                                                            in explored.CLOSED.items()}}.items():
+        if name == 'FN-AD':                     # (closed in part: its commit is in that paragraph, held above)
+            continue
         for commit in re.findall(r'commit ([0-9a-f]{8})', by):
             assert f'`{commit}`' in closed[name][1], (name, commit)
     # The commits are commits of this repository: all of them, wherever its history is there to be asked. (A copy
@@ -428,7 +437,7 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
     was compared has a row for the 31 scenarios of the nightly run, which the first account
     had not compared and had said it had; what the row counts is held to the record, the
     catalogue and the reach file's table.)"""
-    second = section(10).split('### What the second trunk changed')[1]
+    second = section(10).split('### What the second trunk changed')[1].split('### What the third trunk changed')[0]
     assert '### ' not in second
     says(10, 'as of the tag `fast-batch-17`: 300 commits and about 110 fix units after',
          '**No rule of the specification changed, and findings against two of the units are pinned.**',
@@ -461,7 +470,8 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
     # scenarios it is of is the record's and the catalogue's, and the seven are the reach file's own table.
     nightly = [scenario.name for scenario in catalogue.NIGHTLY]
     assert (len(nightly), sum(RECORD[name]['sequences'] for name in nightly)) == (31, 11_957)
-    assert sum(RECORD[scenario.name]['sequences'] for scenario in catalogue.scenarios(3)) == 27_898
+    # (27,898 on that trunk, which is what the section says of it; one sequence fewer on the final trunk: D57.)
+    assert sum(RECORD[scenario.name]['sequences'] for scenario in catalogue.scenarios(3)) == 27_898 - 1
     asking = [name for name in nightly if dict(catalogue.SCENARIOS[name].environment.states).get('approval_required')]
     only_tier_3 = table[1][1]
     assert len(asking) == 4 and 'all in the four scenarios whose world asks for an approved proposal' in only_tier_3
@@ -524,6 +534,76 @@ def test_what_the_second_trunk_changed_is_said_and_what_it_names_is_in_the_tree(
     says(11, '**A second client in the catalogue, and the specification\'s rule of whose an order is.**',
          'a `View` does not say which client placed an order')
     assert not any(field.name in ('client', 'client_id', 'placed_here') for field in dataclasses.fields(S.BrokerOrder))
+
+
+def test_what_the_third_trunk_changed_is_said_and_what_it_names_is_in_the_tree():
+    """The model was brought onto the final trunk, `fast-batch-26`. Of that the document says
+    what the harness had to learn before a single opening was placed, what every record was
+    taken again over and what was NOT compared, what was closed, what D07b repairs of the two
+    exits BUG-69 refused and what it leaves, the one walk in which findings answer for more,
+    and that the reach ledger was not taken again. What it names is held to the tree."""
+    third = section(10).split('### What the third trunk changed')[1]
+    assert '### ' not in third
+    says(10, '**No rule of the specification changed.**',
+         '**The harness had two things to learn, and until it had, every opening of the model was refused.**',
+         'in a World a quote does not age, and no world has a quote that is old, delayed, frozen, halted or not '
+         'typed.',
+         '**Closed on it.**',
+         '**The two exits BUG-69 refused for good: repaired within the life of a process, and pinned for the rest.**',
+         '**Still pinned as the second trunk left them, and nothing on this trunk repairs any:**',
+         '**Walk 43 of the soak\'s fixed seed** is the one place in any record where a finding answers for more than '
+         'it did',
+         '**The reach ledger was NOT taken again on this trunk.**',
+         '**What the model cannot say of these units.**')
+    table = [row for row in rows(third) if len(row) == 3 and row[0] != 'Where']
+    assert [row[0].split(':')[0].split(',')[0].split(' (')[0] for row in table] == [
+        'the exploration', 'the exploration', 'the single-step product', 'the full product', 'the soak']
+    assert 'NOT compared step by step this time' in table[3][1]
+    # What the harness learned is in the harness: the gateway types a quote, and the World sets the fifth seam.
+    harness = REPOSITORY / 'tests' / 'execution_model'
+    assert 'IN.MARKET_DATA_TYPE, MarketDataType_pb2.MarketDataType(reqId=request.reqId, marketDataType=1)' in (
+        harness / 'gateway.py').read_text()
+    assert 'trader._quote_clock = _real_time.time' in (harness / 'world.py').read_text()
+    # The figures of the first row are the record's: tier 2 is one sequence fewer, and FN-AD answers for one.
+    tier_2 = catalogue.scenarios(2)
+    assert sum(RECORD[scenario.name]['sequences'] for scenario in tier_2) == 15_940 and '15,940 sequences' in table[0][0]
+    answered: Counter = Counter()
+    for scenario in tier_2:
+        answered.update(RECORD[scenario.name]['attributed'])
+    assert answered['FN-AD'] == 1 and RECORD['slow-broker/nominal/long-100/ack-late/d3']['sequences'] == 276
+    # What was closed is closed in the tree: no pin on FN-N's sequence or on FN-AO's, and the tests are there.
+    pins = (REPOSITORY / 'tests' / 'invariants' / 'test_execution_path.py').read_text()
+    assert "@closed('FN-N', 'D57 (BUG-05, commit 33a29257;" in pins and "@read_in_the_code(\n    'FN-N'" not in pins
+    reach = (REPOSITORY / 'tests' / 'test_execution_reach.py').read_text()
+    reach_tree = ast.parse(reach)
+    tests = {node.name: node for node in reach_tree.body if isinstance(node, ast.FunctionDef)}
+    for name in ('test_finding_fn_ao_what_an_intent_is_journaled_as_does_not_hang_on_a_word_of_the_request',
+                 'test_finding_fn_ao_a_flip_is_journaled_by_a_word_of_the_request_and_the_specification_has_no_word_'
+                 'for_it'):
+        assert not any('xfail' in ast.unparse(mark) for mark in tests[name].decorator_list), name
+    exploration = (REPOSITORY / 'tests' / 'test_execution_model.py').read_text()
+    for name in ('test_a_conversion_of_an_entry_asked_with_the_link_down_is_answered_with_a_refusal',
+                 'test_an_exit_through_the_approve_path_that_the_broker_rejects_puts_the_stop_back_and_names_the_leg_'
+                 'that_is_lost'):
+        assert f'def {name}():' in exploration, name
+    # The two pins against BUG-69 are still strict, and each says what D07b repairs and what it leaves.
+    module = ast.parse(pins)
+    against = {node.name: [ast.unparse(mark) for mark in node.decorator_list] for node in module.body
+               if isinstance(node, ast.FunctionDef)
+               and any('BUG-69, commit c84949f7' in ast.unparse(mark) for mark in node.decorator_list)}
+    assert len(against) == 2 and all(
+        mark.startswith('finding(') and 'Since D07b (commit 3c96d793)' in mark
+        and 'after a restart of the process the refusal is replayed for good' in mark
+        for marks in against.values() for mark in marks)
+    assert pins.count('must(judge, again.report.ok and sent(again) == 40.0') == 2
+    assert pins.count("'after a restart of the process the refusal of the close was not replayed')") == 2
+    # ... and the pins against D41 and BUG-182 are as they were (the test of the second trunk holds their text).
+    assert 'marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=D41_EXTENT)' in reach
+    # The four seeds that were made again are rows of the matrix, pinned as they are now.
+    wiring = (REPOSITORY / 'tests' / 'test_execution_kill_matrix_wiring.py').read_text()
+    for row in ('D9a', 'S8', 'J3', 'N2'):
+        assert row in seeds.SEEDS and f"'{row}': (" in wiring, row
+    says(11, '**The reach ledger of the final trunk.**', '**A quote an opening is refused for.**')
 
 
 def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():
@@ -604,8 +684,8 @@ def test_what_is_not_a_verdict_is_named_as_the_harness_names_it():
 RECORD = json.loads((REPOSITORY / 'tests' / 'execution_model' / 'expected_counts.json').read_text())['scenarios']
 
 
-@pytest.mark.parametrize('tier, said', [(1, '538 sequences in 26 scenarios'), (2, '15,941 sequences in 121 scenarios'),
-                                        (3, '27,898 sequences in 152 scenarios')])
+@pytest.mark.parametrize('tier, said', [(1, '538 sequences in 26 scenarios'), (2, '15,940 sequences in 121 scenarios'),
+                                        (3, '27,897 sequences in 152 scenarios')])
 def test_the_size_of_a_tier_is_what_the_catalogue_and_the_record_come_to(tier, said):
     scenarios = catalogue.scenarios(tier)
     sequences = sum(RECORD[scenario.name]['sequences'] for scenario in scenarios)
@@ -745,9 +825,10 @@ def test_what_the_pins_cost_is_what_the_record_adds_up_to():
     for scenario in catalogue.scenarios(2):
         answered.update(RECORD[scenario.name]['attributed'])
     by_size = sorted(answered.items(), key=lambda item: (-item[1], item[0]))
-    says(10, f'In the 15,941 sequences of tier 2 the pinned findings answer for {sum(answered.values()):,} verdicts',
+    says(10, f'In the 15,940 sequences of tier 2 the pinned findings answer for {sum(answered.values()):,} verdicts',
          ', '.join(f'{finding} {count:,}' for finding, count in by_size) + '.')
-    assert sum(answered.values()) == 2305 and set(answered) <= set(listed())
+    # (2,305 on the trunk of fast-batch-17: FN-AD answered for a conversion of an entry too, which D61 closed.)
+    assert sum(answered.values()) == 2304 and set(answered) <= set(listed())
     # (4,718 before the fix units were merged: what a closed finding answered for is in nobody's record now.)
     assert not set(answered) & set(closed_rows())
 
@@ -930,9 +1011,9 @@ def test_what_a_run_cost_is_a_measurement_and_not_a_placeholder():
     says(4, 'the kill matrix is 81 rows (71 kills, 6 declared gaps and 4 controls) and 91 runs')
 
 
-@pytest.mark.parametrize('tier, tests', [(1, 513), (2, 671)])
+@pytest.mark.parametrize('tier, tests', [(1, 510), (2, 668)])
 def test_the_number_of_tests_of_a_tier_is_what_the_tier_collects(tier, tests, tmp_path):
-    """"A run is 671 tests" is the document's, and no gate holds it: a tally says how many
+    """"A run is 668 tests" is the document's, and no gate holds it: a tally says how many
     tests were collected, and two tallies are compared by a digest that nobody keeps. So the
     five files of a tier are collected here for real, in the tier, as the command collects
     them whole (and nothing is run): the number is the document's."""
@@ -947,7 +1028,7 @@ def test_the_number_of_tests_of_a_tier_is_what_the_tier_collects(tier, tests, tm
     assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
     (collected,) = re.findall(r'^(\d+) tests collected in ', done.stdout, re.MULTILINE)
     assert int(collected) == tests
-    says(4, 'A run is 671 tests (the same five files are 513 tests in tier 1, as the default suite runs them)')
+    says(4, 'A run is 668 tests (the same five files are 510 tests in tier 1, as the default suite runs them)')
 
 
 # ---------------------------------------------------------------------------
