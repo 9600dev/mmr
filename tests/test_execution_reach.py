@@ -170,9 +170,11 @@ nine batches of fix units more). 1,104 branches where there were 912, 583 of the
 365 of its 521 lines were carried and 156 say in their signature that they were written
 (153) or written again (3) from reading that trunk's code. What was tried against them:
 ``suggest`` and ``suggest --deep`` (one symbol more after 105 held sequences: nothing that
-was tried takes a branch whose line carries no probe), thirteen sequences and six requests
-played by hand while the lines were written, and the requests of these tables, six of
-which were made for them. TEN BRANCHES THAT WERE ON RECORD AS REACHED WERE NOT REACHED UNDER
+was tried takes a branch whose line carries no probe), twenty-six sequences and twelve
+requests played by hand while the lines were written and read again (among them six flips
+on contracts no symbol has, looking for an opening half that RAISES with no fault: each
+fails in its reducing half, at the send), and the requests of these tables, six of which
+were made for them. TEN BRANCHES THAT WERE ON RECORD AS REACHED WERE NOT REACHED UNDER
 THEIR NAME, and ``record`` named each: eight are the same branch under another number (a
 unit added a decision with the same test before it), and TWO ARE REACH THAT WAS LOST - by
 one unit, D60, which refuses an opening whose quote is IBKR's "no value" number before the
