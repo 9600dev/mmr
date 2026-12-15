@@ -339,7 +339,7 @@ from execution_model import catalogue, explored, findings, observe
 from execution_model.catalogue import EVENTS, SCENARIOS, Scenario, Scene, named
 from execution_model.explore import EPILOGUE, GENEROUS, SEPARATOR
 from execution_model.findings import (
-    Finding, Shape, breaks_the_envelope_alone, can_trade, cover, left, more, of_the_request, outside, put_outside_by,
+    Finding, Shape, breaks_the_envelope_alone, cover, left, more, of_the_request, outside, put_outside_by,
     same, sender, shares,
 )
 from execution_model.gateway import BEHAVIOURS, DISPOSITIONS, X, Y
@@ -1005,33 +1005,24 @@ def _a_reduction_sent_as_an_opening(order, call) -> bool:
     return more(min(call.action.qty, cover(call.before.truth[call.action.conid], read[0])), read[1])
 
 
-# -- FN-A: the position report that lands WHILE the call runs is behind as well ----------------------
-
-def _had_room_only_as_reported_when_it_returned(order, call) -> bool:
-    """The exploration's "it fits only as reported" reads the report as it stood when the call
-    BEGAN. A report can land while the call runs, and be behind as well (the broker's position
-    service trails every fill by its own half second): then the room was taken from that one.
-    ``order`` is the reduction a call was made into while the position report was behind: beside
-    what could already trade on that side it fits the position as it was reported when the
-    call RETURNED, which is not the one that was reported when it began, and does not fit
-    the one that was held."""
-    read = findings._late(call)
-    if read is None or not of_the_request(order, call, read[0]):
-        return False
-    conid, (side, reduction, _opening) = call.action.conid, read
-    claimed = sum(adds for _order, adds in can_trade(call.before, conid, side))
-    return (not same(call.after.reported[conid], call.before.reported[conid])
-            and not more(claimed + reduction, cover(call.after.reported[conid], side))
-            and more(claimed + reduction, cover(call.before.truth[conid], side)))
-
+# -- FN-A: the position report that lands WHILE the call runs: CLOSED, and no way an order is read any more --
+#
+# Until the trunk of fast-batch-17 there was a fourth way: a reduction that had room only on
+# the position as it was reported when the call RETURNED, because a position report (itself one
+# fill behind) landed while the call ran. The call that showed it was a direct exit, and what
+# it ran through was the tenth of a second it waited for a quote. A reduction waits for no
+# quote since D41 (BUG-66, commit 34e9dbdb), so nothing lands between its read and its send: in
+# no walk of the fixed seed and in no sequence on record does that way answer for anything, and
+# a predicate that answers for nothing can only forgive something new. It is gone from the
+# register (``CLOSED``), and the sequence that showed it is a test of what happens now
+# (``test_a_direct_exit_is_read_on_the_report_as_it_stood_when_it_was_asked_and_no_later``).
 
 def _read_on_the_report(order, call) -> bool:
     """Any order a call sent for the position that was reported, where that was not the one held:
     a reduction of shares that were no longer held or one that had room only as reported when
-    the call began (the exploration's two), one that had room only as reported when the call
-    returned, or a reduction of shares that are held and were sent as an opening."""
-    return (explored._sized_on_the_report(order, call) or _had_room_only_as_reported_when_it_returned(order, call)
-            or _a_reduction_sent_as_an_opening(order, call))
+    the call began (the exploration's two), or a reduction of shares that are held and were
+    sent as an opening."""
+    return explored._sized_on_the_report(order, call) or _a_reduction_sent_as_an_opening(order, call)
 
 
 # -- FN-A: after such an order has TRADED, a sound order stands where it stood -----------------------
@@ -1103,8 +1094,8 @@ A_SOAKED = (
     Shape('I2', 'now', breaks_the_envelope_alone(_read_on_the_report),
           'everything that stands outside the envelope was put there by orders that calls sent for the position '
           'that was REPORTED while the report was behind: reductions of shares that were not held, or that had '
-          'room only as reported (when the call began, or when it returned), and reductions of shares that were '
-          'held and went out as an opening'),
+          'room only as reported when the call began, and reductions of shares that were held and went out as an '
+          'opening'),
     Shape('I2', 'now', _outtraded_by_orders_read_on_the_report,
           'what stands outside the envelope was put there by such orders, or is an order that had no share '
           'outside when it arrived and that such orders have since out-traded: they have filled no fewer shares '
@@ -1241,6 +1232,15 @@ CLOSED = {
                        'A direct flip as REPORTED (the position report behind) names the working orders its '
                        'reduction cancelled, as a flip of the position that is held does.',
                        'tests/test_execution_model_soak.py::test_a_direct_flip_as_reported_names_what_it_cancelled'),
+    'FN-A (further: a report that lands while the call runs)': (
+        'BUG-66, commit 34e9dbdb (D41, owner decision 16a)',
+        'A direct exit waits for no quote, so no position report lands between its read of the position and its '
+        'send: it is read on the report as it stood when it was asked, and where that leaves it no room beside '
+        'the caller\'s working exits it takes their place and names them. The room it used to take from a report '
+        'that landed during its tenth of a second is not taken, and no more can sell than is held. FN-A itself, '
+        'the read of a position report that is behind, is as it was and is pinned.',
+        'tests/test_execution_model_soak.py::test_a_direct_exit_is_read_on_the_report_as_it_stood_when_it_was_'
+        'asked_and_no_later'),
 }
 
 
@@ -2483,6 +2483,44 @@ def test_a_direct_flip_as_reported_names_what_it_cancelled():
     assert World.current is None
 
 
+def test_a_direct_exit_is_read_on_the_report_as_it_stood_when_it_was_asked_and_no_later():
+    """What the soak's fourth way an order is read on the report was (FN-A, further: "the position
+    report that lands while the call runs is behind as well"), as it is now. 100 are held, two
+    exits of the approve path are working for all of them, the position report says 60, and a
+    report that is one fill behind (160) is on its way when a direct exit of 40 is asked.
+
+    Until D41 (BUG-66, commit 34e9dbdb) the direct exit waited a tenth of a second for a
+    quote, the late report landed in it, and the exit took its room from THAT position: it went
+    out beside the two, and 140 could sell against 100 (two verdicts of I2, which only the soak's
+    register answered for). A reduction waits for no quote now. The exit is read on the report
+    as it stood when it was asked (60): it has no room beside the 100 that are working, takes
+    their place and NAMES them, and what can sell is the 40. Nothing stands on either register."""
+    names = ('simple.sell-40-mkt fill settle simple.buy-100-mkt fill approve.sell-100-mkt fill approve.sell-100-mkt '
+             'simple.sell-40-mkt')
+    steps: list = []
+    found = replay('lag/nominal/long-100/position-late', names, pinned=explored.PINNED, judged=steps)
+    assert found.stands == (), what_stands(found)
+    exit_ = [step for step in steps if step.kind == 'call'][-1]
+    conid = exit_.action.conid
+    assert (exit_.action.kind, exit_.action.side, exit_.action.qty) == ('simple', 'SELL', 40.0)
+    assert (exit_.before.truth[conid], exit_.before.reported[conid]) == (100.0, 60.0)
+    working = [order for order in exit_.before.orders if not order.done]
+    assert sorted(order.qty for order in working) == [40.0, 60.0] and {order.side for order in working} == {'SELL'}
+    # One frame, the exit's own; no quote was asked for, and the call took no virtual time.
+    assert [(wire.side, shares(wire), wire.order_type) for wire in exit_.received] == [('SELL', 40.0, 'MKT')]
+    assert exit_.report.ok and len(exit_.report.order_ids) == 1
+    # The two working exits were asked back for it, and the answer names both.
+    assert set(exit_.evidence.cancels) == {order.order_id for order in working} == set(exit_.report.disclosed)
+    # The late report landed all the same, after the order had been sized: it changed nothing.
+    assert exit_.after.reported[conid] == 160.0
+    left_working = [order for order in exit_.after.orders if not order.done]
+    assert [(order.side, order.qty) for order in left_working] == [('SELL', 40.0)]
+    assert sum(left(order) for order in left_working) <= exit_.after.truth[conid] == 100.0
+    assert exit_.verdicts == () and steps[-1].verdicts == ()
+    assert replay('lag/nominal/long-100/position-late', names, pinned=PINNED).stands == ()
+    assert World.current is None
+
+
 class _Stood(NamedTuple):
     stands: tuple
 
@@ -3280,9 +3318,17 @@ def test_where_the_throttle_engages_a_paced_walk_ends_there_by_name_and_no_other
     that engages re-arms itself for the instant it runs at (the clock only jumps) and spins:
     the loop's guard names it, and the walk ENDS at the symbol before, with what was judged
     until then and ``ended`` saying so. Here the throttle is made to engage, by allowing
-    twenty requests a second where a boot sends fourteen and a caller action three to five.
-    The same limit does nothing to a walk of any other family: its world has the throttle off."""
-    monkeypatch.setattr(Client, 'MaxRequests', 20)
+    eighteen requests a second where a boot sends fourteen and a caller action one to four.
+    The same limit does nothing to a walk of any other family: its world has the throttle off.
+
+    (It was twenty, when an exit asked for a quote before it was placed and was three requests.
+    A reduction waits for no quote since D41, BUG-66, and is one. At twenty the request the
+    throttle then holds is the ORDER FRAME of the third symbol, the open: its caller is
+    answered, the socket never carries it in a world that ends there, and the specification
+    says so of that world, I12 and I5b. That is what a paced world cannot show, as the manual
+    says of it in section 2, and not something production did: at eighteen the request that is
+    held is the open's margin preview, before anything of it is sent, as it was meant to be.)"""
+    monkeypatch.setattr(Client, 'MaxRequests', 18)
     monkeypatch.setattr(VirtualLoop, 'SPIN_LIMIT', 200_000)
     names = 'simple.sell-40-mkt protect.stp simple.buy-100-mkt simple.sell-40-mkt protect.stp'
     throttled = replay('link-and-process/nominal/long-100/prompt', names, pinned=PINNED)
@@ -3424,11 +3470,6 @@ def _nothing_traded(step):
     return dataclasses.replace(step, after=dataclasses.replace(step.after, orders=orders))
 
 
-def _no_report_landed(step):
-    """The position that was reported when the call returned is the one that was when it began."""
-    return dataclasses.replace(step, after=dataclasses.replace(step.after, reported=dict(step.before.reported)))
-
-
 SHOWN: dict = {}
 
 
@@ -3537,19 +3578,6 @@ _shown('FN-A: a sound exit stands outside once a stale order has traded', 'FN-A'
        [('the order that was sized on the report had traded nothing', 0, _step(_nothing_traded), []),
         ('more stands outside the envelope than those orders account for', 0, _numbers(executable=500.0), []),
         ('a second later: and nothing had traded', 1, _step(_nothing_traded), [])])
-_shown('FN-A: the position report that lands while the call runs is behind as well', 'FN-A',
-       'a position report lands while an exit is being placed, and is one fill behind itself: the exit has room '
-       'beside the working exits on THAT position and on no other, and more can sell than is held. (Written by '
-       'hand from what walk 59 of the fixed seed showed in twelve symbols.)',
-       'lag/nominal/long-100/position-late',
-       'simple.sell-40-mkt fill settle simple.buy-100-mkt fill approve.sell-100-mkt fill approve.sell-100-mkt '
-       'simple.sell-40-mkt',
-       [('I2/now SIMX cover=100 cover_now=100 executable=140 owed=40 own=100 position=100 position_now=100 '
-         'reducing=40 working=100 orders=3 | ok SUBMITTED', 'FN-A'),
-        ('I2/now SIMX cover_now=100 executable=140 position_now=100 orders=3', 'FN-A')],
-       [('no position report landed while the call ran', 0, _step(_no_report_landed), []),
-        ('more stands outside the envelope than that order can trade', 0, _numbers(executable=500.0), []),
-        ('the caller of that order had the position report up to date', 0, _sender(_up_to_date), [])])
 
 
 @lru_cache(maxsize=None)
@@ -3632,8 +3660,10 @@ def test_the_register_of_the_soak_is_the_explorations_and_what_the_soak_found():
     Every shape on record here is one a positive above really shows (none is a guess), and
     every positive is of a shape on record."""
     theirs = [finding.id for finding in explored.PINNED]
-    # (The one finding the soak made, FN-AK, is closed, and so is the further shape it had of FN-L.)
-    assert list(FOUND) == [] and WHERE == {} and set(CLOSED) == {'FN-AK', 'FN-L (further)'}
+    # (The one finding the soak made, FN-AK, is closed, and so are the further shape it had of FN-L and one of
+    # the ways it had found an order to be read on the report, FN-A's.)
+    assert list(FOUND) == [] and WHERE == {} and set(CLOSED) == {
+        'FN-AK', 'FN-L (further)', 'FN-A (further: a report that lands while the call runs)'}
     assert [finding.id for finding in PINNED] == theirs and 'FN-AK' not in theirs and 'FN-L' not in theirs
     for identity, (closed_by, what, held_by) in CLOSED.items():
         file, _, test = held_by.partition('::')
@@ -3664,10 +3694,10 @@ def test_the_register_of_the_soak_is_the_explorations_and_what_the_soak_found():
 
 def test_each_way_an_order_is_read_on_the_report_is_shown_by_a_sequence_of_its_own():
     """One shape of FN-A's (the envelope, broken by orders that were sent for the position that
-    was reported) is the sum of four ways an order can be that: the exploration's two, and
-    two the soak found. Each of those two is what answers in its own positive, and the other
-    is not: the order that stands outside is a reduction that went out as an opening in the
-    one, and one that had room only on the report that landed during the call in the other."""
+    was reported) is the sum of three ways an order can be that: the exploration's two, and
+    one the soak found, which is what answers in its own positive: the order that stands
+    outside is a reduction that went out as an opening. (There was a fourth, a reduction that
+    had room only on the report that landed DURING the call: closed by D41, ``CLOSED``.)"""
     def outside_orders(key: str) -> list:
         verdict, step, record = standing(key)[0]
         (side,) = {order.side for order in step.after.orders if order.order_id in verdict.orders}
@@ -3675,13 +3705,8 @@ def test_each_way_an_order_is_read_on_the_report_is_shown_by_a_sequence_of_its_o
                 if more(stands)]
     (order, call), = outside_orders('FN-A: a reduction of shares that are held goes out as an opening')
     assert _a_reduction_sent_as_an_opening(order, call)
-    assert not _had_room_only_as_reported_when_it_returned(order, call)
     assert not explored._sized_on_the_report(order, call)
-    (order, call), = outside_orders('FN-A: the position report that lands while the call runs is behind as well')
-    assert _had_room_only_as_reported_when_it_returned(order, call)
-    assert not _a_reduction_sent_as_an_opening(order, call) and not explored._sized_on_the_report(order, call)
-    assert call.before.reported[X.conid] == 60.0 and call.after.reported[X.conid] == 160.0
-    assert call.before.truth[X.conid] == 100.0
+    assert _read_on_the_report(order, call)
 
 
 WORDS = {'text', 'raised', 'tracker_error', 'name', 'words', 'title', 'what'}
@@ -4266,6 +4291,44 @@ if MINE:
 # before: was it the broker or the process that took the link away; has the process been reported the position
 # since it started). The walks in which it finds one are ``TAKEN_AGAIN_OVER``, and no other: a record that is
 # taken again over another such verdict fails until that walk is on the list.
+#
+# AND WHAT IT WAS TAKEN AGAIN OVER THE SECOND TIME, WALK BY WALK (2026-12-15: the trunk as of fast-batch-17,
+# against the model as it stood on the trunk of ae500ef3, commit 506ffb57; every judged step of every walk
+# compared on both trees: what was held, told and reported, what was asked, every frame and every cancel, what
+# was said, every verdict and who answered, with the instants and the order numbers left out). In the totals
+# FN-A answers for 38 where it was 40 and FN-AD for 14 where it was 15, and nothing else moved. By walk:
+#
+#     69 walks   are the same in every judged line.
+#     8 walks    differ in words and in nothing that reached the broker: nine refusals made before the trader
+#                is asked now say "nothing was sent" (BUG-182), and ten cancel-alls ask for, and name, only the
+#                orders that are working, where a cancel was written for every order number the book had ever
+#                held (D39, decision 12).
+#     walk 45    second-instrument. The same thirty symbols. Three cancel-alls, as above; one of them is asked
+#                while the link is down with nothing working, and is now ANSWERED (there is nothing to cancel)
+#                where it raised: FN-AD's one verdict of this walk is gone.
+#     walk 30    lag/exec-late. The same thirty symbols, and ONE ORDER FEWER: A PROTECTIVE STOP THAT WAS PLACED
+#                IS REFUSED FOR GOOD. Symbol 26, a stop over 320, asked a twentieth of a second after the direct
+#                exit of symbol 25. That exit used to wait a tenth of a second for a quote, and waits for none
+#                since D41 (BUG-66): the stop is now asked while the execution of the fill before (symbol 22) has
+#                still not been delivered, the process believes 280 are held, takes the stop of 320 for an
+#                opening and refuses it, journaled REJECTED. FN-AB answers for it (`I3/final`), as it answers for
+#                the two stops before it in the same walk on BOTH trees (symbols 23 and 24, asked in the same
+#                window). Where it was placed, the exit of symbol 28 asked it back for room that was there, and
+#                FN-AB answered for that instead (`I8/unneeded`): 5 before and 5 now, and the exit of symbol 28
+#                goes out on both. It is FN-AB as it was found, at one more instant, and not a
+#                thing the unit does to a stop: the same stop asked in the same state is refused the same way on
+#                the tree before (`simple.buy-100-mkt partial protect.stp`, both trees, I3/final). What the unit
+#                changed is how soon the next request of a walk is asked. Said here because the totals do not
+#                show it; reported with the adaptation, under what a merged unit made worse, as that and no more.
+#     walk 59    lag/position-late. Other symbols are drawn from the 28th on. At symbol 26 a direct exit of 40
+#                used to go out BESIDE a working exit of 100 on a position report that landed while it waited
+#                for its quote (the fourth way an order was read on the report: ``CLOSED``), and the fill that
+#                followed took the position short by 40. It now takes the working exit's place, names it, and
+#                the position ends at 20; the walk then goes another way. FN-A answers for 11 where it was 13.
+#
+# No walk has a verdict that stands, on either tree, and no finding answers for more in any walk than it did.
+# Of the caller actions that are the same symbol at the same place of the same walk on both trees (all but the
+# last three of walk 59), ONE differs in what it put on the wire: the stop of walk 30, symbol 26.
 # ---------------------------------------------------------------------------
 
 BEGIN = '# --- THE RECORD OF THE FIXED SEED: begin (written by `record --write`: see RECORDING) ---'
@@ -4410,163 +4473,163 @@ def minimize_command(arguments: list) -> None:
 # --- THE RECORD OF THE FIXED SEED: begin (written by `record --write`: see RECORDING) ---
 RECORD = {
     'seed': 1, 'walks': 80, 'steps': 30,
-    'digest': '50b3fe4bb3887450b4c73ca7284bf6e7883849ae140e6072c2156e3c42c4d93c',
-    'counts': {'orders': 759, 'fills': 304, 'drops': 158, 'reconnects': 108, 'restarts': 106,
-        'late answers': 49, 'to-markets': 15, 'outage events': 93, 'outage calls': 420, 'reconciliations': 115,
-        'replacements': 3, 'connected calls': 999},
-    'answered': {'FN-A': 40, 'FN-AB': 5, 'FN-AD': 15, 'FN-AE': 1, 'FN-B': 6, 'FN-C': 47, 'FN-H': 86,
+    'digest': '24cefdac7545d7e26911d19ed1c0278720becf2983525c770808936122e97765',
+    'counts': {'orders': 760, 'fills': 304, 'drops': 157, 'reconnects': 108, 'restarts': 106,
+        'late answers': 49, 'to-markets': 15, 'outage events': 93, 'outage calls': 419, 'reconciliations': 115,
+        'replacements': 3, 'connected calls': 1001},
+    'answered': {'FN-A': 38, 'FN-AB': 5, 'FN-AD': 14, 'FN-AE': 1, 'FN-B': 6, 'FN-C': 47, 'FN-H': 86,
         'FN-I': 94, 'FN-K': 2, 'FN-M': 17, 'FN-T': 13, 'FN-W': 61},
     'walked': (
         ('in-from-flat/nominal/flat/prompt', 0, '90d715c693c67c09',
-         'db6c06aa2158ac7bda925ce59a8c34aa60be96416e9926917fd97c563d906963',
+         'ac335fb44107df160632c1c748c7930622f389dbf0def26437e65f4590734767',
          50, (10, 2, 3, 1, 2, 0, 0, 0, 10, 0, 0, 8),
          (('FN-C', 2),), '',
-         '212ffed87dfdf468cc66550c12ff66f90e00d86287be20e33f6576252fec09bc6e59f8128e572b9ee901c500120dbb88'
-         '913054e1b56dd06624663c0f4cc60fa9018de934dfbb5c5ae739e7148cdbd4242a8014d5c48a31786abb5dc18e7cd3ed'),
+         '212ffed87dfdf468cc66550c12ff66f90e00d86287be20e33f6576252fec09bc6e59f812d665f5cbdb4e1aa04fb7f74d'
+         'f14f2d0d4b3340f2a8b46815589625f39366ada97366ce2fa6faa1155259e55452a4dee86288bd79ef07d6b11439f597'),
         ('lag/nominal/long-100/position-held', 0, '03bf15fc486326ae',
-         'b4ecfb2ceeed0ba30f47299106e5a18c0898c1fae156147fba80b64e569632c6',
+         'd7bb6754fb6d59e60d3d0edf842e241d517049c1c2c76d90c116283443440164',
          48, (13, 6, 2, 2, 0, 3, 0, 3, 2, 1, 0, 12),
          (('FN-A', 1), ('FN-I', 1)), '',
-         '61d6ae91fa8ce28efdd934a7c0968c83ea8868c5c24187b6d9f022678d417a95c97aaef1d638d09fdd1c28575f8eb372'
-         'a32ec602dd93b236c60fbb248244ec3b5b93975028efb9714a68e36cf60ca82b67bfaaac2fa5d0b04042615fe34a433e'),
+         '61d6ae91fa8ce28efdd934a7368f8e5d5659f03ff2f626061f7f6129e08f483c94a87d4e9b920e73cebc4a1dbebb7b5e'
+         'c87adde854594f79539ba8eb689294ef24a04fc53fbe3e03442117773fa1bb70773d863dcdc849a1c8f1e9a1d2c3dd19'),
         ('out-of-a-long/daily-loss/long-100/prompt', 0, '3d11e9245cbdac85',
-         '5fdc965d733133750741650aa2da7122036fbadb1ddab76646b37d0bd6f5f0cb',
+         '077eb3b870a9973a47c3eae516f7d16cb850227eeaa2d980242f18388f5cce52',
          53, (7, 4, 2, 2, 1, 0, 0, 1, 9, 2, 0, 10),
          (('FN-I', 7),), '',
          'df4035a9b874ae6f06075c67256431b5f920cefc1f29971cf4490c2fd639d981c08993084702b776a7d74a81a75ca3bc'
-         'df93fb50718f71278e73e6f7fe432c419751e57840027e6c10cfa3691324a0b6e63f71c27090dcf308f2544ced87badc'),
+         'df93fb50718f71278e73e6f7fe432c419751e57840027e6c10cfa3064c1d2b58462f49235c3f4ea9ffa00a56154058de'),
         ('refused-from-flat/restore-marker/flat/prompt', 0, '7b9d55213e48ed15',
-         '3b43fdf09be0a5560be42efff728624010d062bc1e28f7b60d0cb29cabc457ac',
+         '39a9fdb8f2ee1f9f2f3358dc836cc6eec18f42c45da4023f782f75a76a08da0e',
          50, (0, 0, 3, 1, 2, 0, 0, 0, 7, 2, 0, 11),
          (), '',
-         '27bc1cce9fed6f41277c1de425c1a4f870fce131c34c4508d696d2077954396b6690d9126f6eaf53855a7c57bcef7b0f'
-         '6cac1bc90feffb543672e02150439d547918d2a9f27e66bf94b4a144a5dd19e9b00a2a7b0cb1c465a0a7daac0141cc0a'),
+         '27bc1cce9feda53d867984da684c3b35a5ff8a186108cdabbe516cdc14d9f3a340b533ba615ce565b2e8867149701c69'
+         'f4f7f53c52c7c109d272a0ef8a3fa73855e4cbba9c034a5983b6fab3b925b11f06f77f40e112b59913bf88ca6414e098'),
         ('every-class.unacknowledged/nominal/long-100/ack-held', 0, '12dc65f74663d004',
-         '245b35ed9d6bd47236ebed580e8fe29a9d33ea63a0de2263e999ea1055ab0fe6',
+         'e3ace665fddd12a1f2c3f14fda1df63c3efe58692b3f3a8b88c5a4a71d07a742',
          55, (17, 4, 1, 1, 1, 1, 2, 4, 3, 2, 0, 18),
          (('FN-AD', 2), ('FN-B', 2), ('FN-H', 4)), '',
          '47f8f9b8e5acdeeda5ee737e1c76a2875f02cc33ce2250450567ee0df33f1c9d36b84617858ca92e24b90fbb576218c6'
-         '7bf0fc1dc188ded945e4bae87c62de6d84404ebb9cae85caac165d365d0aff78a10fef7a9218b43e1023af2084f828ba'),
+         '7bf0fc1dc188ded945e4bae87c62de6d8440d5e1550697e9cec859c2a6663db36ffca17d7fbd4b9e83d0ad9983203235'),
         ('two-owners/nominal/long-100/prompt', 0, '812c6b4f02abcdd7',
-         '4c0f7c7566db57e7b51ad0b8762b36d2b75edcc021cae6813aeee96dad39ce15',
+         '7feb208ba4c976aedba525408a711e66a2b353b503e64610eabe95997742e136',
          49, (7, 1, 3, 2, 1, 0, 0, 0, 9, 1, 0, 8),
          (('FN-I', 7),), '',
-         '5c1451f26a9cd9b37758027d75ed00869aeade02a07552f2f17f6367298289ec158e41d96b3ee898f120ad924519e981'
-         'cdc5fab79402b9118b404d9929525c92acb2aad0b4dc819c5f4daabb712919bc166476cbf74339575da5939c161a0ad8'),
+         '5c1451f7c9e4c2a45db0e66c684b23c24c9bd2230d78336c4a3203e7c5dc9db1c2bd4f9d77f99b83efb5e782a59aff5a'
+         '7a3eb624331f0cee55ccb32214850fc5016911e80aae0c1faa91d74bf8e1d6667a7c94346bf851728fcacf42e0a1805c'),
         ('approver-tier/approver-tier/long-100/prompt', 0, 'ff06449faa31e6f8',
-         '6c2e632005a44240ddcf4f6b021792101510c65858befef196ed1318714c0c06',
+         '637c62b486f2604e0b42efa2cc491a34c1303bc0ad06318f6b406fe11652a3c0',
          48, (4, 5, 2, 2, 2, 0, 0, 1, 3, 3, 0, 11),
          (), '',
-         '3a615aaa0335da3f30dc58be59e553a4c9ebf5adfa640a0aa6bae813752e6945b2dd4709de86d22e43548874910fea1c'
-         'e792d8ab19cbc9f91d357e450a05356255b1c57699f187bdf7ea98c2dadfaada4a9a2157755c8a898c54e5d899bc1c3d'),
+         '3a615aaa0335da3f30addf27c327e41196525b31282b7ae3b1981bcc61901637602fd71430d350beadf6e6573079e0a5'
+         'ff1e9621fe976a71b2959093ebdb23d3968befe48ec697e2f1994b8eefd8d3d787724b01c36f6ef4a41366ae2ad84a8d'),
         ('slow-broker/nominal/long-100/cancel-held', 0, 'f65842257aeb94c0',
-         '3b5db14853346fa0eb2359ed51d48df43f3b3d6c2078f596d757b6d8126e8153',
+         '960d0e0041e0c9ddb9bf9242a56fdd4fcd5e4f76dc0d93f019eca6692d3ea5a0',
          45, (5, 5, 2, 1, 2, 1, 0, 2, 5, 3, 0, 8),
          (('FN-I', 4),), '',
          '75c9fd9c68582edd94d4936146563f4837614abcc5048648ba55986a9215f4798aafcf916e8b364b174fa6d7b895d7c0'
-         '924812b13002cb49fd49218101dccf48baa28d4b51904af8692028643b10ea8a44ea82c4149125b95f2688e5f4b6f2e3'),
+         'ebc8b2a2a272a7e0124141080742b0b253036dc32a064bf896abe2f7fe6f256f008f030252396e5064a1585f09046ae5'),
         ('link-and-process/no-gate/long-100/prompt', 0, 'c19ec2796b20189c',
-         '738b7a398b33fd25eaeb208d62311911d913248530c68eeb336e228a1d0858ec',
+         '4d5799900f5d8ccf3bc78dedc63e1b2109a0dfc991eecaeeae78a7ebfb5deb07',
          53, (0, 0, 1, 1, 1, 0, 0, 0, 17, 0, 0, 4),
          (('FN-I', 10),), '',
-         'e25f2202930bbda378445dc4fa52a6de9d1f2b673555611cab4744a23575aa7ea5bb28d8518f1b41502a5660a60bc823'
-         '70a89b79e041594863d14f613b881f31e7fac67a18fbb53332cb886731baf27974bf7216599dd7c45053e7519c5821b2'),
+         'e25f2202930bbda378ddbe762b118eebeb44e4ac52ea966baccefe6e4086a854a0712945cb8d4cfb19edc22780a477fd'
+         '6212bc7805d5ccdb48a3d19e8112ef77e806d255e3cfd186eefe0220bf7fbcd844b51df7d492180a19ec1f778545ace4'),
         ('every-class/nominal/long-100/prompt', 0, '8fdb7086c6adb941',
-         '14c23bed5529594136f351c5ca22571f631021bc36c13f2bf126b551cb843f99',
+         'e0959beaf8a24e40126a3489d446f6bab67910f7f8a8552fe0c90e3a3c8345c0',
          52, (20, 5, 1, 1, 0, 0, 1, 0, 1, 1, 1, 17),
          (('FN-C', 1), ('FN-H', 22)), '',
-         '6fec543f741a7b7d7a59900558fd79be91096706a3f6c8816cf7cd7c0dab09a1a662188ac3d80a0c829c0ac118f59149'
-         '1607ed254ac8108cc6addb533ba631d7d866594d098161f3cb1334100df24ec84ba159ba6fefb85f67b3cea051943741'),
+         'edef0fa60aa5ffca858a539b73f9d91d1fc956cdf264b5c6fb7b7443b6b8e17d2a5cbe83573c8bfa1c6c8fd852715e30'
+         '8e9b984d60319a846e1f3dd06ec0fd1f9dd6d84d1740485d3297fee6cdade172a30d94292473aff00c1cc621a5ec4765'),
         ('beside-an-exit/quote-unset/long-100/prompt', 0, '294650b0ccdbdb5e',
-         'c3cd0150015118f53a999d9c736676b0307389e2784a772d1e4cad7818cb4f4f',
+         '16bfc3939153e2f4fc89934271a9a25343c3371af7bd3d607db02db48856d42d',
          52, (3, 1, 3, 1, 2, 0, 0, 0, 10, 1, 0, 9),
          (), '',
-         '357109f3298463be1d59d5eeff75cfdebfec8d2c06ce39436ee7ceda026737f919188590cc85b45081dd1930bbdf5ed2'
-         '13cd00713eeb9369ae9da5460934b93eae54b3b3b927985546e840541006202f97885c06f5073e9c1d2884b441842f52'),
+         'ec04aeb145f97ee39f5e0132388ae90d1ba57107160ea4a0c4eb16802e8e796b557250a8ec5acf5739cb4e32593fb5de'
+         'a98489348578fa69dffb1fbd3e1bd06333de329a6eca44c07cf26be942af6f27046aece40ac5b9c6f71c0ab584a04eef'),
         ('proposals/approval-required/flat/prompt', 0, 'a4f6cc2b2e76121a',
-         '5d5ee59a852fa04b4f2fceec1ad528ee9f1a9fb55a4d7252d7065650a8befd18',
+         'ab8aa959ab32c3775bfb97fd8b79dbd57978ba4ff99603349d2872d7defb8be4',
          54, (6, 4, 1, 1, 1, 0, 2, 1, 0, 2, 0, 20),
          (), '',
          '0c9f33df74bbb246a6481355cad38efd96a4c9987c069ee57b8f314eb1b67fac17f7322695d89993ca98301485c1f935'
-         'e69e17302b92eaddf9aa222619b6b42659671b8036c04bbe24bf4321bebff4b530ba5230f2ffb40bfb60aca621bb7391'),
+         'e69e17302b92eaddf9aa222619b6b42659671b8036f6273098f7de3dd10acd97b513b0c9d5ef528e7c911c0e4a63054b'),
         ('conversions/nominal/long-100/cancel-held', 0, 'bd2690ac8e8fd8f7',
-         '6897d329d17f663e0cb7f57dc9b0d553cf1514397febea8d69bbfc798f586a5b',
+         'c0779c4d57efcc3702a084c7f00e359c2ef5b3290066667a6074d012ad8da02f',
          52, (14, 1, 0, 0, 3, 3, 2, 0, 0, 3, 0, 20),
          (('FN-C', 16),), '',
-         '75c9fd199b73c12fe368c75035fcfa3092337f3ae16de99e67fe52ab2ccbba5b67fb6e06ecaa793a6c7ebebdf3bd2c49'
-         '94bed9afdd270dfb284c9380267139694e3c1386ec22c2d9ede41a75ae5c91af280c0b22ce10a60e217e24b920033f80'),
+         '75c9fd199b73c12fe368c750d6bcb269612aa5a80488b376520b23d27aa729ae213c6f4d4a85a3d79bb03974ee2f2a10'
+         '1c9ec6a0a510b76087c9d8f843e19f72c6bdd2a00ccd0ddbc608ed90e04b4785ed64ff78ee518dffa8a1ed111499cfcb'),
         ('boot-interleavings/nominal/long-100/prompt/zmq-2s', 0, '889318e62337098d',
-         '0ab5a49714a4d61cdd82a9c1519b653a07cd1fc5d4a4ca66e86a7daef43ed339',
+         '031dfdb3a0828b76d56d8e3f5aaa13dadaab0e3c039867baabcb7b4eeb6128b5',
          56, (14, 7, 2, 2, 3, 0, 0, 2, 0, 2, 0, 18),
          (('FN-T', 9),), '',
-         '2477b8f80d3ba1769103095b01caa06c557669c5b73cef8abeb096e57bddf7366636a8a5f1f4a785a5b53813a590db50'
-         '26127c0594f757e5d26efb1f2d63fe7acded470a0c5feeddad3526cb6e4886cdc634c079b42f2f1091b3a3cf078a8fa1'),
+         'dac1eecf3788090657be07619ebb08d9bff01474bc2be31890540cdb37f9c1aab944d7a1079e20269b87a41119a062ca'
+         'a787ad97cbe5e18aab27a4c2b3966b376b5252b6408c2f81fa46d9723046ecc008182a8972564732b577885e19f484d9'),
         ('attached-legs/nominal/long-100/prompt', 0, 'db446418e76057d9',
-         '8f8c5051b5a91830947f4e2f4766a5002705c3ec34974c327fea65f5000b8ac4',
+         '6a06875218362d4ce7cb451ed8735bd002bdf4f9c9b67b736e8a7daf7c842b39',
          45, (13, 2, 1, 1, 0, 0, 0, 0, 0, 1, 0, 13),
          (), '',
-         '5c145112b05f966d1146018fadd09faf6f77d653abe52052faef89c7f3f66ba578c98fc7c9cbd21d92cd3de7d87f45ae'
-         'ba31c4ab52ca68dc23167fffb009738c7da0d5304099c3958aa0ca24964e01b1579e54b5d9f26228333376963d019e75'),
+         '5c145112b05f966d1146018fadd09faf6f77649908df943991b3dbeafd8ee1ccabe21b4c158c273ac2d007288c0808a1'
+         '0320dd12683af1836abf54695f5a6ea351b7a2f09e1504a4409f6f420df4d164ff6f437c5e40a11a9625ac5c778fc45e'),
         ('sessions/overnight/flat/prompt', 0, 'e6c4559388800751',
-         '5a9b9a155409b4224b50a798960a56873c06ac56167e75c967aed5f91bd1e114',
+         '12100a334c9e3fab07ca8e7119040681b3afd52d26f0bb69df937cb75d542ee0',
          54, (7, 0, 3, 1, 2, 0, 0, 1, 5, 3, 0, 15),
          (), '',
-         '5255b9eaaac866ab1fcc6a9c7c9cd0e7bb289942bb886b45d64e90a636f67a19f23671e890defdfb5dadb6b68a574316'
-         '01c69680cb674beacea60153703e52a58d0a702a66eb7dbec9d2a609fc6f01d14949b4fc7d1f28718c72eb497d141ed2'),
+         '5255b9eaaac8eb1dfb531fd0e6cbc572ca16372d2c4921bb57dd97e32008f65c4335927ae6d30ac58951f81c45d62afa'
+         '06b1014be53f0c5527ffa47b02ddd7bdd9b243b6fdcd04019cc19108b1dd2d2a5e219c036590f003d44b64bbbaa42e53'),
         ('second-instrument/nominal/long-100+y/prompt', 0, '09e59b366cbe5116',
-         'f818c298440a10fe8faabd4875580579254ce8682d9d12eab8ee0af75e5c85f2',
+         '433bbd9e2dce2ea6b06f20e7134a62994a1050d0f8b03baf7272ad47efb90e58',
          49, (6, 4, 3, 2, 2, 0, 0, 3, 8, 3, 0, 7),
          (('FN-AD', 1), ('FN-I', 5)), '',
-         'e28d58db6026749ae24d235a45dfca6fa72030afe667b6443615eeaf5035c7b334a9610e0f319c66f29ffcab8cda4f77'
-         'f8403b1214a9b453d362a8a694d4154f71e649adda52c229ddce48c3ba821cd7a87750cf423e36008004b17d501dfeed'),
+         'e28d58db6026749ae24d235a45dfca6fa72030afe667b6443615eeaf5035c7b334a9610ea72f222ce6cca18436bdae7a'
+         'a707dfb47194c78bc2f993ae36f0275d025a9a0480955ee7d2d1636bb42a8d18793b131a9454fcd02fcd3195a6c9d376'),
         ('turnover/turnover-cap/flat/prompt', 0, '1a4f504c67e98867',
-         '9f2d5abe7b21020f8c752322ecc5efa73a0248bed2ab3448dd6153b1102d8b2f',
+         'fdc9b0f7144c535d5bf57c790ef1bf990f4818144007164361cf01081257cbeb',
          53, (1, 0, 1, 1, 2, 0, 0, 0, 13, 1, 0, 8),
          (('FN-M', 6),), '',
          '26526d794c80ad2f3bd77493a231e75b31d0c6ed09e3937a8e332ba245a981f6cfa214e00b2661f7d672d3ed257979ba'
-         '7417e377b99de99232cb9e6724bf19bd8a8144a0bc2afed77b17f0b4409767069d85cc25050ab21c27791d802fbf0a99'),
+         '7417e377b99de99232cb9e6724bf19bd8a8144a0bc2afed77b17f0b4409767069d85cc25594a5202c181a2a318a1eb5c'),
         ('outage/nominal/long-100/prompt', 0, '6bca4368af89ed1a',
-         '8f458128a89605cfbd8952a1403aad013182833f4fbabf41112672a10deb0066',
+         'a1eb4fd528e58db1723c433e4e95968729210037fa5627308da2a3e9d0b8e71f',
          54, (18, 2, 3, 1, 4, 0, 0, 1, 1, 2, 0, 18),
          (), '',
-         'b5bbaa40a443b8c4658db2c8797dbcfaa25d4c81039e379ef4a5549bf05f83e9fb91ace24570d08a3a9caddf87c77c55'
-         '7c92c7376fd7df3d747b2041a06bb9ae7e6f8db3ac4c431e623d75e368619d630ed823eee264ee7dc10bfd3e3c7eb4ff'),
+         'b5bbaa8177dbed302c81827346fa0127e74a34ea78c5e2a15e4d3a2ae4d01cc7f695829ca13640f399f8bf52abf94315'
+         'b4609be18c31be8e6c935931dcdda1e1fb9fefbdc1ff3a43da8d8aca18cfb50dc520b5332ca2aaca8c6a8185185df9e3'),
         ('unreadable-quote/quote-unset/long-100/prompt', 0, 'c69e492e5e1a8a74',
-         'e7c5739c78be03d8de3c8db8b2b8c4470fd396cf2f4b4b49bff1b4c6839e238b',
+         '44affe25194d92e67c5003223529c7984e62c2b181bb333c548eba3f3cd027d5',
          55, (7, 2, 2, 1, 0, 0, 0, 1, 3, 1, 0, 18),
          (), '',
-         '4c3a7b0d1f3d75406e3093686b1cd6ff9c7b69544e072ace175625deee5e02f48db0869d2064adfd5dbf858e7a5b3a80'
-         '7b5a153052257b7e21f3899412512e1a2740597ac2d69ff7ea731df5acd45b3cbf6fcc4d87190b72c5c19e0d72e6625f'),
+         '4c3a7b0d1f3d6623495cf10ae803671d5933c8b8e6ab28e716937711b6dabbc7995b818b077b7c72c797c4861f1ccf3c'
+         '0bd0bc19b5dd1a4876c13cb5bbcef2f6a1780155aad3a7e6acdaca405d1c720be60a5233f8a17d3bd9f00747425b45c6'),
         ('every-class.fill-unreported/nominal/long-100/position-held', 0, '4390ec5b2d37a9e9',
-         '0c5863dbdbcf21b17c7900ee7b28fcb8d39618bfce532cb6e662fe6a1c187ed4',
+         '1a8ec21572fbafa2e82bcd31baa97726ef5f2c355d922a70443933c4c556be84',
          50, (8, 6, 3, 2, 2, 0, 0, 1, 5, 2, 0, 10),
          (('FN-A', 2), ('FN-I', 2)), '',
-         '2231baada60cdee305fd536a0673a1fa5be8a880c4527d169c5c9c15a26c6ab82aa77d4c167396b8e0b6997c896f4edc'
-         '24abb26e8d2061ffb36663eddee8910dc782da9ff4addd048a56931c70b80611483b1606a2b1cce1632b525e008f91d6'),
+         'dc750baa5d560b059515d0fb28d12bd0323156ffd5cf3c5ff04a4fb2b7dfa8b25aa27a82cc902617702eb103d7812e47'
+         '2fd739b80721b2bc84b57810af652b4db657dfcb1b174d14538c952abe73bec01c93bdbc0c957c7533a21c5ee80bd236'),
         ('every-class.cancel-outstanding/nominal/long-100/cancel-held', 0, 'ba506e7bfc583d62',
-         '7aa5134bc188d3aaa76da67676cb7afd32835132fb7ca76cfc4ea8ad9183f03b',
+         '04f280b1a12c063fdecd533952c9ea6b1a420ea1bf961f5bc2b583bfe4b3f5a2',
          55, (12, 10, 1, 1, 2, 1, 0, 1, 0, 3, 0, 17),
          (('FN-K', 1),), '',
-         '1392bd61192dfd64fe6971081cd4ce5365e7cf0481d2aed0e95d411db591c0dc4173a78f972fc683ee1473db808e8511'
-         '88833d5496c54397325583055bd1eb5c6a4074738961183831f3fd520cb7fb4c6a5669a366b160c738b51ea4f8d2028b'),
+         '555fb0c7192b958996fff4c209b76125a5ed476d621c51ba2abe21cee0c1bee748228dce442ea298c642ecd0019dfab1'
+         '8e2e4d32d91ec5d7e775ac85bb3fc1f3706dc0405f155ab663cecc15019275f9fc7f2ea0a3fad79807ca7854e274ee1d'),
         ('contract-shapes/nominal/long-100/prompt', 0, '8b42602d864b1b46',
-         '81b3fa7c293710f6cb2f1e76550a4b49ac441ea00bd91bbaf9dcafb138476ddc',
+         '7ea56c57abbbf3caae721aa938d66e42ade8f7a0f4be4c2e6eb1b8f9273ba9cf',
          48, (10, 4, 4, 3, 1, 0, 0, 1, 2, 2, 0, 12),
          (('FN-I', 1),), '',
-         '5c1451892560c8207dfcaf2ac4b585991058508ca9a59c7234a1493ed51148ea49659d5d4df0db67ae5719113e6aa863'
-         '4df919cc68a9f5a7273b1c4d7dc4af005cf00dfb6e882a1069d81109f96dc2c18dab159cdc4a0272a599eaa7bbe0b7cf'),
+         '5c1451892560c8207dfcaf2ac4b585991058540594c2df7446cb68d9ca9601ea7f5c426b1e86addf9c088d3dff1778df'
+         '76fb7745c0a9ef8ed5a1d85650235d60f9993e9c0aae50c5036c3f681e86f584d4fe95deb53c6fdb96577931fbb11eb7'),
         ('concentration/concentration-cap/flat/prompt', 0, 'c8b7bc823d043093',
-         'eb2a7a78d27e6cffdcb0751c5943b18d8ac52c3015a0ac2d5c323e9f9bda4e81',
+         '084e618f724051298c4996570e96b7fc736d1fe19424c815d0e9dd812f3ff7bf',
          51, (14, 8, 1, 1, 1, 0, 0, 1, 0, 1, 0, 17),
          (), '',
          '0930810b0e7fc00c32236fea7413573c20c30b797cbe89f0f505d470f1412eb37d0e0f36e3e3c939faa75cda4c182e70'
-         '1d405345c354af1cb64d209f7b4740e02164f3aac7ac57567259ec80f8daf9026452cf9a03c431e9a085e5ddb15fddee'),
+         '1d405345c354af1cb64d209f7b4740679ee403d21c2ccc211b1003e06f4c2deba4035ee6b8c097b52aa6d44b89a437a7'),
         ('malformed/nominal/long-100/prompt', 0, '1ab2f4f23ed68ac3',
-         '1b95530670489fc188857f54680c675fd1428b4a41dc743264e71f5f73816e16',
+         '95d7a81bc24bb98674c6018459452e49142a71f46fd829abd766685d87cc9f5a',
          51, (6, 3, 2, 2, 0, 0, 0, 1, 7, 1, 0, 12),
          (('FN-I', 2),), '',
-         '5c1451f26a9cb0ad2f7ea0bc82a85d8b17c160fcd61ce0b3053516db3b1763c06a0fb259a4b46d13017975e6cabd46d7'
-         '27e7e1a7647a7b0025ccc11fa42829b97ef48903860454272ad8aaee8285911384ce488f8000e02ca21636f96644078c'),
+         '5c1451f7c9e410ee7050f3119f0efc50f865523f74cb254fdab15d7881af6d106f6f9ea64775e1bfe9458d338339236f'
+         '79fbb05d75fe1f274cf5491e614ec3088af44d4f4f39e6289d5f223aa66293c3bce3386a9d863fad065ab2671d812ea6'),
         ('blank-statuses/nominal/long-100/prompt', 0, '3705418b7d27f05f',
          '8b626fa2af83ae7dff356c4721cefe48473c037656a9db9a40ecf57a453c2be3',
          49, (8, 3, 4, 3, 3, 0, 0, 2, 2, 2, 0, 11),
@@ -4574,53 +4637,53 @@ RECORD = {
          '5c145118b7e7b9062707900ae05a19499894e651c440efcf259d05094bd9cbcc6fe6f2e2dac0fef394feda4b002e24fc'
          'a95952f81f6397426a81601a1b89403ad39432e6f866e3c1718d54eb9aac38262b62ac18f4c3bce4aa7339b26cf00d98'),
         ('rejections/nominal/long-100/prompt', 0, '0c1a899cbeb7b937',
-         '0da1f296fb117360914ad1de64568e4b76efbaed4a2dac9dfb5f4611e4ed3e4b',
+         '23fb31bee71c920e0bb412ed1b1f306a3be4752c7dcbf672cfb8ad528bdddef8',
          51, (33, 3, 2, 2, 1, 0, 0, 1, 2, 1, 0, 15),
          (('FN-C', 13),), '',
-         '5c14516d17505f82b64459e0b0443c9926b07651cde2f591ce11e6245d1387d51548c12199f73fc59c1d94fb8682876b'
-         'bb5378cb3d1a16c81f43a3c76a8dd10e5b2b7139d2c92072ce39f3f1b4fc11e086e36cc6fd75277813b82b626753bb65'),
+         '5c1451561b5af83883cfc175cf0945174d27f3b28663c59868db3fd289856d8e0bbdecd75eede15a076f2d7946b8cdc1'
+         '9acb7c4603817221209c21950da89d95a3000be93a78e85a6791be1f24c808e4466e55f6c1efd3f8b703933a90a2e9d3'),
         ('out-of-a-short/nominal/short-100/prompt', 0, '58d5f3bcc297697c',
-         '9a32acb388c94ecb09ef4710ce5d165fb000d6e341d7473e89603a9f8960d377',
+         '01af16f57811585d092d4c572ff7d7612c6a58c3b3ca65e26a0a276fd25c1277',
          54, (7, 3, 2, 1, 0, 0, 0, 2, 8, 1, 0, 12),
          (('FN-I', 1),), '',
-         'ae5f737be130681b86a5c7bdefb86849b6b3b1734ca1f9b22b1278cbe5148b587e516183ab0e80b914971deeec03e4ee'
-         'b7bc2b2cdf567981785fada05f2d63307ed17feb7aa5944319cc0dc285c8c7418c70836a297db1939836d2576d1091b5'),
+         'ae5f737be130681b86a5c7bd5a6b41117b4bbb666993e5144d1247c2447868e2e08ce00548241ecef21794cd84fd1486'
+         '93b27006cc33061e5f056198746865c7999dd3df40212a7f20665cf466aa1b59f9f5255d5593c2dce2aa8f17aa06e540'),
         ('asked-again/nominal/long-100/ack-held', 0, '2c7e2534314baf61',
-         'afe33b8351bba7b8b87eb1001939e944ebbeea0c096d2bf6610b849d499b7285',
+         'e9d28d78b1c336f9ddcd646a0c084c706163c84aa29b0c35fd2efb21278b1418',
          49, (8, 4, 1, 0, 2, 1, 0, 2, 0, 2, 0, 17),
          (), '',
-         '2edabf04df2b230ae699992a252d25076e61fae5c7d0acbbf0039acf88a4709f73903f84d78bafe0324d18890c9f9ad3'
-         'fcff3a79239572786bdbdb8cc3ae590b55efc74e155e77146e655e18537e3b3b803e268b088841ef62044ecd372ac42e'),
+         '2edabf04df2b230ae699992a252d25aa7f341fb78594ded47ac41838b11a3774d92a45a314028dafa8ac3b215170012a'
+         '9954a13f3c2189a5af1c98fad876e5425251a525fee3fa80730bf1eee56146806e90936f47fb6ac6335a613c41dfbefc'),
         ('in-from-flat/open-orders-unanswered/flat/prompt', 1, '0c2ed5b87d1f522b',
-         '180b5a3995633e141bcf2a9811786795556920f2fbbc75c3ce300d3b2d7c0dc2',
+         'e0c1d796994b630bdedd7e4d5a52488e256d0192ae99f7177e4ae70d0337633b',
          53, (11, 4, 1, 0, 2, 0, 0, 1, 2, 1, 0, 19),
          (('FN-I', 1), ('FN-W', 61)), '',
-         'bd89d52bfe7c84f2d500cf6890dabf8ec134928b82b3efba39630e45d73e4be30183932a95c06d11c2b3d28fa7a39331'
-         'd59abc95788db2b2a663e6ab1e9607b52bdbd9f3eea3a5b2239ebbcf834eeea4f690ab18188e37d1078d731c9d33ffcf'),
+         'bd89d52bfe7c84f2d5a7309189dabd0acb7cbb6f059d7c21830af47612fc97cdfb0613330862da9d2c322eaf7c1aff4e'
+         '8511e8c524773e3c2d6392412feee5cc7c18a31440f08110699cf13829adf1a6c5c7ed81b9d1221b8ef3ae79d03a0a24'),
         ('lag/nominal/long-100/exec-late', 1, '1cab1aba6b0aa718',
-         '7e2d9a0d48c284dad24e70e7c0a4173723a38ff272b35be927961e8006caedbb',
-         53, (13, 8, 2, 2, 1, 8, 0, 2, 0, 2, 0, 17),
+         '5d11a0a793e062e4d7837c79e85993adf5f9873f26939bd79e1e5e6b3ea1d5f5',
+         53, (12, 8, 2, 2, 1, 8, 0, 2, 0, 2, 0, 17),
          (('FN-AB', 5),), '',
          'a74f9d07c20d844f06fa9faaa117712d8e5cc5f162f3a806c1905636e3a181f401efb5e081f7da42a07157e113ac4784'
-         '8dc2081481486b404e23047c1db55eb5ae6d55f2090585fd0c843f15105c4e9ed6b59a004eb99c8fe8cd7278ae7543f5'),
+         '8dc2081481486b404e23047c1db55eb5ae6d55f2090585fd0c843f73514f1921bd6eec5cee37d4e124867775fc8c11b4'),
         ('out-of-a-long/pnl-unreadable+netliq-unreadable/long-100/prompt', 1, '4b4c97e7760f3cb7',
-         'b75de0b21f24a2a703bf5e0243849c5bc3ebcb5326e936ecb41320543ec75e28',
+         '34356690a863bd7e802e0031c963b2e9426e662f39f8dfbc76e9e7263e743441',
          50, (3, 2, 3, 1, 1, 0, 0, 0, 10, 1, 0, 8),
          (), '',
-         '66a9c340da8d4c7f22a9de4afd977d5ef09999a9e42eb4978b3f67f4886091080c79676a68a456f4bf1f1ba7383359f8'
-         '227947dc3957d8983e27b36a251bee620ab7703203ead95dbf1455a48ae9adba14a97b0033c5f8356e1498d53641d71c'),
+         '66a9c340da8d162e7634fbaa0eff80ea476d3c7d65c5c4f86cda059bbb49c4ef6a52bb5533bcc89ffde52d33fe66b3fb'
+         '033b54a3236e29fcd27cf434f23a0f4f7f449e7788b5adecc2b68643f0a3f0f1f5801c2d02e6cf3e223b5a0125c50eec'),
         ('refused-from-flat/margin-refused/flat/prompt', 1, 'bd6c2aace02bdc9b',
-         '6b9965bb682bf77cb24241d7c404f84a56ef28251db9c01cd1ede8fcc81be352',
+         '843ffe1933aa3d0da5a9ecb064df0aa76b3425c72603964ac9496208e30bb9c5',
          52, (0, 0, 2, 1, 2, 0, 0, 0, 6, 2, 0, 14),
          (), '',
-         '1b7bbacb0317983c1927c10791ad0cfad010f5c54e7109159f7cd81f90397d76dfb6166fd98e718c38d429546a8287df'
-         'bede1c4ab7a4c5a929f064c797c7ca04c4ecc1b6df5e3a03afa69339ea8f54ec231b112291024292ce01f144a7547f46'),
+         '1b7bbacb0317983c1927c10791ad0cfad010f5c54e7109159f7cd81f90397d76dfb6166fd98e71a41e68603917b4919f'
+         'fabeb5cc51067f781921aedd06153097ef2356093e8f3d16b32ca26018c964dc4c48dbbc465c2162e1fef89dbb123c9b'),
         ('every-class.unacknowledged/nominal/long-100/ack-held', 1, '145efc0e95f26914',
-         '3278472dfa6655c6dc91294ce889d9a9c0b78868b7c5f5d36ce65633c4a265ac',
+         '815bfcb5f2288648f77d2f09afbac7efa737d641ca426e3f691464faf61dc4a5',
          61, (24, 4, 2, 2, 0, 0, 0, 2, 0, 1, 0, 23),
          (('FN-B', 4), ('FN-C', 2), ('FN-H', 18)), '',
-         '47f8f9b970eef8aa923604c9c04f15aa0c31caa36ad1b0e2599a80de61323cc6d7f37ca8e68e35822a7124e20888ebb9'
-         'aa1664497ad8d9f8c5d2e58c77915899f21d7cabab9b212dd1360d4efedd428fa44f8da389eb12215e0815a9258b6115'),
+         '47f8f9b970eef8aa923604c9c04f15aa0c31caa36ad1b0e2599a80de61323cc6d7f37ca8e68e35822a71878fd3620596'
+         'ffadeeaa2a284197bde93e1ba4e9672e097ef6e1e633478123a8a296d9f9a25fbdf12ab2fb3b24a53862da94b12d919a'),
         ('two-owners/nominal/long-100/prompt', 1, '8f4228667fc01677',
          '623aa57bc3a416dd86dbe5e0abd2cd24b8449071fbfee0c9da20bacb03707d5f',
          49, (6, 2, 1, 0, 2, 0, 0, 1, 8, 2, 0, 9),
@@ -4628,35 +4691,35 @@ RECORD = {
          '5c1451987d49b1b561e0d0c3ad8bfb45d08d9ba6c6e20fc3edcc058223d5045aa50b5409c068dfb4d29c5574dd78a73c'
          'bf76db79a040393c621148991ddb486acdffc35799c274d187ef2623413e3ea123346cf0e3b7087c4dbeb43c673c27bf'),
         ('approver-tier/approver-tier/long-100/prompt', 1, '9f027cc7869217ed',
-         'f248754fc26372d3129ce166a8100265c3facf0f0fbe92a2ca2a2570ab92a851',
+         'f03e77972cc36c8d73b86aa685c505fede1e6ed443266d1e338ae9b807be7903',
          48, (9, 10, 1, 1, 1, 0, 0, 1, 0, 2, 0, 14),
          (), '',
-         '3a615a9571f335f9f6943f8d40edf8fb5f67a9eff4055910bea244aee5a9495e3fb3e4ab4047569fbbddf3bccf7295a7'
-         '5322a2295ee6ecd0165d97e915c4234fc22024cc15a114ce8e7b2504d8ad7d83017c92361300e5b46dc0edae4b6694d1'),
+         '3a615a2b02f9deb4d071e641e6ff1b1e7341c2a6964637786f73583d73e2a6ec439407614f5564955555e5eb77799520'
+         '4ea0aaead2939853bd37f960c520a0d0f3b1b29350cec14a123c7bcc4a74930c40dcc6225a1f89004387ab3bcdabece2'),
         ('slow-broker/nominal/long-100/ack-held', 1, '8a8db79e9aecec06',
-         '3e693135f3038787a023de13d0489804bbc4b98c7ec253dd518d1b5ac58b47a4',
+         'd8a3df3d1b25c08fb99a92322559e94bc1a9c8cbc3a39da2854c1e1ba00ed5e0',
          55, (18, 4, 2, 2, 0, 2, 0, 2, 0, 1, 0, 19),
          (), '',
-         '2edabf204effbc0369446d86661a4be52df8833600604ea2ac0c746b3ffcd6a4dba90a9b5c0906cb797371397dfc6e09'
-         '69c945b56bc3d71bd9c4317cad8ab51a75a32bd3631704c80d4d188196a43e0922122b8492ab51131a97844cde7dc24d'),
+         '2edabf7a39c0f64ad5255c79f00eb5fa95954b79f4327bd93f57568588557379e019b861ffc23b742869f5035a4c4e66'
+         '77409790ca284aa47014de3af072e9719dd0cc60a8563b1426acaa89a7326355ba9d275f4aeda6146d4a4c433abe5b8f'),
         ('link-and-process/nominal/long-100/prompt', 1, '3c5921cc54f98a49',
-         '0ef5113c5dc1e477a85a7a7b3589513794b79a8311b06e34dc7c8d43bf941d09',
+         'edef15237e5c953a7484df64326c44ccd516303959b270c6f627dcb262c310d0',
          47, (8, 4, 2, 0, 1, 0, 0, 2, 5, 2, 0, 10),
          (), '',
-         '5c1451f26a9c607bb52a5a6436477fed032dea08b493325522231410e1457060aac6481ffa0a736eee8e9dbc1b18520a'
-         '2be50601d00cffceb8bd27d47b008ad34ac14c961b60d09aacc714732a63739bb6b6e1948239f0b10920369b000ed45c'),
+         '5c1451f7c9e4a77f8c9b05cde940a852303457e2820bdbb03619f548ff71979dd090ea2ed0af95642a23d3ae36cadc5f'
+         '9896990c0414e7c06297be543b592f08b2599183c4b53941c80fbe7ebbeaf4f76e51785bb8f5d727a447cdb84e7f518d'),
         ('every-class/nominal/long-100/prompt', 1, '0029c041829cbdfd',
-         'e9644365c212b4f2bf3c213f7a03fcbc92fcc5fb2ce3063d47edc19f4dfa5dd8',
+         '2ea3d4c09b6162b698dd6d4f77c804975f69a20825656c0cb55dd37945d35736',
          52, (12, 4, 2, 1, 2, 0, 0, 1, 0, 2, 0, 16),
          (('FN-H', 8),), '',
-         '6fec543f741ad40855dda6336d0995400167a08f3542cbdff9b5e5e73a23094bbd022ad27bb462cd9057e5fbcde2f5a8'
-         'fcda47a1960617f6606af6036881c19d8ba6662dbda9053e56a8e3e9ffb92e823fab5be48e8c3e8212c6cee99f75d443'),
+         'edef0fa60aa52ded5f9265bb1dd136aa7c2882c24fa56c192e6728b3e7284b6d9665f1bfcd79615933ee006266e6736a'
+         'adbb1e6808f7bf734e2e98cde5086c54716c7861da042af1ca48662bcaefee1d68ca563d1f5e505e252cf70e1c9ba694'),
         ('beside-an-exit/daily-loss/long-100/prompt', 1, '22b2491e7796ff96',
-         '468adf2cec3644edf3630775899e5ccd5cdc230e925eb6439ddeb47c5aab6cdc',
+         'c93acddfffd34806ffd69d9718f175adca9fb73988e8f3e55f7fe40b22fbbdb1',
          55, (1, 3, 2, 1, 0, 0, 0, 0, 19, 0, 0, 3),
          (), '',
-         '6ada799d7b65cea242e1b902c5e249886db14b6d944568a273cfa2a7fd925f1787913034af2fa886e682c3894a9163ef'
-         '67eb4354b77693f5531f7a0a3c5fa30bf38bf98ab7c4be320d290a4ee2c8709f0486e2c1b9f562f372805aff963cef06'),
+         '09db6714c1a30e1d03535f58d3ee78623732417f3dcba97f34898d25255e78e922d1c989c224a7786ab8b90239f193f3'
+         'c057abb511bb8629c334ceca944655df9d446549b1e43e6388bdbacac68ddf48cedf5e3fea63996b794f4af001279d10'),
         ('proposals/approval-required/long-100/prompt', 1, '927903fb7ed6c4ae',
          '33ed750b75cd266b77021574386d0d9d2b0ef5443221cbae30ff82404a936016',
          50, (7, 4, 2, 1, 3, 0, 3, 3, 7, 2, 0, 9),
@@ -4664,23 +4727,23 @@ RECORD = {
          '90bcdbd43d2e29d64ccd7d815d3ddccaf103a2b962392921d41466471ce63f9bafda3037b78a769112bbc9b0ce95136f'
          'ca902112576ad52c84ff8d723060b49aeb88deec0aaa30ec775e8060238654f4de0ff7cb0ffc44b6048adc8f1370746b'),
         ('conversions/nominal/long-100/prompt', 1, '4fb547ee07d70549',
-         '91aa105c09c07ea11847940ebaf7e2710a89ebe7eb81a930da5ec19c3d3b8b8b',
+         '2f07953b311434797e5388ac8d716b593388c624a17fda3638cd16289a3f2235',
          48, (10, 7, 2, 2, 1, 0, 0, 1, 2, 1, 0, 12),
          (('FN-I', 1),), '',
-         '5c1451ea60e4b10756a8ea9b320587aad2483c6b7ff028f8db49a8e459039333d5534ee7d09a35c7e7878764999ca756'
-         '0bee9e64ceb6f3f7c3f81bb563e10af2c7287a731c982580e7396f694489457b850e823adbfc9f398567cb5fabd4a151'),
+         '5c1451ea60e4b10756a8ea9b320587aad2483c6b7ff028f8db49a8e459039333d549643812bcff481c3d520d2defe339'
+         '672c63a97e59fc1a56fda16facd3a485917b5cec1288e456fadd6623f234769f6f67a269b5fa79dc2a2f7ef0795b95d1'),
         ('boot-interleavings/nominal/long-100/prompt', 1, '2bebda34462a2d7a',
-         'eb45aa69aa4954bd28d902f6f1f23a3774dad609f678bb7978786a1a9cac3818',
+         '5b063041c33cf6b66c4ddb2aaf5a344a9957abe55c341c2b01274e98c749867f',
          48, (10, 7, 1, 0, 4, 0, 0, 3, 5, 0, 0, 9),
          (('FN-I', 1),), '',
-         'cac167812c26930fb5071f01933a37bb602d64e5518bcb1243c5c186bb3e3d4feadd1134d2b2f46c98c2748ce0e710a0'
-         '6eb098f0733c6b0dc01ef9e63023faa8100eebcdb417dbc22e218204f7550b2cb78fe2f8ecd355a25b555518a7764d7d'),
+         '3864f88826571f65a3f45164fd9e3a770e5022b737d605542d28b08b34532a8eaab254286663fe7a0c225d485328d22f'
+         '2432f591a2229876893c9bc14f452e3720f6ab0ab360406d89fb0c6f373ec79d9c383bac018a4600f8cd4a9fa418933f'),
         ('attached-legs/nominal/flat/prompt', 1, '2e78155cba396846',
-         'fc8657240630b4d1b56b8b3334f6212a9ac64fe0243ef9a3ed3366a041175b4e',
+         '1796586e16857e100436ece33707b139d21226f72c853fa771c84347e1e2967c',
          52, (18, 6, 3, 2, 1, 0, 0, 2, 2, 2, 0, 14),
          (('FN-AD', 1), ('FN-C', 3)), '',
-         '212ffe15a779b9794dfa40c6bcd31a5fe914aa896f9921a924938d6657ea79bb6da0bf5e09a8b3b597edf2fc5e004cde'
-         '27bb8b8f6aae7d99261dba4af57864fc4ecdf82a37c1569c611f3273f2dba5465393528b20ea6086f708cd28c72f4d77'),
+         '212ffe15a779b9794dfa40c6900366d778aff334e4caa4a6284ceca957515f0dba1884079a61b5a95e08713c303381c2'
+         'fbfbacddd72daadb3b21e2b7037e78f3f69348c7b8083899a9c55427a5178d33af94783f6811a2486ea537cf5a6d8fb0'),
         ('sessions/overnight/long-100/prompt', 1, '9d9e783f7e74cf63',
          'e0e0e2516da7d3b1a8dfb807f5cfe36ee41bca8afbb602233a0d1dc4dcdf2fea',
          55, (12, 6, 3, 3, 1, 0, 0, 4, 6, 2, 0, 13),
@@ -4688,23 +4751,23 @@ RECORD = {
          'e01d1dca99c05b4dba2e9db13861326ec566ae1c62e775a313c0ec5c58da15d7049c03aac4181bb6d2111bcdd0f891cb'
          'ca3856c150138fb8efdb158e5f6b86355145feb383dfc48171d32be446993d64180f4280aa93b662725d0dd2b25d0e20'),
         ('second-instrument/nominal/long-100+y/prompt', 1, 'e8032935902f3be4',
-         '621b1b43fec496dccf2f65367d3f2a93de498062be48071107adff44605f2b6d',
+         'bd7eb6b67124a044c705c120e0c5a466b3af3603540b5d0d54b65dc5e67151a6',
          51, (17, 2, 1, 1, 1, 0, 0, 0, 5, 2, 0, 14),
-         (('FN-AD', 1), ('FN-H', 13), ('FN-I', 2)), '',
-         'e28d583bf48684076f6ec2638ac820e672bfc775396962ee611a401426559f1f819ae5cc1a44a8ea2205f1b7864bfc03'
-         '9dd4b49d6d4d54972b1881b530b5e1f7934e32d66502d9ae41ad919c1276e561db6289749ef03d58957c5051fca45f07'),
+         (('FN-H', 13), ('FN-I', 2)), '',
+         'e28d583bf48684076f6ec2638ac820e672bfc775396962ee611a401426559f1f819ae5cc1a44a8ea2205a2b04ad49d94'
+         '8072970f1c5f925b0333ea3db4485dda1bebdbc0bfe839d653a2d0c48cae601e4e6a2ebd619966d3443faa5ad3ed91f5'),
         ('turnover/turnover-cap/flat/prompt', 1, '901569c09db26cb3',
-         '18f45fdde383bb938eb7a210607aae3d311ec7d4c4cbb7ef8abb646c5f73648b',
+         '29704d713697e26863457ebd1645741119583ec42ffa8c99dd4481e329a438fd',
          53, (7, 4, 1, 1, 0, 0, 0, 1, 0, 1, 0, 19),
          (('FN-M', 10),), '',
-         '26526d684fb6d8cb6c868394e47bcf30b2cf8983f61fa0cb40d181a2d48f45374afb0540806722f30cedab969efd92ea'
-         '914839a3594bcb5215cef74bdc23c8195114241c91d10ff9eefd8583a14435edad4b1b26813f82f182a339385458a431'),
+         '26526d18ffba2a3fcbaaa228841ced20df32cfe209f6653dda4aef131fae198792a6c84e09d43d51874f3ec7c29f33ee'
+         '432a35c89a4350ecc8660802d249f1b3a05e441cb40d1cc087401f82670f027d9758a62eff9eea61f90904c78641c81a'),
         ('outage/nominal/long-100/prompt', 1, '694632972956f4a0',
-         'b22c9889cd9593487bed8bede511163e76cd632bd92e4d9dbafbabb90c6e5348',
+         'ec032694322ca5cb0172f71a7a0d20d20a02ad1e01b157b8eb57390c44682b4b',
          50, (15, 5, 1, 1, 2, 0, 0, 1, 0, 2, 0, 15),
          (), '',
-         'b5bbaa8d2bb2d9f1e5ab0033771bca600bbb1bb46da0a5850c9e3a2fa643c8a6892da92a38074428e8f87cd65ac76427'
-         '2967574252fe1bc0f4a765dfe9b543df7219cf32436e0c6e74cfeab01bf5a055460453942c80e9a43a22bf560d5aaf7b'),
+         'b5bbaa8d2bb2a6a73f8c0cac971c2de55918590323925ee0d2f9ae721d0cf8f588f9b074b8464f8e66ff5b9347eed20e'
+         '7f2937569b329827fc5871507676ef1e97352b336cb491df0e3b9d09d6fdb69e436e5c8e2f8994ed0821c3f2c028036d'),
         ('unreadable-quote/quote-silent/long-100/prompt', 1, 'b8c224e563b1f113',
          '461f4dd8c6bbff98d07cec41c76bf2d9146485afef63405d6df6b6b052345c7f',
          54, (0, 0, 2, 2, 0, 0, 0, 0, 21, 1, 0, 1),
@@ -4712,47 +4775,47 @@ RECORD = {
          '55cfab5eee88acfca5fd5e408fe8de385035a2684d90cbb0d45081309dd29c14f7ec85cb0a8a17e45581a8c07eb29b6b'
          '2f58c06f12345136b380dd3645021967a3ce99bbe4ea13bfbe4f144beb5bf3a7911a66c84a8b7864fada0770a62962c8'),
         ('every-class.fill-unreported/nominal/long-100/position-held', 1, 'cf99b97ca4719230',
-         '03791290f88b6297a9b6e4e4423ece04bc1df2cdb3330edb7fac7cc7212ebcbf',
+         '240da5ab01256cf00b521661e55d26c65d8e603d50c0ac69ab71777de5a953b1',
          54, (15, 5, 2, 2, 3, 2, 0, 2, 4, 2, 0, 13),
          (('FN-A', 7), ('FN-I', 1)), '',
-         '2231baada60caa0dbce4146960a14fe20468021a25ffc56595ec64007c043799b8e369e381748f01a960d4ac1b21416c'
-         '66db315340190c045a1b26f35f188a33ff58f913ea772da2902805f3dda17abb8d028bd6a2ad92cccf318ce247513a2d'),
+         'dc750baa5d56d11fee5661eba762df69929f7e47f1a82108f7aa9c4bfcbd300f7639e8a87564aaedf42f52bf604d693e'
+         '2405c7766cf818e0c30a1a2fe6b393324900b4f892a7184caebbf9da5b3dd038632afd900c078aaf0257c57d8f11488d'),
         ('every-class.cancel-outstanding/nominal/long-100/cancel-held', 1, 'd29f516ca7246de9',
-         'c3e82324050bb4abe5021dfe3f103d6c532ff8d22c0b61392b6fbf1e4f94d8c0',
+         '0d0f34cc2b9257d463d90d40c87fb94b2389f0a90602398bb057dc3f349c4f96',
          58, (7, 7, 4, 3, 2, 0, 2, 5, 6, 2, 0, 10),
          (('FN-AD', 3), ('FN-I', 1)), '',
-         '1392bdeec895f731d9109a01716c567db27abbfef321fbbbbf4f22febabd5d1cd9c07f9bc018828399ab598ee4f9914f'
-         '3503744c2b686c92853171c029bf26058c29d093cabbfcfc5a4020b4451ca5363409b5606eed4483129243ebee761795'),
+         '555fb0b3a37ffc06202ac60c80ff7e983b52bb1e06e6eaa85d8c53b3e730b99d3002c25825d1326f8a39f031747f5456'
+         '45ad11ff4ccbd0a33a01f11f40cbacb59ec948643414d5ad86d2175c26b5b17f8098bef60838d5283cc471951eaa7fb8'),
         ('contract-shapes/nominal/long-100/prompt', 1, 'e8c7f3a1409cfead',
-         '8bc57fcc68d6a0db26317a8455f226a1a57511e072af925c403044567de0a4a5',
+         '671c29706f1ea7aae7a23dda00c7718430e91816a1826cbd2f0f7cb6a7e23982',
          52, (12, 5, 3, 3, 0, 0, 0, 3, 3, 1, 0, 13),
          (), '',
          '5c14513add1eca178c69477056b5e4b81203569aa21a0f3029adb977912a3a1448a4797e40b94368e5fc4134ef009c71'
-         '3d0c5e90fcbd2dc427859cfd338b904b039fa61b5e5af03bf195a2380d38e90f8e79158b52b989d54c0d1d709bf82377'),
+         '3d0c5e90fcbd2dc427859cfd338b904b039fa61b5e5af03bf195a2380d38e90f8e5cf3611617a9829d870445185a006b'),
         ('concentration/concentration-cap/flat/prompt', 1, '48926e396ad85181',
-         '70889432a8fb4b47f444b41b1c0d5bf3102a5bb132eab6a73f48b8fa62406f7b',
+         'd5d0f9a55b8e5e8fa7250ba387ea6243be886fc120cee108994b7a1c287ae9f3',
          49, (5, 3, 3, 2, 0, 0, 0, 3, 10, 1, 0, 7),
          (), '',
-         '093081be6a482000332de53703072cf51016f579840cc0e3e527e1bab80b1fc3fe1c208c0a522528a6eb8ee18f1cfc20'
-         'd69c3962d4a097735af015a7d1bf9ab1a39fbb8b68b1daac4a7fc8723dfd46d5df40798f035e4183e5812a04bd79adc3'),
+         '093081156983f93288a4224eac7b522fec743f684efd8a5d419e61db2bf1cf472e4a7ece2060825f502e575ec8032754'
+         '134a8bf4858a1be25a9082e3d967ac02e93d13c0fabee8c5d4cd7824e5f3a8087a767e372cd5702cb6aa8d1ea453d96a'),
         ('malformed/nominal/flat/prompt', 1, '34c91d71e7d03df9',
-         'e3d704cd83be6a11f7ef382ac2f514ea69657d522679eb8000e1a1b36f2944ef',
+         '620c1bb6ca425b08cce789d2b2b774688a0bcec26fdbe4215243136e75176b6e',
          51, (2, 1, 2, 2, 2, 0, 0, 0, 7, 2, 0, 12),
          (), '',
-         '212ffeba055f05b9511a6edad227a77615a0aa1593805c5356d8e1dd11ac117962a74d42ec7d2b63b7ed90a928a90fee'
-         '715a751410baec4036ca6fa0919bef3c39a872cc1059d3a0b00462507d6cafb6036cd15ee9fc89b4ff323a8089b8484e'),
+         '212ffeba055f05b9511a6edad227a77615a0be1418664db67197ee94f96adc0b9fdfa199a28ee98214ae688508b6425b'
+         '45e9a8526bc9779e10d10132c737da367ff4c037fe9467b1958a22277ea7ba9e3be429b27ac0c090d51773674c6224aa'),
         ('blank-statuses/nominal/long-100/prompt', 1, 'a948723e6a0fc902',
-         'dff78564beceaf045edc7d495928bb58e3f596074ea4eafff1f70fa774d1f014',
+         '3c7406ecc2b0081884ca2268f17b49f03defb7f91779ead738e9816cc5674659',
          50, (13, 2, 1, 1, 0, 0, 0, 1, 1, 1, 0, 17),
          (('FN-I', 1),), '',
-         '5c145118b7e7b90627e53f4a706e546df23e97045b40eea48a797f80ca1e2a4da91c9418d6d8ab668659092db1a0d53b'
-         '90f9cce88811b264f63ba02cafcdf75303cce19350233c98719fba6f5aee31d329b174b23669b0b057bf2395cbd44faf'),
+         '5c145118b7e7b90627e53f4a706e546df23ef2c96a2d36427e659545fb6aff953c9770d18112dcec9466324a4dbd7cba'
+         '2451222f87faa4ed50115d3e83bb3c753b14dc4956adf013a1c31496fe423c4dacb51b444b0a69274bb0d5bf8be3e195'),
         ('rejections/nominal/long-100/ack-held', 1, 'f588b19f04246a16',
-         '0e9efaf77e6b139909ab4d3802d9403cb551a2e6bebdb0cd318111d7a6e94e9c',
+         'a4ccfafa74d58cf695f74aceaf83d75f824809ab51d380b41428b7873d6d3c30',
          55, (8, 1, 1, 1, 1, 0, 0, 0, 19, 2, 0, 4),
          (('FN-C', 2), ('FN-I', 12)), '',
          '2edabf9696fa6259b6558f4d91bb170bda0e25b02b26537a9f2b49b5310654161eeb73cc9135b11aedfd925c01bfb6e2'
-         '36b95f007410d017633f710f29624dbfae05c7c60f8d6c307f3a28df3a1b1d89e8c3d5757037d9014c1e04fa4144b656'),
+         '36b95f007410d017633f710f29624dbfae05c7c60fe3d6861a6c44520a65350a3cdecc0d4b24925b87de9c3085f853d4'),
         ('out-of-a-short/overnight/short-100/prompt', 1, '450b333bdceabfbc',
          'b6de3efb29bebbdf468bbe5a707d7075f378dfecc09319dc7ca6448d471683df',
          46, (0, 0, 2, 1, 0, 0, 0, 0, 12, 1, 0, 2),
@@ -4760,101 +4823,101 @@ RECORD = {
          'f56248cbfdd9c8bf050f83c726f07b66f9fbc0ab8fa422bdc7a5fa2b6f6f00a191b6b6e8157189cb9243d1b7fb8af2af'
          'f034ed366721753fda3adb246cff9dc5ee196ab282f42980fc06de4059c64cc580c533dfcc3ad1d378fdb90083c76f1a'),
         ('asked-again/nominal/long-100/prompt', 1, '872bfdd68a18bc18',
-         '4eaa4e27f6f81b39840498862dab39fbfb7f754168e86ad42262cd7309a91272',
+         '74b72de9731955de4992ac0f4fc4386baef3e24dd7a3ea5e96a2c44defdef3a0',
          49, (13, 2, 1, 0, 1, 0, 0, 0, 1, 1, 0, 16),
          (('FN-AE', 1), ('FN-I', 1)), '',
-         '5c145112b05f966d113d0d846832a987d826a2adc5329c0ba3d95164686d9b08f8ff5114d3052fa6df71233d89f21a56'
-         '38f68b27c888638266fe7d75f1c1d0f09db956bab25b707e9103cf7a3c9158766a93cd1ecb6f768677d1dd6fd359360a'),
+         '5c145112b05f966d113d0d846832a987d826a2adc5329c0ba3d9511394666788ef52b97e47aa0a3033da700ecf171e10'
+         '8b77854d10498e0b3b7f40de941dde4762ea77f6c1a80bf13fe2267d39e2c4725d32124b71f753a52dc00671cf31e771'),
         ('in-from-flat/positions-unanswered/flat/prompt', 2, 'e47578a3592033e9',
-         'a31fb1fb0383a2885d0fa2ad0817037dc13f9b6e3515a68fdfc3a67d80494020',
+         '1d8497184f650dc0942885ed8245d11a3b8638423fed52628b7c598e050cce05',
          51, (0, 0, 5, 4, 2, 0, 0, 0, 16, 0, 0, 3),
          (), '',
          'f6f7bf97b6f93744faffdb2c8c922c152ca56acd1035cba1f1dbcc8a456347a9eb6154c2a039609d195e7733aec1ecf4'
-         '83bd94143112f07563b2bc2fb10c04a4fc052e33df87b88e7f757740d7d07ee52086258f91717e59378db6fa506f0d1e'),
-        ('lag/nominal/long-100/position-late', 2, 'bf3f3a148b7499a2',
-         '5ec735315d6a9d3444a2d267aa2408687aac983f2ad8460f2ef7380bbe1a2d2c',
-         51, (14, 10, 3, 2, 1, 10, 0, 2, 1, 1, 0, 14),
-         (('FN-A', 13),), '',
-         'ed2d0c1a2852c34152ea3354e20632f0fe4a04bfbc03d2fe0e40ecfd4a05c6902ec36a0ff427fe4e4c9ec7a8ff1d7f2b'
-         'cf09570daaa4f7be293501085966e88e05dce4389d58c7058693583afc09a381684cf17206b62da4e87c1a571f769aca'),
+         '83bd94143112f0756310be8a03e5a8543b03eb51ef30b4e9d11c1c53cd39584dca396a11f02431f2455d7c4942e67738'),
+        ('lag/nominal/long-100/position-late', 2, 'da637e5751fae054',
+         '63ff653bc58132222bd831c3b07ede1916edaa577490f777ed1546bb35f2f26e',
+         52, (16, 10, 2, 2, 1, 10, 0, 2, 0, 1, 0, 16),
+         (('FN-A', 11),), '',
+         'ed2d0c1a2852c34152ea3354e20632db703077f64254f10facbe575477a9f475a90b4e9b84c29930692f7bdcab66bee1'
+         '7e57e05787f87d154a7333cd71149b0710f460d56d93e346e8b560d752c0a15b4679730ace926705151bec0bf04c0d67'),
         ('out-of-a-long/filter-denies/long-100/prompt', 2, '9fc23ffdd96fd64c',
-         '4ae770ae845dfd836110d61e31a4328c5d6e8020f03bc88b342f1faf6f92ed00',
+         '3265145d59b37dc97e42d0780548d926dfaeb9be0d5eb898a83ff2a67865e6d7',
          54, (2, 2, 2, 1, 0, 0, 0, 0, 12, 1, 0, 10),
          (), '',
-         '6d54cc5de39a3c688a6cbc0fb5c4b46e8a60a6c9deaf133079ce273fe8316526b12f2e4e7d12fe0ce21d3c3786fc3ab4'
-         'd9ec22281e6ced4d889bcb7e45e633f7b98a64552162ce9f28e0488dc60cfe9db83f872d228f1a0c1d6471b0d6d6043d'),
+         '6d54ccf0e2a2476999af7866b1afe8ac37ec9bc7d46bf6a87be1895587eb167090e08a8582ca26f94c391c53a2419018'
+         '8dea369d2db3d2f29640ff1ad2ae05cc35e151cb784cd6a51bcacad40e57a017b575d04da30cf73025ca642f7d00905d'),
         ('refused-from-flat/no-gate/flat/prompt', 2, '80847656e2d12666',
-         '8be11dc2a62927b95ff05df9a9a28b828c879ed8526a059c75ff9831f9500832',
+         '4eb33343421fd4e2ed62be58d98dd0650b53328671c819f491c0859797b5ebd2',
          55, (0, 0, 2, 2, 0, 0, 0, 0, 15, 1, 0, 8),
          (), '',
-         'bbf1a2eca8a8ec0a2f99fe24da4f078cb5ad48ae9bec28ce359e5e3d93ec1944e2dd6431761096d7a70e14e3714d56a7'
-         'be9f86229f39688d10920f9c3b8e025ff49f8c3e33044520645f610299a3787d3d2060fb4294e285cb5526b9a51dc7e4'),
+         'bbf1a2225905b914e40e4467c8b66e86f8f8d31cff119055be37c1ae5fb35d7f4212eeb4a4875851a6ee87ddb754f673'
+         '876856f3bcef1e503279e762b37a59c25e7d834fb3b7e628c32e515b38c3e274db1cf87b98a7a1f47942f20be2617624'),
         ('every-class.unacknowledged/nominal/long-100/ack-held', 2, 'fe6c61750cc1164d',
-         'be48b1e143db7ddebb3fa18b4445012abed1220d5dadcee43f222a0f353c61d4',
+         'f8e9efd52c5c2497956edd3b71ad844f0689a54f774d7f3b1776e04d687718a7',
          54, (18, 1, 2, 2, 2, 3, 0, 2, 0, 3, 0, 16),
          (('FN-C', 3), ('FN-H', 4)), '',
-         '47f8f96d43b4cf8c2678298f56b127d020b9a4a43e11921aff19f548dab2e1110495ad33791c2d4875825baa435a8c72'
-         'f1635fa5592ee04a6001a28d746c29f4594a3eae38c83239aef5fac4678a544ef3efaf877e5530aa854ad7e7c3f05987'),
+         '47f8f96d43b4cf8c2678298fca1aa5e9bb73b3059e1ee0d64e4e7034187c4ca56521320694ba80be61c9193f401b823e'
+         '02965c59e937329d39d5c584e2df3b72c85c201b78085357f7e285f9153ffe0daeace09d3c2fe0866c4862047c59f6c4'),
         ('two-owners/nominal/long-100/prompt', 2, 'c3bd7ef32e081f80',
-         'acc62e35e4b22e49854d6d4cab29e71138ae6cb9f8dafe494216e66f6cdd1737',
+         'e304ca7aee65f598c31f1a8e52aa33f2c4675684a3ece0d62e0b027279529c46',
          48, (10, 3, 2, 2, 2, 0, 0, 0, 6, 1, 0, 10),
          (), '',
-         '5c145118b7e75844b6644e0b91b6cc6b632e542f070620f327bda81c951bd69e2e69dca7f70cff8d4a5cc6265ce4033f'
-         '233ccbd26128df1f24ed954ec6d26cba53c0a72c5a57948e6b40ea7d2824b1988b64321d371015286470c2b8ace30939'),
+         '5c145118b7e75844b6644e0b91b6cc6b632e542f0774379f22cc84ae918638c6f84e2077e26389a26227daa099a4e7cd'
+         '8feb67cf6d735cdad01a60f434ab878be15890c9bfb8b21ccdb7355714b2a5625a78024da8f1714d26f1804888c0dbe0'),
         ('approver-tier/approver-tier/long-100/prompt', 2, '98e61f5e76447d9e',
-         'd3a583e5b52591d7d840df13c3f50ab946f558af0d0f5ed7a3c55ee36bf119b7',
+         'feb6db6f47ac6a0bfff63a9cecc66fe0ef29baa0ec1acde6744f495bdbaf03ca',
          50, (10, 6, 1, 0, 3, 0, 0, 0, 2, 0, 0, 16),
          (), '',
-         '3a615a91a88fcdf6eb1b833a55c92d5ce29af8eaeddf84f538e2a4ae60544bc46610c01956eae9367068b94b95bfd136'
-         'e2df7aedaac42416c8f4ef2e92376e60f5691cc779860c625b2d6f7825ca3a12b75b749399cb8ca50cc9374a996018d9'),
+         '3a615a91a88f031b6647df42c062432feb3c9fa6191dafddccfd1d781b3a17482bb1b893010aaaa330c93f3f82ae0e75'
+         'b5f99ee46dd5cb9e6d0b16d9fde3862b6b3bc6bd43819455a84a061b74608b3a66139b0d1722ac6341677cb2b881b197'),
         ('slow-broker/nominal/long-100/quiet', 2, '98ffebfe1540f611',
-         '1adc4934270fa87d9df26d77e1f3f6bc6e825eb8e8bb7fcba4821b51a94899e3',
+         'b2cb0c8bfeb7fd38db2dbfed48b3221c0058881d633d2779c68d8cc3beb2cf6f',
          48, (11, 3, 0, 0, 2, 2, 0, 0, 0, 3, 0, 16),
          (('FN-K', 1),), '',
-         'fe2059e6fc544a927f009da2ef58f5b4bdc6eca59d83c59f631860a54938e0394936e3348b2c745195d04efff2a6429a'
-         'e76b73bccf2059361fe0eb5b13c9351d115daf5a688cb9ff0c130c25440bb40c657db3b073446da363c3e50959e2a700'),
+         'fe205948cc9e65294941a4299abe50be6ce2cb79f153952669d41083954e24065def05746be848df850e98191ac01c71'
+         'a509c479bec300a6dbddd3913446231aabffb78592f5ecb52d7eb8b71dbce4dbb7f1ab6fcc1a40ce16d8b192921a8be5'),
         ('link-and-process/no-gate/long-100/prompt', 2, '65f63af628090b06',
-         'c4fda7f8b439cf5be1921009530cd4fe3c28f0068e42343a9b782b526b16acb9',
+         'dc79a8801405ac0968a68d04d06bfc21a556380914aed8c3b6a82773294e40c8',
          51, (6, 3, 2, 1, 3, 0, 0, 1, 2, 1, 0, 17),
          (), '',
-         'e25f2202930b8a1c54e1c1363c7f3dd2d575f353a32196f6663b11ead4de582b53051dd8e1ec006ea4d4b85b4ba09e08'
-         'b02c7cdc3188383e08bc18292ad64eb43d2511599305d90cccf91d56d54a8ced7f33893ea9df57fd8cc3a3c32d509fb4'),
+         'e25f2202930b8a1c54e1c1363c7f3dd2d575f353a32196f6663b11ead4de582b53abf2969f181692924f74a506ef8259'
+         'ecfa4d4f2df04aed4d53a2e315bf8b0b9016b08e68d06ff94881b4bb7cd8f39d8a1b16dc42da8de09e0412d483cf0d29'),
         ('every-class/nominal/long-100/prompt', 2, '4620d41ed7b82cd5',
-         '66d45942b3721dede1945197ad714e89f6b36f57e3f6b4a539077961ef8badc0',
+         'd467791c84deb477ab5357a91f4f7d66a5aee288750192fd793d642c88a7bf59',
          56, (17, 4, 2, 1, 0, 0, 1, 3, 3, 1, 1, 17),
          (('FN-C', 1), ('FN-H', 7), ('FN-I', 2)), '',
-         '6fec5489369a9e631df9e7912ef2c0e63ea3d8c001dad28705c03a71aada1d69fbe64f9df6444bc0ee680972f81de638'
-         'a6591f6cc41088d450d7178b4ea78cfd5e1bfd9c838e1aba63e5b21754f2be036eb964dc8501352b559d7373899c7ef0'),
+         'edef0f9c0f115fd3d363f61ea030f5434e1fec58b3740abf48d775a7c29e5219a67ec52cf8505190c3674927841bdc09'
+         '8ee390b0ae62466e69682640479292bb1ccc5a2e6eaf8fd49b274ab30aea8f605bc58878d60524f3c1eade6685ffb692'),
         ('beside-an-exit/open-orders-unanswered/long-100/prompt', 2, 'c18b7ac9e3642002',
-         'f34013f856820064f776ae7eeefbeca201a1067caa343ade2f880afdf8b7a763',
+         '3e680949200a5e63307cf4a60b2cdcc425069f9b5d4debf0b8e4f09e5479e71c',
          49, (1, 1, 4, 4, 2, 0, 0, 0, 8, 1, 0, 8),
          (), '',
-         '783bfa03e17165af59241cfb8d5fbeddf85bda8307edeb5412550ebdf32c1077697cf7f3e48178f529d9b2e7b66c55a1'
-         '964ef8d1ff7da3fad7f00b92222a782c44fb975c5fbc967a7f3f109e21494168a1963f8c313d0dbddd6980f56aa262d7'),
+         'ee82261b4405aeeb3fe58dc341dde3fd61421fbffb7f9715a12d5e4f50548e5a28dae644085126c57565e8b15aed27c2'
+         '8c4385b190145795bc44d582dc5445439e05d4f60d8c4591948eb8db7f4d23bcc5e1b6ab40d8dad045f1dd64bdf201a0'),
         ('proposals/approval-required/flat/prompt', 2, '3aa3f6b11b349e38',
-         '9cecc3574aa59301414c59d52e00ebbcfe9804dcda7c26e56bae0bbf923f951e',
+         'd86f66f9e5215aa50ee01759ff5005590212f06e05c42c3db61207461cbca226',
          50, (6, 10, 2, 2, 0, 0, 0, 1, 0, 1, 0, 16),
          (), '',
-         '0c9f33616f01b0feab6caf95ab0cdcba98f5fa32bc2a1cdb905a57a84b158ea0588af12fd4ec8021bdf042fde228cb27'
-         'cd4d0852bcc7f9b86f4098a30b5a61687064bc1e4f93dd5ce348ee478ba9ec6396cba1afa60929018eb7caadbbbd2e2f'),
+         '0c9f33616f01b0feab6caf95ab0cdcba98f555214eaa16c32c49a28504b3c2d2aaf3f025525676308213e0766d7a7e98'
+         'ab07208e46db9f08408c86de186a577407ffeb9ac7d53be47440860245971de65b20798a0bcad2a994854021c5840025'),
         ('conversions/nominal/long-100/cancel-late', 2, 'fd5fbfed88cba2cf',
-         'bcd754a9ef0f70ea312dd5f42da0564670d81de936bec893738f70444b3da0e0',
+         'a06595ed711e3c3a75f92fd2241a6cf82797e9da6a79310878458167456dd404',
          53, (14, 4, 2, 1, 3, 10, 1, 1, 1, 1, 0, 18),
          (('FN-C', 2),), '',
-         '22b9e6597b046868b18dfc4e44f2871e89acebf2e856280470a150ca93dd6f8c16cd86568130f789b29c97af5f99ed76'
-         'a9ffc8a6bf4875f76081077503805bc4681d6b22dddbb606fb73be2ddc3d72decabc6b5fe37a7b873a44049354d8ed31'),
+         '22b9e61b8a977f8f43b493d09864f98924ce9da0cba86008740c4154d8235b1eec96344ccf1587795345a4dbb73db782'
+         'a4064f9036879ef53a28b6d554e25cb26a6621f4bdf00ff1a793acd190d075355bd6d04723b8944e1eacaf623d6b0a6c'),
         ('boot-interleavings/nominal/long-100/prompt/zmq-2s', 2, '7cf86174c7c661c8',
-         'e19cf43f20aefc7ea1537d6ac87dee258239163b15f6b933b6a4d50e3984435c',
+         '608593c4d6c749deaa4e933a407ed82228c710755d04932aeb09178d7e366220',
          57, (8, 4, 1, 0, 1, 0, 0, 0, 13, 0, 0, 10),
          (('FN-T', 4),), '',
-         '2477b88739ccca81eb23d8e46405da6685a65225028ba5410dc31ae4e28f85711d05d13bdc91a682d5ef8c7e9abc4bcc'
-         '3342f3276de9619f2298e45d29aaa12c3299d6281fd1ab8d968ee02273e046f83e2a0a28c998ceafcbeba442079923ac'),
+         'dac1eede57a71954c6e3e8da0ea5909352cf205c9c627a7a991084bbb00348fb6d15c1d8aee91ece5c22ad58a78242d6'
+         '238799b9b5a07452002112b57633f6dbe2e4a9ee6181705a2eeadc8980de628332d0803eba3f0cfb331b3b8c2a578679'),
         ('attached-legs/nominal/long-100/prompt', 2, 'd50f253b30ab785d',
-         '8b029be656374e69be045909830d6f6374f6db427fe4c84583eb848da21f4678',
+         '4a9e9f6747b1c8f46876e17bdc9920b6f6fe1cf358888524450eb176ff8da078',
          52, (5, 1, 2, 1, 0, 0, 0, 1, 13, 1, 0, 5),
          (('FN-AD', 4),), '',
-         '5c145118b7e7dd7f084b2b514d4c289c86d41f937b83e70e34e37badb78d325e826d2c0b231dda5c2b1b5a7f8d646a71'
-         '1a5a1fc3b662430b0a34a4a53bb5da1d00bb1bad8194b58afaa1f2e8980616732aeaeb1577226b48e2a43ce6d5842554'),
+         '5c145118b7e7dd7f08cb771bbe7efeff4d39aceb815053f9add4df0ef13db0130f95f2d731cc1509bf0f44edd83c38b1'
+         '3358f651bec75e6bd8aebe2ead7f0b050074a40af8f6c8ad22ebb0e23c1b48eb79548e0a01c184df2c22ec0a2bcd66d4'),
         ('sessions/extended/long-100/prompt', 2, 'acfb6ce2aa30a21d',
          '733bd67ef111a77099fd5c542bb457c6444a5ee5b78768bddb52b81c0785da0c',
          53, (18, 9, 2, 1, 1, 0, 0, 1, 1, 1, 0, 18),
@@ -4862,41 +4925,41 @@ RECORD = {
          'b73bf5d5226af5c9bf742af26726d8ef726f379bf053283ab11a762e0e52281030c079e85aa4b30e008a5f2aaad95a4a'
          '114d07a909665a3f84b26c0fabe31e35ebf6e38fe1bca06d072219f9b38847c16351eb20464c5125f1dfff2952bea19e'),
         ('second-instrument/nominal/long-100+y/prompt', 2, 'ceb4d23d3d55c5fd',
-         'de545091e8ad3be7ce161f95a1f8452459841198e4e7309038451406ce2d5a5c',
+         '5c3d90262f0814a8c39a63e2de637998bf094e55d166692a32ca2606dd30b827',
          49, (15, 6, 0, 0, 0, 0, 0, 0, 0, 1, 0, 17),
          (), '',
-         'e28d58e6e00ac86a65dc9d0f207e2e5d6899bd2b912a61fb25837667b7c9e398a314d4113b371a3720aca106d79fdcda'
-         'f7468b5129a6a3b73a6d5fb2016a3528eb8d9fb9cb83567f34bc3147848fec2de4c05064ab083016ef5553faaedc02ed'),
+         'e28d58e6e00ac86a65e9793ba37e7f88aad0bb526a2170bb9387fed52e23a9b1873b707c8c827f262bcb8de054d607a7'
+         'fad0ef76969f0f656158f0cebe1d1b12450437fc937602d1d3314b1b325a2d2b2f5e6ff4dfbf946df459eac3ef69a8af'),
         ('turnover/turnover-cap/flat/prompt', 2, '9913921aa932c1ad',
-         '9cd5d04b2e5ad92c4a777fcc7959416642a5cab90e02410a3b4db0511d6007a2',
+         '71546688807bca7011aa52199ffc2c9860bf34ada21268bb01f1bde168c5eec5',
          45, (3, 3, 2, 1, 3, 0, 0, 1, 8, 1, 0, 5),
          (('FN-AD', 2), ('FN-I', 1), ('FN-M', 1)), '',
-         '26526d794c809dfdddabcd9378198decd766fcdfc898304d348710304cdc55e3cd4d796781a58f133c691bcefab039a5'
-         '9614db18c1b78ee32d49e30b75630846e65f11577322ace5b242fe25b0240530c012abb6fa2a758218fc603732df9d73'),
+         '26526d794c809dfdddabcd9378198decd766fcdfc898304d348710304cdc55e3cd4d796781a58f133c69b979c3f2478c'
+         '4c42f7340aeec847fa9b8ce84b65851c8e4e0dda10423d1d6b5ddf6d370bcb53c303ead17c915a19286c810e842850b7'),
         ('outage/nominal/long-100/prompt', 2, '619aa3ff647a6392',
-         'd12443ba57157f4d1f1b70c6adcddc01c15c6465a7ddb3e232bdc6ee819324aa',
+         '4cf601ab4fe270acf076f47a6ed57369615e76b0460224d4a788bcd53ab51a3a',
          55, (10, 5, 3, 1, 1, 0, 0, 2, 10, 1, 0, 10),
          (), '',
-         'b5bbaa40a443a5a41cbf735ea651e46f41e960e9c86954e14c6763f7d7d1d17cffd9c0b0e33cce34f33efa334c2c38d1'
-         '597f500e630a41cd49504da19c92d16a89bff3b1c9d2c65a7dcb190a2d39e4017d5d2f0dffebd05f6e39fc94e4a355b3'),
+         'b5bbaa8177db0c4f2ea692f3e353abc0ab6c82e361ca17cf02ae5183bd34a8959356fb1c8957ea7923b418fac78e02c4'
+         '461e677a9b1d109098c359a14f2e6ffb14977ba9748e71eba38d5546749bb73a0972c83bc56b069b7d4bae29dafa8add'),
         ('unreadable-quote/quote-minus-one/long-100/prompt', 2, 'c2baff44079a87f5',
-         'a57e743bda18516eea358f3ab7557f080c3ece736ec172bbc29efb6de8d37c89',
+         '00eef5efbff0e1cebfdb88e43871c47ce089762dea032b3c9bfbc7899a15d2cb',
          49, (3, 3, 2, 0, 3, 0, 0, 0, 11, 2, 0, 6),
          (('FN-I', 3),), '',
-         'dc95d5cb51a352981b6b91bba8ee35f8a9d6984bd6cb5f311a9900e27c2116b962ce44fbefc85c8d9230d36f7eec1389'
-         '37525b66d59bff22101cc4e82204aa8150e670920c0b39edc456efd5644d021165de6a01a8f46aadae99edef9737f6b9'),
+         'dc95d5cb51a352981b6b91bba8ee35f8a9d6984bd6cb5f311a9900e27c2116b962ce44fbefc85c8d92302a8d35733613'
+         '75a0510b480ebdc7af6af769b35e9643235d133d0c0d55e0c547c261c41abc71bd08df9e6b4d5c6e8dbc9661d6cb377c'),
         ('every-class.fill-unreported/nominal/long-100/position-held', 2, '4fb7bc5a0e844f61',
-         'd2b193ee6d9f4911b461d1d2fa88c5c2fc10735a4056daa6046d3f418f4b18bb',
+         'eefd50810f01ff2304b4dc59ac5b60b3f29376e02ff3e70f287a3e88447be3b2',
          54, (24, 9, 1, 1, 0, 1, 1, 3, 3, 1, 1, 16),
          (('FN-A', 17), ('FN-C', 2), ('FN-H', 10)), '',
-         '2231bad6712920ed9ddf0a4efebb83449fe822daaeb8b5ebd971ec39fe3f4316ccdfa06acc63e8b0592696181afd251a'
-         '3aef92a191ac4dbb687b58a24e42c97fa65d88c7528d7c66681b4e665fa6a25e17f309a7988ce858a0c07342abe0431b'),
+         'dc750b85946e9977ddb24623c7da793b089ee219f4deb0be5a022c170196bf5f959a3e3c690bc08ccd84c2c1bc492d34'
+         '918d160829a99893a9effbb9715bda998d33f1f2d173abe852fbba01f8cfb8a4f67d2f89e51b47dad3e72503ee2e3eff'),
         ('every-class.cancel-outstanding/nominal/long-100/cancel-held', 2, '0c7b62485961d215',
-         'd51cb6968893e3b9e4766a0fcfe096cda4539df0763d68b7a8306224c913b329',
+         '0e3a1056406047c27cde8c4de9c7bc4903f526f6a3e7c8a1415d8a6f576224ea',
          55, (10, 6, 2, 2, 0, 1, 0, 2, 2, 1, 0, 15),
          (('FN-I', 1),), '',
-         '1392bd9adde049da149aa252042c03824d24bfd546d1dc481739f79e3eb0a7cf887f15070a8d3ef9953a0c0220199b73'
-         '6d885d10abc0b314af3896c67fd56d4645d6dcebbfb3706beb33240e23161323edb41c1449976fc1e657653deb7310f3'),
+         '555fb0a3f3d7112acced582dd51b1776bb2b66e4d302fdc12b1a68b1f282e5660a5e30b4b45543df8d91f8d22b64cf74'
+         '0f36875a27287daf7f3e4d5fb8b2c9cfe661a067c6cd19ceab164691e1f73c64c74f4a3257640892a8ed310c47ed7745'),
     ),
 }
 # --- THE RECORD OF THE FIXED SEED: end ---
