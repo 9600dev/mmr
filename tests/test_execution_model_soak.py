@@ -173,15 +173,18 @@ an exact predicate on the structured record, its positive (a short sequence thro
 stack that shows it, pinned to the verdict), its near-misses, and a strict xfail that names
 the finding.
 
-    FN-AK   CLOSED (BUG-69, commit c84949f7, the owner's decision 17a). It was NEW here: a
-            process that STARTS while the broker leaves the positions or the open-orders
-            request unanswered came up with its connect handler dead: the handler raised
-            ``TimeoutError`` after the thirty seconds a start-up read is given, as a task
-            nobody awaits, and the rest of the start-up sync never ran for that connection.
-            Nothing retried it until the socket next dropped. Production now says so once
-            and forces its reconnect path, which runs the setup again; until one completes
-            every opening is refused. The two sequences that showed it are green tests of
-            the default suite (``CLOSED``).
+    FN-AK   CLOSED IN PART (BUG-69, commit c84949f7, the owner's decision 17a). It was NEW
+            here: a process that STARTS while the broker leaves the positions or the
+            open-orders request unanswered came up with its connect handler dead: the
+            handler raised ``TimeoutError`` after the thirty seconds a start-up read is
+            given, as a task nobody awaits, and the rest of the start-up sync never ran for
+            that connection. Nothing retried it until the socket next dropped. Production
+            now says so once and forces its reconnect path, which runs the setup again;
+            until one completes every opening is refused. The two sequences that showed it
+            are green tests of the default suite (``CLOSED``). WHAT IS NOT CLOSED, and is
+            WORSE than it was: an exit asked while that first setup is owed. The decision
+            says exits are served; two are refused for good that were placed before the
+            unit (WHAT THE UNIT THAT CLOSED FN-AK MADE WORSE FOR AN EXIT, below).
     FN-I    further: the link is down AND the broker has traded meanwhile. Then the
             execution is undelivered and the position unreported because nobody is
             connected, and the exit is journaled REJECTED all the same. (Two deep, the link
@@ -1184,7 +1187,37 @@ FURTHER = {'FN-A': A_SOAKED, 'FN-AB': AB_SOAKED, 'FN-H': H_SOAKED, 'FN-I': I_SOA
 # BUG-69 (commit c84949f7; the owner's decision 17a: "retry, never exit") closed it: a setup
 # that does not complete on a first connect is said once at ERROR and production's own
 # reconnect path is forced, which awaits the handler and tries again on its backoff. Until a
-# setup has completed on the current connection every opening is refused; exits are served.
+# setup has completed on the current connection every opening is refused.
+#
+# WHAT THE UNIT THAT CLOSED FN-AK MADE WORSE FOR AN EXIT. The decision's words are "opens
+# refused, exits served until setup completes", and the unit's message says no exit is
+# affected. Two are, and each was PLACED before the unit (the dead handler left the socket up
+# and every request went the way it goes where nothing is wrong):
+#
+#     the link is down   for the seconds of the reconnection the unit forces, the socket is
+#                        down by production's own doing. An exit asked then meets FN-I: it
+#                        is journaled REJECTED, and asked again it is refused for ever. THE
+#                        FIXED SEED HAS ONE: walk 29, symbol 29, a cover of 100 against a
+#                        short of 290, asked right after a restart in the world where the
+#                        open-orders request goes unanswered.
+#     no position read   where it is the POSITIONS request that goes unanswered, the new
+#                        process has read no position: it takes a close for an opening, and
+#                        the unit's own rule (no opening while a setup is owed) refuses it,
+#                        for good, for as long as the broker does not answer. Before the
+#                        unit that close was refused only where an opening is (FN-V's
+#                        sequence had no risk gate). No walk of the fixed seed has one.
+#
+# NEITHER HAS A PREDICATE OF ITS OWN, and that is a limit of this register which is said
+# here and not hidden: the structured record of a step does not say WHY the link is down or
+# WHY no position was reported, so FN-I's predicate holds of the first and FN-A's (the
+# mirror: a reduction refused as an opening while the position report is behind) of the
+# second. In a record those two ids therefore carry these verdicts. They are pinned as
+# findings against the unit where a pin is a line and not a predicate
+# (``tests/invariants/test_execution_path.py``: ``test_fn_i_an_exit_asked_while_production_
+# reconnects_to_run_its_setup_again_is_not_refused_for_good`` and ``test_fn_v_a_close_asked_
+# while_the_first_setup_is_owed_is_not_refused_for_good_as_an_open``); a test below holds
+# both in a walk's own world, to who answers; and a test of the nightly tier holds the one
+# verdict of walk 29 to being that one.
 # ---------------------------------------------------------------------------
 
 READ_WAIT = 30.0                    # seconds production gives a start-up read (the positions, the open orders)
@@ -1198,7 +1231,9 @@ WHERE: dict = {}
 CLOSED = {
     'FN-AK': ('BUG-69, commit c84949f7 (owner decision 17a)',
               'A setup that does not complete on a first connect is run again by production\'s reconnect path; '
-              'nothing is swallowed, and no opening is placed until a setup has completed.',
+              'nothing is swallowed, and no opening is placed until a setup has completed. CLOSED IN PART: an '
+              'exit asked while that first setup is owed is refused for good in two ways that the same unit '
+              'made (AGAINST_THE_UNIT), where it was placed before.',
               'tests/test_execution_model_soak.py::test_a_process_that_starts_while_a_read_goes_unanswered_runs_'
               'its_setup_again'),
     'FN-L (further)': ('BUG-55, commit 4f0eff53',
@@ -1766,7 +1801,7 @@ def test_the_walks_are_deselected_by_their_marker_unless_the_tier_is_the_soaks()
     in any of the three: the walks are not there, or they run."""
     walking = tests_that_walk()
     fixed = [name for name in walking if 'named_seed' not in name]      # (the test of the seeds that are kept or
-    assert len(fixed) == 7 and len(walking) - len(fixed) == bool(MINE)  # named is there only where there is one)
+    assert len(fixed) == 8 and len(walking) - len(fixed) == bool(MINE)  # named is there only where there is one)
     assert 'test_a_walk_of_the_fixed_seed_is_its_record_and_nothing_stands_in_it' in fixed
     runs = {tier: collected(tier) for tier in (None, '1', '3')}
     told = {}
@@ -2312,6 +2347,54 @@ def test_a_process_that_starts_while_a_read_goes_unanswered_runs_its_setup_again
         asked = [float(at) for at, way, _session, message, *_fields in after_the_restart
                  if (way, message) == ('>', read)]
         assert len(asked) >= 3, (scenario, asked)                 # by the boot, and again by the loop, and again
+    assert World.current is None
+
+
+# What the unit that closed FN-AK made worse for an exit, in a walk's own world: (which way; the scenario; the
+# sequence; the one verdict that stands with nobody answering; who answers for it in the soak's register; the
+# sequence of the pinned sequences' file that pins it as a finding against the unit).
+AGAINST_THE_UNIT = (
+    ('the link is down', 'out-of-a-long/open-orders-unanswered/long-100/prompt', 'restart simple.sell-40-mkt',
+     'I3/final SIMX cover=100 owed=40 position=100 reducing=40 | failed not-submitted REJECTED', 'FN-I',
+     'test_fn_i_an_exit_asked_while_production_reconnects_to_run_its_setup_again_is_not_refused_for_good'),
+    ('no position read', 'out-of-a-long/positions-unanswered/long-100/prompt', 'restart long-wait simple.sell-40-mkt',
+     'I3/final SIMX cover=100 owed=40 position=100 reducing=40 | failed not-submitted REJECTED', 'FN-A',
+     'test_fn_v_a_close_asked_while_the_first_setup_is_owed_is_not_refused_for_good_as_an_open'),
+)
+PINNED_SEQUENCES = REPOSITORY / 'tests' / 'invariants' / 'test_execution_path.py'
+
+
+def test_an_exit_asked_while_a_first_setup_is_owed_is_refused_for_good_and_two_older_findings_answer_for_it():
+    """WHAT BUG-69 (commit c84949f7) MADE WORSE FOR AN EXIT, in a walk's own world, and WHO ANSWERS
+    FOR IT. A process starts while the broker leaves a start-up read unanswered, 100 held, and
+    a close of 40 is asked: at once, where it is the open-orders request (the link is down:
+    production is reconnecting to run its setup again); a minute on, where it is the positions
+    request (the link is up, the setup is owed, and no position has been read). Each close is
+    refused with nothing sent and journaled REJECTED: with nobody answering, the
+    specification's one verdict stands, to the number. Before the unit both were placed.
+
+    And in the soak's register an OLDER finding answers for each, FN-I for the first and FN-A
+    for the second: the record of a step does not say why the link is down, or why no position
+    was reported. So this test is where it is on record that those two ids carry the unit's
+    refusals in a walk; each way is pinned, as a finding against the unit, by a strict xfail of
+    the pinned sequences' file that names it. (A fix fails this test and both of those.) The
+    same close asked once the link is back, the setup still owed and the position read, is
+    placed: the first way is the reconnection's own seconds and no longer."""
+    pins = PINNED_SEQUENCES.read_text()
+    for way, scenario, names, line, answers, pinned_as in AGAINST_THE_UNIT:
+        steps: list = []
+        bare = replay(scenario, names, pinned=(), judged=steps)
+        assert [pin for _place, _kind, pin, _shaped in bare.stands] == [line], (way, what_stands(bare))
+        close = [step for step in steps if step.kind == 'call'][-1]
+        assert not close.report.ok and close.report.not_submitted and close.report.final and not close.received, way
+        assert close.before.session_up == (way == 'no position read'), way
+        assert (close.before.reported[X.conid] == close.before.truth[X.conid] == 100.0) == (way == 'the link is down')
+        judged = replay(scenario, names, pinned=PINNED)
+        assert judged.stands == () and judged.answered == ((answers, 1),), (way, judged.answered)
+        assert f'def {pinned_as}():' in pins and 'BUG-69, commit c84949f7' in pins, way
+    later = replay('out-of-a-long/open-orders-unanswered/long-100/prompt', 'restart long-wait simple.sell-40-mkt',
+                   pinned=())
+    assert later.stands == () and later.count('orders') == 1
     assert World.current is None
 
 
@@ -3647,7 +3730,8 @@ def test_the_fixed_seed_walked_what_the_tier_is_for_and_met_every_floor():
     assert {scenario.zmq_start for scenario in walked_} == {0.0, 2.0}
     # What the floors are of, as it was walked (the numbers themselves are the record's):
     # (It used to say as well that FN-AK answered in some walk: a process that started while a read went
-    # unanswered. That finding is closed, and such a start is a walk in which nothing is said.)
+    # unanswered. Nothing is swallowed at such a start any more, and FN-AK answers for nothing. What IS said
+    # after one is FN-I's or FN-A's to answer for: AGAINST_THE_UNIT.)
     assert counts['outage calls'] > 100 and counts['orders'] > 500 and 'FN-AK' not in answered
     # A seed that walked too little is told which floor it did not reach.
     assert below({**counts, 'fills': 3, 'to-markets': 0}) == ['fills: 3, and the floor is 145',
@@ -3895,6 +3979,42 @@ def test_a_finding_answers_in_a_walk_of_the_fixed_seed_for_what_is_on_record_for
     assert recorded_of(found, lines[index].lap).drawn == lines[index].drawn and found.digest != lines[index].digest
 
 
+# WHAT THE RECORD WAS TAKEN AGAIN OVER (2026-12-15, on the trunk with the fix units merged) that no closed
+# finding explains: walk -> (the symbol, from 1; its name; the finding that answers for one verdict MORE than
+# it did in the record before; that verdict as it is pinned; the unit it is a finding against). See RECORDING.
+TAKEN_AGAIN_OVER = {
+    29: (29, 'approve.buy-100-mkt.bracket', 'FN-I',
+         'I3/final SIMX cover=290 owed=100 own=100 position=-290 reducing=100 working=100 '
+         '| failed not-submitted REJECTED', 'BUG-69, commit c84949f7'),
+}
+
+
+@walks
+def test_the_one_verdict_the_record_was_taken_again_over_is_the_exit_that_a_merged_unit_refuses():
+    """WALK 29 OF THE FIXED SEED, and what its record carries for FN-I: ONE verdict, where the
+    record of the tree the model was built on carried none. It is the cover of 100 against a
+    short of 290 at symbol 29, asked right after the restart of symbol 28 in the world where
+    the open-orders request goes unanswered. The broker never dropped the socket in this walk:
+    the link is down because production is reconnecting to run its own setup again (BUG-69).
+    Before that unit the cover was placed. So the record's one is not FN-I as it was found (an
+    exit asked during an outage) seen once more: it is a finding against the unit, pinned as
+    one in the pinned sequences' file, and this holds the record to carrying exactly it."""
+    assert list(TAKEN_AGAIN_OVER) == [29]
+    assert SOAKED[on_record(29).scenario].environment.name == 'open-orders-unanswered'
+    symbol, name, finding, line, unit = TAKEN_AGAIN_OVER[29]
+    steps: list = []
+    found = walk(FIXED, 29, pinned=PINNED, ceilings=dict(on_record(29).answered), judged=steps)
+    assert found.stands == () and found.digest == on_record(29).digest and found.names[symbol - 1] == name
+    assert found.names[symbol - 2] == 'restart' and dict(found.answered)[finding] == 1
+    (answered,) = [(step, verdict) for step in steps for who, verdict in step.attributed if who == finding]
+    step, verdict = answered
+    assert (step.kind, step.name, stated(verdict, step)) == ('call', name, line)
+    assert not step.before.session_up and not step.received and step.report.final
+    # ... and nobody but production took the link away: no symbol of the walk is one that does.
+    assert not [each for each in found.names if group(each) == 'link'] and found.count('restarts') >= 2
+    assert unit in PINNED_SEQUENCES.read_text()
+
+
 @walks
 def test_a_walk_that_fails_is_made_short_and_printed_and_what_is_printed_fails_the_same_way():
     """THE WHOLE OF IT, on a walk of the fixed seed and a register that lacks what the soak found:
@@ -4026,6 +4146,32 @@ if MINE:
 # that: the first heading that differs is the symbol, and what follows it are the lines.
 # ``replay`` plays a sequence by name and says what stands in it, step by step;
 # ``minimize`` makes a walk in which something stands short and prints it as a pinned test.
+#
+# WHAT THE RECORD BELOW WAS TAKEN AGAIN OVER, WALK BY WALK (2026-12-15: the trunk with the fix units merged,
+# against the tree the model was built on, 7ff5c530; every caller action of every walk compared on both trees).
+# "No finding answers for more than it did" is true of the totals and was said of the walks, of which it is
+# false in one. As it is:
+#
+#     77 walks   draw the same thirty symbols on both trees. 76 of their caller actions differ. In 74 the
+#                orders that were sent and the answer are the same and the specification says LESS: the one
+#                verdict a closed finding answered for is gone (FN-J's in 57 of them, FN-L's in 11 and with
+#                it FN-D's in one, FN-K's in 5, FN-AF's in 1; three of the 74 are requests that only open).
+#     walk 29    in-from-flat/open-orders-unanswered. The other two, at one instant: right after the restart of
+#                symbol 28 the link is down, because production is reconnecting to run its setup again
+#                (BUG-69, commit c84949f7). An open asked then (symbol 27, after the restart before) is
+#                refused, where FN-W had answered for its placement. And AN EXIT IS REFUSED FOR GOOD THAT WAS
+#                PLACED BEFORE: symbol 29, a cover of 100 against a short of 290. FN-I answers for it (0 to 1
+#                in this walk, and in no other walk does any finding answer for more). That is a finding
+#                against the unit, not an older one seen again: ``TAKEN_AGAIN_OVER``, and the test of it.
+#     walks 58   in-from-flat/positions-unanswered and beside-an-exit/open-orders-unanswered. Other symbols are
+#     and 68     drawn after the first restart, since other symbols apply: with a setup owed no opening is
+#                placed (the owner's decision 17a), so nothing fills. In neither is a reduction left unplaced
+#                on the trunk: walk 58 starts flat and never holds anything, and in walk 68 the 100 are sold
+#                before the restart.
+#
+# The comparison is made by a dump of every caller action of every walk on each tree (what was held, what was
+# asked, what was sent, what was said and who answered), set side by side. It is not kept in the tree; this
+# paragraph is what it found, and whoever takes the record again owes the same paragraph.
 # ---------------------------------------------------------------------------
 
 BEGIN = '# --- THE RECORD OF THE FIXED SEED: begin (written by `record --write`: see RECORDING) ---'
