@@ -175,7 +175,7 @@ Read this before quoting a green run to anyone.
 * **521 branches of the placement functions are taken by no sequence.** Each has a line in
   `scripts/execution_reach_baseline.json` saying what it needs or why it is out of scope.
   A branch no sequence takes is a branch the model says nothing about, however green it is.
-  169 of them wait for something that is not built (a storage fault, a kill point inside a
+  168 of them wait for something that is not built (a storage fault, a kill point inside a
   call, a second caller, a broker read that is no number), and nothing can hold such a line
   to what it names. 374 of the 521 lines were written, or written again, when the ledger
   was taken on a trunk (100 on the first, 118 on the trunk of `fast-batch-17`, 156 on the
