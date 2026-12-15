@@ -4864,29 +4864,58 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
         close_notes.append(size_note)       # with a screen it was said before the confirmation
     if result.is_success():
         only_strategies = bool(by_strategy) and info['order_id'] is None
+        # What is printed as submitted is the size that went OUT (BUG-239).
+        # The server sends less than was asked when the position had shrunk
+        # by the time it read it (a close only reduces: the note says so) or
+        # when other working orders hold part of it (BUG-206: the `cut` line
+        # names them). The size asked is named beside it.
+        sent = _close_size_sent(result)
+        cut_lines, _cut_asked, cut_sent = _cut_report(result)
+        size = (_size_in_full(close_qty) if sent is None
+                else f'{_size_in_full(sent)} (of {_size_in_full(close_qty)} asked)')
         message = (f'close {symbol}: handed to the strategy executor - ' + '; '.join(strategy_lines)
-                   if only_strategies else f'close {symbol} {_size_in_full(close_qty)}: submitted')
+                   if only_strategies else f'close {symbol} {size}: submitted')
         if _json_mode:
             data = {'success': True, 'symbol': symbol, 'quantity': close_qty, **info, 'message': message}
             if by_strategy:
                 data['strategy_closes'] = by_strategy
             if close_notes:
                 data['notes'] = close_notes
+            # As `sell` and `protect` report a cut-down exit: the line(s),
+            # and the size sent beside `quantity`, which stays the size asked.
+            if cut_lines:
+                data['cut'] = cut_lines
+            if cut_sent is not None and sent is not None:
+                data['quantity_sent'] = sent
             print(_json_dumps(data))
         else:
             if not only_strategies:
-                console.print(f'[green]Close {escape(str(symbol))} {_size_in_full(close_qty)}: submitted — order '
+                console.print(f'[green]Close {escape(str(symbol))} {escape(size)}: submitted — order '
                               f'{escape(str(info["order_id"]))}, {escape(str(info["broker_status"]))}[/green]')
             for report, line in zip(by_strategy, strategy_lines):
                 color = 'green' if report.get('status') in ('SUBMITTED', 'CLOSED') else 'yellow'
                 console.print(f'[{color}]Close {escape(str(symbol))}: {escape(str(line))}[/{color}]')
             for line in info['replaced']:
                 console.print(f'[yellow]  ! {escape(str(line))}[/yellow]')
+            for line in cut_lines:
+                _print_words(f'  cut: {line}', 'yellow')
             for line in close_notes:
                 console.print(f'[yellow]  note: {escape(str(line))}[/yellow]')
     else:
         print_status(f'Close {symbol}: failed — {result.error}'
                      + (f' ({size_note})' if size_note and _json_mode else ''), success=False)
+
+
+def _close_size_sent(result) -> Optional[float]:
+    """The size a close's order went out for when the SDK says it was smaller
+    than the size asked (``quantity_sent``: the position had shrunk, or other
+    working orders hold part of it - BUG-239), else None. Anything that is
+    not a finite number names no size; nothing here raises."""
+    import math
+    sent = getattr(result, 'quantity_sent', None)
+    if isinstance(sent, bool) or not isinstance(sent, (int, float)) or not math.isfinite(sent):
+        return None
+    return float(sent)
 
 
 def _size_in_full(position) -> str:
@@ -5102,6 +5131,10 @@ def _handle_close_all(mmr: MMR, args: Optional[argparse.Namespace] = None):
                 only_part = getattr(result, 'close_only_reduces', None)
                 if isinstance(only_part, str) and only_part:
                     _print_words(f'  note: {only_part}', 'yellow')
+                # ... and when it went out smaller behind other working
+                # orders (BUG-206), the server's line that names them.
+                for line in _cut_report(result)[0]:
+                    _print_words(f'  cut: {line}', 'yellow')
             else:
                 not_confirmed.append(str(symbol))
                 # As text: read as markup, a refusal with a "[/...]" in it raised

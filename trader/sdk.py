@@ -3606,7 +3606,9 @@ class MMR:
         again under its order lock - places what reduces the position it
         finds there and nothing else, whatever ``require_proposal_approval``
         says. All of it placed: the reply as it always was. Part placed (the
-        position had shrunk): success, with a note that leads ``notes``.
+        position had shrunk): success, with a note that leads ``notes`` and
+        the size that went out in ``quantity_sent`` - which is also set for a
+        close sent smaller behind other working orders (``cut``, BUG-206).
         Nothing placed (the position is gone, on the other side, or the
         server could not read it): a failure with ``not_submitted``. A
         trader_service that does not know the argument is answered for in the
@@ -3780,6 +3782,12 @@ class MMR:
                        f'placed - check `mmr orders` before closing again'),
                 exception=ex)
         self._reduce_only_close_outcome(result, symbol, close_qty)
+        # How many shares went out, when the reply says it was fewer than the
+        # close asked for (BUG-239): the caller printed the size ASKED as
+        # "submitted". A report: the verdict and the order are what they were.
+        sent = self._close_quantity_sent(result)
+        if sent is not None:
+            setattr(result, 'quantity_sent', sent)
         if strategy_closes:
             result.strategy_closes = strategy_closes
         if result.is_success():
@@ -3838,6 +3846,40 @@ class MMR:
             result.error = (f'{symbol} is no longer held (or the trader could not read the position): '
                             f'nothing was sent. The trader answered: {said}')
             result.not_submitted = True
+
+    @classmethod
+    def _close_quantity_sent(cls, result: SuccessFail) -> Optional[float]:
+        """The size a close's order went out for, when the server's reply
+        says that it is SMALLER than the size asked; None for every other
+        reply (BUG-239).
+
+        Two things make it smaller. The position had shrunk when the server
+        read it under its order lock: the reply's ``execution_outcome`` names
+        the reducing part that was placed (the rest was not sent - a close
+        only reduces). Or other working orders already hold part of the
+        position: the reply's ``cut`` names the size sent (BUG-206). Both at
+        once: the cut is what went out.
+
+        A REPORT. It is read off a reply that placed an order and decides
+        nothing; a figure that cannot be read (not a number, not finite,
+        below zero) names no size, and nothing here raises.
+        """
+        import math
+        try:
+            if not result.is_success():
+                return None
+            cuts = cls._cut_of(result)
+            if cuts:
+                sent = float(sum(float(cut['quantity_sent']) for cut in cuts))
+            else:
+                outcome = getattr(result, 'execution_outcome', None)
+                if not (isinstance(outcome, dict) and isinstance(outcome.get('opening'), dict)
+                        and outcome['opening'].get('status') == 'REJECTED'):
+                    return None
+                sent = float(outcome['reduction']['quantity'])
+            return sent if math.isfinite(sent) and sent >= 0 else None
+        except Exception:
+            return None
 
     def _position_size_from_positions(self, symbol: str, con_id: Optional[int]) -> Optional[float]:
         """The signed size the positions read reports for one holding, or None.
