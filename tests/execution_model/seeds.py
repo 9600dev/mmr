@@ -1447,16 +1447,16 @@ SEEDS = _table(
         Expect('I6/more', pinned('test_i6_the_broker_receives_what_was_asked_and_no_more'))),
          sources=('J6:J6',)),
     Seed('J9', 'working orders of other instruments are counted against this one: the conId filter is lost', (
-        # The filter of `working_trades`, which reduction coordination reads. (`every_working_order`, the
-        # concentration check's reader, has the same two lines since BUG-426: the third line says which is meant.)
+        # The filter of `every_working_order`, which reduction coordination reads since D37 (one row an order).
+        # (Re-anchored on the trunk of fast-batch-17. Until then the coordinator read `working_trades`, which has
+        # the same two lines: the third line says which is meant. Made there, the seed still applied, changed
+        # nothing the coordinator reads, and the whole matrix said so: NOT KILLED, with every test green.)
         Edit(RUNTIME,
              "            if (getattr(trade.contract, 'conId', None) != contract.conId\n"
              "                    or getattr(order, 'account', '') != self.ib_account\n"
-             "                    or trade.orderStatus.status in "
-             "{'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'}):\n",
+             "                    or trade.orderStatus.status in self._TERMINAL_STATUSES):\n",
              "            if (getattr(order, 'account', '') != self.ib_account\n"
-             "                    or trade.orderStatus.status in "
-             "{'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'}):\n"),),
+             "                    or trade.orderStatus.status in self._TERMINAL_STATUSES):\n"),),
          '1 (pinned, two instruments), 2', 'I8', (
         # Two instruments are held in four pinned sequences, and I8's own is one: 80 of Y are working, counted
         # against X they leave no room for X's stop, and something is cancelled to make it. Nothing of tier 1's
@@ -2098,6 +2098,8 @@ ALIASES = {
              'they were (everything working is the caller\'s own, and nothing is owned elsewhere)',
     'R:N1': 'the condition is inside the reading D37 makes twice, which answers None: restated the same way',
     'R2:P7': 'the handler runs the placement as a task since D42: the same edit, one level in',
+    'J6:J9': 'reduction coordination reads Trader.every_working_order since D37, where it read working_trades: the '
+             'same clause taken out of the same filter, in the reader the coordinator asks',
 }
 
 
