@@ -62,6 +62,11 @@ SELF_CHECKS = {
     'trader/data/proposal_expiry.py': ('proposal_ttl', 'is_expired'),
     'trader/data/server_order_journal.py': ('_reservation_metadata',),
     'trader/strategy/auto_executor.py': ('kept_close_by_time',),
+    # Integration, batch 12 (D15, decision 64): three postconditions on a total function of
+    # two strings - the result is one of its arguments, a finished status stays finished,
+    # nothing asked keeps what is stored. Met in every status write of the executor's intent
+    # store (IntentStore.update), an exit's intent included.
+    'trader/strategy/execution_intents.py': ('next_status',),
     'trader/trading/base_amount.py': ('local_amount', 'shares_for_base_amount'),
     'trader/trading/config_findings.py': ('usable_threshold', 'config_findings', 'held_findings', 'refusal_text'),
     'trader/trading/emergency_quantity.py': ('emergency_inventory', 'emergency_reduction_quantity'),
@@ -86,13 +91,21 @@ SELF_CHECKS = {
     'trader/trading/proposal_outcome.py': ('submission_span', '_selected_events'),
     'trader/trading/protective_stop.py': ('protective_stop_plan',),
     'trader/trading/quote_usability.py': ('opening_quote_gap', 'max_age_seconds'),
-    'trader/trading/reduction_capacity.py': ('is_blocking', 'working_quantity', 'reserved_capacity'),
+    # exits_exceeding_position: integration, batch 12 (D47, decision 20). Report only - asked
+    # by the pulse and by reconcile (Trader._exits_over_position, which never raises), by no
+    # placement.
+    'trader/trading/reduction_capacity.py': ('is_blocking', 'working_quantity', 'reserved_capacity',
+                                             'exits_exceeding_position'),
     'trader/trading/reservation_release.py': ('operator_settlement_refusal',),
     'trader/trading/resize_plan.py': ('resize_plan',),
     'trader/trading/signal_decision.py': ('decide', 'opening_rules'),
     'trader/trading/submission_outcome.py': ('deferral_text', 'submission_outcome', 'classify_submission',
                                              'approval_reached', 'predates_process', 'never_submitted_verdict',
-                                             'claim_never_sent'),
+                                             'claim_never_sent',
+                                             # Integration, batch 12 (D06): the executor's attested release
+                                             # of a stop the broker has not reported on this connection
+                                             # (AutoExecutor._stop_release) - an operator's act, no placement.
+                                             'stop_release_refusal'),
     'trader/trading/trading_filter.py': ('unreadable_identity',),
 }
 
