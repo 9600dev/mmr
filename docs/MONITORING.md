@@ -1244,10 +1244,13 @@ none is an escalation by itself):
   sent. Until the restart, `mmr sell X --quantity N --market` (`mmr buy` for a
   short) is the way to exit.
 - **`close-all-positions` just after a connect:** while the server's positions
-  read is still empty the command cancels every working order and each close
-  then answers `no longer held ... nothing was sent` (in both configurations of
-  `require_proposal_approval`): positions stay open and unprotected. Run it
-  again once `mmr positions` lists them.
+  read is still empty the command cancels this trader's working orders (its
+  cancel step is `cancel-all`: the orders this trader placed, stops included;
+  another API client's and orders typed into TWS are left working) and each
+  close then answers `no longer held ... nothing was sent` (in both
+  configurations of `require_proposal_approval`): positions stay open and
+  without the stops MMR had placed. Run it again once `mmr positions` lists
+  them.
 - The CLI suppresses logging by default; a service started before a config
   change keeps its old logging routing until restarted.
 - **IB 404 / 481 at WARNING are about a LIVE order.** 481 means a working
@@ -1261,11 +1264,20 @@ none is an escalation by itself):
   judged against the position as it reads when the wait ends. A `cancel` of
   the new order that the broker confirms after the wait leaves nothing put
   back (`protect` has answered success showing `PendingCancel`); a kept order
-  IB ends later is not replaced; and an order whose execution receipt arrives
-  before its first working status is reported `IB REJECTED (ValidationError:
-  Fill N@P)` with the displaced stop put back at its old size, possibly larger
-  than the position that is left. Run `mmr orders` after a `protect` that was
-  answered slowly or beside a cancel.
+  IB ends later is not replaced. A fill is acceptance
+  (`order_acceptance.classify`): an order of which any quantity has traded,
+  also when its execution receipt arrives before its first working status, is
+  ACCEPTED while it lives and ENDED when it is over (`is NOT working: N of it
+  traded and it then ended`), and it is never reported `IB REJECTED`. A
+  `cancel` of the new order that the broker confirms INSIDE the wait is ENDED
+  as well (`it was cancelled by a cancel request`), not a rejection. On ENDED
+  the `protect` fails, nothing is cancelled and nothing is put back - the old
+  stop was sized for the position before the fill, and a stop put back after
+  the operator's own cancel would be an order nobody asked for - and the
+  reply names the exits the order had displaced. A broker message against the
+  order (201, 110, 321) is still a rejection, with the displaced exits put
+  back. Run `mmr orders` after a `protect` that was answered slowly, beside a
+  cancel or with `is NOT working`.
 - Deploy windows: don't `./docker.sh -d` with an auto-exec position open or
   an order working — check `mmr orders` and the `auto_exec_open=` pulse field
   first.
