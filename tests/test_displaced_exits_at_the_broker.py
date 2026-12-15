@@ -616,6 +616,24 @@ async def _(run):
     await run.protect(audit(), 'SELL', 60, 'TRAIL', trailing_percent=5.5)
 
 
+def _sold_elsewhere_then_refused(run, left):
+    """The verdict of F06 and G04: while the order is on its way shares are sold elsewhere, so
+    that ``left`` are held, and the broker then refuses the order.
+
+    (Until 2026-12-15 the position shrank by the replacement's OWN part fill: the trailing stop
+    filled 30 and was then cancelled, which read as a rejection. A fill is acceptance - the
+    owner's answer of that day: an order that has traded is never called rejected and the exits
+    it replaced are not put back - so the two scenarios would no longer reach the restore they
+    are about. What they hold is unchanged, row for row: two exits put back on a position that
+    shrank, where the second re-placement cancels the first; and, in G04, that cancel is not
+    replayed by a later refused request. The traded-then-ended replacement of two exits is
+    ``tests/test_d52b_fill_is_acceptance.py``.)"""
+    def verdict(trade):
+        run.broker.hold(audit(), left)
+        run.broker.reject()(trade)
+    return verdict
+
+
 @scenario('F06 two exits put back on a position that shrank: the second cancels the first', held=100,
           cancels=[1, 2, 4], replies=[True, True, False], sent=[
               stp('AUDIT', 'SELL', 60, 8.25), lmt('AUDIT', 'SELL', 40, 12.5, owner='', tif='GTC'),
@@ -625,7 +643,7 @@ async def _(run):
 async def _(run):
     await run.protect(audit(), 'SELL', 60)
     await run.protect(audit(), 'SELL', 40, 'LMT', limit_price=12.5)
-    run.broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', run.broker.part_fill_then_cancel(30))
+    run.broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', _sold_elsewhere_then_refused(run, 70))
     await run.protect(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
 
 
@@ -673,7 +691,7 @@ async def _(run):
 async def _(run):
     await run.protect(audit(), 'SELL', 60)
     await run.protect(audit(), 'SELL', 40, 'LMT', limit_price=12.5)
-    run.broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', run.broker.part_fill_then_cancel(30))
+    run.broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', _sold_elsewhere_then_refused(run, 70))
     await run.protect(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
     await run.do(run.api.place_standalone_order(other(), 'SELL', 50, 'STP'))          # no stop price
 

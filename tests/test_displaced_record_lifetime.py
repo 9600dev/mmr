@@ -1063,9 +1063,13 @@ async def test_an_exit_cancelled_before_a_later_cancel_went_unconfirmed_is_not_l
 
 @pytest.mark.asyncio
 async def test_putting_two_exits_back_on_a_smaller_position_reports_only_what_is_working(tmp_path):
-    """Stop 60 and take-profit 40 on 100 shares. Their replacement, a trailing stop for 100,
-    sells 30 and is then cancelled: the broker's answer reads as a rejection, 70 shares are
-    held, and both exits go back - but 60 + 40 no longer fit in 70.
+    """Stop 60 and take-profit 40 on 100 shares. While their replacement, a trailing stop for
+    100, is on its way 30 shares are sold elsewhere, and the broker then refuses it: 70 shares
+    are held, and both exits go back - but 60 + 40 no longer fit in 70.
+
+    (Until 2026-12-15 the 30 shares were the trailing stop's own: it sold 30 and was then
+    cancelled, and that read as a rejection. A fill is acceptance - the owner's answer of that
+    day - so such an order is not rejected and nothing is put back for it: the next test.)
 
     The stop is re-placed for 60, and then the take-profit's re-placement cancels it to
     make room for itself (coordination cancels the caller's own working exits). Until
@@ -1083,11 +1087,16 @@ async def test_putting_two_exits_back_on_a_smaller_position_reports_only_what_is
     broker = stack.broker
     try:
         await _place_book(stack, 'two-exits')
-        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.part_fill_then_cancel(30))
+
+        def sold_elsewhere_then_refused(trade):
+            broker.hold(audit(), 70)
+            broker.reject()(trade)
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', sold_elsewhere_then_refused)
 
         result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
 
         assert not result.is_success() and broker.held(audit()) == 70
+        assert 'IB REJECTED' in result.error                       # the restore is what this is about
         assert broker.working_reduction(audit()) <= 70
         said = re.search(r're-placed as \[([\d, ]+)\]', result.error)
         re_placed = [int(order_id) for order_id in said.group(1).split(', ')] if said else []
@@ -1096,6 +1105,36 @@ async def test_putting_two_exits_back_on_a_smaller_position_reports_only_what_is
         assert not_working == [], (
             f'reported as re-placed and not working: {not_working}; 70 shares are left with '
             f'{_exits(stack)} and the reply says: {result.error!r}')
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_of_two_exits_that_traded_and_then_ended_puts_neither_back(tmp_path):
+    """The same book, and the trailing stop for 100 sells 30 and is then cancelled. An order
+    that has traded is never called rejected (the owner's answer of 2026-12-15, "A fill is
+    acceptance: ... nothing of it is cancelled and the replaced stop is not put back"): the
+    reply is a failure that says the order is not working and names BOTH exits it had
+    displaced, and neither is put back - they were sized for the position before the trailing
+    stop traded. Nothing is sent after the trailing stop and nothing more is cancelled. (It
+    read as a rejection: the stop went back for 60 and the take-profit's re-placement then
+    cancelled it.)"""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        placed = await _place_book(stack, 'two-exits')
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.part_fill_then_cancel(30))
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        assert not result.is_success() and broker.held(audit()) == 70
+        assert 'is NOT working: 30 of it traded and it then ended (Cancelled' in result.error
+        assert 'REJECTED' not in result.error and 're-placed as' not in result.error
+        assert f'Working exit order(s) {sorted(placed)} were CANCELLED to make room for this placement and ' \
+               'were NOT re-placed' in result.error
+        assert broker.cancels == sorted(placed)                    # the two it displaced, and no other
+        assert [sent.order_type for sent in broker.sent] == ['STP', 'LMT', 'TRAIL']   # nothing follows it
+        assert _exits(stack) == []                                 # nothing was put back
     finally:
         stack.close()
 
