@@ -460,6 +460,46 @@ def _quote_gap_handed_on_for(contract: Any) -> Optional[str]:
     return handed[1]
 
 
+# Why the placement this task is making may OPEN nothing although its caller
+# verified it against an approved proposal: the request names that proposal
+# by something that is not exactly an int (the owner's decision 69 of
+# 2026-12-13, BUG-123). Given to the outermost Trader.place_expressive_order
+# (``opening_withheld``), it stands for as long as that placement lasts and
+# is read at ONE place: where Trader._place_expressive_order has classified
+# the order, or the part of it the split made, and has READ it as opening.
+# That part is refused there, under the order lock, on the read the placement
+# is made from. A part the server reads as reducing the position never meets
+# it, and neither does an order that is "not an exit" only because its
+# position could not be read.
+#
+# Beside _QUOTE_GAP_HANDED_ON, and for its reason NOT an argument of the call
+# a durable intent is fingerprinted over, and not ``allow_open`` withheld:
+# the request is forwarded, claimed, hashed and - for every part that is an
+# exit - placed exactly as it was before the rule. Judged before the lock, on
+# the RPC handler's own look at the position, the rule refused a close the
+# handler did not read as one (the position reported after its look, its
+# position read failing) that the look under the lock places as the exit it
+# is.
+_OPENING_WITHHELD: ContextVar[Optional[str]] = ContextVar('mmr_order_opening_withheld', default=None)
+
+
+@contextmanager
+def _opening_withheld_for_the_placement(take: bool, why: str) -> Iterator[None]:
+    """Entered by ``Trader.place_expressive_order``. ``take`` is True for the
+    OUTERMOST call: what its caller stated stands - or nothing does - for as
+    long as the placement lasts. A call made under the lock this task already
+    holds (one half of an order through zero) states nothing and inherits
+    what its outer call was given."""
+    if not take:
+        yield
+        return
+    token = _OPENING_WITHHELD.set(why or None)
+    try:
+        yield
+    finally:
+        _OPENING_WITHHELD.reset(token)
+
+
 def opening_quote_refusal(symbol: Any, gap: str, *, placed_nothing: bool = True) -> str:
     """The words an OPENING is refused in when the quote it would be sized or
     valued on is not usable (owner decision 7). ``placed_nothing`` is False
@@ -4856,8 +4896,11 @@ class Trader():
     async def place_expressive_order(
         self, contract: Contract, action: str, quantity: float, execution_spec: dict,
         algo_name: str = 'proposal', approver_key: str = '', force_open: bool = False,
-        allow_open: bool = True, client_intent_id: str = '',
+        allow_open: bool = True, client_intent_id: str = '', opening_withheld: str = '',
     ) -> SuccessFail:
+        # ``opening_withheld``: why no part of this order may OPEN although
+        # ``allow_open`` is True (see _OPENING_WITHHELD). Not an argument of
+        # the hashed call below: no fingerprint changes.
         args = (contract, action, quantity, execution_spec)
         kwargs = dict(algo_name=algo_name, approver_key=approver_key,
                       force_open=force_open, allow_open=allow_open)
@@ -4883,7 +4926,8 @@ class Trader():
         # can, and stands for this placement (see _QUOTE_GAP_FOUND): its
         # OPENING part is refused for it where it is valued. Like the quote
         # above, not an argument of the hashed call.
-        with _quote_gap_taken_for_the_placement(not nested):
+        with _quote_gap_taken_for_the_placement(not nested), \
+                _opening_withheld_for_the_placement(not nested, opening_withheld):
             async with self._quote_read_before_the_lock(contract, uses_a_quote), self.serialized_orders():
                 result = await self._run_order_intent('expressive', client_intent_id,
                                                      self._place_expressive_order, args, kwargs)
@@ -7249,6 +7293,18 @@ class Trader():
         read_as_opening = force_open or self._classified_as_opening is True
         if not is_exit and not allow_open:
             return SuccessFail.fail(error='Opening exposure requires an approved proposal matching this exact order')
+        # The proposal that authorises an opening is named by exactly an int
+        # (owner decision 69; see _OPENING_WITHHELD). Judged HERE: under the
+        # order lock, on the classification this placement is made from, and
+        # only for an order - or the part the split made of one - that the
+        # server has READ as opening. Nothing has been staged, reserved or
+        # cancelled for this part; the reducing part of an order through
+        # zero has been placed before it and stands. An order that is "not
+        # an exit" because its position could not be read may be a close: it
+        # is not read as opening and goes on as it did.
+        opening_withheld = _OPENING_WITHHELD.get()
+        if not is_exit and read_as_opening and opening_withheld:
+            return SuccessFail.fail(error=f'Opening authorization refused: {opening_withheld}')
 
         # Set below, for an opening MARKET entry with exit legs only.
         opening_is_a_read = False

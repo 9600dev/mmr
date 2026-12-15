@@ -840,38 +840,16 @@ class TraderServiceApi(RPCHandler):
         # requests on that shape (321). Supply the routing venue at the boundary.
         contract = _routed(self.trader, contract)
         allow_open = True
+        # Why the trader may open nothing for a request the match authorises
+        # (a proposal named by something that is not exactly an int); ''
+        # for every other request.
+        opening_withheld = ''
         if getattr(self.trader, 'require_proposal_approval', False):
             # Passing an execution-spec dict is not evidence of review. The
             # server reads the approved row and compares the exact wire intent.
             allow_open = False
             reason = 'an approved proposal ID is required'
-            if proposal_id is not None and type(proposal_id) is not int:
-                # The proposal that authorises an opening is named by exactly
-                # an int, and by nothing else: the store answers row 7 for
-                # 7.0, '7', ' 7 ' and True alike, and the idempotency key the
-                # match expects is derived from the id AS THE REQUEST SPELLS
-                # IT ('proposal:7.0', 'proposal:True'), so one approval
-                # authorised one opening per spelling of its number (BUG-123;
-                # owner decision 69 of 2026-12-13). Such a request carries no
-                # authority to open and the proposal is not read for it. Not
-                # isinstance: True is an int to isinstance. Not int(): that is
-                # the conversion the store already made. A request that this
-                # handler READS as reducing the position is forwarded below,
-                # as for any request without authority - what is withheld here
-                # is the authority to open.
-                #
-                # The cost, by name: a close this handler does NOT read as one
-                # - the broker reports the position after the look below, or
-                # the position read fails there - is refused below like every
-                # other request without that authority, where the look under
-                # the order lock would have found the position. Before this
-                # rule such a close, named by a re-spelled id, went out on the
-                # authority to open that the spelling was given. Refused, it
-                # claims nothing and the row stays APPROVED: sent under its
-                # int it is placed. No shipped caller sends anything else.
-                # tests/test_proposal_id_exactly_an_int.py states both states.
-                reason =f'the proposal id must be an integer, got {type(proposal_id).__name__}'
-            elif proposal_id is not None:
+            if proposal_id is not None:
                 try:
                     from trader.data.proposal_store import ProposalStore
                     from trader.trading import proposal_authorization as authorization
@@ -964,6 +942,37 @@ class TraderServiceApi(RPCHandler):
                     # the reason. A reduction is still forwarded below.
                     allow_open = False
                     reason = f'approved proposal could not be verified: {ex}'
+                if type(proposal_id) is not int:
+                    # The proposal that authorises an opening is named by
+                    # exactly an int, and by nothing else: the store answers
+                    # row 7 for 7.0, '7', ' 7 ' and True alike, and the
+                    # idempotency key the match expects is derived from the id
+                    # AS THE REQUEST SPELLS IT ('proposal:7.0',
+                    # 'proposal:True'), so one approval authorised one opening
+                    # per spelling of its number (BUG-123; owner decision 69
+                    # of 2026-12-13). Not isinstance: True is an int to
+                    # isinstance. Not int(): that is the conversion the store
+                    # already made.
+                    #
+                    # The rule is about OPENINGS, and what this handler knows
+                    # here is not whether the order is one: its own look at
+                    # the position, below, is made before the order lock, and
+                    # reads no reduction where the look under the lock finds
+                    # one (the broker reports a position after the execution
+                    # that made it; a position read fails). So the id is not
+                    # judged on that look. A request the match would have
+                    # authorised is handed to the trader exactly as it always
+                    # was - the same call, the same allow_open, the same
+                    # durable intent - and with it the sentence below: the
+                    # trader refuses, under the lock, the part it READS as
+                    # opening, and places every part that is an exit as it
+                    # did. A request the match does not authorise is answered
+                    # as it always was (a reduction this handler reads is
+                    # forwarded; anything else is refused before the trader is
+                    # asked), in this rule's words.
+                    reason = f'the proposal id must be an integer, got {type(proposal_id).__name__}'
+                    if allow_open:
+                        opening_withheld = reason
             if not allow_open:
                 logging.warning('proposal authorization refused opening remainder: %s', reason)
                 plan = self.trader.split_for_order(contract, action, quantity)
@@ -971,6 +980,8 @@ class TraderServiceApi(RPCHandler):
                     # Refused before the trader is asked: no intent claimed,
                     # no exit cancelled, no order reserved (BUG-182).
                     return SuccessFail.never_sent(error=f'Opening authorization refused: {reason}')
+            elif opening_withheld:
+                logging.warning('proposal authorization refused opening remainder: %s', reason)
         # Owner decision 4 of 2026-12-13: "after an IB rejection on an operator
         # command the cancelled exits are put back no larger than the live
         # position ... executor and emergency closes only report". The door is
@@ -991,6 +1002,9 @@ class TraderServiceApi(RPCHandler):
                 approver_key=approver_key,
                 client_intent_id=client_intent_id,
                 allow_open=allow_open,
+                # Stated only for a request that carries it: every other request
+                # reaches the trader with the arguments it always had.
+                **({'opening_withheld': opening_withheld} if opening_withheld else {}),
             )
         return result
 
