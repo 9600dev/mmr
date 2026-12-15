@@ -84,6 +84,10 @@ from trader.trading.signal_codec import close_by_time_note
 from trader.trading.signal_decision import decide, opening_rules
 from trader.trading.order_identity import has_api_order_id
 from trader.trading.order_reference import split_order_reference
+# Which statuses mean an order is still working: ib_async's active statuses,
+# its warning marker on a live order (`ValidationError`) included, stated once
+# for every reader here (owner decision 74). `Disconnected` is not among them.
+from trader.trading.order_status import ACTIVE as _WORKING_STATUSES
 from trader.trading.submission_outcome import (
     DEFERRED, NEVER_APPROVED, NEVER_PROPOSED, NEVER_SENT, ORDER_IDS_RECORDED, PROPOSAL_MISSING, REJECTED, RETRYABLE,
     approval_reached, classify_submission, deferral_text, never_submitted_verdict, predates_process, trader_proof,
@@ -151,7 +155,6 @@ _NOT_OURS_TO_CANCEL = '; MMR never cancels an order it did not place: cancel it 
 # deferrals recorded who made them is a predicted one exactly when its reason
 # ends with these words; the trader's verdicts never do.
 _PREDICTED_DEFERRAL_ENDING = '(predicted before cancelling own protection)'
-_WORKING_STATUSES = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel'})
 _ENDED_STATUSES = frozenset({'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'})
 _CANCELLED_STATUSES = frozenset({'Cancelled', 'ApiCancelled', 'Inactive'})
 
@@ -6806,7 +6809,7 @@ class AutoExecutor:
     @classmethod
     def _protective_rows(cls, rows, strategy, conid, trader_client_id=None):
         return [row for row in rows if cls._is_owned_protective(row, strategy, conid, trader_client_id)
-                and str(row.get('status', '')) in ('PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel')]
+                and str(row.get('status', '')) in _WORKING_STATUSES]
 
     def _own_live_protectives(self, sdk, strategy: str, conid: int) -> list:
         snapshot = self._execution_snapshot()

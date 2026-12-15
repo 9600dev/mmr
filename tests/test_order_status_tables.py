@@ -25,12 +25,14 @@ This file is the comparison:
   instrument and a second account on the book), the trades the runtime still
   believes, and the executor's reading of the trader's order rows.
 
-BUG-46 is pinned as strict xfails: ``ValidationError`` and ``ApiUpdate`` -
-live orders, in ib_async's ``ActiveStates`` - are missing from the "working"
-lists of the reconciler and the executor; an order that ended while the socket
-was down is counted open for ever; and the book keys orders by order id alone.
-The book's own list was missing the same two statuses until 2026-12 (BUG-46,
-part b): it now names exactly what ib_async calls active or uncertain.
+BUG-46: ``ValidationError`` and ``ApiUpdate`` - live orders, in ib_async's
+``ActiveStates`` - were missing from every "working" list. The book's own list
+gained them in 2026-12 (BUG-46, part b): it names exactly what ib_async calls
+active or uncertain. The executor's two lists (BUG-151 / BUG-152) are one set
+since owner decision 74 - ``trader/trading/order_status.ACTIVE``, ib_async's
+active statuses and nothing else - and the reconciler's list, which nothing
+read, is gone. Still pinned as a strict xfail: the book keys orders by order
+id alone.
 ``tests/test_open_order_count_and_exits.py`` follows that count through the
 real gate on both order paths - fifteen such orders refuse an opening order
 and never an exit.
@@ -71,13 +73,11 @@ ACTIVE = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 
 DONE = frozenset({'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'})
 UNCERTAIN = frozenset({'Disconnected'})
 EVERY_STATUS = ACTIVE | DONE | UNCERTAIN
-# What the reconciler's and the executor's "working" lists name today (BUG-46:
-# not ValidationError, not ApiUpdate). The book's list named the same, with
-# Disconnected, until BUG-46 (b) was fixed; it is ACTIVE | UNCERTAIN now.
-WORKING_TODAY = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel'})
+# What the executor's two "working" lists named until owner decision 74 (BUG-151 /
+# BUG-152: not ValidationError, not ApiUpdate). The book's list named the same,
+# with Disconnected, until BUG-46 (b) was fixed; it is ACTIVE | UNCERTAIN now.
+WORKING_BEFORE = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel'})
 
-BUG_46_MARKER = ('BUG-46: ValidationError and ApiUpdate - a live order carrying a warning, such as the 2109 '
-                 'every MKT / STP order draws - are not in this list of working statuses')
 BUG_46_KEY = 'BUG-46: the book keys orders by order id alone, so orders of different clients collapse into one'
 
 # Source-text tests are meaningless on mutmut's generated trampolines.
@@ -134,9 +134,9 @@ MEANINGS = {
     'confirmed or filled': frozenset({'PreSubmitted', 'Submitted', 'Filled'}),
     # display only: the two ways an order shows as gone in `mmr orders`
     'shown as gone': frozenset({'Cancelled', 'Inactive'}),
-    # it can still execute - as the reconciler and the executor list it today
-    # (the lists BUG-46 is still about: no ValidationError, no ApiUpdate)
-    'working': WORKING_TODAY,
+    # it can still execute: every status ib_async calls active, and not
+    # Disconnected. The executor's set (trader/trading/order_status.ACTIVE).
+    'working': ACTIVE,
     # it can still execute, or might (the socket dropped and nobody knows):
     # every status ib_async calls active or uncertain. The book's list.
     'working or uncertain': ACTIVE | UNCERTAIN,
@@ -159,13 +159,13 @@ CATALOGUE = {
     # Integration, batch 12 (unit D117, BUG-81: `strategies adopt` shows the stop it would tie): the
     # trigger of a working order is read off trades that have not ended.
     ('trader/sdk.py', 'MMR.working_order_trigger'): ['finished'],
-    # _WORKING_STATUSES; and, integration, batch 12 (unit D117, BUG-81: a restored holding whose stop is on
-    # record but not tied to it), _ENDED_STATUSES and _CANCELLED_STATUSES - a stop that is over, and one
-    # that ended without filling (the one a full close is sent for and a new stop replaces).
-    ('trader/strategy/auto_executor.py', '<module>'): ['working', 'finished', 'dead'],
+    # Integration, batch 12 (unit D117, BUG-81: a restored holding whose stop is on record but not tied
+    # to it), _ENDED_STATUSES and _CANCELLED_STATUSES - a stop that is over, and one that ended without
+    # filling (the one a full close is sent for and a new stop replaces). The executor's working statuses
+    # are no list of its own: _WORKING_STATUSES is trader/trading/order_status.ACTIVE (owner decision 74).
+    ('trader/strategy/auto_executor.py', '<module>'): ['finished', 'dead'],
     ('trader/strategy/auto_executor.py', 'AutoExecutor._reconcile_intent'): ['finished', 'filled'],
     ('trader/strategy/auto_executor.py', 'AutoExecutor._adopt_observed_protectives'): ['finished', 'finished'],
-    ('trader/strategy/auto_executor.py', 'AutoExecutor._protective_rows'): ['working'],
     ('trader/strategy/auto_executor.py', 'AutoExecutor._opening_is_broker_terminal'): ['finished'],
     ('trader/strategy/auto_executor.py', 'AutoExecutor._order_is_terminal'): ['finished'],
     ('trader/trading/book.py', 'BookSubject'): ['working or uncertain'],      # _ACTIVE_STATUSES
@@ -173,7 +173,7 @@ CATALOGUE = {
     ('trader/trading/executioner.py', 'TradeExecutioner._coordinate_reduction'): ['finished'],
     ('trader/trading/order_acceptance.py', '<module>'): ['confirmed or filled', 'dead'],
     ('trader/trading/order_lifecycle.py', '<module>'): ['confirmed', 'filled', 'dead', 'uncertain'],
-    ('trader/trading/reconciliation.py', '<module>'): ['working'],            # _WORKING
+    ('trader/trading/order_status.py', '<module>'): ['working'],              # ACTIVE: the executor's set
     ('trader/trading/trading_runtime.py', 'Trader._live_submitted_trades'): ['finished'],
     ('trader/trading/trading_runtime.py', 'Trader.working_trades'): ['finished'],
     ('trader/trading/trading_runtime.py', 'Trader'): ['finished'],            # _TERMINAL_STATUSES
@@ -239,16 +239,6 @@ def _catalogued_working_lists():
             for index, meaning in enumerate(meanings) if meaning in WORKING_MEANINGS]
 
 
-def _working_lists_marking_the_incomplete_ones():
-    """Every catalogued "working" list, for the test that each names all of
-    ib_async's active statuses. The book's does (BUG-46 b, fixed). The
-    reconciler's and the executor's - the lists catalogued as plain 'working' -
-    still do not: those rows stay strict xfails."""
-    return [pytest.param(key, index, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_46_MARKER))
-            if CATALOGUE[key][index] == 'working' else (key, index)
-            for key, index in _catalogued_working_lists()]
-
-
 @reads_source
 class TestEveryHandWrittenList:
     def test_what_the_scan_takes_for_a_list_of_statuses(self):
@@ -295,29 +285,41 @@ class TestEveryHandWrittenList:
                 elif meaning in ('finished', 'finished or unknown', 'dead', 'filled', 'shown as gone'):
                     assert not members & (ACTIVE | UNCERTAIN), f'{key}: a status that may still execute is listed as finished'
 
-    @pytest.mark.parametrize('key, index', _working_lists_marking_the_incomplete_ones(), ids=lambda value: str(value))
+    @pytest.mark.parametrize('key, index', _catalogued_working_lists(), ids=lambda value: str(value))
     def test_a_list_of_working_statuses_names_every_status_ib_async_calls_active(self, key, index):
         members = _literals_in_the_tree()[key][index]
         assert ACTIVE <= members, f'{key}: missing {sorted(ACTIVE - members)}'
 
-    def test_the_book_is_the_one_working_list_that_is_complete_today(self):
-        # The split of the marker above, said once in the open: exactly the
-        # book's row runs unmarked. A second list that is completed has to be
-        # moved to the complete meaning in CATALOGUE, which unmarks it here.
-        rows = _working_lists_marking_the_incomplete_ones()
-        unmarked = [row for row in rows if type(row) is tuple]           # a marked row is a pytest.param
-        assert unmarked == [(('trader/trading/book.py', 'BookSubject'), 0)]
-        assert len(rows) == len(_catalogued_working_lists()) == 4
+    def test_the_two_working_lists_there_are_and_both_are_complete(self):
+        # The book's was the one complete list until owner decision 74; the
+        # executor's two incomplete ones and the reconciler's unread one are
+        # replaced by one module's literal. No row of the test above is marked.
+        assert _catalogued_working_lists() == [
+            (('trader/trading/book.py', 'BookSubject'), 0), (('trader/trading/order_status.py', '<module>'), 0)]
+
+    def test_the_executors_set_is_what_the_installed_library_calls_active(self):
+        # Read from the running module and the installed library, not from
+        # source text: a status ib_async adds, moves or drops fails here by name.
+        from trader.trading import order_status
+        assert order_status.ACTIVE == OrderStatus.ActiveStates
+        assert not order_status.ACTIVE & (OrderStatus.DoneStates | OrderStatus.UncertainStates)
+        assert type(order_status.ACTIVE) is frozenset                  # an explicit, closed set
+        assert order_status.ACTIVE - WORKING_BEFORE == {'ValidationError', 'ApiUpdate'}
+
+    def test_the_executor_reads_that_one_set_and_the_reconciler_has_no_list(self):
+        from trader.strategy import auto_executor
+        from trader.trading import order_status, reconciliation
+        assert auto_executor._WORKING_STATUSES is order_status.ACTIVE
+        # reconcile() never read a status; the constant nothing read is deleted, not completed.
+        assert not hasattr(reconciliation, '_WORKING')
 
     def test_the_named_constants_are_the_literals_the_scan_found(self):
         # The scan reads text; these are the same lists as the running code holds them.
         from trader import sdk
         from trader.rebalance import ports
-        from trader.strategy import auto_executor
-        from trader.trading import order_acceptance, order_lifecycle, reconciliation
+        from trader.trading import order_acceptance, order_lifecycle, order_status
         assert BookSubject._ACTIVE_STATUSES == MEANINGS['working or uncertain']
-        assert reconciliation._WORKING == MEANINGS['working']
-        assert auto_executor._WORKING_STATUSES == MEANINGS['working']
+        assert order_status.ACTIVE == MEANINGS['working']
         assert sdk.MMR._ENDED_ORDER_STATUSES == MEANINGS['finished']
         assert Trader._TERMINAL_STATUSES == MEANINGS['finished']
         assert ports.TERMINAL_ORDER_STATUSES == MEANINGS['finished']
@@ -335,10 +337,6 @@ def _trade(order_id, status, *, client_id=7, perm_id=0, contract=None, quantity=
     order = Order(orderId=order_id, clientId=client_id, permId=perm_id, action='SELL', totalQuantity=quantity,
                   orderType='LMT' if limit is not None else 'MKT', lmtPrice=limit, account=ACCOUNT, orderRef='orb_x')
     return Trade(contract or _stock(), order, OrderStatus(orderId=order_id, clientId=client_id, permId=perm_id, status=status))
-
-
-def _marked(status):
-    return pytest.param(status, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_46_MARKER))
 
 
 class TestTheOpenOrderCount:
@@ -552,7 +550,7 @@ class TestTheSdkCountsWhatTheBookCounts:
         assert status['connected'] is True
         assert status['open_orders'] == book.get_open_order_count() == 8
 
-    @pytest.mark.parametrize('marker', sorted(ACTIVE - WORKING_TODAY))
+    @pytest.mark.parametrize('marker', sorted(ACTIVE - WORKING_BEFORE))
     def test_on_one_live_order_carrying_a_marker(self, marker):
         book, _ = _book_of([(1, 'Filled'), (2, marker), (3, 'Cancelled')])
         assert _sdk_status_over(book.get_trades())['open_orders'] == book.get_open_order_count() == 1
@@ -814,8 +812,7 @@ class TestTheExecutorsOrderRows:
     costs the holding its own stop for nothing."""
 
     @pytest.mark.parametrize('field', ['status', 'brokerStatus'])
-    @pytest.mark.parametrize('status', [
-        _marked(status) if status in ACTIVE - WORKING_TODAY else status for status in sorted(ACTIVE)])
+    @pytest.mark.parametrize('status', sorted(ACTIVE))
     def test_another_owners_working_order_over_the_whole_holding_is_seen(self, status, field):
         verdict = AutoExecutor._foreign_reservation_covering(None, 'orb_x', 100, 100.0, [_row(status, field=field)])
         assert verdict is not None and verdict.startswith('DEFERRED: SELL 100 not placed') and '41 (owner orb_other)' in verdict
@@ -842,8 +839,7 @@ class TestTheExecutorsOrderRows:
         assert covering(None, 'orb_x', 100, 100.0, [_row('Submitted', quantity=40.0)]) is None
         assert covering(None, 'orb_x', 100, 100.0, [_row('Submitted', quantity=40.0), _row('PreSubmitted', order_id=42)]) is not None
 
-    @pytest.mark.parametrize('status', [
-        _marked(status) if status in ACTIVE - WORKING_TODAY else status for status in sorted(ACTIVE)])
+    @pytest.mark.parametrize('status', sorted(ACTIVE))
     def test_the_strategys_own_working_stop_is_a_protective_order(self, status):
         rows = [_row(status, owner='orb_x')]
         assert AutoExecutor._protective_rows(rows, 'orb_x', 100) == rows

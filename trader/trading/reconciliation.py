@@ -42,8 +42,6 @@ import datetime as dt
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Mapping, Optional
 
-# IB order statuses that mean the order is still working at the broker.
-_WORKING = {'PreSubmitted', 'Submitted', 'PendingSubmit', 'ApiPending', 'PendingCancel'}
 # Order types that protect an existing position (stop / trailing stop / take-profit).
 _PROTECTIVE_TYPES = {'STP', 'STP LMT', 'TRAIL', 'TRAIL LIMIT', 'LMT'}
 
