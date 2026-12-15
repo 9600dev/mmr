@@ -332,6 +332,17 @@ _CROSSHAIR_EXCLUSIONS = {
     # tests/test_proposal_event_span.py runs it over generated journals and
     # shows it refusing two wrong selections.
     'trader.trading.proposal_outcome._selected_events',
+    # D68 (decision 59). The same reason as kept_close_by_time above, and no
+    # other: CrossHair cannot IMPORT trader.strategy.auto_executor
+    # (SideEffectDetected at the module's import of duckdb_store), so as a
+    # target it reports NOT-CLEAN whatever the body is. The function is where
+    # its unit's brief puts it, beside its one caller
+    # (AutoExecutor._execute_open). Its contract - a gap exactly when a row's
+    # size is not finite or the read says it is incomplete - runs at every
+    # call, and its whole domain is held by
+    # tests/test_executor_position_read_gap.py: the table and the property over
+    # generated reads, which state the answer and not only when there is one.
+    'trader.strategy.auto_executor.position_read_gap',
 }
 
 
