@@ -343,7 +343,13 @@ def _reads_of_the_first_asking(answer):
 
         def read():
             asked['calls'] += 1
-            what = answer(asked['calls'])
+            # Integration (batch 19): the trunk this unit landed on holds D41
+            # (BUG-66), which looks at the position once BEFORE the split's
+            # read - `_split_at_the_look`, to decide whether a quote is read
+            # ahead of the order lock. That look is the first call here and
+            # is answered as the split's read is (the same reader, a moment
+            # earlier), so ``answer`` keeps the numbering of its docstring.
+            what = answer(max(1, asked['calls'] - 1))
             if what == FAILS:
                 raise RuntimeError('probe: the positions cannot be read')
             if what == NOT_A_NUMBER:
@@ -383,6 +389,33 @@ GATED_CROSSING = {
     'a crossing order (direct path)': lambda d, o: d.simple('SELL', 150, INTENT, owner=o),
 }
 
+# Integration (batch 19), for fix unit D41 (BUG-66; the owner's decision 16a,
+# rule 1: "A direct order that states its quantity and only reduces ...
+# requests no quote, before the lock or under it"). D41 is on the trunk this
+# unit landed on and was not on the tree it was built on. On the DIRECT door,
+# an order the split's read calls a reduction therefore has no price when the
+# classifier's own read - the next one - does not answer "held": the gate,
+# asked about it as an opening, refuses it for want of a price before the
+# turnover cap is asked, in a sentence that holds nothing of the caller's, so
+# the request is filed REJECTED under any owner and its refusal is replayed.
+# Measured on the trunk with this unit's production files and with the ones
+# before it (882436d4): the same in every one of these cells, so they still
+# say what this file is for - the unit changes no exit. What the cells were
+# written for (the cap's words under an owner called UNKNOWN / DEFERRED file
+# the request "may be asked again") is held by the approve path's cells and by
+# the direct door's where no read of the classification answered; that these
+# six states now end in a refusal that is final is D41's and is reported with
+# the batch. As found, not what is right.
+NO_PRICE = ('risk gate rejected: no price available to value the position — refusing to open new exposure '
+            'without the concentration check (fail-closed)')
+REFUSED_FOR_WANT_OF_A_PRICE_SINCE_D41 = {
+    (path, unread)
+    for path in ('the direct door, at market', 'the direct door, a limit order')
+    for unread in ("the classifier's own read fails", "the classifier's own read is not a number",
+                   "the classifier's own read answers flat, and the shares are reported during the waits")}
+assert REFUSED_FOR_WANT_OF_A_PRICE_SINCE_D41 <= {(path, unread) for path in GATED_CLOSES
+                                                 for unread in UNREAD_AT_CLASSIFICATION}
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('owner', ['UNKNOWN', 'DEFERRED'])
@@ -400,6 +433,22 @@ async def test_a_close_not_read_at_classification_and_refused_by_a_cap_goes_out_
         readable_again = UNREAD_AT_CLASSIFICATION[unread](d)
 
         refused = await GATED_CLOSES[path](d, owner)
+
+        if (path, unread) in REFUSED_FOR_WANT_OF_A_PRICE_SINCE_D41:
+            # Integration (batch 19), D41: see the table. The expected values
+            # of these cells were the ones below; they are what the trunk
+            # does, before this unit and after it.
+            assert not refused.is_success() and NO_PRICE in str(refused.error), refused.error
+            assert d.sent() == [] and d.cancels == []
+            assert _filed(d) == ('REJECTED', 0)
+
+            readable_again()
+            again = await GATED_CLOSES[path](d, owner)
+
+            assert not again.is_success() and NO_PRICE in str(again.error), again.error
+            assert d.sent() == [] and d.cancels == []
+            assert _filed(d) == ('REJECTED', 0)
+            return
 
         assert not refused.is_success() and f'daily turnover cap for {owner}:' in str(refused.error), refused.error
         assert d.sent() == [] and d.cancels == []
@@ -452,16 +501,21 @@ async def test_the_same_close_under_an_ordinary_owner_is_filed_as_it_was(monkeyp
         _cap_spent(d, monkeypatch)
         readable_again = UNREAD_AT_CLASSIFICATION[unread](d)
 
+        # Integration (batch 19), D41: in the cells of the table the gate's
+        # sentence is the one for an opening with no price (it was the cap's).
+        sentence = (NO_PRICE if (path, unread) in REFUSED_FOR_WANT_OF_A_PRICE_SINCE_D41
+                    else 'daily turnover cap for orb_wds:')
+
         refused = await GATED_CLOSES[path](d, 'orb_wds')
 
-        assert not refused.is_success() and 'daily turnover cap for orb_wds:' in str(refused.error), refused.error
+        assert not refused.is_success() and sentence in str(refused.error), refused.error
         assert d.sent() == [] and d.cancels == []
         assert _filed(d) == ('REJECTED', 0)
 
         readable_again()
         again = await GATED_CLOSES[path](d, 'orb_wds')
 
-        assert not again.is_success() and 'daily turnover cap for orb_wds:' in str(again.error), again.error
+        assert not again.is_success() and sentence in str(again.error), again.error
         assert d.sent() == [] and d.cancels == []
         assert _filed(d) == ('REJECTED', 0)
 
