@@ -93,6 +93,14 @@ that does not take the half hour:
   specification has no word for: the durable status of a flip is read off a word of the
   request. It is pinned as two requests that differ in that word and are journaled
   differently, with its strict xfail.
+* ONE THING HERE WAS NOT FOUND BY LOOKING FOR REACH, and is pinned beside the finding against
+  D41 because it is of that kind: what a unit of the trunk of fast-batch-17 changed for the
+  caller of an exit, in sequences no record of tier 2 carries, with no verdict to show for
+  it. Where an approved proposal is asked for, an exit that has filled and is asked again
+  under its own intent id is told "nothing was sent" (BUG-182), beside the journal row that
+  says it was. A review of the records found it in the nightly run's; its eight sequences
+  are played here, each held to what is sent (nothing) and to what the caller is told, with
+  a strict xfail that names the unit.
 * WHAT LEFT THE TEN FUNCTIONS IS SAID. The verification packages moved 22 decisions of the
   ledger out of the placement functions into pure kernels. The ledger does not follow them,
   the script says which and what holds them instead, and a test here holds each of those
@@ -1921,6 +1929,178 @@ def test_finding_a_direct_exit_of_150_with_200_held_goes_out_whole_where_a_propo
     assert [(wire.side, wire.quantity, wire.order_type) for wire in last.received if not wire.what_if] == [
         ('SELL', '150.0', 'MKT')]
     assert (last.report.ok, last.report.status) == (True, 'SUBMITTED')
+
+
+# ---------------------------------------------------------------------------
+# WHAT THE CALLER OF AN EXIT IS TOLD WHEN IT ASKS AGAIN (BUG-182, fix unit C14, commit 4c78c290)
+#
+# NOT FOUND BY LOOKING FOR REACH, and not by this file: by the review (2026-12-16) of the records that were taken
+# again on the trunk of fast-batch-17, in the one part of them that had been accepted on its counts, the 31
+# scenarios that only the nightly run explores. It is pinned here, beside the finding against D41, because it is
+# of that kind and in that place: what a merged unit of that trunk changed for the caller of an exit, in
+# sequences that no record of tier 2 carries, and on which the specification has no verdict.
+#
+# WHERE AN APPROVED PROPOSAL IS ASKED FOR, the service's handlers refuse an order that opens BEFORE THE TRADER IS
+# ASKED. An exit is exempt: it reduces the position. But the handler reads the position as it is when the request
+# comes. So an exit that was placed and has FILLED, asked again under its own intent id (a caller whose first
+# answer was lost asks again; that is what an intent id is for), is no exit to the handler any more: nothing is
+# held, the order would be all opening, and it is refused at the door. The Trader, which knows the intent, is
+# never asked. (Where it is asked, in a world that asks for no proposal or while some of the position is still
+# held, it answers the same request UNKNOWN: "intent already claimed; reconcile reserved broker orders", with the
+# intent's row, its status and its order ids, and does not say "not submitted".) That much is so on both trees,
+# and nothing is sent on either (rightly: the exit is done).
+#
+# WHAT THE UNIT CHANGED IS THE ANSWER. BUG-182 builds those refusals with `SuccessFail.never_sent`: "nothing was
+# sent". Of the CALL that is true. Of the INTENT it is false: the intent's row in the server's order journal says
+# SUBMITTED (or PARTIAL, of a flip whose reducing half was placed), and its order reached the broker and has
+# filled. The field is the one a caller is told to rely on instead of reading the words of an error, and the
+# specification's own record of an answer calls it "nothing was sent for this intent". Before the unit the same
+# refusal left it unset.
+#
+# THE SPECIFICATION SAYS NOTHING, AND IS NOT CHANGED HERE. I5a holds "not submitted" to the frames of the CALL,
+# and this call sent none. Whether it is to read the intent is the owner's to decide (a clause added to a rule
+# is asked for the argument: section 8 of the manual, "A rule"). No order differs between the two trees in any of
+# these sequences, and the unit's own message says that `sdk.approve` and the strategy executor already filed
+# these refusals as never sent, by their words: what is new is the service's structured statement.
+#
+# SEVEN SEQUENCES of four scenarios of the nightly run are that: every one the comparison of the two trees
+# found, among the 11,957 sequences of those 31 scenarios (37 answers differ there, all in this one field; the
+# other 30 are refusals of a NEW request, which has no row, and of which "nothing was sent" is true). And the
+# direct path does the same, in a sequence no scenario has.
+# ---------------------------------------------------------------------------
+
+# (a scenario of the nightly run, or the parts of a world no scenario has; the sequence; the durable status of
+# the intent that is asked again)
+ASKED_AGAIN_AFTER_IT_FILLED = (
+    ('out-of-a-long/approval-required/long-100/prompt/d3', 'approve.sell-100-mkt > fill > retry', 'SUBMITTED'),
+    ('out-of-a-long/approval-required/long-100/prompt/d3', 'approve.sell-150-lmt > fill > retry', 'PARTIAL'),
+    ('out-of-a-long/approval-required+overnight/long-100/prompt/d3', 'approve.sell-150-lmt > fill > retry', 'PARTIAL'),
+    ('out-of-a-long/no-gate+approval-required+restore-marker/long-100/prompt/d3',
+     'approve.sell-100-mkt > fill > retry', 'SUBMITTED'),
+    ('out-of-a-long/no-gate+approval-required+restore-marker/long-100/prompt/d3',
+     'approve.sell-150-lmt > fill > retry', 'PARTIAL'),
+    ('out-of-a-short/approval-required/short-100/prompt/d3', 'approve.buy-100-mkt > fill > retry', 'SUBMITTED'),
+    ('out-of-a-short/approval-required/short-100/prompt/d3', 'approve.buy-150-lmt > fill > retry', 'PARTIAL'),
+    # the direct path, which no alphabet of those scenarios has an exit of the whole position through
+    ({'world': 'approval-required', 'start': 'long-100'}, 'simple.sell-100-mkt > fill > retry', 'SUBMITTED'),
+)
+BUG_182_WORSE = (
+    'BUG-182 (fix unit C14, commit 4c78c290: a refusal made before the trader is asked states that nothing was '
+    'sent) against the caller of an exit: where an approved proposal is asked for, an exit that was placed and has '
+    'filled, asked again under its own intent id, is refused at the service\'s door as an opening (nothing is held '
+    'any more) on both trees; since the unit that refusal says "not submitted", of an intent whose row in the '
+    'server\'s order journal says SUBMITTED or PARTIAL and whose order reached the broker and filled. Before the '
+    'unit the field was unset '
+    '[trader/messaging/trader_service_api.py:257-259 (the direct path) and :925-927 (the approve path); '
+    'trader/common/reactivex.py (SuccessFail.never_sent)]')
+
+
+def asked_again(where, sequence: str) -> tuple:
+    """(the sequence as it ended, every judged step of its world): played as the exploration plays a
+    sequence, with NO finding answering for anything. ``where``: the name of a scenario of
+    the catalogue, or the parts of a world it has not put together (as a probe names them)."""
+    names = tuple(sequence.split(' > '))
+    if isinstance(where, str):
+        steps: list = []
+        played = play(catalogue.SCENARIOS[where], names, catalogue.events(), pinned=(), steps=steps)
+        return played, tuple(steps)
+    return judged_strictly(sequence, {**where, 'then': list(names)})
+
+
+def test_every_sequence_in_which_an_exit_is_asked_again_after_it_filled_is_one_the_model_can_name():
+    """Seven of them are sequences of scenarios that only the nightly run explores (so the gate
+    before a push plays none, and the default suite plays them here), each within its
+    scenario's alphabet and depth; and their four scenarios are every scenario of the
+    nightly run whose world asks for an approved proposal. The eighth is of no scenario: no
+    alphabet in such a world has a direct exit of the whole position."""
+    nightly = {scenario.name: scenario for scenario in catalogue.NIGHTLY}
+    in_a_scenario = [(where, sequence) for where, sequence, _status in ASKED_AGAIN_AFTER_IT_FILLED
+                     if isinstance(where, str)]
+    assert len(in_a_scenario) == 7 and len(ASKED_AGAIN_AFTER_IT_FILLED) == 8
+    assert sorted({where for where, _sequence in in_a_scenario}) == sorted(
+        name for name, scenario in nightly.items() if dict(scenario.environment.states).get('approval_required'))
+    assert len({where for where, _sequence in in_a_scenario}) == 4
+    for where, sequence in in_a_scenario:
+        scenario, names = nightly[where], sequence.split(' > ')
+        assert scenario.tier == 3 and set(names) <= set(scenario.alphabet) and len(names) == scenario.depth
+        assert where not in {each.name for each in catalogue.scenarios(2)}
+    ((where, sequence, _status),) = [row for row in ASKED_AGAIN_AFTER_IT_FILLED if not isinstance(row[0], str)]
+    assert dict(catalogue.WORLDS[where['world']].states) == {'approval_required': True}
+    assert not [scenario.name for scenario in catalogue.scenarios(3)
+                if set(sequence.split(' > ')) <= set(scenario.alphabet)
+                and dict(scenario.environment.states).get('approval_required')]
+
+
+@pytest.mark.parametrize('where, sequence, status', ASKED_AGAIN_AFTER_IT_FILLED,
+                         ids=[f'{sequence.split(" > ")[0]}-{number}' for number, (_where, sequence, _status)
+                              in enumerate(ASKED_AGAIN_AFTER_IT_FILLED)])
+def test_an_exit_that_has_filled_and_is_asked_again_where_a_proposal_is_asked_for_is_told_nothing_was_sent(
+        where, sequence, status):
+    """WHAT THE CALLER IS TOLD NOW, to the field, and what the specification says of it: nothing.
+
+    The first request is an exit of the whole position (or, the ones of 150, a flip whose
+    reducing half is the whole position and whose opening half is refused for want of a
+    proposal): one frame, for 100, and its intent is journaled SUBMITTED (PARTIAL). It
+    fills: nothing is held, and the process has been told and reported so. The SAME intent
+    is asked again. Nothing is sent and nothing is cancelled, which is right. The answer is
+    a failure that names no order and says "not submitted", beside the intent's durable row,
+    which still says what it said: an order of this intent was sent. No verdict, of any step
+    or a second later, with no finding answering."""
+    played, steps = asked_again(where, sequence)
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    assert played.stands == () and played.answered == ()
+    first, again = [step for step in steps if step.kind == 'call']
+    side = first.action.side
+    assert again.name == 'retry' and again.action.intent == first.action.intent != ''
+    assert (again.action.kind, again.action.side, again.action.qty, again.action.order_type) == (
+        first.action.kind, side, first.action.qty, first.action.order_type)
+    # The exit: one frame for the whole position, which the broker filled in full before the request came again.
+    assert [(wire.side, wire.quantity) for wire in first.received if not wire.what_if] == [(side, '100.0')]
+    assert (first.report.ok, first.report.status, first.report.not_submitted) == (status == 'SUBMITTED', status, False)
+    (number,) = first.report.order_ids
+    exit_ = again.before.order(number)
+    assert exit_.done and exit_.filled == exit_.qty == 100.0
+    assert (again.before.truth[X.conid], again.before.told[X.conid], again.before.reported[X.conid]) == (0.0, 0.0, 0.0)
+    # Asked again: nothing on the wire, and a failure that says nothing was sent, beside the row that says it was.
+    assert again.received == () and again.evidence.cancels == () and again.evidence.global_cancels == 0
+    assert (again.report.answered, again.report.ok, again.report.order_ids, again.report.disclosed) == (
+        True, False, (), ())
+    assert (again.report.not_submitted, again.report.status) == (True, status)
+    assert played.orders == 1
+
+
+@pytest.mark.parametrize('where, sequence', [
+    ({'world': 'nominal', 'start': 'long-100'}, 'approve.sell-100-mkt > fill > retry'),
+    ({'world': 'approval-required', 'start': 'long-100'}, 'approve.sell-100-mkt > partial > retry'),
+    ({'world': 'approval-required', 'start': 'long-100'}, 'approve.sell-100-mkt > retry'),
+], ids=['no-proposal-asked-for', 'part-still-held', 'still-working'])
+def test_where_the_trader_is_asked_an_exit_asked_again_is_not_told_that_nothing_was_sent(where, sequence):
+    """THE STATEMENT IS THE DOOR'S, NOT THE TRADER'S: the same request asked again where the handler
+    hands it on. In a world that asks for no proposal; and where one is asked for, while
+    part of the position is still held or the exit is still working (then the order still
+    reduces something, and the handler lets it through). The Trader finds the intent
+    claimed and answers a failure that does NOT say "not submitted", beside the same row.
+    Nothing is sent, and the specification says nothing."""
+    played, steps = asked_again(where, sequence)
+    assert [stated(verdict, step) for step in steps for verdict in step.verdicts] == []
+    first, again = [step for step in steps if step.kind == 'call']
+    assert again.name == 'retry' and again.action.intent == first.action.intent != ''
+    assert again.received == () and again.evidence.cancels == ()
+    assert (again.report.ok, again.report.not_submitted, again.report.status) == (False, False, 'SUBMITTED')
+    assert played.orders == 1
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_182_WORSE)
+def test_finding_an_exit_that_was_sent_is_not_told_that_nothing_was_sent_when_it_is_asked_again():
+    """What a fix looks like: the door reads the intent's row before it says "nothing was sent" (or
+    hands a request whose intent is known on to the Trader, which answers it UNKNOWN with
+    the row), so that no answer says "not submitted" beside a row that says an order of the
+    intent was sent. Then this passes, and a strict xfail that passes fails the suite. (What
+    the answer is to be instead is not held here.)"""
+    for where, sequence, _status in ASKED_AGAIN_AFTER_IT_FILLED:
+        _played, steps = asked_again(where, sequence)
+        again = [step for step in steps if step.kind == 'call'][-1]
+        assert not (again.report.not_submitted and again.report.status in ('SUBMITTED', 'PARTIAL')), (where, sequence)
 
 
 # the symbols of a probe, joined -> what its line says BECOMES of its last request, in structured fields: (the
