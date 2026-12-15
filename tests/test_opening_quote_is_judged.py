@@ -22,7 +22,10 @@ gates, the journal; the broker is a recording fake).
      carry none of the words a caller files a reply by;
   -  the bound is the setting, and the clock is ``Trader._quote_clock``;
   -  the quote judged is the order's instrument's, not a neighbour's;
-  -  the budget match and the approver tier say why they could not value the order.
+  -  the budget match and the approver tier say why they could not value the order;
+  -  an opening part that arises UNDER the order lock on the direct path - the order only
+     reduced at the look before it and the position moved while it queued - is judged on
+     the quote read there.
 
 (Rule 2 - a part that only reduces is never judged, an amount included - and what an order
 through zero puts at the broker are tests/test_opening_quote_is_judged_exits.py.)
@@ -431,5 +434,65 @@ async def test_what_the_budget_match_found_about_a_quote_is_one_placements_and_g
         stack.trader.require_proposal_approval = False          # the quote is still halted
         sent, refusal, _ = await _send(stack, 'expressive', staged_broker.audit(), 'BUY', quantity=SHARES, limit=9.4)
         assert sent == [('BUY', float(SHARES), 'LMT')], refusal
+    finally:
+        stack.close()
+
+
+# =========================================================================== a part that arises under the lock
+def _the_position_moves_while_the_order_queues(stack, to):
+    """The look before the order lock (the first position read of the placement) sees the
+    staged holding; every read after it - the split under the lock first - sees ``to``."""
+    real, reads = stack.trader.get_positions, []
+
+    def read():
+        reads.append(1)
+        if len(reads) == 2:
+            stack.broker.hold(staged_broker.audit(), to)
+        return real()
+
+    stack.trader.get_positions = read
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('limit', [None, 9.6], ids=['at the market', 'at a limit'])
+@pytest.mark.parametrize('state', ['halted', 'old', 'usable'])
+@pytest.mark.parametrize('left', [740, 0])
+async def test_an_opening_part_that_arises_under_the_lock_is_judged_on_the_quote_read_there(
+        tmp_path, left, state, limit):
+    """`sell --quantity 870` against 900 held only reduces at the look before the lock, so no
+    quote is read for it there. While it queues the position goes to 740 (the last 130 now
+    open a short) or to nothing (the whole order does). That part is valued on a quote read
+    UNDER the lock - and that quote is the one judged: the reducing 740 go out, the part that
+    opens does not, and the reply names the clause. On a usable quote all of it is placed."""
+    stack = _stack(tmp_path, held=900)
+    try:
+        usable = state == 'usable'
+        _quotes_are(stack, _usable if usable else NOT_USABLE[state][0])
+        _the_position_moves_while_the_order_queues(stack, left)
+        kind = 'MKT' if limit is None else 'LMT'
+
+        reply = await stack.api.place_order_simple(
+            staged_broker.audit(), 'SELL', None, 870, limit, market_order=limit is None)
+
+        sent = [(record.action, record.quantity, record.order_type) for record in stack.broker.sent]
+        assert stack.trader.client.get_snapshot.await_count == 1, 'the one read, made under the lock'
+        if left:
+            # an order through zero: the reducing part first, whatever the quote says
+            assert sent[:1] == [('SELL', 740.0, kind)] and reply.is_success(), (sent, reply.error)
+            opening = reply.execution_outcome['opening']
+            if usable:
+                assert sent[1:] == [('SELL', 130.0, kind)] and opening['status'] == 'SUBMITTED', (sent, opening)
+            else:
+                assert sent[1:] == []
+                assert (opening['status'], opening['quantity']) == ('REJECTED', 130.0), opening
+                assert f'AUDIT: {REFUSED} - ' in opening['error'] and NOT_USABLE[state][1] in opening['error']
+                assert 'Nothing was placed' not in opening['error'], 'the reduction WAS placed'
+        elif usable:
+            assert sent == [('SELL', 870.0, kind)] and reply.is_success(), (sent, reply.error)
+        else:
+            assert sent == [] and not reply.is_success()
+            refusal = str(reply.error)
+            assert f'AUDIT: {REFUSED} - ' in refusal and NOT_USABLE[state][1] in refusal, refusal
+            assert 'Nothing was placed.' in refusal
     finally:
         stack.close()
