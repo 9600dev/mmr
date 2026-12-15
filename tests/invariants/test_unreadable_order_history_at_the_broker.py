@@ -150,6 +150,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
 from order_lock_harness import Quotes, book_trader, close_trader, named, quote, run_on_virtual_clock
+from quote_support import live_now
 from test_no_storage_on_event_loop import READ_TAKES_S, _HeldHistory, _Hold
 from test_unreadable_order_history import (_BRACKET, _CALLS, _EURUSD, _EVERY_KIND, _FAILURES, _FOREIGN, _HELD,
                                            _LATER, _PATHS, _SHORT, _UNHELD, _TraderHistoryFailing, _close,
@@ -280,7 +281,11 @@ _QUOTED = {_FUTURE.conId: (46.35, 46.45, 46.40), _FUTURE_PUT.conId: (1.85, 1.95,
 
 
 def _a_quote(contract, bid, ask, last):
-    return SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last, close=last)
+    # Received at this read, and live (tests/quote_support.py) - what the quotes of ``_trader`` in
+    # test_unreadable_order_history.py state since D59. An opening is not placed on a quote that does not
+    # say when it was received (owner decision 7, unit D60), and every statement here is about the order
+    # history: on an undated quote the order never came as far as the read these tests make fail.
+    return live_now(SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last, close=last))
 
 
 def _with_quotes_for(quoted, place):
