@@ -982,6 +982,34 @@ class StrategyRuntime():
         """
         for implementation in self.strategy_implementations:
             if name == implementation.name:
+                # Owner decision 49: a deployment whose entry asked to be armed
+                # and that was loaded DISARMED for want of a gauntlet PASS is
+                # examined again here. The loader asks the gate first; only on
+                # a yes does it replace the deployment (armed, a new
+                # generation). On a no nothing is retired, and what is enabled
+                # below is the same disarmed deployment, as before.
+                requested = getattr(implementation, '_deployment_config', None)
+                if (getattr(implementation, '_disarmed_for', None) == 'gauntlet'
+                        and isinstance(requested, dict) and requested.get('auto_execute')):
+                    self.load_strategy(
+                        name=requested['name'], bar_size_str=requested['bar_size'],
+                        conids=requested.get('conids'), universe=requested.get('universe'),
+                        historical_days_prior=requested.get('historical_days_prior', 0),
+                        module=requested['module'], class_name=requested['class_name'],
+                        description=requested.get('description', ''),
+                        paper_only=requested.get('paper_only', False),
+                        auto_execute=requested['auto_execute'],
+                        params=requested.get('params'),
+                        pyramid_max_adds=requested.get('pyramid_max_adds', 0),
+                        trade_amount=requested.get('trade_amount', 0.0),
+                        manifest=requested.get('manifest'), recheck_arming=True)
+                    replacement = self.get_strategy(name)
+                    if replacement is None:
+                        # The gate said yes and the replacement load failed: the
+                        # loader has retired the deployment and scheduled its
+                        # retry, as for every edit that fails to load.
+                        return StrategyState.ERROR
+                    implementation = replacement
                 if implementation.ctx.auto_execute:
                     filepath = getattr(implementation, '_source_path', '')
                     if not filepath or not self._gauntlet_allows_arming(
@@ -2275,7 +2303,23 @@ class StrategyRuntime():
         pyramid_max_adds: int = 0,
         trade_amount: float = 0.0,
         manifest: Optional[Dict] = None,
+        recheck_arming: bool = False,
     ) -> None:
+        """Load, or replace, the deployment of one entry.
+
+        ``recheck_arming`` (owner decision 49, 2026-12-13: "Only enable or
+        reload; the reconcile never arms by itself"). A deployment that asked
+        for ``auto_execute`` and was loaded DISARMED because its source had no
+        gauntlet PASS stays as it is for as long as its entry and source do not
+        change: the unchanged-fingerprint return below comes before the gate.
+        With ``recheck_arming=True`` - sent by ``enable_strategy`` and by a
+        reload RPC that carries the argument (the operator's reload), never by
+        the reconcile pass and never by the reload a deploy / undeploy confirms
+        itself with - the gate is asked FIRST for such a deployment. Only on a yes is it replaced, by the
+        ordinary load path (retired, a new instance, a new generation, armed);
+        on a no this call is what it was. A deployment disarmed for its
+        MANIFEST, or because it is named like the operator, is not re-examined.
+        """
 
         if not name or not class_name or not module or not bar_size_str:
             raise ValueError('invalid config. need name, bar_size, class_name and module specified')
@@ -2363,8 +2407,16 @@ class StrategyRuntime():
                 requested_config, sort_keys=True, allow_nan=False).encode()).hexdigest()
             existing = self.get_strategy(name)
             previous_state = existing.state if existing is not None else None
+            # Decision 49: the gate is asked BEFORE anything is retired, and
+            # only for a deployment that is disarmed for want of a PASS. Its
+            # answer is the one the load below uses: the gate is not asked a
+            # second time for the same load.
+            rechecked: Optional[bool] = None
+            if (recheck_arming and auto_execute and existing is not None
+                    and getattr(existing, '_disarmed_for', None) == 'gauntlet'):
+                rechecked = self._gauntlet_allows_arming(name, filepath, class_name)
             if existing is not None:
-                if getattr(existing, '_requested_fingerprint', None) == fingerprint:
+                if getattr(existing, '_requested_fingerprint', None) == fingerprint and not rechecked:
                     return
                 # Do this BEFORE imports/validation. Failed replacement cannot
                 # leave the superseded opening authority alive.
@@ -2388,8 +2440,14 @@ class StrategyRuntime():
             # CLI enforces this at deploy/enable, but the YAML can be
             # hand-edited and reconcile re-reads it — this is the
             # authoritative check.
-            if auto_execute and not self._gauntlet_allows_arming(name, filepath, class_name):
+            # Why this deployment is disarmed although its entry asked to be
+            # armed: 'gauntlet' (no PASS - what `recheck_arming` re-examines),
+            # 'manifest', or None.
+            disarmed_for: Optional[str] = None
+            if auto_execute and not (rechecked if rechecked is not None else
+                                     self._gauntlet_allows_arming(name, filepath, class_name)):
                 auto_execute = False
+                disarmed_for = 'gauntlet'
 
             # Strategy manifest — validate the declared trading envelope BEFORE
             # arming. Reuse the gauntlet-disarm pattern: a bad manifest loads
@@ -2418,6 +2476,7 @@ class StrategyRuntime():
                     'strategy %s has an invalid manifest: %s — loading DISARMED '
                     '(auto_execute stripped, manifest ignored)', name, manifest_disarm)
                 auto_execute = False
+                disarmed_for = 'manifest'
                 manifest_fields = {
                     'manifest_allowed_conids': None,
                     'manifest_direction': None,
@@ -2469,6 +2528,7 @@ class StrategyRuntime():
                 instance._source_path = filepath
                 instance._source_hash = source_hash
                 instance._requested_fingerprint = fingerprint
+                setattr(instance, '_disarmed_for', disarmed_for)
                 instance._requested_params = dict(params or {})
                 # The full subscription set (explicit conids + universe
                 # expansion) and the in-progress registration both feed
@@ -2575,7 +2635,14 @@ class StrategyRuntime():
                       if record.get('attempts', 0) < _MAX_LOAD_ATTEMPTS)
 
     @_serialized_deployment
-    def config_loader(self, config_file: str):
+    def config_loader(self, config_file: str, recheck_arming: bool = False):
+        """Apply strategy_runtime.yaml entry by entry.
+
+        ``recheck_arming`` is handed to every ``load_strategy`` (owner decision
+        49): True only for a reload RPC that carries it (the operator's own
+        reload). The reconcile pass, the service's start and the reload a deploy / undeploy
+        confirms itself with call this without it, so none of them arms a
+        strategy that was loaded disarmed for want of a gauntlet PASS."""
         config_file = os.path.expanduser(config_file)
         logging.debug('loading config file {}'.format(config_file))
         # safe_load refuses Python-object tags — YAML-injection hardening.
@@ -2626,6 +2693,7 @@ class StrategyRuntime():
                     pyramid_max_adds=int(strategy_config.get('pyramid_max_adds', 0) or 0),
                     trade_amount=float(strategy_config.get('trade_amount', 0.0) or 0.0),
                     manifest=strategy_config.get('manifest'),
+                    recheck_arming=recheck_arming,
                 )
                 applied += 1
             except (ValueError, TypeError, OverflowError) as ex:

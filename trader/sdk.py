@@ -4650,8 +4650,19 @@ class MMR:
         """Disable a strategy by name."""
         return consume(self._rpc.rpc().disable_strategy(name))
 
-    def reload_strategies(self, *, timeout: float = 125.0) -> SuccessFail:
-        """Reload strategies from YAML config and re-subscribe to instruments."""
+    def reload_strategies(self, *, timeout: float = 125.0, recheck_arming: bool = False) -> SuccessFail:
+        """Reload strategies from YAML config and re-subscribe to instruments.
+
+        ``recheck_arming=True`` (owner decision 49) also asks the runtime to
+        re-examine every strategy that was loaded DISARMED for want of a
+        gauntlet PASS: one whose PASS now exists is loaded again, armed. It is
+        the operator's reload only; without it this call is the reload it
+        always was (a deploy / undeploy confirms itself with that one) and the
+        keyword is not sent at all. A service that does not know the keyword
+        answers a TypeError before it reloads anything.
+        """
+        if recheck_arming is True:
+            return consume(self._rpc.rpc(timeout=timeout).reload_strategies(recheck_arming=True))
         return consume(self._rpc.rpc(timeout=timeout).reload_strategies())
 
     def adopt_legacy_holding(self, strategy: str, conid: int,

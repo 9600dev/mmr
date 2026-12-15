@@ -1840,8 +1840,14 @@ class Trader():
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
 
     @log_method
-    async def reload_strategies(self) -> SuccessFail[List[StrategyConfig]]:
+    async def reload_strategies(self, recheck_arming: bool = False) -> SuccessFail[List[StrategyConfig]]:
+        """Forward a reload to strategy_service. ``recheck_arming`` (owner
+        decision 49) is forwarded only when it is True, so every other reload
+        reaches strategy_service as the call it always was."""
         try:
+            if recheck_arming is True:
+                return await asyncio.to_thread(
+                    self.zmq_strategy_client.rpc(timeout=120).reload_strategies, recheck_arming=True)
             return await asyncio.to_thread(self.zmq_strategy_client.rpc(timeout=120).reload_strategies)
         except Exception as ex:
             logging.error('reload_strategies: {}'.format(ex))

@@ -666,7 +666,11 @@ class TraderServiceApi(RPCHandler):
         return await self.trader.disable_strategy(name)
 
     @rpcmethod
-    async def reload_strategies(self) -> SuccessFail[list[StrategyConfig]]:
+    async def reload_strategies(self, recheck_arming: bool = False) -> SuccessFail[list[StrategyConfig]]:
+        # Owner decision 49: ``recheck_arming`` marks the operator's own
+        # reload; it is passed on only when it is True.
+        if recheck_arming is True:
+            return await self.trader.reload_strategies(recheck_arming=True)
         return await self.trader.reload_strategies()
 
     @rpcmethod

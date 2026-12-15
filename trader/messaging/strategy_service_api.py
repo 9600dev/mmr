@@ -154,13 +154,24 @@ class StrategyServiceApi(RPCHandler):
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
 
     @rpcmethod
-    async def reload_strategies(self) -> SuccessFail[List[StrategyConfig]]:
+    async def reload_strategies(self, recheck_arming: bool = False) -> SuccessFail[List[StrategyConfig]]:
+        """``recheck_arming`` (owner decision 49): the operator's own reload,
+        as opposed to every other. It lets the loader re-examine a
+        strategy that was loaded DISARMED for want of a gauntlet PASS. The
+        reload a deploy / undeploy confirms itself with does not send it, so
+        deploying one strategy never arms another. The loader is handed the
+        keyword only when it is True - exactly ``True``: anything else that
+        arrives over the wire is today's reload."""
         try:
             # Explicit reload is an application acknowledgment, independent
             # of filesystem timestamp resolution or periodic reconciliation.
             warnings = []
             try:
-                await asyncio.to_thread(self.strategy.config_loader, self.strategy.strategy_config_file)
+                if recheck_arming is True:
+                    await asyncio.to_thread(self.strategy.config_loader, self.strategy.strategy_config_file,
+                                            recheck_arming=True)
+                else:
+                    await asyncio.to_thread(self.strategy.config_loader, self.strategy.strategy_config_file)
             except ValueError as ex:
                 # The loader's StrategyEntriesRefused (owner decision 22): the
                 # file WAS applied. The answer is the applied snapshot, and
