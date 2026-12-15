@@ -528,7 +528,11 @@ again each time a strategy of that name stops being loaded, and one WARNING,
 is still there), never
 run under a default interval or zone. The market-data feed a holding's time
 exit is evaluated on is asked for the holding itself - its conId, by the exact
-catalogue row or not at all - at the start of the strategy service and on
+catalogue row; where the catalogue has no row for it, by IB's own definition
+of exactly that conId (one INFO line, "the conId is in no universe; published
+from IB's own definition of it"); where IB does not answer with that conId
+either, not at all, with one error line per cause and another attempt at the
+next pass - at the start of the strategy service and on
 every reconcile pass, whether or not its strategy is loaded and also when the
 configuration could not be reloaded. A holding has no history backfill of its
 own: the bars of a downtime count towards a bar-count exit only where a loaded
