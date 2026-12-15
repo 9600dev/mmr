@@ -34,7 +34,7 @@ from test_service_entrypoints import Generations
 from trader import mmr_cli
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.risk_gate import RiskGate, RiskLimits, gate_status, note_opening_without_filter
-from trader.trading.trading_filter import TradingFilter
+from trader.trading.trading_filter import ReloadingTradingFilter, TradingFilter
 from trader_connect_harness import (
     DENIED_SYMBOL, MAX_DAILY_LOSS, MAX_OPEN_ORDERS, OTHER_PAPER_ACCOUNT, Stage,
 )
@@ -285,6 +285,43 @@ class TestThePolicyFilesInForce:
     def test_the_filter_stated_is_the_file_the_attached_filter_reads(self, stage):
         trader = _started(stage)
         assert trader.status()['policy_files']['trading_filter'] == str(trader.risk_gate.trading_filter._path)
+
+    def test_a_filter_attached_from_another_file_is_the_one_stated_not_the_default_path(self, stage):
+        """The test above cannot tell the attached filter's file from the configuration
+        directory's: they are the same path. Here the gate judges with a filter read from
+        another directory, and that file - the one in force - is the one stated."""
+        trader = _started(stage)
+        other = stage.tmp_path / 'apart' / 'trading_filters.yaml'
+        other.parent.mkdir()
+        other.write_text('denylist: [AMD]\n')
+        trader.risk_gate.trading_filter = ReloadingTradingFilter(path=str(other))
+        files = trader.status()['policy_files']
+        assert files['trading_filter'] == str(other)
+        assert files['trading_filter'] != str(stage.config_dir / 'trading_filters.yaml')
+        assert files['trader_config'] == str(stage.config_path)
+        assert files['position_sizing'] == str(stage.config_dir / 'position_sizing.yaml')
+        assert files['one_directory'] is False
+
+    def test_a_connected_service_finds_them_once_not_at_every_status(self, stage, monkeypatch):
+        """status() is polled by every client on the service's event loop, and listing the files
+        asks the disk (ensure_config_dir: mkdir, glob, exists). None of it changes while the
+        process runs, so a connected Trader asks once; every later answer is the same block."""
+        trader = _started(stage)
+        asked = []
+        real = container_module.policy_files
+        monkeypatch.setattr(container_module, 'policy_files', lambda path: asked.append(path) or real(path))
+        first = trader.status()['policy_files']
+        trader._status_cache_ts = 0.0                       # the next status() is built, not the cached answer
+        second = trader.status()['policy_files']
+        trader._status_cache_ts = 0.0
+        third = trader.status()['policy_files']
+        assert asked == [str(stage.config_path)]
+        assert first == second == third
+        stated = dict(first)
+        first['trading_filter'] = 'changed by the reader'   # an answer handed out is not the one kept
+        third['trader_config'] = 'changed by the reader'
+        trader._status_cache_ts = 0.0
+        assert trader.status()['policy_files'] == stated
 
     def test_a_service_started_on_another_trader_yaml_says_where_its_filter_and_sizing_come_from(self, stage,
                                                                                                  caplog):
